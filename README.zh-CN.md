@@ -129,6 +129,20 @@ p ──> (pt?) ──> w2 ──> d ──> dt ──> w3 ──> summary
 - `pt` 仅当 P 判定需要计划评审时出现；`d` 之后**总是**创建实现评审（`dt`）。
 - 链路完成由机械规则判定（W3 完成 + D 带交付证据完成 + 无未完成任务），不是 agent 自评。
 
+### OpenSpec checklist 生命周期（v1 合同链）
+
+所有新 `/openspec:` 链启用 checklist contract v1，tasks.md 从「给人看的清单」变成「机器核对的合同」：
+
+```text
+P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 报告逐条对账
+```
+
+- **P**：tasks.md 每个任务条目是 checkbox 行并嵌稳定 marker `<!-- dsh-task:<ref> -->`，交付时全部 `[ ]`；complete 时 metadata 带合同 `{ checklistContractVersion: 1, artifactsPath, tasksPath, taskRefs }`（v1 链缺合同 = 卡 blocked）。
+- **D**：开工先把 change 目录整体复制到 feature worktree 同相对路径；逐项实施、验证通过才勾 `[x]`，并与该项实施同一提交；系统在 complete 时逐 ref 核验「worktree 副本全勾 + 绑定提交 diff 含 [ ]→[x]」——谎报勾选（文件已勾但提交未含变更）会被 `checklist-commit-mismatch` 拒绝。
+- **DT**：只读核对 worktree 副本勾选态与任务/实现/测试一致性；不代勾。
+- **W3**：读取 worktree 真实勾选态，report.tasks 按合同 taskRefs 顺序逐条如实映射 `{ ref, text, done }`；缺项/乱序/文本漂移/谎报 done 都会被闸拒绝。
+- **升级兼容**：升级前创建的旧链无 `checklistContractVersion` 标记 → 按 legacy 兼容放行（留一次 `chain/checklist-legacy` 兼容留痕），不阻断任何角色。
+
 ---
 
 ## 配置
