@@ -428,7 +428,7 @@ describe('KanbanService', () => {
   });
 
   it('Q4: 注入 kbUrlBase 后 kb_url host 前缀错 → 交付闸 blocked（防 LLM 手写 127.0.0.1:3080）', async () => {
-    const base = 'http://192.168.122.111:3000';
+    const base = 'http://kb.example.local:3000';
     const { svc, dir } = await fresh(base);
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');

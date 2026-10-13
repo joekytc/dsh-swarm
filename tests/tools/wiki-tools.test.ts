@@ -4,7 +4,7 @@ import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
 describe('buildWikiTools (W 角色 KB 工具)', () => {
   it('Q4: wiki_write 返回完整 kb_url（host 用 config.wikiVault.baseUrl，杜绝 LLM 手写错域名）', async () => {
-    const base = 'http://192.168.122.111:3000';
+    const base = 'http://kb.example.local:3000';
     const wiki = {
       baseUrl: base,
       write: vi.fn(async (p: string) => ({ path: p })),
@@ -23,7 +23,7 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
 
   it('Q4: baseUrl 尾斜杠被裁剪，不产生 //#/ 双斜杠', async () => {
     const wiki = {
-      baseUrl: 'http://192.168.122.111:3000/',
+      baseUrl: 'http://kb.example.local:3000/',
       write: vi.fn(async (p: string) => ({ path: p })),
     } as unknown as WikiVaultClient;
     const tools = buildWikiTools(wiki, () => ({ actor: 'w' as const }));
@@ -34,13 +34,13 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
     });
     expect(out).toEqual({
       path: 'projects/repo/ch_1/t_2.md',
-      kb_url: 'http://192.168.122.111:3000/#/page/projects/repo/ch_1/t_2.md',
+      kb_url: 'http://kb.example.local:3000/#/page/projects/repo/ch_1/t_2.md',
     });
   });
 
   it('Q3&5: wiki_write 拒绝白名单外 pagePath（LLM 自造路径 → kb-rejected）', async () => {
     const wiki = {
-      baseUrl: 'http://192.168.122.111:3000',
+      baseUrl: 'http://kb.example.local:3000',
       write: vi.fn(async (p: string) => ({ path: p })),
     } as unknown as WikiVaultClient;
     const tools = buildWikiTools(wiki, () => ({ actor: 'w' as const }));

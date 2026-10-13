@@ -11,7 +11,7 @@ function mockFetch(status: number, body: unknown) {
 
 describe('WikiVaultClient', () => {
   afterEach(() => vi.unstubAllGlobals());
-  const cfg = { baseUrl: 'http://192.168.122.111:3000', pagePrefix: 'projects/' };
+  const cfg = { baseUrl: 'http://kb.example.local:3000', pagePrefix: 'projects/' };
 
   it('reads a page', async () => {
     mockFetch(200, { path: 'projects/x', rawMd: '# X' });

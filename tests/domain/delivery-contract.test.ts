@@ -16,7 +16,7 @@ describe('delivery-contract (R20 上游对下游负责)', () => {
   });
 
   it('Q4: 提供 kbUrlBase 时，kb_url host 前缀不符 → 缺失（防 LLM 手写错域名）', () => {
-    const base = 'http://192.168.122.111:3000';
+    const base = 'http://kb.example.local:3000';
     const ok = { summary: 's', metadata: { kb_url: base + '/#/page/projects/repo/ch_1/t_1.md', page_path: 'projects/repo/ch_1/t_1.md' }, completedAt: 0 };
     expect(missingDeliveryKeys('w', 'kb', ok, base)).toEqual([]);
     // 错误域名（如 LLM 手写 127.0.0.1:3080）→ 判缺失，带可读原因
@@ -27,7 +27,7 @@ describe('delivery-contract (R20 上游对下游负责)', () => {
   });
 
   it('Q3&5: 提供 kbUrlBase 时，page_path 非白名单格式 → 缺失（防 LLM 自造路径）', () => {
-    const base = 'http://192.168.122.111:3000';
+    const base = 'http://kb.example.local:3000';
     const h = (pagePath: string) => ({ summary: 's', metadata: { kb_url: base + '/#/page/' + pagePath, page_path: pagePath }, completedAt: 0 });
     // 白名单三类命名空间通过（repoSlug 维度）
     expect(missingDeliveryKeys('w', 'kb', h('projects/repo/ch_1/t_1.md'), base)).toEqual([]);

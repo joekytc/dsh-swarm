@@ -121,7 +121,7 @@ export function ConfigSection({ fetchImpl, close }: { fetchImpl?: typeof fetch; 
         <label className="dsh-kb-config__label">baseUrl</label>
         <input value={draft.wikiVault.baseUrl} onBlur={onBlur}
           onChange={(e) => setDraft({ ...draft, wikiVault: { ...draft.wikiVault, baseUrl: e.target.value } })} />
-        <span className="dsh-kb-config__help">llm-wiki 知识库外链 HTTP 地址（如 http://192.168.122.111:3000）；留空则使用本地 llm-wiki 兜底</span>
+        <span className="dsh-kb-config__help">llm-wiki 知识库外链 HTTP 地址（如 http://kb.example.local:3000）；留空则使用本地 llm-wiki 兜底</span>
         <label className="dsh-kb-config__label">pagePrefix</label>
         <input value={draft.wikiVault.pagePrefix} onBlur={onBlur}
           onChange={(e) => setDraft({ ...draft, wikiVault: { ...draft.wikiVault, pagePrefix: e.target.value } })} />
