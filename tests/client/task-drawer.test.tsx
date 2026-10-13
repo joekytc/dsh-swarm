@@ -220,4 +220,38 @@ describe('TaskDrawer', () => {
     fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
     expect(screen.getByText('任务心跳（3 次）')).toBeTruthy();
   });
+
+  it('D(execute) 卡轨迹并入链级事件（链级转接点可见）', () => {
+    const dTask: Task = { ...task, id: 't_d', title: '实现卡', assignee: 'd', mode: 'execute' };
+    const dEvents: KanbanEvent[] = [
+      { seq: 1, chainId: 'ch_1', taskId: 't_d', kind: 'task/created', payload: {}, author: 'v', at: 1 },
+      { seq: 3, chainId: 'ch_1', taskId: 't_d', kind: 'task/completed', payload: { summary: 'ok' }, author: 'd', at: 3 },
+      { seq: 4, chainId: 'ch_1', taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: 4 },
+    ];
+    renderDetail({ task: dTask, events: dEvents });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.getByText('链路完成')).toBeTruthy();
+    expect(screen.getByText('任务完成')).toBeTruthy();
+  });
+
+  it('非 D 卡轨迹不含链级事件（现状回归）', () => {
+    const withChain: KanbanEvent[] = [
+      ...events,
+      { seq: 9, chainId: 'ch_1', taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: 9 },
+    ];
+    renderDetail({ events: withChain });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.queryByText('链路完成')).toBeNull();
+  });
+
+  it('合入留痕评论在轨迹中显示为转接点（合入完成）而非普通评论', () => {
+    const mergeComment: KanbanEvent = {
+      seq: 3, chainId: 'ch_1', taskId: 't_1', kind: 'task/commented', payload: { body: '[merge-done] merged feat → main hash=abc' }, author: 'system', at: 3,
+    };
+    renderDetail({ events: [...events, mergeComment] });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.getByText('合入完成')).toBeTruthy();
+    expect(screen.getByText('merged feat → main hash=abc')).toBeTruthy();
+    expect(document.querySelector('.dsh-kb-timeline__item--success')).toBeTruthy();
+  });
 });

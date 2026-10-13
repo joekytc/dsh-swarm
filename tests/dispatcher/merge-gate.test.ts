@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   resolveMergeInput, isAlreadyMerged, runMergeGate, realGitRun,
+  reconcilePendingMerges,
   MERGE_DONE_PREFIX, MERGE_FAILED_PREFIX, type GitRun,
 } from '../../src/dispatcher/merge-gate.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -236,5 +237,85 @@ describe('runMergeGate downgraded 因果标记', () => {
     const kanban = { comment: async (_t: string, b: string) => { comments.push(b); } } as unknown as KanbanService;
     await runMergeGate(kanban, st, d, { repoDir: '/r', targetBranch: 'main', featureBranch: 'f', greenfield: false }, mergeGit);
     expect(comments[0]).not.toContain('downgraded');
+  });
+});
+
+// 启动补扫对账：dispatcher 未启动期间完成的链错过合入钩子，启动时按留痕判定补跑。
+describe('reconcilePendingMerges 启动补扫', () => {
+  function chainState(d: Task, status: 'completed' | 'executing', events: Array<{ taskId: string | null; kind: string; payload: Record<string, unknown>; author?: string }>): BoardState {
+    const chains = new Map([['ch_1', { id: 'ch_1', title: 'c', status, rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
+    return { chains, tasks: new Map([[d.id, d]]), specCards: new Map(), handoffs: new Map([[d.id, { summary: 's', metadata: { branch: 'feat/init' }, completedAt: 1 }]]), auditWarnings: new Map(), events: events as KanbanEvent[] };
+  }
+  function snapshotKanban(state: BoardState, comments: string[]): KanbanService {
+    return { snapshot: async () => state, comment: async (_t: string, b: string) => { comments.push(b); } } as unknown as KanbanService;
+  }
+  // 真实仓库夹具：master 初始提交 + bare origin + feature 分支未检出（复刻 linked worktree 形态）。
+  // mergeDAfterReview 内部走默认 realGitRun，故用真仓库而非 mock git。
+  function initRepo(): { repoDir: string; originDir: string } {
+    const repoDir = mkdtempSync(join(tmpdir(), 'rc-repo-'));
+    const originDir = mkdtempSync(join(tmpdir(), 'rc-origin-'));
+    realGitRun(['init', '-b', 'master'], repoDir);
+    realGitRun(['config', 'user.name', 'Test User'], repoDir);
+    realGitRun(['config', 'user.email', 'test@example.com'], repoDir);
+    writeFileSync(join(repoDir, 'README.md'), '# t\n');
+    realGitRun(['add', '.'], repoDir);
+    realGitRun(['commit', '-m', 'initial'], repoDir);
+    realGitRun(['init', '--bare', originDir], repoDir);
+    realGitRun(['remote', 'add', 'origin', originDir], repoDir);
+    realGitRun(['branch', 'feat/init'], repoDir);
+    return { repoDir, originDir };
+  }
+
+  it('(a) completed 链 + D done + 无合入痕 → 补跑 merge（真 git 合入留 [merge-done]）', async () => {
+    const { repoDir, originDir } = initRepo();
+    const dir = mkdtempSync(join(tmpdir(), 'rc-log-'));
+    try {
+      const d = dTask('TARGET_REPO=' + repoDir + '\nTARGET_BRANCH=main\nGREENFIELD=1');
+      const comments: string[] = [];
+      const logFile = join(dir, 'reconcile.log');
+      const reran = await reconcilePendingMerges(snapshotKanban(chainState(d, 'completed', []), comments), chainState(d, 'completed', []), '/fallback', logFile);
+      expect(reran).toEqual(['ch_1']);
+      expect(comments[0]).toContain(MERGE_DONE_PREFIX);
+      expect(realGitRun(['rev-parse', 'main'], repoDir)).toBe(realGitRun(['rev-parse', 'feat/init'], repoDir));
+      expect(readFileSync(logFile, 'utf8')).toContain('rerun chain=ch_1 result=merged');
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(originDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('(b) 已有 system [merge-done] 痕 → 跳过不重跑（无 git 调用无新评论）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rc-log2-'));
+    try {
+      const d = dTask('TARGET_REPO=/nonexistent\nTARGET_BRANCH=main');
+      const events = [{ taskId: 't_d', kind: 'task/commented', author: 'system', payload: { body: '[merge-done] merged f → main' } }];
+      const comments: string[] = [];
+      const reran = await reconcilePendingMerges(snapshotKanban(chainState(d, 'completed', events), comments), chainState(d, 'completed', events), '/fallback', join(dir, 'reconcile.log'));
+      expect(reran).toEqual([]);
+      expect(comments).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('(c) 非 completed 链（executing）→ 忽略', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rc-log3-'));
+    try {
+      const d = dTask('TARGET_REPO=/nonexistent\nTARGET_BRANCH=main');
+      const comments: string[] = [];
+      const reran = await reconcilePendingMerges(snapshotKanban(chainState(d, 'executing', []), comments), chainState(d, 'executing', []), '/fallback', join(dir, 'reconcile.log'));
+      expect(reran).toEqual([]);
+      expect(comments).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('completed 链无 D(execute) done 卡 → 记日志跳过', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rc-log4-'));
+    try {
+      // D 卡为 blocked（非 done）→ 视为无 D done 卡，跳过并留日志
+      const d = { ...dTask('TARGET_REPO=/nonexistent\nTARGET_BRANCH=main'), status: 'blocked' as const };
+      const comments: string[] = [];
+      const logFile = join(dir, 'reconcile.log');
+      const reran = await reconcilePendingMerges(snapshotKanban(chainState(d, 'completed', []), comments), chainState(d, 'completed', []), '/fallback', logFile);
+      expect(reran).toEqual([]);
+      expect(comments).toEqual([]);
+      expect(readFileSync(logFile, 'utf8')).toContain('no done D(execute) card');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

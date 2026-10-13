@@ -1,6 +1,6 @@
 // src/dispatcher/merge-gate.ts
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
@@ -134,4 +134,47 @@ export async function mergeDAfterReview(
     return 'skipped';
   }
   return runMergeGate(kanban, state, dTask, input);
+}
+
+function logLine(file: string, msg: string): void {
+  try { writeFileSync(file, new Date().toISOString() + ' ' + msg + '\n', { flag: 'a' }); } catch { /* 忽略写失败 */ }
+}
+
+/** 合入留痕判定：D 卡上 system 写入的 [merge-done]/[merge-failed]/[merge-skip] 任一评论即视为已有痕。 */
+function hasMergeTrace(state: BoardState, dTaskId: string): boolean {
+  return state.events.some((e) =>
+    e.taskId === dTaskId && e.kind === 'task/commented' && e.author === 'system' &&
+    [MERGE_DONE_PREFIX, MERGE_FAILED_PREFIX, MERGE_SKIP_PREFIX].some((p) => String(e.payload['body'] ?? '').startsWith(p)));
+}
+
+/**
+ * 启动补扫对账：dispatcher 未启动期间完成的链错过 setOnChainCompleted 钩子，合入从未发生。
+ * 扫描 completed 链：无 D(execute) done 卡记日志跳过；已有合入留痕跳过；无痕补跑
+ * mergeDAfterReview（内部 isAlreadyMerged 幂等，重跑安全）。返回补跑过的 chainId 列表。
+ */
+export async function reconcilePendingMerges(
+  kanban: KanbanService,
+  state: BoardState,
+  fallbackRepo: string,
+  logFile: string,
+): Promise<string[]> {
+  const reran: string[] = [];
+  for (const [chainId, chain] of state.chains) {
+    if (chain.status !== 'completed') continue;
+    const dTask = [...state.tasks.values()].find((t) =>
+      t.chainId === chainId && t.assignee === 'd' && t.mode === 'execute' && t.status === 'done');
+    if (!dTask) {
+      logLine(logFile, '[merge-reconcile] chain=' + chainId + ' skip: no done D(execute) card');
+      continue;
+    }
+    if (hasMergeTrace(state, dTask.id)) continue;
+    reran.push(chainId);
+    try {
+      const r = await mergeDAfterReview(kanban, chainId, fallbackRepo);
+      logLine(logFile, '[merge-reconcile] rerun chain=' + chainId + ' result=' + r);
+    } catch (err) {
+      logLine(logFile, '[merge-reconcile] rerun failed chain=' + chainId + ' ' + String(err));
+    }
+  }
+  return reran;
 }

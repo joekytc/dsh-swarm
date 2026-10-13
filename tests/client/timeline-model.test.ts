@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import type { KanbanEvent } from '../../src/domain/types.js';
 import {
-  eventLabelOf, isExceptionEvent, eventSummary, foldTimeline, authorNameOf, timelineStatusOf,
+  eventLabelOf, isExceptionEvent, eventSummary, foldTimeline, authorNameOf, timelineStatusOf, timelineEventsFor,
   type TimelineItem, type TimelineStatus,
 } from '../../client/timeline-model.js';
 
@@ -214,5 +214,74 @@ describe('foldTimeline', () => {
 
   it('does not throw on empty input', () => {
     expect(foldTimeline([])).toEqual([]);
+  });
+});
+
+describe('merge 合入评论 → 显式转接点', () => {
+  it('[merge-done] → 合入完成/success，summary 去前缀', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'system', payload: { body: '[merge-done] merged feat → main hash=abc' } }),
+    ]);
+    expect(items[0]).toMatchObject({
+      kind: 'task/commented', label: '合入完成', status: 'success', exception: false,
+      summary: 'merged feat → main hash=abc',
+    });
+  });
+
+  it('[merge-failed] → 合入失败/exception 醒目', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'system', payload: { body: '[merge-failed] merge feat → main failed: conflict' } }),
+    ]);
+    expect(items[0]).toMatchObject({ label: '合入失败', status: 'exception', exception: true });
+    expect(items[0].summary).toBe('merge feat → main failed: conflict');
+  });
+
+  it('[merge-skip] → 合入跳过/neutral', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'system', payload: { body: '[merge-skip] 缺 branch metadata，跳过自动合入' } }),
+    ]);
+    expect(items[0]).toMatchObject({ label: '合入跳过', status: 'neutral', exception: false });
+    expect(items[0].summary).toBe('缺 branch metadata，跳过自动合入');
+  });
+
+  it('普通评论不受影响（默认"评论"/neutral）', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'human', payload: { body: '返工：修复 X' } }),
+    ]);
+    expect(items[0]).toMatchObject({ label: '评论', status: 'neutral', exception: false, summary: '返工：修复 X' });
+  });
+});
+
+describe('timelineEventsFor', () => {
+  const chainDone: KanbanEvent = base({ seq: 5, taskId: null, kind: 'chain/completed', author: 'system' });
+  const chainWarn: KanbanEvent = base({ seq: 2, taskId: null, kind: 'chain/audit-warning', author: 'system' });
+  const dTask = { id: 't_d', assignee: 'd', mode: 'execute' } as const;
+
+  it('D(execute) 卡并入链级事件且按 seq 升序混排', () => {
+    const events = [
+      base({ seq: 1, taskId: 't_d', kind: 'task/created' }),
+      chainWarn,
+      base({ seq: 6, taskId: 't_d', kind: 'task/completed' }),
+      chainDone,
+    ];
+    const picked = timelineEventsFor(events, dTask);
+    expect(picked.map((e) => e.seq)).toEqual([1, 2, 5, 6]);
+    expect(picked.map((e) => e.kind)).toContain('chain/completed');
+    expect(picked.map((e) => e.kind)).toContain('chain/audit-warning');
+  });
+
+  it('非 D 卡 / D 卡非 execute 模式不含链级事件（现状回归）', () => {
+    const events = [base({ seq: 1, taskId: 't_1', kind: 'task/created' }), chainDone];
+    expect(timelineEventsFor(events, { id: 't_1', assignee: 'w', mode: 'kb' }).map((e) => e.seq)).toEqual([1]);
+    expect(timelineEventsFor(events, { id: 't_1', assignee: 'd', mode: 'kb' }).map((e) => e.seq)).toEqual([1]);
+  });
+
+  it('D 卡仍按 taskId 过滤他人事件，仅自身 + 链级', () => {
+    const events = [
+      base({ seq: 1, taskId: 't_other', kind: 'task/created' }),
+      chainDone,
+      base({ seq: 3, taskId: 't_d', kind: 'task/claimed' }),
+    ];
+    expect(timelineEventsFor(events, dTask).map((e) => e.seq)).toEqual([3, 5]);
   });
 });

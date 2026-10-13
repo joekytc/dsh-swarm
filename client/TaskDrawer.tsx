@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
 import { statusLabelOf } from './workflow-model.js';
-import { foldTimeline } from './timeline-model.js';
+import { foldTimeline, timelineEventsFor } from './timeline-model.js';
 
 const ROLE_NAME: Record<Task['assignee'], string> = {
   v: 'orchestrator', p: 'planner', w: 'wiki-bridge', d: 'fullstack-dev', pt: 'plan-review', dt: 'impl-review',
@@ -47,7 +47,8 @@ export function TaskDrawer(props: {
   const [waiveError, setWaiveError] = useState<string | null>(null);
   const [waiveBusy, setWaiveBusy] = useState(false);
   const [waiveOk, setWaiveOk] = useState(false);
-  const timeline = events.filter((e) => e.taskId === task.id).toSorted((a, b) => a.seq - b.seq);
+  // D(execute) 卡并入链级事件（chain/ 前缀、taskId=null），其余卡仅本任务事件（timeline-model 纯投影）
+  const timeline = timelineEventsFor(events, task);
   const comments = timeline.filter((e) => e.kind === 'task/commented');
   // 2026-09-15 恢复能力：评审卡存在 failed/gave-up 结论 → 可人工豁免（理由必填，审计留痕）。
   const reviewOutcome = task.mode === 'review-plan' || task.mode === 'review-impl'

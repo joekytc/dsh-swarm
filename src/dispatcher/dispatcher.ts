@@ -12,7 +12,7 @@ import { AgentRunner } from './agent-runner.js';
 import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
 import { sessionPresetOf } from './session-preset.js';
-import { mergeDAfterReview } from './merge-gate.js';
+import { mergeDAfterReview, reconcilePendingMerges } from './merge-gate.js';
 import { buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -448,7 +448,8 @@ function startDispatcherInner(
     // 解析失败软跳过（[merge-skip]），合入失败记录 [merge-failed]，均不阻断收尾（坏代码未被合入 = 方向安全）。
     try {
       const r = await mergeDAfterReview(kanban, chainId, storageDir);
-      if (r !== 'skipped') logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + r);
+      // 全结果落盘：skipped（幂等命中/无 D 卡/解析失败）也留痕，合入出口三态在日志必居其一
+      logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + r);
     } catch (err) {
       console.error('[dsh-swarm][debug] merge gate failed ' + chainId + ': ' + String(err));
       logToFile(logFile, '[merge-gate] error chain=' + chainId + ' ' + String(err));
@@ -545,6 +546,12 @@ function startDispatcherInner(
         void vOrch.wakeV(chainId).catch((err) => {
           logToFile(logFile, '[startup-rewake] failed chain=' + chainId + ' ' + String(err));
         });
+      }
+      // 启动补扫对账：dispatcher 未启动期间完成的链错过 setOnChainCompleted 钩子，合入从未发生；
+      // 对 completed 链查 D 卡合入留痕，无痕补跑 mergeDAfterReview（内部幂等，重跑安全）。
+      const mergeReran = await reconcilePendingMerges(kanban, snap, storageDir, logFile);
+      if (mergeReran.length > 0) {
+        logToFile(logFile, '[merge-reconcile] reran chains: ' + mergeReran.join(','));
       }
     } catch (err) { logToFile(logFile, '[orch-reconcile] failed: ' + String(err)); }
   })();

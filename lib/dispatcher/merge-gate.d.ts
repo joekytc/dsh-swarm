@@ -27,3 +27,9 @@ export declare function isAlreadyMerged(state: BoardState, dTaskId: string, repo
 export declare function runMergeGate(kanban: KanbanService, state: BoardState, dTask: Task, input: MergeInput, git?: GitRun): Promise<'merged' | 'failed' | 'skipped'>;
 /** 链完成钩子入口（dispatcher setOnChainCompleted 调用）：DT 通过后合入。解析失败软跳过。 */
 export declare function mergeDAfterReview(kanban: KanbanService, chainId: string, fallbackRepo: string): Promise<'merged' | 'failed' | 'skipped'>;
+/**
+ * 启动补扫对账：dispatcher 未启动期间完成的链错过 setOnChainCompleted 钩子，合入从未发生。
+ * 扫描 completed 链：无 D(execute) done 卡记日志跳过；已有合入留痕跳过；无痕补跑
+ * mergeDAfterReview（内部 isAlreadyMerged 幂等，重跑安全）。返回补跑过的 chainId 列表。
+ */
+export declare function reconcilePendingMerges(kanban: KanbanService, state: BoardState, fallbackRepo: string, logFile: string): Promise<string[]>;

@@ -1,6 +1,6 @@
 // client/timeline-model.ts — 轨迹 tab 纯投影（TDD）：事件 → 人类可读时间线条目。
 // 只做展示层派生，不触碰领域事件结构。
-import type { EventKind, KanbanEvent } from '../src/domain/types.js';
+import type { EventKind, KanbanEvent, Task } from '../src/domain/types.js';
 
 /** 轨迹单条目：心跳折叠后的事件 + 展示派生字段。 */
 export interface TimelineItem {
@@ -138,6 +138,32 @@ function truncate(text: string, max = 120): string {
   return text.length <= max ? text : `${text.slice(0, max)}…`;
 }
 
+// 合入留痕评论前缀：与服务端 src/dispatcher/merge-gate.ts 的 MERGE_*_PREFIX 同源。
+// 客户端独立 bundle 不 import 服务端模块，改前缀时两处需手工同步。
+const MERGE_DONE_PREFIX = '[merge-done]';
+const MERGE_FAILED_PREFIX = '[merge-failed]';
+const MERGE_SKIP_PREFIX = '[merge-skip]';
+
+/** 合入评论 → 显式转接点：label/status 覆盖默认"评论"，summary 去掉前缀；非合入评论返回 null。 */
+function mergeCommentView(body: string): { label: string; status: TimelineStatus; exception: boolean; summary: string } | null {
+  const views: ReadonlyArray<readonly [string, string, TimelineStatus, boolean]> = [
+    [MERGE_DONE_PREFIX, '合入完成', 'success', false],
+    [MERGE_FAILED_PREFIX, '合入失败', 'exception', true],
+    [MERGE_SKIP_PREFIX, '合入跳过', 'neutral', false],
+  ];
+  const hit = views.find(([prefix]) => body.startsWith(prefix));
+  if (!hit) return null;
+  return { label: hit[1], status: hit[2], exception: hit[3], summary: truncate(body.slice(hit[0].length).trim()) };
+}
+
+/** 轨迹事件选取：仅本任务事件；D(execute) 卡额外并入链级事件（taskId=null 且 chain/ 前缀），按 seq 升序混排。 */
+export function timelineEventsFor(events: KanbanEvent[], task: Pick<Task, 'id' | 'assignee' | 'mode'>): KanbanEvent[] {
+  const own = events.filter((e) => e.taskId === task.id);
+  if (task.assignee !== 'd' || task.mode !== 'execute') return own;
+  const chainLevel = events.filter((e) => e.taskId === null && e.kind.startsWith('chain/'));
+  return [...own, ...chainLevel].toSorted((a, b) => a.seq - b.seq);
+}
+
 /** 提取事件 payload 的展示摘要（按 kind 分支，缺失字段降级为空）。 */
 export function eventSummary(e: KanbanEvent): string {
   const payload = asRecord(e.payload);
@@ -193,15 +219,17 @@ export function foldTimeline(events: KanbanEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   for (const e of sorted) {
     if (e.kind !== 'task/heartbeat') {
+      // 合入留痕评论升级为显式转接点（label/status 覆盖默认"评论"）
+      const merge = e.kind === 'task/commented' ? mergeCommentView(strField(asRecord(e.payload), 'body')) : null;
       items.push({
         seq: e.seq,
         kind: e.kind,
-        label: eventLabelOf(e.kind),
+        label: merge?.label ?? eventLabelOf(e.kind),
         author: authorNameOf(e.author),
         at: e.at,
-        summary: eventSummary(e),
-        exception: isExceptionEvent(e),
-        status: timelineStatusOf(e.kind),
+        summary: merge ? merge.summary : eventSummary(e),
+        exception: merge ? merge.exception : isExceptionEvent(e),
+        status: merge?.status ?? timelineStatusOf(e.kind),
       });
       continue;
     }
