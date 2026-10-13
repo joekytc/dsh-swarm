@@ -27,8 +27,8 @@ export interface PlanningChecklist {
   prdCollection: PrdCollectionEntry[]; // 闸3：用户提供的每条 PRD 链接登记 + 采集状态
   placeholders?: PlaceholderEntry[]; // 后端未就绪项占位策略集中声明；无则省略或 []
   greenfield?: boolean; // 绿地：目标目录无 .git（全新项目，无仓库源码）；D 阶段 git init 建仓前置。纯声明触发，目录状态不参与判定
-  /** 目标分支（diff 反证基准与合入目标的真源，上游对下游负责）：P 产出、human approve 时确认。
-   *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 文本解析——存量链兼容）。 */
+  /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
+   *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
   targetBranch?: string;
 }
 
@@ -212,8 +212,7 @@ export function validatePlanningChecklist(raw: unknown): string[] {
   if (gf !== undefined && typeof gf !== 'boolean') {
     errors.push(`checklist.greenfield must be a boolean when present (got: ${JSON.stringify(gf)})`);
   }
-  // targetBranch（可选）：目标分支真源。空串/null=未声明（合法，闸门回落 body 文本）；
-  // 非空须过分支白名单（与 gate-policy 同款，拒 git 旗标注入），非法即拒收清单
+  // targetBranch（可选）：非空须过分支白名单（拒 git 旗标注入），非法即拒收清单；空串/null=未声明
   const tb = c['targetBranch'];
   if (tb !== undefined && tb !== null && tb !== '') {
     if (typeof tb !== 'string' || !isSafeBranchName(tb.trim())) {

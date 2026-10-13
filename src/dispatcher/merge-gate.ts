@@ -30,7 +30,7 @@ export function resolveMergeInput(dTask: Task, state: BoardState, fallbackRepo: 
   // allowFallback=false：合入仓库必须是显式声明的 TARGET_REPO/规格卡 ref，绝不回退到 kanban 存储等目录。
   const repoDir = resolveTargetRepoDir(dTask, state, fallbackRepo, false);
   if (!repoDir || !existsSync(resolve(repoDir))) return null;
-  // targetBranch 优先级（与 gate-policy resolveDiffBase 同一语义）：规格卡 targetBranch 字段（上游真源）
+  // targetBranch 优先级（与 gate-policy resolveDiffBase 同一语义）：规格卡 targetBranch 字段优先
   // > D 卡 body TARGET_BRANCH 文本。规格卡未声明（旧链/存量事件）→ 回落 body regex，行为不变。
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
@@ -59,8 +59,7 @@ export function isAlreadyMerged(
   try { git(['merge-base', '--is-ancestor', featureBranch, targetBranch], repoDir); return true; } catch { return false; }
 }
 
-/** 该链最近 DT review/passed 是否收敛闸降级（payload.evidence.downgraded 留痕，v-orchestrator 同读法）。
- * 用于 merge-done 留痕补因果标记：让「因降级而合入」在审计里机器可辨。 */
+/** 该链最近 DT pass 是否收敛闸降级（payload.evidence.downgraded）。 */
 function lastDtPassDowngraded(state: BoardState, chainId: string): boolean {
   const passed = [...state.events]
     .filter((e) => e.kind === 'review/passed')
@@ -85,7 +84,6 @@ export async function runMergeGate(
 ): Promise<'merged' | 'failed' | 'skipped'> {
   const { repoDir, targetBranch, featureBranch } = input;
   if (isAlreadyMerged(state, dTask.id, repoDir, targetBranch, featureBranch, git)) return 'skipped';
-  // 降级因果标记：最近 DT pass 为收敛闸降级 → merge-done 末尾追加标记（审计可辨「因降级而合入」）
   const downgradedSuffix = lastDtPassDowngraded(state, dTask.chainId) ? '（verdict=downgraded pass，收敛闸降级通过后合入）' : '';
   if (input.greenfield) {
     // 首合入建基线：target 分支不存在（rev-parse --verify 非零）→ 以 feature HEAD 建基线分支

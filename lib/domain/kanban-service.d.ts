@@ -67,9 +67,7 @@ export declare class KanbanService {
         checklistContractVersion?: 1;
     }, actor: Actor): Promise<Chain>;
     createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null): Promise<SpecCard>;
-    /** 同步读取链规格卡的 targetBranch（diff 反证基准真源，实测闸 gate hook 用）：
-     *  无链/无卡/未声明 → null。直读内存 state，不做异步 snapshot（hook 路径低延迟；
-     *  state 由 emit 队列串行维护，与 complete 闸同帧一致）。 */
+    /** 链规格卡的 targetBranch；无链/无卡/未声明 → null。直读内存 state。 */
     specCardBranchOf(chainId: string): string | null;
     editSpecCard(cardId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard>;
     approveSpecCard(cardId: string, actor: Actor): Promise<SpecCard>;

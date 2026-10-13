@@ -47,9 +47,7 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
 /** run_code：写能力载体，需结合派发子调用判定。 */
 const CODE_RUN_TOOLS = new Set(['run_code']);
 
-/** DIRECT_WRITE_TOOLS / BASH_WRITE_RE / CODE_WRITE_RE 为写操作标记单一真源（本审计与
- *  toolsets 护栏共用，见 src/domain/write-markers.ts，漂移已根治；审计语义「看得见」
- *  恒不弱于护栏语义「拦得住」）。 */
+/** 写标记定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
 
 interface SubDispatch { name: string; arguments: Record<string, unknown> }
 
@@ -78,7 +76,7 @@ function dataField(e: unknown, key: string): unknown {
   return d?.[key];
 }
 
-/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；真源见 src/domain/write-markers.ts，
+/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；定义见 src/domain/write-markers.ts，
  *  覆盖 bash 写动词与 JS/Python 文件写 API）。 */
 function hasWriteMarker(text: string): boolean {
   return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text);

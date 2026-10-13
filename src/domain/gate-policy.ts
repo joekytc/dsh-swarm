@@ -49,8 +49,7 @@ export function classifySkippedDeclaration(diffFiles: string[] | null): Exclude<
 }
 
 /** 对称核验：声明 tdd.test_files 但 diff 零测试变更（拿旧测试交差）→ bounce。
- * diff 不可得（null）→ allow-alarm：静默 proceed 会让核验"看起来通过"实则未跑——
- * 改为 alarm 留痕放行（deriveGatePlan 转 alarm-skip，task/gate-skipped 留痕可审计）。 */
+ *  diff 不可得（null）→ allow-alarm 留痕放行，不再静默 proceed。 */
 export function classifyTestFilesDeclaration(diffFiles: string[] | null): SkippedVerdict {
   if (diffFiles === null)
     return { action: 'allow-alarm', reason: 'diff 基准不可得（TARGET_BRANCH 缺失/规格卡未声明/git 失败）——test_files 对称核验未执行（alarm 留痕放行）' };
@@ -63,10 +62,8 @@ export function classifyTestFilesDeclaration(diffFiles: string[] | null): Skippe
 export const isSafeBranchName = (v: string): boolean =>
   v.length > 0 && /^[A-Za-z0-9._/-]+$/.test(v) && !v.startsWith('-');
 
-/** 从 D 卡 body 解析 diff base（body 模板声明 `TARGET_BRANCH=<目标分支名>`，v-orchestrator d 模板）。
- * 优先级：upstreamBranch（规格卡 targetBranch 字段，上游真源）> body TARGET_BRANCH 文本。
- * upstreamBranch 非空白且过白名单 → 直接采用；白名单不过（坏值/注入）→ 忽略并回落 body 解析；
- * null/undefined（旧卡未声明）→ 现状 body 解析逻辑（存量链行为逐字节不变）。 */
+/** 从 D 卡 body 解析 diff base（`TARGET_BRANCH=<分支名>`）。
+ *  upstreamBranch（规格卡 targetBranch 字段）非空白且合法 → 优先采用；否则回落 body 解析。 */
 export function resolveDiffBase(body: string, upstreamBranch?: string | null): string | null {
   const up = typeof upstreamBranch === 'string' ? upstreamBranch.trim() : '';
   if (up && isSafeBranchName(up)) return up;
@@ -119,7 +116,6 @@ export function deriveGatePlan(input: {
     return { kind: 'bounce', reason: 'invalid test_files path (relative in-worktree required)' };
   const declared = classifyTestFilesDeclaration(diff);
   if (declared.action === 'bounce') return { kind: 'bounce', reason: declared.reason };
-  // 基准不可得 → alarm-skip（对齐上方 skipped 分支语义：task/gate-skipped 留痕后放行，不再静默 run）
   if (declared.action === 'allow-alarm') return { kind: 'alarm-skip', reason: declared.reason };
   return { kind: 'run', commands: [{ command: `npx --no-install vitest run ${files.join(' ')}`, cwd: wt, source: 'tdd' }] };
 }

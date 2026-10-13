@@ -34,9 +34,7 @@ export class KanbanProvider extends Service {
     this.service = new KanbanService(new FileEventStore(dir), () => configProvider.getEffective().wikiVault?.baseUrl);
     // P1 实测闸装配（组合根）：complete 前派生 GateOutcome → 分支核对 → 实测执行/打回/警报。
     // hook 绝不 throw：意外异常记日志并返回 null（基建故障静默，既有决议）。
-    // diff 实况：base=规格卡 targetBranch（真源优先）/ D 卡 body 的 TARGET_BRANCH 文本（存量回落）
-    //（gate-policy resolveDiffBase；无 base/其他 git 失败 → null → 派生层 alarm-skip 留痕放行；
-    // 声明的基准分支在仓库中不存在（bad revision）→ 声明方硬错误，直接 bounce 打回修正）。
+    // diff 基准：规格卡 targetBranch 优先，回落 body 的 TARGET_BRANCH（resolveDiffBase）。
     this.service.setGateHook(async (task, handoff): Promise<GateHookVerdict> => {
       try {
         // 热读取（同 wikiVault.baseUrl 先例，getEffective）：配置面板改 gates 后无需重建即生效。
