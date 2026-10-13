@@ -1326,3 +1326,94 @@ describe('AgentRunner', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+
+/** OpenSpec checklist contract 注入测试：v1 链（P 已交合同）+ 指定阶段的 running 卡。 */
+async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' | 'review-impl' | 'kb', opts: { v1: boolean; refs?: string[] } = { v1: true }) {
+  const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-'));
+  const svc = new KanbanService(new FileEventStore(dir));
+  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', ...(opts.v1 ? { checklistContractVersion: 1 as const } : {}) }, 'human');
+  const contract = {
+    checklistContractVersion: 1 as const,
+    artifactsPath: '/ws/main/openspec/changes/add-tab',
+    tasksPath: '/ws/main/openspec/changes/add-tab/tasks.md',
+    taskRefs: opts.refs ?? ['1.1', '1.2'],
+  };
+  const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+  await svc.claimTask(p.id, 'system');
+  await svc.completeTask(p.id, {
+    summary: 'plan',
+    metadata: opts.v1
+      ? { artifacts_path: contract.artifactsPath, pt_decision: { needed: false }, checklist_contract: contract }
+      : { artifacts_path: contract.artifactsPath, pt_decision: { needed: false } },
+    completedAt: Date.now(),
+  }, 'p', { boundTaskId: p.id });
+  if (assignee === 'w') {
+    // W3 语义前提：链上已有终态 D(execute)
+    const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute' }, 'v');
+    await svc.claimTask(d.id, 'system');
+    await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a'], commit_hash: 'abc123', push: true, tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  }
+  const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee, mode }, 'v');
+  return { svc, dir, t, contract };
+}
+
+describe('AgentRunner checklist contract injection', () => {
+  it('D v1：上下文含 tasksPath/taskRefs/逐项验证纪律；>20 refs 不经 slim 截断', async () => {
+    const refs = Array.from({ length: 25 }, (_, i) => `task-${String(i + 1).padStart(3, '0')}`);
+    const { svc, dir, t, contract } = await setupChecklistChain('d', 'execute', { v1: true, refs });
+    try {
+      const captured: string[] = [];
+      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+      const text = captured.join('\n');
+      expect(text).toContain('## OpenSpec checklist contract');
+      expect(text).toContain(contract.tasksPath);
+      expect(text).toContain('逐项实施');
+      for (const ref of refs) expect(text, 'ref 必须逐条出现（>20 不得截断）').toContain(ref);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('DT 与 W3 注入同一合同（来源=链内 P handoff）；W2 不注入', async () => {
+    for (const [assignee, mode, expectSection] of [['dt', 'review-impl', true], ['w', 'kb', true]] as const) {
+      const { svc, dir, t, contract } = await setupChecklistChain(assignee, mode, { v1: true });
+      try {
+        const captured: string[] = [];
+        const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+        await runner.runTask(t.id);
+        const text = captured.join('\n');
+        expect(text.includes('## OpenSpec checklist contract')).toBe(expectSection);
+        if (expectSection) {
+          expect(text).toContain(contract.artifactsPath);
+          expect(text).toContain('不得代勾');
+        }
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+    // W2：链上无终态 D → w:kb 不注入合同
+    const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-w2-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', checklistContractVersion: 1 }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/main/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/main/openspec/changes/a', tasksPath: '/ws/main/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
+      const captured: string[] = [];
+      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: w2.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(w2.id);
+      expect(captured.join('\n')).not.toContain('## OpenSpec checklist contract');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('legacy 链：注入兼容提示但不伪造 refs；P/PT 不注入', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: false });
+    try {
+      const captured: string[] = [];
+      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+      const text = captured.join('\n');
+      expect(text).toContain('legacy 链');
+      expect(text).not.toContain('taskRefs(');
+      expect(text).not.toContain('/ws/main/openspec/changes/add-tab/tasks.md');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

@@ -64,6 +64,11 @@
       exit (a number, never exit_code) and runner is fixed to 'vitest' (same runner the
       D-side gate actually runs).
       6. Never call kanban_create; only complete/block/comment your own bound task.
+      7. OpenSpec checklist verification (v1 chains): READ-ONLY cross-check of D's feature
+      worktree tasks.md copy — verify checked state and per-item task/implementation/test
+      consistency (every checked item must have matching implementation + verification
+      evidence); treat any checkbox contradicting facts as a review issue (critical/high
+      follow the evidence protocol); READ-ONLY — never check boxes on anyone's behalf.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

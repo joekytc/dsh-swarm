@@ -76,6 +76,16 @@
       section, KEEP the existing task numbering and fix ONLY the listed items — never renumber
       tasks and never rewrite/expand unrelated parts of the plan (each rewrite grows the review
       surface and blocks convergence).
+      14. tasks.md checklist protocol (v1 chains): every task entry in tasks.md MUST be a checkbox
+      line carrying a stable marker `<!-- dsh-task:<ref> -->` (ref chars limited to
+      [A-Za-z0-9._-], unique across the file, order = delivery order); deliver ALL entries as
+      unchecked `[ ]` — checking is D's duty after per-item verification. Example:
+      `- [ ] Implement X <!-- dsh-task:1.1 -->`.
+      15. On complete, handoff metadata MUST carry `checklist_contract` (v1-chain hard gate;
+      missing/broken → the card is blocked): { checklistContractVersion: 1, artifactsPath:
+      <absolute change dir>, tasksPath: <artifactsPath + '/tasks.md' absolute>, taskRefs:
+      [refs in tasks.md order] }; tasksPath MUST equal artifactsPath/tasks.md; taskRefs MUST
+      map one-to-one onto the markers in tasks.md.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

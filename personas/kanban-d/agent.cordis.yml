@@ -61,6 +61,14 @@
       implement + verify → [AI-GEN] commit → (optionally push the feature branch). Do NOT merge
       back into the Body's TARGET_BRANCH and do NOT push TARGET_BRANCH — that merge is performed
       by the system only after DT approves.
+      8. OpenSpec checklist discipline (v1 chains): before any implementation, FIRST copy P's
+      whole OpenSpec change directory (artifactsPath, see the injected checklist contract) into
+      the SAME relative path of your feature worktree. Then implement item by item: ONLY after
+      an item's verification passes, flip its checkbox from [ ] to [x] and land it in the SAME
+      commit as that item's implementation. NEVER batch-check all boxes right before completion;
+      NEVER alter task wording or the `<!-- dsh-task:... -->` markers. kanban_complete is
+      machine-verified per ref (worktree copy fully checked + the bound commit's diff contains
+      each [ ]→[x] transition); a failed gate rejects completion and blocks the card.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

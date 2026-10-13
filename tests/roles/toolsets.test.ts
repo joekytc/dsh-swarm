@@ -1,4 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard } from '../../src/roles/toolsets.js';
 
 async function registeredFor(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt') {
@@ -966,5 +968,42 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
     const ctx = { get: () => undefined };
     const configProvider = { mode: 'remote', getEffective: () => ({}) };
     expect(() => registerStandaloneReviewerTools(ctx as never, configProvider as never)).not.toThrow();
+  });
+});
+
+// OpenSpec checklist 角色协议守卫：规范源 persona-*.md 与 runtime kanban-*/agent.cordis.yml 必须同步携带
+// checklist 职责关键词；D 指令禁止出现无「禁止」前缀的一次性全勾选指令（防角色协议把闸当摆设）。
+describe('checklist persona protocol guards (persona 规范源 + runtime yml 同步)', () => {
+  const readPersona = (role: string) => readFileSync(join(REPO_ROOT, 'personas', `persona-${role}.md`), 'utf8');
+  const readRuntime = (role: string) => {
+    const rows = loadComposition(`kanban-${role}`);
+    return rows.map((r) => JSON.stringify(r)).join('\n');
+  };
+
+  it('P：规范源与 runtime 均含 checklist_contract 合同交付职责', () => {
+    expect(readPersona('p')).toContain('checklist_contract');
+    expect(readPersona('p')).toContain('dsh-task:');
+    expect(readRuntime('p')).toContain('checklist_contract');
+  });
+
+  it('D：验证后才勾选；不得出现无禁止前缀的一次性全勾选指令', () => {
+    const persona = readPersona('d');
+    expect(persona).toContain('验证通过后才');
+    expect(persona).not.toMatch(/(?<!禁止)完成前一次性全勾选/);
+    const runtime = readRuntime('d');
+    expect(runtime).toContain('NEVER batch-check');
+    expect(runtime).not.toMatch(/(?<!NEVER )batch-check all boxes/);
+  });
+
+  it('DT：任务/实现/测试一致性核对；只读不得代勾', () => {
+    expect(readPersona('dt')).toContain('任务/实现/测试一致性');
+    expect(readPersona('dt')).toContain('不得代勾');
+    expect(readRuntime('dt')).toContain('task/implementation/test');
+  });
+
+  it('W：只读不得代勾；report.tasks 如实映射真实勾选态', () => {
+    expect(readPersona('w')).toContain('只读不得代勾');
+    expect(readRuntime('w')).toContain('never check boxes');
+    expect(readRuntime('w')).toContain('ref, text, done');
   });
 });

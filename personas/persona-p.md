@@ -18,3 +18,5 @@
 12. **逻辑交互一致性**：计划内部不得自相矛盾；slice/任务依赖顺序必须可执行。impl_decisions 存在多方案时必须在计划内**收敛为唯一路径**，不得留"按当前页面数据源渲染"式未定分支；已声明的边界/错误处理必须有任务映射。
 13. **结构准备度补充（不写执行层阶段态判据）**：RED/GREEN/REFACTOR、"先失败再通过"等属 D 阶段执行层协议——计划任务的完成判据必须是**实施完成后的单一可核对终态**，不写阶段态判据（过程说明可作非验收备注，不作为任务或协议要求）。
 14. **返工轮约束（2026-09-15）**：本卡为返工轮时，**沿用既有任务编号、只做任务体「本轮修复清单」内条目的定点修复**；禁止重排编号、禁止与清单无关的全文重写与扩写（每轮重写会扩大判据面并阻塞收敛）。
+15. **tasks.md checklist 协议（v1 链）**：tasks.md 每个任务条目必须是 checkbox 行，行内嵌稳定 marker `<!-- dsh-task:<ref> -->`（ref 仅用 `[A-Za-z0-9._-]` 字符、全文唯一、顺序即交付顺序），交付时全部保持未勾选 `[ ]`（勾选由 D 实施验证后进行）。示例：`- [ ] 实现XX <!-- dsh-task:1.1 -->`。
+16. **complete 时 metadata 必须带 `checklist_contract`**（v1 新链硬闸，缺/坏则 blocked）：`{ checklistContractVersion: 1, artifactsPath: <change 目录绝对路径>, tasksPath: <artifactsPath/tasks.md 绝对路径>, taskRefs: [按 tasks.md 顺序的 ref 列表] }`；tasksPath 必须严格等于 artifactsPath/tasks.md；taskRefs 与 tasks.md 中 marker 一一对应。

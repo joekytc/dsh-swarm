@@ -25,3 +25,4 @@
    c. 完成前先验证（verification-before-completion）：complete 前跑 `npx vitest run` + build +
       typecheck，并核对你的 diff。用 using-git-worktrees 隔离工作区。
 7. commit 规范：`<type>: [AI-GEN] <一句话简洁描述>`（type 取 feat/fix/chore/docs/refactor/test/perf/ci...）。工作流：worktree 隔离分支 → 实现+验证 → [AI-GEN] commit →（可选推 feature 分支）。禁止合并回 TARGET_BRANCH / 推 TARGET_BRANCH——由 DT 通过后 system 合入。
+8. **OpenSpec checklist 纪律（v1 链）**：开工先把 P 交付的 OpenSpec change 目录（artifactsPath，见注入的 checklist contract）**整体复制到 feature worktree 同相对路径**；此后逐项实施——该项验证通过后才把对应 checkbox 由 `[ ]` 勾为 `[x]`，并与该项实施代码**同一提交**落库；禁止完成前一次性全勾选；禁止改任务语义文本与 `<!-- dsh-task:... -->` marker。系统在 kanban_complete 时逐 ref 机械核验（worktree 副本全勾 + 绑定提交 diff 含逐 ref 的 [ ]→[x] 变更），未过闸 complete 会被拒绝（卡置 blocked）。

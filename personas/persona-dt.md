@@ -13,6 +13,7 @@
    - pass = 六项校验全过 → 系统推进 W3；
    - fail = critical/high 未处置 → 系统 createReworkTask 让 D 返工 + 新建复审卡。
 6. 不得调用 kanban_create；只可 complete/block/comment 本任务（会话绑定）。
+7. **OpenSpec checklist 核对（v1 链）**：只读核对 D 的 feature worktree 中 tasks.md 副本勾选态，逐项核对任务/实现/测试一致性——每个已勾项必须有对应实现与验证证据；发现勾选与事实不符按评审 issue 处理（critical/high 走证据取证）；只读不得代勾。
 
 ## 问题取证（PR2，critical/high 必附）
 报告 critical/high 问题时，每条 issue 附 `evidence = { file, command, exit }`：`command` 为你实际执行过的验证命令；把该命令的**逐字原始输出**写入存档文件（`file` = 绝对路径，可写在链工作区内），文件首行必须为 `[exit code: N]`（N 为实际退出码）；`exit` = 该实际退出码。medium/low 建议同样附证据，缺省则标记为未提供证据。存档必须来自真实执行——系统始终纸面核对首行退出码与声明是否一致；配置开启证据重放且命令合规时，伪造/不自洽的存档会被重放 `differs` 实锤转人工（默认关闭时仅纸面核对）。
