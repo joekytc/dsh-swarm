@@ -59,7 +59,7 @@ export interface ReviewEvidence {
         kbUrl: string;
     };
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/aborted' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/title-updated' | 'chain/im-delivery-failed' | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'task/created' | 'task/claimed' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/aborted' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/title-updated' | 'chain/im-delivery-failed' | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'task/created' | 'task/claimed' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -68,6 +68,17 @@ export interface SpecCardSections {
     testing: string;
     out_of_scope: string;
 }
+/** OpenSpec checklist 生命周期闸裁决（checklistLifecycleHook，独立于 gateHook 单槽）：
+ *  ok=false → task/blocked + 拒绝 complete；legacy → 兼容放行（链级 warning 去重留痕）；null=阶段不适用。 */
+export type ChecklistLifecycleVerdict = {
+    ok: true;
+} | {
+    ok: false;
+    reason: string;
+} | {
+    legacy: true;
+    warning: string;
+} | null;
 export interface SpecCardAttachment {
     name: string;
     kind: 'file-prefetch' | 'external' | 'kb' | 'other';
@@ -82,6 +93,7 @@ export interface Chain {
     ownerSessionId: string;
     /** 发起 /plan: 的主 agent 会话工作目录（角色会话统一创建于此，便于管理 profile 会话）。null=未捕获（GUI 建链），回退 kanban 存储。 */
     workspaceDir: string | null;
+    checklistContractVersion?: 1 | null;
     createdAt: number;
 }
 export interface SpecCard {

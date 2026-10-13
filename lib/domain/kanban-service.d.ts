@@ -1,6 +1,6 @@
 import type { EventStore } from './event-store.js';
 import { type Actor } from './permissions.js';
-import type { AuditEvidence, BoardState, Chain, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
+import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 export type KanbanListener = (event: KanbanEvent) => void;
 /** 首句：trim 后按首个换行或「。？！ 」截断；超长兜底 40 字（需求标题规范化）。 */
 export declare function firstSentence(text: string): string;
@@ -40,6 +40,7 @@ export declare class KanbanService {
     private onTaskCompletedHook;
     private gateHook;
     private evidenceCheckHook;
+    private checklistLifecycleHook;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined);
     private emit;
     /** 注入链完成核对钩子（由调度层设置；仅一个消费者）。 */
@@ -50,6 +51,8 @@ export declare class KanbanService {
     setGateHook(hook: ((task: Task, handoff: Handoff) => Promise<GateHookVerdict>) | null): void;
     /** 注入评审证据核验钩子（PR2；null=关闭，行为与旧版一致）。 */
     setEvidenceCheckHook(hook: ((task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>) | null): void;
+    /** 注入 OpenSpec checklist 生命周期闸钩子（独立单槽；null=关闭，行为与旧版一致）。 */
+    setChecklistLifecycleHook(hook: ((task: Task, handoff: Handoff, state: BoardState) => Promise<ChecklistLifecycleVerdict>) | null): void;
     /** 订阅持久化后的看板事件；返回解除订阅函数。listener 异常不影响已落盘状态。 */
     subscribe(listener: KanbanListener): () => void;
     /** 返回 seq >= 入参 的事件（与 EventStore.readSince 同为 inclusive 语义）。 */
@@ -61,6 +64,7 @@ export declare class KanbanService {
         title: string;
         ownerSessionId: string;
         workspaceDir?: string | null;
+        checklistContractVersion?: 1;
     }, actor: Actor): Promise<Chain>;
     createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard>;
     editSpecCard(cardId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard>;
