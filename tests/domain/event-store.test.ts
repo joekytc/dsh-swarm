@@ -85,13 +85,16 @@ describe('FileEventStore', () => {
     expect(copies).toHaveLength(1);
   });
 
-  it('concurrent appends from two store instances yield unique seq (P1-8)', async () => {
+  it('serial appends across store instances yield unique seq (P1-8: single-process)', async () => {
+    // 本用例覆盖单进程内多 store 实例串行追加；真多进程并发不在保证范围
+    // （见 event-store.ts append 注释：多进程并发追加同一事件日志可能撞号）。
+    // 注意：append 函数体无 await，Promise.all 不会产生真正并发，此处实际为串行执行。
     const s1 = new FileEventStore(dir);
-    const s2 = new FileEventStore(dir); // 模拟多进程/多实例同写同一事件日志
+    const s2 = new FileEventStore(dir);
     const results = await Promise.all([
       s1.append(ev(0)), s2.append(ev(0)), s1.append(ev(0)), s2.append(ev(0)),
     ]);
     const seqs = results.map((e) => e.seq);
-    expect(new Set(seqs).size).toBe(4); // seq 全部唯一（无内存缓存冲突）
+    expect(new Set(seqs).size).toBe(4); // 串行追加下 seq 全部唯一（无内存缓存冲突）
   });
 });

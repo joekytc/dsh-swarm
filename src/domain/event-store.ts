@@ -25,7 +25,9 @@ export class FileEventStore implements EventStore {
   }
 
   async append(ev: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> {
-    // seq 每次从文件尾行重读分配（跨进程安全，多 dsh 实例并发追加时 seq 唯一）；
+    // seq 每次从文件尾行重读分配：单实例串行追加安全；多进程并发追加同一事件日志不保证
+    // seq 唯一（两个独立 OS 进程可能读到同一尾行而撞号）——部署约束为单实例单事件日志
+    // （见 AGENTS.md：禁止开第二个实例）。
     // appendFileSync 单行 JSONL 追加在 POSIX 上原子（行 < 4KB，无锁无残留）。
     const all = this.readAllSync();
     const seq = all.length > 0 ? all[all.length - 1]!.seq + 1 : 0;
