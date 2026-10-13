@@ -711,3 +711,42 @@ describe('noteImDeliveryFailed (IM 投递失败留痕)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+
+describe('SpecCard targetBranch（diff 基准真源）', () => {
+  const SECTIONS = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
+  it('创建带 target_branch → 落库真源字段；specCardBranchOf 同步可读', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', 'release/1.0');
+      expect(card.targetBranch).toBe('release/1.0');
+      const state = await svc.snapshot();
+      expect(state.specCards.get(card.id)!.targetBranch).toBe('release/1.0');
+      // 同步读取（gate hook 路径）：链 → 规格卡 → targetBranch
+      expect(svc.specCardBranchOf(chain.id)).toBe('release/1.0');
+      expect(svc.specCardBranchOf('ch_none')).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('创建不带 target_branch（缺省/空串）→ 落 null（存量兼容）', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const legacy = await svc.createSpecCard(chain.id, SECTIONS, 'human');
+      expect(legacy.targetBranch).toBeNull();
+      expect(svc.specCardBranchOf(chain.id)).toBeNull();
+      const empty = await svc.createSpecCard(chain.id, SECTIONS, 'human', '  ');
+      expect(empty.targetBranch).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('非法 targetBranch（旗标注入/非白名单字符）→ 拒绝建卡', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', '--upload-pack=/x')).rejects.toThrow(/invalid targetBranch/);
+      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', 'main; rm -rf /')).rejects.toThrow(/invalid targetBranch/);
+      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', 42 as unknown as string)).rejects.toThrow(/must be a string/);
+      // 拒绝后链上无规格卡事件残留
+      expect((await svc.snapshot()).events.filter((e) => e.kind === 'spec-card/created')).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

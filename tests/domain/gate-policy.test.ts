@@ -24,8 +24,9 @@ describe('classifySkippedDeclaration（④ 互证）', () => {
 });
 
 describe('classifyTestFilesDeclaration（对称核验）', () => {
-  it('diff 不可得 → proceed（保守）', () => {
-    expect(classifyTestFilesDeclaration(null)).toEqual({ action: 'proceed' });
+  it('diff 不可得 → allow-alarm（不再静默 proceed）', () => {
+    expect(classifyTestFilesDeclaration(null))
+      .toEqual({ action: 'allow-alarm', reason: expect.stringContaining('diff 基准不可得') });
   });
   it('diff 含测试变更 → proceed', () => {
     expect(classifyTestFilesDeclaration(['tests/a.test.ts'])).toEqual({ action: 'proceed' });
@@ -42,6 +43,20 @@ describe('resolveDiffBase（body TARGET_BRANCH 解析）', () => {
   });
   it('缺失 → null', () => {
     expect(resolveDiffBase('no marker')).toBeNull();
+  });
+  it('upstreamBranch（规格卡字段）优先于 body 文本', () => {
+    expect(resolveDiffBase('TARGET_BRANCH=bodyb', 'specb')).toBe('specb');
+    expect(resolveDiffBase('no marker', 'specb')).toBe('specb');
+  });
+  it('upstreamBranch 缺失/null → 回落 body 解析（存量兼容）', () => {
+    expect(resolveDiffBase('TARGET_BRANCH=main', null)).toBe('main');
+    expect(resolveDiffBase('TARGET_BRANCH=main')).toBe('main');
+    expect(resolveDiffBase('no marker', null)).toBeNull();
+  });
+  it('upstreamBranch 白名单拒坏值（旗标注入）→ 忽略并回落 body', () => {
+    expect(resolveDiffBase('TARGET_BRANCH=main', '--upload-pack=/x')).toBe('main');
+    expect(resolveDiffBase('no marker', '-oProxyCommand=x')).toBeNull();
+    expect(resolveDiffBase('no marker', 'bad branch')).toBeNull();
   });
 });
 
@@ -81,9 +96,9 @@ describe('deriveGatePlan', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/a.test.ts'] } } }, diffFiles: ['src/a.ts', 'tests/a.test.ts'] });
     expect(r).toEqual({ kind: 'run', commands: [{ command: 'npx --no-install vitest run tests/a.test.ts', cwd: '/wt/x', source: 'tdd' }] });
   });
-  it('diff 不可得 + 合法声明 → run（不拦）', () => {
+  it('diff 不可得 + 合法声明 → alarm-skip（留痕放行，不再静默 run）', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/a.test.ts'] } } }, diffFiles: null });
-    expect(r.kind).toBe('run');
+    expect(r.kind).toBe('alarm-skip');
   });
   it('shell 元字符注入 → bounce（既有防线回归）', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['a;git push'] } } }, diffFiles: ['tests/a.test.ts'] });

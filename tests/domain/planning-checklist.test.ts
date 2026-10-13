@@ -92,6 +92,21 @@ describe('planning-checklist schema', () => {
     expect(validatePlanningChecklist({ ...base, requirementName: '为 autoNote 增加专注功能' })).toEqual([]);
     expect(validatePlanningChecklist({ ...base, requirementName: '  ' }).join('; ')).toContain('requirementName');
   });
+  it('targetBranch（可选）：合法分支/空串/缺省 → 合法；旗标注入/非法字符 → 报错', () => {
+    expect(validatePlanningChecklist({ ...base, targetBranch: 'release/1.0' })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, targetBranch: '' })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, targetBranch: null })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, targetBranch: undefined })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, targetBranch: '--upload-pack=/x' }).join('; ')).toContain('targetBranch');
+    expect(validatePlanningChecklist({ ...base, targetBranch: 'main; rm -rf /' }).join('; ')).toContain('targetBranch');
+  });
+  it('targetBranch 机读段无损往返：formatChecklistBody → extractChecklistJson 保留真源字段', () => {
+    // requirementName 必带：机读段 requirementName 为 null 时 validate 拒收（既有语义）→ extract null
+    const restored = extractChecklistJson(formatChecklistBody({ ...base, requirementName: '登录优化', targetBranch: 'release/1.0' } as PlanningChecklist));
+    expect(restored?.targetBranch).toBe('release/1.0');
+    const restoredNoBranch = extractChecklistJson(formatChecklistBody({ ...base, requirementName: '登录优化' } as PlanningChecklist));
+    expect(restoredNoBranch?.targetBranch ?? null).toBeNull();
+  });
 });
 
 describe('validatePlanningChecklist 三道硬闸', () => {
@@ -196,7 +211,7 @@ describe('extractChecklistJson（机读无损恢复，2026-09-21 恢复流程矫
     const body = formatChecklistBody(richBase);
     const restored = extractChecklistJson(body);
     expect(restored).not.toBeNull();
-    expect(restored).toEqual({ ...richBase, risks: [], placeholders: [], greenfield: false });
+    expect(restored).toEqual({ ...richBase, risks: [], placeholders: [], greenfield: false, targetBranch: null });
   });
   it('legacy 页（无机读段）→ null（回退 LLM 重建流程）', () => {
     expect(extractChecklistJson('# 【需求】X\n## Spec\n正文（旧版无机读段）')).toBeNull();

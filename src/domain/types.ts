@@ -116,6 +116,9 @@ export interface SpecCard {
   status: SpecCardStatus;
   sections: SpecCardSections;
   attachments: SpecCardAttachment[];
+  /** diff 反证基准与合入目标分支的真源（上游对下游负责）：P 产出、human approve 时确认。
+   *  null=旧卡/未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 文本解析——存量链兼容）。 */
+  targetBranch: string | null;
   rawDialogueRef: string | null;
   approvedAt: number | null;
   approvedBy: string | null;

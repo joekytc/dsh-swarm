@@ -43,6 +43,28 @@ describe('resolveMergeInput', () => {
       expect(resolveMergeInput(d, stateWith(d, { branch: 'feat/a' }, []), '/fallback')).toBeNull();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  // targetBranch 优先级：链规格卡 targetBranch（真源）> D 卡 body TARGET_BRANCH 文本
+  function stateWithSpecCard(d: Task, card: { targetBranch: string | null } | null, metadata: Record<string, unknown>): BoardState {
+    const chains = new Map([['ch_1', { id: 'ch_1', title: 'c', status: 'executing' as const, rootTaskId: null, specCardId: card ? 'sc_1' : null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
+    const specCards = card ? new Map([['sc_1', { id: 'sc_1', chainId: 'ch_1', status: 'approved' as const, sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, attachments: [], targetBranch: card.targetBranch, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human' }]]) : new Map();
+    return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), events: [] };
+  }
+  it('prefers spec card targetBranch field over body text', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mg4-'));
+    try {
+      const d = dTask('TARGET_REPO=' + dir + '\nTARGET_BRANCH=bodymain');
+      const input = resolveMergeInput(d, stateWithSpecCard(d, { targetBranch: 'specmain' }, { branch: 'feat/a' }), '/fallback');
+      expect(input?.targetBranch).toBe('specmain');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('falls back to body text when spec card field absent/null', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mg5-'));
+    try {
+      const d = dTask('TARGET_REPO=' + dir + '\nTARGET_BRANCH=main');
+      expect(resolveMergeInput(d, stateWithSpecCard(d, { targetBranch: null }, { branch: 'feat/a' }), '/fallback')?.targetBranch).toBe('main');
+      expect(resolveMergeInput(d, stateWithSpecCard(d, null, { branch: 'feat/a' }), '/fallback')?.targetBranch).toBe('main');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });
 
 describe('isAlreadyMerged', () => {
@@ -169,5 +191,50 @@ describe('greenfield 首合入基线', () => {
       rmSync(repoDir, { recursive: true, force: true });
       rmSync(originDir, { recursive: true, force: true });
     }
+  });
+});
+
+// merge-done downgraded 因果标记：最近 DT review/passed 为收敛闸降级（payload.evidence.downgraded 留痕）
+// → merge-done 末尾追加标记，审计可辨「因降级而合入」；真 pass 不带标记。
+describe('runMergeGate downgraded 因果标记', () => {
+  function dtTask(): Task {
+    return { id: 't_dt', chainId: 'ch_1', title: 'dt', body: '', assignee: 'dt', status: 'done', mode: 'review-impl', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_dt', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' };
+  }
+  function stateWithDt(d: Task, downgraded: boolean): BoardState {
+    const st = stateWith(d, { branch: 'f' }, [
+      { taskId: 't_dt', kind: 'review/passed', payload: { reviewTaskId: 't_dt', evidence: downgraded ? { verdict: 'pass', issues: [], downgraded: { from: 'fail', reason: '旧账清零（收敛闸）' } } : { verdict: 'pass', issues: [] } } },
+    ]);
+    (st.tasks as Map<string, Task>).set('t_dt', dtTask());
+    return st;
+  }
+  const mergeGit: GitRun = (a) => { if (a[0] === 'merge-base') throw new Error('exit 1'); if (a[0] === 'rev-parse') return 'abc123'; return ''; };
+
+  it('DT pass 为收敛闸降级 → merge-done 末尾带 downgraded 标记', async () => {
+    const d = dTask('');
+    const comments: string[] = [];
+    const kanban = { comment: async (_t: string, b: string) => { comments.push(b); } } as unknown as KanbanService;
+    const r = await runMergeGate(kanban, stateWithDt(d, true), d, { repoDir: '/r', targetBranch: 'main', featureBranch: 'f', greenfield: false }, mergeGit);
+    expect(r).toBe('merged');
+    expect(comments[0]).toContain(MERGE_DONE_PREFIX);
+    expect(comments[0]).toContain('（verdict=downgraded pass，收敛闸降级通过后合入）');
+  });
+  it('DT pass 非降级 → merge-done 不带标记', async () => {
+    const d = dTask('');
+    const comments: string[] = [];
+    const kanban = { comment: async (_t: string, b: string) => { comments.push(b); } } as unknown as KanbanService;
+    const r = await runMergeGate(kanban, stateWithDt(d, false), d, { repoDir: '/r', targetBranch: 'main', featureBranch: 'f', greenfield: false }, mergeGit);
+    expect(r).toBe('merged');
+    expect(comments[0]).not.toContain('downgraded');
+  });
+  it('链外/PT 的 review/passed 不影响判定（按链 + dt/review-impl 过滤）', async () => {
+    const d = dTask('');
+    // 事件指向其他链的任务（tasks 表无此 id）→ 视为无 DT pass → 无标记
+    const st = stateWith(d, { branch: 'f' }, [
+      { taskId: 't_other', kind: 'review/passed', payload: { reviewTaskId: 't_other', evidence: { verdict: 'pass', issues: [], downgraded: { from: 'fail', reason: 'x' } } } },
+    ]);
+    const comments: string[] = [];
+    const kanban = { comment: async (_t: string, b: string) => { comments.push(b); } } as unknown as KanbanService;
+    await runMergeGate(kanban, st, d, { repoDir: '/r', targetBranch: 'main', featureBranch: 'f', greenfield: false }, mergeGit);
+    expect(comments[0]).not.toContain('downgraded');
   });
 });

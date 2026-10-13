@@ -1236,6 +1236,13 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('禁止合并回 TARGET_BRANCH');
     expect(d).not.toContain('合并回 TARGET_BRANCH 再 push');
   });
+  it('D 指令 TARGET_BRANCH 逐字回显规格卡 target_branch 字段（无字段才来自用户声明）', () => {
+    const d = PHASE_INSTRUCTIONS['d']!;
+    expect(d).toContain('逐字回显');
+    expect(d).toContain('target_branch');
+    expect(d).toContain('禁止改写/猜测');
+    expect(d).not.toContain('来自规格卡/用户声明'); // 旧措辞已废弃（优先级不再含糊）
+  });
   it('P1: PHASE_INSTRUCTIONS.d 含 TDD/vitest 硬要求', () => {
     const d = PHASE_INSTRUCTIONS['d']!;
     expect(d).toContain('TDD');

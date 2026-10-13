@@ -30,7 +30,12 @@ export function resolveMergeInput(dTask: Task, state: BoardState, fallbackRepo: 
   // allowFallback=false：合入仓库必须是显式声明的 TARGET_REPO/规格卡 ref，绝不回退到 kanban 存储等目录。
   const repoDir = resolveTargetRepoDir(dTask, state, fallbackRepo, false);
   if (!repoDir || !existsSync(resolve(repoDir))) return null;
-  const targetBranch = dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1];
+  // targetBranch 优先级（与 gate-policy resolveDiffBase 同一语义）：规格卡 targetBranch 字段（上游真源）
+  // > D 卡 body TARGET_BRANCH 文本。规格卡未声明（旧链/存量事件）→ 回落 body regex，行为不变。
+  const chain = state.chains.get(dTask.chainId);
+  const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  const upstream = typeof card?.targetBranch === 'string' && card.targetBranch.trim() ? card.targetBranch.trim() : null;
+  const targetBranch = upstream ?? dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1] ?? null;
   const featureBranch = String(state.handoffs.get(dTask.id)?.metadata?.['branch'] ?? '').trim();
   if (!targetBranch || !featureBranch) return null;
   const greenfield = /GREENFIELD\s*=\s*1/.test(dTask.body ?? '');
@@ -54,6 +59,18 @@ export function isAlreadyMerged(
   try { git(['merge-base', '--is-ancestor', featureBranch, targetBranch], repoDir); return true; } catch { return false; }
 }
 
+/** 该链最近 DT review/passed 是否收敛闸降级（payload.evidence.downgraded 留痕，v-orchestrator 同读法）。
+ * 用于 merge-done 留痕补因果标记：让「因降级而合入」在审计里机器可辨。 */
+function lastDtPassDowngraded(state: BoardState, chainId: string): boolean {
+  const passed = [...state.events]
+    .filter((e) => e.kind === 'review/passed')
+    .map((e) => ({ e, rt: state.tasks.get(String(e.payload['reviewTaskId'] ?? '')) }))
+    .filter(({ rt }) => !!rt && rt.chainId === chainId && rt.assignee === 'dt' && rt.mode === 'review-impl')
+    .at(-1);
+  const ev = passed?.e.payload['evidence'] as { downgraded?: unknown } | undefined;
+  return !!ev?.downgraded;
+}
+
 /**
  * 执行合入（DT 通过后由 system 调用）：checkout target → merge --no-ff feature → push。
  * 返回 'merged' | 'failed' | 'skipped'。失败不抛：记录 [merge-failed] 评论，链仍可收尾
@@ -68,6 +85,8 @@ export async function runMergeGate(
 ): Promise<'merged' | 'failed' | 'skipped'> {
   const { repoDir, targetBranch, featureBranch } = input;
   if (isAlreadyMerged(state, dTask.id, repoDir, targetBranch, featureBranch, git)) return 'skipped';
+  // 降级因果标记：最近 DT pass 为收敛闸降级 → merge-done 末尾追加标记（审计可辨「因降级而合入」）
+  const downgradedSuffix = lastDtPassDowngraded(state, dTask.chainId) ? '（verdict=downgraded pass，收敛闸降级通过后合入）' : '';
   if (input.greenfield) {
     // 首合入建基线：target 分支不存在（rev-parse --verify 非零）→ 以 feature HEAD 建基线分支
     let targetExists = true;
@@ -79,7 +98,7 @@ export async function runMergeGate(
         git(['branch', targetBranch, featureBranch], repoDir);
         git(['push', '-u', 'origin', targetBranch], repoDir);
         const hash = git(['rev-parse', featureBranch], repoDir);
-        await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} greenfield baseline ${targetBranch} ← ${featureBranch} hash=${hash}`, 'system');
+        await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} greenfield baseline ${targetBranch} ← ${featureBranch} hash=${hash}${downgradedSuffix}`, 'system');
         return 'merged';
       } catch (err) {
         await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} greenfield baseline ${featureBranch} → ${targetBranch} failed: ${String(err)}`, 'system');
@@ -93,7 +112,7 @@ export async function runMergeGate(
     git(['merge', '--no-ff', featureBranch, '-m', `[AI-GEN] merge ${featureBranch} into ${targetBranch} after DT pass`], repoDir);
     git(['push'], repoDir);
     const hash = git(['rev-parse', 'HEAD'], repoDir);
-    await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} merged ${featureBranch} → ${targetBranch} hash=${hash}`, 'system');
+    await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} merged ${featureBranch} → ${targetBranch} hash=${hash}${downgradedSuffix}`, 'system');
     return 'merged';
   } catch (err) {
     await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} merge ${featureBranch} → ${targetBranch} failed: ${String(err)}`, 'system');

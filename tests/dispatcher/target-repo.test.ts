@@ -31,6 +31,7 @@ describe('resolveTargetRepoDir (R20 D execute cwd)', () => {
         id: 'sc_1', chainId: 'ch_1', status: 'approved',
         sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
         attachments: [{ name: 'repo facts', kind: 'file-prefetch', ref: dir }],
+        targetBranch: null,
         rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       };
       // body 无 TARGET_REPO 标记 → 用规格卡附件 ref
@@ -46,6 +47,7 @@ describe('resolveTargetRepoDir (R20 D execute cwd)', () => {
         id: 'sc_1', chainId: 'ch_1', status: 'approved',
         sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
         attachments: [{ name: 'file-prefetch', kind: 'file-prefetch', ref: '/nonexistent/repo' }],
+        targetBranch: null,
         rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       };
       const got = resolveTargetRepoDir(task('TARGET_REPO=/also/nonexistent'), stateWithCard(card), dir);

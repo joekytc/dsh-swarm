@@ -190,6 +190,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               },
             },
             greenfield: { type: 'boolean', description: 'Optional; true=greenfield (target dir has no .git), D-phase pre-req to git init; false/absent=existing repo' },
+            targetBranch: { type: 'string', description: 'Optional; target branch = source of truth for the diff gate base and the merge target (upstream owns downstream). Whitelist [A-Za-z0-9._/-], no leading dash; empty/absent = not declared (gates fall back to the D-card body TARGET_BRANCH text).' },
           },
         },
         restoreRef: { type: 'string', description: 'Optional KB page path to overwrite in place (recovery path); omit for new save' },

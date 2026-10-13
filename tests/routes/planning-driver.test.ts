@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import type { SpecCard } from '../../src/domain/types.js';
 
 const FULL_SECTIONS = { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: ['d'], testing: 't', out_of_scope: 'o' };
-const card: SpecCard = { id: 'sc_1', chainId: 'ch_1', status: 'draft', sections: FULL_SECTIONS, attachments: [], rawDialogueRef: null, approvedAt: null, approvedBy: null };
+const card: SpecCard = { id: 'sc_1', chainId: 'ch_1', status: 'draft', sections: FULL_SECTIONS, attachments: [], targetBranch: null, rawDialogueRef: null, approvedAt: null, approvedBy: null };
 
 async function fresh() {
   const dir = mkdtempSync(join(tmpdir(), 'plan-drv-'));

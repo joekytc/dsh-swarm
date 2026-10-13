@@ -15,7 +15,7 @@ const chain: Chain = { id: 'ch_1', title: '用户登录重构', status: 'executi
 const specCard: SpecCard = {
   id: 'sc_1', chainId: chain.id, status: 'approved',
   sections: { problem: 'Problem text', solution: 'Solution text', user_stories: ['Story'], impl_decisions: ['Decision'], testing: 'Testing text', out_of_scope: 'Out text' },
-  attachments: [], rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+  attachments: [], targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
 };
 
 function renderDetail(over: Partial<Parameters<typeof TaskDrawer>[0]> = {}) {

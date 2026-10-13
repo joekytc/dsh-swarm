@@ -34,15 +34,26 @@ export class KanbanProvider extends Service {
     this.service = new KanbanService(new FileEventStore(dir), () => configProvider.getEffective().wikiVault?.baseUrl);
     // P1 实测闸装配（组合根）：complete 前派生 GateOutcome → 分支核对 → 实测执行/打回/警报。
     // hook 绝不 throw：意外异常记日志并返回 null（基建故障静默，既有决议）。
-    // diff 实况：base=D 卡 body 的 TARGET_BRANCH（gate-policy resolveDiffBase）；git 失败或无 base → null（派生层保守放行）。
+    // diff 实况：base=规格卡 targetBranch（真源优先）/ D 卡 body 的 TARGET_BRANCH 文本（存量回落）
+    //（gate-policy resolveDiffBase；无 base/其他 git 失败 → null → 派生层 alarm-skip 留痕放行；
+    // 声明的基准分支在仓库中不存在（bad revision）→ 声明方硬错误，直接 bounce 打回修正）。
     this.service.setGateHook(async (task, handoff): Promise<GateHookVerdict> => {
       try {
         // 热读取（同 wikiVault.baseUrl 先例，getEffective）：配置面板改 gates 后无需重建即生效。
         const cfg = configProvider.getEffective().gates ?? { enabled: true, timeoutMs: 600000, forbidden: ['rm -rf /', 'git push'] };
         const metadata = (handoff.metadata ?? {}) as Record<string, unknown>;
         const wt = typeof metadata['worktree_dir'] === 'string' ? metadata['worktree_dir'] : '';
-        const base = resolveDiffBase(task.body ?? '');
-        const diffFiles = wt.trim() && base ? await gitDiffNames(wt, base) : null;
+        // 同步直读链规格卡 targetBranch（不 snapshot），交 resolveDiffBase 按「字段 > body 文本」取基准
+        const base = resolveDiffBase(task.body ?? '', this.service.specCardBranchOf(task.chainId));
+        let diffFiles: string[] | null = null;
+        if (wt.trim() && base) {
+          const diff = await gitDiffNames(wt, base);
+          // 声明的基准分支在仓库中不存在（bad revision）→ 声明方硬错误：bounce 打回修正（不静默不误警）；
+          // 其余 git 故障 → diffFiles=null，deriveGatePlan 走 alarm-skip 留痕放行（基准不可得语义）。
+          if (diff.error?.kind === 'bad-revision')
+            return { ok: false, detail: `声明的 diff 基准分支 ${base} 在仓库中不存在（${diff.error.message}）——修正 TARGET_BRANCH/规格卡 target_branch 后重交` };
+          diffFiles = diff.files;
+        }
         const outcome = deriveGatePlan({
           assignee: task.assignee, mode: task.mode, handoff,
           config: { enabled: cfg.enabled }, diffFiles,
@@ -154,16 +165,30 @@ function gitShowFileDiff(cwd: string, commitHash: string, path: string): Promise
   });
 }
 
-/** git diff --name-only base...HEAD；任何失败 → null（gate-policy 保守放行）。 */
-function gitDiffNames(wt: string, base: string): Promise<string[] | null> {
+/** gitDiffNames 失败分类结果：files=null 表示不可得；error.kind 区分
+ *  bad-revision（声明的基准分支不存在 → 闸门 bounce 打回）与 git-failed（其他 git 故障 → 基准不可得，alarm 放行）。 */
+interface DiffNamesResult {
+  files: string[] | null;
+  error?: { kind: 'bad-revision' | 'git-failed'; message: string };
+}
+
+/** git diff --name-only base...HEAD；失败 → files=null 并按 stderr 分类错误（见 DiffNamesResult）。 */
+function gitDiffNames(wt: string, base: string): Promise<DiffNamesResult> {
   return new Promise((resolve) => {
     const child = spawn('git', ['-C', wt, 'diff', '--name-only', `${base}...HEAD`], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let err = '';
     child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.on('error', () => resolve(null));
+    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8'); });
+    child.on('error', (e) => resolve({ files: null, error: { kind: 'git-failed', message: String(e) } }));
     child.on('close', (code) => {
-      if (code !== 0) return resolve(null);
-      resolve(out.split('\n').map((s) => s.trim()).filter(Boolean));
+      if (code !== 0) {
+        const message = err.trim() || `git diff exit ${code}`;
+        // git 对不存在分支的报错特征：`bad revision`（旧版）/ `unknown revision or path not in the working tree`（新版）
+        const kind = /bad revision|unknown revision|not a valid object name/.test(message) ? 'bad-revision' : 'git-failed';
+        return resolve({ files: null, error: { kind, message } });
+      }
+      resolve({ files: out.split('\n').map((s) => s.trim()).filter(Boolean) });
     });
   });
 }

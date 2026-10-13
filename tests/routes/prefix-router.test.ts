@@ -66,6 +66,22 @@ describe('prefix router', () => {
     expect(chain.checklistContractVersion).toBe(1);
   });
 
+  it('v2: /openspec: 清单 targetBranch → 规格卡真源字段落库（缺省 null）', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr2b-'))));
+    const mkChecklist = (targetBranch?: string): PlanningChecklist => ({
+      spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
+      clarifications: [], doubts: [],
+      sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      ...(targetBranch !== undefined ? { targetBranch } : {}),
+    });
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const r1 = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws', checklist: mkChecklist('release/1.0'), checklistRef: 'projects/ws/checklists/s.md' }, 'session_main');
+    expect((await svc.snapshot()).specCards.get(r1.specCardId!)!.targetBranch).toBe('release/1.0');
+    const r2 = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws', checklist: mkChecklist(), checklistRef: 'projects/ws/checklists/s.md' }, 'session_main');
+    expect((await svc.snapshot()).specCards.get(r2.specCardId!)!.targetBranch).toBeNull();
+  });
+
   it('workspace-unknown 护栏：workspaceDir 缺失时 fail-fast，禁止建链建卡', async () => {
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr3-'))));
     const checklist: PlanningChecklist = {

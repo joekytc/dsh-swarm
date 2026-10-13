@@ -81,7 +81,8 @@ export async function handleOpenspecRoute(
     ownerSessionId, workspaceDir: planning.workspaceDir,
     checklistContractVersion: 1, // 0.5.2：所有新 /openspec 链启用 checklist contract v1
   }, 'human');
-  const card = await service.createSpecCard(chain.id, planning.checklist.spec, 'human');
+  // targetBranch 上游落库：清单声明（P 产出/human 确认）→ 规格卡真源字段；缺省 null（闸门回落 body 文本）
+  const card = await service.createSpecCard(chain.id, planning.checklist.spec, 'human', planning.checklist.targetBranch ?? null);
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(仓库事实)', kind: 'file-prefetch', ref: planning.checklist.manifest.repo.localPath }, 'v');
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: planning.checklistRef }, 'v');
   await service.approveSpecCard(card.id, 'human');

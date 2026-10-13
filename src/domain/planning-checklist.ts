@@ -2,6 +2,7 @@
 import type { SpecCardSections } from './types.js';
 import { validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
+import { isSafeBranchName } from './gate-policy.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
 export interface PrdCollectionEntry {
@@ -26,6 +27,9 @@ export interface PlanningChecklist {
   prdCollection: PrdCollectionEntry[]; // 闸3：用户提供的每条 PRD 链接登记 + 采集状态
   placeholders?: PlaceholderEntry[]; // 后端未就绪项占位策略集中声明；无则省略或 []
   greenfield?: boolean; // 绿地：目标目录无 .git（全新项目，无仓库源码）；D 阶段 git init 建仓前置。纯声明触发，目录状态不参与判定
+  /** 目标分支（diff 反证基准与合入目标的真源，上游对下游负责）：P 产出、human approve 时确认。
+   *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 文本解析——存量链兼容）。 */
+  targetBranch?: string;
 }
 
 const STR_FIELDS: Array<[string, keyof SpecCardSections]> = [
@@ -208,6 +212,14 @@ export function validatePlanningChecklist(raw: unknown): string[] {
   if (gf !== undefined && typeof gf !== 'boolean') {
     errors.push(`checklist.greenfield must be a boolean when present (got: ${JSON.stringify(gf)})`);
   }
+  // targetBranch（可选）：目标分支真源。空串/null=未声明（合法，闸门回落 body 文本）；
+  // 非空须过分支白名单（与 gate-policy 同款，拒 git 旗标注入），非法即拒收清单
+  const tb = c['targetBranch'];
+  if (tb !== undefined && tb !== null && tb !== '') {
+    if (typeof tb !== 'string' || !isSafeBranchName(tb.trim())) {
+      errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
+    }
+  }
   return errors;
 }
 
@@ -283,7 +295,7 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   // 机读段（2026-09-21 恢复流程矫正）：页正文是人读 markdown（有损），重启恢复若让 LLM 读页重建
   // 再回存 = 有损再创作 + 双重编码风险（销服一体清单 7 轮失败即发生在恢复场景）。页尾内嵌无损
   // JSON 单行段，/openspec: 路由2 直接提取灌内存建链，LLM 零参与；HTML 注释对人读零干扰。
-  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false });
+  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null });
   lines.push('', `<!-- dsh-swarm:checklist-json ${machine} -->`);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }

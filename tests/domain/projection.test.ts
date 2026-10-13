@@ -89,6 +89,23 @@ describe('projection', () => {
     ]);
     expect(state.chains.get('ch_1')!.status).toBe('blocked');
   });
+  it('spec-card/created 归一化 targetBranch：旧 payload（无字段/空串）→ null，新 payload 透传', () => {
+    const sections = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
+    const cardBase = { id: 'sc_1', chainId: 'ch_1', status: 'draft', sections, attachments: [] };
+    const state = project([
+      mk(0, 'chain/created', { id: 'ch_1', title: 'c', ownerSessionId: 's' }),
+      // 旧事件 payload：无 targetBranch 字段（存量链回放不炸）
+      { ...mk(1, 'spec-card/created', { ...cardBase, rawDialogueRef: null, approvedAt: null, approvedBy: null }), chainId: 'ch_1' },
+    ]);
+    expect(state.specCards.get('sc_1')!.targetBranch).toBeNull();
+    const state2 = project([
+      mk(0, 'chain/created', { id: 'ch_1', title: 'c', ownerSessionId: 's' }),
+      { ...mk(1, 'spec-card/created', { ...cardBase, targetBranch: 'release/1.0', rawDialogueRef: null, approvedAt: null, approvedBy: null }), chainId: 'ch_1' },
+      { ...mk(2, 'spec-card/created', { ...cardBase, id: 'sc_2', targetBranch: '', rawDialogueRef: null, approvedAt: null, approvedBy: null }), chainId: 'ch_1' },
+    ]);
+    expect(state2.specCards.get('sc_1')!.targetBranch).toBe('release/1.0');
+    expect(state2.specCards.get('sc_2')!.targetBranch).toBeNull();
+  });
 });
 
 describe('人工恢复与评审豁免投影（2026-09-15）', () => {

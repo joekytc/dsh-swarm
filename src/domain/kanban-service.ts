@@ -7,6 +7,7 @@ import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
+import { isSafeBranchName } from './gate-policy.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
 
@@ -181,11 +182,31 @@ export class KanbanService {
     return chain;
   }
 
-  async createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard> {
+  async createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null): Promise<SpecCard> {
     if (!can('spec-edit', actor, null)) throw new Error('permission denied');
-    const card: SpecCard = { id: nid('sc'), chainId, status: 'draft', sections, attachments: [], rawDialogueRef: null, approvedAt: null, approvedBy: null };
+    // targetBranch 服务端白名单校验（与 gate-policy resolveDiffBase 同款，拒 git 旗标注入）：
+    // 缺省/空串 → null（存量链兼容，闸门回落 D 卡 body 文本解析）；非法值 → 拒绝建卡（失败要响亮）。
+    let branch: string | null = null;
+    if (targetBranch !== undefined && targetBranch !== null) {
+      if (typeof targetBranch !== 'string') throw new Error('invalid targetBranch: must be a string or null');
+      const t = targetBranch.trim();
+      if (t) {
+        if (!isSafeBranchName(t)) throw new Error(`invalid targetBranch: ${JSON.stringify(targetBranch)}（白名单 [A-Za-z0-9._/-] 且不以 - 开头）`);
+        branch = t;
+      }
+    }
+    const card: SpecCard = { id: nid('sc'), chainId, status: 'draft', sections, attachments: [], targetBranch: branch, rawDialogueRef: null, approvedAt: null, approvedBy: null };
     await this.emit({ chainId, taskId: null, kind: 'spec-card/created', payload: { ...card }, author: actor, at: Date.now() });
     return card;
+  }
+
+  /** 同步读取链规格卡的 targetBranch（diff 反证基准真源，实测闸 gate hook 用）：
+   *  无链/无卡/未声明 → null。直读内存 state，不做异步 snapshot（hook 路径低延迟；
+   *  state 由 emit 队列串行维护，与 complete 闸同帧一致）。 */
+  specCardBranchOf(chainId: string): string | null {
+    const chain = this.state.chains.get(chainId);
+    const card = chain?.specCardId ? this.state.specCards.get(chain.specCardId) : undefined;
+    return card?.targetBranch ?? null;
   }
 
   async editSpecCard(cardId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard> {

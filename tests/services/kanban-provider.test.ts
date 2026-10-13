@@ -194,3 +194,76 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 });
+
+// 实测闸 diff 基准故障分类（真实 git）：声明的基准分支不存在（bad revision）→ bounce 打回修正；
+// 其他 git 故障（执行目录非仓库）→ 基准不可得 → alarm-skip 留痕放行（不再静默 run）。
+describe('KanbanProvider gate hook diff 基准故障分类（真实 git）', () => {
+  interface Env { root: string; wt: string; provider: KanbanProvider; chainId: string; dTaskId: string }
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  }
+
+  /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。 */
+  async function setup(dBody: string, plainDir: boolean): Promise<Env> {
+    const root = mkdtempSync(join(tmpdir(), 'kbp-gate-'));
+    const repo = join(root, 'repo');
+    const wt = join(root, 'wt-feat');
+    mkdirSync(repo, { recursive: true });
+    git(repo, 'init', '-b', 'main', '.');
+    git(repo, 'config', 'user.name', 'tester');
+    git(repo, 'config', 'user.email', 'tester@test');
+    writeFileSync(join(repo, 'README.md'), '# t\n');
+    git(repo, 'add', '.');
+    git(repo, 'commit', '-m', 'init');
+    if (plainDir) mkdirSync(wt, { recursive: true });
+    else git(repo, 'worktree', 'add', '-b', 'feat', wt);
+
+    const ctx = new Context();
+    const configProvider = new ConfigProvider(ctx, cfg, join(root, 'cfg'));
+    const provider = new KanbanProvider(ctx, cfg, configProvider);
+    const svc = provider.service;
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
+    const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+    await svc.claimTask(p.id, 'system');
+    await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: repo, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+    const d = await svc.createTask({ chainId: chain.id, title: 'd', body: dBody, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+    await svc.claimTask(d.id, 'system');
+    return { root, wt, provider, chainId: chain.id, dTaskId: d.id };
+  }
+
+  const dHandoff = (env: Env): Handoff => ({
+    summary: 'impl',
+    metadata: {
+      worktree_dir: env.wt, commit_hash: 'beefbeef', branch: 'feat',
+      changed_files: ['src/a.ts'], push: true,
+      tdd: { test_files: ['tests/a.test.ts'] },
+    },
+    completedAt: Date.now(),
+  });
+
+  it('声明的基准分支不存在（bad revision）→ gate bounce 打回，不再静默/误警放行', async () => {
+    const env = await setup('TARGET_BRANCH=no-such-base', false);
+    try {
+      await expect(env.provider.service.completeTask(env.dTaskId, dHandoff(env), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/在仓库中不存在/);
+      const kinds = (await env.provider.service.snapshot()).events
+        .filter((e) => e.taskId === env.dTaskId).map((e) => e.kind);
+      expect(kinds).toContain('task/gate-failed');
+      expect(kinds).not.toContain('task/completed');
+      expect(kinds).not.toContain('task/gate-skipped');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('其他 git 故障（执行目录非仓库）→ alarm-skip 留痕放行（基准不可得语义）', async () => {
+    const env = await setup('TARGET_BRANCH=main', true);
+    try {
+      const done = await env.provider.service.completeTask(env.dTaskId, dHandoff(env), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const ev = (await env.provider.service.snapshot()).events
+        .find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(ev).toBeDefined();
+      expect(String(ev!.payload['reason'])).toContain('diff 基准不可得');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+});
