@@ -6,6 +6,7 @@ import type { AuditEvidence, Task } from '../domain/types.js';
 import { eventType, isRunCodeDispatchEvent, toolArgs, toolName } from './session-events.js';
 import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
+import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 
 /**
  * 链完成验收核对：Chain(completed) 时核对主会话是否越权写工作区产物。
@@ -43,21 +44,12 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   }>;
 }
 
-/** 直接写工具（无条件视为写能力；只读工具如 read/glob/grep 不算）。 */
-const DIRECT_WRITE_TOOLS = new Set(['write', 'edit', 'rm', 'mv', 'cp', 'mkdir', 'mkfile']);
-
 /** run_code：写能力载体，需结合派发子调用判定。 */
 const CODE_RUN_TOOLS = new Set(['run_code']);
 
-/** bash 命令中的写操作标记（写证据启发式；ls/cat/grep/git status 等只读不算）。
- *  重定向标记用 \s>>?（要求 > 前有空白），避免把 2>/dev/null、2>&1 等只读 stderr 重定向误判为写。
- *  git 细化（2026-09-08）：merge(?!-base) 防 merge-base 查询被误判；tag 只认带非 -l/-n 参数的
- *  变更形态（tag -l/-n/裸 为列表查询），两份正则（toolsets/chain-auditor）改动须同步。 */
-const BASH_WRITE_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\bgit\s+(?:add|commit|push|mv|rm|checkout\s+-b|switch\s+-c|worktree\s+add|merge(?!-base)|rebase|reset|clean|restore|tag\s+(?!-l\b|-n\b)\S+|remote\s+add)\b|\bpnpm\s+(?:add|install|remove|update|link)\b|\bnpm\s+(?:i|install|add|remove|uninstall|update)\b|\byarn\s+(?:add|remove)\b|\bbun\s+(?:add|install|remove)\b|\bsed\s+-i\b|\bperl\s+-i\b|\s>>?)/i;
-
-/** run_code/兜底 code 字符串中的 Python 写 API 标记（audit 补 open( 兜底）。
- *  open() 写模式精确版（读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
-const PY_CODE_WRITE_RE = /(?:\bopen\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+/** DIRECT_WRITE_TOOLS / BASH_WRITE_RE / CODE_WRITE_RE 为写操作标记单一真源（本审计与
+ *  toolsets 护栏共用，见 src/domain/write-markers.ts，漂移已根治；审计语义「看得见」
+ *  恒不弱于护栏语义「拦得住」）。 */
 
 interface SubDispatch { name: string; arguments: Record<string, unknown> }
 
@@ -86,9 +78,10 @@ function dataField(e: unknown, key: string): unknown {
   return d?.[key];
 }
 
-/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；含 Python 写 API 标记）。 */
+/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；真源见 src/domain/write-markers.ts，
+ *  覆盖 bash 写动词与 JS/Python 文件写 API）。 */
 function hasWriteMarker(text: string): boolean {
-  return BASH_WRITE_RE.test(text) || PY_CODE_WRITE_RE.test(text);
+  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text);
 }
 
 /** 判定单个工具调用是否构成写证据（行为判定 + 只读排除）。
