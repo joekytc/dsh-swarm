@@ -8,6 +8,7 @@ import { deriveGatePlan, branchMatches, resolveDiffBase } from '../domain/gate-p
 import { runGateCommands } from './gate-runner.js';
 import { writeGateLog } from './gate-evidence.js';
 import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js';
+import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
 import type { EvidenceCheckSummary, GateHookVerdict } from '../domain/kanban-service.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
@@ -97,6 +98,38 @@ export class KanbanProvider extends Service {
         return null;
       }
     });
+    // OpenSpec checklist 生命周期闸装配：D/DT/W3 complete 前只读核对真实 tasks.md。
+    // 执行目录：D=自身 handoff worktree_dir；DT/W3=语义父 D(execute) 卡的 worktree_dir（evidence-replay 同口径）。
+    // 合同 tasksPath 是 P 主工作目录绝对源路径，执行副本 = 执行目录下同相对路径；D 阶段另证绑定提交 diff 逐 ref [ ]→[x]。
+    // fail-closed：任何异常/缺证 → ok:false（由服务 emit task/blocked），不静默放行。
+    this.service.setChecklistLifecycleHook(async (task, handoff, state) => {
+      try {
+        return await evaluateChecklistLifecycle(task, handoff, state, {
+          resolveExecutionDir: (t, h, s) => {
+            if (t.assignee === 'd' && t.mode === 'execute') {
+              const wt = (h.metadata ?? {})['worktree_dir'];
+              return typeof wt === 'string' && wt.trim() ? wt : null;
+            }
+            const parentsWithMeta = t.parents
+              .map((pid) => s.tasks.get(pid))
+              .filter((x): x is Task => Boolean(x))
+              .map((x) => ({
+                assignee: x.assignee, mode: x.mode,
+                metadata: (s.handoffs.get(x.id)?.metadata ?? {}) as Record<string, unknown>,
+              }));
+            return resolveTargetWorktree(parentsWithMeta);
+          },
+          readText: (p) => readFile(p, 'utf8').then(
+            (content) => content,
+            () => null,
+          ),
+          readCommitDiff: (commitHash, relativeTasksPath, cwd) => gitShowFileDiff(cwd, commitHash, relativeTasksPath),
+        });
+      } catch (error) {
+        console.error('[dsh-swarm] checklist lifecycle hook failed (fail-closed): ' + String(error));
+        return { ok: false, reason: 'checklist lifecycle error: ' + String(error) };
+      }
+    });
   }
 }
 
@@ -107,6 +140,17 @@ function gitCurrentBranch(wt: string): Promise<string | null> {
     child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
     child.on('error', () => resolve(null));
     child.on('close', (code) => resolve(code === 0 ? out.trim() || null : null));
+  });
+}
+
+/** git show --format= <hash> -- <path>：绑定提交中该文件的 diff；任何失败 → null（checklist fail-closed）。 */
+function gitShowFileDiff(cwd: string, commitHash: string, path: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn('git', ['-C', cwd, 'show', '--format=', commitHash, '--', path], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => resolve(code === 0 ? out : null));
   });
 }
 

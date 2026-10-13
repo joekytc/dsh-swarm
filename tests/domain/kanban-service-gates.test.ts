@@ -11,13 +11,13 @@ import type { Handoff } from '../../src/domain/types.js';
 // hook 返回 null / 未注入 → 零感知（无 gate 事件，向后兼容行为不变）。
 
 /** 构造 service + 一张 d/execute running 卡（构造方式与 kanban-service.test.ts 一致）。 */
-async function freshWithDTask() {
+async function freshWithDTask(chainInput: { checklistContractVersion?: 1 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-'));
   const svc = new KanbanService(new FileEventStore(dir));
-  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', ...chainInput }, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
-  return { svc, dir, taskId: d.id };
+  return { svc, dir, taskId: d.id, chainId: chain.id };
 }
 
 /** D(execute) 非 human 完成所需完整证据（过 C2 产物证据闸 + TDD 声明闸）。 */
@@ -186,5 +186,88 @@ describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）
       expect(done.status).toBe('done');
       expect(calls).toBe(0); // 仅 DT 触发
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期闸，独立单槽）', () => {
+  it('D v1 hook ok:false → 先拒绝 complete（emit task/blocked + throw），不写 task/completed', async () => {
+    const { svc, dir, taskId, chainId } = await freshWithDTask({ checklistContractVersion: 1 });
+    try {
+      svc.setChecklistLifecycleHook(async () => ({ ok: false, reason: 'checklist-incomplete: task-002' }));
+      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
+        .rejects.toThrow('checklist-incomplete');
+      const state = await svc.snapshot();
+      expect(state.tasks.get(taskId)!.status).toBe('blocked'); // task/blocked 事件置卡 blocked（可见可恢复）
+      expect(state.events.some((e) => e.kind === 'task/completed' && e.taskId === taskId)).toBe(false);
+      const blocked = state.events.find((e) => e.kind === 'task/blocked' && e.taskId === taskId);
+      expect(String(blocked?.payload['reason'] ?? '')).toBe('checklist-incomplete: task-002');
+      expect(blocked?.chainId).toBe(chainId);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('hook 异常 → 同样 fail-closed（task/blocked + throw）', async () => {
+    const { svc, dir, taskId } = await freshWithDTask({ checklistContractVersion: 1 });
+    try {
+      svc.setChecklistLifecycleHook(async () => { throw new Error('fs boom'); });
+      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
+        .rejects.toThrow(/checklist lifecycle hook error.*fs boom/s);
+      const state = await svc.snapshot();
+      expect(state.events.some((e) => e.kind === 'task/blocked' && e.taskId === taskId)).toBe(true);
+      expect(state.events.some((e) => e.kind === 'task/completed' && e.taskId === taskId)).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('顺序：gateHook / evidenceCheckHook 之后、task/completed 之前（DT 卡）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-dt-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const dt = await svc.createTask({ chainId: chain.id, title: 'dt', assignee: 'dt', mode: 'review-impl' }, 'v');
+      await svc.claimTask(dt.id, 'system');
+      const order: string[] = [];
+      svc.setGateHook(async () => { order.push('gate'); return null; });
+      svc.setEvidenceCheckHook(async () => { order.push('evidence'); return { results: [] }; });
+      svc.setChecklistLifecycleHook(async () => { order.push('checklist'); return { ok: true }; });
+      const done = await svc.completeTask(dt.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt.id });
+      expect(done.status).toBe('done');
+      expect(order).toEqual(['gate', 'evidence', 'checklist']);
+      const kinds = (await svc.snapshot()).events.filter((e) => e.taskId === dt.id).map((e) => e.kind);
+      expect(kinds.indexOf('task/completed')).toBeGreaterThan(kinds.indexOf('review/evidence-check'));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('legacy verdict → 放行 complete + chain/checklist-legacy 按链去重最多一次', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-dt-legacy-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human'); // legacy：无版本标记
+      const dt1 = await svc.createTask({ chainId: chain.id, title: 'dt1', assignee: 'dt', mode: 'review-impl' }, 'v');
+      const dt2 = await svc.createTask({ chainId: chain.id, title: 'dt2', assignee: 'dt', mode: 'review-impl' }, 'v');
+      await svc.claimTask(dt1.id, 'system');
+      await svc.claimTask(dt2.id, 'system');
+      svc.setChecklistLifecycleHook(async () => ({ legacy: true, warning: 'legacy chain skipped' }));
+      await svc.completeTask(dt1.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt1.id });
+      await svc.completeTask(dt2.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt2.id });
+      const events = (await svc.snapshot()).events.filter((e) => e.kind === 'chain/checklist-legacy' && e.chainId === chain.id);
+      expect(events).toHaveLength(1); // 去重
+      expect(String(events[0]!.payload['warning'] ?? '')).toContain('legacy');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('hook 返回 null / 未注入 → 零感知，行为不变', async () => {
+    const { svc, dir, taskId } = await freshWithDTask();
+    try {
+      let calls = 0;
+      svc.setChecklistLifecycleHook(async () => { calls += 1; return null; });
+      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
+      expect(done.status).toBe('done');
+      expect(calls).toBe(1);
+      expect((await svc.snapshot()).events.some((e) => e.kind === 'chain/checklist-legacy')).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+    const { svc: svc2, dir: dir2, taskId: taskId2 } = await freshWithDTask({ checklistContractVersion: 1 });
+    try {
+      const done = await svc2.completeTask(taskId2, handoffWithTdd(), 'd', { boundTaskId: taskId2 });
+      expect(done.status).toBe('done');
+    } finally { rmSync(dir2, { recursive: true, force: true }); }
   });
 });

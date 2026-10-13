@@ -2,7 +2,7 @@
 import type { EventStore } from './event-store.js';
 import { project, applyTo } from './projection.js';
 import { can, type Actor } from './permissions.js';
-import type { AuditEvidence, BoardState, Chain, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
+import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
@@ -89,6 +89,9 @@ export class KanbanService {
   // 评审证据核验钩子（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发 review/evidence-check 事件留痕
   // （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。
   private evidenceCheckHook: ((task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>) | null = null;
+  // OpenSpec checklist 生命周期闸钩子（独立单槽，不覆盖 gateHook）：D/DT/W3 complete 前只读核对
+  // 真实 tasks.md。ok=false 或 hook 异常 → task/blocked + 拒绝 complete；legacy → 兼容放行留痕；null=不适用。
+  private checklistLifecycleHook: ((task: Task, handoff: Handoff, state: BoardState) => Promise<ChecklistLifecycleVerdict>) | null = null;
 
   constructor(store: EventStore, getKbUrlBase?: () => string | undefined) {
     this.store = store;
@@ -129,6 +132,11 @@ export class KanbanService {
   /** 注入评审证据核验钩子（PR2；null=关闭，行为与旧版一致）。 */
   setEvidenceCheckHook(hook: ((task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>) | null): void {
     this.evidenceCheckHook = hook;
+  }
+
+  /** 注入 OpenSpec checklist 生命周期闸钩子（独立单槽；null=关闭，行为与旧版一致）。 */
+  setChecklistLifecycleHook(hook: ((task: Task, handoff: Handoff, state: BoardState) => Promise<ChecklistLifecycleVerdict>) | null): void {
+    this.checklistLifecycleHook = hook;
   }
 
   /** 订阅持久化后的看板事件；返回解除订阅函数。listener 异常不影响已落盘状态。 */
@@ -343,6 +351,27 @@ export class KanbanService {
         }
       } catch (error) {
         console.error('[dsh-swarm] evidence check failed (non-blocking): ' + String(error));
+      }
+    }
+    // OpenSpec checklist 生命周期闸（独立单槽，位于 gateHook / evidenceCheckHook 之后、completed 之前）：
+    // D/DT/W3 complete 前只读核对真实 tasks.md。fail-closed：ok=false 或 hook 异常 → emit task/blocked 后
+    // throw（不写 task/completed）；legacy → 兼容放行，链级 warning 按链去重最多留痕一次；null=阶段不适用。
+    if (this.checklistLifecycleHook) {
+      let verdict: ChecklistLifecycleVerdict;
+      try {
+        verdict = await this.checklistLifecycleHook(t, handoff, this.state);
+      } catch (error) {
+        verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
+      }
+      if (verdict) {
+        if ('legacy' in verdict) {
+          if (!this.state.events.some((e) => e.chainId === t.chainId && e.kind === 'chain/checklist-legacy')) {
+            await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: { warning: verdict.warning }, author: 'system', at: Date.now() });
+          }
+        } else if (!verdict.ok) {
+          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: verdict.reason }, author: 'system', at: Date.now() });
+          throw new Error(verdict.reason);
+        }
       }
     }
     await this.emit({ chainId: t.chainId, taskId, kind: 'task/completed', payload: { ...handoff }, author: actor, at: Date.now() });
