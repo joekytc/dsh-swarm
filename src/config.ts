@@ -45,11 +45,6 @@ export interface KanbanConfig {
     maxIndexEntries: number;
   };
   ui: {
-    enabled: boolean;
-    /** 看板宽度下界（px）。 */
-    contentMinWidth: number;
-    /** 看板宽度上界（px）。 */
-    contentMaxWidth: number;
     sseHeartbeatSeconds: number;
   };
   gates: {
@@ -147,9 +142,6 @@ export const Config: Schema<KanbanConfig> = Schema.object({
     maxIndexEntries: Schema.number().min(1).max(20).default(8),
   }).default({ enabled: true, maxIndexEntries: 8 }),
   ui: Schema.object({
-    enabled: Schema.boolean().default(true),
-    contentMinWidth: Schema.number().min(320).max(960).default(715), // 看板最小宽度 715px
-    contentMaxWidth: Schema.number().min(320).max(960).default(780), // 看板最大宽度 780px
     sseHeartbeatSeconds: Schema.number().min(5).default(20),
   }),
   gates: Schema.object({

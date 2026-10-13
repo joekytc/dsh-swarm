@@ -172,9 +172,6 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 | `prefixRoutes.send` | `/sms` | 自由投递前缀（`-s` 发私聊） |
 | `memory.enabled` | `true` | 记忆召回索引；`false` 时 `planning_memory_recall` 返回 disabled 提示 |
 | `memory.maxIndexEntries` | `8` | 记忆召回条数上限（1–20） |
-| `ui.enabled` | `true` | 声明的开关；尚未被消费——标签页恒定注册 |
-| `ui.contentMinWidth` | `715` | 声明的宽度下界（px）；客户端尚未消费——标签页宽度沿用宿主会话宽度 |
-| `ui.contentMaxWidth` | `780` | 声明的宽度上界（px）；客户端尚未消费 |
 | `ui.sseHeartbeatSeconds` | `20` | SSE 心跳间隔 |
 | `gates.enabled` | `true` | TDD 实测闸开关；`false` → 静默跳过（不发事件） |
 | `gates.timeoutMs` | `600000` | 单条闸命令超时（ms），到点 SIGKILL |

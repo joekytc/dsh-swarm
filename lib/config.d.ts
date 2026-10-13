@@ -51,11 +51,6 @@ export interface KanbanConfig {
         maxIndexEntries: number;
     };
     ui: {
-        enabled: boolean;
-        /** 看板宽度下界（px）。 */
-        contentMinWidth: number;
-        /** 看板宽度上界（px）。 */
-        contentMaxWidth: number;
         sseHeartbeatSeconds: number;
     };
     gates: {

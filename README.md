@@ -156,9 +156,6 @@ The 「模型链」 (model chain) card in the config panel: **every role gets it
 | `prefixRoutes.send` | `/sms` | Free-delivery prefix (DM with `-s`) |
 | `memory.enabled` | `true` | Memory recall index; `false` makes `planning_memory_recall` return a disabled notice |
 | `memory.maxIndexEntries` | `8` | Max recalled memory entries (1–20) |
-| `ui.enabled` | `true` | Declared switch; not consumed yet — the tab registers unconditionally |
-| `ui.contentMinWidth` | `715` | Declared lower width bound (px); not consumed by the client yet — the tab follows the host conversation width |
-| `ui.contentMaxWidth` | `780` | Declared upper width bound (px); not consumed by the client yet |
 | `ui.sseHeartbeatSeconds` | `20` | SSE heartbeat interval |
 | `gates.enabled` | `true` | TDD measurement gate; `false` → silent skip (no event) |
 | `gates.timeoutMs` | `600000` | Per-command gate timeout (ms), SIGKILL at the deadline |

@@ -40,7 +40,4 @@
           plan: '/plan:'
           openspec: '/openspec:'
         ui:
-          enabled: true
-          contentMinWidth: 715
-          contentMaxWidth: 780
           sseHeartbeatSeconds: 10
