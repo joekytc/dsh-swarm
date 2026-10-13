@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -46,6 +46,36 @@ describe('FileEventStore', () => {
     const s2 = new FileEventStore(dir);
     const next = await s2.append({ ...ev(0), chainId: 'ch_c' });
     expect(next.seq).toBe(1);
+  });
+
+  it('readAllSync returns [] when file missing (first run)', () => {
+    const s = new FileEventStore(dir);
+    expect(s.readAllSync()).toEqual([]);
+  });
+
+  it('readAllSync fails loud on corrupted JSONL and preserves corrupt copy', async () => {
+    const s = new FileEventStore(dir);
+    await s.append(ev(0));
+    // 模拟 IO/磁盘事故导致的部分损坏行
+    const corrupt = readFileSync(join(dir, 'events.jsonl'), 'utf8') + '{broken json\n';
+    writeFileSync(join(dir, 'events.jsonl'), corrupt);
+    expect(() => s.readAllSync()).toThrow(/损坏或不可读/);
+    // 现场保留：恰好一份 .corrupt-<时间戳> 副本，内容与损坏原文件一致；原文件未被删改
+    const copies = readdirSync(dir).filter((f) => f.startsWith('events.jsonl.corrupt-'));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(dir, copies[0]!), 'utf8')).toBe(corrupt);
+    expect(readFileSync(join(dir, 'events.jsonl'), 'utf8')).toBe(corrupt);
+    // 后续读取/走 append 分配 seq 同样响亮失败（内部经 readAllSync），不静默写坏数据
+    expect(() => s.readAllSync()).toThrow(/已转存现场到/);
+    await expect(s.append(ev(0))).rejects.toThrow(/损坏或不可读/);
+  });
+
+  it('constructor fails loud on corrupted event file', () => {
+    writeFileSync(join(dir, 'events.jsonl'), '{"seq":0,"kind":"chain/created"\n');
+    expect(() => new FileEventStore(dir)).toThrow(/损坏或不可读/);
+    // 构造失败同样转存现场
+    const copies = readdirSync(dir).filter((f) => f.startsWith('events.jsonl.corrupt-'));
+    expect(copies).toHaveLength(1);
   });
 
   it('concurrent appends from two store instances yield unique seq (P1-8)', async () => {
