@@ -424,8 +424,9 @@ When the mechanical chain-complete rule fires, two gates run in the
 Every state change is appended to `<storageDir>/events.jsonl`, one JSON event per
 line. The `seq` is assigned by the store (re-read from the file tail on every append
 as the last line's `seq` + 1) — append-only, except that a human chain delete purges
-that chain's lines and renumbers the remaining `seq` values. The **trajectory is the
-event log itself**; restart replays it to rebuild the board.
+that chain's lines; the remaining lines keep their original `seq` values (holes are
+not reclaimed), and the rewrite is atomic with a `.bak` backup of the previous file.
+The **trajectory is the event log itself**; restart replays it to rebuild the board.
 
 ```jsonc
 // one line in events.jsonl

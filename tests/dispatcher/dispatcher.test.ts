@@ -118,7 +118,7 @@ describe('Dispatcher', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('rewinds skewed lastSeq after purge renumbering and replays wakeable events (cursor skew self-heal)', async () => {
+  it('rewinds skewed lastSeq after purge clears event log and replays wakeable events (cursor skew self-heal)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-purge-'));
     try {
       const stateFile = join(dir, 'dispatcher-state.json');
@@ -136,7 +136,7 @@ describe('Dispatcher', () => {
       expect(wakes1).toEqual([chain1.id]);
       const highWater = JSON.parse(readFileSync(stateFile, 'utf8')).lastSeq as number;
       expect(highWater).toBeGreaterThanOrEqual(6);
-      // 整链硬删除：purge 物理重排 events.jsonl（seq 全部变小）
+      // 整链硬删除：purge 清空全部事件行，新事件随后从空文件自 0 重新计数（< 旧游标）
       await store.purge((ev) => ev.chainId === chain1.id);
       // purge 后新建链+批准：新事件 seq 从低位重新分配（< 旧游标）
       const svc2 = new KanbanService(store);

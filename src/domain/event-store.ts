@@ -1,4 +1,4 @@
-import { appendFileSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KanbanEvent } from './types.js';
 
@@ -7,14 +7,14 @@ export interface EventStore {
   readAll(): Promise<KanbanEvent[]>;
   readAllSync(): KanbanEvent[]; // 服务构造时同步重投影用
   readSince(seq: number): Promise<KanbanEvent[]>;
-  /** 物理移除匹配事件行并重排 seq（整链硬删除用；不可恢复）。 */
+  /** 物理移除匹配事件行；保留其余事件原 seq（空洞不回收，外部游标引用的 seq 不静默错位）。
+   *  原子写：先写同目录临时文件再 rename 覆盖；覆盖前把当前文件备份为 .bak（单份覆盖式轮换）。 */
   purge?(predicate: (ev: KanbanEvent) => boolean): Promise<number>;
 }
 
 /** JSONL 事件存储：追加即持久化；重启回放由 readAll 提供。 */
 export class FileEventStore implements EventStore {
   private readonly file: string;
-  private seq = 0;
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
@@ -74,9 +74,15 @@ export class FileEventStore implements EventStore {
 
   async purge(predicate: (ev: KanbanEvent) => boolean): Promise<number> {
     const all = this.readAllSync();
-    const kept = all.filter((e) => !predicate(e)).map((e, i) => ({ ...e, seq: i }));
-    writeFileSync(this.file, kept.map((e) => JSON.stringify(e)).join('\n') + (kept.length > 0 ? '\n' : ''));
-    this.seq = kept.length;
+    // 不重排 seq：保留其余事件原编号（空洞不回收），外部持久化游标引用的 seq 不静默错位。
+    const kept = all.filter((e) => !predicate(e));
+    // 原子写：先写同目录临时文件再 rename 覆盖，写入中途崩溃不会截断事件流；
+    // 覆盖前备份当前文件为 .bak（单份覆盖式轮换）。
+    const tmp = this.file + '.tmp';
+    const bak = this.file + '.bak';
+    writeFileSync(tmp, kept.map((e) => JSON.stringify(e)).join('\n') + (kept.length > 0 ? '\n' : ''));
+    if (existsSync(this.file)) copyFileSync(this.file, bak);
+    renameSync(tmp, this.file);
     return all.length - kept.length;
   }
 }

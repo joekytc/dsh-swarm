@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -32,7 +32,7 @@ describe('FileEventStore', () => {
     const tail = await s.readSince(1);
     expect(tail.map(e => e.seq)).toEqual([1]);
   });
-  it('purge removes matching lines and renumbers seq', async () => {
+  it('purge removes matching lines, keeps remaining seq (holes), atomic write with .bak', async () => {
     const s = new FileEventStore(dir);
     await s.append({ ...ev(0), chainId: 'ch_a' });
     await s.append({ ...ev(0), chainId: 'ch_b' });
@@ -40,12 +40,19 @@ describe('FileEventStore', () => {
     const removed = await s.purge((e) => e.chainId === 'ch_a');
     expect(removed).toBe(2);
     const all = await s.readAll();
-    expect(all.map((e) => e.seq)).toEqual([0]);
+    // 不重排 seq：保留事件维持原编号（seq 空洞 0/2 不回收），外部游标引用不失效
+    expect(all.map((e) => e.seq)).toEqual([1]);
     expect(all[0]!.chainId).toBe('ch_b');
-    // 重开后 seq 续接重排后的尾
+    // 原子写后主文件完整可解析，临时文件已 rename 消费不残留
+    expect(existsSync(join(dir, 'events.jsonl.tmp'))).toBe(false);
+    expect(readFileSync(join(dir, 'events.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1);
+    // 覆盖前已备份 .bak，内容为 purge 前全部 3 行
+    const bak = readFileSync(join(dir, 'events.jsonl.bak'), 'utf8').trim().split('\n');
+    expect(bak).toHaveLength(3);
+    // 重开后新事件续接现存尾 seq（跨空洞）：尾 seq 1 → 新 seq 2
     const s2 = new FileEventStore(dir);
     const next = await s2.append({ ...ev(0), chainId: 'ch_c' });
-    expect(next.seq).toBe(1);
+    expect(next.seq).toBe(2);
   });
 
   it('readAllSync returns [] when file missing (first run)', () => {
