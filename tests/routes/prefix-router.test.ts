@@ -62,6 +62,8 @@ describe('prefix router', () => {
     expect(card.sections.problem).toBe('p');
     expect(card.attachments.some((a) => a.kind === 'file-prefetch' && a.ref === '/ws/repo')).toBe(true);
     expect(card.attachments.some((a) => a.kind === 'kb' && a.ref === 'projects/ws/checklists/session_main.md')).toBe(true);
+    // 0.5.2：所有新 /openspec 链启用 checklist contract v1
+    expect(chain.checklistContractVersion).toBe(1);
   });
 
   it('workspace-unknown 护栏：workspaceDir 缺失时 fail-fast，禁止建链建卡', async () => {

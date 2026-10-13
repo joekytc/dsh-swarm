@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
-import { buildCompletionMessage, buildBlockMessage, latestBlockedTasks, suggestionsFor, parseChainReport } from '../../src/domain/im-message.js';
+import { buildCompletionMessage, buildBlockMessage, latestBlockedTasks, suggestionsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
 
 async function freshChain() {
   const dir = mkdtempSync(join(tmpdir(), 'im-msg-'));
@@ -224,6 +224,52 @@ describe('parseChainReport', () => {
     expect(parseChainReport({ ...base, todos: ['ok', '   '] })).toEqual(
       { ...base, leftovers: [], todos: ['ok'] },
     );
+  });
+});
+
+describe('parseChainReportForChain（v1/legacy 分版）', () => {
+  it('v1 链要求 tasks 条目带 ref（缺 ref → null 不回退 legacy）；legacy 链接受 {text,done}', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const v1 = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const legacy = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
+      const state = await svc.snapshot();
+      const withRefs = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v', tasks: [{ ref: '1.1', text: 't1', done: true }] };
+      const noRefs = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v', tasks: [{ text: 't1', done: true }] };
+      expect(parseChainReportForChain(state, v1.id, withRefs)).not.toBeNull();
+      expect(parseChainReportForChain(state, v1.id, noRefs)).toBeNull();
+      expect(parseChainReportForChain(state, legacy.id, noRefs)).not.toBeNull();
+      expect(parseChainReportForChain(state, legacy.id, withRefs)).not.toBeNull(); // legacy 兼容多出的 ref 字段
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('v1 链 W3 report 带 ref → 交付汇报骨架渲染不变（文案格式不改）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-render-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({ title: '【需求】v1 链', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+      await svc.claimTask(d.id, 'system');
+      await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+      const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+      await svc.claimTask(w3.id, 'system');
+      await svc.completeTask(w3.id, {
+        summary: 's',
+        metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', report: {
+          requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v',
+          tasks: [{ ref: '1.1', text: '功能一', done: true }],
+        } },
+        completedAt: Date.now(),
+      }, 'w', { boundTaskId: w3.id });
+      const state = await svc.snapshot();
+      const msg = buildCompletionMessage(state, chain.id, w3.id, Date.now());
+      expect(msg).toContain('【交付汇报】');
+      expect(msg).toContain('- ✅ 功能一');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

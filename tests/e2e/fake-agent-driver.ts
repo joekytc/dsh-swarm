@@ -19,6 +19,16 @@ const CHECKLIST: PlanningChecklist = {
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
 };
 
+/** 0.5.2：/openspec: 新链一律 checklist contract v1（handleOpenspecRoute 硬编码）——
+ *  驱动的 P 交付必须携带合同（P 闸硬校验），W3 报告 tasks 条目带 ref（渲染层分版校验）。
+ *  本驱动用合成合同（无真实文件：裸 svc 无生命周期钩子，机械核对由 provider 级 E2E 覆盖）。 */
+const E2E_CONTRACT = {
+  checklistContractVersion: 1 as const,
+  artifactsPath: '/ws/openspec/changes/e2e-change',
+  tasksPath: '/ws/openspec/changes/e2e-change/tasks.md',
+  taskRefs: ['1'],
+};
+
 /** 模拟：主会话触发规划/批准 + 领域层按 v2 逐阶段创建与执行。
  *  V 编排逻辑（phase 序列/建卡校验/事件唤醒）由 VOrchestrator 专项测试覆盖；
  *  本驱动聚焦领域服务全链路集成（v2 串行顺序、交付契约、KB 中转、链完成规则）。 */
@@ -62,10 +72,16 @@ export async function runFullChain(
         tasks.push(t);
         return { chainId, tasks, wiki };
       }
-      await svc.completeTask(t.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: 'projects/x' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
+      // 首个 w:kb = W2（KB 中转）；第二个 = W3（收尾，report.tasks 带 ref——v1 链渲染层要求）
+      const isW3 = tasks.filter((x) => x.assignee === 'w' && x.mode === 'kb').length > 0;
+      const report = isW3 ? { report: {
+        requirement: 'e2e', status: 'delivered', branch: 'feat/x', acceptance: 'ok', verification: 'vitest 1 passed',
+        tasks: [{ ref: '1', text: 'e2e item', done: true }],
+      } } : {};
+      await svc.completeTask(t.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: 'projects/x', ...report }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
     } else if (step.assignee === 'p') {
       const ptDecision = opts.ptNeeded ? { needed: true, reason: '涉及多模块接口改动' } : { needed: false };
-      await svc.completeTask(t.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: ptDecision }, completedAt: Date.now() }, 'p', { boundTaskId: t.id });
+      await svc.completeTask(t.id, { summary: 'plan', metadata: { artifacts_path: E2E_CONTRACT.artifactsPath, pt_decision: ptDecision, checklist_contract: E2E_CONTRACT }, completedAt: Date.now() }, 'p', { boundTaskId: t.id });
     } else if (step.assignee === 'd') {
       // v2 D=执行者：complete 必须带 git 产物证据（changed_files + commit_hash/push）与 TDD 声明（tdd.test_files）
       await svc.completeTask(t.id, { summary: 'impl', metadata: { changed_files: ['auth.ts'], verification: ['pytest'], commit_hash: 'deadbeef', push: true, tdd: { test_files: ['tests/test_auth.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: t.id });

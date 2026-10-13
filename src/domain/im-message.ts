@@ -53,8 +53,10 @@ function reportLines(v: unknown): string[] {
   return out;
 }
 
-/** 校验并归一 metadata.report：任一必需字段缺失/形状不符 → null（渲染回退机械格式，绝不渲染半残骨架）。 */
-export function parseChainReport(raw: unknown): ChainReportFields | null {
+/** 校验并归一 metadata.report：任一必需字段缺失/形状不符 → null（渲染回退机械格式，绝不渲染半残骨架）。
+ *  requireRefs=true（v1 链）时 tasks 条目必须带非空 ref 字段（与 checklist contract taskRefs 对应），
+ *  缺 ref 不得回退 legacy 解析（v1 一致性由生命周期闸机械核对，此处仅渲染层形状约束）。 */
+export function parseChainReport(raw: unknown, opts: { requireRefs?: boolean } = {}): ChainReportFields | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Record<string, unknown>;
   const requirement = reportText(r['requirement']);
@@ -67,12 +69,20 @@ export function parseChainReport(raw: unknown): ChainReportFields | null {
   const tasks: Array<{ text: string; done: boolean }> = [];
   for (const entry of r['tasks']) {
     if (typeof entry !== 'object' || entry === null) return null;
-    const text = reportText((entry as Record<string, unknown>)['text']);
-    const done = (entry as Record<string, unknown>)['done'];
+    const e = entry as Record<string, unknown>;
+    const text = reportText(e['text']);
+    const done = e['done'];
     if (!text || typeof done !== 'boolean') return null;
+    if (opts.requireRefs && reportText(e['ref']) === '') return null;
     tasks.push({ text, done });
   }
   return { requirement, status, branch, tasks, acceptance, verification, leftovers: reportLines(r['leftovers']), todos: reportLines(r['todos']) };
+}
+
+/** chain/version-aware 版：v1 链要求 report.tasks 条目带 ref；legacy 链维持旧 `{text,done}` 解析。 */
+export function parseChainReportForChain(state: BoardState, chainId: string, raw: unknown): ChainReportFields | null {
+  const chain = state.chains.get(chainId);
+  return parseChainReport(raw, { requireRefs: chain?.checklistContractVersion === 1 });
 }
 
 /** 人工关注点：TDD 跳过声明、D 证据缺失（链完成门禁拦截）、审计警告状态。 */
@@ -130,7 +140,7 @@ export function buildCompletionMessage(state: BoardState, chainId: string, compl
   const pTask = [...chainTasks].reverse().find((t) => t.assignee === 'p' && t.status === 'done');
   const artifacts = strMeta(pTask ? state.handoffs.get(pTask.id) : undefined, 'artifacts_path');
   const attention = completionAttention(state, chainId, dHandoff);
-  const report = parseChainReport((wHandoff?.metadata ?? {})['report']);
+  const report = parseChainReportForChain(state, chainId, (wHandoff?.metadata ?? {})['report']);
   if (report) return renderDeliveryReport(chain, chainId, report, wHandoff, attention);
   const lines: string[] = [];
   lines.push(`**【DSH 需求完成】${chain.title}**`);
