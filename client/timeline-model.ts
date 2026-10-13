@@ -156,11 +156,12 @@ function mergeCommentView(body: string): { label: string; status: TimelineStatus
   return { label: hit[1], status: hit[2], exception: hit[3], summary: truncate(body.slice(hit[0].length).trim()) };
 }
 
-/** 轨迹事件选取：仅本任务事件；D(execute) 卡额外并入链级事件（taskId=null 且 chain/ 前缀），按 seq 升序混排。 */
-export function timelineEventsFor(events: KanbanEvent[], task: Pick<Task, 'id' | 'assignee' | 'mode'>): KanbanEvent[] {
+/** 轨迹事件选取：仅本任务事件；D(execute) 卡额外并入**本链**链级事件（taskId=null、chain/ 前缀、
+ *  chainId 一致——/board 返回全局事件流，不过滤会混入其他链的链级事件），按 seq 升序混排。 */
+export function timelineEventsFor(events: KanbanEvent[], task: Pick<Task, 'id' | 'assignee' | 'mode' | 'chainId'>): KanbanEvent[] {
   const own = events.filter((e) => e.taskId === task.id);
   if (task.assignee !== 'd' || task.mode !== 'execute') return own;
-  const chainLevel = events.filter((e) => e.taskId === null && e.kind.startsWith('chain/'));
+  const chainLevel = events.filter((e) => e.taskId === null && e.chainId === task.chainId && e.kind.startsWith('chain/'));
   return [...own, ...chainLevel].toSorted((a, b) => a.seq - b.seq);
 }
 
@@ -219,8 +220,10 @@ export function foldTimeline(events: KanbanEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   for (const e of sorted) {
     if (e.kind !== 'task/heartbeat') {
-      // 合入留痕评论升级为显式转接点（label/status 覆盖默认"评论"）
-      const merge = e.kind === 'task/commented' ? mergeCommentView(strField(asRecord(e.payload), 'body')) : null;
+      // 合入留痕评论升级为显式转接点——仅认 system 作者（角色可伪造评论体，同服务端幂等门防线）
+      const merge = e.kind === 'task/commented' && e.author === 'system'
+        ? mergeCommentView(strField(asRecord(e.payload), 'body'))
+        : null;
       items.push({
         seq: e.seq,
         kind: e.kind,

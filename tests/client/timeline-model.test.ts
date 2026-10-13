@@ -250,12 +250,19 @@ describe('merge 合入评论 → 显式转接点', () => {
     ]);
     expect(items[0]).toMatchObject({ label: '评论', status: 'neutral', exception: false, summary: '返工：修复 X' });
   });
+
+  it('非 system 作者伪造 [merge-done] 评论不上合入标（仅认 system，同服务端幂等门防线）', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'd', payload: { body: '[merge-done] 自称已合入' } }),
+    ]);
+    expect(items[0]).toMatchObject({ label: '评论', status: 'neutral', exception: false });
+  });
 });
 
 describe('timelineEventsFor', () => {
   const chainDone: KanbanEvent = base({ seq: 5, taskId: null, kind: 'chain/completed', author: 'system' });
   const chainWarn: KanbanEvent = base({ seq: 2, taskId: null, kind: 'chain/audit-warning', author: 'system' });
-  const dTask = { id: 't_d', assignee: 'd', mode: 'execute' } as const;
+  const dTask = { id: 't_d', assignee: 'd', mode: 'execute', chainId: 'ch_1' } as const;
 
   it('D(execute) 卡并入链级事件且按 seq 升序混排', () => {
     const events = [
@@ -272,8 +279,18 @@ describe('timelineEventsFor', () => {
 
   it('非 D 卡 / D 卡非 execute 模式不含链级事件（现状回归）', () => {
     const events = [base({ seq: 1, taskId: 't_1', kind: 'task/created' }), chainDone];
-    expect(timelineEventsFor(events, { id: 't_1', assignee: 'w', mode: 'kb' }).map((e) => e.seq)).toEqual([1]);
-    expect(timelineEventsFor(events, { id: 't_1', assignee: 'd', mode: 'kb' }).map((e) => e.seq)).toEqual([1]);
+    expect(timelineEventsFor(events, { id: 't_1', assignee: 'w', mode: 'kb', chainId: 'ch_1' }).map((e) => e.seq)).toEqual([1]);
+    expect(timelineEventsFor(events, { id: 't_1', assignee: 'd', mode: 'kb', chainId: 'ch_1' }).map((e) => e.seq)).toEqual([1]);
+  });
+
+  it('其他链的链级事件不混入（/board 返回全局事件流，须按 chainId 过滤）', () => {
+    const otherChainDone: KanbanEvent = base({ seq: 5, taskId: null, kind: 'chain/completed', author: 'system', chainId: 'ch_2' });
+    const events = [
+      base({ seq: 1, taskId: 't_d', kind: 'task/created' }),
+      otherChainDone,
+    ];
+    const picked = timelineEventsFor(events, dTask);
+    expect(picked.map((e) => e.seq)).toEqual([1]);
   });
 
   it('D 卡仍按 taskId 过滤他人事件，仅自身 + 链级', () => {
