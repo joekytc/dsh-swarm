@@ -26,7 +26,7 @@ export type TimelineStatus = 'neutral' | 'running' | 'success' | 'exception';
 
 /** 异常事件全集（红系高亮）。 */
 const EXCEPTION_KINDS: ReadonlySet<EventKind> = new Set<EventKind>([
-  'task/blocked', 'task/failed', 'task/gate-failed', 'task/gate-skipped', 'review/failed', 'review/gave-up', 'chain/audit-warning', 'chain/aborted',
+  'task/blocked', 'task/failed', 'task/gate-failed', 'task/gate-skipped', 'review/failed', 'review/gave-up', 'chain/audit-warning',
 ]);
 
 /** 四态状态映射：异常集优先，其余按成功/进行中/中性归类。 */
@@ -34,7 +34,6 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/created': 'neutral',
   'chain/executing': 'running',
   'chain/completed': 'success',
-  'chain/aborted': 'exception',
   'chain/blocked': 'exception',
   'chain/root-task-set': 'neutral',
   'chain/audit-warning': 'exception',
@@ -75,7 +74,6 @@ const KIND_LABEL: Record<EventKind, string> = {
   'chain/created': '链路创建',
   'chain/executing': '链路开始执行',
   'chain/completed': '链路完成',
-  'chain/aborted': '链路中止',
   'chain/blocked': '链路阻塞',
   'chain/root-task-set': '设为根任务',
   'chain/audit-warning': '越权警告',

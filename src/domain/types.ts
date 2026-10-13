@@ -2,7 +2,7 @@
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 // 'execute'：D 阶段=执行者（实际写代码/git 提交推送）；'align' 保留兼容旧链路（只读对齐/校验语义已废弃）。
 // 'review-plan'：PT 计划评审卡；'review-impl'：DT 实现评审卡。
-export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'mattpocock' | 'align' | 'execute' | 'review-plan' | 'review-impl';
+export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'align' | 'execute' | 'review-plan' | 'review-impl';
 export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'blocked' | 'done' | 'failed' | 'archived';
 export type ChainStatus = 'planning' | 'executing' | 'blocked' | 'completed' | 'aborted';
 export type SpecCardStatus = 'draft' | 'approved';
@@ -57,7 +57,7 @@ export interface ReviewEvidence {
 }
 
 export type EventKind =
-  | 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/aborted' | 'chain/blocked' | 'chain/root-task-set'
+  | 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set'
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/checklist-legacy'
   | 'chain/title-updated' // 链标题改名（GUI human only）

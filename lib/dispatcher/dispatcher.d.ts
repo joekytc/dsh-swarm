@@ -73,9 +73,9 @@ export declare class Dispatcher {
      *  仍停滞 → [create-failed] 评论（有锚点卡时）+ blockChain 终态（人工恢复=删链重跑）。 */
     private chainStallWatchdog;
     start(intervalMs: number): void;
-    /** 整链硬删除联动：purge 物理重排 events.jsonl seq，游标必须同步钳到当前 maxSeq。
-     *  否则删链后新建链的可唤醒事件（seq < 旧内存游标）被运行中实例永久跳过——启动时自愈，
-     *  覆盖不了运行中删链场景（2026-09-02 残留审计结论）。 */
+    /** 整链硬删除联动：purge 清空/收缩事件流（保留 seq 空洞），删链后新事件 seq 可能低于
+     *  运行中实例内存游标，必须同步钳到当前 maxSeq，否则新建链的可唤醒事件被永久跳过——
+     *  启动时自愈覆盖不了运行中删链场景（2026-09-02 残留审计结论）。 */
     onPurge(): Promise<void>;
     stop(): void;
 }

@@ -80,7 +80,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         title: { type: 'string', required: true },
         body: { type: 'string', description: 'Task body; handoffs are injected via parents, not body' },
         assignee: { type: 'string', enum: ['v', 'p', 'w', 'd', 'pt', 'dt'], required: true },
-        mode: { type: 'string', enum: ['file', 'external', 'kb', 'openspec', 'mattpocock', 'align', 'execute', 'review-plan', 'review-impl'], required: true },
+        mode: { type: 'string', enum: ['file', 'external', 'kb', 'openspec', 'align', 'execute', 'review-plan', 'review-impl'], required: true },
         parents: { type: 'array', items: { type: 'string' } },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },

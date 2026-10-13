@@ -15,7 +15,6 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     }
     case 'chain/executing':
     case 'chain/completed':
-    case 'chain/aborted':
     case 'chain/blocked':
     case 'chain/reopened': {
       const c = state.chains.get(ev.chainId);
