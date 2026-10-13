@@ -39,6 +39,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/root-task-set': 'neutral',
   'chain/audit-warning': 'exception',
   'chain/audit-confirmed': 'neutral',
+  'chain/checklist-legacy': 'neutral', // legacy 链兼容留痕（非状态转换注记）
   'chain/title-updated': 'neutral',
   'chain/im-delivery-failed': 'exception', // IM 投递失败留痕（非状态转换注记）
   'chain/reopened': 'running', // 人工恢复（blocked → executing）
@@ -79,6 +80,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'chain/root-task-set': '设为根任务',
   'chain/audit-warning': '越权警告',
   'chain/audit-confirmed': '越权已确认',
+  'chain/checklist-legacy': 'legacy 链兼容留痕',
   'chain/title-updated': '链路改名',
   'chain/im-delivery-failed': 'IM 投递失败',
   'chain/reopened': '人工恢复链路',

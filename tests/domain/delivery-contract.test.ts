@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { requiredDeliveryKeys, missingDeliveryKeys, missingParentDelivery } from '../../src/domain/delivery-contract.js';
+import { requiredDeliveryKeys, missingDeliveryKeys, missingParentDelivery, missingChecklistContractKeys } from '../../src/domain/delivery-contract.js';
 import { KB_PAGE_NAMESPACES_HINT } from '../../src/wiki/page-path.js';
-import type { BoardState, Task } from '../../src/domain/types.js';
+import type { BoardState, Chain, Task } from '../../src/domain/types.js';
 
 const task = (id: string, assignee: Task['assignee'], mode: Task['mode']): Task => ({
   id, chainId: 'ch_1', title: 'x', body: '', assignee, status: 'done', mode, priority: 1,
@@ -74,6 +74,12 @@ describe('delivery-contract (R20 上游对下游负责)', () => {
     expect(missingDeliveryKeys('p', 'openspec', {
       summary: 's', metadata: { artifacts_path: '/ws/p.md', pt_decision: { needed: false } }, completedAt: 0,
     })).toEqual([]);
+  });
+
+  it('v1 chain reports checklist contract validation errors while legacy chains bypass it', () => {
+    const chain = { checklistContractVersion: 1 } as Chain;
+    expect(missingChecklistContractKeys(chain, { summary: 's', metadata: {}, completedAt: 0 })).toEqual(['[checklist-contract] contract must be an object']);
+    expect(missingChecklistContractKeys({ checklistContractVersion: null } as Chain, undefined)).toEqual([]);
   });
 
   it('v2: w:file 交付键已删除（断代，无 W1-pre）', () => {

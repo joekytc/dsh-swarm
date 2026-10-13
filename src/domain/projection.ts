@@ -10,7 +10,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
   switch (ev.kind) {
     case 'chain/created': {
       const p = ev.payload as unknown as Chain;
-      next.chains = new Map(state.chains).set(p.id, { ...p, status: 'planning', workspaceDir: p.workspaceDir ?? null });
+      next.chains = new Map(state.chains).set(p.id, { ...p, status: 'planning', workspaceDir: p.workspaceDir ?? null, checklistContractVersion: p.checklistContractVersion === 1 ? 1 : null });
       break;
     }
     case 'chain/executing':
@@ -27,6 +27,10 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       const c = state.chains.get(ev.chainId);
       if (!c) throw new Error('projection: unknown chain ' + ev.chainId);
       next.chains = new Map(state.chains).set(ev.chainId, { ...c, rootTaskId: String(ev.payload['rootTaskId'] ?? '') });
+      break;
+    }
+    // checklist legacy 事件只做兼容留痕，不改变链状态或投影字段
+    case 'chain/checklist-legacy': {
       break;
     }
     // audit 事件不改 Chain 状态，只写验收核对视图（auditWarnings）

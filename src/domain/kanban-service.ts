@@ -4,7 +4,7 @@ import { project, applyTo } from './projection.js';
 import { can, type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
-import { missingDeliveryKeys } from './delivery-contract.js';
+import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
 
@@ -164,11 +164,11 @@ export class KanbanService {
     return t;
   }
 
-  async createChain(input: { title: string; ownerSessionId: string; workspaceDir?: string | null }, actor: Actor): Promise<Chain> {
+  async createChain(input: { title: string; ownerSessionId: string; workspaceDir?: string | null; checklistContractVersion?: 1 }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
     // 工具边界硬拦：空标题链不得入库
     if (!input.title || !input.title.trim()) throw new Error('title required');
-    const chain: Chain = { id: nid('ch'), title: input.title, status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: input.ownerSessionId, workspaceDir: input.workspaceDir ?? null, createdAt: Date.now() };
+    const chain: Chain = { id: nid('ch'), title: input.title, status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: input.ownerSessionId, workspaceDir: input.workspaceDir ?? null, checklistContractVersion: input.checklistContractVersion === 1 ? 1 : null, createdAt: Date.now() };
     await this.emit({ chainId: chain.id, taskId: null, kind: 'chain/created', payload: { ...chain }, author: actor, at: Date.now() });
     return chain;
   }
@@ -292,6 +292,18 @@ export class KanbanService {
       if (missing.length > 0) {
         await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: 'delivery required: ' + missing.join(', ') }, author: 'system', at: Date.now() });
         throw new Error('delivery required: ' + missing.join(', '));
+      }
+    }
+    if (t.assignee === 'p' && t.mode === 'openspec') {
+      const chain = this.state.chains.get(t.chainId);
+      if (!chain) throw new Error('unknown chain: ' + t.chainId);
+      const missing = missingChecklistContractKeys(chain, handoff);
+      if (chain.checklistContractVersion === 1 && missing.length > 0) {
+        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: 'checklist_contract required: ' + missing.join(', ') }, author: 'system', at: Date.now() });
+        throw new Error('checklist_contract required: ' + missing.join(', '));
+      }
+      if (chain.checklistContractVersion !== 1 && !this.state.events.some((event) => event.chainId === t.chainId && event.kind === 'chain/checklist-legacy')) {
+        await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: {}, author: 'system', at: Date.now() });
       }
     }
     // v2 断代：w:file 交付键随旧 w1 预取阶段移除，manifest 校验块同步删除

@@ -59,6 +59,7 @@ export interface ReviewEvidence {
 export type EventKind =
   | 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/aborted' | 'chain/blocked' | 'chain/root-task-set'
   | 'chain/audit-warning' | 'chain/audit-confirmed'
+  | 'chain/checklist-legacy'
   | 'chain/title-updated' // 链标题改名（GUI human only）
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved'
@@ -97,6 +98,7 @@ export interface Chain {
   ownerSessionId: string;
   /** 发起 /plan: 的主 agent 会话工作目录（角色会话统一创建于此，便于管理 profile 会话）。null=未捕获（GUI 建链），回退 kanban 存储。 */
   workspaceDir: string | null;
+  checklistContractVersion?: 1 | null;
   createdAt: number;
 }
 

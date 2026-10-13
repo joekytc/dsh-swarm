@@ -1,5 +1,6 @@
 // src/domain/delivery-contract.ts
-import type { BoardState, Handoff, Role, TaskMode } from './types.js';
+import type { BoardState, Chain, Handoff, Role, TaskMode } from './types.js';
+import { validateOpenSpecChecklistContractV1 } from './openspec-checklist.js';
 import { isAllowedWikiPagePath, isLocalKbPagePath, KB_PAGE_NAMESPACES_HINT } from '../wiki/page-path.js';
 
 /**
@@ -82,6 +83,12 @@ export function missingDeliveryKeys(assignee: Role, mode: TaskMode, handoff: Han
     }
   }
   return missing;
+}
+
+export function missingChecklistContractKeys(chain: Chain, handoff: Handoff | undefined): string[] {
+  if (chain.checklistContractVersion !== 1) return [];
+  const result = validateOpenSpecChecklistContractV1(handoff?.metadata?.['checklist_contract']);
+  return result.ok ? [] : result.errors;
 }
 
 export function hasRequiredDelivery(assignee: Role, mode: TaskMode, handoff: Handoff | undefined): boolean {

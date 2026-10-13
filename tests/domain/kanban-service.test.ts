@@ -12,6 +12,41 @@ async function fresh(kbUrlBase?: string) {
 }
 
 describe('KanbanService', () => {
+  it('persists checklist contract version on new chains', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      expect(chain.checklistContractVersion).toBe(1);
+      expect((await svc.snapshot()).chains.get(chain.id)?.checklistContractVersion).toBe(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocks v1 P openspec completion when checklist contract is missing', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec', parents: [] }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await expect(svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/repo/openspec/changes/a', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id })).rejects.toThrow('checklist_contract');
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.status).toBe('blocked');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('allows legacy P openspec completion and records one warning per chain', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
+      const metadata = { artifacts_path: '/repo/openspec/changes/a', pt_decision: { needed: false } };
+      const p1 = await svc.createTask({ chainId: chain.id, title: 'p1', assignee: 'p', mode: 'openspec', parents: [] }, 'v');
+      await svc.claimTask(p1.id, 'system');
+      await svc.completeTask(p1.id, { summary: 'plan', metadata, completedAt: Date.now() }, 'p', { boundTaskId: p1.id });
+      const p2 = await svc.createTask({ chainId: chain.id, title: 'p2', assignee: 'p', mode: 'openspec', parents: [p1.id] }, 'v');
+      await svc.claimTask(p2.id, 'system');
+      await svc.completeTask(p2.id, { summary: 'plan', metadata, completedAt: Date.now() }, 'p', { boundTaskId: p2.id });
+      expect((await svc.snapshot()).events.filter((event) => event.kind === 'chain/checklist-legacy')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('creates chain and approves spec card then executes task flow', async () => {
     const { svc, dir } = await fresh();
     try {
