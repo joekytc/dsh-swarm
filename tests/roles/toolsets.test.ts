@@ -777,7 +777,7 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
 
 // ── 独立评审（standalone DT）：buildStandaloneDtGuard 全局 guard ──
 import { buildStandaloneDtGuard, registerStandaloneReviewerTools, isRoleComposed } from '../../src/roles/toolsets.js';
-import { markRoleComposition } from '../../src/dispatcher/agent-runner.js';
+import { markRoleComposition } from '../../src/dispatcher/runner-setup.js';
 
 describe('buildStandaloneDtGuard (独立评审全局 guard)', () => {
   // 独立 DT fake：preset=kanban-dt、无角色组合标记、session id 非 kbn- 前缀（dsh web 直聊形态）

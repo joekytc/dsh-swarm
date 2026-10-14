@@ -7,7 +7,7 @@ import { isInsideKbRoot, ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
-import { isRoleComposed } from '../dispatcher/agent-runner.js';
+import { isRoleComposed } from '../dispatcher/runner-setup.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
