@@ -6,7 +6,7 @@ import { registerMainSessionTools } from './tools/main-session-tools.js';
 import { installRolePresets } from './roles/preset-installer.js';
 import { installLlWikiSkill } from './roles/skill-installer.js';
 import { registerKanbanHttp } from './routes/kanban-http.js';
-import { startDispatcher } from './dispatcher/dispatcher.js';
+import { startDispatcher } from './dispatcher/assembly.js';
 import { installModelChainHooks } from './dispatcher/model-chain.js';
 import { logToDispatcherLog } from './dispatcher/agent-runner.js';
 import { ConfigProvider } from './services/config-provider.js';

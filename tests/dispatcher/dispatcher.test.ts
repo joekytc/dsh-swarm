@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { Dispatcher, makeWakeImpl } from '../../src/dispatcher/dispatcher.js';
+import { Dispatcher } from '../../src/dispatcher/dispatcher.js';
+import { makeWakeImpl } from '../../src/dispatcher/assembly.js';
 import { reconcileOrchestrations, collectExecutingChains } from '../../src/dispatcher/reconcile.js';
 import { STALL_WATCHDOG_TICKS, STALL_WATCHDOG_REWAKE_LIMIT } from '../../src/dispatcher/stall-watchdog.js';
 import { EventWaker } from '../../src/dispatcher/event-waker.js';
