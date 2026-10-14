@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
-import { markRoleComposition } from '../../src/dispatcher/runner-setup.js';
+import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';

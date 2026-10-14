@@ -3,52 +3,19 @@
  *  installCleanFsTools / markRoleComposition / PT-DT 护栏 / P-W 护栏 / git 凭据注入，顺序即契约。
  *  闭包体与技术注释逐字随迁；V 会话（v-session.ts）的 setup 与 runner setup 差异是刻意行为，
  *  两版零交叉引用、零共享抽象，严禁互相吸收。
- *  角色组合标记身份符号（WeakMap+两函数+marker 类型，c10 预迁至此并导出；c11 再迁 session-identity.ts）：
- *  agent-runner 与本文件的依赖恰为单向（agent-runner → runner-setup），避免工厂/标记互引成环。 */
+ *  角色组合标记身份符号（WeakMap+两函数+marker 类型）与 runner 版 SetupAgent 已迁至
+ *  session-identity.ts（c11 共享类型家），本文件经 import 消费 markRoleComposition/SetupAgent。 */
 import type { Context } from '@deepseek-ai/cordis';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { Role, Task } from '../domain/types.js';
+import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools } from '../roles/toolsets.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
-
-/** AgentSetup 第二参：宿主显式传入的未发布 Agent 实例。DSH 0.2.0 起 AgentSetup 为双参签名
- *  (agentCtx, agent)，且 ctx.agent 便捷挂载已移除——agent 只能经该参数获得，不再从 agentCtx 读取。 */
-export interface SetupAgent {
-  session?: { append?(type: string, data: unknown): void } | undefined;
-}
-
-/** 角色组合标记（会话10事故根因A）：setup 成功组合角色工具面后写入，live 复用前校验。 */
-export interface RoleCompositionMarker { role: Role; taskId: string }
-
-/** 组合标记存储：按 Agent 实例（incarnation）键控的进程内 WeakMap。
- *  机制取舍（探明宿主 lib 后确定）：
- *  - 不用 session.append('kanban/role-composition')：自定义事件类型不在宿主 KNOWN_SESSION_EVENT_TYPES
- *    （dsh-session/lib/types/known-event-types.js），持久化读路径 assertEventsSupported
- *    （dsh-session-persistence/lib/index.js:1117）对未标 ignorable 的未知类型整份拒绝加载
- *    （SessionFormatUnsupportedError）→ 会话日志变成无法 resume 的毒日志；且 append 公共 API
- *    不暴露 ignorable 信封字段，无法规避。
- *  - 不用 agentCtx.provide：cordis 服务 store 的 isolate 键解析到根作用域
- *    （cordis/lib/index.js provide → ctx.root[symbols.isolate][name]），多 agent 同名 provide 冲突。
- *  - WeakMap 按 incarnation 键控：GUI 重开同名会话是新 Agent 实例 → 查不到标记 → 不盲用；
- *    实例被回收标记随 GC 消失，无泄漏。 */
-export const roleCompositions = new WeakMap<object, RoleCompositionMarker>();
-
-/** 写入角色组合标记（setup 在 installRoleTools 成功后调用；导出仅供测试直接构造标记场景）。 */
-export function markRoleComposition(agent: unknown, marker: RoleCompositionMarker): void {
-  if (agent && typeof agent === 'object') roleCompositions.set(agent as object, marker);
-}
-
-/** 只读判定：该 agent incarnation 是否带角色组合标记（全局 guard 消费；不读 marker 内容）。
- *  与 markRoleComposition 同一 WeakMap 单一事实源；未标记 incarnation（GUI 新开/子代理）
- *  返回 false。 */
-export function isRoleComposed(agent: unknown): boolean {
-  return !!agent && typeof agent === 'object' && roleCompositions.has(agent as object);
-}
+import { markRoleComposition, type SetupAgent } from './session-identity.js';
 
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；

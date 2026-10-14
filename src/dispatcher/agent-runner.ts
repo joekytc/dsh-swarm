@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { Role, Task } from '../domain/types.js';
+import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
 import { registerDtTaskChain, unregisterDtTaskChain } from '../roles/toolsets.js';
@@ -16,16 +16,9 @@ import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import { isPathInside, resolveTargetRepoDir } from './target-repo.js';
 import { buildContext } from './task-context.js';
-import { createTaskSetup, roleCompositions, type SetupAgent } from './runner-setup.js';
-
-interface AgentLike {
-  followup(msg: unknown): void;
-  whenIdle(): Promise<void>;
-  /** 事件条目形态与落盘/读取约定（src/dispatcher/session-events.ts）对齐：
-   *  {type,seq,time,data:{...}}（name/arguments 在 data 下），顶层展开（live 内存形态）经 toolName/eventType 兼容读取。
-   *  0.1.2（DSH-0.1.2-A4-03）：Session.events getter 已移除；seq = 日志长度，增量读 snapshotEvents(fromSeq)。 */
-  session: { seq: number; snapshotEvents(fromSeq?: number, toSeqExclusive?: number): Array<{ type?: string; seq?: number; time?: unknown; name?: string; data?: Record<string, unknown> }> };
-}
+import { createTaskSetup } from './runner-setup.js';
+import type { AgentLike, SetupAgent } from './session-identity.js';
+import { resumeOrReuse } from './session-identity.js';
 
 /** 目标仓库在会话工作空间外、已 claim+block 等待用户授权且尚未建会话的任务集合（key=taskId）。
  *  人工放行后再次调度会重新询问；已授权后从集合移除。仅进程内记忆，重启后从事件日志恢复（block 事件仍在）。 */
@@ -182,7 +175,7 @@ export class AgentRunner {
         if (candidates.length === 0) {
           // 无任何候选配置：不传 agentOptions（用部署默认），单次尝试
           agent = hasRunHistory
-            ? await this.resumeOrReuse(
+            ? await resumeOrReuse(
                 this.ctx.get('agents') as unknown as { resume(o: unknown): Promise<{ agent: AgentLike }>; get?(id: string): AgentLike | undefined },
                 task.resumeSessionId ?? `kbn-${taskId}`,
                 { setup, role: task.assignee, taskId: task.id },
@@ -204,7 +197,7 @@ export class AgentRunner {
               // hasRunHistory → resumeOrReuse 直接返回 AgentLike（内部已解包 .agent）；create 返回 { agent } 需解包。
               // 统一归一化为 AgentLike，避免二次解包（h.agent=undefined → if(!agent) 误标 failed）。
               const h = hasRunHistory
-                ? await this.resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
+                ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
                 : (await agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })).agent;
               agent = h;
               chainStartIndex = candidateIndex;
@@ -379,61 +372,6 @@ export class AgentRunner {
     } finally {
       if (task.assignee === 'dt') unregisterDtTaskChain(task.id);
     }
-  }
-
-  /** resume 前先查 agents registry 同名会话是否仍 live——live 且组合标记匹配（role+taskId 一致）才复用。
-   *  会话10事故根因A：此前对 live agent 盲复用——GUI 打开同名会话产生的默认组合 incarnation
-   *  没有角色 preset/kanban_complete 工具面（setup 被跳过），模型只能把交付塞 kanban_comment。
-   *  现在标记缺失/不匹配时按宿主能力降级（探明结论）：
-   *  - (i) dispose 不可行：AgentHandle.dispose 仅创建者持有（dsh-agent types/index.d.ts:155-158，
-   *    "ctx.agents.get(id) still returns a bare Agent"），无从释放他人 incarnation。
-   *  - (ii) 修复可行（生产主路径）：Agent.ctx 公开（runtime-types.d.ts:72）且经它访问的 tools 注册表
-   *    可枚举/可注册（ToolRuntime.get(name, scope) 返回该 scope 可见定义；register 经 traced ctx 落到
-   *    该 agent 的 scope 层）→ 重跑 setup 幂等补挂（effort/approval/sandbox/preset/角色工具/护栏），
-   *    补挂后必须验证 kanban_complete 可见才算修复成功。kanban_complete 是所有 runner 角色
-   *    （p/w/d/pt/dt）都注册的任务工具，且全局面只读子集不含它（main-session-tools.ts:134），
-   *    故「scope 内可见 kanban_complete」⟺「该 incarnation 经我方角色 setup 组合过」。
-   *  - (iii) 兜底：工具注册表不可达（异常宿主/测试桩）→ 抛错走 failTask。错误信息刻意不含
-   *    isInfraError 关键词 → attempts+1 计入重试预算：每次重派都会撞同一个 live 错误 incarnation
-   *    直至重试预算耗尽——有界，不会形成无限重派循环（若误标 infra 则 attempts 不递增才会无限）。
-   *  agents.get 未实现 → 回退 resume（原行为不回归）。 */
-  private async resumeOrReuse(
-    agents: { resume(o: unknown): Promise<{ agent: AgentLike }>; get?(id: string): AgentLike | undefined },
-    sessionId: string,
-    opts: { agentOptions?: AgentModelOptions; setup: (c: Context, agent?: SetupAgent) => Promise<void>; role: Role; taskId: string },
-  ): Promise<AgentLike> {
-    const live = agents.get?.(sessionId);
-    if (live) {
-      // 标记匹配（同 incarnation、同角色、同卡）→ 与 setup 组合完全一致 → 安全复用（原行为收窄版）
-      const marker = typeof live === 'object' && live !== null ? roleCompositions.get(live as object) : undefined;
-      if (marker && marker.role === opts.role && marker.taskId === opts.taskId) return live;
-      // 标记缺失/不匹配 → 绝不盲用。工具注册表（live.ctx.tools，与 installRoleTools 同一访问路径）：
-      const liveCtx = (live as unknown as { ctx?: Context }).ctx;
-      const toolsSvc = liveCtx ? (liveCtx as unknown as { tools?: { get?(name: string, scope?: unknown): unknown } }).tools : undefined;
-      if (toolsSvc?.get) {
-        if (toolsSvc.get('kanban_complete', live)) {
-          // 工具面完备但标记缺失/不匹配：标记写入失败的历史 incarnation，或旧/手工数据把
-          // resumeSessionId 指向同角色其它卡（注：2026-09-07 起 createReworkTask 不再继承源卡
-          // resumeSessionId——返工卡走自己的 kbn-<id> 会话，此「跨卡复用」分支为 dead path 防御）——
-          // 验证过工具面后复用，不重复补挂（重复 register 同名工具会被 dsh-tools 拒绝）。
-          return live;
-        }
-        // GUI 默认组合 incarnation：缺 kanban_complete → 重跑 setup 幂等补挂后复用。
-        // setup 对 live ctx 的各步均可加：effort waterfall/approval+sandbox append（known 事件类型、
-        // latest-wins）/preset mount（bindings 覆盖）/角色工具（此前为默认组合，无同名冲突）/护栏。
-        // 双参签名（0.2.0）：repair 重跑 setup 时显式传 live agent 实例（标记随修复自愈）。
-        await opts.setup(liveCtx as Context, live as SetupAgent);
-        if (toolsSvc.get('kanban_complete', live)) return live; // 修复后必须验证到位，防静默半修复
-        throw new Error('live session composition repair failed: kanban_complete still missing after re-setup (session ' + sessionId + ')');
-      }
-      // (iii)：既无标记又无法访问工具注册表 → 拒绝盲复用（会复现事故），failTask 有界重试（见上）。
-      throw new Error('live session composition mismatch and unverifiable (no marker, no tool registry): ' + sessionId + ' — refusing blind reuse (incident root cause A)');
-    }
-    const { agentOptions, setup } = opts;
-    const resumeOpts: Record<string, unknown> = { resumeSessionId: SessionId(sessionId), setup };
-    if (agentOptions) resumeOpts['agentOptions'] = agentOptions;
-    const h = await agents.resume(resumeOpts);
-    return h.agent;
   }
 
   /** D(execute) 目标仓库在会话工作空间外时，跑 D 前询问用户是否允许。
