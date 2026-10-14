@@ -13,16 +13,11 @@ import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
 import { sessionPresetOf } from './session-preset.js';
 import { mergeDAfterReview, reconcilePendingMerges } from './merge-gate.js';
+import type { AgentModelOptions } from './model-candidates.js';
 import { buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
-
-export interface AgentModelOptions {
-  provider: string;
-  model: string;
-  reasoningEffort?: string;
-}
 
 /** 读取部署默认模型（settings 的 agent-default-model 优先，其次 dsh-agent-default-model），角色未单独配置时回退使用。 */
 export function resolveDefaultModel(ctx: Context): AgentModelOptions | undefined {

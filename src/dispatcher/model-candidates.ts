@@ -1,7 +1,12 @@
 // src/dispatcher/model-candidates.ts
 import type { KanbanConfig } from '../config.js';
 import type { Role } from '../domain/types.js';
-import type { AgentModelOptions } from './dispatcher.js';
+
+export interface AgentModelOptions {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+}
 
 /** 单角色降级候选上限（与 config schema .max(2)、config-override 校验同口径）。 */
 const MAX_FALLBACKS = 2;

@@ -1,8 +1,7 @@
 // src/dispatcher/model-chain.ts
 import type { KanbanConfig } from '../config.js';
 import type { Role } from '../domain/types.js';
-import type { AgentModelOptions } from './dispatcher.js';
-import { buildModelCandidates } from './model-candidates.js';
+import { buildModelCandidates, type AgentModelOptions } from './model-candidates.js';
 import { agentPresetSelected } from './session-events.js';
 
 export interface ModelChainState {

@@ -12,7 +12,7 @@ import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlan
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
-import { buildModelCandidates, isModelUnavailableError } from './model-candidates.js';
+import { buildModelCandidates, isModelUnavailableError, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
 import { toolName, isGuardSynthesizedReply, lastTurnEnd } from './session-events.js';
 import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
@@ -22,7 +22,6 @@ import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-
 import { isPathInside, resolveTargetRepoDir } from './target-repo.js';
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
 import { slimParentMetadata } from './context-dedup.js';
-import type { AgentModelOptions } from './dispatcher.js';
 
 interface AgentLike {
   followup(msg: unknown): void;

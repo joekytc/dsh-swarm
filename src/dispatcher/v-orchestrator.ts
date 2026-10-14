@@ -10,8 +10,7 @@ import { resolveTaskParents } from '../domain/task-parents.js';
 import { missingParentDelivery } from '../domain/delivery-contract.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { toolArgs, toolName, replayModel } from './session-events.js';
-import type { AgentModelOptions } from './dispatcher.js';
-import { buildModelCandidates, isModelUnavailableError } from './model-candidates.js';
+import { buildModelCandidates, isModelUnavailableError, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 
