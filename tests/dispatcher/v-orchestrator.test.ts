@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { VOrchestrator, PHASE_INSTRUCTIONS, type ChainOrchestration } from '../../src/dispatcher/v-orchestrator.js';
+import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
+import { PHASE_INSTRUCTIONS, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';

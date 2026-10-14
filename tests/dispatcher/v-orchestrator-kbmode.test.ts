@@ -1,6 +1,7 @@
 // tests/dispatcher/v-orchestrator-kbmode.test.ts
 import { describe, it, expect, vi } from 'vitest';
-import { buildPhaseInstruction, PHASE_INSTRUCTIONS, VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
+import { buildPhaseInstruction, PHASE_INSTRUCTIONS } from '../../src/dispatcher/phase-model.js';
+import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
