@@ -13,6 +13,7 @@ import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
 import { sessionPresetOf } from './session-preset.js';
 import { mergeDAfterReview, reconcilePendingMerges } from './merge-gate.js';
+import { logToFile } from './dispatcher-log.js';
 import type { AgentModelOptions } from './model-candidates.js';
 import { buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
@@ -83,11 +84,6 @@ function saveLastSeq(stateFile: string, lastSeq: number): void {
   try {
     writeFileSync(stateFile, JSON.stringify({ lastSeq }));
   } catch { /* 忽略写失败：事件日志仍是事实源 */ }
-}
-
-/** 把 [dsh-swarm] 关键事件追加到 storageDir/dispatcher.log，便于无控制台时观测调度器状态。 */
-function logToFile(file: string, msg: string): void {
-  try { writeFileSync(file, new Date().toISOString() + ' ' + msg + '\n', { flag: 'a' }); } catch { /* 忽略写失败 */ }
 }
 
 /** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
