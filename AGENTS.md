@@ -12,7 +12,7 @@
 | `src/services/` | 插件服务：KanbanProvider、ConfigProvider、im-delivery、llm-catalog |
 | `src/tools/` | 主会话模型工具：spec_card_*、kanban 只读子集、wiki_*、prefetch_*、前缀路由 |
 | `src/routes/` | Web GUI 数据桥：`/kanban/*` HTTP+SSE |
-| `src/dispatcher/` | 调度层：event-waker、v-orchestrator（阶段机）、agent-runner、watchdog、chain-auditor、merge-gate、session-events |
+| `src/dispatcher/` | 调度层：三壳 dispatcher（tick 引擎）/v-orchestrator（wakeV 骨架）/agent-runner（runTask 骨架）+ assembly（组装根）、reconcile、stall-watchdog（防线①）、phase-model、review-convergence、v-session、task-context、runner-setup、session-identity、dispatcher-log、model-candidates、watchdog、chain-auditor、merge-gate、session-events 等小件 |
 | `src/roles/` + `personas/` | 6 个角色裁剪 preset 安装与阶段指令模板 |
 | `src/wiki/` | wiki 客户端 |
 | `src/config.ts` | Schemastery 配置 schema 与默认值 |
@@ -33,7 +33,7 @@ python tests/e2e/gui-check.py --url http://127.0.0.1:3080/   # GUI 冒烟（需�
 验证面与改动面对齐，不默认全量：
 
 - `src/domain/**` → typecheck + 领域 vitest + build。
-- 改 stall/看门狗 → 必须同步三层测试（v-orchestrator、dispatcher、domain 状态机）。
+- 改 stall/看门狗（stall-watchdog.ts / v-orchestrator 内建 stall）→ 必须同步三层测试（v-orchestrator、dispatcher、domain 状态机）。
 - `client/**` → client vitest + `build:client`。
 - 配置 schema → `dsh --dump-config` 核对 + config 测试。
 
@@ -56,11 +56,11 @@ python tests/e2e/gui-check.py --url http://127.0.0.1:3080/   # GUI 冒烟（需�
 - **预取 manifest**（prefetch-manifest.ts）：仅 `w:file` 且带 manifest 才 schema 校验；非法阻塞；缺省不阻塞（legacy 兼容）。
 - **任务父级**（task-parents.ts）：只解析 done/archived 父卡；`w:kb` 特判 w3→D、w2→P。父卡缺交付发 `[delivery-required]` 评论并停住。
 - **PT 判定**（pt_decision）：P 卡 complete 时 handoff metadata 必须带 `pt_decision = { needed, reason? }`（needed=true 时 reason 必填，硬闸；缺则 blocked）。`needed=false` → V 跳过 PT 直接进 W2。判定输入 = P 的交接（V 只读不自判）；复杂度清单写在 V 建 P 卡的模板（PHASE_INSTRUCTIONS.p）。
-- **P/PT 收敛闸**（v-orchestrator.handleReviewCompletion）：仅 PT + 复审轮（reviewAttempt≥1）生效——旧账清零（无未修复 legacy 条目）且无未解决 critical 时，fail 降级为 pass（新问题转下游「评审遗留建议」+ `[review-final]` 留痕）。PT 须给对账条目标 `legacy: true`；complete 闸另有口径锁死：PT 判 fail 必须至少一条未解决 critical/high。
+- **P/PT 收敛闸**（review-convergence.handleReviewCompletion）：仅 PT + 复审轮（reviewAttempt≥1）生效——旧账清零（无未修复 legacy 条目）且无未解决 critical 时，fail 降级为 pass（新问题转下游「评审遗留建议」+ `[review-final]` 留痕）。PT 须给对账条目标 `legacy: true`；complete 闸另有口径锁死：PT 判 fail 必须至少一条未解决 critical/high。
 - **done 不可变**：评审失败不改写 done 卡，走 createReworkTask 新返工卡（独立会话 `kbn-<reworkId>`，resumeSessionId=null；reviewAttempt+1；body 追加「本轮修复清单」携带上一轮 issues 全文）；超 maxReworksPerRole（pt=3/dt=3）→ review/gave-up + `[review-final]` + IM「评审超限待裁决」。
 - **checklist 合同**（openspec-checklist.ts + checklist-lifecycle.ts）：所有新 /openspec: 链为 v1（`chain/created` 缺 `checklistContractVersion` 投影归一 null = legacy，只放行并留一次 `chain/checklist-legacy` 兼容留痕，不阻断）。v1 硬闸三处：P complete 缺/坏 `metadata.checklist_contract` → blocked；D/DT/W3 complete 经 checklistLifecycleHook（独立单槽，位于 gateHook/evidenceCheckHook 后）核对真实 tasks.md——合同唯一机器权威 = 同链最新已完成 P/openspec handoff；tasksPath 必须绝对且等于 artifactsPath/tasks.md，越界/不可读/缺 ref/未全勾 fail-closed（emit task/blocked 后 throw，不写 task/completed）。D 只在验证后勾选：绑定提交 diff 必须逐 ref 含 `[ ]`→`[x]`（文件已勾但提交无变更 = checklist-commit-mismatch）。W3 report.tasks 按合同 ref/text/order/done 与真实文件对账，缺项/乱序/文本漂移/谎报 done 拒绝 complete；W3 只读不代勾。
 - **人工出口仅 human**：`kanban_waive_review`（评审豁免，reviewStatus∈{failed,gave-up}→waived）/ `kanban_reopen_chain`（blocked→executing）。GUI：任务详情「豁免评审」/ 链头「人工恢复」；HTTP：`POST /kanban/action {type:waive-review|reopen-chain}`；服务层 `can()` 仅 human。
-- **停滞四防线**：wakeV 异常落盘（dispatcher.log）→ V 内建 stall（异常收场也计数）→ /openspec: 同步等首卡（fail-open）→ dispatcher 链级看门狗（90s×重唤醒3次 → `[create-failed]` + chain/blocked）。
+- **停滞四防线**：wakeV 异常落盘（assembly.ts makeWakeImpl，dispatcher.log）→ V 内建 stall（v-orchestrator.ts，防线②）→ /openspec: 同步等首卡（fail-open）→ dispatcher 链级看门狗（stall-watchdog.ts，防线①：90s×重唤醒3次 → `[create-failed]` + chain/blocked）。
 - **链完成钩子顺序**：先 chain-auditor（孤儿写入告警→人工 audit-confirm），后 merge-gate（checkout TARGET_BRANCH → merge --no-ff feature → push；幂等：`[merge-done]` 或 merge-base --is-ancestor）。
 
 ## 5. 运行时事实（易错边界，规则化记录）
