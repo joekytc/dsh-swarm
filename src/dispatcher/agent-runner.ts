@@ -16,7 +16,7 @@ import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-
 import { isPathInside, resolveTargetRepoDir } from './target-repo.js';
 import { buildContext } from './task-context.js';
 import { createTaskSetup } from './runner-setup.js';
-import type { AgentLike, SetupAgent } from './session-identity.js';
+import type { AgentLike } from './session-identity.js';
 import { resumeOrReuse } from './session-identity.js';
 
 /** 目标仓库在会话工作空间外、已 claim+block 等待用户授权且尚未建会话的任务集合（key=taskId）。

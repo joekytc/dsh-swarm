@@ -1,0 +1,28 @@
+/** setup 家族（agent-runner.ts 三拆之第二拆）：runTask 内 setup 闭包整体外迁为 createTaskSetup
+ *  工厂——effort waterfall / approval+sandbox 种子 / preset mountOrRecompose / installRoleTools /
+ *  installCleanFsTools / markRoleComposition / PT-DT 护栏 / P-W 护栏 / git 凭据注入，顺序即契约。
+ *  闭包体与技术注释逐字随迁；V 会话（v-session.ts）的 setup 与 runner setup 差异是刻意行为，
+ *  两版零交叉引用、零共享抽象，严禁互相吸收。
+ *  角色组合标记身份符号（WeakMap+两函数+marker 类型）与 runner 版 SetupAgent 已迁至
+ *  session-identity.ts（c11 共享类型家），本文件经 import 消费 markRoleComposition/SetupAgent。 */
+import type { Context } from '@deepseek-ai/cordis';
+import type { KanbanService } from '../domain/kanban-service.js';
+import type { ConfigProvider } from '../services/config-provider.js';
+import type { Task } from '../domain/types.js';
+import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
+import { type SetupAgent } from './session-identity.js';
+/** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
+ *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
+ *  guard 注册顺序 = 契约：PT/DT 护栏在 markRoleComposition 后、P/W 护栏随后、git 凭据最后。 */
+export declare function createTaskSetup(deps: {
+    ctx: Context;
+    kanban: KanbanService;
+    wiki: WikiVaultClient;
+    configProvider: ConfigProvider;
+}, scope: {
+    task: Task;
+    taskId: string;
+    isDExecute: boolean;
+    dRepo: string | null | undefined;
+    sessionCwd: string;
+}): (agentCtx: Context, agent?: SetupAgent) => Promise<void>;

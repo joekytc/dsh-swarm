@@ -1,0 +1,45 @@
+import type { Context } from '@deepseek-ai/cordis';
+import type { ConfigProvider } from '../services/config-provider.js';
+import { KanbanProvider } from '../services/kanban-provider.js';
+import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
+import { EventWaker } from './event-waker.js';
+import type { ChainOrchestration } from './phase-model.js';
+import { VOrchestrator } from './v-orchestrator.js';
+import { AgentRunner } from './agent-runner.js';
+import { Watchdog } from './watchdog.js';
+import { ChainAuditor } from './chain-auditor.js';
+import type { AgentModelOptions } from './model-candidates.js';
+import type { KanbanService } from '../domain/kanban-service.js';
+import { Dispatcher } from './dispatcher.js';
+/** 读取部署默认模型（settings 的 agent-default-model 优先，其次 dsh-agent-default-model），角色未单独配置时回退使用。 */
+export declare function resolveDefaultModel(ctx: Context): AgentModelOptions | undefined;
+/** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
+ *  原实现仅 console.error，无控制台运行时零痕迹（排障最大障碍）。吞异常是为防 withTimeout
+ *  超时后迟到的 rejection 变 unhandledRejection；onSettled（saveOrchs）无论成败都执行。 */
+export declare function makeWakeImpl(wakeV: (chainId: string) => Promise<void>, logFile: string, onSettled: () => void): (chainId: string) => Promise<void>;
+/** 调度层运行时组件纯对象（design.md D4）：恰好 13 个组件依赖。钩子注册、guard 注册、
+ *  provider 注入、dispose、start、IIFE 等副作用装配一律不进 runtime（注册即副作用、
+ *  随 dispose 清理，副作用非组件依赖），全部留在 startDispatcherInner 装配批。 */
+export interface DispatcherRuntime {
+    kanban: KanbanService;
+    wiki: WikiVaultClient;
+    defaultModel: AgentModelOptions | undefined;
+    orchestrations: Map<string, ChainOrchestration>;
+    saveOrchs: () => void;
+    vOrch: VOrchestrator;
+    auditor: ChainAuditor;
+    runner: AgentRunner;
+    watchdog: Watchdog;
+    dispatcher: Dispatcher;
+    waker: EventWaker;
+    logFile: string;
+    storageDir: string;
+}
+/** 构造调度层全部组件（纯构造、零副作用装配）：构造语句按原 startDispatcherInner 相对顺序
+ *  （kanban → wiki → defaultModel → orchestrations/saveOrchs → vOrch → auditor → waker →
+ *  runner → watchdog → dispatcher）。 */
+export declare function buildDispatcherRuntime(ctx: Context, configProvider: ConfigProvider, storageDir: string, logFile: string, provider: KanbanProvider, agents: unknown): DispatcherRuntime;
+/** 调度层装配：事件唤醒 V（逐阶段建卡）+ 每任务一次性角色 agent + 心跳看门狗。
+ *  仅在 agents 与 kanban 服务同时可用时由插件入口调用（不依赖可能已错过的 ready 事件）。
+ *  收 ConfigProvider——storageDir 取启动时快照；wiki/模型链经 getEffective() 调用时热读取。 */
+export declare function startDispatcher(ctx: Context, configProvider: ConfigProvider): void;

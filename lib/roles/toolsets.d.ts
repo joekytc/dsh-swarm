@@ -3,7 +3,7 @@ import { KanbanService } from '../domain/kanban-service.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import type { Role } from '../domain/types.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import { isRoleComposed } from '../dispatcher/agent-runner.js';
+import { isRoleComposed } from '../dispatcher/session-identity.js';
 export { isRoleComposed };
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */

@@ -1,5 +1,5 @@
 import type { KanbanConfig } from '../config.js';
-import type { AgentModelOptions } from './dispatcher.js';
+import { type AgentModelOptions } from './model-candidates.js';
 export interface ModelChainState {
     candidates: AgentModelOptions[];
     index: number;
