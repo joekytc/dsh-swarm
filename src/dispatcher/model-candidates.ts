@@ -60,3 +60,32 @@ export function isModelUnavailableError(err: unknown): boolean {
   if (msg.includes('provider') && (msg.includes('unavailable') || msg.includes('not') || msg.includes('fail'))) return true;
   return msg.includes('model') && (msg.includes('unavailable') || msg.includes('not found') || msg.includes('no adapter'));
 }
+
+/**
+ * 模型候选循环唯一事实源（v-session.ts V 会话与 agent-runner.ts 任务会话两处候选循环合一）：
+ * 逐候选 spawn → 成功则 await onSpawned(...)（registerModelChain/审计评论/chainStartIndex 等
+ * 调用方特有副作用挂钩）后返回该候选产物；非 model 错误（isModelUnavailableError=false）立即
+ * throw；model 错误 console.error 后累计 lastErr；候选耗尽 throw lastErr。
+ */
+export async function spawnWithCandidates<T>(opts: {
+  candidates: AgentModelOptions[];
+  spawn: (candidate: AgentModelOptions) => Promise<T>;
+  /** 候选不可用 console.error 前缀差异（V 为 'V '，runner 缺省 ''），保证两处文案逐字节不变 */
+  unavailableLogPrefix?: string;
+  /** spawn 成功后回调（registerModelChain/评论/chainStartIndex 等调用方特有副作用在此挂钩） */
+  onSpawned?: (spawned: T, candidateIndex: number, candidate: AgentModelOptions) => void | Promise<void>;
+}): Promise<T> {
+  let lastErr: unknown = null;
+  for (const [candidateIndex, candidate] of opts.candidates.entries()) {
+    try {
+      const spawned = await opts.spawn(candidate);
+      await opts.onSpawned?.(spawned, candidateIndex, candidate);
+      return spawned;
+    } catch (err) {
+      lastErr = err;
+      if (!isModelUnavailableError(err)) throw err; // 非 model 错误立即失败
+      console.error('[dsh-swarm][debug] ' + (opts.unavailableLogPrefix ?? '') + 'model candidate unavailable ' + String(candidate.provider) + '/' + String(candidate.model) + ': ' + String(err));
+    }
+  }
+  throw lastErr;
+}

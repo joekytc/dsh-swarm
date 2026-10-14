@@ -8,7 +8,7 @@ import { installLlWikiSkill } from './roles/skill-installer.js';
 import { registerKanbanHttp } from './routes/kanban-http.js';
 import { startDispatcher } from './dispatcher/assembly.js';
 import { installModelChainHooks } from './dispatcher/model-chain.js';
-import { logToDispatcherLog } from './dispatcher/agent-runner.js';
+import { logToDispatcherLog } from './dispatcher/dispatcher-log.js';
 import { ConfigProvider } from './services/config-provider.js';
 import { wireImDelivery } from './services/im-delivery.js';
 import type { LlmRuntimeLike } from './services/llm-catalog.js';

@@ -1,17 +1,16 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import { writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
 import { registerDtTaskChain, unregisterDtTaskChain } from '../roles/toolsets.js';
-import { buildModelCandidates, isModelUnavailableError, type AgentModelOptions } from './model-candidates.js';
+import { buildModelCandidates, isModelUnavailableError, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
 import { toolName, isGuardSynthesizedReply, lastTurnEnd } from './session-events.js';
+import { logToDispatcherLog } from './dispatcher-log.js';
 import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import { isPathInside, resolveTargetRepoDir } from './target-repo.js';
@@ -38,16 +37,6 @@ function classifyTurnError(code: string | null, message: string): 'config' | 'tr
   if (code === 'UNKNOWN_MODEL' || code === 'UNSUPPORTED_REASONING_EFFORT' || code === 'INVALID_REQUEST') return 'config';
   if ((code ?? '').includes('QUOTA') || /quota|rate.?limit|\b429\b|insufficient balance/i.test(message) || isInfraError(message)) return 'transient';
   return 'unknown';
-}
-
-/** 关键事件追加落盘 storageDir/dispatcher.log（与 dispatcher.ts 同一文件、同一行格式）——
- *  agent-runner 未注入 logFile，按 dispatcher 同款方式经 configProvider 派生 storageDir；
- *  写失败静默忽略（日志只是观测面，事件日志才是事实源）。 */
-export function logToDispatcherLog(configProvider: ConfigProvider, msg: string): void {
-  try {
-    const storageDir = configProvider.getEffective().storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? process.cwd());
-    writeFileSync(join(storageDir, 'dispatcher.log'), new Date().toISOString() + ' ' + msg + '\n', { flag: 'a' });
-  } catch { /* 忽略写失败 */ }
 }
 
 /** 每任务一次性角色 agent：创建/resume、上下文组装、协议违规检测。 */
@@ -192,26 +181,27 @@ export class AgentRunner {
             get?(id: string): AgentLike | undefined;
           };
           let spawnError: unknown = null;
-          for (const [candidateIndex, candidate] of candidates.entries()) {
+          if (candidates.length > 0) {
             try {
-              // hasRunHistory → resumeOrReuse 直接返回 AgentLike（内部已解包 .agent）；create 返回 { agent } 需解包。
-              // 统一归一化为 AgentLike，避免二次解包（h.agent=undefined → if(!agent) 误标 failed）。
-              const h = hasRunHistory
-                ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
-                : (await agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })).agent;
-              agent = h;
-              chainStartIndex = candidateIndex;
-              // 切换成功且非首选 → 发可审计 model/fallback 评论（记录证据，不弹用户）
-              if (candidate !== candidates[0]) {
-                try {
-                  await this.kanban.comment(taskId, '[model-fallback] 主模型不可用，静默切换 ' + candidate.provider + '/' + candidate.model + '（reasoningEffort=' + (candidate.reasoningEffort ?? 'high') + '）', 'system');
-                } catch { /* 证据记录失败不影响执行 */ }
-              }
-              break;
+              agent = await spawnWithCandidates({
+                candidates,
+                // hasRunHistory → resumeOrReuse 直接返回 AgentLike（内部已解包 .agent）；create 返回 { agent } 需解包。
+                // 统一归一化为 AgentLike，避免二次解包（h.agent=undefined → if(!agent) 误标 failed）。
+                spawn: async (candidate) => hasRunHistory
+                  ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
+                  : (await agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })).agent,
+                // 切换成功且非首选 → 发可审计 model/fallback 评论（记录证据，不弹用户）
+                onSpawned: async (_spawned, candidateIndex, candidate) => {
+                  chainStartIndex = candidateIndex;
+                  if (candidate !== candidates[0]) {
+                    try {
+                      await this.kanban.comment(taskId, '[model-fallback] 主模型不可用，静默切换 ' + candidate.provider + '/' + candidate.model + '（reasoningEffort=' + (candidate.reasoningEffort ?? 'high') + '）', 'system');
+                    } catch { /* 证据记录失败不影响执行 */ }
+                  }
+                },
+              });
             } catch (err) {
               spawnError = err;
-              if (!isModelUnavailableError(err)) throw err; // 非 model 错误立即失败
-              console.error('[dsh-swarm][debug] model candidate unavailable ' + String(candidate.provider) + '/' + String(candidate.model) + ': ' + String(err));
             }
           }
           if (!agent) {

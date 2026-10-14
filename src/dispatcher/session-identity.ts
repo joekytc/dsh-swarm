@@ -12,7 +12,11 @@ import type { AgentModelOptions } from './model-candidates.js';
 /** 角色组合标记（会话10事故根因A）：setup 成功组合角色工具面后写入，live 复用前校验。 */
 export interface RoleCompositionMarker { role: Role; taskId: string }
 
-/** 组合标记存储：按 Agent 实例（incarnation）键控的进程内 WeakMap。
+/** 会话组合标记 union（c12 统一）：runner 侧存结构 marker {role,taskId}；V 会话侧存 preset id（string）。
+ *  两读取端判读互不越界：对象 marker 永不 === string 判读；string 标记永不匹配 role/taskId 结构判读。 */
+export type SessionCompositionMarker = string | RoleCompositionMarker;
+
+/** 组合标记存储（唯一 WeakMap）：按 Agent 实例（incarnation）键控的进程内 WeakMap。
  *  机制取舍（探明宿主 lib 后确定）：
  *  - 不用 session.append('kanban/role-composition')：自定义事件类型不在宿主 KNOWN_SESSION_EVENT_TYPES
  *    （dsh-session/lib/types/known-event-types.js），持久化读路径 assertEventsSupported
@@ -23,18 +27,29 @@ export interface RoleCompositionMarker { role: Role; taskId: string }
  *    （cordis/lib/index.js provide → ctx.root[symbols.isolate][name]），多 agent 同名 provide 冲突。
  *  - WeakMap 按 incarnation 键控：GUI 重开同名会话是新 Agent 实例 → 查不到标记 → 不盲用；
  *    实例被回收标记随 GC 消失，无泄漏。 */
-export const roleCompositions = new WeakMap<object, RoleCompositionMarker>();
+const sessionCompositions = new WeakMap<object, SessionCompositionMarker>();
+
+/** 写入会话组合标记（V 会话传 preset id string；角色会话经 markRoleComposition 传结构 marker）。 */
+export function markSessionComposition(agent: unknown, marker: SessionCompositionMarker): void {
+  if (agent && typeof agent === 'object') sessionCompositions.set(agent as object, marker);
+}
+
+/** 读取会话组合标记（未标记/非对象返回 undefined；判读由读取端负责，见各调用方）。 */
+export function getSessionComposition(agent: unknown): SessionCompositionMarker | undefined {
+  if (!agent || typeof agent !== 'object') return undefined;
+  return sessionCompositions.get(agent as object);
+}
 
 /** 写入角色组合标记（setup 在 installRoleTools 成功后调用；导出仅供测试直接构造标记场景）。 */
 export function markRoleComposition(agent: unknown, marker: RoleCompositionMarker): void {
-  if (agent && typeof agent === 'object') roleCompositions.set(agent as object, marker);
+  if (agent && typeof agent === 'object') sessionCompositions.set(agent as object, marker);
 }
 
 /** 只读判定：该 agent incarnation 是否带角色组合标记（全局 guard 消费；不读 marker 内容）。
  *  与 markRoleComposition 同一 WeakMap 单一事实源；未标记 incarnation（GUI 新开/子代理）
  *  返回 false。 */
 export function isRoleComposed(agent: unknown): boolean {
-  return !!agent && typeof agent === 'object' && roleCompositions.has(agent as object);
+  return !!agent && typeof agent === 'object' && sessionCompositions.has(agent as object);
 }
 
 /** AgentSetup 第二参：宿主显式传入的未发布 Agent 实例。DSH 0.2.0 起 AgentSetup 为双参签名
@@ -76,8 +91,8 @@ export async function resumeOrReuse(
   const live = agents.get?.(sessionId);
   if (live) {
     // 标记匹配（同 incarnation、同角色、同卡）→ 与 setup 组合完全一致 → 安全复用（原行为收窄版）
-    const marker = typeof live === 'object' && live !== null ? roleCompositions.get(live as object) : undefined;
-    if (marker && marker.role === opts.role && marker.taskId === opts.taskId) return live;
+    const marker = typeof live === 'object' && live !== null ? sessionCompositions.get(live as object) : undefined;
+    if (marker && typeof marker !== 'string' && marker.role === opts.role && marker.taskId === opts.taskId) return live;
     // 标记缺失/不匹配 → 绝不盲用。工具注册表（live.ctx.tools，与 installRoleTools 同一访问路径）：
     const liveCtx = (live as unknown as { ctx?: Context }).ctx;
     const toolsSvc = liveCtx ? (liveCtx as unknown as { tools?: { get?(name: string, scope?: unknown): unknown } }).tools : undefined;

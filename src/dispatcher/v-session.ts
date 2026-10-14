@@ -4,8 +4,9 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { installRoleTools } from '../roles/toolsets.js';
 import { mountOrRecompose } from '../roles/preset-installer.js';
-import { buildModelCandidates, isModelUnavailableError, type AgentModelOptions } from './model-candidates.js';
+import { buildModelCandidates, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
+import { markSessionComposition, getSessionComposition } from './session-identity.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import type { ChainOrchestration } from './phase-model.js';
 
@@ -26,10 +27,7 @@ interface SetupAgent {
 
 /** V 会话注入加固：V 会话身份标记——setup 完整成功（kanban-v preset mount + 角色工具面）后
  *  写入，live 复用前校验。与 agent-runner.ts roleCompositions 同款机制（进程内 WeakMap 按 incarnation
- *  键控：GUI 重开同名会话/宿主自建 incarnation 查不到标记 → 拒绝盲复用；实例回收标记随 GC 消失）。
- *  不直接复用其 WeakMap：其 marker 结构 {role,taskId} 面向任务会话（V 无 taskId），读取端未导出，
- *  导出需改 agent-runner.ts（硬约束禁止）。 */
-const vSessionCompositions = new WeakMap<object, string>();
+ *  键控：GUI 重开同名会话/宿主自建 incarnation 查不到标记 → 拒绝盲复用；实例回收标记随 GC 消失）。 */
 const V_SESSION_PRESET_ID = 'kanban-v';
 
 /** 宿主形态防御：dsh 0.1.2-rc.1 移除 Session.events（DSH-0.1.2-A4-03）→ 优先 snapshotEvents()；
@@ -98,7 +96,7 @@ export async function getVAgent(
     await installRoleTools(agentCtx, 'v', { kanban: deps.kanban, wiki: deps.wiki });
     // setup 完整成功（mount + 工具面）后写身份标记——live 复用校验依据（同 agent-runner 组合标记机制）。
     // 键 = AgentSetup 第二参的 Agent 实例（与发布后 agents.get(id) 返回同一实例）。
-    if (agent) vSessionCompositions.set(agent as object, V_SESSION_PRESET_ID);
+    if (agent) markSessionComposition(agent as object, V_SESSION_PRESET_ID);
   };
   // 模型候选链：V 会话 create/resume 按 primary→fallbacks 静默切换；
   // V 无任务卡可 block——全候选不可用抛最后错误（wakeV 调用方按既有错误路径处理）。
@@ -113,7 +111,7 @@ export async function getVAgent(
       // 把错误身份的会话交给调用方。
       const live = (deps.agents as { get?(id: string): AgentLike | undefined }).get?.(orch.sessionId);
       if (live) {
-        const marker = typeof live === 'object' && live !== null ? vSessionCompositions.get(live as object) : undefined;
+        const marker = typeof live === 'object' && live !== null ? getSessionComposition(live) : undefined;
         if (marker === V_SESSION_PRESET_ID) return live;
         console.error('[dsh-swarm][debug] V live session identity unverifiable (session ' + orch.sessionId + ', marker=' + String(marker) + ') — refusing blind reuse, falling back to resume (re-setup re-mounts ' + V_SESSION_PRESET_ID + ')');
         const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
@@ -134,17 +132,10 @@ export async function getVAgent(
     return h.agent;
   };
   if (candidates.length === 0) return spawnWith({});
-  let lastErr: unknown = null;
-  for (const [candidateIndex, candidate] of candidates.entries()) {
-    try {
-      const spawned = await spawnWith({ agentOptions: candidate });
-      registerModelChain(spawned as unknown as object, { candidates, index: candidateIndex });
-      return spawned;
-    } catch (err) {
-      lastErr = err;
-      if (!isModelUnavailableError(err)) throw err; // 非 model 错误立即失败
-      console.error('[dsh-swarm][debug] V model candidate unavailable ' + String(candidate.provider) + '/' + String(candidate.model) + ': ' + String(err));
-    }
-  }
-  throw lastErr;
+  return spawnWithCandidates({
+    candidates,
+    spawn: (c) => spawnWith({ agentOptions: c }),
+    unavailableLogPrefix: 'V ',
+    onSpawned: (s, i) => registerModelChain(s as unknown as object, { candidates, index: i }),
+  });
 }
