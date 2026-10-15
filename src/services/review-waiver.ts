@@ -17,6 +17,22 @@ export async function waiveReviewAndCancel(
   const event = await service.waiveReview(reviewTaskId, targetTaskId, reason, actor);
   const ids = [event.payload['reworkTaskId'], event.payload['followupReviewTaskId']]
     .filter((id): id is string => typeof id === 'string');
-  await Promise.all(ids.map(id => agents?.get('kbn-' + id)?.cancel('waived-rework-closed')));
-  return event;
+  const results = await Promise.all(ids.map(async (taskId) => {
+    const sessionId = 'kbn-' + taskId;
+    try {
+      await agents?.get(sessionId)?.cancel('waived-rework-closed');
+      return null;
+    } catch {
+      return { taskId, sessionId, code: 'cancel-failed' as const };
+    }
+  }));
+  const cancellationFailures = results.filter(result => result !== null);
+  return {
+    ...event,
+    committed: true,
+    cancellationFailures,
+    ...(cancellationFailures.length ? {
+      warning: 'Review waiver committed. Failed sessions may still be running; manually stop the sessions listed in cancellationFailures.',
+    } : {}),
+  };
 }

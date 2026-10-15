@@ -47,6 +47,7 @@ export function TaskDrawer(props: {
   const [waiveError, setWaiveError] = useState<string | null>(null);
   const [waiveBusy, setWaiveBusy] = useState(false);
   const [waiveOk, setWaiveOk] = useState(false);
+  const [waiveWarning, setWaiveWarning] = useState<string | null>(null);
   const [unblockError, setUnblockError] = useState<string | null>(null);
   const [unblockBusy, setUnblockBusy] = useState(false);
   const [unblockOk, setUnblockOk] = useState(false);
@@ -86,9 +87,15 @@ export function TaskDrawer(props: {
     setWaiveError(null);
     setWaiveBusy(true);
     try {
-      await props.onAction({ type: 'waive-review', taskId: task.id, reason });
+      const result = await props.onAction({ type: 'waive-review', taskId: task.id, reason }) as {
+        committed?: boolean; cancellationFailures?: Array<{ sessionId: string }>;
+      } | undefined;
       setWaiveOk(true);
-      window.setTimeout(() => { setPending(null); setWaiveOk(false); }, 800);
+      if (result?.committed && result.cancellationFailures?.length) {
+        setWaiveWarning('豁免已提交，部分会话仍可能运行。请手动停止以下会话：' + result.cancellationFailures.map(failure => failure.sessionId).join('、'));
+      } else {
+        window.setTimeout(() => { setPending(null); setWaiveOk(false); }, 800);
+      }
     } catch (err) {
       setWaiveError('豁免失败：' + String(err));
     } finally {
@@ -138,7 +145,7 @@ export function TaskDrawer(props: {
           {canWaive && (
             <button
               type="button"
-              onClick={() => { setPending({ kind: 'waive', value: '' }); setWaiveError(null); setWaiveOk(false); }}
+              onClick={() => { setPending({ kind: 'waive', value: '' }); setWaiveError(null); setWaiveWarning(null); setWaiveOk(false); }}
             >
               豁免评审
             </button>
@@ -327,10 +334,11 @@ export function TaskDrawer(props: {
               onKeyDown={(e) => { if (e.key === 'Enter') void submitWaive(); }}
             />
             <div className="dsh-kb-rename-modal__hint">豁免理由必填（审计留痕）；填写后点「确认豁免」。</div>
+            {waiveWarning && <div className="dsh-kb-delete-modal__error" role="alert">{waiveWarning}</div>}
             {waiveError && <div className="dsh-kb-delete-modal__error" role="alert">{waiveError}</div>}
             {waiveOk && <div className="dsh-kb-rename-modal__success" role="status">✓ 已豁免，链路将继续推进</div>}
             <div className="dsh-kb-rename-modal__actions">
-              <button type="button" className="dsh-kb-rename-cancel" disabled={waiveBusy} onClick={() => { setPending(null); setWaiveError(null); }}>取消</button>
+              <button type="button" className="dsh-kb-rename-cancel" disabled={waiveBusy} onClick={() => { setPending(null); setWaiveError(null); setWaiveWarning(null); setWaiveOk(false); }}>{waiveOk ? '关闭' : '取消'}</button>
               <button type="button" className="dsh-kb-rename-save" disabled={waiveBusy || waiveOk} onClick={() => void submitWaive()}>
                 {waiveOk ? '已豁免' : waiveBusy ? '豁免中…' : '确认豁免'}
               </button>

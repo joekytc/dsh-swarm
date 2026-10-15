@@ -6,13 +6,15 @@ import type { Context } from '@deepseek-ai/cordis';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { registerMainSessionTools } from '../../src/tools/main-session-tools.js';
+import type { WaiverAgents } from '../../src/services/review-waiver.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 
 /** 2026-09-15 恢复能力：主会话工具面须暴露 kanban_reopen_chain / kanban_waive_review（human actor）。 */
-function ctx(svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>): Context {
+function ctx(svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>, agents?: WaiverAgents): Context {
   return {
     get(key: string) {
       if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
+      if (key === 'agents') return agents;
       if (key === 'kanban') return { service: svc };
       if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
       return undefined;
@@ -80,4 +82,34 @@ describe('主会话恢复工具（2026-09-15）', () => {
       expect(st.tasks.get(p.id)!.status).toBe('done');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it.each(['sync', 'async'] as const)('main-session waiver reports committed with actionable cancellation failure (%s)', async (failure) => {
+    const { dir, svc, chain, p } = await setup();
+    try {
+      const review = await svc.createTask({ chainId: chain.id, title: 'review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
+      const cycle = (await svc.createReworkCycle({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'fix', issues,
+        followup: { title: 'followup', assignee: 'pt', mode: 'review-plan', body: 'recheck' } }, 'system'))!;
+      const attempted: string[] = [];
+      const agents: WaiverAgents = { get: (id) => ({ cancel: () => {
+        attempted.push(id);
+        if (id === 'kbn-' + cycle.rework.id) {
+          if (failure === 'sync') throw new Error('cancel unavailable');
+          return Promise.reject(new Error('cancel unavailable'));
+        }
+      } }) };
+      const registry: Array<{ name?: string; execute(args: unknown): Promise<unknown> }> = [];
+      registerMainSessionTools(ctx(svc, registry, agents), configProvider());
+      const tool = registry.find(t => t.name === 'kanban_waive_review')!;
+      const result = await tool.execute({ taskId: review.id, reason: 'accept plan' }) as { warning: string };
+      expect(attempted).toEqual(['kbn-' + cycle.rework.id, 'kbn-' + cycle.review.id]);
+      expect(result).toMatchObject({ kind: 'review/waived', committed: true,
+        cancellationFailures: [{ taskId: cycle.rework.id, sessionId: 'kbn-' + cycle.rework.id, code: 'cancel-failed' }] });
+      expect(result.warning).toMatch(/committed.*may still be running.*stop/i);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.reviewStatus).toBe('waived');
+      expect(state.events.filter(e => e.kind === 'review/waived')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
 });

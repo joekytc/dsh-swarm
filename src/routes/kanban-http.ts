@@ -295,7 +295,9 @@ export function registerKanbanHttp(
               const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
               if (!target) { json(res, 409, { error: 'review target not resolvable for ' + t }); return; }
               try {
-                await waiveReviewAndCancel(provider.service, t, target.root.id, reason, 'human', ctx.get('agents') as WaiverAgents | undefined);
+                const result = await waiveReviewAndCancel(provider.service, t, target.root.id, reason, 'human', ctx.get('agents') as WaiverAgents | undefined);
+                json(res, 200, { ok: true, ...result });
+                return;
               } catch (err) {
                 json(res, 409, { error: String(err instanceof Error ? err.message : err) });
                 return;

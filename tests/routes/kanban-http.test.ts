@@ -234,6 +234,41 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it.each(['sync', 'async'] as const)('waive-review stays committed when first cancellation fails (%s)', async (failure) => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-failure-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      const review = await svc.createTask({ chainId: chain.id, title: 'review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
+      const cycle = (await svc.createReworkCycle({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'fix', issues,
+        followup: { title: 'followup', assignee: 'pt', mode: 'review-plan', body: 'recheck' } }, 'system'))!;
+      const attempted: string[] = [];
+      const route = await routeFor(svc, null, undefined, undefined, { get: (id) => ({ cancel: () => {
+        attempted.push(id);
+        if (id === 'kbn-' + cycle.rework.id) {
+          if (failure === 'sync') throw new Error('cancel unavailable');
+          return Promise.reject(new Error('cancel unavailable'));
+        }
+      } }) });
+      const result = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'accept plan' });
+      expect(attempted).toEqual(['kbn-' + cycle.rework.id, 'kbn-' + cycle.review.id]);
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ kind: 'review/waived', committed: true,
+        cancellationFailures: [{ taskId: cycle.rework.id, sessionId: 'kbn-' + cycle.rework.id, code: 'cancel-failed' }] });
+      expect(result.body.warning).toMatch(/committed.*may still be running.*stop/i);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.reviewStatus).toBe('waived');
+      expect(state.tasks.get(cycle.rework.id)?.status).toBe('archived');
+      expect(state.tasks.get(cycle.review.id)?.status).toBe('archived');
+      expect(state.events.filter(e => e.kind === 'review/waived')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('waive-review closes and cancels legacy rework and follow-up tasks without stored review links', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-legacy-'));
     try {

@@ -59,7 +59,7 @@ export function KanbanBoard(props: {
 
   const runAction = async (action: unknown) => {
     try {
-      await props.postAction(action);
+      return await props.postAction(action);
     } catch {
       const a = action as { taskId?: string };
       setFailedAction({ taskId: a.taskId ?? '', action });
