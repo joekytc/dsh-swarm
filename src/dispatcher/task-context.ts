@@ -77,6 +77,7 @@ ${task.body}`);
       mode === 'managed'
         ? "- 托管：调 ocr_review{sub:'managed', from:<TARGET_BRANCH>, to:<branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）"
         : "- 委托：ocr_review{sub:'preview'} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审",
+      '- 测试验收范围：运行 `npx vitest run <tdd.test_files>`；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
       '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
     );
   }

@@ -29,7 +29,14 @@ const SPEC_TRANSITIONS: Record<SpecCardStatus, Partial<Record<EventKind, SpecCar
 
 function step<T extends string>(name: string, table: Record<T, Partial<Record<EventKind, T>>>, current: T, kind: EventKind): T {
   const next = table[current]?.[kind];
-  if (next === undefined) throw new Error(`illegal transition: ${current} --${kind}--> (none)`);
+  if (next === undefined) {
+    const guidance = name === 'task' && current === 'blocked'
+      ? '；请用 kanban_comment 向用户转述完整原因与所需操作，然后等待任务级人工恢复'
+      : name === 'task' && current === 'ready'
+        ? '；ready 状态必须先 claim 进入 running 再 complete'
+        : '';
+    throw new Error(`illegal transition: ${current} --${kind}--> (none)${guidance}`);
+  }
   return next;
 }
 

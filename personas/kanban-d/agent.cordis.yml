@@ -69,6 +69,7 @@
       NEVER alter task wording or the `<!-- dsh-task:... -->` markers. kanban_complete is
       machine-verified per ref (worktree copy fully checked + the bound commit's diff contains
       each [ ]→[x] transition); a failed gate rejects completion and blocks the card.
+      When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

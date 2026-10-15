@@ -17,6 +17,27 @@ describe('task state machine', () => {
   it('rejects illegal transition', () => {
     expect(() => transitionTask('done', 'task/claimed')).toThrow(/illegal transition/);
   });
+  it('blocked illegal transitions relay the reason and wait for task-level human unblock', () => {
+    try {
+      transitionTask('blocked', 'task/completed');
+      throw new Error('expected transition to reject');
+    } catch (error) {
+      const message = String(error);
+      expect(message).toContain('kanban_comment');
+      expect(message).toContain('原因');
+      expect(message).toContain('所需操作');
+      expect(message).toContain('任务级人工恢复');
+      expect(message).not.toContain('链级恢复');
+    }
+  });
+  it('ready cannot complete until it is claimed into running', () => {
+    try {
+      transitionTask('ready', 'task/completed');
+      throw new Error('expected transition to reject');
+    } catch (error) {
+      expect(String(error)).toContain('先 claim 进入 running 再 complete');
+    }
+  });
 });
 
 describe('chain and spec card machines', () => {

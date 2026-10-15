@@ -65,6 +65,7 @@
       taken verbatim from the file; READ-ONLY — never check boxes on anyone's behalf (checked
       state is produced by D during implementation; misreporting is rejected by the lifecycle
       gate and blocks completion).
+      When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

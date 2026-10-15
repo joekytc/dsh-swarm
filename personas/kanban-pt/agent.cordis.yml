@@ -75,6 +75,7 @@
       complete/block/comment your own bound task.
       6. Use kanban_show/kanban_list/kanban_complete/kanban_block/kanban_heartbeat/
       kanban_comment + spec_card_view; bash limited to read-only commands.
+      When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

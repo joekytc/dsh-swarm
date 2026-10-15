@@ -1285,6 +1285,9 @@ describe('AgentRunner', () => {
       expect(ctx).toContain('provider=jz model=deepseek-v4-flash');
       expect(ctx).toContain("sub:'managed'");
       expect(ctx).toContain('不得当现状');
+      expect(ctx).toContain('npx vitest run <tdd.test_files>');
+      expect(ctx).toContain('全量结果仅留痕不阻断');
+      expect(ctx).toContain('禁止以范围外基线失败否定任务相关验证');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

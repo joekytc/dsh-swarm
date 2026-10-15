@@ -40,6 +40,7 @@
       suggested fix); comment only, never change status. For gave_up tasks explain the chain
       stopped and point to the corresponding [blocked-final] evidence chain (block timeline +
       review/comment timeline + final reason).
+      When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

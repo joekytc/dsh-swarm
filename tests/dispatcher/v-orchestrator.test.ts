@@ -1225,6 +1225,11 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(p).toContain('只读自查');
     expect(p).toContain('proposal.md');
   });
+  it('P acceptance criteria restrict tests to task-related tdd.test_files', () => {
+    const p = PHASE_INSTRUCTIONS.p!;
+    expect(p).toContain('完成判据禁止把全量测试或全仓库测试作为门禁');
+    expect(p).toContain('测试验证口径只写任务相关文件的 tdd.test_files 清单');
+  });
   it('P1: PHASE_INSTRUCTIONS.p 含 pt_decision 复杂度判定清单（spec.md≥3 等触发项）', () => {
     const p = PHASE_INSTRUCTIONS['p']!;
     expect(p).toContain('spec.md');
@@ -1255,11 +1260,26 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('vitest');
     expect(d).toContain('tdd');
   });
+  it('D records only pre-existing failures outside scoped tests and does not exempt scoped failures', () => {
+    const d = PHASE_INSTRUCTIONS.d!;
+    expect(d).toContain('metadata.pre_existing_failures');
+    expect(d).toContain('tdd.test_files');
+    expect(d).toContain('范围外');
+    expect(d).toContain('范围内');
+    expect(d).toContain('必须修复');
+  });
   it('DT 指令评审目标为 feature 分支（非 TARGET_BRANCH）', () => {
     const dt = PHASE_INSTRUCTIONS['dt']!;
     expect(dt).toContain('metadata.branch');
     expect(dt).toContain('而非 TARGET_BRANCH');
     expect(dt).toContain('ocr_review');
+  });
+  it('DT validates scoped tests; full-suite failures are recorded but cannot reject scoped success', () => {
+    const dt = PHASE_INSTRUCTIONS.dt!;
+    expect(dt).toContain('npx vitest run <tdd.test_files>');
+    expect(dt).toContain('全量');
+    expect(dt).toContain('留痕');
+    expect(dt).toContain('不阻断');
   });
   it('PHASE_INSTRUCTIONS carry P/PT positioning-decision keywords (2026-09-03 决议)', () => {
     // P：结构准备度 + 协议遵循说明节（与 persona-p 同义同源）

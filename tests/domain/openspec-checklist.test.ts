@@ -40,6 +40,27 @@ describe('OpenSpec checklist contract v1', () => {
     expect(validateChecklistReport(items, { tasks: [{ text: 'Add model', done: false }, { text: 'Add tests', done: true }] }, 'legacy')).toEqual({ ok: true, value: items });
     expect(validateChecklistReport(items, { tasks: [{ ref: '1.1', text: ' Add model', done: false }, { ref: '1.2', text: 'Add tests', done: true }] }).ok).toBe(false);
   });
+  it('reports expected and submitted task counts when checklist report length differs', () => {
+    const result = validateChecklistReport(items, { tasks: [{ ref: '1.1', text: 'Add model', done: false }] });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors.join('; ')).toContain('期望 2 项');
+      expect(result.errors.join('; ')).toContain('提交 1 项');
+    }
+  });
+  it('shows the exact expected and submitted text and asks to copy from tasks.md', () => {
+    const result = validateChecklistReport(items, { tasks: [
+      { ref: '1.1', text: 'Add model', done: false },
+      { ref: '1.2', text: 'Add tests later', done: true },
+    ] });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      const mismatch = result.errors.find((message) => message.includes('mismatch 第 2 项')) ?? '';
+      expect(mismatch).toContain('合同「Add tests」');
+      expect(mismatch).toContain('你提交「Add tests later」');
+      expect(mismatch).toContain('从 tasks.md 逐字复制');
+    }
+  });
   it('uses latest completed P handoff and fails closed for missing or malformed latest handoff', () => {
     const task = (id: string) => ({ id, chainId: 'ch-1', title: id, body: '', assignee: 'p' as const, mode: 'openspec' as const, status: 'done' as const, priority: 1, parents: [], children: [], createdBy: 'v' as const, attempts: 0, heartbeats: [], sessionId: '', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' as const });
     const state = { chains: new Map(), tasks: new Map([['old', task('old')], ['latest', task('latest')]]), specCards: new Map(), handoffs: new Map([['old', { summary: 'old', metadata: { checklist_contract: contract }, completedAt: 1 }], ['latest', { summary: 'bad', metadata: {}, completedAt: 2 }]]), auditWarnings: new Map(), events: [] };

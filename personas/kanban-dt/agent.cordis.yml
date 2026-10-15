@@ -69,6 +69,7 @@
       consistency (every checked item must have matching implementation + verification
       evidence); treat any checkbox contradicting facts as a review issue (critical/high
       follow the evidence protocol); READ-ONLY — never check boxes on anyone's behalf.
+      When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'

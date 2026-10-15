@@ -102,12 +102,16 @@ export function validateChecklistReport(rawReport: unknown, items: ChecklistItem
 export function validateChecklistReport(first: ChecklistItem[] | unknown, second: unknown, mode: ReportMode = 'v1'): Validation<ChecklistItem[]> {
   const items = Array.isArray(first) ? first as ChecklistItem[] : Array.isArray(second) ? second as ChecklistItem[] : [];
   const report = Array.isArray(first) ? second : first;
-  if (!isObject(report) || !Array.isArray(report.tasks) || report.tasks.length !== items.length) return failure('report.tasks must have the same length as checklist items');
+  if (!isObject(report) || !Array.isArray(report.tasks)) return failure('report.tasks must be an array');
+  if (report.tasks.length !== items.length) return failure(`report.tasks 数量不符：合同期望 ${items.length} 项，你提交 ${report.tasks.length} 项`);
   const errors: string[] = [];
   report.tasks.forEach((raw, index) => {
     if (!isObject(raw)) { errors.push(error('report.tasks[' + index + '] must be an object')); return; }
-    if (typeof raw.text !== 'string' || raw.text.trim().length === 0) errors.push(error('report.tasks[' + index + '].text must be non-empty'));
-    else if (raw.text !== items[index].text) errors.push(error('report.tasks[' + index + '].text mismatch'));
+    if (typeof raw.text !== 'string' || raw.text.trim().length === 0) {
+      errors.push(error(`report.tasks[${index}].text must be non-empty：合同「${items[index].text}」/你提交「${String(raw.text)}」——请从 tasks.md 逐字复制`));
+    } else if (raw.text !== items[index].text) {
+      errors.push(error(`mismatch 第 ${index + 1} 项：合同「${items[index].text}」/你提交「${raw.text}」——请从 tasks.md 逐字复制`));
+    }
     if (typeof raw.done !== 'boolean') errors.push(error('report.tasks[' + index + '].done must be boolean'));
     else if (raw.done !== items[index].done) errors.push(error('report.tasks[' + index + '].done mismatch'));
     if (mode === 'v1') {
