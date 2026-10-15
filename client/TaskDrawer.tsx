@@ -78,7 +78,7 @@ export function TaskDrawer(props: {
   };
   /** 豁免提交（2026-09-15）：校验必给反馈 + 在途禁用 + 成功显式提示；失败保留输入可重试。 */
   const submitWaive = async () => {
-    if (pending?.kind !== 'waive') return;
+    if (pending?.kind !== 'waive' || waiveBusy || waiveOk) return;
     const reason = pending.value.trim();
     if (!reason) {
       setWaiveError('请填写豁免理由（必填，用于审计留痕）');

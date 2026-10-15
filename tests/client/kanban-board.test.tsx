@@ -65,4 +65,22 @@ describe('KanbanBoard', () => {
     expect(store.getSnapshot().actionError).toBeNull();
   });
 
+  it('does not submit a committed waiver again when Enter is pressed', async () => {
+    history.replaceState({ kanbanTaskId: 't_p' }, '');
+    const fixture = workflowFixture();
+    Object.assign(fixture.tasks.get('t_p')!, { assignee: 'pt', mode: 'review-plan' });
+    fixture.events.push({ seq: 10, chainId: 'ch_running', taskId: 't_p', kind: 'review/failed', payload: {}, author: 'system', at: 10 });
+    const store = createBoardStore({ fetchImpl: async () => new Response(JSON.stringify({ ok: true, committed: true,
+      cancellationFailures: [{ taskId: 't_rework', sessionId: 'kbn-t_rework', code: 'cancel-failed' }] }), { status: 200 }) });
+    const postAction = vi.fn((action: unknown) => store.postAction(action));
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
+    fireEvent.click(screen.getByRole('button', { name: '豁免评审' }));
+    fireEvent.change(screen.getByLabelText('豁免理由'), { target: { value: 'accept plan' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认豁免' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(postAction).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getByLabelText('豁免理由'), { key: 'Enter' });
+    expect(postAction).toHaveBeenCalledTimes(1);
+  });
+
 });
