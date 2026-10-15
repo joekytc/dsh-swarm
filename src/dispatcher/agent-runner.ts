@@ -9,7 +9,7 @@ import { probeOcr } from '../services/ocr-cli.js';
 import { registerDtTaskChain, unregisterDtTaskChain } from '../roles/toolsets.js';
 import { buildModelCandidates, isModelUnavailableError, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
-import { toolName, isGuardSynthesizedReply, lastTurnEnd } from './session-events.js';
+import { toolName, isGuardSynthesizedReply, lastTurnEnd, eventType } from './session-events.js';
 import { logToDispatcherLog } from './dispatcher-log.js';
 import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
@@ -133,7 +133,7 @@ export class AgentRunner {
             return;
           }
         }
-        context = buildContext(this.configProvider, task, state, hasRunHistory);
+
         // 模型候选链：primary + fallbacks，model/provider 不可用时静默切换下一候选；
         // 全部候选不可用 → block(model-unavailable) 抛给用户；非 model 错误 → failTask（原逻辑）。
         const builtCandidates = buildModelCandidates(this.configProvider.getEffective(), task.assignee, this.defaultModel);
@@ -245,6 +245,7 @@ export class AgentRunner {
       await attachSessionToWorkspace(this.ctx, attachId, sessionCwd, 'task ' + task.id + ' ' + task.assignee + '/' + task.mode);
 
       try {
+        context = buildContext(this.configProvider, task, state, hasRunHistory);
         agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
         console.error('[dsh-swarm][debug] runner followup sent ' + taskId);
         await agent.whenIdle();
@@ -269,6 +270,13 @@ export class AgentRunner {
           console.error('[dsh-swarm][debug] runner guard-retry followup sent ' + taskId);
           await agent.whenIdle();
           console.error('[dsh-swarm][debug] runner guard-retry whenIdle resolved ' + taskId);
+        }
+        const finalEvents = typeof sessionLike.snapshotEvents === 'function'
+          ? sessionLike.snapshotEvents(eventsBase) : (sessionLike.events ?? []);
+        const turns = finalEvents.filter(e => eventType(e) === 'turn/end').length;
+        const bytes = Buffer.byteLength(context, 'utf8');
+        if (turns > 5 || bytes > 30_000) {
+          logToDispatcherLog(this.configProvider, `[context-bloat] task=${taskId} role=${task.assignee} turns=${turns} bytes=${bytes}`);
         }
         // 终态判据（session 10 事故修复）：whenIdle resolve 后一次 snapshot，只看任务真实状态——
         // 不再扫 session.events 全历史工具名（旧 incarnation 的 kanban_* 事件会污染判据，

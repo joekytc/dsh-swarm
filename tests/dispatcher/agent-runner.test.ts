@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
+import { buildContext } from '../../src/dispatcher/task-context.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
@@ -43,22 +44,6 @@ function capturingFake(opts: { completes: boolean; svc: KanbanService; taskId: s
     });
     const whenIdle = vi.fn(async () => { await Promise.all(pending); });
     return { agent: { followup, whenIdle, session: mockSession(events) } };
-  };
-}
-
-/** D(execute) goal-mode 测试假 agent：仅捕获 followup 上下文文本；以真实 svc.blockTask 收尾
- *  （模拟经 kanban_block 工具提交——终态判据下 blocked=确定态，不触发 protocol_violation，
- *  且避开 D(execute) 完成证据闸，测试焦点是上下文注入）。 */
-function dGoalFake(svc: KanbanService, taskId: string, capture: (text: string) => void): (o: unknown) => Promise<{ agent: FakeAgent }> {
-  return async () => {
-    const pending: Promise<void>[] = [];
-    const followup = vi.fn((msg: unknown) => {
-      const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-      capture(text);
-      pending.push(svc.blockTask(taskId, 'goal-mode context capture closeout', 'd', { boundTaskId: taskId }).then(() => {}));
-    });
-    const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-    return { agent: { followup, whenIdle, session: mockSession([]) } };
   };
 }
 
@@ -884,9 +869,9 @@ describe('AgentRunner', () => {
       };
       await new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
       const ctxText = captured.join('\n');
-      expect(ctxText).toContain('## Review guidance (blocked task resume)');
+      expect(ctxText).toContain('## Decisions');
       expect(ctxText).toContain('protocol_violation'); // 最近阻塞原因
-      expect(ctxText).toContain('[blocked-review] 请补充 W1-pre'); // 阻塞后 V 评论
+      expect(ctxText).not.toContain('[blocked-review] 请补充 W1-pre'); // 阻塞后 V 评论
       expect(ctxText).toContain('human: 按 V 意见补充'); // human 评论
       state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('done');
@@ -1067,61 +1052,6 @@ describe('AgentRunner', () => {
       const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
       expect(String(blockEv!.payload['reason'])).toContain('model-unavailable');
     } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('D(execute) goal mode: spec/testing contains /goal → context includes ## Goal mode', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-goal1-'));
-    const ws = mkdtempSync(join(tmpdir(), 'runner-goal1-ws-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
-      // testing 段含 "/goal" 关键词（spec FR6 目标模式触发条件）
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '按 /goal 目标模式执行', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute' }, 'v');
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: dGoalFake(svc, t.id, (text) => captured.push(text)) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      expect(captured.join('\n')).toContain('## Goal mode');
-    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
-  });
-
-  it('D(execute) goal mode: no keyword → context omits ## Goal mode (default path unchanged)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-goal2-'));
-    const ws = mkdtempSync(join(tmpdir(), 'runner-goal2-ws-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute' }, 'v');
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: dGoalFake(svc, t.id, (text) => captured.push(text)) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      expect(captured.join('\n')).not.toContain('## Goal mode');
-    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
-  });
-
-  it('D(execute) goal mode: parent handoff summary contains 目标模式 → context includes ## Goal mode', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-goal3-'));
-    const ws = mkdtempSync(join(tmpdir(), 'runner-goal3-ws-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      // 父任务（W1-pre）完成交接，summary 命中中文关键词「目标模式」
-      const w1 = await svc.createTask({ chainId: chain.id, title: 'w1', assignee: 'w', mode: 'file' }, 'v');
-      await svc.claimTask(w1.id, 'system');
-      await svc.completeTask(w1.id, { summary: '仓库事实；父交接要求 目标模式 推进', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: w1.id });
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [w1.id] }, 'v');
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: dGoalFake(svc, t.id, (text) => captured.push(text)) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      const ctxText = captured.join('\n');
-      expect(ctxText).toContain('## Parent task results'); // 父交接注入仍在
-      expect(ctxText).toContain('## Goal mode'); // 关键词命中 → 注入目标模式指令
-    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
   });
 
   it('registers agent/request waterfall forcing reasoningEffort=high (host ignores agentOptions)', async () => {
@@ -1449,4 +1379,158 @@ describe('AgentRunner checklist contract injection', () => {
       expect(text).not.toContain('/ws/main/openspec/changes/add-tab/tasks.md');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+});
+
+
+describe('resume delta input', () => {
+  it('keeps decisions, terminal progress and all refs while omitting the original body and spec', async () => {
+    const refs = Array.from({ length: 25 }, (_, i) => `task-${i + 1}`);
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs });
+    try {
+      await svc.claimTask(t.id, 'system');
+      await svc.blockTask(t.id, 'needs a decision', 'system');
+      await svc.comment(t.id, 'model evidence must not return', 'd');
+      await svc.comment(t.id, 'H'.repeat(240), 'human');
+      await svc.unblockTask(t.id, 'approved specific retry', 'human');
+      const state = await svc.snapshot();
+      const task = { ...state.tasks.get(t.id)!, parents: [...state.tasks.values()].filter(x => x.assignee === 'p').map(x => x.id), body: 'ORIGINAL_FULL_WORKFLOW' };
+      const text = buildContext(stubConfigProvider(), task, state, true);
+      expect(text).toContain('## Resume delta');
+      expect(text).toContain('approved specific retry');
+      expect(text).toContain('## Progress');
+      expect(text).toContain('status=done');
+      expect(text).toContain('plan');
+      expect(text).toContain('## Next step');
+      expect(text).not.toContain('ORIGINAL_FULL_WORKFLOW');
+      expect(text).not.toContain('model evidence must not return');
+      expect(text).toContain('H'.repeat(200));
+      expect(text).not.toContain('H'.repeat(201));
+      const contract = text.split('## OpenSpec checklist contract')[1]!;
+      for (const ref of refs) expect(contract).toContain(ref);
+      expect(Buffer.byteLength('## OpenSpec checklist contract' + contract)).toBeLessThanOrEqual(1000);
+      expect(contract).toContain('changed_files');
+      expect(contract).toContain('tdd');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('preserves oversized refs and reports their UTF-8 contract size', async () => {
+    const refs = ['ref-' + 'x'.repeat(1100)];
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs });
+    try {
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
+      expect(text).toContain(refs[0]);
+      expect(text).toContain('contract-copy-overflow');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('runner sends delta only after successful same-session resume', async () => {
+    const { svc, dir, t } = await setupTask(false);
+    try {
+      const inputs: string[] = [];
+      const agents = {
+        create: capturingFake({ completes: false, svc, taskId: t.id, capture: x => inputs.push(x) }),
+        resume: capturingFake({ completes: true, svc, taskId: t.id, metadata: { ref: '/ws' }, capture: x => inputs.push(x) }),
+      };
+      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      await svc.unblockTask(t.id, 'resume approved', 'human');
+      await runner.runTask(t.id);
+      expect(inputs[0]).toContain('Spec card (approved)');
+      expect(inputs[1]).toContain('## Resume delta');
+      expect(inputs[1]).not.toContain('Spec card (approved)');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
+describe('context injection boundaries', () => {
+  it('W KB shell promotes parent environment and omits unrelated spec implementation detail', async () => {
+    const { svc, dir, t } = await setupChecklistChain('w', 'kb');
+    try {
+      const state = await svc.snapshot();
+      const parent = [...state.tasks.values()].find(x => x.assignee === 'd')!;
+      state.handoffs.get(parent.id)!.metadata = { branch: 'feat/ready', worktree_dir: '/repo/wt', page_path: 'wiki/source.md' };
+      const task = { ...t, parents: [parent.id] };
+      const chain = state.chains.get(t.chainId)!;
+      state.specCards.set('spec-test', { id: 'spec-test', chainId: chain.id, status: 'approved', targetBranch: 'develop', sections: { problem: 'One sentence。Second sentence', solution: 'UNRELATED_IMPL_DETAIL', user_stories: [], impl_decisions: [], testing: 'UNRELATED_TEST_DETAIL', out_of_scope: '' }, attachments: [{ kind: 'file-prefetch', ref: '/repo' }] } as never);
+      chain.specCardId = 'spec-test';
+      const text = buildContext(stubConfigProvider(), task, state, false);
+      expect(text.indexOf('branch=feat/ready')).toBeLessThan(text.indexOf('## Spec card'));
+      expect(text).toContain('page_path=wiki/source.md');
+      expect(text).not.toContain('UNRELATED_IMPL_DETAIL');
+      expect(text).not.toContain('Second sentence');
+      expect(text).toContain('file-prefetch:/repo');
+      expect(text).toContain('## OpenSpec checklist contract');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([[5, 0, false], [6, 0, true], [1, 10001, true]])('logs context bloat for turns=%i or multibyte injection=%i', async (turns, chars, warns) => {
+    const { svc, dir, t } = await setupTask(false);
+    try {
+      const events: Array<Record<string, unknown>> = [];
+      let captured = '';
+      const pending: Promise<void>[] = [];
+      const agent = {
+        session: mockSession(events),
+        followup: (msg: { content: Array<{ text: string }> }) => {
+          captured = msg.content[0]!.text;
+          for (let i = 0; i < turns; i++) events.push({ type: 'turn/end', seq: i + 1, data: { turn: i + 1, reason: { kind: 'completed' } } });
+          pending.push(svc.blockTask(t.id, 'done test', 'w', { boundTaskId: t.id }).then(() => {}));
+        },
+        whenIdle: async () => { await Promise.all(pending); },
+      };
+      const state = await svc.snapshot();
+      state.tasks.get(t.id)!.body = '字'.repeat(chars);
+      const originalSnapshot = svc.snapshot.bind(svc);
+      vi.spyOn(svc, 'snapshot').mockResolvedValueOnce(state).mockImplementation(originalSnapshot);
+      const runner = new AgentRunner(fakeCtx({ create: async () => ({ agent }) }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      const file = join(dir, 'dispatcher.log');
+      const log = existsSync(file) ? readFileSync(file, 'utf8') : '';
+      expect(log.includes('[context-bloat]')).toBe(warns);
+      if (warns) {
+        expect(log).toContain(`turns=${turns} bytes=${Buffer.byteLength(captured)}`);
+        expect(log).not.toContain('字');
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
+it('fresh D repair prompt keeps repair obligations without loading the original spec or plan', async () => {
+  const { svc, dir, t } = await setupChecklistChain('d', 'execute');
+  try {
+    const state = await svc.snapshot();
+    const chain = state.chains.get(t.chainId)!;
+    state.specCards.set('repair-spec', { id: 'repair-spec', sections: { problem: 'p', solution: 'ORIGINAL_SPEC_WORKFLOW', user_stories: [], impl_decisions: [], testing: 'test', out_of_scope: '' }, attachments: [] } as never);
+    chain.specCardId = 'repair-spec';
+    const task = { ...t, reworkOfTaskId: 'source-d', reviewStatus: 'pending' as const, body: '## 本轮修复清单\nRepair only 1.1' };
+    const text = buildContext({ getEffective: () => ({}), mode: 'local' } as never, task, state, false);
+    expect(text).not.toContain('ORIGINAL_SPEC_WORKFLOW');
+    expect(text).not.toContain('实施计划原文 =');
+    expect(text).toContain('TDD');
+    expect(text).toContain('changed_files');
+    expect(text).toContain('Repair only 1.1');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+it('DT resume contract repeats every required completion evidence key', async () => {
+  const { svc, dir, t } = await setupChecklistChain('dt', 'review-impl');
+  try {
+    const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
+    for (const key of ['build|typecheck', 'lint', 'diff', 'git', 'openCodeReview', 'tdd']) expect(text).toContain(key);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+it('P resume repeats the v1 checklist output requirement without replaying the plan', async () => {
+  const { svc, dir, t } = await setupChecklistChain('d', 'execute');
+  try {
+    const state = await svc.snapshot();
+    const p = [...state.tasks.values()].find(x => x.assignee === 'p')!;
+    const text = buildContext(stubConfigProvider(), p, state, true);
+    expect(text).toContain('checklist_contract');
+    expect(text).toContain('pt_decision');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

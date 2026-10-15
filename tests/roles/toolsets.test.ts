@@ -443,15 +443,15 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     }
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
-  it('kanban-d: keeps full dev set + delegation(spawn/fork/control/list-agents) + goal; no workflow/ralph/plan-mode/web', () => {
+  it('kanban-d: keeps full dev set + delegation(spawn/fork/control/list-agents); no goal/workflow/ralph/plan-mode/web', () => {
     const list = rowIds(loadComposition('kanban-d'));
     expect(list).toEqual(expect.arrayContaining([
       'persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search',
       'tool-jobs', 'skill-filesystem', 'tool-skill', 'tool-todo', 'tool-ask-user', 'tool-presentation',
-      // 0.1.0 delegation：D 可派单（子代理继承 D 权限，产物归 D feature 分支）+ goal（条件启用）
-      'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control', 'tool-subagent-list-agents', 'tool-goal',
+      // D delegation inherits permissions and attributes artifacts to its feature branch.
+      'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control', 'tool-subagent-list-agents',
     ]));
-    for (const banned of ['planning', 'tool-web', 'tool-workflow', 'tool-ralph']) {
+    for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph']) {
       expect(list, 'kanban-d must not contain ' + banned).not.toContain(banned);
     }
   });

@@ -756,7 +756,7 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('P1: createReworkTask 返工卡继承 source.body（不空 body idle）', async () => {
+  it('createReworkTask replaces the original workflow with a focused repair card', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's_1' }, 'human');
@@ -764,7 +764,8 @@ describe('KanbanService', () => {
       await svc.claimTask(p.id, 'system');
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 0 }, 'p', { boundTaskId: p.id });
       const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 'x', reason: 'review failed' }, 'system');
-      expect(rework.body).toBe(p.body);
+      expect(rework.body).not.toContain(p.body);
+      expect(rework.body).toContain('本轮修复清单');
       expect(rework.body.length).toBeGreaterThan(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1191,6 +1192,43 @@ describe('SpecCard targetBranch（diff 基准真源）', () => {
       await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', 42 as unknown as string)).rejects.toThrow(/must be a string/);
       // 拒绝后链上无规格卡事件残留
       expect((await svc.snapshot()).events.filter((e) => e.kind === 'spec-card/created')).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
+describe('focused rework body', () => {
+  it('copies only truthful execution environment and terminal facts into four sections', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'fix', ownerSessionId: 's' }, 'human');
+      const source = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=/repo\nTARGET_BRANCH=develop\nORIGINAL_WORKFLOW\n## 评审遗留建议\nKeep this original advice' }, 'v');
+      await svc.claimTask(source.id, 'system');
+      await svc.completeTask(source.id, { summary: 'baseline implementation', metadata: { changed_files: ['src/a.ts'], commit_hash: 'abcd', branch: 'feat/a', worktree_dir: '/repo-wt', tdd: { test_files: ['a.test.ts'] }, arbitrary: 'DO_NOT_COPY' }, completedAt: Date.now() }, 'd', { boundTaskId: source.id });
+      const rework = await svc.createReworkTask({ sourceTaskId: source.id, reviewTaskId: 'dt', reason: 'failed validation', issues: [{ severity: 'high', title: 'fix state', resolved: false, detail: 'FULL_ISSUE_DETAIL', refs: ['1.1'], legacy: true, evidence: { file: '/evidence/fix.log', command: 'npm test', exit: 1 } }] }, 'system');
+      expect(rework.body.replace(/```[\s\S]*?```/g, '').match(/^## /gm)).toHaveLength(4);
+      expect(rework.body).toContain('\n## 评审遗留建议\nKeep this original advice');
+      expect(rework.body).toContain('TARGET_REPO=/repo');
+      expect(rework.body).toContain('TARGET_BRANCH=develop');
+      expect(rework.body).toContain('worktree_dir=/repo-wt');
+      expect(rework.body).toContain('branch=feat/a');
+      expect(rework.body).toContain('凭据由系统在会话装配期注入');
+      expect(rework.body).toContain('baseline implementation');
+      expect(rework.body).toContain('failed validation');
+      expect(rework.body).toContain('Keep this original advice');
+      expect(rework.body).toContain('TDD');
+      expect(rework.body).toContain('FULL_ISSUE_DETAIL');
+      expect(rework.body).toContain('refs: [\"1.1\"]');
+      expect(rework.body).toContain('/evidence/fix.log');
+      expect(rework.body).toContain('legacy: true');
+      expect(rework.body).toContain('1.1');
+      expect(rework.body).not.toContain('ORIGINAL_WORKFLOW');
+      expect(rework.body).not.toContain('DO_NOT_COPY');
+      await svc.claimTask(rework.id, 'system');
+      await svc.completeTask(rework.id, { summary: 'fixed first round', metadata: { changed_files: ['src/a.ts'], commit_hash: 'abcd2', branch: 'feat/a', worktree_dir: '/repo-wt', tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: rework.id });
+      const second = await svc.createReworkTask({ sourceTaskId: rework.id, reviewTaskId: 'dt2', reason: 'another repair' }, 'system');
+      expect(second.body.match(/```/g)).toHaveLength(2);
+      expect(second.body).toContain('\n## 评审遗留建议\nKeep this original advice\n```');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

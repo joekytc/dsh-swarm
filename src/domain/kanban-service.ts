@@ -33,7 +33,7 @@ export function buildChainTitle(requirementName: string | null, _openspecRest: s
 /** 返工卡「本轮修复清单」节（2026-09-15 P0-3）：系统确定性注入上一轮评审 issues 全文——
  *  旧实现 body 逐字拷贝源卡，返工方看不到要修什么 → 全文重写 → 判据面再生（ch_1_mu235xfz 根因 L1/L4）。 */
 function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
-  if (!issues || issues.length === 0) return '';
+  if (!issues || issues.length === 0) return '\n\n## 本轮修复清单\n未提供 issues；先核对上轮拒绝原因，不猜测修复范围。';
   const unresolved = issues.filter((i) => i.resolved !== true);
   const resolved = issues.filter((i) => i.resolved === true);
   const lines: string[] = [
@@ -47,7 +47,9 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
     lines.push('### 未修复（本轮必须处理）');
     for (const i of unresolved) {
       lines.push(`- [${i.severity}] ${i.title}`);
-      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`);
+      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`, `  - refs: ${JSON.stringify(i.refs)}`);
+      if (i.legacy !== undefined) lines.push(`  - legacy: ${i.legacy}`);
+      if (i.evidence) lines.push(`  - evidence: ${JSON.stringify(i.evidence)}`);
       if (i.location) lines.push(`  - 定位: ${i.location}`);
       if (i.basis) lines.push(`  - 依据: ${i.basis}`);
       if (i.problem) lines.push(`  - 违反: ${i.problem}`);
@@ -59,7 +61,9 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
     lines.push('### 已修复（不需再改，保持现状）');
     for (const i of resolved) {
       lines.push(`- [${i.severity}] ${i.title}`);
-      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`);
+      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`, `  - refs: ${JSON.stringify(i.refs)}`);
+      if (i.legacy !== undefined) lines.push(`  - legacy: ${i.legacy}`);
+      if (i.evidence) lines.push(`  - evidence: ${JSON.stringify(i.evidence)}`);
       if (i.location) lines.push(`  - 定位: ${i.location}`);
       if (i.basis) lines.push(`  - 依据: ${i.basis}`);
       if (i.problem) lines.push(`  - 违反: ${i.problem}`);
@@ -754,9 +758,35 @@ export class KanbanService {
    *  首跑由 runTask create `kbn-<reworkId>`，卡自身失败重试再 resume 该会话；reworkOfTaskId 保留溯源。
    *  旧实现继承 source.sessionId 造成三方错位：runTask 首跑不消费它（hasRunHistory=false→create 新会话）、
    *  UI（BoardCard resumeSessionId??sessionId）却跳到源卡会话 → 「返工在后台跑但哪都找不到它」。 */
-  private makeReworkTask(source: Task, reviewTaskId: string, issues?: ReviewIssue[]): Task {
+  private makeReworkTask(source: Task, reviewTaskId: string, issues?: ReviewIssue[], reason = '', state = this.state): Task {
+    const metadata = state.handoffs.get(source.id)?.metadata ?? {};
+    const chain = state.chains.get(source.chainId);
+    const spec = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+    const marker = (key: string): string | undefined => source.body.match(new RegExp(key + '\\s*=\\s*(\\S+)'))?.[1];
+    const environment = source.assignee === 'd'
+      ? { TARGET_REPO: marker('TARGET_REPO') ?? spec?.attachments.find(a => a.kind === 'file-prefetch')?.ref,
+          TARGET_BRANCH: spec?.status === 'approved' ? spec.targetBranch ?? marker('TARGET_BRANCH') : marker('TARGET_BRANCH'),
+          branch: metadata['branch'], worktree_dir: metadata['worktree_dir'] }
+      : { artifacts_path: metadata['artifacts_path'], page_path: metadata['page_path'] };
+    const facts = source.assignee === 'd' ? ['changed_files', 'commit_hash', 'push', 'tdd'] : ['artifacts_path', 'pt_decision', 'checklist_contract'];
+    const advice = source.body.match(/(?:^|\n)## 评审遗留建议[^\n]*\n[\s\S]*?(?=\n## |\n```|$)/)?.[0]?.trim();
+    const previousReview = [...state.events].reverse().find(e => e.taskId === reviewTaskId && e.kind === 'review/failed');
+    const body = [
+      '## 返工性质',
+      '仅修复 issues/refs 指定问题；不得重跑源卡原有全流程。不得加载与本轮修复无关的 skill/KB，不得修改与修复无关的文件；refs 是 checklist 项而非文件路径白名单。保留角色所需工作流、测试、构建、提交与交付义务。',
+      source.assignee === 'd' ? 'D 仍为唯一执行者：遵守角色合同，按 TDD 先 RED 后 GREEN；完成修复验证、构建、feature 分支提交与交付。complete metadata 必须有 changed_files、commit_hash 或 push、tdd；仅文档/配置允许 tdd.skipped.reason。' : 'P 只修计划产物；complete 仍须 artifacts_path、pt_decision 与 v1 checklist_contract。',
+      '## 环境声明',
+      ...Object.entries(environment).map(([key, value]) => `${key}=${typeof value === 'string' && value ? value : '(缺失)'}`),
+      '凭据由系统在会话装配期注入',
+      '## 源卡关键事实摘要',
+      `source=${source.id} status=${source.status}`,
+      `已完成项: ${state.handoffs.get(source.id)?.summary ?? '(缺失)'}`,
+      ...facts.filter(key => metadata[key] !== undefined).map(key => `${key}=${JSON.stringify(metadata[key])}`),
+      `上轮被拒原因: ${reason || (previousReview ? 'review/failed seq=' + previousReview.seq : '(缺失)')}`,
+      ...(advice ? ['```markdown', advice, '```'] : []),
+    ].join('\n');
     const task: Task = {
-      id: nid('t'), chainId: source.chainId, title: `[返工] ${source.title}`, body: source.body + reworkChecklistSection(issues),
+      id: nid('t'), chainId: source.chainId, title: `[返工] ${source.title}`, body: body + reworkChecklistSection(issues),
       assignee: source.assignee, status: 'todo', mode: source.mode, priority: 1,
       parents: [...source.parents], children: [], createdBy: 'auto',
       attempts: 0, heartbeats: [], sessionId: '', reworkOfTaskId: source.id,
@@ -772,7 +802,7 @@ export class KanbanService {
     const source = this.state.tasks.get(input.sourceTaskId);
     if (!source) throw new Error('unknown source task: ' + input.sourceTaskId);
     if (source.status !== 'done') throw new Error('rework source must be done: ' + source.status);
-    const task = this.makeReworkTask(source, input.reviewTaskId, input.issues);
+    const task = this.makeReworkTask(source, input.reviewTaskId, input.issues, input.reason);
     await this.emit({ chainId: source.chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: actor, at: Date.now() });
     return task;
   }
@@ -809,7 +839,7 @@ export class KanbanService {
         }
         throw new Error('createReworkCycle found an incomplete existing rework');
       }
-      const rework = this.makeReworkTask(source, reviewTask.id, input.issues);
+      const rework = this.makeReworkTask(source, reviewTask.id, input.issues, input.reason, state);
       const followup: Task = {
         id: nid('t'), chainId: source.chainId, title: input.followup.title, body: input.followup.body,
         assignee: input.followup.assignee, status: 'todo', mode: input.followup.mode, priority: 1,

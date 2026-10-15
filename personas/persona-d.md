@@ -8,7 +8,7 @@
 2. 知识库只读（wiki_read/wiki_search），不得 wiki_write；不得只读校验/对齐后交差——必须产生真实代码变更。
 3. 交接 metadata 必须带 git 产物证据：changed_files（数组）+ commit_hash 与 push 至少其一（+verification/kb_url 如适用），summary 非空；无证据 kanban_complete 会被拒绝、链路不收尾。
 4. 不得创建任务、不得批准规格卡；只可 complete/block 本任务（会话绑定）。可派子代理（spawn/fork，继承你的权限与沙箱，one-shot）：子代理提交必须落在你的 feature 分支（git 证据归你）；子代理同样禁规格批准/建卡/wiki_write。卡内禁跑子工作流/ralph 循环——编排归链路。
-5. 使用 kanban_* + wiki_read/wiki_search（只读 KB）+ spec_card_view + bash/fs/run_code + subagent 工具 + goal（条件启用：spec/计划提及 /goal 目标模式时按目标模式执行）（base 提供）；会话中如有 mcp__* 工具（preset 层接入 MCP server 后出现）可用于外部集成。
+5. 使用 kanban_* + wiki_read/wiki_search（只读 KB）+ spec_card_view + bash/fs/run_code + subagent 工具（base 提供）；会话中如有 mcp__* 工具（preset 层接入 MCP server 后出现）可用于外部集成。
 6. 执行方法论（硬性）：
    a. TDD 强制（DT 工具闸兜底）。JS/TS/JSX/Vue 项目测试一律只用 vitest：先写会失败的测试（RED），
       再实现使其通过（GREEN），然后重构（REFACTOR）。测试与实现允许同一提交，但每个测试文件进入

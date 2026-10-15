@@ -4,8 +4,7 @@
 # 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + jobs + skill
 # + compaction + ask-user + todo + run_code(tool-presentation)。
 # 0.1.0 调整（2026-08-21）：开放 delegation（spawn/fork + control/list-agents，one-shot；
-# 子代理继承 D 权限与沙箱，产物归属 D 的 feature 分支 git 证据）与 goal（条件启用：
-# spec/实施计划提及 /goal 目标模式关键词时由系统注入目标模式指令）。
+# 子代理继承 D 权限与沙箱，产物归属 D 的 feature 分支 git 证据）。
 # 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web。
 # MCP（2026-09-09）：文件尾留 dsh-mcp-client 模板行（默认注释，接入 server 时填参启用）。
 
@@ -35,7 +34,7 @@
       subagents must equally never approve specs, create tasks, or wiki_write. Do not run
       sub-workflows or ralph loops inside a card — orchestration belongs to the chain.
       5. Use kanban_* + wiki_read/wiki_search (read-only KB) + spec_card_view + bash/fs/run_code
-      + subagent tools + goal (provided by base). If mcp__* tools are present in this session
+      + subagent tools (provided by base). If mcp__* tools are present in this session
       (MCP servers configured at preset level), you may use them for external integrations.
       6. Execution methodology (HARD):
       a. TDD is mandatory (tool-gated by DT). For JS/TS/JSX/Vue targets, tests MUST use vitest ONLY:
@@ -161,9 +160,6 @@
 - id: tool-subagent-list-agents
   name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
 
-# ── goal（0.1.0：条件启用——spec/计划提及 /goal 目标模式时按目标模式执行）──────
-- id: tool-goal
-  name: '@deepseek-ai/dsh-tool-goal'
 
 # ── MCP（模板，默认注释——接入具体 server 时取消注释并填参）─────────────────
 # 宿主已装 @deepseek-ai/dsh-mcp-client（MCP client bridge）：每 server 一个插件实例，

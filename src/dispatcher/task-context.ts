@@ -6,11 +6,9 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, ReviewIssue, Task } from '../domain/types.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
+import { requiredDeliveryKeys } from '../domain/delivery-contract.js';
 import { semanticParentDeps } from '../domain/task-parents.js';
 import { slimParentMetadata } from './context-dedup.js';
-
-/** goal 条件启用：spec 卡六段或父交接命中关键词 → 注入目标模式指令。 */
-const GOAL_MODE_KEYWORDS = ['/goal', '目标模式', 'goal mode'];
 
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
  *  handoff 的 metadata.checklist_contract——不落父 metadata 瘦身通道，taskRefs 超长不得截断。
@@ -42,6 +40,63 @@ function checklistContractSection(state: BoardState, chainId: string, stage: 'd'
   ].join('\n');
 }
 
+function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | null {
+  if (task.assignee === 'd' && task.mode === 'execute') return 'd';
+  if (task.assignee === 'dt') return 'dt';
+  return task.assignee === 'w' && task.mode === 'kb'
+    && semanticParentDeps(state.tasks.values(), task.chainId, 'w', 'kb').some(x => x.assignee === 'd') ? 'w3' : null;
+}
+
+function completeKeys(task: Task): string {
+  if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
+  if (task.assignee === 'd') return 'changed_files,commit_hash|push,tdd(test_files,test_first|skipped.reason)';
+  if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=vitest),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason))';
+  if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
+  return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
+}
+
+function resumeDelta(task: Task, state: BoardState): string {
+  const lastClaim = state.events.filter(e => e.taskId === task.id && e.kind === 'task/claimed').at(-1)?.seq ?? 0;
+  const decisions = state.events.filter(e => e.taskId === task.id && e.seq > lastClaim
+    && (e.kind === 'task/unblocked' || (e.kind === 'task/commented' && (e.author === 'human' || e.author === 'system'))));
+  const source = task.reworkOfTaskId ? state.tasks.get(task.reworkOfTaskId) : undefined;
+  const dependencies = semanticParentDeps(state.tasks.values(), task.chainId, task.assignee, task.mode);
+  const semanticParents = [...state.tasks.values()].filter(candidate => candidate.chainId === task.chainId
+    && dependencies.some(dep => dep.assignee === candidate.assignee && dep.mode === candidate.mode));
+  const progress = [...new Set([...task.parents, ...semanticParents.map(parent => parent.id), ...(source ? [source.id] : [])])]
+    .filter(id => ['done', 'archived'].includes(state.tasks.get(id)?.status ?? ''))
+    .map(id => {
+      const handoff = state.handoffs.get(id);
+      const facts = ['commit_hash', 'changed_files', 'branch', 'worktree_dir', 'artifacts_path']
+        .filter(key => handoff?.metadata[key] !== undefined)
+        .map(key => `${key}=${JSON.stringify(handoff!.metadata[key])}`);
+      return `${id} status=${state.tasks.get(id)!.status}: ${handoff?.summary ?? '(no handoff)'}\n${facts.join('\n')}`;
+    });
+  const parts = [
+    `# Task ${task.id}: ${task.title}`, '## Resume delta',
+    `## Prior attempts: ${task.attempts} (resume session)`,
+    '## Decisions',
+    ...decisions.map(e => `${e.author}: ${e.kind === 'task/commented' ? String(e.payload['body'] ?? '').slice(0, 200) : String(e.payload['reason'] ?? '')}`),
+    '## Progress', ...progress,
+    '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(task)}`,
+  ];
+  const lastFailure = state.events.filter(e => e.taskId === task.id && (e.kind === 'task/failed' || e.kind === 'task/blocked')).at(-1);
+  if (lastFailure) parts.push('last failure: ' + String(lastFailure.payload['reason'] ?? ''));
+  const stage = checklistStageOf(task, state);
+  if (stage) {
+    const resolved = resolveChainChecklistContract(state, task.chainId);
+    let copy = resolved.kind === 'v1'
+      ? ['## OpenSpec checklist contract', `artifactsPath=${resolved.contract.artifactsPath}`, `tasksPath=${resolved.contract.tasksPath}`,
+        `taskRefs=${resolved.contract.taskRefs.join(',')}`, `complete metadata: ${completeKeys(task)}`,
+        stage === 'd' ? '逐项验证后勾选并同提交；保留任务文本与 marker；复制 change 到 feature worktree。' : '只读核对，不得代勾；W3 report.tasks 按 ref/text/done 原序如实映射。'].join('\n')
+      : checklistContractSection(state, task.chainId, stage);
+    const bytes = Buffer.byteLength(copy, 'utf8');
+    if (bytes > 1000) copy += `\n[contract-copy-overflow] bytes=${bytes} limit=1000; all refs preserved`;
+    parts.push(copy);
+  }
+  return parts.join('\n\n');
+}
+
 /** 组装派发上下文（原 AgentRunner 私有方法拆模块函数）：方法体与全部技术注释逐字随迁，
  *  唯一差异 this.configProvider → configProvider 显式传参。 */
 export function buildContext(
@@ -50,14 +105,23 @@ export function buildContext(
   state: Awaited<ReturnType<KanbanService['snapshot']>>,
   resume: boolean,
 ): string {
+  if (resume) return resumeDelta(task, state);
   const parts: string[] = [`# Task ${task.id}: ${task.title}`, `assignee=${task.assignee} mode=${task.mode}`];
+  if ((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd') {
+    const environment = task.parents.flatMap(id => {
+      const metadata = state.handoffs.get(id)?.metadata ?? {};
+      return ['page_path', 'branch', 'worktree_dir'].flatMap(key => typeof metadata[key] === 'string' ? [`${key}=${metadata[key]}`] : []);
+    });
+    if (environment.length) parts.push('## Environment\n' + environment.join('\n'));
+  }
   // 权限提示仅对受限角色显示（v 无写、d/execute 全权、p/w 全权但受工具级写护栏约束——写边界不靠 prompt 软约束）
   if (task.assignee !== 'v' && !(task.assignee === 'd' && task.mode === 'execute') && task.assignee !== 'p' && task.assignee !== 'w') {
     parts.push('权限提示：你的权限范围固定在会话工作区（workspace-write），越权操作（如 sandbox_permissions 升级写工作区外）会被自动拒绝且不可重试。遇到拒绝不要重试被拒操作，改用工作区内可行方式记录结果，然后调用 kanban_complete。');
   }
   // D(execute) = 唯一执行者（danger-full-access，无权限提示）——目标仓库内实际写代码 + git 提交推送
   if (task.assignee === 'd' && task.mode === 'execute') {
-    parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一，否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
+    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete metadata 必须带 changed_files、commit_hash 或 push、tdd（代码必须 test_files/test_first；仅文档配置可 skipped.reason）。');
+    else parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一，否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
   }
   if (task.body) parts.push(`## Body
 ${task.body}`);
@@ -102,14 +166,18 @@ ${task.body}`);
       '## 本地知识库（local KB mode）',
       `- 本地库根：${ensureLocalKbRoot()}`,
       task.assignee === 'd'
-        ? '- 实施计划原文 = 父任务交接 page_path（库根下 wiki/** 相对路径）→ 直接 fs 读 <库根>/<page_path>；KB 经验召回经 skill 工具加载 llm-wiki（本地库）'
+        ? task.reworkOfTaskId ? '- 本轮仅按返工清单读取修复所需资料；不得重跑源计划流程。' : '- 实施计划原文 = 父任务交接 page_path（库根下 wiki/** 相对路径）→ 直接 fs 读 <库根>/<page_path>；KB 经验召回经 skill 工具加载 llm-wiki（本地库）'
         : '- 评审页经 fs 写 <库根>/wiki/queries/ch_<chainId>/review/<name>.md（库根外一律只读）',
     );
   }
   // 规格卡六段 + 附件注入（经 Chain.specCardId），角色 agent 的输入契约，原汁原味
   const chain = state.chains.get(task.chainId);
   const specCard = chain?.specCardId ? state.specCards.get(chain.specCardId) : null;
-  if (specCard) {
+  if (specCard && task.reworkOfTaskId) {
+    parts.push(`## Spec attachments\n${specCard.attachments.map(a => `${a.kind}:${a.ref}`).join(' | ')}`);
+  } else if (specCard && task.assignee === 'w' && task.mode === 'kb') {
+    parts.push(`## Spec card (approved)\nproblem: ${specCard.sections.problem.split(/[。！？\n]/, 1)[0]}\nattachments: ${specCard.attachments.map(a => `${a.kind}:${a.ref}`).join(' | ')}`);
+  } else if (specCard) {
     parts.push(
       '## Spec card (approved)\n' +
       `problem: ${specCard.sections.problem}\n` +
@@ -129,46 +197,23 @@ ${task.body}`);
       parts.push(`- metadata: ${JSON.stringify(slimParentMetadata((h!.metadata ?? {}) as Record<string, unknown>))}`);
     }
   }
-  // 0.1.0 delegation：D(execute) 目标模式条件注入——spec 卡/父交接命中
-  // GOAL_MODE_KEYWORDS 才注入；否则默认执行（行为不变）。
-  if (task.assignee === 'd' && task.mode === 'execute') {
-    const specText = specCard
-      ? [specCard.sections.problem, specCard.sections.solution, specCard.sections.user_stories.join(' '),
-         specCard.sections.impl_decisions.join(' '), specCard.sections.testing, specCard.sections.out_of_scope].join(' ')
-      : '';
-    const parentText = parents.map((h) => (h?.summary ?? '') + ' ' + JSON.stringify(h?.metadata ?? {})).join(' ');
-    const hay = (specText + ' ' + parentText).toLowerCase();
-    if (GOAL_MODE_KEYWORDS.some((k) => hay.includes(k.toLowerCase()))) {
-      parts.push('## Goal mode\nThe plan requests /goal goal-mode execution: before starting, use the goal tool to register your execution goal; update it as you progress; mark it complete (or blocked) when the task finishes, then kanban_complete as usual.');
-    }
-  }
   // OpenSpec checklist contract：仅 D/DT/W3 注入（W2/P/PT 不适用）；v1 合同直接取自同链最新
   // 已完成 P handoff，不走 slimParentMetadata 数组截断通道。
-  const checklistStage: 'd' | 'dt' | 'w3' | null =
-    task.assignee === 'd' && task.mode === 'execute' ? 'd'
-      : task.assignee === 'dt' ? 'dt'
-        : task.assignee === 'w' && task.mode === 'kb' && semanticParentDeps(state.tasks.values(), task.chainId, 'w', 'kb').some((x) => x.assignee === 'd') ? 'w3'
-          : null;
+  const checklistStage = checklistStageOf(task, state);
   if (checklistStage) parts.push(checklistContractSection(state, task.chainId, checklistStage));
-  if (resume) {
-    // resume 注入运行历史与上次失败原因（不只次数），返工/重试同会话可参考前因
-    const lastFail = state.events.filter((e) => e.taskId === task.id && e.kind === 'task/failed').at(-1);
-    const reason = lastFail ? String(lastFail.payload['reason'] ?? '') : '';
-    parts.push(`## Prior attempts: ${task.attempts} (resume session)` + (reason ? `\nlast failure: ${reason}` : ''));
-  }
   // 阻塞 resume 场景：注入最近阻塞原因 + 阻塞后评论（[blocked-review]/主 agent 方向）
   const blocks = state.events.filter((e) => e.taskId === task.id && e.kind === 'task/blocked');
   const lastBlock = blocks.at(-1);
   if (lastBlock) {
     const sinceBlock = state.events
-      .filter((e) => e.taskId === task.id && e.kind === 'task/commented' && e.at >= lastBlock.at)
+      .filter((e) => e.taskId === task.id && e.kind === 'task/commented' && e.at >= lastBlock.at && (e.author === 'human' || e.author === 'system'))
       .slice(-5);
     parts.push('## Review guidance (blocked task resume)');
     parts.push('- last block reason: ' + String(lastBlock.payload['reason'] ?? ''));
     if (sinceBlock.length > 0) {
       parts.push('- guidance comments:');
       for (const c of sinceBlock) {
-        parts.push(`  - ${c.author}: ${String(c.payload['body'] ?? '')}`);
+        parts.push(`  - ${c.author}: ${String(c.payload['body'] ?? '').slice(0, 200)}`);
       }
     } else {
       parts.push('- no guidance comments yet: coordinate the fix direction with the orchestrator/human, then call kanban_complete');
