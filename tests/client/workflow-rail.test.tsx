@@ -99,6 +99,22 @@ describe('WorkflowRail', () => {
     expect(onReopenChain).toHaveBeenCalledWith('ch_blocked', '人工裁决恢复原链');
   });
 
+  it('awaiting merge shows status and requires a reason before human confirmation', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    const onConfirmMerge = vi.fn(async () => {});
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmMerge })} />);
+    expect(screen.getAllByText('待确认合入').length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByRole('button', { name: '确认合入' }));
+    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
+    expect(screen.getByText('请填写确认理由（必填，用于审计留痕）')).toBeTruthy();
+    expect(onConfirmMerge).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('合入确认理由'), { target: { value: '已检查 diff' } });
+    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
+    expect(await screen.findByText(/已确认，合入开始/)).toBeTruthy();
+    expect(onConfirmMerge).toHaveBeenCalledWith('ch_running', '已检查 diff');
+  });
+
   it('恢复请求在途：按钮显示「恢复中…」且禁用（防重复提交）', () => {
     const fixture = workflowFixture();
     fixture.chains.get('ch_blocked')!.status = 'blocked';
@@ -263,8 +279,8 @@ describe('WorkflowRail', () => {
       );
     };
     render(<Wrapper />);
-    // 四个筛选 chip 都在
-    for (const label of ['执行中', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
+    // 五个筛选 chip 都在
+    for (const label of ['执行中', '待确认合入', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
     // 默认全部显示（ch_running + ch_blocked + ch_done 均可见，ch_archived 隐藏）
     expect(screen.getByText('用户登录重构')).toBeTruthy();
     expect(screen.getByText('对话导出失败修复')).toBeTruthy();

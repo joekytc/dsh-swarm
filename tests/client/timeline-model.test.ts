@@ -18,6 +18,7 @@ describe('eventLabelOf', () => {
       'task/completed', 'task/blocked', 'task/unblocked', 'task/archived',
       'task/failed', 'task/renamed',
       'chain/created', 'chain/executing', 'chain/completed',
+      'chain/merge-requested', 'chain/merge-confirmed',
       'chain/root-task-set', 'chain/title-updated', 'chain/audit-warning', 'chain/audit-confirmed',
       'spec-card/created', 'spec-card/edited', 'spec-card/approved',
       'review/passed', 'review/failed', 'review/gave-up',
@@ -151,6 +152,8 @@ describe('timelineStatusOf', () => {
     ['task/claimed', 'running'],
     ['task/heartbeat', 'running'],
     ['chain/executing', 'running'],
+    ['chain/merge-requested', 'running'],
+    ['chain/merge-confirmed', 'neutral'],
     ['task/blocked', 'exception'],
     ['task/failed', 'exception'],
     ['review/failed', 'exception'],
@@ -242,6 +245,15 @@ describe('merge 合入评论 → 显式转接点', () => {
     ]);
     expect(items[0]).toMatchObject({ label: '合入跳过', status: 'neutral', exception: false });
     expect(items[0].summary).toBe('缺 branch metadata，跳过自动合入');
+  });
+
+  it('shows cleanup and fast-forward problems as actionable exceptions', () => {
+    const items = foldTimeline([
+      base({ seq: 1, kind: 'task/commented', author: 'system', payload: { body: '[merge-cleanup-failed] feature worktree preserved at /tmp/wt' } }),
+      base({ seq: 2, kind: 'task/commented', author: 'system', payload: { body: '[ff-conflict] local file overlaps incoming file' } }),
+    ]);
+    expect(items[0]).toMatchObject({ label: '主工作区快进冲突', status: 'exception', exception: true });
+    expect(items[1]).toMatchObject({ label: '合入清理失败', status: 'exception', exception: true });
   });
 
   it('普通评论不受影响（默认"评论"/neutral）', () => {

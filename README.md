@@ -99,7 +99,7 @@ Lead: Chain created (ch_…), live progress on the kanban tab (Conversation → 
 ```
 
 - **Kanban**: the third tab of the conversation center (Conversation → Trajectory → Kanban). Click a card for Overview / Trajectory / Handoff / Spec / Comments.
-- **Completion**: when a chain completes, the system audits the workspace and (for D chains) automatically merges the feature branch into the spec-declared target branch. An audit warning blocks the final wrap-up until you confirm ownership in the GUI — it does not gate the merge.
+- **Completion**: after W3, D chains wait for a human to review the change and confirm the merge in the GUI with a required reason. Only then does the system merge the feature branch into the confirmed target branch and attempt a safe fast-forward of the main worktree. Merge, cleanup, or fast-forward problems stay visible for manual handling; startup never merges automatically. The system audits the workspace before requesting confirmation; an audit warning does not gate the merge.
 - **Progress**: just ask "how is it going?" — the lead reports from real kanban lookups and relays blocking reasons faithfully.
 
 ---

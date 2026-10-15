@@ -33,6 +33,8 @@ const EXCEPTION_KINDS: ReadonlySet<EventKind> = new Set<EventKind>([
 const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/created': 'neutral',
   'chain/executing': 'running',
+  'chain/merge-requested': 'running',
+  'chain/merge-confirmed': 'neutral',
   'chain/completed': 'success',
   'chain/blocked': 'exception',
   'chain/root-task-set': 'neutral',
@@ -73,6 +75,8 @@ export function timelineStatusOf(kind: EventKind): TimelineStatus {
 const KIND_LABEL: Record<EventKind, string> = {
   'chain/created': '链路创建',
   'chain/executing': '链路开始执行',
+  'chain/merge-requested': '待人工确认合入',
+  'chain/merge-confirmed': '人工确认合入',
   'chain/completed': '链路完成',
   'chain/blocked': '链路阻塞',
   'chain/root-task-set': '设为根任务',
@@ -143,6 +147,8 @@ function truncate(text: string, max = 120): string {
 const MERGE_DONE_PREFIX = '[merge-done]';
 const MERGE_FAILED_PREFIX = '[merge-failed]';
 const MERGE_SKIP_PREFIX = '[merge-skip]';
+const MERGE_CLEANUP_FAILED_PREFIX = '[merge-cleanup-failed]';
+const FF_CONFLICT_PREFIX = '[ff-conflict]';
 
 /** 合入评论 → 显式转接点：label/status 覆盖默认"评论"，summary 去掉前缀；非合入评论返回 null。 */
 function mergeCommentView(body: string): { label: string; status: TimelineStatus; exception: boolean; summary: string } | null {
@@ -150,6 +156,8 @@ function mergeCommentView(body: string): { label: string; status: TimelineStatus
     [MERGE_DONE_PREFIX, '合入完成', 'success', false],
     [MERGE_FAILED_PREFIX, '合入失败', 'exception', true],
     [MERGE_SKIP_PREFIX, '合入跳过', 'neutral', false],
+    [MERGE_CLEANUP_FAILED_PREFIX, '合入清理失败', 'exception', true],
+    [FF_CONFLICT_PREFIX, '主工作区快进冲突', 'exception', true],
   ];
   const hit = views.find(([prefix]) => body.startsWith(prefix));
   if (!hit) return null;
@@ -175,6 +183,7 @@ export function eventSummary(e: KanbanEvent): string {
     }
     case 'task/blocked':
     case 'task/failed':
+    case 'chain/merge-confirmed':
       return truncate(strField(payload, 'reason'));
     case 'task/gate-passed':
     case 'task/gate-failed': // P1 实测闸：payload.detail（命令串/失败码 + 末条输出尾巴）

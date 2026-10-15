@@ -85,6 +85,63 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('holds a finished D chain for human merge confirmation and records the reason', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'merge confirm', ownerSessionId: 's' }, 'human');
+      const spec = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(spec.id, 'human');
+      const d = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=/repo\nTARGET_BRANCH=main' }, 'v');
+      await svc.claimTask(d.id, 'system');
+      await svc.completeTask(d.id, {
+        summary: 'implementation',
+        metadata: { branch: 'feat/change', changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { test_files: ['a.test.ts'], test_first: true } },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: d.id });
+      const w3 = await svc.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+      await svc.claimTask(w3.id, 'system');
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'https://kb/report', page_path: 'projects/report.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+
+      let state = await svc.snapshot();
+      expect(state.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+      expect(state.events.map((event) => event.kind)).toContain('chain/merge-requested');
+      expect(state.events.map((event) => event.kind)).not.toContain('chain/completed');
+
+      await expect(svc.confirmMerge(chain.id, 'reason', 'd')).rejects.toThrow(/permission denied/);
+      await expect(svc.confirmMerge(chain.id, '  ', 'human')).rejects.toThrow(/reason required/);
+      const confirmation = await svc.confirmMerge(chain.id, 'Reviewed diff and accept merge', 'human');
+      expect(confirmation.kind).toBe('chain/merge-confirmed');
+      expect(confirmation.payload.reason).toBe('Reviewed diff and accept merge');
+      expect((await svc.snapshot()).chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+
+      await svc.completeChainMerge(chain.id);
+      state = await svc.snapshot();
+      expect(state.chains.get(chain.id)?.status).toBe('completed');
+      expect(state.events.at(-1)?.kind).toBe('chain/completed');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('completes without confirmation only when the D handoff has no feature branch', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'legacy no branch', ownerSessionId: 's' }, 'human');
+      const spec = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(spec.id, 'human');
+      const d = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d.id, 'system');
+      await svc.completeTask(d.id, {
+        summary: 'implementation', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now(),
+      }, 'd', { boundTaskId: d.id });
+      const w3 = await svc.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+      await svc.claimTask(w3.id, 'system');
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'https://kb/report', page_path: 'projects/report.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      const state = await svc.snapshot();
+      expect(state.chains.get(chain.id)?.status).toBe('completed');
+      expect(state.events.map((event) => event.kind)).not.toContain('chain/merge-requested');
+      expect(state.events.some((event) => event.kind === 'task/commented' && String(event.payload.body).startsWith('[merge-skip]'))).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('C2: D(execute) complete without delivery evidence is rejected (non-human)', async () => {
     const { svc, dir } = await fresh();
     try {
@@ -254,7 +311,7 @@ describe('KanbanService', () => {
   });
 
 
-  it('chain completion with audit hook: emits chain/audit-warning then chain/audit-confirmed, chain stays completed', async () => {
+  it('W3 execution-done hook records audit before the no-branch merge skip completes', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'audit', ownerSessionId: 's' }, 'human');
@@ -266,7 +323,7 @@ describe('KanbanService', () => {
       const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
       await svc.claimTask(w3.id, 'system');
       // 链完成核对钩子：发现主会话越权写 → auditWarning
-      svc.setOnChainCompleted(async (cid) => {
+      svc.setOnChainExecutionDone(async (cid) => {
         if (cid === chain.id) {
           await svc.auditWarning(cid, [{ source: 'main-session-scan', detail: 'main wrote workspaces/x', paths: ['/storages/kanban/workspaces/x'] }], 'system');
         }

@@ -171,7 +171,7 @@ describe('full chain e2e (R20 semantics)', () => {
       // 主工作目录源文件未被 D 改写
       expect(readFileSync(join(repo, TASKS_REL), 'utf8')).toBe(PENDING);
 
-      // ── DT 只读复核 → W3 报告逐条对账 → 链自动完成 ──
+      // ── DT 只读复核 → W3 报告逐条对账 → 等待人工确认合入 ──
       const dt = await svc.createTask({ chainId, title: 'dt', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
       await svc.claimTask(dt.id, 'system');
       await svc.completeTask(dt.id, { summary: 'reviewed', metadata: { review_evidence: { verdict: 'pass', issues: [], test: { exit: 0, runner: 'vitest' }, build: { exit: 0 }, lint: { exit: 0 }, diff: { files: [TASKS_REL] }, git: { branch: 'feat' }, openCodeReview: { conclusion: 'pass' }, tdd: { test_files: ['a.test.ts'], test_first: true } } }, completedAt: Date.now() }, 'dt', { boundTaskId: dt.id });
@@ -185,6 +185,9 @@ describe('full chain e2e (R20 semantics)', () => {
         } },
         completedAt: Date.now(),
       }, 'w', { boundTaskId: w3.id });
+      expect((await svc.snapshot()).chains.get(chainId)!.status).toBe('awaiting-merge-confirm');
+      await svc.confirmMerge(chainId, '已检查实现评审与变更', 'human');
+      await svc.completeChainMerge(chainId);
       const final = await svc.snapshot();
       expect(final.chains.get(chainId)!.status).toBe('completed');
       // worktree 提交含 [x]；主目录保持 [ ]

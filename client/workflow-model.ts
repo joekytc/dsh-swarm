@@ -3,12 +3,13 @@ import type { AuditEvidence, BoardState, Chain, Task } from '../src/domain/types
 export type WorkflowLineState = 'complete' | 'active' | 'pending' | 'blocked';
 
 /** 链路状态筛选（多选，取并集）：执行中/阻塞/失败/已完成（含归档）。空集合=默认视图（隐藏归档链路）。 */
-export type ChainFilter = 'executing' | 'blocked' | 'failed' | 'completed';
+export type ChainFilter = 'executing' | 'awaiting-merge-confirm' | 'blocked' | 'failed' | 'completed';
 
-export const CHAIN_FILTERS: readonly ChainFilter[] = ['executing', 'blocked', 'failed', 'completed'];
+export const CHAIN_FILTERS: readonly ChainFilter[] = ['executing', 'awaiting-merge-confirm', 'blocked', 'failed', 'completed'];
 
 export const CHAIN_FILTER_LABEL: Record<ChainFilter, string> = {
   executing: '执行中',
+  'awaiting-merge-confirm': '待确认合入',
   blocked: '阻塞',
   failed: '失败',
   completed: '已完成',
@@ -17,6 +18,7 @@ export const CHAIN_FILTER_LABEL: Record<ChainFilter, string> = {
 /** 链路派生状态（供状态筛选/排序复用）。 */
 export interface ChainFilterState {
   executing: boolean;
+  awaitingMergeConfirm: boolean;
   blocked: boolean;
   failed: boolean;
   completed: boolean;
@@ -31,6 +33,7 @@ export function chainFilterStateOf(chain: Chain, chainTasks: Task[]): ChainFilte
   const failed = chainTasks.some((t) => t.status === 'failed');
   return {
     executing: chain.status === 'executing' && !blocked && !failed,
+    awaitingMergeConfirm: chain.status === 'awaiting-merge-confirm',
     blocked,
     failed,
     completed: chain.status === 'completed' || chain.status === 'aborted' || archived,
@@ -173,8 +176,9 @@ function sortRankOf(chain: Chain, tasks: Task[]): number {
   if (chain.status === 'blocked') return 0;
   if (tasks.some((t) => t.status === 'blocked' || t.status === 'failed')) return 0;
   if (chain.status === 'executing') return 1;
-  if (chain.status === 'planning') return 2;
-  return 3;
+  if (chain.status === 'awaiting-merge-confirm') return 2;
+  if (chain.status === 'planning') return 3;
+  return 4;
 }
 
 /** T25/T32：纯投影 view model。UI 只消费该结果，不复制领域状态机。 */
@@ -191,6 +195,7 @@ export function deriveWorkflowBoard(
     const archived = st.archived;
     const matchesFilter =
       (filter.has('executing') && st.executing) ||
+      (filter.has('awaiting-merge-confirm') && st.awaitingMergeConfirm) ||
       (filter.has('blocked') && st.blocked) ||
       (filter.has('failed') && st.failed) ||
       (filter.has('completed') && st.completed);

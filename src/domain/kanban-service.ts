@@ -78,8 +78,8 @@ export class KanbanService {
   private readonly getKbUrlBase: (() => string | undefined) | null;
   private emitQueue: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<KanbanListener>();
-  // 链完成验收核对钩子（dispatcher 注入：读主会话事件/产物归属核对 → auditWarning）
-  private onChainCompletedHook: ((chainId: string) => void | Promise<void>) | null = null;
+  // W3 收尾钩子（dispatcher 注入：先审计产物归属，再请求人工合入确认）。
+  private onChainExecutionDoneHook: ((chainId: string) => void | Promise<void>) | null = null;
   // W2/W3 完成互链登记钩子（dispatcher 注入：拿 page_path → 机械写三方互链，失败不阻塞完成）
   private onTaskCompletedHook: ((taskId: string) => void | Promise<void>) | null = null;
   // 实测闸钩子（装配层注入：gate-policy 派生 + gate-runner 实测执行 + 分支核对）。
@@ -115,9 +115,9 @@ export class KanbanService {
     return emitted!;
   }
 
-  /** 注入链完成核对钩子（由调度层设置；仅一个消费者）。 */
-  setOnChainCompleted(hook: (chainId: string) => void | Promise<void>): void {
-    this.onChainCompletedHook = hook;
+  /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
+  setOnChainExecutionDone(hook: (chainId: string) => void | Promise<void>): void {
+    this.onChainExecutionDoneHook = hook;
   }
 
   /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
@@ -403,10 +403,10 @@ export class KanbanService {
         console.error('[dsh-swarm] task completion linkage hook failed: ' + String(error));
       }
     }
-    // 链完成机械规则：仅当「最后完成的执行任务是 W3（w/kb）且链上 D(execute) 已 done 且
-    // 交付物证据满足（changed_files + commit/push）」且无未终态任务时 → 链 completed（不靠 agent 自觉）。
+    // W3 执行收尾规则：最后一个执行任务是 W3（w/kb），D(execute) 已 done 且交付证据满足，且无未终态任务时，
+    // 先进入 awaiting-merge-confirm；仅确认合入并通过远端验证，或明确没有 D feature branch 时，链才 completed。
     // 收紧判据：中间阶段（如 P done 后 W2 尚未创建）无未终态任务也不得误收链。
-    // D(execute) 无产物证据 → 不判链完成（human 强制 complete 的 D 卡同样被拦截，防漂移被掩盖）。
+    // D(execute) 无产物证据 → 不进入合入请求或完成态（human 强制 complete 的 D 卡同样被拦截，防漂移被掩盖）。
     // 'align' 为旧链路兼容（只读对齐/校验语义已废弃，新卡一律 'execute'）。
     const terminal: Task['status'][] = ['done', 'archived'];
     const chain = this.state.chains.get(t.chainId);
@@ -419,28 +419,59 @@ export class KanbanService {
     const lastTask = completedEvents.length ? this.state.tasks.get(completedEvents[completedEvents.length - 1].taskId as string) : undefined;
     const w3Done = !!lastTask && lastTask.assignee === 'w' && lastTask.mode === 'kb' && dDone && dEvidenceOk;
     if (chain && chain.status === 'executing' && openTasks.length === 0 && w3Done) {
-      await this.emit({ chainId: t.chainId, taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: Date.now() });
-      // 链完成 → 调度层验收核对（主会话越权写产物 → chain/audit-warning）。
-      // 钩子内异常不阻断 completeTask 本身（核对失败仅记录，链路仍 completed）。
-      if (this.onChainCompletedHook) {
-        try {
-          await this.onChainCompletedHook(t.chainId);
-        } catch (error) {
-          console.error('[dsh-swarm] chain completion audit hook failed: ' + String(error));
-        }
+      try {
+        if (this.onChainExecutionDoneHook) await this.onChainExecutionDoneHook(t.chainId);
+      } catch (error) {
+        console.error('[dsh-swarm] chain execution-done hook failed: ' + String(error));
       }
+      // Audit always precedes this event; the hook is observational and cannot lose the terminal W3 event.
+      if (this.state.chains.get(t.chainId)?.status === 'executing') await this.requestChainMerge(t.chainId);
     }
     return this.state.tasks.get(taskId)!;
   }
 
-  /** 链完成验收核对发警告（仅 system/dispatcher 可发）。Chain 状态保持 completed。 */
+  /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
+  async requestChainMerge(chainId: string): Promise<KanbanEvent> {
+    const chain = await this.chainOf(chainId);
+    if (chain.status !== 'executing') throw new Error('requestChainMerge requires executing chain, got: ' + chain.status);
+    const tasks = [...this.state.tasks.values()].filter((task) => task.chainId === chainId);
+    if (tasks.some((task) => !['done', 'archived'].includes(task.status))) {
+      throw new Error('requestChainMerge requires all chain tasks terminal');
+    }
+    const dTask = tasks.find((task) => task.assignee === 'd' && (task.mode === 'execute' || task.mode === 'align') && task.status === 'done');
+    const featureBranch = dTask ? String(this.state.handoffs.get(dTask.id)?.metadata['branch'] ?? '').trim() : '';
+    if (!dTask || !featureBranch) {
+      if (dTask) await this.comment(dTask.id, '[merge-skip] no D feature branch is available; chain completed without merge', 'system');
+      return this.emit({ chainId, taskId: null, kind: 'chain/completed', payload: { mergeSkipped: true }, author: 'system', at: Date.now() });
+    }
+    return this.emit({ chainId, taskId: null, kind: 'chain/merge-requested', payload: { dTaskId: dTask.id }, author: 'system', at: Date.now() });
+  }
+
+  /** 人工确认合入（reason 入事件流）；状态保持 awaiting，执行器成功后另发 chain/completed。 */
+  async confirmMerge(chainId: string, reason: string, actor: Actor): Promise<KanbanEvent> {
+    if (!can('audit-confirm', actor, null)) throw new Error('permission denied');
+    const chain = await this.chainOf(chainId);
+    if (chain.status !== 'awaiting-merge-confirm') throw new Error('confirmMerge requires awaiting-merge-confirm chain, got: ' + chain.status);
+    const detail = reason.trim();
+    if (!detail) throw new Error('reason required');
+    return this.emit({ chainId, taskId: null, kind: 'chain/merge-confirmed', payload: { reason: detail }, author: actor, at: Date.now() });
+  }
+
+  /** 合入已由 dispatcher 验证成功，完成等待确认的链。 */
+  async completeChainMerge(chainId: string): Promise<KanbanEvent> {
+    const chain = await this.chainOf(chainId);
+    if (chain.status !== 'awaiting-merge-confirm') throw new Error('completeChainMerge requires awaiting-merge-confirm chain, got: ' + chain.status);
+    return this.emit({ chainId, taskId: null, kind: 'chain/completed', payload: { mergeCompleted: true }, author: 'system', at: Date.now() });
+  }
+
+  /** 链完成验收核对发警告（仅 system/dispatcher 可发）；只记录审计视图，不改变链状态。 */
   async auditWarning(chainId: string, evidence: AuditEvidence[], actor: Actor): Promise<KanbanEvent> {
     if (actor !== 'system') throw new Error('permission denied: only dispatcher may raise audit warnings');
     await this.chainOf(chainId);
     return this.emit({ chainId, taskId: null, kind: 'chain/audit-warning', payload: { evidence }, author: actor, at: Date.now() });
   }
 
-  /** 用户确认产物归属（仅 human，GUI confirm-audit action）。放行最终汇报。 */
+  /** 用户确认产物归属（仅 human，GUI confirm-audit action）；最终汇报仍须等 chain/completed。 */
   async confirmAudit(chainId: string, actor: Actor): Promise<KanbanEvent> {
     if (!can('audit-confirm', actor, null)) throw new Error('permission denied');
     await this.chainOf(chainId);

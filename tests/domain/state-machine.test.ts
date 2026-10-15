@@ -25,6 +25,11 @@ describe('chain and spec card machines', () => {
     expect(transitionChain('executing', 'chain/completed')).toBe('completed');
     expect(() => transitionChain('planning', 'chain/completed')).toThrow(/illegal transition/);
   });
+  it('requires an awaiting confirmation state before a D chain can complete', () => {
+    expect(transitionChain('executing', 'chain/merge-requested')).toBe('awaiting-merge-confirm');
+    expect(transitionChain('awaiting-merge-confirm', 'chain/completed')).toBe('completed');
+    expect(() => transitionChain('awaiting-merge-confirm', 'chain/blocked')).toThrow(/illegal transition/);
+  });
   it('spec card draft → approved', () => {
     expect(transitionSpecCard('draft', 'spec-card/approved')).toBe('approved');
     expect(() => transitionSpecCard('approved', 'spec-card/approved')).toThrow();

@@ -13,15 +13,14 @@ const TASK_TRANSITIONS: Record<TaskStatus, Partial<Record<EventKind, TaskStatus>
 
 const CHAIN_TRANSITIONS: Record<ChainStatus, Partial<Record<EventKind, ChainStatus>>> = {
   planning: { 'chain/executing': 'executing' },
-  executing: { 'chain/completed': 'completed', 'chain/blocked': 'blocked' },
+  executing: { 'chain/merge-requested': 'awaiting-merge-confirm', 'chain/completed': 'completed', 'chain/blocked': 'blocked' },
+  'awaiting-merge-confirm': { 'chain/completed': 'completed' },
   blocked: { 'chain/reopened': 'executing' }, // 人工恢复唯一出边（其余事件对 blocked 仍非法）
   completed: {},
   aborted: {},
 };
 
-// 'chain/audit-warning' / 'chain/audit-confirmed' 不是状态转换——
-// Chain 保持 completed，只向投影写入验收核对视图（auditWarnings）。
-// projection.ts 对这两类事件专门处理、不调用 transitionChain，故此处不注册。
+// audit 与人工 merge-confirmed 是审计记录，不改变 Chain 状态；projection.ts 专门处理。
 
 const SPEC_TRANSITIONS: Record<SpecCardStatus, Partial<Record<EventKind, SpecCardStatus>>> = {
   draft: { 'spec-card/approved': 'approved' },

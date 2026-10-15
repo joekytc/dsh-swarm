@@ -369,6 +369,8 @@ function smsConfigProvider(dir: string) {
 async function completedChain(dir: string) {
   const svc = new KanbanService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: '【需求】完成链', ownerSessionId: 's' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
   await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });

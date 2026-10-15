@@ -94,6 +94,16 @@ describe('workflow model', () => {
     expect(blocked.map((item) => item.chain.id)).toContain('ch_running');
   });
 
+  it('awaiting merge has a distinct status and filter state', () => {
+    const state = workflowFixture();
+    state.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    const chainTasks = [...state.tasks.values()].filter((task) => task.chainId === 'ch_running');
+    const status = chainFilterStateOf(state.chains.get('ch_running')!, chainTasks);
+    expect(status.awaitingMergeConfirm).toBe(true);
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000, statusFilter: new Set(['awaiting-merge-confirm']) });
+    expect(view.map((item) => item.chain.id)).toEqual(['ch_running']);
+  });
+
 
   it('exposes audit view for completed chain with unconfirmed warning; null otherwise', () => {
     const state = workflowFixture();

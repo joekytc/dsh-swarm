@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { KanbanBoard } from '../../client/KanbanBoard.js';
 import type { BoardClientSnapshot } from '../../client/board-store.js';
@@ -31,5 +31,18 @@ describe('KanbanBoard', () => {
     expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
     expect(screen.queryByRole('textbox', { name: '添加评论' })).toBeNull();
     unmount();
+  });
+
+  it('posts human merge confirmation with its required reason', async () => {
+    history.replaceState({}, '');
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    const postAction = vi.fn(async () => ({}));
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
+    fireEvent.click(screen.getByRole('button', { name: '确认合入' }));
+    fireEvent.change(screen.getByLabelText('合入确认理由'), { target: { value: 'checked diff' } });
+    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
+    expect(await screen.findByText(/已确认，合入开始/)).toBeTruthy();
+    expect(postAction).toHaveBeenCalledWith({ type: 'confirm-merge', chainId: 'ch_running', reason: 'checked diff' });
   });
 });

@@ -1,35 +1,35 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
-/** 合入输入：repoDir=目标仓库绝对路径；targetBranch=规格卡声明分支；featureBranch=D 交接 metadata.branch。 */
+/** 合入输入：repoDir=目标仓库；branch=分支名；worktreeDir=可选的 D feature worktree。 */
 export interface MergeInput {
     repoDir: string;
     targetBranch: string;
     featureBranch: string;
     greenfield: boolean;
+    worktreeDir?: string;
 }
 export declare const MERGE_DONE_PREFIX = "[merge-done]";
 export declare const MERGE_SKIP_PREFIX = "[merge-skip]";
 export declare const MERGE_FAILED_PREFIX = "[merge-failed]";
+export declare const MERGE_CLEANUP_FAILED_PREFIX = "[merge-cleanup-failed]";
+export declare const FF_CONFLICT_PREFIX = "[ff-conflict]";
 export interface GitRun {
     (args: string[], cwd: string): string;
 }
-/** 真实 git 执行器：execFileSync 同步执行，非零退出抛错（与 git-credentials.ts 同模式）。 */
+/** 真实 Git 执行器：不经 shell，所有命令最多运行 60 秒。 */
 export declare function realGitRun(args: string[], cwd: string): string;
-/** 从 D(execute) 终态卡解析合入输入。任一要素缺失（repo 不存在 / TARGET_BRANCH 标记 / branch metadata）→ null（软跳过）。 */
+/** 日志与用户评论不保留 URL userinfo、token、密码或授权头。 */
+export declare function redactGitError(error: unknown): string;
+/** 从 D(execute) 终态卡解析合入输入；不完整输入不能被当成免合入链。 */
 export declare function resolveMergeInput(dTask: Task, state: BoardState, fallbackRepo: string): MergeInput | null;
-/** 幂等判定：已存在 [merge-done] 评论，或 feature 分支已是 target 祖先（git merge-base --is-ancestor exit 0）。 */
+/** 幂等判定只信可信 [merge-done] 留痕或刚从 origin 获取的远端祖先关系。 */
 export declare function isAlreadyMerged(state: BoardState, dTaskId: string, repoDir: string, targetBranch: string, featureBranch: string, git: GitRun): boolean;
 /**
- * 执行合入（DT 通过后由 system 调用）：checkout target → merge --no-ff feature → push。
- * 返回 'merged' | 'failed' | 'skipped'。失败不抛：记录 [merge-failed] 评论，链仍可收尾
- * （坏代码未被合入 = 方向安全；人工可事后修复）。
+ * 仅在人工确认后调用。临时 worktree 合并 feature，推送 origin 并以远端祖先关系验收；
+ * repo/target/feature 元数据或合并、推送、远端验收失败时保持 awaiting，不自动重试；D worktree 清理失败只留警告。
  */
 export declare function runMergeGate(kanban: KanbanService, state: BoardState, dTask: Task, input: MergeInput, git?: GitRun): Promise<'merged' | 'failed' | 'skipped'>;
-/** 链完成钩子入口（dispatcher setOnChainCompleted 调用）：DT 通过后合入。解析失败软跳过。 */
+/** 人工 confirm-merge handler：输入有误时明确失败，绝不把解析失败当作 merge-skip。 */
 export declare function mergeDAfterReview(kanban: KanbanService, chainId: string, fallbackRepo: string): Promise<'merged' | 'failed' | 'skipped'>;
-/**
- * 启动补扫对账：dispatcher 未启动期间完成的链错过 setOnChainCompleted 钩子，合入从未发生。
- * 扫描 completed 链：无 D(execute) done 卡记日志跳过；已有合入留痕跳过；无痕补跑
- * mergeDAfterReview（内部 isAlreadyMerged 幂等，重跑安全）。返回补跑过的 chainId 列表。
- */
-export declare function reconcilePendingMerges(kanban: KanbanService, state: BoardState, fallbackRepo: string, logFile: string): Promise<string[]>;
+/** 启动只回报 awaiting 链；重启后仍由人类确认，不补跑历史 completed 链。 */
+export declare function reconcilePendingMerges(_kanban: KanbanService, state: BoardState, _fallbackRepo: string, logFile: string): Promise<string[]>;

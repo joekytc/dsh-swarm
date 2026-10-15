@@ -13,7 +13,7 @@ import { AgentRunner } from './agent-runner.js';
 import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
 import { sessionPresetOf } from './session-preset.js';
-import { mergeDAfterReview, reconcilePendingMerges } from './merge-gate.js';
+import { mergeDAfterReview, reconcilePendingMerges, redactGitError } from './merge-gate.js';
 import { logToFile } from './dispatcher-log.js';
 import { collectExecutingChains, reconcileOrchestrations } from './reconcile.js';
 import type { AgentModelOptions } from './model-candidates.js';
@@ -110,8 +110,8 @@ export function buildDispatcherRuntime(
     try { writeFileSync(orchFile, JSON.stringify([...orchestrations.entries()], null, 2)); } catch { /* 忽略写失败 */ }
   };
   const vOrch = new VOrchestrator(ctx, kanban, agents as never, configProvider, orchestrations, wiki, defaultModel);
-  // 链完成验收核对——Chain(completed) 时核对主会话是否越权写工作区产物；
-  // 发现越权 → chain/audit-warning，阻塞最终汇报直至用户 GUI 确认（chain/audit-confirmed）。
+  // W3 执行收尾核对——合入请求前核对主会话是否越权写工作区产物；
+  // 发现越权 → chain/audit-warning，最终汇报仍需 chain/completed 后生成。
   const auditor = new ChainAuditor({
     kanban,
     workspacesRoot: join(storageDir, 'workspaces'),
@@ -177,7 +177,7 @@ function startDispatcherInner(
   const { kanban, wiki, orchestrations, saveOrchs, vOrch, auditor, runner, watchdog, dispatcher, waker } =
     buildDispatcherRuntime(ctx, configProvider, storageDir, logFile, provider, agents);
   // ── 装配批（逐条保序，顺序即契约）──
-  kanban.setOnChainCompleted(async (chainId) => {
+  kanban.setOnChainExecutionDone(async (chainId) => {
     // 传入本链发起工作区（Chain.workspaceDir），审计仅扫描该工作区内的会话，排除其他项目主会话
     const chainState = await kanban.snapshot();
     const workspaceDir = chainState.chains.get(chainId)?.workspaceDir ?? null;
@@ -186,17 +186,19 @@ function startDispatcherInner(
       console.warn('[dsh-swarm] chain audit warning: ' + chainId + ' evidence=' + evidence.length);
       await kanban.auditWarning(chainId, evidence, 'system');
     }
-    // 合入门控：DT 通过后由 system 合入 TARGET_BRANCH；D 不再提前 merge/push。
-    // 解析失败软跳过（[merge-skip]），合入失败记录 [merge-failed]，均不阻断收尾（坏代码未被合入 = 方向安全）。
-    try {
-      const r = await mergeDAfterReview(kanban, chainId, storageDir);
-      // 全结果落盘：skipped（幂等命中/无 D 卡/解析失败）也留痕，合入出口三态在日志必居其一
-      logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + r);
-    } catch (err) {
-      console.error('[dsh-swarm][debug] merge gate failed ' + chainId + ': ' + String(err));
-      logToFile(logFile, '[merge-gate] error chain=' + chainId + ' ' + String(err));
-    }
   });
+  // HTTP 确认动作调用此 handler；自动链路只进入 awaiting 状态，不触发 Git 写操作。
+  provider.onMergeConfirmed = async (chainId) => {
+    try {
+      const result = await mergeDAfterReview(kanban, chainId, storageDir);
+      logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + result);
+      return result;
+    } catch (error) {
+      console.error('[dsh-swarm][debug] confirmed merge failed ' + chainId + ': ' + redactGitError(error));
+      logToFile(logFile, '[merge-gate] error chain=' + chainId + ' ' + redactGitError(error));
+      return 'failed';
+    }
+  };
   // W2/W3(w:kb) 完成 → 机械互链登记（清单页 ↔ 计划页 ↔ 结果页）。
   // syncKbLinks 内部对 wiki 读写全容错，失败不阻塞完成；钩子本身再包一层 try（防御未来改动抛错）。
   kanban.setOnTaskCompleted(async (taskId) => {
@@ -275,11 +277,10 @@ function startDispatcherInner(
           logToFile(logFile, '[startup-rewake] failed chain=' + chainId + ' ' + String(err));
         });
       }
-      // 启动补扫对账：dispatcher 未启动期间完成的链错过 setOnChainCompleted 钩子，合入从未发生；
-      // 对 completed 链查 D 卡合入留痕，无痕补跑 mergeDAfterReview（内部幂等，重跑安全）。
-      const mergeReran = await reconcilePendingMerges(kanban, snap, storageDir, logFile);
-      if (mergeReran.length > 0) {
-        logToFile(logFile, '[merge-reconcile] reran chains: ' + mergeReran.join(','));
+      // 启动只重扫等待人工确认的链；不修补旧 completed 链，也不自动执行 merge。
+      const awaitingMerge = await reconcilePendingMerges(kanban, snap, storageDir, logFile);
+      if (awaitingMerge.length > 0) {
+        logToFile(logFile, '[merge-reconcile] awaiting human confirmation: ' + awaitingMerge.join(','));
       }
     } catch (err) { logToFile(logFile, '[orch-reconcile] failed: ' + String(err)); }
   })();

@@ -163,6 +163,7 @@ export function registerKanbanHttp(
   // 可选服务：经 ctx.get 读取（cordis 4 直接属性读取需 inject；get 不需要）
   const webServer = ctx.get('webServer') as WebServerLike | undefined;
   if (!webServer) return;
+  const mergeFlights = new Map<string, Promise<{ ok: true; result: 'merged' | 'skipped' } | { ok: false; status: number; error: string }>>();
   webServer.register({
     kind: 'prefix',
     path: '/kanban',
@@ -196,6 +197,40 @@ export function registerKanbanHttp(
             if (!chainId) { json(res, 400, { error: 'chainId required' }); return; }
             await provider.service.confirmAudit(chainId, 'human');
             json(res, 200, { ok: true });
+            return;
+          }
+          if (body.type === 'confirm-merge') {
+            const chainId = String(body.chainId ?? '').trim();
+            const reason = String(body.reason ?? '').trim();
+            if (!chainId || !reason) { json(res, 400, { error: 'chainId and reason required' }); return; }
+            if (!provider.onMergeConfirmed) { json(res, 503, { error: 'dispatcher merge handler not ready' }); return; }
+            let flight = mergeFlights.get(chainId);
+            if (!flight) {
+              flight = (async () => {
+                const state = await provider.service.snapshot();
+                const chain = state.chains.get(chainId);
+                if (!chain) return { ok: false as const, status: 404, error: 'unknown chain: ' + chainId };
+                if (chain.status !== 'awaiting-merge-confirm') {
+                  return { ok: false as const, status: 409, error: `chain is ${chain.status}; only awaiting-merge-confirm can be confirmed` };
+                }
+                try {
+                  await provider.service.confirmMerge(chainId, reason, 'human');
+                  const result = await provider.onMergeConfirmed!(chainId);
+                  if (result === 'failed') {
+                    return { ok: false as const, status: 409, error: 'merge failed; chain remains awaiting; repair the cause and confirm again' };
+                  }
+                  return { ok: true as const, result };
+                } catch {
+                  return { ok: false as const, status: 409, error: 'merge confirmation did not run; refresh the chain and inspect its current state' };
+                }
+              })();
+              mergeFlights.set(chainId, flight);
+            }
+            const currentFlight = flight;
+            const result = await currentFlight;
+            if (mergeFlights.get(chainId) === currentFlight) mergeFlights.delete(chainId);
+            if (!result.ok) { json(res, result.status, { error: result.error }); return; }
+            json(res, 200, { ok: true, result: result.result });
             return;
           }
           // 整链硬删除（仅 human；GUI 二次确认）：purge 无事件流，客户端需自行 resync。

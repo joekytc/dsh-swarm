@@ -42,6 +42,15 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('清单声明 greenfield:true');
   });
 
+  it('requires a confirmed target branch and uses the detected default only as a suggestion', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { defaultBranch: 'release/stable' });
+    expect(guidance).toContain('用户指定优先');
+    expect(guidance).toContain('release/stable');
+    expect(guidance).toContain('向用户确认');
+    expect(guidance).toContain('targetBranch');
+    expect(guidance).toContain('禁止猜测');
+  });
+
   it('rejects approval when sections incomplete', () => {
     const missing = validateSpecCardForApproval({ ...card, sections: { ...FULL_SECTIONS, testing: '' } });
     expect(missing).toContain('testing');

@@ -36,15 +36,15 @@ export declare class KanbanService {
     private readonly getKbUrlBase;
     private emitQueue;
     private readonly listeners;
-    private onChainCompletedHook;
+    private onChainExecutionDoneHook;
     private onTaskCompletedHook;
     private gateHook;
     private evidenceCheckHook;
     private checklistLifecycleHook;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined);
     private emit;
-    /** 注入链完成核对钩子（由调度层设置；仅一个消费者）。 */
-    setOnChainCompleted(hook: (chainId: string) => void | Promise<void>): void;
+    /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
+    setOnChainExecutionDone(hook: (chainId: string) => void | Promise<void>): void;
     /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
     setOnTaskCompleted(hook: (taskId: string) => void | Promise<void>): void;
     /** 注入实测闸钩子（由装配层设置；null=关闭实测闸，行为与旧版逐字节一致）。 */
@@ -90,9 +90,15 @@ export declare class KanbanService {
     completeTask(taskId: string, handoff: Handoff, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
-    /** 链完成验收核对发警告（仅 system/dispatcher 可发）。Chain 状态保持 completed。 */
+    /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
+    requestChainMerge(chainId: string): Promise<KanbanEvent>;
+    /** 人工确认合入（reason 入事件流）；状态保持 awaiting，执行器成功后另发 chain/completed。 */
+    confirmMerge(chainId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
+    /** 合入已由 dispatcher 验证成功，完成等待确认的链。 */
+    completeChainMerge(chainId: string): Promise<KanbanEvent>;
+    /** 链完成验收核对发警告（仅 system/dispatcher 可发）；只记录审计视图，不改变链状态。 */
     auditWarning(chainId: string, evidence: AuditEvidence[], actor: Actor): Promise<KanbanEvent>;
-    /** 用户确认产物归属（仅 human，GUI confirm-audit action）。放行最终汇报。 */
+    /** 用户确认产物归属（仅 human，GUI confirm-audit action）；最终汇报仍须等 chain/completed。 */
     confirmAudit(chainId: string, actor: Actor): Promise<KanbanEvent>;
     /** 链标题改名（仅 human，GUI）。发 chain/title-updated 事件（非状态转换）。 */
     updateChainTitle(chainId: string, title: string, actor: Actor): Promise<Chain>;

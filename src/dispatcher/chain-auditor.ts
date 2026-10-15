@@ -9,7 +9,7 @@ import { headerPresetOf } from './session-preset.js';
 import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 
 /**
- * 链完成验收核对：Chain(completed) 时核对主会话是否越权写工作区产物。
+ * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
  *
  * 数据源（修复「评估项目只读排查 run_code 被误判为越权写产物」）：
  * 1. 主会话会话事件扫描（primary，尽力而为）：枚举活 agent 注册表（ctx.agents.list），

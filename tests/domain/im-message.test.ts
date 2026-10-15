@@ -6,13 +6,15 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
-import { buildCompletionMessage, buildBlockMessage, latestBlockedTasks, suggestionsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
+import { buildCompletionMessage, buildBlockMessage, isFinalW3Completion, latestBlockedTasks, suggestionsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
 
 async function freshChain() {
   const dir = mkdtempSync(join(tmpdir(), 'im-msg-'));
   const svc = new KanbanService(new FileEventStore(dir));
   // 全链跑通（镜像 kanban-service.test.ts 主流程）：w1 → p → w2 → d → w3
   const chain = await svc.createChain({ title: '【需求】测试链', ownerSessionId: 's' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
   const w1 = await svc.createTask({ chainId: chain.id, title: 'w1 预取', assignee: 'w', mode: 'file' }, 'v');
   await svc.claimTask(w1.id, 'system');
   await svc.completeTask(w1.id, { summary: 'facts', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: w1.id });
@@ -31,6 +33,17 @@ async function freshChain() {
 }
 
 describe('buildCompletionMessage', () => {
+  it('does not produce a completion report until a merge-confirmed chain/completed event', async () => {
+    const { svc, dir, chain, w3 } = await freshChain();
+    try {
+      await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/result.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      const state = await svc.snapshot();
+      const pending = { ...state, chains: new Map(state.chains).set(chain.id, { ...state.chains.get(chain.id)!, status: 'awaiting-merge-confirm' as const }) };
+      expect(isFinalW3Completion(pending, chain.id, w3.id)).toBe(false);
+      expect(buildCompletionMessage(pending, chain.id, w3.id, Date.now())).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('W3 收尾 → 完成汇报（清单✅/产出/无关注点）', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
@@ -70,12 +83,13 @@ describe('buildCompletionMessage', () => {
   it('D 卡 tdd 跳过 / D 证据缺失 / 审计警告 → 人工关注点', async () => {
     const { svc, dir } = await freshChain();
     try {
-      // 新链场景（freshChain 的 D 卡证据齐全，无法在本链造缺证据）：
-      // human 收尾 D 卡（信任锚豁免 C2，但 C1 拦链完成）——带 changed_files、无 commit_hash/push，tdd 声明为跳过
+      // 新链场景：D 交付证据齐全，TDD 跳过声明仍作为人工关注点呈现。
       const chain2 = await svc.createChain({ title: '【需求】关注链', ownerSessionId: 's' }, 'human');
+      const card2 = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card2.id, 'human');
       const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
       const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
       await svc.completeTask(w3b.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
@@ -84,7 +98,7 @@ describe('buildCompletionMessage', () => {
       const msg = buildCompletionMessage(state, chain2.id, w3b.id, Date.now());
       expect(msg).toContain('人工关注点');
       expect(msg).toContain('TDD 曾跳过：纯文档改动');
-      expect(msg).toContain('D 卡缺 git 产物证据');
+      expect(msg).not.toContain('D 卡缺 git 产物证据');
       expect(msg).toContain('审计警告待 GUI 确认（1 条证据）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -96,6 +110,8 @@ describe('buildCompletionMessage', () => {
     try {
       const svc2 = new KanbanService(new FileEventStore(dir2), () => '');
       const chain2 = await svc2.createChain({ title: '【需求】本地链', ownerSessionId: 's' }, 'human');
+      const card2 = await svc2.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc2.approveSpecCard(card2.id, 'human');
       const d2 = await svc2.createTask({ chainId: chain2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
       await svc2.claimTask(d2.id, 'system');
       await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
@@ -159,9 +175,11 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
     try {
       // 关注点场景：human 收 D 卡（tdd 跳过 + 缺 git 证据）→ 机械关注点必须仍出现在待办
       const chain2 = await svc.createChain({ title: '【需求】关注链', ownerSessionId: 's' }, 'human');
+      const card2 = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card2.id, 'human');
       const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
       const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
       await svc.completeTask(w3b.id, {
@@ -176,7 +194,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       expect(msg).not.toContain('遗留（非阻塞）：');
       expect(msg).toContain('待办：');
       expect(msg).toContain('- TDD 曾跳过：纯文档改动');
-      expect(msg).toContain('- D 卡缺 git 产物证据');
+      expect(msg).not.toContain('- D 卡缺 git 产物证据');
       expect(msg).toContain('- 审计警告待 GUI 确认（1 条证据）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -191,6 +209,8 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       try {
         const svc2 = new KanbanService(new FileEventStore(dir2));
         const c2 = await svc2.createChain({ title: '【需求】测试链2', ownerSessionId: 's' }, 'human');
+        const card2 = await svc2.createSpecCard(c2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+        await svc2.approveSpecCard(card2.id, 'human');
         const d2 = await svc2.createTask({ chainId: c2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
         await svc2.claimTask(d2.id, 'system');
         await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
@@ -249,6 +269,8 @@ describe('parseChainReportForChain（v1/legacy 分版）', () => {
     const svc = new KanbanService(new FileEventStore(dir));
     try {
       const chain = await svc.createChain({ title: '【需求】v1 链', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });

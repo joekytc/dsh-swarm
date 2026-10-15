@@ -113,7 +113,7 @@ export class VOrchestrator {
 
   private async wakeVInner(chainId: string): Promise<void> {
     const orch = this.currentPhase(chainId);
-    if (orch.phase === 'summary') return; // 链完成由 completeTask 机械规则产生
+    if (orch.phase === 'summary') return; // 链收尾由领域完成规则与人工确认后的 merge gate 产生
     const state = await this.kanban.snapshot();
     const chain = state.chains.get(chainId);
     if (!chain) throw new Error('unknown chain: ' + chainId);

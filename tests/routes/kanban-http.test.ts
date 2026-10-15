@@ -69,8 +69,13 @@ function mockReq(method: string, url: string, body?: string): IncomingMessage {
   return req;
 }
 
-async function routeFor(svc: KanbanService, runner?: { runTask(taskId: string): Promise<void> } | null, onChainDeleted?: (chainId: string) => Promise<void> | void) {
-  const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null } as unknown as KanbanProvider;
+async function routeFor(
+  svc: KanbanService,
+  runner?: { runTask(taskId: string): Promise<void> } | null,
+  onChainDeleted?: (chainId: string) => Promise<void> | void,
+  onMergeConfirmed?: (chainId: string) => Promise<'merged' | 'failed' | 'skipped'>,
+) {
+  const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
   const fakeCtx = { get: (name: string) => (name === 'webServer' ? webServerObj : undefined) } as never;
@@ -82,6 +87,19 @@ async function postAction(route: { handler(req: IncomingMessage, res: ServerResp
   const { res, body } = mockRes();
   await route.handler(mockReq('POST', '/kanban/action', JSON.stringify(payload)), res);
   return { status: res.statusCode, body: JSON.parse(body()) };
+}
+
+async function awaitingMergeService(svc: KanbanService) {
+  const chain = await svc.createChain({ title: 'awaiting merge', ownerSessionId: 's' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
+  const d = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+  await svc.claimTask(d.id, 'system');
+  await svc.completeTask(d.id, { summary: 'impl', metadata: { branch: 'feat/confirm', changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  const w3 = await svc.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+  await svc.claimTask(w3.id, 'system');
+  await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'https://kb/report', page_path: 'projects/report.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+  return chain;
 }
 
 describe('kanban HTTP bridge', () => {
@@ -305,6 +323,68 @@ describe('kanban HTTP bridge', () => {
       const res = await postAction(route, { type: 'confirm-audit' });
       expect(res.status).toBe(400);
       expect(res.body.error).toContain('chainId required');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('confirm-merge requires a reason, records it, and completes only after the injected merge succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await awaitingMergeService(svc);
+      const merge = vi.fn(async (chainId: string) => { await svc.completeChainMerge(chainId); return 'merged' as const; });
+      const route = await routeFor(svc, undefined, undefined, merge);
+      let res = await postAction(route, { type: 'confirm-merge', chainId: chain.id });
+      expect(res.status).toBe(400);
+      expect(merge).not.toHaveBeenCalled();
+      res = await postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'reviewed diff' });
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ ok: true, result: 'merged' });
+      const state = await svc.snapshot();
+      expect(state.events.filter((event) => event.kind === 'chain/merge-confirmed').map((event) => event.payload.reason)).toEqual(['reviewed diff']);
+      expect(state.chains.get(chain.id)?.status).toBe('completed');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('confirm-merge coalesces concurrent requests for one chain into a single merge execution', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-flight-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await awaitingMergeService(svc);
+      const merge = vi.fn(async (chainId: string) => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        await svc.completeChainMerge(chainId);
+        return 'merged' as const;
+      });
+      const route = await routeFor(svc, undefined, undefined, merge);
+      const [a, b] = await Promise.all([
+        postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'first review' }),
+        postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'duplicate click' }),
+      ]);
+      expect([a.status, b.status]).toEqual([200, 200]);
+      expect(merge).toHaveBeenCalledTimes(1);
+      expect((await svc.snapshot()).events.filter((event) => event.kind === 'chain/merge-confirmed')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('confirm-merge failure leaves chain awaiting and permits a later human retry', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-retry-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await awaitingMergeService(svc);
+      let attempt = 0;
+      const merge = vi.fn(async (chainId: string) => {
+        attempt++;
+        if (attempt === 1) return 'failed' as const;
+        await svc.completeChainMerge(chainId);
+        return 'merged' as const;
+      });
+      const route = await routeFor(svc, undefined, undefined, merge);
+      const failed = await postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'first review' });
+      expect(failed.status).toBe(409);
+      expect((await svc.snapshot()).chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+      const retry = await postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'rechecked after repair' });
+      expect(retry.status).toBe(200);
+      expect(merge).toHaveBeenCalledTimes(2);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

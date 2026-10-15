@@ -4,7 +4,7 @@ export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 // 'review-plan'：PT 计划评审卡；'review-impl'：DT 实现评审卡。
 export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'align' | 'execute' | 'review-plan' | 'review-impl';
 export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'blocked' | 'done' | 'failed' | 'archived';
-export type ChainStatus = 'planning' | 'executing' | 'blocked' | 'completed' | 'aborted';
+export type ChainStatus = 'planning' | 'executing' | 'awaiting-merge-confirm' | 'blocked' | 'completed' | 'aborted';
 export type SpecCardStatus = 'draft' | 'approved';
 
 /** 评审状态（交付质量链）：not-required 普通卡 / pending 等待评审 / passed 通过 / failed 失败待返工 / gave-up 超限放弃 / waived 人工豁免。 */
@@ -57,7 +57,7 @@ export interface ReviewEvidence {
 }
 
 export type EventKind =
-  | 'chain/created' | 'chain/executing' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set'
+  | 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set'
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/checklist-legacy'
   | 'chain/title-updated' // 链标题改名（GUI human only）
@@ -175,7 +175,7 @@ export interface ChainAudit {
 
 /** 审计事件不是状态转换（不改变 Chain 状态，见 state-machine.ts）。 */
 export const isAuditEventKind = (kind: EventKind): boolean =>
-  kind === 'chain/audit-warning' || kind === 'chain/audit-confirmed';
+  kind === 'chain/audit-warning' || kind === 'chain/audit-confirmed' || kind === 'chain/merge-confirmed';
 
 export interface KanbanEvent {
   seq: number;

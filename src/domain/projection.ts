@@ -14,12 +14,18 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       break;
     }
     case 'chain/executing':
+    case 'chain/merge-requested':
     case 'chain/completed':
     case 'chain/blocked':
     case 'chain/reopened': {
       const c = state.chains.get(ev.chainId);
       if (!c) throw new Error('projection: unknown chain ' + ev.chainId);
       next.chains = new Map(state.chains).set(ev.chainId, { ...c, status: transitionChain(c.status, ev.kind) });
+      break;
+    }
+    // Confirmation reason is an audit record; chain remains awaiting until merge success.
+    case 'chain/merge-confirmed': {
+      if (!state.chains.has(ev.chainId)) throw new Error('projection: unknown chain ' + ev.chainId);
       break;
     }
     case 'chain/root-task-set': {

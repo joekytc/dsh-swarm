@@ -170,6 +170,15 @@
   white-space: nowrap;
   opacity: 0.7;
 }
+.dsh-kb-chain__status {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(230, 176, 71, 0.14);
+  color: var(--dsh-kb-warning, #a87512);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .dsh-kb-chain__warning {
   padding: 4px 8px;
   margin: 2px 0 6px;

@@ -16,6 +16,8 @@ export declare class KanbanProvider extends Service {
     /** 整链硬删除后的联动钩子（由 startDispatcher 装配注入）：dispatcher 游标同步 + V 编排 entry 清理。
      *  purge 收缩事件流后新事件 seq 可能低于运行中实例内存游标，若不同步则删链后新建链的可唤醒事件被永久跳过。 */
     onChainDeleted: ((chainId: string) => Promise<void> | void) | null;
+    /** 人工确认后的 dispatcher merge handler；没有 dispatcher 时 GUI 返回 503。 */
+    onMergeConfirmed: ((chainId: string) => Promise<'merged' | 'failed' | 'skipped'>) | null;
     private readonly gateLogDir;
     constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider);
 }

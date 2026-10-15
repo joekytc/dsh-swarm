@@ -1,11 +1,12 @@
 // src/domain/im-message.ts
-// IM 投递消息渲染（纯函数）：W3 收尾判据 + markdown 模板（企微保守语法子集）+ 阻塞建议映射。
+// IM 投递消息渲染（纯函数）：已完成链的 W3 判据 + markdown 模板（企微保守语法子集）+ 阻塞建议映射。
 import type { BoardState, Handoff, KanbanEvent, Task } from './types.js';
 import { hasDeliveryEvidence } from './delivery-evidence.js';
 
 /** W3 收尾判据（镜像 kanban-service.completeTask 机械规则，但不含 dEvidenceOk 与链状态要求）：
  *  完成卡为 w+kb、链上无未终态卡、它是最后完成的卡、且链上存在 done 的 D 卡（防 W2 中间态误投）。 */
 export function isFinalW3Completion(state: BoardState, chainId: string, completedTaskId: string): boolean {
+  if (state.chains.get(chainId)?.status !== 'completed') return false;
   const task = state.tasks.get(completedTaskId);
   if (!task || task.chainId !== chainId || task.assignee !== 'w' || task.mode !== 'kb') return false;
   const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
