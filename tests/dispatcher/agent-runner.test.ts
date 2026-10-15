@@ -508,7 +508,7 @@ describe('AgentRunner', () => {
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
       // 返工：blocked → unblocked → ready（attempts 不递增）
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('ready');
       expect(state.tasks.get(t.id)!.attempts).toBe(0);
@@ -560,7 +560,7 @@ describe('AgentRunner', () => {
       await runner.runTask(t.id); // 首轮 create → idle 无 complete → blocked(protocol_violation)
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'human'); // blocked → ready
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human'); // blocked → ready
       await runner.runTask(t.id); // 二轮 hasRunHistory → get 命中 live → 标记匹配 → followup 续用（不调 resume）
       expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
       state = await svc.snapshot();
@@ -608,7 +608,7 @@ describe('AgentRunner', () => {
       await runner.runTask(t.id); // 首轮 create(候选分支) → idle 无 complete → blocked(protocol_violation)
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'human'); // blocked → ready
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human'); // blocked → ready
       await runner.runTask(t.id); // 二轮 hasRunHistory → 候选分支 get 命中 live → followup 续用（不调 resume）
       expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
       state = await svc.snapshot();
@@ -644,7 +644,7 @@ describe('AgentRunner', () => {
       await runner.runTask(t.id); // 首轮 create → idle 无 complete → blocked(protocol_violation)
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       await runner.runTask(t.id); // 二轮：get 命中 GUI incarnation → 无标记+缺 kanban_complete → 幂等修复 → 复用
       // 修复发生：kanban_complete 已补挂到 GUI incarnation 的工具注册表
       expect(fakeTools.registered.map((d) => d.name)).toContain('kanban_complete');
@@ -686,7 +686,7 @@ describe('AgentRunner', () => {
       await runner.runTask(t.id); // 首轮 create → blocked(protocol_violation)
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       await runner.runTask(t.id); // 二轮：标记不匹配 → 校验工具面（kanban_complete 在）→ 复用，不修复不 resume
       expect(fakeTools.registered.length).toBe(registeredBefore); // 工具面已完备 → 未触发修复补挂
       expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
@@ -709,7 +709,7 @@ describe('AgentRunner', () => {
       await runner.runTask(t.id); // 首轮 create → blocked(protocol_violation)
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       await runner.runTask(t.id); // 二轮：get 命中裸 incarnation → 拒绝盲复用 → 抛错走 failTask
       const state2 = await svc.snapshot();
       const task = state2.tasks.get(t.id)!;
@@ -874,7 +874,7 @@ describe('AgentRunner', () => {
       // 阻塞后：V 发 [blocked-review] 指导评论 + human 评论给方向
       await svc.comment(t.id, '[blocked-review] 请补充 W1-pre 仓库事实并调用 kanban_complete', 'v');
       await svc.comment(t.id, 'human: 按 V 意见补充后 complete', 'human');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('ready');
       // 第二次 resume：捕获上下文断言含 Review guidance
@@ -968,7 +968,7 @@ describe('AgentRunner', () => {
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
       expect(state.events.filter((e) => e.taskId === t.id && e.kind === 'task/blocked').map((e) => String(e.payload['reason']))[0]).toContain('protocol_violation');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       // 违规 2/2：仍可恢复（protocol_violation）
       runner = new AgentRunner(fakeCtx({ resume: idle() }) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
@@ -976,7 +976,7 @@ describe('AgentRunner', () => {
       expect(state.tasks.get(t.id)!.status).toBe('blocked');
       const reasons = state.events.filter((e) => e.taskId === t.id && e.kind === 'task/blocked').map((e) => String(e.payload['reason']));
       expect(reasons[1]).toContain('protocol_violation');
-      await svc.unblockTask(t.id, 'human');
+      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
       // 违规 3（≥ max=2 后的下一次）：不再恢复 → gave_up + [blocked-final] 证据链
       runner = new AgentRunner(fakeCtx({ resume: idle() }) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);

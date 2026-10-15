@@ -46,7 +46,7 @@ function dtHandoffWithEvidence(): Handoff {
     metadata: {
       review_evidence: {
         verdict: 'fail',
-        issues: [{ severity: 'high', title: 'i', detail: 'd', resolved: false }],
+        issues: [{ severity: 'high', title: 'i', detail: 'd', refs: ['1.1'], resolved: false }],
         test: { exit: 1, runner: 'vitest' }, build: { exit: 1 }, lint: { exit: 1 },
         diff: { files: ['a'] }, git: { branch: 'x' }, openCodeReview: { conclusion: 'fail' },
         tdd: { test_files: ['a.test.ts'], test_first: false },
@@ -221,8 +221,20 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
     const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-dt-'));
     const svc = new KanbanService(new FileEventStore(dir));
     try {
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
-      const dt = await svc.createTask({ chainId: chain.id, title: 'dt', assignee: 'dt', mode: 'review-impl' }, 'v');
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      const artifactsPath = '/repo/openspec/changes/a';
+      await svc.completeTask(p.id, {
+        summary: 'plan',
+        metadata: {
+          artifacts_path: artifactsPath,
+          pt_decision: { needed: false },
+          checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath: artifactsPath + '/tasks.md', taskRefs: ['1.1'] },
+        },
+        completedAt: Date.now(),
+      }, 'p', { boundTaskId: p.id });
+      const dt = await svc.createTask({ chainId: chain.id, title: 'dt', assignee: 'dt', mode: 'review-impl', parents: [p.id] }, 'v');
       await svc.claimTask(dt.id, 'system');
       const order: string[] = [];
       svc.setGateHook(async () => { order.push('gate'); return null; });

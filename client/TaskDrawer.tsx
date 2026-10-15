@@ -42,11 +42,14 @@ export function TaskDrawer(props: {
 }) {
   const { task, events, handoff, specCard, chain } = props;
   const [tab, setTab] = useState<string>('overview');
-  const [pending, setPending] = useState<{ kind: 'archive' | 'waive'; value: string } | null>(null);
+  const [pending, setPending] = useState<{ kind: 'archive' | 'waive' | 'unblock'; value: string } | null>(null);
   // 2026-09-15：豁免弹窗反馈三态（校验提示 / 在途 / 成功）——此前点击无任何反馈
   const [waiveError, setWaiveError] = useState<string | null>(null);
   const [waiveBusy, setWaiveBusy] = useState(false);
   const [waiveOk, setWaiveOk] = useState(false);
+  const [unblockError, setUnblockError] = useState<string | null>(null);
+  const [unblockBusy, setUnblockBusy] = useState(false);
+  const [unblockOk, setUnblockOk] = useState(false);
   // D(execute) 卡并入链级事件（chain/ 前缀、taskId=null），其余卡仅本任务事件（timeline-model 纯投影）
   const timeline = timelineEventsFor(events, task);
   const comments = timeline.filter((e) => e.kind === 'task/commented');
@@ -92,6 +95,25 @@ export function TaskDrawer(props: {
       setWaiveBusy(false);
     }
   };
+  const submitUnblock = async () => {
+    if (pending?.kind !== 'unblock') return;
+    const reason = pending.value.trim();
+    if (!reason) {
+      setUnblockError('请填写解除阻塞理由（必填，用于审计留痕）');
+      return;
+    }
+    setUnblockError(null);
+    setUnblockBusy(true);
+    try {
+      await props.onAction({ type: 'unblock', taskId: task.id, reason });
+      setUnblockOk(true);
+      window.setTimeout(() => { setPending(null); setUnblockOk(false); }, 800);
+    } catch (err) {
+      setUnblockError('解除阻塞失败：' + String(err));
+    } finally {
+      setUnblockBusy(false);
+    }
+  };
   return (
     <div className="dsh-kb-detail">
       <header className="dsh-kb-detail__header">
@@ -106,7 +128,7 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {task.status === 'blocked' && <button type="button" onClick={() => props.onAction({ type: 'unblock', taskId: task.id })}>解除阻塞</button>}
+          {task.status === 'blocked' && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '' }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {task.status === 'failed' && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
           {['done', 'failed', 'blocked'].includes(task.status) && (
             <button type="button" data-confirming={pending?.kind === 'archive' || undefined} onClick={pending?.kind === 'archive' ? submitArchive : () => arm('archive')}>
@@ -248,6 +270,40 @@ export function TaskDrawer(props: {
         </section>
       )}
       {/* 豁免评审弹窗（2026-09-15）：由行内编辑改为弹窗确认——行内输入框会挤压 header 按钮（文字被迫竖排） */}
+      {!props.readOnly && pending?.kind === 'unblock' && (
+        <div className="dsh-kb-rename-overlay" onClick={(e) => { e.stopPropagation(); if (!unblockBusy) { setPending(null); setUnblockError(null); } }}>
+          <div
+            className="dsh-kb-rename-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="解除阻塞"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dsh-kb-rename-modal__label">解除阻塞</div>
+            <div className="dsh-kb-delete-modal__text">
+              人工解除「{task.title}」（{task.id}）的阻塞后，任务将回到待处理状态。请填写裁决理由。
+            </div>
+            <input
+              className="dsh-kb-comment-input"
+              aria-label="解除理由"
+              placeholder="解除理由（必填）"
+              autoFocus
+              value={pending.value}
+              onChange={(e) => { setPending({ kind: 'unblock', value: e.target.value }); if (unblockError) setUnblockError(null); }}
+              onKeyDown={(e) => { if (e.key === 'Enter') void submitUnblock(); }}
+            />
+            <div className="dsh-kb-rename-modal__hint">解除理由必填并写入事件审计；填写后点「确认解除」。</div>
+            {unblockError && <div className="dsh-kb-delete-modal__error" role="alert">{unblockError}</div>}
+            {unblockOk && <div className="dsh-kb-rename-modal__success" role="status">✓ 已解除阻塞，任务可继续处理</div>}
+            <div className="dsh-kb-rename-modal__actions">
+              <button type="button" className="dsh-kb-rename-cancel" disabled={unblockBusy} onClick={() => { setPending(null); setUnblockError(null); }}>取消</button>
+              <button type="button" className="dsh-kb-rename-save" disabled={unblockBusy || unblockOk} onClick={() => void submitUnblock()}>
+                {unblockOk ? '已解除' : unblockBusy ? '解除中…' : '确认解除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {!props.readOnly && pending?.kind === 'waive' && (
         <div className="dsh-kb-rename-overlay" onClick={(e) => { e.stopPropagation(); if (!waiveBusy) { setPending(null); setWaiveError(null); } }}>
           <div

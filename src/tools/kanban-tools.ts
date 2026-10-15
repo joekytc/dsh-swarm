@@ -167,12 +167,12 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
     }),
     defineTool({
       name: 'kanban_unblock',
-      description: 'Unblock a task (human only).',
-      parameters: { taskId: { type: 'string', required: true } },
+      description: 'Unblock a task (human only; audited reason required).',
+      parameters: { taskId: { type: 'string', required: true }, reason: { type: 'string', required: true } },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string }, exec?: ToolExecContext) {
+      async execute(args: { taskId: string; reason: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        const task = await service.unblockTask(args.taskId, caller.actor);
+        const task = await service.unblockTask(args.taskId, args.reason, caller.actor);
         return task as unknown as JsonValue;
       },
     }),

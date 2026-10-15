@@ -28,6 +28,8 @@ export interface ReviewIssue {
   fix?: string;
   /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。收敛闸据此判定旧账是否清零（漏标=false=视为新问题，方向安全）。 */
   legacy?: boolean;
+  /** 本轮问题关联的 tasks.md 合同 ref；返工轮增量判定据此核验 checkbox 转移。 */
+  refs?: string[];
   /** 重放取证（PR2，可选）：评审者声称跑过的命令 + 原始输出存档（绝对路径，首行 [exit code: N]）+ 声明退出码。 */
   evidence?: { file: string; command: string; exit: number };
 }
@@ -141,6 +143,8 @@ export interface Task {
   sessionId: string;
   /** 返工来源任务 id（评审失败 createReworkTask 生成）；null=非返工卡。 */
   reworkOfTaskId: string | null;
+  /** 创建该返工卡的失败评审卡；可选以兼容旧事件。 */
+  reworkReviewTaskId?: string;
   /** resume 会话 id（返工卡沿用被返工任务的会话，避免重头）；null=默认 kbn-<taskId>。 */
   resumeSessionId: string | null;
   /** 返工尝试次数（从被返工任务继承 +1）。 */

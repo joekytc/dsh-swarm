@@ -123,11 +123,16 @@ export function validateChecklistReport(first: ChecklistItem[] | unknown, second
 
 const invalid = (messages: string[]): ResolvedChecklistContract => ({ kind: 'invalid', errors: messages.map((message) => message.startsWith(PREFIX) ? message : error(message)) });
 export function resolveChainChecklistContract(state: BoardState, chainId: string): ResolvedChecklistContract {
+  const chain = state.chains.get(chainId);
   const candidates: Array<{ task: Task; handoff: Handoff | undefined }> = [];
   for (const task of state.tasks.values()) {
     if (task.chainId === chainId && task.assignee === 'p' && task.mode === 'openspec' && task.status === 'done') candidates.push({ task, handoff: state.handoffs.get(task.id) });
   }
-  if (!candidates.length) return { kind: 'legacy' };
+  if (!candidates.length) {
+    return chain?.checklistContractVersion === 1
+      ? invalid(['v1 checklist chain has no completed P handoff'])
+      : { kind: 'legacy' };
+  }
   candidates.sort((a, b) => (a.handoff?.completedAt ?? Number.POSITIVE_INFINITY) - (b.handoff?.completedAt ?? Number.POSITIVE_INFINITY) || a.task.id.localeCompare(b.task.id));
   const latest = candidates[candidates.length - 1];
   if (!latest.handoff) return invalid(['latest completed P handoff is missing']);

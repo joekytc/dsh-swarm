@@ -53,6 +53,21 @@ describe('TaskDrawer', () => {
     expect(screen.getByRole('button', { name: '归档' })).toBeTruthy();
   });
 
+  it('解除阻塞需要理由，成功后提交理由并显示反馈', async () => {
+    const onAction = vi.fn().mockResolvedValue(undefined);
+    renderDetail({ task: { ...task, status: 'blocked' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(screen.getByText('请填写解除阻塞理由（必填，用于审计留痕）')).toBeTruthy();
+    expect(onAction).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText('解除理由'), { target: { value: '依赖服务已经恢复' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(onAction).toHaveBeenCalledWith({ type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复' });
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
+
   it('评审卡 fail 后豁免弹窗：空理由点击有校验反馈 + 提交 waive-review + 成功提示（2026-09-15）', async () => {
     const reviewTask: Task = { ...task, id: 't_pt', title: '计划复审', assignee: 'pt', mode: 'review-plan', status: 'done' };
     const reviewEvents: KanbanEvent[] = [

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { evaluateChecklistLifecycle, commitDiffProvesTransition, checklistStageOf, type ChecklistLifecycleDeps } from '../../src/services/checklist-lifecycle.js';
-import type { BoardState, Chain, Handoff, Task } from '../../src/domain/types.js';
+import type { BoardState, Chain, Handoff, KanbanEvent, Task } from '../../src/domain/types.js';
 import type { OpenSpecChecklistContractV1 } from '../../src/domain/openspec-checklist.js';
 
 const contract: OpenSpecChecklistContractV1 = {
@@ -104,7 +104,7 @@ describe('evaluateChecklistLifecycle', () => {
   it('D v1：worktree 全勾 + 绑定提交含逐 ref 转移 → ok', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const state = v1State([d], { p1: pHandoff });
-    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123' }, completedAt: 2 };
+    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 };
     const verdict = await evaluateChecklistLifecycle(d, handoff, state, baseDeps(
       { [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll },
       { abc123: diffAll },
@@ -129,7 +129,7 @@ describe('evaluateChecklistLifecycle', () => {
   it('D v1 文件已全勾但绑定提交无转移 diff → checklist-commit-mismatch', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const state = v1State([d]);
-    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'feedface' }, completedAt: 2 };
+    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'feedface', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 };
     const verdict = await evaluateChecklistLifecycle(d, handoff, state, baseDeps(
       { [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll },
       { feedface: 'diff --git a b\n--- a/tasks.md\n+++ b/tasks.md\n' },
@@ -137,21 +137,161 @@ describe('evaluateChecklistLifecycle', () => {
     expect(verdict).toEqual({ ok: false, reason: 'checklist-commit-mismatch: 1.1, 1.2' });
   });
 
+  it('D 普通轮要求 bound commit 同时列出 tasks.md 与实现文件', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const state = v1State([d]);
+    const read = (changedFiles: string[]) => evaluateChecklistLifecycle(
+      d,
+      { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: changedFiles }, completedAt: 2 },
+      state,
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll }),
+    );
+    expect(await read(['src/model.ts'])).toEqual({ ok: false, reason: 'checklist-commit-pair-mismatch: implementation and tasks.md must share the bound commit' });
+    expect(await read(['openspec/changes/add-tab/tasks.md'])).toEqual({ ok: false, reason: 'checklist-commit-pair-mismatch: implementation and tasks.md must share the bound commit' });
+    expect(await read(['README.md', 'openspec/changes/add-tab/tasks.md'])).toEqual({ ok: false, reason: 'checklist-commit-pair-mismatch: implementation and tasks.md must share the bound commit' });
+    expect(await read(['src/model.ts', 'openspec/changes/add-tab/tasks.md'])).toEqual({ ok: true });
+  });
+
+  it('D v1 rejects changed_files strings with an actionable list-shape error', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const verdict = await evaluateChecklistLifecycle(
+      d,
+      { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: 'src/model.ts,openspec/changes/add-tab/tasks.md' }, completedAt: 2 },
+      v1State([d]),
+      baseDeps(
+        { [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll },
+        { abc123: diffAll },
+      ),
+    );
+    expect(verdict).toEqual({ ok: false, reason: 'checklist-changed-files-invalid: v1 D requires changed_files as a non-empty array of repo-relative paths' });
+  });
+
+  it('纯文档 tdd.skipped 豁免实现文件配对，但仍要求 tasks.md checkbox diff', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const verdict = await evaluateChecklistLifecycle(
+      d,
+      { summary: 'docs', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['openspec/changes/add-tab/tasks.md', 'README.md'], tdd: { skipped: { reason: 'documentation only' } } }, completedAt: 2 },
+      v1State([d]),
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll }),
+    );
+    expect(verdict).toEqual({ ok: true });
+    const missingTransition = await evaluateChecklistLifecycle(
+      d,
+      { summary: 'docs', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['openspec/changes/add-tab/tasks.md', 'README.md'], tdd: { skipped: { reason: 'documentation only' } } }, completedAt: 2 },
+      v1State([d]),
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: 'diff --git a b\n--- a/tasks.md\n+++ b/tasks.md\n' }),
+    );
+    expect(missingTransition).toEqual({ ok: false, reason: 'checklist-commit-mismatch: 1.1, 1.2' });
+  });
+
+  it('D v1 rejects tdd.skipped when changed_files includes implementation code', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const verdict = await evaluateChecklistLifecycle(
+      d,
+      { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'], tdd: { skipped: { reason: 'documentation only' } } }, completedAt: 2 },
+      v1State([d]),
+      baseDeps(
+        { [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll },
+        { abc123: diffAll },
+      ),
+    );
+    expect(verdict).toEqual({ ok: false, reason: 'checklist-tdd-skipped-invalid: tdd.skipped is only allowed when changed_files contains docs/config paths only' });
+  });
+
+  it('返工轮只要求本轮未解决 issue refs 的翻转，仍校验完整快照', async () => {
+    const original = makeTask({ id: 'd-original', assignee: 'd', mode: 'execute', status: 'done' });
+    const review = makeTask({ id: 'dt-review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: ['d-original'] });
+    const rework = makeTask({ id: 'd-rework', assignee: 'd', mode: 'execute', reworkOfTaskId: 'd-original' }) as Task & { reworkReviewTaskId: string };
+    rework.reworkReviewTaskId = 'dt-review';
+    const reviewEvent: KanbanEvent = {
+      seq: 1, chainId: 'ch-1', taskId: 'dt-review', kind: 'review/failed', author: 'system', at: 1,
+      payload: { targetTaskId: 'd-original', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'Add tests', detail: 'Missing coverage', refs: ['1.2'], resolved: false }] } },
+    };
+    const state = v1State([original, review, rework]);
+    state.events.push(reviewEvent);
+    const onlyIssueFlip = '-- [ ] Add tests <!-- dsh-task:1.2 -->\n+- [x] Add tests <!-- dsh-task:1.2 -->';
+    const verdict = await evaluateChecklistLifecycle(
+      rework,
+      { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
+      state,
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: onlyIssueFlip }),
+    );
+    expect(verdict).toEqual({ ok: true });
+
+    const missingIssueFlip = await evaluateChecklistLifecycle(
+      rework,
+      { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
+      state,
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll.replace('-- [ ] Add tests <!-- dsh-task:1.2 -->\n+- [x] Add tests <!-- dsh-task:1.2 -->', '') }),
+    );
+    expect(missingIssueFlip).toEqual({ ok: false, reason: 'checklist-commit-mismatch: 1.2' });
+
+    const outOfScopeState = v1State([original, review, rework]);
+    outOfScopeState.events.push({
+      ...reviewEvent,
+      payload: { targetTaskId: 'd-original', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'Wrong ref', detail: 'outside contract', refs: ['9.9'], resolved: false }] } },
+    });
+    const outOfScope = await evaluateChecklistLifecycle(
+      rework,
+      { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
+      outOfScopeState,
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll }),
+    );
+    expect(outOfScope).toEqual({ ok: false, reason: 'checklist-rework-refs-out-of-scope: 9.9' });
+  });
+
+  it('linked v1 rework rejects unresolved review issues without refs even when the snapshot is already checked', async () => {
+    const original = makeTask({ id: 'd-original', assignee: 'd', mode: 'execute', status: 'done' });
+    const review = makeTask({ id: 'dt-review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: ['d-original'] });
+    const rework = makeTask({ id: 'd-rework', assignee: 'd', mode: 'execute', reworkOfTaskId: 'd-original' }) as Task & { reworkReviewTaskId: string };
+    rework.reworkReviewTaskId = 'dt-review';
+    const state = v1State([original, review, rework]);
+    state.events.push({
+      seq: 1, chainId: 'ch-1', taskId: 'dt-review', kind: 'review/failed', author: 'system', at: 1,
+      payload: { targetTaskId: 'd-original', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'Missing refs', detail: 'No checklist refs', resolved: false }] } },
+    });
+
+    const verdict = await evaluateChecklistLifecycle(
+      rework,
+      { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
+      state,
+      baseDeps(
+        { [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll },
+        { abc123: 'diff --git a/tasks.md b/tasks.md\n--- a/tasks.md\n+++ b/tasks.md\n' },
+      ),
+    );
+    expect(verdict).toEqual({ ok: false, reason: 'checklist-rework-review-invalid: cannot resolve issues for dt-review' });
+  });
+
   it('fail-closed 矩阵：执行目录缺失 / 文件不可读 / 快照漂移 / commit_hash 缺失或非法 / tasksPath 越界', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
-    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123' }, completedAt: 2 };
+    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 };
     const run = (state: BoardState, deps: Partial<ChecklistLifecycleDeps>, h: Handoff = handoff) =>
       evaluateChecklistLifecycle(d, h, state, { resolveExecutionDir: () => WORKTREE, readText: () => checkedAll, readCommitDiff: () => diffAll, ...deps });
     expect(await run(v1State([d]), { resolveExecutionDir: () => null })).toEqual({ ok: false, reason: 'checklist execution dir unresolved (worktree_dir missing)' });
     expect(await run(v1State([d]), { readText: () => null }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist tasks file unreadable') : false))).toBe(true);
     expect(await run(v1State([d]), { readText: () => '- [x] drifted <!-- dsh-task:9.9 -->' }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist snapshot mismatch') : false))).toBe(true);
-    expect(await run(v1State([d]), {}, { summary: 'impl', metadata: { worktree_dir: WORKTREE }, completedAt: 2 }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist commit_hash missing') : false))).toBe(true);
-    expect(await run(v1State([d]), {}, { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'rm -rf /' }, completedAt: 2 }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist commit_hash missing') : false))).toBe(true);
+    expect(await run(v1State([d]), {}, { summary: 'impl', metadata: { worktree_dir: WORKTREE, changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist commit_hash missing') : false))).toBe(true);
+    expect(await run(v1State([d]), {}, { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'rm -rf /', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist commit_hash missing') : false))).toBe(true);
     const outside = makeState({ chain: { workspaceDir: '/other' }, tasks: [makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'done' }), d], handoffs: { p1: pHandoff } });
     const outsideVerdict = await run(outside, {});
     expect(outsideVerdict && 'reason' in outsideVerdict && outsideVerdict.reason.startsWith('[checklist-contract] tasksPath outside chain workspace')).toBe(true);
     const noWorkspace = makeState({ chain: { workspaceDir: null }, tasks: [makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'done' }), d], handoffs: { p1: pHandoff } });
     expect(await run(noWorkspace, {})).toEqual({ ok: false, reason: '[checklist-contract] chain workspaceDir missing — cannot locate tasks.md' });
+  });
+
+  it('v1 chain without a completed P contract fails closed while an unmarked chain stays legacy', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 };
+    const v1NoP = makeState({ chain: { checklistContractVersion: 1 }, tasks: [d] });
+    const v1Verdict = await evaluateChecklistLifecycle(d, handoff, v1NoP, baseDeps({}));
+    expect(v1Verdict && 'reason' in v1Verdict && v1Verdict.reason.startsWith('checklist contract invalid:')).toBe(true);
+
+    const unmarkedNoP = makeState({ chain: { checklistContractVersion: null }, tasks: [d] });
+    expect(await evaluateChecklistLifecycle(d, handoff, unmarkedNoP, baseDeps({}))).toEqual({
+      legacy: true,
+      warning: 'checklist lifecycle skipped: legacy chain ch-1 (no checklist contract)',
+    });
   });
 
   it('DT 只读复核：全勾即过（不要求提交 diff），W3 额外校验 report.tasks 逐条一致', async () => {
@@ -184,7 +324,7 @@ describe('evaluateChecklistLifecycle', () => {
     const handoff: Handoff = { summary: 'impl', metadata: {}, completedAt: 2 };
     expect(await evaluateChecklistLifecycle(d, handoff, legacyState, baseDeps({}))).toEqual({ legacy: true, warning: 'checklist lifecycle skipped: legacy chain ch-1 (no checklist contract)' });
     const noPState = makeState({ tasks: [d] });
-    expect(await evaluateChecklistLifecycle(d, handoff, noPState, baseDeps({}))).toEqual({ legacy: true, warning: 'checklist lifecycle skipped: legacy chain ch-1 (no checklist contract)' });
+    expect(await evaluateChecklistLifecycle(d, handoff, noPState, baseDeps({}))).toEqual({ ok: false, reason: 'checklist contract invalid: [checklist-contract] v1 checklist chain has no completed P handoff' });
     const w2 = makeTask({ id: 'w2', assignee: 'w', mode: 'kb' });
     const w2State = v1State([w2]);
     expect(await evaluateChecklistLifecycle(w2, handoff, w2State, baseDeps({}))).toBeNull();

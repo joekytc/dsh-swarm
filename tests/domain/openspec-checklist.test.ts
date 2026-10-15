@@ -81,6 +81,22 @@ describe('OpenSpec checklist contract v1', () => {
     }
   });
 
+  it('requires a completed P contract for marked v1 chains but keeps unmarked chains legacy', () => {
+    const noPState = (checklistContractVersion: 1 | null) => {
+      const chain = {
+        id: 'ch-1', title: 'c', status: 'planning' as const, rootTaskId: null, specCardId: null,
+        ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion, createdAt: 1,
+      };
+      return {
+        chains: new Map([['ch-1', chain]]), tasks: new Map(), specCards: new Map(),
+        handoffs: new Map(), auditWarnings: new Map(), events: [],
+      };
+    };
+
+    expect(resolveChainChecklistContract(noPState(1), 'ch-1').kind).toBe('invalid');
+    expect(resolveChainChecklistContract(noPState(null), 'ch-1')).toEqual({ kind: 'legacy' });
+  });
+
   it('rejects snapshot missing, extra, and unexpected refs separately', () => {
     const missing = validateChecklistSnapshot(contract, '- [ ] Add model <!-- dsh-task:1.1 -->');
     expect(missing.ok).toBe(false);

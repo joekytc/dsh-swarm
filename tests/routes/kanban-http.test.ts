@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterAll } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerKanbanHttp } from '../../src/routes/kanban-http.js';
@@ -74,11 +74,12 @@ async function routeFor(
   runner?: { runTask(taskId: string): Promise<void> } | null,
   onChainDeleted?: (chainId: string) => Promise<void> | void,
   onMergeConfirmed?: (chainId: string) => Promise<'merged' | 'failed' | 'skipped'>,
+  agents?: { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined },
 ) {
   const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-  const fakeCtx = { get: (name: string) => (name === 'webServer' ? webServerObj : undefined) } as never;
+  const fakeCtx = { get: (name: string) => (name === 'webServer' ? webServerObj : name === 'agents' ? agents : undefined) } as never;
   registerKanbanHttp(fakeCtx, provider, stubConfigProvider(), stubLlm());
   return route!;
 }
@@ -127,6 +128,30 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('unblock：缺理由返回 400 且不变更状态；有效理由入事件', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-unblock-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'dependency unavailable', 'human');
+      const route = await routeFor(svc);
+
+      const missing = await postAction(route, { type: 'unblock', taskId: task.id, reason: '   ' });
+      expect(missing.status).toBe(400);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+
+      const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered' });
+      expect(result.status).toBe(200);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('ready');
+      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', payload: { reason: 'dependency recovered' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('waive-review：未知任务 404 / 未评审目标 409 / fail 后 200 成功豁免', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-'));
     try {
@@ -152,6 +177,157 @@ describe('kanban HTTP bridge', () => {
       const st = await svc.snapshot();
       expect(st.tasks.get(p.id)!.reviewStatus).toBe('waived');
       expect(st.tasks.get(p.id)!.status).toBe('done'); // done 卡状态不变
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('waive-review cancels only its archived rework and follow-up agents after service success', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-cancel-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+
+      const pendingReview = await svc.createTask({ chainId: chain.id, title: 'pending review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const unrelatedRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pendingReview.id, reason: 'unrelated' }, 'system');
+      const cancelled: string[] = [];
+      const agentTasks = new Map([unrelatedRework].map((task) => [
+        'kbn-' + task.id,
+        { cancel: async (reason: string) => {
+          const state = await svc.snapshot();
+          expect(state.tasks.get(task.id)?.status).toBe('archived');
+          expect(reason).toBe('waived-rework-closed');
+          cancelled.push(task.id);
+        } },
+      ]));
+      const agents = { get: (id: string) => agentTasks.get(id) };
+      const route = await routeFor(svc, null, undefined, undefined, agents);
+
+      const failedWaiver = await postAction(route, { type: 'waive-review', taskId: pendingReview.id, reason: 'not failed yet' });
+      expect(failedWaiver.status).toBe(409);
+      expect(cancelled).toEqual([]);
+
+      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
+        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      for (const task of [cycle!.rework, cycle!.review]) {
+        agentTasks.set('kbn-' + task.id, { cancel: async (reason: string) => {
+          const state = await svc.snapshot();
+          expect(state.tasks.get(task.id)?.status).toBe('archived');
+          expect(reason).toBe('waived-rework-closed');
+          cancelled.push(task.id);
+        } });
+      }
+
+      const success = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'accept original plan' });
+      expect(success.status).toBe(200);
+      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
+      expect((await svc.snapshot()).tasks.get(unrelatedRework.id)?.status).toBe('todo');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('waive-review closes and cancels legacy rework and follow-up tasks without stored review links', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-legacy-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
+        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+
+      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
+        if (event.kind !== 'task/created' || event.taskId !== cycle!.rework.id) return event;
+        const payload = { ...event.payload };
+        delete payload['reworkReviewTaskId'];
+        return { ...event, payload };
+      });
+      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
+
+      const legacySvc = new KanbanService(new FileEventStore(dir));
+      const before = await legacySvc.snapshot();
+      expect(before.tasks.get(cycle!.rework.id)).not.toHaveProperty('reworkReviewTaskId');
+      const cancelled: string[] = [];
+      const agents = {
+        get: (id: string) => id === 'kbn-' + cycle!.rework.id || id === 'kbn-' + cycle!.review.id
+          ? { cancel: async () => {
+            const state = await legacySvc.snapshot();
+            const taskId = id.slice('kbn-'.length);
+            expect(state.tasks.get(taskId)?.status).toBe('archived');
+            cancelled.push(taskId);
+          } }
+          : undefined,
+      };
+      const route = await routeFor(legacySvc, null, undefined, undefined, agents);
+
+      const result = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'accept legacy review result' });
+      expect(result.status).toBe(200);
+      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
+      const state = await legacySvc.snapshot();
+      expect(state.tasks.get(cycle!.rework.id)?.status).toBe('archived');
+      expect(state.tasks.get(cycle!.review.id)?.status).toBe('archived');
+      expect(state.events.find((event) => event.kind === 'review/waived')?.payload).toMatchObject({
+        reworkTaskId: cycle!.rework.id,
+        followupReviewTaskId: cycle!.review.id,
+      });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects a matching legacy rework alongside a linked rework without appending or cancelling', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-mixed-links-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false }] }, 'system');
+      const legacyRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'legacy first' }, 'system');
+
+      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
+        if (event.kind !== 'task/created' || event.taskId !== legacyRework.id) return event;
+        const payload = { ...event.payload };
+        delete payload['reworkReviewTaskId'];
+        return { ...event, payload };
+      });
+      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
+
+      const replayedSvc = new KanbanService(new FileEventStore(dir));
+      const linkedRework = await replayedSvc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'linked second' }, 'system');
+      const before = await replayedSvc.snapshot();
+      expect(before.tasks.get(legacyRework.id)).not.toHaveProperty('reworkReviewTaskId');
+      expect(before.tasks.get(linkedRework.id)?.reworkReviewTaskId).toBe(review.id);
+      const cancelled: string[] = [];
+      const taskIds = new Set([legacyRework.id, linkedRework.id]);
+      const agents = { get: (id: string) => {
+        const taskId = id.slice('kbn-'.length);
+        return taskIds.has(taskId) ? { cancel: async () => { cancelled.push(taskId); } } : undefined;
+      } };
+      const route = await routeFor(replayedSvc, null, undefined, undefined, agents);
+
+      const result = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'reject ambiguous mixed records' });
+      expect(result.status).toBe(409);
+      const after = await replayedSvc.snapshot();
+      expect(after.events).toEqual(before.events);
+      expect(after.tasks.get(legacyRework.id)?.status).toBe('todo');
+      expect(after.tasks.get(linkedRework.id)?.status).toBe('todo');
+      expect(cancelled).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

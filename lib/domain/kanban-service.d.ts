@@ -43,6 +43,7 @@ export declare class KanbanService {
     private checklistLifecycleHook;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined);
     private emit;
+    private emitBatch;
     /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
     setOnChainExecutionDone(hook: (chainId: string) => void | Promise<void>): void;
     /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
@@ -108,7 +109,7 @@ export declare class KanbanService {
     blockTask(taskId: string, reason: string, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
-    unblockTask(taskId: string, actor: Actor): Promise<Task>;
+    unblockTask(taskId: string, reason: string, actor: Actor): Promise<Task>;
     heartbeat(taskId: string, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
@@ -130,7 +131,7 @@ export declare class KanbanService {
      *  发 chain/reopened（状态机 blocked → executing），并向链末锚点卡写 [recovery] 审计评论（禁止静默恢复）。 */
     reopenChain(chainId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
     /** 人工评审豁免（2026-09-15 恢复能力）：仅 human；要求目标 reviewStatus ∈ {failed, gave-up}（防误豁免 passed/pending）。
-     *  发 review/waived（投影更新 target.reviewStatus='waived'），并向目标卡写 [recovery] 审计评论。 */
+     *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。 */
     waiveReview(reviewTaskId: string, targetTaskId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
     /** 评审失败返工卡创建（评审失败闭环）：原任务保持 done（不可变），新建返工卡继承 rework 字段。
      *  仅 system（can('create-rework-task')=system）；V 建执行卡、system 建返工卡。
@@ -138,12 +139,28 @@ export declare class KanbanService {
      *  首跑由 runTask create `kbn-<reworkId>`，卡自身失败重试再 resume 该会话；reworkOfTaskId 保留溯源。
      *  旧实现继承 source.sessionId 造成三方错位：runTask 首跑不消费它（hasRunHistory=false→create 新会话）、
      *  UI（BoardCard resumeSessionId??sessionId）却跳到源卡会话 → 「返工在后台跑但哪都找不到它」。 */
+    private makeReworkTask;
     createReworkTask(input: {
         sourceTaskId: string;
         reviewTaskId: string;
         reason: string;
         issues?: ReviewIssue[];
     }, actor: Actor): Promise<Task>;
+    createReworkCycle(input: {
+        sourceTaskId: string;
+        reviewTaskId: string;
+        reason: string;
+        issues: ReviewIssue[];
+        followup: {
+            title: string;
+            assignee: 'pt' | 'dt';
+            mode: 'review-plan' | 'review-impl';
+            body: string;
+        };
+    }, actor: Actor): Promise<{
+        rework: Task;
+        review: Task;
+    } | null>;
     snapshot(): Promise<BoardState>;
     listTasks(opts?: {
         assignee?: Role;

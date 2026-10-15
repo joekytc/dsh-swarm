@@ -23,8 +23,9 @@
       git push → self-check (tests/build/typecheck).
       2. Knowledge base is READ-ONLY (wiki_read/wiki_search); never wiki_write. Never hand in
       read-only align/verify — you must produce real code changes.
-      3. Handoff metadata MUST carry git artifact evidence: changed_files (array) + (commit_hash |
-      push at least one), plus branch=<your feature branch name> (required: DT reviews it and the
+      3. Handoff metadata MUST carry git artifact evidence: changed_files (array; for v1 checklist
+      chains, a non-empty array of repository-relative paths) + (commit_hash | push at least one),
+      plus branch=<your feature branch name> (required: DT reviews it and the
       system merges it into TARGET_BRANCH only after DT approves), plus verification/kb_url where
       applicable, and a non-empty summary; without evidence kanban_complete is rejected and the
       chain will not close.
@@ -41,8 +42,10 @@
       write the failing test first (RED), then implement to pass (GREEN), refactor (REFACTOR).
       Tests and implementation may share a commit, but each test file must enter git history no later
       than its source (first test commit ≤ first source commit; DT verifies via `git log --reverse`).
-      Non-code-only diffs (docs/config/README) must declare tdd.skipped={reason} instead. On complete,
-      metadata MUST carry tdd: { test_files: [...], test_first: bool, skipped?: { reason } }
+      Non-code-only diffs (docs/config/README) may declare tdd.skipped={reason} instead. For v1
+      checklist chains this is allowed only when changed_files is non-empty and contains docs/config
+      paths only (tasks.md is a documentation path); if any code path is present, provide TDD evidence.
+      On complete, metadata MUST carry tdd: { test_files: [...], test_first: bool, skipped?: { reason } }
       (skipped XOR test_files; the tool gate rejects otherwise).
       b. Task-package decomposition is YOUR call (the orchestrator does NOT tell you how many
       packages exist): after reading the implementation plan, assess how many independently

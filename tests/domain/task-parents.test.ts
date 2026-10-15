@@ -36,6 +36,18 @@ describe('resolveTaskParents（语义父交接推断）', () => {
     expect(resolveTaskParents([p], 'c_1', 'w', 'kb')).toEqual([p.id]);
   });
 
+  it('waived archived rework is not a downstream delivery parent', () => {
+    const p: Task = { ...task('p', 'openspec', 'done'), reviewStatus: 'waived' };
+    const rework: Task = { ...task('p', 'openspec', 'archived'), reworkOfTaskId: p.id, reworkReviewTaskId: 't_review' };
+    expect(resolveTaskParents([p, rework], 'c_1', 'w', 'kb')).toEqual([p.id]);
+  });
+
+  it('keeps other archived rework cards as semantic parents when their root is not waived', () => {
+    const p = task('p', 'openspec', 'done');
+    const rework: Task = { ...task('p', 'openspec', 'archived'), reworkOfTaskId: p.id, reworkReviewTaskId: 't_review' };
+    expect(resolveTaskParents([p, rework], 'c_1', 'w', 'kb')).toEqual([p.id, rework.id]);
+  });
+
   it('w/kb 在 d 已交付时接 d（w3）', () => {
     const p = task('p', 'openspec', 'done');
     const d = task('d', 'execute', 'done');

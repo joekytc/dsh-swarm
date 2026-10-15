@@ -10,4 +10,4 @@ import type { Handoff } from './types.js';
  *
  * @returns 缺失清单（空数组 = 证据完整）。
  */
-export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined): string[];
+export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, checklistTaskRefs?: readonly string[]): string[];

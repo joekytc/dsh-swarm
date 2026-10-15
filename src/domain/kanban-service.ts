@@ -6,7 +6,9 @@ import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Hando
 import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
+import { resolveChainChecklistContract } from './openspec-checklist.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
+import { resolveReviewTarget } from './review-target.js';
 import { isSafeBranchName } from './gate-policy.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
@@ -45,14 +47,25 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
     lines.push('### 未修复（本轮必须处理）');
     for (const i of unresolved) {
       lines.push(`- [${i.severity}] ${i.title}`);
+      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`);
       if (i.location) lines.push(`  - 定位: ${i.location}`);
-      if (i.detail) lines.push(`  - 问题: ${i.detail}`);
+      if (i.basis) lines.push(`  - 依据: ${i.basis}`);
+      if (i.problem) lines.push(`  - 违反: ${i.problem}`);
+      if (i.detail) lines.push(`  - 说明: ${i.detail}`);
       if (i.fix) lines.push(`  - 建议改法: ${i.fix}`);
     }
   }
   if (resolved.length > 0) {
     lines.push('### 已修复（不需再改，保持现状）');
-    for (const i of resolved) lines.push(`- [${i.severity}] ${i.title}`);
+    for (const i of resolved) {
+      lines.push(`- [${i.severity}] ${i.title}`);
+      if (i.refs?.length) lines.push(`  - 关联任务项: ${i.refs.join(', ')}`);
+      if (i.location) lines.push(`  - 定位: ${i.location}`);
+      if (i.basis) lines.push(`  - 依据: ${i.basis}`);
+      if (i.problem) lines.push(`  - 违反: ${i.problem}`);
+      if (i.detail) lines.push(`  - 说明: ${i.detail}`);
+      if (i.fix) lines.push(`  - 建议改法: ${i.fix}`);
+    }
   }
   return lines.join('\n');
 }
@@ -113,6 +126,26 @@ export class KanbanService {
     this.emitQueue = pending.catch(() => {});
     await pending;
     return emitted!;
+  }
+
+  private async emitBatch(
+    build: readonly Omit<KanbanEvent, 'seq'>[] | ((state: BoardState) => readonly Omit<KanbanEvent, 'seq'>[] | null),
+  ): Promise<KanbanEvent[] | null> {
+    let emitted: KanbanEvent[] | null = null;
+    const pending = this.emitQueue.then(async () => {
+      const events = typeof build === 'function' ? build(this.state) : build;
+      if (events === null) return;
+      let candidate = this.state;
+      for (const event of events) candidate = applyTo(candidate, { ...event, seq: -1 });
+      const full = await this.store.appendBatch([...events]);
+      const priorEvents = candidate.events.slice(0, candidate.events.length - events.length);
+      this.state = { ...candidate, events: [...priorEvents, ...full] };
+      emitted = full;
+      for (const event of full) this.publish(event);
+    });
+    this.emitQueue = pending.catch(() => {});
+    await pending;
+    return emitted;
   }
 
   /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
@@ -301,7 +334,21 @@ export class KanbanService {
     // 评审证据闸：PT/DT 完成必须带机械校验合法的 review_evidence（缺证据拒绝 pass）。
     // human 为信任锚（GUI 强制收尾）可豁免。
     if ((t.assignee === 'pt' || t.assignee === 'dt') && actor !== 'human') {
-      const missing = validateReviewEvidence(t.assignee === 'pt' ? 'pt' : 'dt', handoff);
+      let checklistTaskRefs: readonly string[] | undefined;
+      if (t.assignee === 'dt' && t.mode === 'review-impl') {
+        const chain = this.state.chains.get(t.chainId);
+        if (chain?.checklistContractVersion === 1) {
+          const resolved = resolveChainChecklistContract(this.state, t.chainId);
+          if (resolved.kind === 'invalid') {
+            const reason = 'checklist contract invalid: ' + resolved.errors.join('; ');
+            await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+            throw new Error(reason);
+          }
+          if (resolved.kind === 'v1') checklistTaskRefs = resolved.contract.taskRefs;
+          // A legacy result means no completed P contract exists; match the checklist lifecycle gate's compatibility policy.
+        }
+      }
+      const missing = validateReviewEvidence(t.assignee === 'pt' ? 'pt' : 'dt', handoff, checklistTaskRefs);
       if (missing.length > 0) {
         throw new Error('review evidence required: ' + missing.join(', '));
       }
@@ -519,11 +566,13 @@ export class KanbanService {
     return this.state.tasks.get(taskId)!;
   }
 
-  async unblockTask(taskId: string, actor: Actor): Promise<Task> {
+  async unblockTask(taskId: string, reason: string, actor: Actor): Promise<Task> {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('unblock', actor, t)) throw new Error('permission denied');
-    await this.emit({ chainId: t.chainId, taskId, kind: 'task/unblocked', payload: {}, author: actor, at: Date.now() });
+    const why = reason.trim();
+    if (!why) throw new Error('reason required');
+    await this.emit({ chainId: t.chainId, taskId, kind: 'task/unblocked', payload: { reason: why }, author: actor, at: Date.now() });
     return this.state.tasks.get(taskId)!;
   }
 
@@ -604,18 +653,99 @@ export class KanbanService {
   }
 
   /** 人工评审豁免（2026-09-15 恢复能力）：仅 human；要求目标 reviewStatus ∈ {failed, gave-up}（防误豁免 passed/pending）。
-   *  发 review/waived（投影更新 target.reviewStatus='waived'），并向目标卡写 [recovery] 审计评论。 */
+   *  先记 review/waived，再在同一持久化批次中关闭该评审创建的返工卡。 */
   async waiveReview(reviewTaskId: string, targetTaskId: string, reason: string, actor: Actor): Promise<KanbanEvent> {
     if (!can('waive-review', actor, null)) throw new Error('permission denied: only human may waive review');
-    const t = this.state.tasks.get(targetTaskId);
-    if (!t) throw new Error('unknown target task: ' + targetTaskId);
-    if (t.reviewStatus !== 'failed' && t.reviewStatus !== 'gave-up') {
-      throw new Error('waiveReview requires target reviewStatus failed|gave-up, got: ' + t.reviewStatus);
-    }
-    if (!reason || !reason.trim()) throw new Error('reason required');
-    const ev = await this.emit({ chainId: t.chainId, taskId: reviewTaskId, kind: 'review/waived', payload: { reviewTaskId, targetTaskId, reason }, author: actor, at: Date.now() });
-    await this.comment(targetTaskId, `[recovery] 评审豁免：${reviewTaskId} → ${targetTaskId} 由人工豁免（reason: ${reason}）`, actor);
-    return ev;
+    const why = reason.trim();
+    if (!why) throw new Error('reason required');
+    const events = await this.emitBatch((state) => {
+      const reviewTask = state.tasks.get(reviewTaskId);
+      if (!reviewTask) throw new Error('unknown review task: ' + reviewTaskId);
+      if (reviewTask.mode !== 'review-plan' && reviewTask.mode !== 'review-impl') throw new Error('waiveReview requires a review task');
+      const resolved = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
+      if (!resolved) throw new Error('review target not resolvable for ' + reviewTaskId);
+      if (resolved.root.id !== targetTaskId) throw new Error('waiveReview target does not match review root');
+      const target = state.tasks.get(targetTaskId);
+      if (!target) throw new Error('unknown target task: ' + targetTaskId);
+      if (target.reviewStatus !== 'failed' && target.reviewStatus !== 'gave-up') {
+        throw new Error('waiveReview requires target reviewStatus failed|gave-up, got: ' + target.reviewStatus);
+      }
+      const latestRootReview = [...state.events].reverse().find((event) => {
+        if (event.kind !== 'review/passed' && event.kind !== 'review/failed'
+          && event.kind !== 'review/gave-up' && event.kind !== 'review/waived') return false;
+        if (!event.taskId) return false;
+        const candidate = state.tasks.get(event.taskId);
+        if (!candidate || (candidate.mode !== 'review-plan' && candidate.mode !== 'review-impl')) return false;
+        return resolveReviewTarget(state, candidate, candidate.chainId)?.root.id === resolved.root.id;
+      });
+      if (latestRootReview?.taskId !== reviewTaskId
+        || (latestRootReview.kind !== 'review/failed' && latestRootReview.kind !== 'review/gave-up')) {
+        throw new Error('waiveReview requires the latest terminal review for the root to be failed or gave-up');
+      }
+      const linked = [...state.tasks.values()].filter((task) => task.reworkReviewTaskId === reviewTaskId);
+      let rework: Task | undefined;
+      if (latestRootReview.kind === 'review/failed') {
+        const createdByTask = new Map(state.events
+          .filter((event) => event.kind === 'task/created')
+          .map((event) => [event.taskId, event] as const));
+        const matchesFailedCycle = (task: Task): boolean => {
+          const created = createdByTask.get(task.id);
+          return task.chainId === reviewTask.chainId
+            && task.reworkOfTaskId === resolved.currentTarget.id
+            && task.reviewAttempt === resolved.currentTarget.reviewAttempt + 1
+            && created !== undefined && created.seq > latestRootReview.seq;
+        };
+        if (linked.some((task) => !matchesFailedCycle(task))) {
+          throw new Error('waiveReview rework does not match the reviewed task');
+        }
+        const candidates = [...state.tasks.values()].filter((task) =>
+          (task.reworkReviewTaskId === reviewTaskId || !task.reworkReviewTaskId) && matchesFailedCycle(task));
+        if (candidates.length > 1) throw new Error('waiveReview found multiple rework tasks for review: ' + reviewTaskId);
+        rework = candidates[0];
+      } else {
+        if (linked.length > 1) throw new Error('waiveReview found multiple rework tasks for review: ' + reviewTaskId);
+        rework = linked[0];
+      }
+      if (rework && (rework.reworkOfTaskId !== resolved.currentTarget.id || rework.chainId !== reviewTask.chainId)) {
+        throw new Error('waiveReview rework does not match the reviewed task');
+      }
+      const followups = rework
+        ? [...state.tasks.values()].filter((task) => task.parents.includes(rework.id)
+          && task.chainId === rework.chainId
+          && task.assignee === (rework.assignee === 'p' ? 'pt' : 'dt')
+          && task.mode === (rework.assignee === 'p' ? 'review-plan' : 'review-impl')
+          && task.reviewAttempt === rework.reviewAttempt)
+        : [];
+      if (followups.length > 1) throw new Error('waiveReview found multiple follow-up reviews for rework: ' + rework!.id);
+
+      const batch: Omit<KanbanEvent, 'seq'>[] = [
+        { chainId: reviewTask.chainId, taskId: reviewTaskId, kind: 'review/waived', payload: {
+          reviewTaskId, targetTaskId, reason: why,
+          ...(rework ? { reworkTaskId: rework.id } : {}),
+          ...(followups[0] ? { followupReviewTaskId: followups[0].id } : {}),
+        }, author: actor, at: Date.now() },
+        { chainId: target.chainId, taskId: targetTaskId, kind: 'task/commented', payload: { body: `[recovery] 评审豁免：${reviewTaskId} → ${targetTaskId} 由人工豁免（reason: ${why}）` }, author: actor, at: Date.now() },
+      ];
+      const appendClose = (task: Task): void => {
+        if (task.status === 'triage') throw new Error('waiveReview cannot close a triage task');
+        if (!['todo', 'ready', 'failed', 'blocked', 'running'].includes(task.status)) return;
+        if (task.status === 'running') {
+          batch.push({ chainId: task.chainId, taskId: task.id, kind: 'task/blocked', payload: { reason: 'waived-rework-closed' }, author: 'system', at: Date.now() });
+        }
+        batch.push({ chainId: task.chainId, taskId: task.id, kind: 'task/archived', payload: {}, author: 'human', at: Date.now() });
+      };
+      // The follow-up review only exists for this rework. Closing it keeps V from waiting on an orphan latest review card.
+      if (followups[0]) appendClose(followups[0]);
+      if (rework && ['todo', 'ready', 'failed', 'blocked', 'running'].includes(rework.status)) {
+        appendClose(rework);
+        batch.push({ chainId: rework.chainId, taskId: rework.id, kind: 'task/commented', payload: { body: '[waived-rework-closed] 人工豁免评审，返工取消' }, author: 'system', at: Date.now() });
+      } else if (rework && rework.status === 'triage') {
+        throw new Error('waiveReview cannot close a triage rework task');
+      }
+      return batch;
+    });
+    if (!events?.length) throw new Error('waiveReview batch was not committed');
+    return events[0]!;
   }
 
   /** 评审失败返工卡创建（评审失败闭环）：原任务保持 done（不可变），新建返工卡继承 rework 字段。
@@ -624,22 +754,76 @@ export class KanbanService {
    *  首跑由 runTask create `kbn-<reworkId>`，卡自身失败重试再 resume 该会话；reworkOfTaskId 保留溯源。
    *  旧实现继承 source.sessionId 造成三方错位：runTask 首跑不消费它（hasRunHistory=false→create 新会话）、
    *  UI（BoardCard resumeSessionId??sessionId）却跳到源卡会话 → 「返工在后台跑但哪都找不到它」。 */
+  private makeReworkTask(source: Task, reviewTaskId: string, issues?: ReviewIssue[]): Task {
+    const task: Task = {
+      id: nid('t'), chainId: source.chainId, title: `[返工] ${source.title}`, body: source.body + reworkChecklistSection(issues),
+      assignee: source.assignee, status: 'todo', mode: source.mode, priority: 1,
+      parents: [...source.parents], children: [], createdBy: 'auto',
+      attempts: 0, heartbeats: [], sessionId: '', reworkOfTaskId: source.id,
+      reworkReviewTaskId: reviewTaskId, resumeSessionId: null,
+      reviewAttempt: source.reviewAttempt + 1, reviewStatus: 'pending',
+    };
+    task.sessionId = 'kbn-' + task.id;
+    return task;
+  }
+
   async createReworkTask(input: { sourceTaskId: string; reviewTaskId: string; reason: string; issues?: ReviewIssue[] }, actor: Actor): Promise<Task> {
     if (!can('create-rework-task', actor, null)) throw new Error('permission denied');
     const source = this.state.tasks.get(input.sourceTaskId);
     if (!source) throw new Error('unknown source task: ' + input.sourceTaskId);
     if (source.status !== 'done') throw new Error('rework source must be done: ' + source.status);
-    const task: Task = {
-      id: nid('t'), chainId: source.chainId, title: `[返工] ${source.title}`, body: source.body + reworkChecklistSection(input.issues),
-      assignee: source.assignee, status: 'todo', mode: source.mode, priority: 1,
-      parents: [...source.parents], children: [], createdBy: 'auto', // system 自动创建（返工卡）
-      attempts: 0, heartbeats: [],
-      sessionId: '', reworkOfTaskId: source.id, resumeSessionId: null,
-      reviewAttempt: source.reviewAttempt + 1, reviewStatus: 'pending',
-    };
-    task.sessionId = 'kbn-' + task.id;
+    const task = this.makeReworkTask(source, input.reviewTaskId, input.issues);
     await this.emit({ chainId: source.chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: actor, at: Date.now() });
     return task;
+  }
+
+  async createReworkCycle(input: {
+    sourceTaskId: string;
+    reviewTaskId: string;
+    reason: string;
+    issues: ReviewIssue[];
+    followup: { title: string; assignee: 'pt' | 'dt'; mode: 'review-plan' | 'review-impl'; body: string };
+  }, actor: Actor): Promise<{ rework: Task; review: Task } | null> {
+    if (!can('create-rework-task', actor, null)) throw new Error('permission denied');
+    let result: { rework: Task; review: Task } | null = null;
+    const events = await this.emitBatch((state) => {
+      const source = state.tasks.get(input.sourceTaskId);
+      if (!source) throw new Error('unknown source task: ' + input.sourceTaskId);
+      if (source.status !== 'done') throw new Error('rework source must be done: ' + source.status);
+      const reviewTask = state.tasks.get(input.reviewTaskId);
+      if (!reviewTask) throw new Error('unknown review task: ' + input.reviewTaskId);
+      const lastReview = [...state.events].reverse().find((event) => event.taskId === reviewTask.id
+        && (event.kind === 'review/passed' || event.kind === 'review/failed' || event.kind === 'review/gave-up' || event.kind === 'review/waived'));
+      if (lastReview?.kind !== 'review/failed') return null;
+      const resolved = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
+      if (!resolved || resolved.currentTarget.id !== source.id || resolved.root.id !== String(lastReview.payload['targetTaskId'] ?? '')) {
+        throw new Error('createReworkCycle review target mismatch');
+      }
+      const existing = [...state.tasks.values()].find((task) => task.reworkReviewTaskId === reviewTask.id);
+      if (existing) {
+        const review = [...state.tasks.values()].find((task) => task.parents.includes(existing.id)
+          && task.assignee === input.followup.assignee && task.mode === input.followup.mode);
+        if (review) {
+          result = { rework: existing, review };
+          return [];
+        }
+        throw new Error('createReworkCycle found an incomplete existing rework');
+      }
+      const rework = this.makeReworkTask(source, reviewTask.id, input.issues);
+      const followup: Task = {
+        id: nid('t'), chainId: source.chainId, title: input.followup.title, body: input.followup.body,
+        assignee: input.followup.assignee, status: 'todo', mode: input.followup.mode, priority: 1,
+        parents: [rework.id], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: '',
+        reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: rework.reviewAttempt, reviewStatus: 'not-required',
+      };
+      followup.sessionId = 'kbn-' + followup.id;
+      result = { rework, review: followup };
+      return [
+        { chainId: rework.chainId, taskId: rework.id, kind: 'task/created', payload: { ...rework }, author: 'system', at: Date.now() },
+        { chainId: followup.chainId, taskId: followup.id, kind: 'task/created', payload: { ...followup }, author: 'v', at: Date.now() },
+      ];
+    });
+    return events ? result : null;
   }
 
   async snapshot(): Promise<BoardState> {

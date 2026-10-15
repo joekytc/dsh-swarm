@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -11,7 +11,79 @@ async function fresh(kbUrlBase?: string) {
   return { svc, dir };
 }
 
+async function createV1DtReview(svc: KanbanService) {
+  const chain = await svc.createChain({ title: 'v1 review refs', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+  const p = await svc.createTask({ chainId: chain.id, title: 'plan', assignee: 'p', mode: 'openspec' }, 'v');
+  const contract = {
+    checklistContractVersion: 1 as const,
+    artifactsPath: '/repo/openspec/changes/a',
+    tasksPath: '/repo/openspec/changes/a/tasks.md',
+    taskRefs: ['1.1', '1.2'],
+  };
+  await svc.claimTask(p.id, 'system');
+  await svc.completeTask(p.id, {
+    summary: 'plan',
+    metadata: { artifacts_path: contract.artifactsPath, pt_decision: { needed: false }, checklist_contract: contract },
+    completedAt: Date.now(),
+  }, 'p', { boundTaskId: p.id });
+  const d = await svc.createTask({ chainId: chain.id, title: 'implementation', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+  await svc.claimTask(d.id, 'system');
+  await svc.completeTask(d.id, {
+    summary: 'implementation',
+    metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+    completedAt: Date.now(),
+  }, 'd', { boundTaskId: d.id });
+  const review = await svc.createTask({ chainId: chain.id, title: 'implementation review', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+  await svc.claimTask(review.id, 'system');
+  return { chain, d, review };
+}
+
+function dtFailHandoff(issue: Record<string, unknown>) {
+  return {
+    summary: 'DT review',
+    metadata: { review_evidence: {
+      verdict: 'fail', issues: [issue],
+      test: { exit: 1, runner: 'vitest' }, build: { exit: 1 }, lint: { exit: 1 },
+      diff: { files: ['src/model.ts'] }, git: { branch: 'feat/review-refs' },
+      openCodeReview: { conclusion: 'fail' }, tdd: { test_files: ['src/model.test.ts'], test_first: false },
+    } },
+    completedAt: Date.now(),
+  };
+}
+
 describe('KanbanService', () => {
+  it('unblockTask requires and persists a human reason', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'unblock reason', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'waiting for dependency', 'human');
+
+      await expect(svc.unblockTask(task.id, '   ', 'human')).rejects.toThrow(/reason required/);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+
+      await svc.unblockTask(task.id, 'Dependency is available', 'human');
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('ready');
+      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', author: 'human', payload: { reason: 'Dependency is available' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('unblockTask cannot move a running task even when the human provides a reason', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'running unblock', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'running', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+
+      await expect(svc.unblockTask(task.id, 'human approved resume', 'human')).rejects.toThrow(/illegal transition/);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/unblocked')).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('persists checklist contract version on new chains', async () => {
     const { svc, dir } = await fresh();
     try {
@@ -82,6 +154,63 @@ describe('KanbanService', () => {
       state = await svc.snapshot();
       // P0-3：W3 done 且无未终态任务 → 链完成机械规则自动推进 chain/completed
       expect(state.chains.get(chain.id)!.status).toBe('completed');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['missing refs', { severity: 'high', title: 'missing refs', detail: 'issue has no refs', resolved: false }],
+    ['empty refs', { severity: 'high', title: 'empty refs', detail: 'issue has empty refs', refs: [], resolved: false }],
+  ])('v1 DT rejects unresolved issues with %s before completing the review task', async (_label, issue) => {
+    const { svc, dir } = await fresh();
+    try {
+      const { review } = await createV1DtReview(svc);
+      const before = await svc.snapshot();
+
+      await expect(svc.completeTask(review.id, dtFailHandoff(issue), 'dt', { boundTaskId: review.id }))
+        .rejects.toThrow(/review_evidence\.issues\[0\]\.refs/);
+      const after = await svc.snapshot();
+      const appended = after.events.slice(before.events.length);
+      expect(after.events).toEqual(before.events);
+      expect(after.tasks.get(review.id)?.status).toBe('running');
+      expect(appended.some((event) => event.kind === 'review/failed' || event.kind === 'task/completed')).toBe(false);
+      expect([...after.tasks.values()].some((task) => task.reworkReviewTaskId === review.id)).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('v1 DT rejects issue refs outside the checklist contract before completing the review task', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { review } = await createV1DtReview(svc);
+      const before = await svc.snapshot();
+      const handoff = dtFailHandoff({ severity: 'high', title: 'wrong ref', detail: 'not in contract', refs: ['9.9'], resolved: false });
+
+      await expect(svc.completeTask(review.id, handoff, 'dt', { boundTaskId: review.id }))
+        .rejects.toThrow(/outside checklist contract/);
+      const after = await svc.snapshot();
+      const appended = after.events.slice(before.events.length);
+      expect(after.events).toEqual(before.events);
+      expect(after.tasks.get(review.id)?.status).toBe('running');
+      expect(appended.some((event) => event.kind === 'review/failed' || event.kind === 'task/completed')).toBe(false);
+      expect([...after.tasks.values()].some((task) => task.reworkReviewTaskId === review.id)).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocks v1 DT review completion when no P checklist contract exists', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'v1 without P', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const review = await svc.createTask({ chainId: chain.id, title: 'implementation review', assignee: 'dt', mode: 'review-impl' }, 'v');
+      await svc.claimTask(review.id, 'system');
+      const before = await svc.snapshot();
+      const handoff = dtFailHandoff({ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false });
+
+      await expect(svc.completeTask(review.id, handoff, 'dt', { boundTaskId: review.id }))
+        .rejects.toThrow(/checklist contract invalid/);
+      const after = await svc.snapshot();
+      const appended = after.events.slice(before.events.length);
+      expect(after.tasks.get(review.id)?.status).toBe('blocked');
+      expect(appended.map((event) => event.kind)).toEqual(['task/blocked']);
+      expect(appended.some((event) => event.kind === 'task/completed' || event.kind === 'review/failed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -254,7 +383,7 @@ describe('KanbanService', () => {
       await svc.claimTask(task.id, 'system');
       await svc.completeTask(task.id, { summary: 'done', metadata: { kb_url: 'http://x', page_path: '/kb/x' }, completedAt: Date.now() }, 'w', { boundTaskId: task.id });
 
-      await expect(svc.unblockTask(task.id, 'human')).rejects.toThrow(/illegal transition/);
+      await expect(svc.unblockTask(task.id, 'test confirms readiness', 'human')).rejects.toThrow(/illegal transition/);
 
       const events = new FileEventStore(dir).readAllSync();
       expect(events.at(-1)?.kind).toBe('task/completed');
@@ -434,21 +563,29 @@ describe('KanbanService', () => {
       await svc.claimTask(p.id, 'system');
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
       // recordReview(failed)：仅 system 可发；投影更新 target.reviewStatus
-      await svc.recordReview('t_pt', p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', resolved: false }] }, 'system');
+      const issue = { severity: 'high' as const, title: 'x', detail: 'y', location: 'tasks.md:3', basis: 'requirement 1', problem: 'missing edge case', fix: 'add validation', refs: ['1.1'], resolved: false };
+      await svc.recordReview('t_pt', p.id, { verdict: 'fail', issues: [issue] }, 'system');
       const st1 = await svc.snapshot();
       expect(st1.tasks.get(p.id)!.reviewStatus).toBe('failed');
       // createReworkTask：仅 system；原 task 保持 done；新 task 带 rework 字段
-      const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 't_pt', reason: 'review failed' }, 'system');
+      const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 't_pt', reason: 'review failed', issues: [issue] }, 'system');
       expect(rework.id).not.toBe(p.id);
       expect(rework.sessionId).toBe('kbn-' + rework.id);
       expect(rework.resumeSessionId).toBeNull(); // 2026-09-07：返工=独立会话，不继承源卡会话（reworkOfTaskId 溯源）
       expect(rework.reworkOfTaskId).toBe(p.id);
+      expect(rework.reworkReviewTaskId).toBe('t_pt');
       expect(rework.reviewAttempt).toBe(p.reviewAttempt + 1);
       expect(rework.reviewStatus).toBe('pending');
+      expect(rework.body).toContain('关联任务项: 1.1');
+      expect(rework.body).toContain('tasks.md:3');
+      expect(rework.body).toContain('requirement 1');
+      expect(rework.body).toContain('missing edge case');
+      expect(rework.body).toContain('add validation');
       expect(rework.parents).toEqual(['t_x']); // parents 继承
       const st2 = await svc.snapshot();
       expect(st2.tasks.get(p.id)!.status).toBe('done'); // 原任务保持 done
       expect(st2.tasks.get(rework.id)!.status).toBe('todo');
+      expect(st2.tasks.get(rework.id)!.reworkReviewTaskId).toBe('t_pt');
       // 非 system 不能 createReworkTask
       await expect(svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 't_pt', reason: 'x' }, 'v')).rejects.toThrow(/permission denied/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -550,7 +687,7 @@ describe('KanbanService', () => {
       await expect(svc.createTask({ chainId: chain.id, title: 'pt', assignee: 'pt', mode: 'review-plan' }, 'v'))
         .rejects.toThrow(/未终态/);
       // P 解除阻塞并完成（blocked 只能 unblock→ready，再 claim→running→complete）
-      await svc.unblockTask(p.id, 'human');
+      await svc.unblockTask(p.id, 'test confirms readiness', 'human');
       await svc.claimTask(p.id, 'system');
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: true, reason: 'r' } }, completedAt: 0 }, 'p', { boundTaskId: p.id });
       const pt = await svc.createTask({ chainId: chain.id, title: 'pt', assignee: 'pt', mode: 'review-plan' }, 'v');
@@ -728,6 +865,256 @@ describe('reopenChain / waiveReview (人工恢复，2026-09-15)', () => {
       expect(st2.tasks.get(p.id)!.status).toBe('done'); // done 卡状态不变
       const recovery = st2.events.filter((e) => e.kind === 'task/commented' && String(e.payload['body']).includes('[recovery]'));
       expect(recovery.length).toBe(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects waiving a stale failed review after a later review of the same root fails', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const reviewA = await svc.createTask({ chainId: chain.id, title: 'first review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const evidence = { verdict: 'fail' as const, issues: [{ severity: 'high' as const, title: 'x', detail: 'y', resolved: false }] };
+      await svc.recordReview(reviewA.id, p.id, evidence, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: reviewA.id, reason: 'first review failed', issues: evidence.issues,
+        followup: { title: 'second review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      await svc.recordReview(cycle!.review.id, cycle!.rework.id, evidence, 'system');
+      const before = (await svc.snapshot()).events;
+
+      await expect(svc.waiveReview(reviewA.id, p.id, 'stale review', 'human')).rejects.toThrow(/latest.*review/i);
+      const afterStaleAttempt = await svc.snapshot();
+      expect(afterStaleAttempt.events).toEqual(before);
+      expect(afterStaleAttempt.tasks.get(p.id)?.reviewStatus).toBe('failed');
+
+      await expect(svc.waiveReview(cycle!.review.id, p.id, 'latest review', 'human')).resolves.toMatchObject({ kind: 'review/waived' });
+      expect((await svc.snapshot()).tasks.get(p.id)?.reviewStatus).toBe('waived');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['todo', 'ready', 'failed', 'blocked', 'running'] as const)(
+    'waiveReview closes only its linked rework from %s with legal events',
+    async (initialStatus) => {
+      const { svc, dir } = await fresh();
+      try {
+        const { chain, p } = await setup(svc);
+        const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+        const issue = { severity: 'high' as const, title: '缺项', detail: '需要修复', refs: ['1.1'], resolved: false };
+        await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [issue] }, 'system');
+        const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues: [issue] }, 'system');
+        const unrelatedReview = await svc.createTask({ chainId: chain.id, title: '另一轮复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+        const unrelated = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: unrelatedReview.id, reason: 'other review' }, 'system');
+
+        if (initialStatus !== 'todo') await svc.claimTask(rework.id, 'system');
+        if (initialStatus === 'ready') {
+          await svc.blockTask(rework.id, 'hold', 'human');
+          await svc.unblockTask(rework.id, 'ready to resume', 'human');
+        } else if (initialStatus === 'failed') {
+          await svc.failTask(rework.id, 'implementation failed', 'system');
+        } else if (initialStatus === 'blocked') {
+          await svc.blockTask(rework.id, 'needs human input', 'human');
+        }
+        const before = (await svc.snapshot()).events.length;
+
+        await svc.waiveReview(review.id, p.id, '已人工裁决', 'human');
+        const state = await svc.snapshot();
+        expect(state.tasks.get(p.id)?.status).toBe('done');
+        expect(state.tasks.get(rework.id)?.status).toBe('archived');
+        expect(state.tasks.get(unrelated.id)?.status).toBe('todo');
+        expect(state.tasks.get(p.id)?.reviewStatus).toBe('waived');
+        const appended = state.events.slice(before);
+        expect(appended[0]).toMatchObject({ kind: 'review/waived', author: 'human', payload: { reason: '已人工裁决' } });
+        const reworkEvents = state.events.slice(before).filter((event) => event.taskId === rework.id);
+        expect(reworkEvents.map((event) => event.kind)).toEqual(
+          initialStatus === 'running'
+            ? ['task/blocked', 'task/archived', 'task/commented']
+            : ['task/archived', 'task/commented'],
+        );
+        if (initialStatus === 'running') expect(reworkEvents[0]).toMatchObject({ author: 'system', payload: { reason: 'waived-rework-closed' } });
+        expect(reworkEvents.at(-2)).toMatchObject({ author: 'human' });
+        expect(reworkEvents.at(-1)).toMatchObject({ kind: 'task/commented', author: 'system', payload: { body: expect.stringContaining('[waived-rework-closed]') } });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
+
+  it('waiver committed before rework creation prevents the review flow from creating runnable work', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const evidence = { verdict: 'fail' as const, issues: [{ severity: 'high' as const, title: '缺项', detail: '补充细节', refs: ['1.1'], resolved: false }] };
+      await svc.recordReview(review.id, p.id, evidence, 'system');
+      await svc.waiveReview(review.id, p.id, '人工裁决通过', 'human');
+      const before = (await svc.snapshot()).events.length;
+
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues: evidence.issues,
+        followup: { title: '计划复审', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      const state = await svc.snapshot();
+      expect(cycle).toBeNull();
+      expect([...state.tasks.values()].filter((task) => task.reworkReviewTaskId === review.id)).toHaveLength(0);
+      expect(state.events).toHaveLength(before);
+      expect(state.tasks.get(p.id)?.status).toBe('done');
+      expect(state.tasks.get(p.id)?.reviewStatus).toBe('waived');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('creates the rework and its follow-up review in one batch for an active failed review', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const evidence = { verdict: 'fail' as const, issues: [{ severity: 'high' as const, title: '缺项', detail: '补充细节', refs: ['1.1'], resolved: false }] };
+      await svc.recordReview(review.id, p.id, evidence, 'system');
+      const before = (await svc.snapshot()).events.length;
+
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues: evidence.issues,
+        followup: { title: '计划复审', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      expect(cycle!.rework.reworkReviewTaskId).toBe(review.id);
+      expect(cycle!.rework.reworkOfTaskId).toBe(p.id);
+      expect(cycle!.review.parents).toEqual([cycle!.rework.id]);
+      expect(cycle!.review.body).toBe('recheck');
+      const added = (await svc.snapshot()).events.slice(before);
+      expect(added.map((event) => [event.kind, event.author])).toEqual([['task/created', 'system'], ['task/created', 'v']]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('waiver archives the exact pending follow-up review so V has no orphan latest review card', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const evidence = { verdict: 'fail' as const, issues: [{ severity: 'high' as const, title: '缺项', detail: '补充细节', refs: ['1.1'], resolved: false }] };
+      await svc.recordReview(review.id, p.id, evidence, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues: evidence.issues,
+        followup: { title: '计划复审', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      const otherReview = await svc.createTask({ chainId: chain.id, title: '其他复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const otherRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: otherReview.id, reason: 'other' }, 'system');
+      const otherFollowup = await svc.createTask({ chainId: chain.id, title: '其他后续复审', assignee: 'pt', mode: 'review-plan', parents: [otherRework.id], reviewAttempt: otherRework.reviewAttempt }, 'v');
+
+      await svc.waiveReview(review.id, p.id, '人工接受原计划', 'human');
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.status).toBe('done');
+      expect(state.tasks.get(cycle!.rework.id)?.status).toBe('archived');
+      expect(state.tasks.get(cycle!.review.id)?.status).toBe('archived');
+      expect(state.tasks.get(otherRework.id)?.status).toBe('todo');
+      expect(state.tasks.get(otherFollowup.id)?.status).toBe('todo');
+      expect([...state.tasks.values()].filter((task) => task.reworkReviewTaskId === review.id && task.status !== 'archived' && task.status !== 'done')).toHaveLength(0);
+      expect(state.tasks.get(cycle!.review.id)?.parents).toEqual([cycle!.rework.id]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('waiver in a rework round archives the next rework but preserves its completed source', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const firstReview = await svc.createTask({ chainId: chain.id, title: '首轮复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issue = { severity: 'high' as const, title: '缺项', detail: '补充细节', refs: ['1.1'], resolved: false };
+      await svc.recordReview(firstReview.id, p.id, { verdict: 'fail', issues: [issue] }, 'system');
+      const firstRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: firstReview.id, reason: 'first failed', issues: [issue] }, 'system');
+      await svc.claimTask(firstRework.id, 'system');
+      await svc.completeTask(firstRework.id, { summary: 'reworked plan', metadata: { artifacts_path: '/ws/reworked', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: firstRework.id });
+
+      const review = await svc.createTask({ chainId: chain.id, title: '返工复审', assignee: 'pt', mode: 'review-plan', parents: [firstRework.id], reviewAttempt: firstRework.reviewAttempt }, 'v');
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [issue] }, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: firstRework.id, reviewTaskId: review.id, reason: 'second failed', issues: [issue],
+        followup: { title: '返工复审', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+
+      await svc.waiveReview(review.id, p.id, '接受当前返工产物', 'human');
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.status).toBe('done');
+      expect(state.tasks.get(firstRework.id)?.status).toBe('done');
+      expect(state.tasks.get(cycle!.rework.id)?.status).toBe('archived');
+      expect(state.tasks.get(cycle!.review.id)?.status).toBe('archived');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('ambiguous rework links reject waiver before any event is appended', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [] }, 'system');
+      const first = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'first' }, 'system');
+      const second = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'second' }, 'system');
+      const before = (await svc.snapshot()).events;
+
+      await expect(svc.waiveReview(review.id, p.id, 'ambiguous relation', 'human')).rejects.toThrow(/multiple rework tasks/);
+      const state = await svc.snapshot();
+      expect(state.events).toEqual(before);
+      expect(state.tasks.get(p.id)?.reviewStatus).toBe('failed');
+      expect(state.tasks.get(first.id)?.status).toBe('todo');
+      expect(state.tasks.get(second.id)?.status).toBe('todo');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('ambiguous legacy rework candidates reject waiver before any event is appended', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [] }, 'system');
+      const first = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'first' }, 'system');
+      const second = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'second' }, 'system');
+      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
+        if (event.kind !== 'task/created' || (event.taskId !== first.id && event.taskId !== second.id)) return event;
+        const payload = { ...event.payload };
+        delete payload['reworkReviewTaskId'];
+        return { ...event, payload };
+      });
+      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
+      const legacySvc = new KanbanService(new FileEventStore(dir));
+      const before = (await legacySvc.snapshot()).events;
+
+      await expect(legacySvc.waiveReview(review.id, p.id, 'ambiguous legacy relation', 'human')).rejects.toThrow(/multiple rework tasks/);
+      const state = await legacySvc.snapshot();
+      expect(state.events).toEqual(before);
+      expect(state.tasks.get(p.id)?.reviewStatus).toBe('failed');
+      expect(state.tasks.get(first.id)?.status).toBe('todo');
+      expect(state.tasks.get(second.id)?.status).toBe('todo');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('waiver batch IO failure leaves the old event log and projection intact after restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'waive-atomic-'));
+    try {
+      class FailBatchBeforeRenameStore extends FileEventStore {
+        protected commitBatch(tempPath: string, contents: string): void {
+          writeFileSync(tempPath, contents);
+          throw new Error('injected waiver batch failure');
+        }
+      }
+      const svc = new KanbanService(new FailBatchBeforeRenameStore(dir));
+      const { chain, p } = await setup(svc);
+      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false }] }, 'system');
+      const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed' }, 'system');
+      await svc.claimTask(rework.id, 'system');
+      const original = new FileEventStore(dir).readAllSync();
+
+      await expect(svc.waiveReview(review.id, p.id, '人工接受原计划', 'human')).rejects.toThrow('injected waiver batch failure');
+      const live = await svc.snapshot();
+      expect(live.tasks.get(p.id)?.reviewStatus).toBe('failed');
+      expect(live.tasks.get(rework.id)?.status).toBe('running');
+      expect(live.events.some((event) => event.kind === 'review/waived')).toBe(false);
+      const current = new FileEventStore(dir).readAllSync();
+      expect(current).toEqual(original);
+      const replayed = await new KanbanService(new FileEventStore(dir)).snapshot();
+      expect(replayed.tasks.get(p.id)?.reviewStatus).toBe('failed');
+      expect(replayed.tasks.get(rework.id)?.status).toBe('running');
+      expect(replayed.events.some((event) => event.kind === 'review/waived')).toBe(false);
+      expect(replayed.events.some((event) => event.kind === 'task/archived' && event.taskId === rework.id)).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

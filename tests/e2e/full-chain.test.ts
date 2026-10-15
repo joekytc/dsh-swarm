@@ -61,7 +61,7 @@ describe('full chain e2e (R20 semantics)', () => {
       const blockEv = state.events.find((e) => e.taskId === w2!.id && e.kind === 'task/blocked');
       expect(blockEv!.payload['reason']).toContain('kb-unreachable');
       wiki.setOk(true);
-      await svc.unblockTask(w2!.id, 'human');
+      await svc.unblockTask(w2!.id, 'test confirms readiness', 'human');
       // 重新调度后链路可继续
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -159,7 +159,7 @@ describe('full chain e2e (R20 semantics)', () => {
       expect((await svc.snapshot()).tasks.get(d.id)!.status).toBe('blocked');
 
       // ── 模拟 D 协议：复制 change 目录到 worktree 同相对路径 → 勾选 → 随实施提交 → unblock 后重交 ──
-      await svc.unblockTask(d.id, 'human'); // blocked → ready
+      await svc.unblockTask(d.id, 'test confirms readiness', 'human'); // blocked → ready
       await svc.claimTask(d.id, 'system'); // ready → running（重交前回到可完成态）
       cpSync(join(repo, 'openspec'), join(wt, 'openspec'), { recursive: true });
       writeFileSync(join(wt, TASKS_REL), DONE);

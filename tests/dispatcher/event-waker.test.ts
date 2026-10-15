@@ -34,4 +34,22 @@ describe('EventWaker', () => {
     await Promise.all([p1, p2]);
     expect(wakes).toEqual(['ch_1']);
   });
+
+  it('replays a waiver wake that arrives while the chain wake is in flight', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const wakes: string[] = [];
+    const waker = new EventWaker({ on: () => () => {} } as never, {} as never);
+    waker.setWakeImpl(async (chainId) => {
+      wakes.push(chainId);
+      if (wakes.length === 1) await gate;
+    });
+
+    const activeWake = waker.onEvent(ev(1, 'task/completed', 'ch_1'));
+    await waker.onEvent(ev(2, 'review/waived', 'ch_1'));
+    release();
+    await activeWake;
+
+    expect(wakes).toEqual(['ch_1', 'ch_1']);
+  });
 });

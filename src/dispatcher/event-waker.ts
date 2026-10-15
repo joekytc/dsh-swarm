@@ -6,6 +6,7 @@ type WakeImpl = (chainId: string) => Promise<void>;
 /** 监听 kanban 事件并唤醒 V 编排会话（去重：同一链路在途只唤醒一次）。 */
 export class EventWaker {
   private inFlight = new Set<string>();
+  private pendingWaiverWake = new Set<string>();
   private wakeImpl: WakeImpl = async () => {};
 
   constructor(_ctx: unknown, _config: KanbanConfig) {}
@@ -22,12 +23,26 @@ export class EventWaker {
       (ev.kind === 'task/completed' || ev.kind === 'task/blocked' || ev.kind === 'spec-card/approved'
         || ev.kind === 'chain/reopened' || ev.kind === 'review/waived');
     if (!wakeable) return;
-    if (this.inFlight.has(ev.chainId)) return;
+    if (this.inFlight.has(ev.chainId)) {
+      if (ev.kind === 'review/waived') this.pendingWaiverWake.add(ev.chainId);
+      return;
+    }
     this.inFlight.add(ev.chainId);
+    let wakeFailed = false;
+    let wakeError: unknown;
     try {
-      await this.wakeImpl(ev.chainId);
+      do {
+        this.pendingWaiverWake.delete(ev.chainId);
+        try {
+          await this.wakeImpl(ev.chainId);
+        } catch (error) {
+          if (!wakeFailed) wakeError = error;
+          wakeFailed = true;
+        }
+      } while (this.pendingWaiverWake.has(ev.chainId));
     } finally {
       this.inFlight.delete(ev.chainId);
     }
+    if (wakeFailed) throw wakeError;
   }
 }

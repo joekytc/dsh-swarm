@@ -12,13 +12,40 @@ import type { Handoff, ReviewEvidence } from './types.js';
  *
  * @returns 缺失清单（空数组 = 证据完整）。
  */
-export function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined): string[] {
+export function validateReviewEvidence(
+  role: 'pt' | 'dt',
+  handoff: Handoff | undefined,
+  checklistTaskRefs?: readonly string[],
+): string[] {
   const missing: string[] = [];
   if (!handoff) return ['handoff missing'];
   const ev = (handoff.metadata ?? {})['review_evidence'] as Partial<ReviewEvidence> | undefined;
   if (!ev || typeof ev !== 'object') return ['review_evidence missing'];
   if (ev.verdict !== 'pass' && ev.verdict !== 'fail') missing.push('review_evidence.verdict');
   if (!Array.isArray(ev.issues)) missing.push('review_evidence.issues');
+  if (role === 'dt' && checklistTaskRefs && Array.isArray(ev.issues)) {
+    ev.issues.forEach((rawIssue, index) => {
+      if (typeof rawIssue !== 'object' || rawIssue === null || Array.isArray(rawIssue)) {
+        missing.push(`review_evidence.issues[${index}] must be an object`);
+        return;
+      }
+      const issue = rawIssue as { resolved?: unknown; refs?: unknown };
+      if (typeof issue.resolved !== 'boolean') {
+        missing.push(`review_evidence.issues[${index}].resolved must be boolean`);
+        return;
+      }
+      if (issue.resolved) return;
+      if (!Array.isArray(issue.refs) || issue.refs.length === 0
+        || issue.refs.some((ref) => typeof ref !== 'string' || !ref.trim())) {
+        missing.push(`review_evidence.issues[${index}].refs must be a non-empty array of checklist taskRefs`);
+        return;
+      }
+      const outOfContract = issue.refs.filter((ref): ref is string => typeof ref === 'string' && !checklistTaskRefs.includes(ref));
+      if (outOfContract.length > 0) {
+        missing.push(`review_evidence.issues[${index}].refs outside checklist contract: ${outOfContract.join(', ')}`);
+      }
+    });
+  }
   // 2026-09-15 口径锁死（P1-7，仅 PT）：fail 必须至少一条未解决的 critical/high——
   // persona 口径「fail = 存在 critical/high」机械落地，防 medium 冒充阻断（ch_1_mu235xfz R3 summary 实录）。
   // 全为非阻断项时应输出 pass（issues 作为非阻塞建议留档）。DT 不适用：其实证失败（test/build/diff）

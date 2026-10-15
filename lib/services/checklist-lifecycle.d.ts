@@ -1,5 +1,4 @@
-import type { ChecklistLifecycleVerdict } from '../domain/types.js';
-import type { BoardState, Handoff, Task } from '../domain/types.js';
+import type { BoardState, ChecklistLifecycleVerdict, Handoff, Task } from '../domain/types.js';
 export type { ChecklistLifecycleVerdict };
 export interface ChecklistLifecycleDeps {
     /** 执行目录（worktree）。null=无法解析 → fail-closed。 */

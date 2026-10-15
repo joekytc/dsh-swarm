@@ -504,6 +504,43 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('waived review advances V after its exact rework and void follow-up review are archived', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agents = fakeV(svc, chain.id, 'none');
+      const orchMap = new Map<string, ChainOrchestration>();
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      await orch.wakeV(chain.id);
+      const p = await completePWithPtDecision(svc, true);
+      await orch.wakeV(chain.id);
+      const review = [...(await svc.snapshot()).tasks.values()].find((task) => task.assignee === 'pt' && task.mode === 'review-plan')!;
+      await svc.claimTask(review.id, 'system');
+      await svc.completeTask(review.id, {
+        summary: 'fail', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false }] } }, completedAt: Date.now(),
+      }, 'pt', { boundTaskId: review.id });
+      await orch.wakeV(chain.id); // atomically creates rework and its follow-up review
+      const before = await svc.snapshot();
+      const rework = [...before.tasks.values()].find((task) => task.reworkReviewTaskId === review.id)!;
+      const followup = [...before.tasks.values()].find((task) => task.parents.includes(rework.id) && task.assignee === 'pt')!;
+      expect(orchMap.get(chain.id)?.phase).toBe('pt');
+
+      await svc.waiveReview(review.id, p.id, 'human accepts current plan', 'human');
+      const closed = await svc.snapshot();
+      expect(closed.tasks.get(p.id)?.status).toBe('done');
+      expect(closed.tasks.get(rework.id)?.status).toBe('archived');
+      expect(closed.tasks.get(followup.id)?.status).toBe('archived');
+      await orch.wakeV(chain.id);
+
+      expect(fakeV.lastContext).toContain('NEXT_TASK_ASSIGNEE=w MODE=kb');
+      expect(fakeV.lastCreated).toMatchObject({ assignee: 'w', mode: 'kb' });
+      const after = await svc.snapshot();
+      expect(orchMap.get(chain.id)?.phase).toBe('d');
+      const afterCards = [...after.tasks.values()].map(({ assignee, mode, status, title }) => ({ assignee, mode, status, title }));
+      expect(afterCards).toEqual(expect.arrayContaining([{ assignee: 'w', mode: 'kb', status: 'todo', title: 'phase-kb' }]));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   describe('收敛闸（2026-09-15 Q7/Q10）：旧账清零后仅 critical 阻断', () => {
     /** 共同前置：首轮 PT fail → 返工 → P 返工 done → 复审 PT 卡就绪（reviewAttempt=1）。 */
     async function toReviewRound2(svc: KanbanService, orch: VOrchestrator, chainId: string) {

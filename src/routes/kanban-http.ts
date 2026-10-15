@@ -277,7 +277,12 @@ export function registerKanbanHttp(
               await provider.service.blockTask(t, reason, 'human');
               break;
             }
-            case 'unblock': await provider.service.unblockTask(t, 'human'); break;
+            case 'unblock': {
+              const reason = String(body.reason ?? '').trim();
+              if (!reason) { json(res, 400, { error: 'reason required' }); return; }
+              await provider.service.unblockTask(t, reason, 'human');
+              break;
+            }
             case 'waive-review': {
               // 人工评审豁免（2026-09-15 恢复能力，仅 human）：目标根卡由 resolveReviewTarget 推导
               //（评审卡→返工链→root），前端无需重复实现；非 failed/gave-up 目标 → 409（防误豁免）。
@@ -288,12 +293,18 @@ export function registerKanbanHttp(
               if (!reviewTask) { json(res, 404, { error: 'unknown task: ' + t }); return; }
               const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
               if (!target) { json(res, 409, { error: 'review target not resolvable for ' + t }); return; }
+              let waivedPayload: Record<string, unknown>;
               try {
-                await provider.service.waiveReview(t, target.root.id, reason, 'human');
+                waivedPayload = (await provider.service.waiveReview(t, target.root.id, reason, 'human')).payload;
               } catch (err) {
                 json(res, 409, { error: String(err instanceof Error ? err.message : err) });
                 return;
               }
+              const reworkTaskId = waivedPayload['reworkTaskId'];
+              const followupReviewTaskId = waivedPayload['followupReviewTaskId'];
+              const agents = ctx.get('agents') as { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined } | undefined;
+              if (typeof reworkTaskId === 'string') await agents?.get('kbn-' + reworkTaskId)?.cancel('waived-rework-closed');
+              if (typeof followupReviewTaskId === 'string') await agents?.get('kbn-' + followupReviewTaskId)?.cancel('waived-rework-closed');
               break;
             }
             case 'retry': {

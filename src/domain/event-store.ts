@@ -1,9 +1,11 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KanbanEvent } from './types.js';
 
 export interface EventStore {
   append(ev: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent>;
+  /** Persist all events as one visible batch or leave the existing log untouched. */
+  appendBatch(events: Omit<KanbanEvent, 'seq'>[]): Promise<KanbanEvent[]>;
   readAll(): Promise<KanbanEvent[]>;
   readAllSync(): KanbanEvent[]; // 服务构造时同步重投影用
   readSince(seq: number): Promise<KanbanEvent[]>;
@@ -12,7 +14,7 @@ export interface EventStore {
   purge?(predicate: (ev: KanbanEvent) => boolean): Promise<number>;
 }
 
-/** JSONL 事件存储：追加即持久化；重启回放由 readAll 提供。 */
+/** JSONL 事件存储：追加即持久化；batch 通过同目录 rename 提交；重启回放由 readAll 提供。 */
 export class FileEventStore implements EventStore {
   private readonly file: string;
 
@@ -35,6 +37,28 @@ export class FileEventStore implements EventStore {
     const line = JSON.stringify(full) + '\n';
     appendFileSync(this.file, line);
     return full;
+  }
+
+  async appendBatch(events: Omit<KanbanEvent, 'seq'>[]): Promise<KanbanEvent[]> {
+    if (events.length === 0) return [];
+    const all = this.readAllSync();
+    const firstSeq = all.length > 0 ? all[all.length - 1]!.seq + 1 : 0;
+    const full = events.map((event, index): KanbanEvent => ({ ...event, seq: firstSeq + index }));
+    const contents = [...all, ...full].map((event) => JSON.stringify(event)).join('\n') + '\n';
+    const temp = this.file + '.tmp';
+    try {
+      this.commitBatch(temp, contents);
+    } catch (error) {
+      try { unlinkSync(temp); } catch { /* keep the original commit error */ }
+      throw error;
+    }
+    return full;
+  }
+
+  /** Batch commit point: same-directory rename exposes either the old log or the complete replacement. */
+  protected commitBatch(tempPath: string, contents: string): void {
+    writeFileSync(tempPath, contents, 'utf8');
+    renameSync(tempPath, this.file);
   }
 
   async readAll(): Promise<KanbanEvent[]> {

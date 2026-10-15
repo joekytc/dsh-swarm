@@ -35,6 +35,11 @@ describe('v-orchestrator 指令分模式（D9）', () => {
     const body = buildPhaseInstruction('dt', ctx, 'local');
     expect(body).toContain('wiki/queries/ch_c1/review/');
   });
+  it('DT local and remote instructions both require refs from the current checklist contract', () => {
+    const refsRequirement = 'review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮仅针对本轮未解决 issues 的 refs 证明勾选转移。';
+    expect(buildPhaseInstruction('dt', ctx, 'remote')).toContain(refsRequirement);
+    expect(buildPhaseInstruction('dt', ctx, 'local')).toContain(refsRequirement);
+  });
 });
 
 /** 修复轮接线证明（Critical-1/2）：buildPhaseInstruction 消费点 + missingParentDelivery baseUrl 透传。 */

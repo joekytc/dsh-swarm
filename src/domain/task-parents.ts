@@ -51,8 +51,8 @@ export function nonTerminalSemanticParents(
 }
 
 /**
- * 解析某角色任务的语义父任务 id（终态 done/archived）。供 createTask 兜底与 V 建卡指令共用，
- * 消除「V 建卡漏设 parents → 父交接注入断裂」的软约定风险（P 直接读规格卡，无 w1 预取父卡）。
+ * 解析某角色任务的语义父任务 id（终态 done/archived）。被豁免取消的返工卡不算交付来源，保留其 done 根卡。
+ * 供 createTask 兜底与 V 建卡指令共用，消除「V 建卡漏设 parents → 父交接注入断裂」的软约定风险。
  */
 export function resolveTaskParents(
   tasks: Iterable<Task>,
@@ -61,9 +61,22 @@ export function resolveTaskParents(
   mode: TaskMode,
 ): string[] {
   const chainTasks = [...tasks].filter((t) => t.chainId === chainId);
+  const isWaivedArchivedRework = (task: Task): boolean => {
+    if (task.status !== 'archived' || !task.reworkOfTaskId) return false;
+    let root = task;
+    const visited = new Set([task.id]);
+    while (root.reworkOfTaskId) {
+      if (visited.has(root.reworkOfTaskId)) return false;
+      visited.add(root.reworkOfTaskId);
+      const parent = chainTasks.find((candidate) => candidate.id === root.reworkOfTaskId);
+      if (!parent) return false;
+      root = parent;
+    }
+    return root.reviewStatus === 'waived';
+  };
   const ids = (a: Role, m: TaskMode) =>
     chainTasks.filter(
-      (t) => t.assignee === a && t.mode === m && (t.status === 'done' || t.status === 'archived'),
+      (t) => t.assignee === a && t.mode === m && (t.status === 'done' || t.status === 'archived') && !isWaivedArchivedRework(t),
     ).map((t) => t.id);
   return semanticParentDeps(chainTasks, chainId, assignee, mode).flatMap((d) => ids(d.assignee, d.mode));
 }

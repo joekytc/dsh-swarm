@@ -26,6 +26,38 @@ describe('FileEventStore', () => {
     expect(all[1].seq).toBe(1);
   });
 
+  it('appends a batch with contiguous sequence numbers and replays the full batch', async () => {
+    const store = new FileEventStore(dir);
+    await store.append(ev(0));
+    const added = await store.appendBatch([
+      { chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked', payload: { reason: 'hold' }, author: 'system', at: 2 },
+      { chainId: 'ch_1', taskId: 't_1', kind: 'task/archived', payload: {}, author: 'human', at: 3 },
+    ]);
+    expect(added.map((event) => event.seq)).toEqual([1, 2]);
+    const reopened = new FileEventStore(dir);
+    expect((await reopened.readAll()).map((event) => [event.seq, event.kind])).toEqual([
+      [0, 'chain/created'], [1, 'task/blocked'], [2, 'task/archived'],
+    ]);
+  });
+
+  it('keeps the old log intact when batch commit fails before rename, including after restart', async () => {
+    class FailBeforeRenameStore extends FileEventStore {
+      protected commitBatch(tempPath: string, contents: string): void {
+        writeFileSync(tempPath, contents);
+        throw new Error('injected failure before rename');
+      }
+    }
+    const store = new FileEventStore(dir);
+    await store.append(ev(0));
+    const failing = new FailBeforeRenameStore(dir);
+    await expect(failing.appendBatch([
+      { chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked', payload: {}, author: 'system', at: 2 },
+      { chainId: 'ch_1', taskId: 't_1', kind: 'task/archived', payload: {}, author: 'human', at: 3 },
+    ])).rejects.toThrow('injected failure before rename');
+    expect(new FileEventStore(dir).readAllSync()).toEqual([ev(0)]);
+    expect(existsSync(join(dir, 'events.jsonl.tmp'))).toBe(false);
+  });
+
   it('readSince returns only newer events', async () => {
     const s = new FileEventStore(dir);
     await s.append(ev(0)); await s.append(ev(0));
