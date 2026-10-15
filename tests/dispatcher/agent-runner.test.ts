@@ -173,6 +173,35 @@ describe('AgentRunner', () => {
       expect(state.tasks.get(t.id)!.status).toBe('done');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it('injects role=user on the task prompt and gateway retry messages', async () => {
+    const { svc, dir, t } = await setupTask(false);
+    try {
+      const events: Array<Record<string, unknown>> = [];
+      const followup = vi.fn((_msg: unknown) => {
+        if (followup.mock.calls.length === 1) {
+          events.push({
+            type: 'assistant/message',
+            seq: 1,
+            data: { message: { source: { replayState: { response: { responseModel: 'from-cache' } } } } },
+          });
+        }
+      });
+      const agent = {
+        followup,
+        whenIdle: vi.fn(async () => {}),
+        session: {
+          get seq() { return events.length; },
+          snapshotEvents(fromSeq = 0) { return events.slice(fromSeq); },
+        },
+      };
+      const agents = { create: vi.fn(async () => ({ agent })) };
+      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+      expect(followup).toHaveBeenCalledTimes(2);
+      expect(followup.mock.calls[0]?.[0]).toMatchObject({ role: 'user', source: { kind: 'user' } });
+      expect(followup.mock.calls[1]?.[0]).toMatchObject({ role: 'user', source: { kind: 'user' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('flags protocol violation when idle without complete/block', async () => {
     const { svc, dir, t } = await setupTask(false);
     try {

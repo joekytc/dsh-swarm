@@ -5,6 +5,7 @@
  *  解开 toolsets↔dispatcher 既有 ESM 环（design R6）。V 会话（v-session.ts）的同名类型是另一版：
  *  两版精确度差异（V 可选 session vs runner 必填结构）刻意保留，零交叉引用、禁止互相吸收。 */
 import type { Context } from '@deepseek-ai/cordis';
+import { type UserMessage } from '@deepseek-ai/dsh-session';
 import type { Role } from '../domain/types.js';
 import type { AgentModelOptions } from './model-candidates.js';
 /** 角色组合标记（会话10事故根因A）：setup 成功组合角色工具面后写入，live 复用前校验。 */
@@ -33,7 +34,9 @@ export interface SetupAgent {
     } | undefined;
 }
 export interface AgentLike {
-    followup(msg: unknown): void;
+    followup(msg: Omit<UserMessage, 'id'> & {
+        id: string;
+    }): void;
     whenIdle(): Promise<void>;
     /** 事件条目形态与落盘/读取约定（src/dispatcher/session-events.ts）对齐：
      *  {type,seq,time,data:{...}}（name/arguments 在 data 下），顶层展开（live 内存形态）经 toolName/eventType 兼容读取。

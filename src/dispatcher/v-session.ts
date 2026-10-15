@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { UserMessage } from '@deepseek-ai/dsh-session';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
@@ -12,7 +13,7 @@ import type { ChainOrchestration } from './phase-model.js';
 
 export interface AgentLike {
   /** 宿主 UserMessage 要求 identified（id 必填）：缺 id 的消息会被 v4 会话校验拒读。 */
-  followup(msg: { id: string; content: { type: string; text: string }[]; source: { kind: string } }): void;
+  followup(msg: Omit<UserMessage, 'id'> & { id: string }): void;
   whenIdle(): Promise<void>;
   /** 宿主形态容忍：dsh 0.1.2-rc.1 下 Session.events 已移除（DSH-0.1.2-A4-03）→
    *  经 seq/snapshotEvents 读取；events 声明仅为兼容旧宿主/测试。 */

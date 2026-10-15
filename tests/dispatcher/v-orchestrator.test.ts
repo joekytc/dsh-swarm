@@ -65,6 +65,7 @@ function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-as
   });
   const agent = { followup, whenIdle, session: { events } };
   return {
+    followup,
     create: vi.fn(async (opts: { setup?: (c: never) => void }) => {
       // agentCtx 需提供 on（V setup 注册 agent/request waterfall 强制思考等级）
       opts.setup?.({ on: () => () => {} } as never);
@@ -94,6 +95,7 @@ function fakeReviewV(svc: KanbanService) {
   const whenIdle = vi.fn(async () => { await Promise.all(pending); });
   const agent = { followup, whenIdle, session: { events } };
   return {
+    followup,
     create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.({ on: () => () => {} } as never); return { agent }; }),
     resume: vi.fn(async () => ({ agent })),
   };
@@ -154,6 +156,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       // 规格卡 approved（链 executing）→ V 唤醒 → 直接建 p/openspec（无旧预取阶段）
       await svc.approveSpecCard(card.id, 'human');
       await orch.wakeV(chain.id);
+      expect(agents.followup.mock.calls[0]?.[0]).toMatchObject({ role: 'user', source: { kind: 'user' } });
       expect(fakeV.lastCreated.assignee).toBe('p');
       expect(fakeV.lastCreated.mode).toBe('openspec');
       expect(orchMap.get(chain.id)!.phase).toBe('pt');
@@ -422,6 +425,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       let state = await svc.snapshot();
       const reviews = state.events.filter((e) =>
         e.taskId === w1.id && e.kind === 'task/commented' && String(e.payload['body'] ?? '').startsWith('[blocked-review]'));
+      expect(agents.followup.mock.calls[0]?.[0]).toMatchObject({ role: 'user', source: { kind: 'user' } });
       expect(reviews).toHaveLength(1);
       expect(reviews[0]!.payload['body']).toContain('blocked');
       // 再次 wakeV → 幂等：仍 1 条 [blocked-review] 评论（不重复复核）
