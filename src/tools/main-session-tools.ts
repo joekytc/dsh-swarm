@@ -104,8 +104,8 @@ const RECOVERY_NONE_GUIDANCE = (routes: PrefixRoutes) => `
 
 /** 只读预取子代理：经官方子代理缝 `ctx.subagents.start('spawn', ...)` 启动。
  *  缝契约：血缘（parentSession/origin/delegationDepth）、父模型继承（修复 `{{model}}` 变量缺失）、
- *  approval never、toolFilter（deny bash/edit/write = 只读可见性+执行双拒）、outputSchema（seam 侧强制
- *  结构化校验）、maxDepth:1（禁止子代理再派子代理）；run.dispose() 于 finally 回收。
+ *  approval never、按调用方 preset 收窄子代理工具面、outputSchema（seam 侧强制结构化校验）、
+ *  maxDepth:1（禁止子代理再派子代理）；run.dispose() 于 finally 回收。
  *  工具面收窄由缝的 toolFilter 承担，不再自建 agents.create + 手动只读 guard。 */
 interface SubagentRunLike {
   id: string;
@@ -116,13 +116,13 @@ interface SubagentRuntimeLike {
   start(name: string, request: unknown): Promise<SubagentRunLike>;
 }
 
-/** 预取子代理禁用的写能力工具（官方全局工具名；deny = 从 prompt 消失 + 拒绝执行，"one visibility"）。 */
-const PREFETCH_DENIED_TOOLS = ['bash', 'edit', 'write'] as const;
+/** kanban 角色可用仓库只读/采集面；主会话 scope 工具表不同，不传 restrict 白名单。 */
+const PREFETCH_ALLOWED_TOOLS = ['bash', 'read', 'glob', 'grep', 'web_fetch', 'web_search', 'wiki_read', 'wiki_search', 'skill'] as const;
 
 /** 采集缝白名单：采集类工具放行 + skill 工具放行（子代理经 skill 工具加载 ~/.agents/skills/ 枚举出的采集技能正文——
  *  技能名按目录动态枚举注入 prompt，配合放行 skill 工具，枚举出的技能才能加载其实现正文）。
  *  写盘边界：子代理只许写临时目录，产物入 KB 由 planning_prd_collect 工具侧收口。 */
-const PRD_COLLECT_ALLOWED_TOOLS = ['web_fetch', 'read', 'glob', 'grep', 'skill'] as const;
+const PRD_COLLECT_ALLOWED_TOOLS = ['web_fetch', 'skill'] as const;
 
 export function buildSpawnPrefetch(ctx: Context): PlanningToolDeps['spawnPrefetch'] | undefined {
   const subagents = ctx.get('subagents') as SubagentRuntimeLike | undefined;
@@ -140,7 +140,9 @@ export function buildSpawnPrefetch(ctx: Context): PlanningToolDeps['spawnPrefetc
         parent: parentAgent as Agent,
         signal: signal ?? new AbortController().signal,
         maxDepth: 1,
-        toolFilter: { deny: [...PREFETCH_DENIED_TOOLS] },
+        ...(sessionPresetOf(ctx, parentAgent).startsWith('kanban-')
+          ? { toolFilter: { allow: [...PREFETCH_ALLOWED_TOOLS] } }
+          : {}),
         outputSchema: PREFETCH_MANIFEST_SCHEMA,
       });
     } catch (err) {

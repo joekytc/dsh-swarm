@@ -54,7 +54,7 @@ describe('buildSpawnPrefetch (官方子代理缝)', () => {
     expect(req['label']).toBe('prefetch');
     expect(req['parent']).toBe(PARENT);
     expect(req['maxDepth']).toBe(1);
-    expect(req['toolFilter']).toEqual({ deny: ['bash', 'edit', 'write'] });
+    expect(req['toolFilter']).toBeUndefined();
     expect((req['outputSchema'] as { type: string }).type).toBe('object');
     expect(req['prompt']).toEqual([{ type: 'text', text: '采集事实' }]);
     // 归组用缝生成的子会话 id（run.id）
@@ -64,6 +64,21 @@ describe('buildSpawnPrefetch (官方子代理缝)', () => {
     expect(parsed.repo.localPath).toBe('/ws/repo');
     // dispose 必在 finally
     expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+  it('kanban-* 调用方使用完整采集白名单，主会话不传 toolFilter', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const start = vi.fn(async (_name: string, request: Record<string, unknown>) => {
+      requests.push(request);
+      return { id: 'child', result: Promise.resolve({ stopReason: 'completed', structured: {} }), dispose: async () => undefined };
+    });
+    const ctx = fakeCtx({ subagents: { start } });
+    const spawn = buildSpawnPrefetch(ctx)!;
+
+    await spawn('kanban', '/ws/repo', { session: { header: { agentPreset: 'kanban-p' } } } as never);
+    await spawn('main', '/ws/repo', { session: { header: { agentPreset: 'default' } } } as never);
+
+    expect(requests[0]?.['toolFilter']).toEqual({ allow: ['bash', 'read', 'glob', 'grep', 'web_fetch', 'web_search', 'wiki_read', 'wiki_search', 'skill'] });
+    expect(requests[1]?.['toolFilter']).toBeUndefined();
   });
   it('非 completed 终止（stopReason=error）→ 抛错带诊断，且仍 dispose', async () => {
     const seam = seamStub({ stopReason: 'error', error: 'child failed schema validation' });
@@ -878,7 +893,7 @@ describe('buildSpawnPrdCollect (采集子代理缝)', () => {
     expect(req.prompt[0].text).toContain('huashu-chrome'); // 技能清单注入
     // 白名单契约：toolFilter.allow 钉死采集面（缺省/清空会静默放开全工具面，必须逐项断言）；
     // skill 必须在列——枚举进 prompt 的采集技能（如 huashu-chrome）需经 skill 工具加载正文才可用
-    expect(req.toolFilter).toEqual({ allow: ['web_fetch', 'read', 'glob', 'grep', 'skill'] });
+    expect(req.toolFilter).toEqual({ allow: ['web_fetch', 'skill'] });
   });
   it('buildSpawnPrdCollect: 无 parent → fail-fast', async () => {
     const start = vi.fn();
