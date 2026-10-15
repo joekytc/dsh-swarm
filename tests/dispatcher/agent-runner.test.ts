@@ -1534,3 +1534,14 @@ it('P resume repeats the v1 checklist output requirement without replaying the p
     expect(text).toContain('pt_decision');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+it('D resume repeats branch in both next-step and checklist completion requirements', async () => {
+  const { svc, dir, t } = await setupChecklistChain('d', 'execute');
+  try {
+    const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
+    const requirements = [...text.matchAll(/complete metadata: ([^\n]+)/g)].map(match => match[1]);
+    expect(requirements).toHaveLength(2);
+    for (const requirement of requirements) expect(requirement.split(',')).toContain('branch');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

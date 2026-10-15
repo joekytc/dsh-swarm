@@ -49,7 +49,7 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
 
 function completeKeys(task: Task): string {
   if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
-  if (task.assignee === 'd') return 'changed_files,commit_hash|push,tdd(test_files,test_first|skipped.reason)';
+  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,tdd(test_files,test_first|skipped.reason)';
   if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=vitest),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason))';
   if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
   return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';

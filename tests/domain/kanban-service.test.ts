@@ -1232,3 +1232,27 @@ describe('focused rework body', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
+
+
+it('keeps embedded fenced examples and trailing review advice across repeated repairs', async () => {
+  const { svc, dir } = await fresh();
+  try {
+    const chain = await svc.createChain({ title: 'repair advice', ownerSessionId: 's' }, 'human');
+    const advice = '## 评审遗留建议\nKeep this advice verbatim.\n```ts\nconst example = true;\n## Heading inside example\n```\nTrailing advice must survive.\n~~~text\nMore fenced advice.\n~~~\nFinal advice sentence.';
+    let source = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: advice + '\n## Unrelated source section\nDo not carry this section.' }, 'v');
+    for (let round = 0; round < 3; round++) {
+      await svc.claimTask(source.id, 'system');
+      await svc.completeTask(source.id, { summary: 'baseline', metadata: { changed_files: ['src/a.ts'], commit_hash: 'abcd', branch: 'feat/advice', tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: source.id });
+      const repair = await svc.createReworkTask({ sourceTaskId: source.id, reviewTaskId: 'dt-' + round, reason: 'repair' }, 'system');
+      expect(repair.body).toContain(advice);
+      expect(repair.body).not.toContain('Do not carry this section.');
+      expect(repair.body.split('## 评审遗留建议')).toHaveLength(2);
+      const wrapper = repair.body.match(/\n(`{4,})markdown\n/);
+      expect(wrapper).not.toBeNull();
+      const outerText = repair.body.replace(new RegExp(wrapper![1] + 'markdown\\n[\\s\\S]*?\\n' + wrapper![1]), '');
+      expect(outerText.match(/^## /gm)).toHaveLength(4);
+      expect(repair.body).toContain('不得加载与本轮修复无关的 skill/KB');
+      source = repair;
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
