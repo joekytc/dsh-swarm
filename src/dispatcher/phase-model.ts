@@ -28,7 +28,7 @@ export const R20_PHASE_EXPECT: Record<VPhase, { assignee: Role; mode: TaskMode }
   summary: null,
 };
 
-const DT_CHECKLIST_REFS_REQUIREMENT = 'review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮仅针对本轮未解决 issues 的 refs 证明勾选转移。';
+const DT_CHECKLIST_REFS_REQUIREMENT = 'review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮保留已勾选项 [x]，以本轮未解决 issues 的 refs 关联 D 修复提交；复审对同组 refs 逐项给 resolved=true，禁止伪造勾选翻转。';
 
 /** 每阶段建卡的 body 生成指令（角色定位确定性模板，消除 V 自由发挥导致的角色漂移）。
  *  P=计划者（绝不执行）、D=唯一执行者（TARGET_REPO 必须取自规格卡 file-prefetch 附件 ref，禁止回退/猜测）、

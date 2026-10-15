@@ -27,7 +27,8 @@ export interface GitRun { (args: string[], cwd: string): string }
 
 /** 真实 Git 执行器：不经 shell，所有命令最多运行 60 秒。 */
 export function realGitRun(args: string[], cwd: string): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 }).trim();
+  const output = execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
+  return args.includes('-z') ? output : output.trim();
 }
 
 /** 日志与用户评论不保留 URL userinfo、token、密码或授权头。 */
@@ -158,7 +159,18 @@ function hasMergeDoneForChain(state: BoardState, chainId: string, dTaskId: strin
 }
 
 function statusPaths(status: string): string[] {
-  return status.split('\n').filter(Boolean).map((line) => line.slice(3).split(' -> ').at(-1) ?? '').filter(Boolean);
+  const entries = status.split('\0');
+  const paths: string[] = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!;
+    if (!entry) continue;
+    paths.push(entry.slice(3));
+    if (/[RC]/.test(entry.slice(0, 2))) {
+      const original = entries[++index];
+      if (original) paths.push(original);
+    }
+  }
+  return paths;
 }
 
 function pathOverlaps(a: string, b: string): boolean {
@@ -176,15 +188,17 @@ async function fastForwardMainWorktree(
   try {
     const currentBranch = safeRun(git, ['branch', '--show-current'], input.repoDir);
     if (currentBranch !== input.targetBranch) return;
-    const incoming = safeRun(git, ['diff', '--name-only', 'HEAD', `origin/${input.targetBranch}`], input.repoDir)
-      .split('\n').map((path) => path.trim()).filter(Boolean);
-    const dirty = statusPaths(safeRun(git, ['status', '--porcelain=v1', '--untracked-files=all'], input.repoDir));
+    const targetSha = safeRun(git, ['rev-parse', `origin/${input.targetBranch}`], input.repoDir);
+    const incoming = safeRun(git, ['diff', '--name-only', '-z', 'HEAD', targetSha], input.repoDir)
+      .split('\0').filter(Boolean);
+    const dirty = statusPaths(safeRun(git, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching'], input.repoDir));
     const conflicts = dirty.filter((path) => incoming.some((remotePath) => pathOverlaps(path, remotePath)));
     if (conflicts.length) {
       await kanban.comment(dTask.id, `${FF_CONFLICT_PREFIX} main worktree has local changes on incoming paths: ${conflicts.join(', ')}; files preserved; fast-forward skipped`, 'system');
       return;
     }
-    safeRun(git, ['pull', '--ff-only', 'origin', input.targetBranch], input.repoDir);
+    // Pin the inspected commit and let Git reject ignored files created after the preflight.
+    safeRun(git, ['merge', '--ff-only', '--no-overwrite-ignore', targetSha], input.repoDir);
   } catch (error) {
     await kanban.comment(dTask.id, `${FF_CONFLICT_PREFIX} fast-forward failed: ${redactGitError(error)}; main worktree left unchanged`, 'system');
   }

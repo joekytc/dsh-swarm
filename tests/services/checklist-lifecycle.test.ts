@@ -198,7 +198,7 @@ describe('evaluateChecklistLifecycle', () => {
     expect(verdict).toEqual({ ok: false, reason: 'checklist-tdd-skipped-invalid: tdd.skipped is only allowed when changed_files contains docs/config paths only' });
   });
 
-  it('返工轮只要求本轮未解决 issue refs 的翻转，仍校验完整快照', async () => {
+  it('linked rework preserves checked items and proves a new repair commit for current issue refs', async () => {
     const original = makeTask({ id: 'd-original', assignee: 'd', mode: 'execute', status: 'done' });
     const review = makeTask({ id: 'dt-review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: ['d-original'] });
     const rework = makeTask({ id: 'd-rework', assignee: 'd', mode: 'execute', reworkOfTaskId: 'd-original' }) as Task & { reworkReviewTaskId: string };
@@ -209,22 +209,31 @@ describe('evaluateChecklistLifecycle', () => {
     };
     const state = v1State([original, review, rework]);
     state.events.push(reviewEvent);
-    const onlyIssueFlip = '-- [ ] Add tests <!-- dsh-task:1.2 -->\n+- [x] Add tests <!-- dsh-task:1.2 -->';
+    state.handoffs.set(original.id, { summary: 'original', metadata: { commit_hash: 'deafbeef' }, completedAt: 1 });
+    const repairDiff = 'diff --git a/src/tests.ts b/src/tests.ts\n+const regression = true;';
     const verdict = await evaluateChecklistLifecycle(
       rework,
       { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
       state,
-      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: onlyIssueFlip }),
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: repairDiff }),
     );
     expect(verdict).toEqual({ ok: true });
 
-    const missingIssueFlip = await evaluateChecklistLifecycle(
+    const missingRepairDiff = await evaluateChecklistLifecycle(
       rework,
       { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/tests.ts'] }, completedAt: 2 },
       state,
-      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll.replace('-- [ ] Add tests <!-- dsh-task:1.2 -->\n+- [x] Add tests <!-- dsh-task:1.2 -->', '') }),
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: '' }),
     );
-    expect(missingIssueFlip).toEqual({ ok: false, reason: 'checklist-commit-mismatch: 1.2' });
+    expect(missingRepairDiff).toEqual({ ok: false, reason: 'checklist-rework-commit-mismatch: bound commit has no repair changes outside tasks.md' });
+
+    const reusedSource = await evaluateChecklistLifecycle(
+      rework,
+      { summary: 'rework', metadata: { worktree_dir: WORKTREE, commit_hash: 'deafbeef', changed_files: ['src/tests.ts'] }, completedAt: 2 },
+      state,
+      baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { deafbeef: repairDiff }),
+    );
+    expect(reusedSource).toEqual({ ok: false, reason: 'checklist-rework-commit-invalid: repair must bind a new commit after a completed source D' });
 
     const outOfScopeState = v1State([original, review, rework]);
     outOfScopeState.events.push({
@@ -238,6 +247,21 @@ describe('evaluateChecklistLifecycle', () => {
       baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll }),
     );
     expect(outOfScope).toEqual({ ok: false, reason: 'checklist-rework-refs-out-of-scope: 9.9' });
+  });
+
+  it('DT follow-up cannot pass without resolved evidence for the linked repair refs', async () => {
+    const original = makeTask({ id: 'original', assignee: 'd', mode: 'execute', status: 'done' });
+    const review = makeTask({ id: 'review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: [original.id] });
+    const rework = makeTask({ id: 'repair', assignee: 'd', mode: 'execute', status: 'done', reworkOfTaskId: original.id, reworkReviewTaskId: review.id });
+    const followup = makeTask({ id: 'followup', assignee: 'dt', mode: 'review-impl', parents: [rework.id] });
+    const state = v1State([original, review, rework, followup]);
+    state.events.push({ seq: 1, chainId: 'ch-1', taskId: review.id, kind: 'review/failed', author: 'system', at: 1,
+      payload: { targetTaskId: original.id, evidence: { issues: [{ refs: ['1.2'], resolved: false }] } } });
+    const deps = baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll });
+    const handoff = (issues: unknown[]): Handoff => ({ summary: 'review', metadata: { review_evidence: { verdict: 'pass', issues } }, completedAt: 3 });
+    expect(await evaluateChecklistLifecycle(followup, handoff([]), state, deps)).toEqual({ ok: false, reason: 'checklist-rework-review-unresolved: 1.2' });
+    expect(await evaluateChecklistLifecycle(followup, handoff([{ refs: ['1.2'], resolved: false }]), state, deps)).toEqual({ ok: false, reason: 'checklist-rework-review-unresolved: 1.2' });
+    expect(await evaluateChecklistLifecycle(followup, handoff([{ refs: ['1.2'], resolved: true }]), state, deps)).toEqual({ ok: true });
   });
 
   it('linked v1 rework rejects unresolved review issues without refs even when the snapshot is already checked', async () => {

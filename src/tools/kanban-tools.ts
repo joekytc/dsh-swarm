@@ -1,3 +1,4 @@
+import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { KanbanService } from '../domain/kanban-service.js';
@@ -12,7 +13,7 @@ function guard(action: Parameters<typeof can>[0], caller: ToolCaller, task = nul
 }
 
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
-export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller) {
+export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined) {
   return [
     defineTool({
       name: 'kanban_show',
@@ -208,7 +209,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         if (!reviewTask) throw new Error('unknown review task: ' + args.taskId);
         const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
         if (!target) throw new Error('review target not resolvable for ' + args.taskId);
-        const ev = await service.waiveReview(args.taskId, target.root.id, args.reason, caller.actor);
+        const ev = await waiveReviewAndCancel(service, args.taskId, target.root.id, args.reason, caller.actor, getAgents?.());
         return ev as unknown as JsonValue;
       },
     }),

@@ -13,7 +13,7 @@ import { slimParentMetadata } from './context-dedup.js';
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
  *  handoff 的 metadata.checklist_contract——不落父 metadata 瘦身通道，taskRefs 超长不得截断。
  *  legacy 链只注入兼容提示，不伪造 refs。 */
-function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3'): string {
+function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3', linkedRework = false): string {
   const chain = state.chains.get(chainId);
   if (!chain || chain.checklistContractVersion !== 1) {
     return '## OpenSpec checklist contract\n- 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得伪造 refs，也不得代勾任何 tasks.md。';
@@ -26,10 +26,12 @@ function checklistContractSection(state: BoardState, chainId: string, stage: 'd'
     return '## OpenSpec checklist contract\n- 本链尚无已完成 P 交付，暂无合同可注入（闸按 legacy 兼容处理）。';
   }
   const c = resolved.contract;
-  const duty = stage === 'd'
+  const duty = stage === 'd' && linkedRework
+    ? '- 返工纪律：已勾选项保持 [x]，禁止重置或伪造 checkbox 翻转；按关联评审 issues 的 refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；后续 DT 对同组 refs 给 resolved=true。'
+    : stage === 'd'
     ? '- 纪律：开工先把 change 目录（artifactsPath）整体复制到 feature worktree 同相对路径；逐项实施，该项验证通过后才把对应 checkbox 由 [ ] 勾为 [x]，并与该项实施同一提交落库；禁止改任务语义文本与 dsh-task marker；禁止完成前一次性全勾选。'
     : stage === 'dt'
-      ? '- 纪律：只读核对 worktree 中 tasks.md 勾选态，逐项核对任务/实现/测试一致性；只读不得代勾。'
+      ? '- 纪律：只读核对 worktree 中 tasks.md 勾选态，逐项核对任务/实现/测试一致性；返工复审必须对关联 issue refs 给 resolved=true 才能 pass；只读不得代勾。'
       : '- 纪律：读取 worktree 中 tasks.md 真实勾选态，report.tasks 按 ref/text/done 逐条如实映射（顺序与 tasks.md 一致）；只读不得代勾。';
   return [
     '## OpenSpec checklist contract',
@@ -55,7 +57,25 @@ function completeKeys(task: Task): string {
   return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
 }
 
-function resumeDelta(task: Task, state: BoardState): string {
+function reviewEngineSection(configProvider: ConfigProvider): string {
+  const re = configProvider.getEffective().reviewEngine as
+    | { mode?: 'delegate' | 'managed'; managed?: { provider?: string; model?: string } }
+    | undefined;
+  const mode = re?.mode ?? 'delegate';
+  const provider = re?.managed?.provider ?? '';
+  const model = re?.managed?.model ?? '';
+  return [
+    '## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）',
+    `- reviewEngine.mode = ${mode}${provider && model ? `（managed: provider=${provider} model=${model}）` : ''}`,
+    mode === 'managed'
+      ? "- 托管：调 ocr_review{sub:'managed', from:<TARGET_BRANCH>, to:<branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）"
+      : "- 委托：ocr_review{sub:'preview'} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审",
+    '- 测试验收范围：运行 `npx vitest run <tdd.test_files>`；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
+    '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
+  ].join('\n');
+}
+
+function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvider): string {
   const lastClaim = state.events.filter(e => e.taskId === task.id && e.kind === 'task/claimed').at(-1)?.seq ?? 0;
   const decisions = state.events.filter(e => e.taskId === task.id && e.seq > lastClaim
     && (e.kind === 'task/unblocked' || (e.kind === 'task/commented' && (e.author === 'human' || e.author === 'system'))));
@@ -80,6 +100,7 @@ function resumeDelta(task: Task, state: BoardState): string {
     '## Progress', ...progress,
     '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(task)}`,
   ];
+  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider));
   const lastFailure = state.events.filter(e => e.taskId === task.id && (e.kind === 'task/failed' || e.kind === 'task/blocked')).at(-1);
   if (lastFailure) parts.push('last failure: ' + String(lastFailure.payload['reason'] ?? ''));
   const stage = checklistStageOf(task, state);
@@ -88,7 +109,7 @@ function resumeDelta(task: Task, state: BoardState): string {
     let copy = resolved.kind === 'v1'
       ? ['## OpenSpec checklist contract', `artifactsPath=${resolved.contract.artifactsPath}`, `tasksPath=${resolved.contract.tasksPath}`,
         `taskRefs=${resolved.contract.taskRefs.join(',')}`, `complete metadata: ${completeKeys(task)}`,
-        stage === 'd' ? '逐项验证后勾选并同提交；保留任务文本与 marker；复制 change 到 feature worktree。' : '只读核对，不得代勾；W3 report.tasks 按 ref/text/done 原序如实映射。'].join('\n')
+        stage === 'd' ? task.reworkReviewTaskId ? '返工保留已勾 [x]，禁止伪造翻转；本轮 issue refs 关联新的修复 commit_hash，DT 对同 refs 给 resolved=true。' : '逐项验证后勾选并同提交；保留任务文本与 marker；复制 change 到 feature worktree。' : '只读核对，不得代勾；W3 report.tasks 按 ref/text/done 原序如实映射。'].join('\n')
       : checklistContractSection(state, task.chainId, stage);
     const bytes = Buffer.byteLength(copy, 'utf8');
     if (bytes > 1000) copy += `\n[contract-copy-overflow] bytes=${bytes} limit=1000; all refs preserved`;
@@ -105,7 +126,7 @@ export function buildContext(
   state: Awaited<ReturnType<KanbanService['snapshot']>>,
   resume: boolean,
 ): string {
-  if (resume) return resumeDelta(task, state);
+  if (resume) return resumeDelta(task, state, configProvider);
   const parts: string[] = [`# Task ${task.id}: ${task.title}`, `assignee=${task.assignee} mode=${task.mode}`];
   if ((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd') {
     const environment = task.parents.flatMap(id => {
@@ -125,26 +146,7 @@ export function buildContext(
   }
   if (task.body) parts.push(`## Body
 ${task.body}`);
-  // 评审引擎（配置事实）：reviewEngine.mode 决定 ocr_review 走托管还是委托。此前全链无注入点，
-  // 模型只能猜——真实事故（2026-09-23）：面板配 managed 且已 wire，DT 仍按委托跑，并引用旧链
-  // 交接里「托管未配置→回落委托」的过期叙述当现状。本节热读配置，是运行时唯一权威来源。
-  if (task.assignee === 'dt') {
-    const re = configProvider.getEffective().reviewEngine as
-      | { mode?: 'delegate' | 'managed'; managed?: { provider?: string; model?: string } }
-      | undefined;
-    const mode = re?.mode ?? 'delegate';
-    const provider = re?.managed?.provider ?? '';
-    const model = re?.managed?.model ?? '';
-    parts.push(
-      '## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）',
-      `- reviewEngine.mode = ${mode}${provider && model ? `（managed: provider=${provider} model=${model}）` : ''}`,
-      mode === 'managed'
-        ? "- 托管：调 ocr_review{sub:'managed', from:<TARGET_BRANCH>, to:<branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）"
-        : "- 委托：ocr_review{sub:'preview'} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审",
-      '- 测试验收范围：运行 `npx vitest run <tdd.test_files>`；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
-      '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
-    );
-  }
+  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider));
   // W local KB 模式：注入本地库根 + llm-wiki 用法 + 排序原则 + 交付约定（remote 模式不注入）。
   // 库内复制/移动补句：DIRECT cp/mv/mkdir 工具永远匹配不到 KB 目标（无 path/file_path
   // 实参）会被护栏拒绝——必须显式指引 W 用 write 工具做库内复制/移动。
@@ -200,7 +202,7 @@ ${task.body}`);
   // OpenSpec checklist contract：仅 D/DT/W3 注入（W2/P/PT 不适用）；v1 合同直接取自同链最新
   // 已完成 P handoff，不走 slimParentMetadata 数组截断通道。
   const checklistStage = checklistStageOf(task, state);
-  if (checklistStage) parts.push(checklistContractSection(state, task.chainId, checklistStage));
+  if (checklistStage) parts.push(checklistContractSection(state, task.chainId, checklistStage, Boolean(task.reworkReviewTaskId)));
   // 阻塞 resume 场景：注入最近阻塞原因 + 阻塞后评论（[blocked-review]/主 agent 方向）
   const blocks = state.events.filter((e) => e.taskId === task.id && e.kind === 'task/blocked');
   const lastBlock = blocks.at(-1);

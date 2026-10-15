@@ -1545,3 +1545,26 @@ it('D resume repeats branch in both next-step and checklist completion requireme
     for (const requirement of requirements) expect(requirement.split(',')).toContain('branch');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it('DT resume refreshes current review-engine procedure and scoped test discipline', async () => {
+  const { svc, dir, t: task } = await setupChecklistChain('dt', 'review-impl');
+  try {
+    task.body = 'FULL_BODY_MUST_NOT_REPLAY';
+    const config = { reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } } };
+    const provider = stubConfigProvider(config);
+    expect(buildContext(provider, task, await svc.snapshot(), false)).toContain('reviewEngine.mode = delegate');
+    config.reviewEngine = { mode: 'managed', managed: { provider: 'current-provider', model: 'current-model' } };
+    const managed = buildContext(provider, task, await svc.snapshot(), true);
+    expect(managed).toContain('reviewEngine.mode = managed');
+    expect(managed).toContain('provider=current-provider model=current-model');
+    expect(managed).toContain("ocr_review{sub:'managed'");
+    expect(managed).toContain('status !==');
+    expect(managed).toContain('npx vitest run <tdd.test_files>');
+    expect(managed).toContain('全量结果仅留痕不阻断');
+    expect(managed).not.toContain('FULL_BODY_MUST_NOT_REPLAY');
+    config.reviewEngine.mode = 'delegate';
+    const delegated = buildContext(provider, task, await svc.snapshot(), true);
+    expect(delegated).toContain("ocr_review{sub:'preview'}");
+    expect(delegated).toContain("ocr_review{sub:'rule'}");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

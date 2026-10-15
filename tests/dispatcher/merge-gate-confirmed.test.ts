@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -256,6 +256,15 @@ describe('runMergeGate confirmed temporary-worktree merge', () => {
     } finally { await dispose(f); }
   }, 20_000);
 
+  it('keeps the leading status column in NUL-delimited Git output', async () => {
+    const f = await fixture({ targetCheckedOut: true });
+    try {
+      writeFileSync(join(f.repoDir, 'base.txt'), 'user edit\n');
+      const status = realGitRun(['status', '--porcelain=v1', '-z', '--untracked-files=all'], f.repoDir);
+      expect(status).toBe(' M base.txt\0');
+    } finally { await dispose(f); }
+  }, 20_000);
+
   it('leaves the main worktree untouched when untracked or modified paths conflict with fetched commits', async () => {
     const f = await fixture({ targetCheckedOut: true, conflict: true });
     try {
@@ -281,6 +290,26 @@ describe('runMergeGate confirmed temporary-worktree merge', () => {
       expect(readFileSync(join(f.repoDir, 'feature.txt'), 'utf8')).toBe('local untracked content\n');
       expect(comments.some((body) => body.startsWith('[ff-conflict]'))).toBe(true);
       expect(state.chains.get(f.dTask.chainId)?.status).toBe('completed');
+    } finally { await dispose(f); }
+  }, 20_000);
+
+  it.each(['feature.txt', 'cache/secret.txt', 'odd \"name\".txt'])('preserves ignored incoming collisions: %s', async (path) => {
+    const f = await fixture({ targetCheckedOut: true });
+    try {
+      mkdirSync(join(f.repoDir, 'cache'), { recursive: true });
+      mkdirSync(join(f.featureWorktree, 'cache'), { recursive: true });
+      writeFileSync(join(f.featureWorktree, path), 'incoming tracked content\n');
+      realGitRun(['add', '-f', '--', path], f.featureWorktree);
+      realGitRun(['commit', '--allow-empty', '-m', 'track ignored collision'], f.featureWorktree);
+      writeFileSync(join(f.repoDir, '.git', 'info', 'exclude'), '*\n');
+      writeFileSync(join(f.repoDir, path), 'ignored user content\n');
+      const before = realGitRun(['rev-parse', 'HEAD'], f.repoDir);
+      expect(realGitRun(['status', '--porcelain=v1', '--untracked-files=all'], f.repoDir)).toBe('');
+      expect(await runMergeGate(f.kanban, f.state, f.dTask, f.input)).toBe('merged');
+      expect(readFileSync(join(f.repoDir, path), 'utf8')).toBe('ignored user content\n');
+      expect(realGitRun(['rev-parse', 'HEAD'], f.repoDir)).toBe(before);
+      expect((await f.kanban.snapshot()).events.some(e => e.kind === 'task/commented'
+        && String(e.payload.body).startsWith('[ff-conflict]'))).toBe(true);
     } finally { await dispose(f); }
   }, 20_000);
 

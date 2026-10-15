@@ -1,3 +1,5 @@
+import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
+import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync } from 'node:child_process';
@@ -171,6 +173,60 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
         await expect(missing.provider.service.completeTask(missing.dTaskId, dHandoff(missing, hash), 'd', { boundTaskId: missing.dTaskId }))
           .rejects.toThrow(/checklist tasks file unreadable/);
       } finally { rmSync(missing.root, { recursive: true, force: true }); }
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('links a code-only rework commit to failed issue refs and the resolved DT follow-up without flipping checked tasks', async () => {
+    const env = setup();
+    try {
+      await buildCards(env);
+      const svc = env.provider.service;
+      writeTasks(env.wt, TASKS_DONE);
+      writeFileSync(join(env.wt, 'model.ts'), 'export const value = 1;\n');
+      git(env.wt, 'add', '-A');
+      git(env.wt, 'commit', '-m', 'implement and complete original checklist');
+      const originalHash = git(env.wt, 'rev-parse', 'HEAD').trim();
+      const original = dHandoff(env, originalHash);
+      original.metadata.changed_files = [TASKS_REL, 'model.ts'];
+      original.metadata.tdd = { test_files: ['model.test.ts'], test_first: true };
+      await svc.completeTask(env.dTaskId, original, 'd', { boundTaskId: env.dTaskId });
+      const dt = await svc.createTask({ chainId: env.chainId, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [env.dTaskId] }, 'v');
+      const issue = { severity: 'high' as const, title: 'Wrong value', detail: 'Expected 2', refs: ['1.1'], resolved: false };
+      const reviewEvidence = (resolved: boolean) => ({
+        verdict: resolved ? 'pass' : 'fail', issues: [{ ...issue, resolved }],
+        test: { exit: 0, runner: 'vitest' }, build: { exit: 0 }, lint: { exit: 0 }, diff: { files: ['model.ts'] },
+        git: { branch: 'feat' }, openCodeReview: { conclusion: resolved ? 'pass' : 'fail' },
+        tdd: { test_files: ['model.test.ts'], test_first: true },
+      });
+      await svc.claimTask(dt.id, 'system');
+      await svc.completeTask(dt.id, { summary: 'needs fix', metadata: { review_evidence: reviewEvidence(false) }, completedAt: Date.now() }, 'dt', { boundTaskId: dt.id });
+      const deps = { kanban: svc, configProvider: { getEffective: () => ({}) } as never };
+      const orch = { phase: 'dt' } as ChainOrchestration;
+      expect(await handleReviewCompletion(deps, env.chainId, orch, dt, await svc.snapshot())).toBe('rework');
+      const cycleState = await svc.snapshot();
+      const rework = [...cycleState.tasks.values()].find(t => t.reworkReviewTaskId === dt.id)!;
+      const followup = [...cycleState.tasks.values()].find(t => t.parents.includes(rework.id) && t.assignee === 'dt')!;
+      expect(cycleState.events.find(e => e.kind === 'review/failed' && e.taskId === dt.id)?.payload.evidence).toMatchObject({ issues: [{ refs: ['1.1'], resolved: false }] });
+      await svc.claimTask(rework.id, 'system');
+      writeFileSync(join(env.wt, 'model.ts'), 'export const value = 2;\n');
+      git(env.wt, 'add', 'model.ts');
+      git(env.wt, 'commit', '-m', 'fix reviewed value without checklist reset');
+      const fixHash = git(env.wt, 'rev-parse', 'HEAD').trim();
+      expect(git(env.wt, 'show', '--format=', '--name-only', fixHash).trim()).toBe('model.ts');
+      expect(git(env.wt, 'show', '--format=', fixHash, '--', TASKS_REL)).toBe('');
+      const fix = dHandoff(env, fixHash);
+      fix.metadata.changed_files = ['model.ts'];
+      fix.metadata.tdd = { test_files: ['model.test.ts'], test_first: true };
+      expect((await svc.completeTask(rework.id, fix, 'd', { boundTaskId: rework.id })).status).toBe('done');
+      await svc.claimTask(followup.id, 'system');
+      await svc.completeTask(followup.id, { summary: 'fixed', metadata: { review_evidence: reviewEvidence(true) }, completedAt: Date.now() }, 'dt', { boundTaskId: followup.id });
+      expect(await handleReviewCompletion(deps, env.chainId, orch, followup, await svc.snapshot())).toBe('advanced');
+      const final = await svc.snapshot();
+      expect(final.tasks.get(env.dTaskId)?.reviewStatus).toBe('passed');
+      expect(final.handoffs.get(rework.id)?.metadata.commit_hash).toBe(fixHash);
+      expect(final.events.find(e => e.kind === 'review/passed' && e.taskId === followup.id)?.payload).toMatchObject({ targetTaskId: env.dTaskId, evidence: { issues: [{ refs: ['1.1'], resolved: true }] } });
+      expect(readFileSync(join(env.wt, TASKS_REL), 'utf8')).toBe(TASKS_DONE);
+      expect(readFileSync(join(env.repo, TASKS_REL), 'utf8')).toBe(TASKS_PENDING);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 

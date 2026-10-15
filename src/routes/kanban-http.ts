@@ -1,3 +1,4 @@
+import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import type { Context } from '@deepseek-ai/cordis';
 import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -293,18 +294,12 @@ export function registerKanbanHttp(
               if (!reviewTask) { json(res, 404, { error: 'unknown task: ' + t }); return; }
               const target = resolveReviewTarget(state, reviewTask, reviewTask.chainId);
               if (!target) { json(res, 409, { error: 'review target not resolvable for ' + t }); return; }
-              let waivedPayload: Record<string, unknown>;
               try {
-                waivedPayload = (await provider.service.waiveReview(t, target.root.id, reason, 'human')).payload;
+                await waiveReviewAndCancel(provider.service, t, target.root.id, reason, 'human', ctx.get('agents') as WaiverAgents | undefined);
               } catch (err) {
                 json(res, 409, { error: String(err instanceof Error ? err.message : err) });
                 return;
               }
-              const reworkTaskId = waivedPayload['reworkTaskId'];
-              const followupReviewTaskId = waivedPayload['followupReviewTaskId'];
-              const agents = ctx.get('agents') as { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined } | undefined;
-              if (typeof reworkTaskId === 'string') await agents?.get('kbn-' + reworkTaskId)?.cancel('waived-rework-closed');
-              if (typeof followupReviewTaskId === 'string') await agents?.get('kbn-' + followupReviewTaskId)?.cancel('waived-rework-closed');
               break;
             }
             case 'retry': {

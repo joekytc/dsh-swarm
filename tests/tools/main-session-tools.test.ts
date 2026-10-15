@@ -911,3 +911,67 @@ describe('buildSpawnPrdCollect (采集子代理缝)', () => {
     expect(start).not.toHaveBeenCalled();
   });
 });
+
+describe('main-session waiver cancellation', () => {
+  it('main-session waiver cancels only its archived rework and follow-up agents after service success', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-cancel-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+
+      const pendingReview = await svc.createTask({ chainId: chain.id, title: 'pending review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const unrelatedRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pendingReview.id, reason: 'unrelated' }, 'system');
+      const cancelled: string[] = [];
+      const agentTasks = new Map([unrelatedRework].map((task) => [
+        'kbn-' + task.id,
+        { cancel: async (reason: string) => {
+          const state = await svc.snapshot();
+          expect(state.tasks.get(task.id)?.status).toBe('archived');
+          expect(reason).toBe('waived-rework-closed');
+          cancelled.push(task.id);
+        } },
+      ]));
+      const agents = { get: (id: string) => agentTasks.get(id) };
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = { get(key: string) {
+        if (key === 'tools') return { register(tool: unknown) { registry.push(tool as never); return () => {}; } };
+        if (key === 'kanban') return { service: svc };
+        if (key === 'agents') return agents;
+        return undefined;
+      } } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const tool = registry.find(t => t.name === 'kanban_waive_review')!;
+
+      await expect(tool.execute({ taskId: pendingReview.id, reason: 'not failed yet' })).rejects.toThrow();
+      expect(cancelled).toEqual([]);
+
+      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
+      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
+      const cycle = await svc.createReworkCycle({
+        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
+        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      for (const task of [cycle!.rework, cycle!.review]) {
+        agentTasks.set('kbn-' + task.id, { cancel: async (reason: string) => {
+          const state = await svc.snapshot();
+          expect(state.tasks.get(task.id)?.status).toBe('archived');
+          expect(reason).toBe('waived-rework-closed');
+          cancelled.push(task.id);
+        } });
+      }
+
+      await svc.claimTask(cycle!.rework.id, 'system');
+      await tool.execute({ taskId: review.id, reason: 'accept original plan' }, { agent: { session: { header: { agentPreset: 'swarm' } } } });
+      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
+      expect((await svc.snapshot()).tasks.get(unrelatedRework.id)?.status).toBe('todo');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+});

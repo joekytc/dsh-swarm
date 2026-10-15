@@ -5,7 +5,7 @@ export interface ChecklistLifecycleDeps {
     resolveExecutionDir(task: Task, handoff: Handoff, state: BoardState): Promise<string | null> | string | null;
     /** 读文本文件；不可读返回 null（缺文件/越界/符号链接等由实现层保证 fail-closed）。 */
     readText(absPath: string): Promise<string | null> | string | null;
-    /** 读绑定提交中某文件的 diff（git show <hash> -- <path>）；不可得返回 null。 */
+    /** Read a file diff in the bound commit; null means the commit cannot be verified. */
     readCommitDiff(commitHash: string, relativeTasksPath: string, cwd: string): Promise<string | null> | string | null;
 }
 type LifecycleStage = 'd' | 'dt' | 'w3';

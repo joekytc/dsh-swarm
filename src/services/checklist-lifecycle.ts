@@ -18,7 +18,7 @@ export interface ChecklistLifecycleDeps {
   resolveExecutionDir(task: Task, handoff: Handoff, state: BoardState): Promise<string | null> | string | null;
   /** 读文本文件；不可读返回 null（缺文件/越界/符号链接等由实现层保证 fail-closed）。 */
   readText(absPath: string): Promise<string | null> | string | null;
-  /** 读绑定提交中某文件的 diff（git show <hash> -- <path>）；不可得返回 null。 */
+  /** Read a file diff in the bound commit; null means the commit cannot be verified. */
   readCommitDiff(commitHash: string, relativeTasksPath: string, cwd: string): Promise<string | null> | string | null;
 }
 
@@ -146,7 +146,8 @@ export async function evaluateChecklistLifecycle(
     return fail('checklist-tdd-skipped-invalid: tdd.skipped is only allowed when changed_files contains docs/config paths only');
   }
   if (stage === 'd') {
-    let refsToProve = contract.taskRefs;
+    const refsToProve = contract.taskRefs;
+    let linkedRework = false;
     if (task.reworkOfTaskId) {
       // Legacy rework cards without a stored review link keep the stricter all-ref proof.
       if (task.reworkReviewTaskId) {
@@ -154,7 +155,8 @@ export async function evaluateChecklistLifecycle(
         if (refs === null) return fail('checklist-rework-review-invalid: cannot resolve issues for ' + task.reworkReviewTaskId);
         const outOfScope = refs.filter((ref) => !contract.taskRefs.includes(ref));
         if (outOfScope.length > 0) return fail('checklist-rework-refs-out-of-scope: ' + outOfScope.join(', '));
-        refsToProve = refs;
+        if (refs.length === 0) return fail('checklist-rework-review-invalid: no unresolved issue refs');
+        linkedRework = true;
       }
     } else if (!pureDocumentDeclaration) {
       const files = changedFiles!;
@@ -163,15 +165,43 @@ export async function evaluateChecklistLifecycle(
         return fail('checklist-commit-pair-mismatch: implementation and tasks.md must share the bound commit');
       }
     }
-    // D 阶段额外证明：绑定提交 diff 必须含本轮 [ ]→[x] 变更（最终文件已勾选但提交未含变更 = 谎报）。
+    // Initial D deliveries prove checkbox transitions; linked repairs prove their own changed-file commit.
     const commitHash = (handoff.metadata ?? {})['commit_hash'];
     if (typeof commitHash !== 'string' || !/^[0-9a-fA-F]{4,40}$/.test(commitHash.trim())) {
-      return fail('checklist commit_hash missing or invalid — cannot prove checkbox transitions');
+      return fail('checklist commit_hash missing or invalid — cannot verify bound commit');
+    }
+    if (linkedRework) {
+      const source = state.tasks.get(task.reworkOfTaskId!);
+      const sourceHash = state.handoffs.get(task.reworkOfTaskId!)?.metadata['commit_hash'];
+      if (source?.status !== 'done' || typeof sourceHash !== 'string'
+        || !/^[0-9a-fA-F]{4,40}$/.test(sourceHash.trim())
+        || sourceHash.trim().startsWith(commitHash.trim()) || commitHash.trim().startsWith(sourceHash.trim())) {
+        return fail('checklist-rework-commit-invalid: repair must bind a new commit after a completed source D');
+      }
+      let hasRepair = false;
+      for (const file of changedFiles!.filter(file => file !== rel.replaceAll('\\', '/'))) {
+        const repairDiff = await deps.readCommitDiff(commitHash.trim(), file, execDir);
+        if (repairDiff === null) return fail('checklist commit diff unreadable: ' + commitHash.trim());
+        if (repairDiff.trim()) hasRepair = true;
+      }
+      if (!hasRepair) return fail('checklist-rework-commit-mismatch: bound commit has no repair changes outside tasks.md');
+      return ok;
     }
     const diff = await deps.readCommitDiff(commitHash.trim(), rel, execDir);
     if (diff === null) return fail('checklist commit diff unreadable: ' + commitHash.trim());
     const unproven = refsToProve.filter((ref) => !commitDiffProvesTransition(diff, ref));
     if (unproven.length > 0) return fail('checklist-commit-mismatch: ' + unproven.join(', '));
+  }
+  if (stage === 'dt') {
+    const target = state.tasks.get(task.reworkOfTaskId ?? task.parents[0] ?? '');
+    const evidence = handoff.metadata['review_evidence'] as { verdict?: string; issues?: ReviewIssue[] } | undefined;
+    if (target?.reworkReviewTaskId && evidence?.verdict === 'pass') {
+      const refs = reworkIssueRefs(target, state);
+      if (refs === null || refs.length === 0) return fail('checklist-rework-review-invalid: cannot resolve repair issue refs');
+      const unresolved = refs.filter(ref => !evidence.issues?.some(issue => issue.resolved === true && issue.refs?.includes(ref))
+        || evidence.issues?.some(issue => issue.resolved !== true && issue.refs?.includes(ref)));
+      if (unresolved.length) return fail('checklist-rework-review-unresolved: ' + unresolved.join(', '));
+    }
   }
   if (stage === 'w3') {
     // W3 交接 report.tasks 必须与真实文件逐条一致（ref/text/order/done），防代勾与漂移
