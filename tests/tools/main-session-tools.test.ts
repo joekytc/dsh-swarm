@@ -191,7 +191,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
         checklist: validChecklist, checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, {}) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
       expect(res.kind).toBe('openspec');
       expect(res.reason).not.toBe('workspace-mismatch');
       // workspaceDir=null 不触发闸2；exec 无 headerCwd → 恢复补捕解析 null → 走 workspace-unknown fail-fast
@@ -272,7 +272,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
         checklistSource: 'kb', requirementName: '优化登录',
       });
       const before = (await svc.snapshot()).chains.size;
-      const res = await route.execute({ message: '/openspec: 确认' }, {}) as { kind: string; approved?: boolean; reason?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string };
       expect(res.kind).toBe('openspec');
       expect(res.reason).toBe('workspace-unknown');
       expect(res.approved).toBe(false);
@@ -307,7 +307,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
       registerMainSessionTools(recoveryCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.delete('session_main');
-      const res = await route.execute({ message: '/openspec: 确认' }, {}) as { kind: string; reason?: string; recovery?: string; guidance?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; reason?: string; recovery?: string; guidance?: string };
       expect(res.reason).toBe('no-checklist');
       expect(res.recovery).toBe('kb');
       expect(res.guidance).toContain('恢复步骤');
@@ -397,7 +397,7 @@ describe('kanban_route /sms 手动投递', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, im), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/sms' }, {}) as { kind: string; chainId?: string; botId?: string; targetId?: string; guidance?: string; error?: string };
+      const res = await route.execute({ message: '/sms' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; chainId?: string; botId?: string; targetId?: string; guidance?: string; error?: string };
       expect(res.kind).toBe('send');
       expect(res.error).toBeUndefined();
       expect(res.chainId).toBe(chainId);
@@ -421,7 +421,7 @@ describe('kanban_route /sms 手动投递', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, im), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/sms blocked' }, {}) as { kind: string; chainId?: string; guidance?: string; error?: string };
+      const res = await route.execute({ message: '/sms blocked' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; chainId?: string; guidance?: string; error?: string };
       expect(res.kind).toBe('send');
       expect(res.chainId).toBe(chain.id);
       expect(res.guidance).toContain('阻塞通知已投递');
@@ -436,7 +436,7 @@ describe('kanban_route /sms 手动投递', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, undefined), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/sms' }, {}) as { kind: string; error?: string; guidance?: string };
+      const res = await route.execute({ message: '/sms' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; error?: string; guidance?: string };
       expect(res.kind).toBe('send');
       expect(res.error).toContain('dsh-im-not-installed');
       expect(res.guidance).toContain('安装并启用 @xmanrui/dsh-im');
@@ -798,7 +798,7 @@ describe('kanban_route send 自由投递三岔', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, undefined), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/sms 总结一下当前进度' }, {}) as { kind: string; mode?: string; dm?: boolean; guidance?: string };
+      const res = await route.execute({ message: '/sms 总结一下当前进度' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; mode?: string; dm?: boolean; guidance?: string };
       expect(res.kind).toBe('send');
       expect(res.mode).toBe('free');
       expect(res.dm).toBe(false);
@@ -819,12 +819,12 @@ describe('kanban_route send 自由投递三岔', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, im), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const free = await route.execute({ message: '/sms 发私聊 -s' }, {}) as { kind: string; mode?: string; dm?: boolean; guidance?: string };
+      const free = await route.execute({ message: '/sms 发私聊 -s' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; mode?: string; dm?: boolean; guidance?: string };
       expect(free.mode).toBe('free');
       expect(free.dm).toBe(true);
       expect(free.guidance).toContain('dm: true'); // dm=true 文案：目标已确定，不再教 dm 切换
       expect(free.guidance).not.toContain('改传');
-      const done = await route.execute({ message: `/sms ${chainId}` }, {}) as { kind: string; mode?: string };
+      const done = await route.execute({ message: `/sms ${chainId}` }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; mode?: string };
       expect(done.mode).toBeUndefined(); // 既有完成汇报路径，不带 mode
       expect(im.calls).toHaveLength(1);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -837,7 +837,7 @@ describe('kanban_route send 自由投递三岔', () => {
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(smsCtx(svc, registry, undefined), smsConfigProvider(dir));
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '把当前进度发到群', intent: 'send' }, {}) as { kind: string; mode?: string; dm?: boolean };
+      const res = await route.execute({ message: '把当前进度发到群', intent: 'send' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; mode?: string; dm?: boolean };
       expect(res.kind).toBe('send');
       expect(res.mode).toBe('free');
       expect(res.dm).toBe(false);

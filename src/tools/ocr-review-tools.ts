@@ -1,3 +1,4 @@
+import { resolveCaller, type GetToolCaller } from './tool-caller.js';
 // src/tools/ocr-review-tools.ts
 /** ocr_review 工具：把 ocr CLI 三子命令（preview/rule/managed）封装为 cordis 工具，DT 评审角色工具面注册。
  * 依赖全注入可换 fake（tests），缺省用 ocr-cli 真实现。 */
@@ -29,6 +30,7 @@ export function buildOcrReviewTool(deps: {
   probeFn?: typeof probeOcr;
   managedReadyFn?: typeof managedProviderReady;
   cwd?: () => string;
+  getCaller?: GetToolCaller;
 }): ToolDef {
   const runOcrFn = deps.runOcrFn ?? runOcr;
   const probeFn = deps.probeFn ?? probeOcr;
@@ -56,6 +58,8 @@ export function buildOcrReviewTool(deps: {
       args: { sub: string; repo?: string; from?: string; to?: string; commit?: string; paths?: string[]; background?: string },
       exec?: { agent?: unknown },
     ): Promise<string> {
+      const caller = deps.getCaller?.(exec) ?? (exec === undefined ? { actor: 'dt' } : resolveCaller(exec));
+      if (caller.actor !== 'human' && caller.actor !== 'dt') throw new Error('permission denied: ocr_review');
       const probe = await probeFn();
       if (!probe.installed) return INSTALL_GUIDANCE;
       if (args.sub === 'managed' && !managedReadyFn()) return MANAGED_FALLBACK_TEXT;

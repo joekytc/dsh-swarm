@@ -1,5 +1,6 @@
+import { resolveCaller, type ToolExecContext } from './tool-caller.js';
 import type { Context } from '@deepseek-ai/cordis';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { readdirSync } from 'node:fs';
@@ -236,8 +237,8 @@ type SessionLike = { header?: { cwd?: string; agentPreset?: string } };
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
  *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
 export function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider): void {
-  const registry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
-  if (!registry) return; // 测试裸 Context 无 tools 服务，跳过注册
+  const globalRegistry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
+  if (!globalRegistry) return; // 测试裸 Context 无 tools 服务，跳过注册
   const provider = ctx.get('kanban') as KanbanProvider | undefined;
   if (!provider) return;
   const service = provider.service;
@@ -248,10 +249,20 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const wiki = kbMode === 'local'
     ? new LocalWikiClient(ensureLocalKbRoot())
     : ((ctx.get('wiki') as WikiVaultClient | undefined) ?? new WikiVaultClient(() => configProvider.getEffective().wikiVault));
-  const caller = () => ({ actor: 'human' as const });
+  const caller = (exec?: ToolExecContext) => exec === undefined
+    ? { actor: 'human' as const } // Bare direct-call compatibility for tests.
+    : resolveCaller(exec, undefined, ctx);
+  const mainTools: ToolDefinition[] = [];
+  const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'sms_send']);
+  const registry = {
+    register(tool: ToolDefinition) {
+      if (tool.name.startsWith('planning_') || mainOnly.has(tool.name)) mainTools.push(tool);
+      else globalRegistry.register(tool);
+    },
+  };
 
   // 主会话 kanban 工具子集（无 create/complete/block）。2026-09-15 恢复能力：+ 人工恢复双工具
-  //（kanban_reopen_chain / kanban_waive_review）——主会话 caller 恒为 human（服务层再校验 can()），
+  //（kanban_reopen_chain / kanban_waive_review）——按 exec.agent 身份校验（服务层再校验 can()），
   // 角色 toolsets 名单不动（角色工具面零暴露）。
   const readOnly = new Set(['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_comment', 'kanban_reopen_chain', 'kanban_waive_review']);
   for (const tool of buildKanbanTools(service, caller)) {
@@ -291,6 +302,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     parameters: { message: { type: 'string', required: true }, intent: { type: 'string', description: "swarm preset sessions: 'plan' | 'openspec' | 'learning' | 'send' — model-judged intent; omit for prefix-triggered calls" } },
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
     async execute(args: { message: string; intent?: string }, exec?: { agent?: { session?: SessionLike } }) {
+      if (caller(exec).actor !== 'human') throw new Error('permission denied: kanban_route');
       // intent 路径（蜂群模式）：handler 内部会重 parsePrefix(message)，无前缀 message
       // 会判成 none —— 因此 intent 命中时合成「前缀 + rest」消息再进 handler；handler 零改动、
       // 前缀路径零感知。intent 优先于 message 前缀；非法 intent 回退 parsePrefix（none 兜底）。
@@ -451,7 +463,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
     async execute(args: { text: string; dm?: boolean }, exec?: { agent?: { session?: SessionLike } }) {
       // actor 边界与 planning 工具同构：主会话工具面仅限人工触发，非 human caller 一律拒绝
-      if (caller().actor !== 'human') throw new Error('permission denied: sms_send');
+      if (caller(exec).actor !== 'human') throw new Error('permission denied: sms_send');
       const text = typeof args.text === 'string' ? args.text.trim() : '';
       if (!text) throw new Error('text required（正文必填，按自由投递 guidance 生成）');
       if (text.length > 4000) throw new Error(`text too long: ${text.length} > 4000 chars`);
@@ -477,5 +489,73 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       } as unknown as JsonValue;
     },
   }));
+  registerMainToolScopes(ctx, globalRegistry, mainTools);
   console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec view + read-only kanban)');
+}
+
+/** Register main-only capabilities on agent own scopes, never on preset ancestor scopes. */
+function registerMainToolScopes(
+  ctx: Context,
+  globalRegistry: { register(def: unknown): () => void },
+  definitions: ToolDefinition[],
+): void {
+  // Plain unit-test contexts have no lifecycle. Execute still requires identity when exec exists.
+  if (typeof ctx.on !== 'function') {
+    for (const tool of definitions) globalRegistry.register(tool);
+    return;
+  }
+  const registrations = new Map<object, Array<() => void>>();
+  const liveAgents = new Set<object>();
+  let synchronizing = false;
+  let stopped = false;
+  const clear = (agent: object) => {
+    const disposers = registrations.get(agent);
+    registrations.delete(agent);
+    for (const dispose of disposers?.reverse() ?? []) dispose();
+  };
+  const reconcile = (agent: object) => {
+    let actor: string;
+    try { actor = resolveCaller({ agent }, undefined, ctx).actor; }
+    catch { clear(agent); return; } // Unknown presets have no main-session capabilities.
+    if (actor !== 'human') { clear(agent); return; }
+    if (registrations.has(agent)) return;
+    const agentCtx = (agent as { ctx?: Context }).ctx;
+    const tools = agentCtx && ((agentCtx as unknown as { tools?: { register(def: unknown): () => void } }).tools
+      ?? agentCtx.get?.('tools') as { register(def: unknown): () => void } | undefined);
+    if (!tools?.register) throw new Error('main-session tool scope unavailable: agent.ctx.tools is required');
+    const disposers: Array<() => void> = [];
+    registrations.set(agent, disposers);
+    try {
+      for (const tool of definitions) disposers.push(tools.register(tool));
+    } catch (error) {
+      clear(agent);
+      throw error;
+    }
+  };
+  const synchronize = () => {
+    // Registering/removing definitions emits tools/change synchronously itself.
+    if (stopped || synchronizing) return;
+    synchronizing = true;
+    try { for (const agent of liveAgents) reconcile(agent); }
+    finally { synchronizing = false; }
+  };
+  ctx.on('agent/created', async ({ agent }) => { liveAgents.add(agent); synchronize(); return undefined; });
+  ctx.on('agent/disposed', ({ agent }) => { liveAgents.delete(agent); clear(agent); });
+  // Recompose publishes tools/change before select commits agent-preset/selected.
+  // Read the composed scope again; the immutable creation header can be stale.
+  ctx.on('tools/change', synchronize);
+  // The optional preset registry owns this event, outside our declared peer type surface.
+  (ctx as unknown as { on(event: 'agent-preset/selected', listener: (sessionId: string, preset: string) => void): () => void })
+    .on('agent-preset/selected', synchronize);
+  ctx.effect(() => () => {
+    stopped = true;
+    liveAgents.clear();
+    for (const agent of registrations.keys()) clear(agent);
+  });
+  // Plugin reload can occur while main sessions are already live.
+  const agents = ctx.get('agents') as { list?(): unknown[] } | undefined;
+  for (const agent of agents?.list?.() ?? []) {
+    if (agent && typeof agent === 'object') liveAgents.add(agent);
+  }
+  synchronize();
 }

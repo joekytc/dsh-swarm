@@ -41,7 +41,7 @@ export declare function buildPlanWriteGuard(workspaceRoot: string): (execution: 
     arguments?: unknown;
 }) => string | undefined;
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
- *  所有 kanban 工具从工具工厂选取 + getCaller 闭包（actor=role、boundTaskId=taskId）。
+ *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
 export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     kanban: KanbanService;
@@ -128,7 +128,7 @@ export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (e
 }) => string | undefined;
 /** 独立评审工具全局注册：ocr_review + wiki 三原语（wiki_read/wiki_search/wiki_write）。
  *  独立评审不经 agent-runner 角色组合，角色工具面不存在，故在插件全局 ctx 注册；
- *  caller 固定 actor='dt'（can('wiki-write','dt')=true），wiki_write 的会话级收紧由
+ *  caller 从 exec.agent 解析实际身份，wiki_write 的会话级收紧由
  *  buildStandaloneDtGuard 完成（链上组合会话/swarm 主会话/W preset 会话放行，
  *  main/未知 GUI 拒绝）。
  *  wiki 客户端按 kbMode 构造（与 registerMainSessionTools 同源：remote 优先 ctx.get('wiki')

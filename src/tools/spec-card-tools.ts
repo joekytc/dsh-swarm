@@ -3,7 +3,7 @@ import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { KanbanService } from '../domain/kanban-service.js';
 import { can } from '../domain/permissions.js';
 import type { SpecCardSections } from '../domain/types.js';
-import type { ToolCaller } from './kanban-tools.js';
+import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 
 function guard(action: Parameters<typeof can>[0], caller: ToolCaller) {
   if (!can(action, caller.actor, null)) throw new Error('permission denied: ' + action);
@@ -32,14 +32,15 @@ function validateSections(sections: unknown): string[] {
 }
 
 /** 规格卡工具工厂：主会话（human）专属——编辑/批准仅 human；查看任意角色可读。 */
-export function buildSpecCardTools(service: KanbanService, getCaller: () => ToolCaller) {
+export function buildSpecCardTools(service: KanbanService, getCaller: GetToolCaller) {
   return [
     defineTool({
       name: 'spec_card_view',
       description: 'View a spec card (draft or approved).',
       parameters: { cardId: { type: 'string', required: true, description: 'Spec card id (sc_xxx)' } },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { cardId: string }) {
+      async execute(args: { cardId: string }, exec?: ToolExecContext) {
+        getCaller(exec);
         const state = await service.snapshot();
         const card = state.specCards.get(args.cardId);
         if (!card) throw new Error('unknown spec card: ' + args.cardId);
@@ -56,10 +57,10 @@ export function buildSpecCardTools(service: KanbanService, getCaller: () => Tool
         sections: { type: 'object', required: true, additionalProperties: true, description: 'Six-section spec card body (object with problem/solution/testing/out_of_scope strings + user_stories/impl_decisions string arrays). Pass the object itself — never a JSON-encoded string.' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { cardId: string; sections: JsonValue }) {
+      async execute(args: { cardId: string; sections: JsonValue }, exec?: ToolExecContext) {
         const errs = validateSections(args.sections);
         if (errs.length > 0) throw new Error('invalid spec card sections: ' + errs.join('; '));
-        const caller = getCaller();
+        const caller = getCaller(exec);
         guard('spec-edit', caller);
         const card = await service.editSpecCard(args.cardId, args.sections as unknown as SpecCardSections, caller.actor);
         return card as unknown as JsonValue;
@@ -70,8 +71,8 @@ export function buildSpecCardTools(service: KanbanService, getCaller: () => Tool
       description: 'Approve a spec card and move its chain to executing (human only).',
       parameters: { cardId: { type: 'string', required: true } },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { cardId: string }) {
-        const caller = getCaller();
+      async execute(args: { cardId: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         guard('spec-approve', caller);
         const card = await service.approveSpecCard(args.cardId, caller.actor);
         return card as unknown as JsonValue;

@@ -8,7 +8,7 @@ import { validatePlanningChecklist, formatChecklistBody, routePrdPlatform, slice
 import { validatePrefetchManifest, type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_SOURCE_DOCS_PREFIX, LOCAL_LEARNING_BASE, assertAllowedWikiPagePath, assertLocalKbPagePath } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
-import type { ToolCaller } from './kanban-tools.js';
+import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
 
@@ -22,7 +22,7 @@ export interface PrefetchExecContext {
 export interface PlanningToolDeps {
   service: KanbanService;
   wiki: WikiVaultClient;
-  getCaller(): ToolCaller;
+  getCaller(exec?: ToolExecContext): ToolCaller;
   /** 真实实现：经官方子代理缝（ctx.subagents.start）启动只读预取子代理并返回其文本输出；测试注入 stub。
    *  parentAgent = 发起调用的主 agent（血缘/模型继承源），由 planning_prefetch 的 exec.agent 透传。 */
   spawnPrefetch?(prompt: string, workspaceDir: string, parentAgent?: Agent, signal?: AbortSignal): Promise<string>;
@@ -196,8 +196,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         restoreRef: { type: 'string', description: 'Optional KB page path to overwrite in place (recovery path); omit for new save' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { checklist: unknown; restoreRef?: string }) {
-        const caller = deps.getCaller();
+      async execute(args: { checklist: unknown; restoreRef?: string }, exec?: PrefetchExecContext) {
+        const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_checklist_save');
         const errors = validatePlanningChecklist(args.checklist);
         if (errors.length > 0) throw new Error('invalid planning checklist: ' + errors.join('; '));
@@ -247,7 +247,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { scope: string; repoPath?: string }, exec?: PrefetchExecContext) {
-        const caller = deps.getCaller();
+        const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_prefetch');
         const prompt = [
           '# 只读仓库预取（planning_prefetch）',
@@ -274,7 +274,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { url: string; platform?: string }, exec?: PrefetchExecContext) {
-        const caller = deps.getCaller();
+        const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_prd_collect');
         if (typeof args.url !== 'string' || !args.url.trim()) throw new Error('url required');
         const platform = args.platform?.trim() || routePrdPlatform(args.url) || null;
@@ -356,8 +356,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         chainId: { type: 'string', required: true, description: 'The chain this learning is distilled from; must exist' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { learning: unknown; scope: 'chain' | 'project'; chainId: string }) {
-        const caller = deps.getCaller();
+      async execute(args: { learning: unknown; scope: 'chain' | 'project'; chainId: string }, exec?: PrefetchExecContext) {
+        const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_learning_save');
         const errors = validateLearning(args.learning);
         if (errors.length > 0) throw new Error('invalid learning: ' + errors.join('; '));
@@ -405,8 +405,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         query: { type: 'string', description: 'Full-text query; returns top 5 result paths (mutually exclusive with path)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { path?: string; query?: string }) {
-        const caller = deps.getCaller();
+      async execute(args: { path?: string; query?: string }, exec?: PrefetchExecContext) {
+        const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_memory_recall');
         if (deps.memoryEnabled === false) return { ok: false, reason: 'disabled' } as unknown as JsonValue;
         const hasPath = typeof args.path === 'string' && args.path.trim().length > 0;

@@ -77,6 +77,8 @@ dsh plugin --profile web add .
 
 把主会话的 agent preset 切换为 **蜂群模式（Swarm）**（插件安装后已就绪于 `$DSH_HOME/.agent-presets/swarm`）。
 
+`planning_*`、`kanban_route`、`sms_send` 和人工恢复工具仅在主会话作用域注册，每次执行按实际调用者身份校验。六个看板角色不能调用；未知自定义 preset 也会被拒绝。使用自定义 preset 时，先切换为 `swarm` 再通过 `/plan:` 发起规划。独立 `dt` 预设保留评审能力，任务完成操作仍绑定到角色会话装配时指定的卡。
+
 ### 3. 说需求 → 确认 → 看进度
 
 对话示例：

@@ -1,20 +1,18 @@
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { KanbanService } from '../domain/kanban-service.js';
-import { can, type Actor } from '../domain/permissions.js';
+import { can } from '../domain/permissions.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
 import type { TaskMode, Role } from '../domain/types.js';
-/** 工具执行上下文：由角色 agent scope 注入；主会话=human；调度器=system。
- *  boundTaskId：角色 agent 会话绑定的任务（AgentSessionRef.task_id）。 */
-export interface ToolCaller { actor: Actor; boundTaskId?: string; }
+import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
+export type { ToolCaller } from './tool-caller.js';
 
 function guard(action: Parameters<typeof can>[0], caller: ToolCaller, task = null) {
   if (!can(action, caller.actor, task)) throw new Error('permission denied: ' + action);
 }
 
-/** 工具定义工厂：不直接注册；由 toolsets 按角色 agent-scope 装配，或由主会话注册其专属子集。
- *  getCaller：装配方提供的闭包（捕获 actor/boundTaskId），execute 内取用——不依赖 execute 第二参数（DSH ToolRunContext 真实形状以官方为准）。 */
-export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCaller) {
+/** Tool definitions use the execution caller; task binding stays in the assembly closure. */
+export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller) {
   return [
     defineTool({
       name: 'kanban_show',
@@ -23,8 +21,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         taskId: { type: 'string', required: true, description: 'Task id (t_xxx)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         guard('comment', caller);
         const state = await service.snapshot();
         const task = state.tasks.get(args.taskId);
@@ -41,8 +39,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         chainId: { type: 'string', required: true, description: 'Chain id (ch_xxx)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { chainId: string }) {
-        const caller = getCaller();
+      async execute(args: { chainId: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         guard('comment', caller);
         const state = await service.snapshot();
         const chain = state.chains.get(args.chainId);
@@ -84,8 +82,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         parents: { type: 'array', items: { type: 'string' } },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { chainId: string; title: string; body?: string; assignee: Role; mode: TaskMode; parents?: string[] }) {
-        const caller = getCaller();
+      async execute(args: { chainId: string; title: string; body?: string; assignee: Role; mode: TaskMode; parents?: string[] }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         guard('create-task', caller);
         return (await service.createTask(args, caller.actor)) as unknown as JsonValue;
       },
@@ -102,8 +100,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         metadata: { type: 'object', additionalProperties: true, description: 'Machine-readable handoff: changed_files/verification/kb_url... W3/kb may add report = { requirement, status, branch, tasks: [{ ref, text, done }], acceptance, verification, leftovers?, todos? } (delivery-report fields; tasks mirrors the OpenSpec plan checklist openspec/changes/<id>/tasks.md verbatim, done = checked; ref = the dsh-task marker ref — REQUIRED on checklist-contract v1 chains, optional/legacy-compatible otherwise). Pass the object itself — never a JSON-encoded string.' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; summary: string; metadata?: JsonValue }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string; summary: string; metadata?: JsonValue }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         // 运行时诚实检查（纵深）：schema 已强制 object，此处拦截直调/回归路径——绝不静默强转字符串
         const meta: unknown = args.metadata;
         if (meta !== undefined && (typeof meta !== 'object' || Array.isArray(meta))) {
@@ -121,8 +119,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         reason: { type: 'string', required: true },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; reason: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string; reason: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         const blocked = await service.blockTask(args.taskId, args.reason, caller.actor, { boundTaskId: caller.boundTaskId });
         return blocked as unknown as JsonValue;
       },
@@ -132,8 +130,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
       description: 'Signal liveness during a long task.',
       parameters: { taskId: { type: 'string', required: true } },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         const beat = await service.heartbeat(args.taskId, caller.actor, { boundTaskId: caller.boundTaskId });
         return beat as unknown as JsonValue;
       },
@@ -146,8 +144,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         body: { type: 'string', required: true },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; body: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string; body: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         const ev = await service.comment(args.taskId, args.body, caller.actor);
         return ev as unknown as JsonValue;
       },
@@ -160,8 +158,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         status: { type: 'string' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { assignee?: Role; status?: string }) {
-        const caller = getCaller();
+      async execute(args: { assignee?: Role; status?: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         guard('comment', caller);
         const list = await service.listTasks(args as never);
         return list as unknown as JsonValue;
@@ -172,8 +170,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
       description: 'Unblock a task (human only).',
       parameters: { taskId: { type: 'string', required: true } },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
         const task = await service.unblockTask(args.taskId, caller.actor);
         return task as unknown as JsonValue;
       },
@@ -187,8 +185,9 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         reason: { type: 'string', required: true, description: 'Recovery reason (audited)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { chainId: string; reason: string }) {
-        const caller = getCaller();
+      async execute(args: { chainId: string; reason: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
+        guard('reopen-chain', caller);
         const ev = await service.reopenChain(args.chainId, args.reason, caller.actor);
         return ev as unknown as JsonValue;
       },
@@ -201,8 +200,9 @@ export function buildKanbanTools(service: KanbanService, getCaller: () => ToolCa
         reason: { type: 'string', required: true, description: 'Waive reason (audited)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; reason: string }) {
-        const caller = getCaller();
+      async execute(args: { taskId: string; reason: string }, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
+        guard('waive-review', caller);
         const state = await service.snapshot();
         const reviewTask = state.tasks.get(args.taskId);
         if (!reviewTask) throw new Error('unknown review task: ' + args.taskId);
