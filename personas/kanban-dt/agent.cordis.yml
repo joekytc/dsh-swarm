@@ -101,4 +101,4 @@
   config:
     provider: spawn
     toolName: subagent
-    maxDepth: 3
+    maxDepth: 1

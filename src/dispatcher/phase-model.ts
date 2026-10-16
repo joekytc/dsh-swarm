@@ -58,6 +58,7 @@ export const PHASE_INSTRUCTIONS: Partial<Record<VPhase, string>> = {
     'complete 时 metadata 建议携带 worktree_dir=<你的 feature worktree 绝对路径>：系统将在该目录实测 tdd.test_files（npx vitest run）；缺失则跳过实测（仅声明校验）。',
     '禁止把 D 任务体写成"只读对齐/校验/审核"类措辞——D 是唯一执行者，必须实际改代码并提交推送。',
     'TDD 硬要求：JS/TS/JSX/Vue 项目测试固定用 vitest（`npx vitest run`），先写测试（RED）再实现（GREEN），测试可与实现同提交但须不晚于实现进入 git 历史（DT 用 `git log --reverse` 核验）；complete 时 metadata 必须带 tdd = { test_files: [...], test_first: bool }。仅当非空 changed_files 全部是文档/配置路径（可含 tasks.md）时，才可改带 tdd = { skipped: { reason } }；只要列表含代码路径就必须提供 TDD 证据。',
+    '子代理驱动：先做任务包判定（独立可交付、边界清晰的实现单元为 1 包）；包数 ≥2 或本链任务项 ≥3，或无法判定为 1 包 → 必须按多包处理，用 subagent/subagent_fork 驱动，一包一子代理、串行执行（一包实现+自检通过再起下一包），子代理提交必须落在你的 feature 分支；仅单一实现包（单文件/单模块且无独立可交付边界）可亲自实现并在 complete 摘要写明理由；纯文档/配置变更（tdd.skipped 类）可自行判定豁免并说明；委派深度上限 1 层（子代理不得再派子代理）。',
     '基线失败留痕：metadata.pre_existing_failures 仅可列 tdd.test_files 范围外的既有失败（每项含 { file, reason, evidence }），只供 DT/人工查看；范围内既有失败仍由 D 负责，必须修复并通过范围内验证，禁止申报豁免。',
     '上下文含「评审遗留建议」节时：把该节原文完整复制进 D 卡 body 末尾「评审遗留建议」节（不得删改、不得省略）；上下文无该节则 body 不含该节。',
   ].join('\n'),

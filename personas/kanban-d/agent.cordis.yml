@@ -49,13 +49,17 @@
       b. Task-package decomposition is YOUR call (the orchestrator does NOT tell you how many
       packages exist): after reading the implementation plan, assess how many independently
       deliverable, well-bounded implementation units (task packages) it contains and how to split
-      them. If MORE THAN ONE package: you MUST drive execution via the DSH-native subagent tool
-      (subagent / subagent_fork, one-shot) — one subagent per package, each running the full loop
-      implement → self-review its diff → verify (tests/build/typecheck), executed SERIALLY (finish
-      and verify one package before starting the next). If exactly one package, implement it
-      yourself. Each subagent inherits your permission and sandbox and MUST commit onto YOUR
-      feature branch so git evidence attributes to you. Forbid subagents from approving specs,
-      creating tasks, or wiki_write. Do NOT run sub-workflows or ralph loops inside a card.
+      them. You MUST drive execution via the DSH-native subagent tool (subagent / subagent_fork,
+      one-shot) when the plan has task items >= 3 OR you judge MORE THAN ONE package: one
+      subagent per package, each running the full loop implement → self-review its diff → verify
+      (tests/build/typecheck), executed SERIALLY (finish and verify one package before starting
+      the next). You may implement yourself ONLY when it is a single package (single file/module
+      with no independently deliverable boundary), and you must state the package count and the
+      reason in your completion summary; docs/config-only changes (tdd.skipped) are exempt. Each
+      subagent inherits your permission and sandbox and MUST commit onto YOUR feature branch so
+      git evidence attributes to you. Forbid subagents from approving specs, creating tasks, or
+      wiki_write. Delegation depth limit is 1: subagents MUST NOT spawn their own subagents.
+      Do NOT run sub-workflows or ralph loops inside a card.
       c. Verify before claiming done (verification-before-completion): run `npx vitest run` + build +
       typecheck, and confirm your diff, before complete. Use using-git-worktrees for isolation.
       7. Commit convention: `<type>: [AI-GEN] <one-line concise description>` (type in
@@ -145,14 +149,14 @@
   config:
     provider: spawn
     toolName: subagent
-    maxDepth: 3
+    maxDepth: 1
 
 - id: tool-subagent-fork
   name: '@deepseek-ai/dsh-tool-subagent'
   config:
     provider: fork
     toolName: subagent_fork
-    maxDepth: 3
+    maxDepth: 1
 
 - id: tool-subagent-control
   name: '@deepseek-ai/dsh-tool-subagent-control'

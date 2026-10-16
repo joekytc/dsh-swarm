@@ -1,7 +1,9 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
+import type { EvidenceCheckSummary } from '../domain/kanban-service.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
+import type { BoardState, Handoff, Task } from '../domain/types.js';
 declare module '@deepseek-ai/cordis' {
     interface Context {
         kanban: KanbanProvider;
@@ -21,3 +23,13 @@ export declare class KanbanProvider extends Service {
     private readonly gateLogDir;
     constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider);
 }
+/** 评审证据核验 hook 的装配依赖（PR2）：配置热读 + 看板状态快照。
+ *  抽成工厂把「父卡 delegation 留痕 + issues 三级核验 + 合并返回」这段装配路径变为可单测（此前仅纯函数被覆盖）。 */
+export interface EvidenceCheckHookDeps {
+    configProvider: ConfigProvider;
+    snapshot: () => Promise<BoardState>;
+}
+/** 装配 DT 卡 complete 的评审证据三级核验 hook（缺证标记/纸面核对/白名单重放）。
+ *  函数体逐字搬移自 KanbanProvider 构造期闭包：只把 this.service.snapshot()/configProvider 换成 deps 注入。
+ *  行为不变（非阻塞）：无新 throw；意外异常记日志返回 null；issues 为空且无 delegation 条目 → null。 */
+export declare function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>;

@@ -1387,6 +1387,46 @@ describe('AgentRunner checklist contract injection', () => {
 });
 
 
+describe('D 首卡子代理驱动注入', () => {
+  it('v1 链且合同任务项 ≥3：注入真实项数与委派深度上限', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2', '1.3'] });
+    try {
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
+      expect(text).toContain('- 子代理驱动：本链 tasks 合同 3 项（N≥3）');
+      expect(text).toContain('纯文档/配置变更');
+      expect(text).toContain('委派深度上限 1 层');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('v1 链但合同任务项 <3：不注入子代理驱动', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2'] });
+    try {
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
+      expect(text).not.toContain('子代理驱动');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('非 v1 链：注入不含项数与阈值的兼容文案', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: false });
+    try {
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
+      expect(text).toContain('子代理驱动');
+      expect(text).toContain('委派深度上限 1 层');
+      expect(text).not.toContain('N≥3');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('返工卡：不注入子代理驱动', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2', '1.3'] });
+    try {
+      const task = { ...t, reworkOfTaskId: 'source-d', reviewStatus: 'pending' as const };
+      const text = buildContext(stubConfigProvider(), task, await svc.snapshot(), false);
+      expect(text).not.toContain('子代理驱动');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+
 describe('resume delta input', () => {
   it('keeps decisions, terminal progress and all refs while omitting the original body and spec', async () => {
     const refs = Array.from({ length: 25 }, (_, i) => `task-${i + 1}`);

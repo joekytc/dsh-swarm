@@ -1351,6 +1351,14 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('范围内');
     expect(d).toContain('必须修复');
   });
+  it('D 指令含子代理驱动要求（包判定/串行委派/深度上限 1 层，口径与壳层一致）', () => {
+    const d = PHASE_INSTRUCTIONS.d!;
+    expect(d).toContain('子代理驱动');
+    expect(d).toContain('包数 ≥2');
+    expect(d).toContain('本链任务项 ≥3');
+    expect(d).toContain('委派深度上限 1 层');
+    expect(d).toContain('subagent_fork');
+  });
   it('DT 指令评审目标为 feature 分支（非 TARGET_BRANCH）', () => {
     const dt = PHASE_INSTRUCTIONS['dt']!;
     expect(dt).toContain('metadata.branch');

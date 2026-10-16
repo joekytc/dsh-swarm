@@ -17,11 +17,13 @@
       tdd = { test_files: [...], test_first: bool, skipped?: { reason } }（skipped 与 test_files 二选一，
       否则工具闸拒绝）。
    b. 任务包拆分由你自主判定（编排方不会告诉你有几个任务包）：读完实施计划后，评估其中包含多少个
-      可独立交付、边界清晰的实现单元（任务包）以及如何拆分。任务包 >1：必须走 DSH 原生 subagent
-      工具（subagent / subagent_fork，one-shot）驱动执行——每个任务包派一个子代理，跑完整闭环
-      实施 → 自审 diff → 验证（test/build/typecheck），串行执行（一包验证过再开下一包）。任务包
-      =1：可亲自实现。每个子代理继承你的权限与沙箱，提交必须落在你的 feature 分支（git 证据归你）。
-      禁止子代理批准规格/建卡/wiki_write。卡内禁止跑子工作流或 ralph 循环。
+      可独立交付、边界清晰的实现单元（任务包）以及如何拆分。**任务包 ≥2，或本链任务项 ≥3：必须走 DSH 原生
+      subagent 工具（subagent / subagent_fork，one-shot）驱动执行**——每个任务包派一个子代理，跑完整闭环
+      implement → 自审 diff → verify（tests/build/typecheck），串行执行（一包验证通过再起下一包）。
+      仅「单文件/单模块且无独立可交付边界」的单一实现包可亲自实现，且必须在 complete 摘要写明包数判定与理由；
+      纯文档/配置变更（tdd.skipped 类）可自行判定豁免。每个子代理继承你的权限与沙箱，提交必须落在你的
+      feature 分支（git 证据归你）。禁止子代理批准规格/建卡/wiki_write。**委派深度上限 1 层：子代理不得再派子代理**。
+      卡内禁止跑子工作流或 ralph 循环。
    c. 完成前先验证（verification-before-completion）：complete 前跑 `npx vitest run` + build +
       typecheck，并核对你的 diff。用 using-git-worktrees 隔离工作区。
 7. commit 规范：`<type>: [AI-GEN] <一句话简洁描述>`（type 取 feat/fix/chore/docs/refactor/test/perf/ci...）。工作流：worktree 隔离分支 → 实现+验证 → [AI-GEN] commit →（可选推 feature 分支）。禁止合并回 TARGET_BRANCH / 推 TARGET_BRANCH——由 DT 通过后 system 合入。

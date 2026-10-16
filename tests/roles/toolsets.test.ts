@@ -596,6 +596,27 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
       expect(list, 'kanban-dt must not contain ' + banned).not.toContain(banned);
     }
   });
+  it('kanban-d: subagent rows cap delegation depth at 1 (子代理不得再派子代理)', () => {
+    const rows = loadComposition('kanban-d');
+    const maxDepth = (id: string): unknown => (rows.find((r) => r.id === id) as { config?: { maxDepth?: number } } | undefined)?.config?.maxDepth;
+    expect(maxDepth('tool-subagent')).toBe(1);
+    expect(maxDepth('tool-subagent-fork')).toBe(1);
+  });
+  it('kanban-dt: subagent row caps delegation depth at 1', () => {
+    const rows = loadComposition('kanban-dt');
+    const sub = rows.find((r) => r.id === 'tool-subagent') as { config?: { maxDepth?: number } } | undefined;
+    expect(sub?.config?.maxDepth).toBe(1);
+  });
+  it('D delegation-threshold wording guardrail: preset + canonical persona text both carry the threshold and the depth limit', () => {
+    const yml = readFileSync(join(REPO_ROOT, 'personas', 'kanban-d', 'agent.cordis.yml'), 'utf8');
+    const md = readFileSync(join(REPO_ROOT, 'personas', 'persona-d.md'), 'utf8');
+    expect(yml).toContain('task items >= 3');
+    expect(yml).toContain('MORE THAN ONE package');
+    expect(yml).toContain('Delegation depth limit is 1');
+    expect(md).toContain('任务项 ≥3');
+    expect(md).toContain('纯文档/配置变更');
+    expect(md).toContain('委派深度上限 1 层');
+  });
   it('agent-runner mounts kanban-<role> trimmed preset (not full code) for p/w/d', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-preset-'));
     try {
