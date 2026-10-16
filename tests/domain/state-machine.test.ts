@@ -23,10 +23,13 @@ describe('task state machine', () => {
       throw new Error('expected transition to reject');
     } catch (error) {
       const message = String(error);
+      expect(message).toContain('blocked');
       expect(message).toContain('kanban_comment');
       expect(message).toContain('原因');
       expect(message).toContain('所需操作');
       expect(message).toContain('任务级人工恢复');
+      expect(message).toContain('先 claim 进入 running');
+      expect(message).toContain('不要重试');
       expect(message).not.toContain('链级恢复');
     }
   });

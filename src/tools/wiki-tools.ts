@@ -10,7 +10,7 @@ function guard(action: Parameters<typeof can>[0], caller: ToolCaller) {
 }
 
 /** wiki-vault 工具工厂（W 角色 agent scope）：search/read/write，权限兜底 wiki-read=w/d、wiki-write=w。 */
-export function buildWikiTools(wiki: WikiVaultClient, getCaller: GetToolCaller) {
+export function buildWikiTools(wiki: WikiVaultClient, getCaller: GetToolCaller, getPagePrefix: () => string = () => 'projects/') {
   return [
     defineTool({
       name: 'wiki_search',
@@ -38,7 +38,7 @@ export function buildWikiTools(wiki: WikiVaultClient, getCaller: GetToolCaller) 
     }),
     defineTool({
       name: 'wiki_write',
-      description: 'Write a wiki-vault page under projects/<repoSlug>/ namespaces (W only). pagePath must match: ' + KB_PAGE_NAMESPACES_HINT,
+      description: 'Write a wiki-vault page under the configured prefix and <repoSlug> namespaces. pagePath must match: ' + KB_PAGE_NAMESPACES_HINT.replaceAll('projects/', getPagePrefix()),
       parameters: {
         pagePath: { type: 'string', required: true },
         content: { type: 'string', required: true },
@@ -49,7 +49,7 @@ export function buildWikiTools(wiki: WikiVaultClient, getCaller: GetToolCaller) 
         guard('wiki-write', caller);
         // 工具边界强校验——只允许 projects/<repoSlug>/ 白名单命名空间（KB_PAGE_NAMESPACES_HINT 六类，
         // 见 page-path.ts），杜绝 LLM 自造路径/拼错层级导致 kb_url 无法跳转。
-        assertAllowedWikiPagePath(args.pagePath);
+        assertAllowedWikiPagePath(args.pagePath, getPagePrefix());
         const out = await wiki.write(args.pagePath, args.content);
         // 工具直接拼完整 kb_url（host 用 config.wikiVault.baseUrl，杜绝 LLM 手写错域名）。
         // W 角色交付闸（kanban_complete w:kb）同时校验 host 前缀，双保险。

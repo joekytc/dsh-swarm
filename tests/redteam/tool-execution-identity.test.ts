@@ -43,8 +43,15 @@ describe('tool execution identity authorization floor', () => {
       await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [] } }, execution('kanban-' + role)), name).rejects.toThrow(/permission denied/);
     }
   });
-  it.each(['kanban-p', 'kanban-pt', 'kanban-v'])('%s cannot read through standalone reviewer global wiki tools', async (preset) => {
+  it.each(['kanban-pt', 'kanban-v'])('%s cannot read through standalone reviewer global wiki tools', async (preset) => {
     await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/reviews/topic-2026-10-15/report.md' }, execution(preset))).rejects.toThrow(/permission denied/);
+  });
+  it('P can read/search through global wiki tools but cannot write', async () => {
+    const p = execution('kanban-p');
+    await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/checklists/requirements.md' }, p)).resolves.toMatchObject({ content: 'x' });
+    await expect(tools.get('wiki_search')!.execute({ q: 'requirements' }, p)).resolves.toEqual([]);
+    await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/checklists/requirements.md', content: 'x' }, p)).rejects.toThrow(/permission denied/);
+    expect(writes).toEqual([]);
   });
   it('D cannot write through the global DT tool', async () => {
     await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/reviews/topic-2026-10-15/report.md', content: 'x' }, execution('kanban-d'))).rejects.toThrow(/permission denied/);

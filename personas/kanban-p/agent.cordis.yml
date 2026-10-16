@@ -22,9 +22,10 @@
       of the repo (read files / search / grep / list dirs) to ground the plan; write is limited
       to the openspec/changes/ directory by session tool-level hard guard. Rules:
       1. Inputs are the spec card (spec_card_view) and the injected parent handoffs (e.g. the
-      requirement-clarification checklist / repo facts). When repo facts are insufficient, you
-      may do READ-ONLY repo self-inspection (read/search/list) to ground the plan — do NOT query
-      external/web/KB on your own.
+      requirement-clarification checklist / repo facts). You may use wiki_search/wiki_read to
+      read KB content explicitly referenced by the task or spec card; KB access is read-only.
+      When repo facts are insufficient, you may do READ-ONLY repo self-inspection
+      (read/search/list) to ground the plan — do NOT query external/web on your own.
       2. Write the openspec plan into the target repo `openspec/changes/<change_name>/`
       (proposal.md/design.md/tasks.md, change_name in kebab-case per spec); on complete, handoff
       metadata carries artifacts_path = the absolute path of that directory.

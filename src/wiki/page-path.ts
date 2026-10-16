@@ -28,9 +28,11 @@ export function buildChecklistSlug(name: string): string {
   return slug || 'req';
 }
 
-export function isAllowedWikiPagePath(pagePath: string): boolean {
+export function isAllowedWikiPagePath(pagePath: string, pagePrefix = 'projects/'): boolean {
+  if (!/^(?:[a-zA-Z0-9_-]+\/)+$/.test(pagePrefix) || !pagePath.startsWith(pagePrefix) || pagePath.includes('\\') || pagePath.split('/').includes('..')) return false;
+  const normalized = 'projects/' + pagePath.slice(pagePrefix.length);
   // 独立评审命名空间（projects/<repoSlug>/reviews/<topic>-<ymd>/）复用 domain/ocr-review 判定，保持单一来源。
-  return KB_PAGE_PATH_RE.test(pagePath) || isStandaloneReviewNamespacePath(pagePath);
+  return KB_PAGE_PATH_RE.test(normalized) || isStandaloneReviewNamespacePath(normalized);
 }
 
 /** learnings 路径谓词：项目级 / 需求级（均在 repoSlug 下）。 */
@@ -39,9 +41,9 @@ export function isLearningsPath(pagePath: string): boolean {
 }
 
 /** 工具边界硬校验：不符白名单直接抛 kb-rejected（wiki_write 用）。 */
-export function assertAllowedWikiPagePath(pagePath: string): void {
-  if (!isAllowedWikiPagePath(pagePath)) {
-    throw new WikiError('kb-rejected', undefined, `kb-rejected: page path outside allowed namespaces (${KB_PAGE_NAMESPACES_HINT}): ${pagePath}`);
+export function assertAllowedWikiPagePath(pagePath: string, pagePrefix = 'projects/'): void {
+  if (!isAllowedWikiPagePath(pagePath, pagePrefix)) {
+    throw new WikiError('kb-rejected', undefined, `kb-rejected: page path outside allowed namespaces (${KB_PAGE_NAMESPACES_HINT.replaceAll('projects/', pagePrefix)}): ${pagePath}`);
   }
 }
 

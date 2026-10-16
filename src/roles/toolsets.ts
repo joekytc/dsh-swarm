@@ -1,4 +1,6 @@
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
+import { guardToolDefinition } from '../tools/tool-call-guard.js';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
@@ -8,7 +10,7 @@ import { isInsideKbRoot, ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
-import { isRoleComposed } from '../dispatcher/session-identity.js';
+import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
@@ -19,14 +21,40 @@ import { buildWikiTools } from '../tools/wiki-tools.js';
 import { buildPrefetchTools } from '../tools/prefetch-tools.js';
 import { buildOcrReviewTool } from '../tools/ocr-review-tools.js';
 import { WikiWorker } from './wiki-worker.js';
+import { buildRepoSlug } from '../domain/memory.js';
 
 /** DIRECT_WRITE_TOOLS / BASH_WRITE_RE / CODE_WRITE_RE 定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
 
 /** git 只读动词白名单：命中则 git 命令放行；其余 git 动词（含 checkout/branch/stash/merge/commit/push 等）一律拒绝。
  *  反选比枚举 mutation 更全：新增 mutation 动词无需维护。config/remote 兼具读写语义但仅改 .git 元数据不改源码，
- *  故不列入白名单（拒绝）；纯读子命令（status/log/show/diff/rev-parse/ls-files/ls-tree/grep/blame/describe/
+ *  故不列入白名单（拒绝）；纯读子命令（status/log/show/diff/rev-parse/rev-list/merge-base/ls-files/ls-tree/grep/blame/describe/
  *  shortlog/help/version/count-objects/fsck）放行。 */
-const GIT_READ_VERBS = new Set(['status','log','show','diff','rev-parse','ls-files','ls-tree','grep','blame','describe','shortlog','help','version','count-objects','fsck']);
+const GIT_READ_VERBS = new Set(['status','log','show','diff','rev-parse','rev-list','merge-base','ls-files','ls-tree','grep','blame','describe','shortlog','help','version','count-objects','fsck']);
+const GIT_FILE_OUTPUT_VERBS = new Set(['log', 'show', 'diff']);
+
+function hasGitWriteOutputOption(segment: string, match: RegExpMatchArray): boolean {
+  const tail = segment.slice((match.index ?? 0) + match[0].length);
+  const beforePathspec = tail.split(/\s+--\s+/, 1)[0] ?? '';
+  const options = (beforePathspec.match(/'[^']*'|"[^"]*"|\S+/g) ?? [])
+    .map((token) => token.replace(/^(['"])(.*)\1$/, '$2'));
+  const writesOutputFile = GIT_FILE_OUTPUT_VERBS.has(match[1]!) && options.some((option) => option === '--output'
+    || option.startsWith('--output=') || option === '-o' || (option.startsWith('-o') && option.length > 2));
+  return writesOutputFile || (match[1] === 'fsck' && options.includes('--lost-found'));
+}
+
+/** Shared PT/DT/W shell boundary: only parsed Git read verbs may execute. */
+function readOnlyGitDenyReason(execution: { name?: string; arguments?: unknown }): string | undefined {
+  if (execution.name !== 'bash') return undefined;
+  const args = execution.arguments as { command?: unknown } | undefined;
+  const command = typeof args?.command === 'string' ? args.command : '';
+  for (const segment of command.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
+    if (!/\bgit\b/.test(segment)) continue;
+    const match = segment.match(/\bgit(?:\s+(?:--no-pager|-p|-v|--bare|--literal-pathspecs|--no-replace-objects|-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--namespace=\S+))*\s+([a-zA-Z][\w-]*)/);
+    if (!match || !GIT_READ_VERBS.has(match[1]!)) return 'Git 只读护栏：仅允许 status/log/show/diff 等只读命令';
+    if (hasGitWriteOutputOption(segment, match)) return 'Git 只读护栏：不允许通过 Git 输出参数写文件或创建 lost-found';
+  }
+  return undefined;
+}
 
 /** 护栏用增强写意图：BASH_WRITE_RE（写动词 + 带空格重定向）∪ 无空格重定向（fd2 stderr 豁免用 lookbehind：
  *  重定向符前（首个 > 前）字符非 '2' 才算写意图，且禁止从 >> 的第二个 > 起匹配；2>/dev/null、2>&1、
@@ -112,33 +140,39 @@ const CODE_REDIRECT_TARGET_RE = /\s>>?\s*([^\s;&|<>]+)/g;
 
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
-export function isReviewNamespacePath(pagePath: string, chainId: string): boolean {
+export function isReviewNamespacePath(pagePath: string, chainId: string, repoSlug?: string, prefix = 'projects/'): boolean {
   const p = String(pagePath ?? '');
-  if (!p || p.startsWith('/') || p.includes('..')) return false;
+  if (!p || p.startsWith('/') || p.includes('..') || !p.startsWith(prefix)) return false;
   const chain = chainId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^projects\\/[a-z0-9-]+\\/${chain}\\/review\\/`).test(p);
+  const repo = repoSlug ? repoSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '[a-z0-9-]+';
+  return new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${repo}\\/${chain}\\/review\\/`).test(p);
 }
 
 /**
  * DT 写护栏 = PT 只读护栏（源码/git/写标记 bash 拒绝）+ wiki_write 仅 review namespace 收窄。
  * repoRoot 为 D 目标仓库；chainId 用于 wiki 评审命名空间校验。
  */
-export function buildDTWriteGuard(repoRoot: string, chainId: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
+export function buildDTWriteGuard(repoRoot: string, chainId: string, prefix: string | (() => string) = 'projects/'): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const base = buildReadOnlyWriteGuard(repoRoot);
   return (execution) => {
     const name = String(execution?.name ?? '');
     if (name === 'wiki_write') {
       const args = execution?.arguments ?? {};
       const pagePath = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['pagePath'] ?? '' : '');
-      if (!isReviewNamespacePath(pagePath, chainId)) return 'wiki-write-outside-review-namespace: DT may only write projects/<repoSlug>/<chain>/review/';
+      const currentPrefix = typeof prefix === 'function' ? prefix() : prefix;
+      if (!isReviewNamespacePath(pagePath, chainId, undefined, currentPrefix)) return 'wiki-write-outside-review-namespace: DT may only write current chain review namespace';
     }
     return base(execution);
   };
 }
-export function buildReadOnlyWriteGuard(_repoRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
+export function buildReadOnlyWriteGuard(_repoRoot: string, opts: { skipGitCheck?: boolean } = {}): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   return (execution) => {
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
+    if (!opts.skipGitCheck) {
+      const gitReason = readOnlyGitDenyReason(execution);
+      if (gitReason) return gitReason;
+    }
     // 全名拦截——只读会话（W/PT/DT）fs 写无条件拒绝，不再依赖 repoRoot 子串 / hitsRepo。
     // W 是 danger-full-access（无 workspace-write sandbox 兜底），可写 repo 外任意路径（~/x、/tmp/x、
     // 其他项目源码），故必须工具级全名拦截封死。非写工具（read/glob/grep/wiki_* 等）照常放行。
@@ -235,18 +269,9 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
     if (name === 'bash' || name === 'run_code') {
       const cmd = String(a['command'] ?? a['code'] ?? '');
       if (!cmd) return undefined;
-      // FIRST git 判定（仅命令文本，不扫写入内容——修复内容误拒）：
-      // 按 && / || / ; / | / 换行 分段，逐段提取首个 git 动词（先跳过 git 全局选项
-      // --no-pager/-p/-v/--bare/--literal-pathspecs/--no-replace-objects/-C <path>/-c <kv>/
-      // --git-dir=/--work-tree=/--namespace=）。任何一段含 git 却提取不到动词（如 git --version
-      // 或裸 git）→ fail-closed 拒绝；动词非只读白名单 → 拒绝。修复链式绕过与全局选项前缀 fall-through。
-      const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
-      for (const seg of segments) {
-        if (!/\bgit\b/.test(seg)) continue;
-        const verbMatch = seg.match(/\bgit(?:\s+(?:--no-pager|-p|-v|--bare|--literal-pathspecs|--no-replace-objects|-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--namespace=\S+))*\s+([a-zA-Z][\w-]*)/);
-        const verb = verbMatch ? verbMatch[1] : undefined;
-        if (!verb || !GIT_READ_VERBS.has(verb)) return 'plan-guard: P 禁止 git 操作';
-      }
+      // Git command text uses the same verb + write-capable-option deny policy as PT/DT/W.
+      // A synthetic bash execution keeps nested run_code text under the same parser.
+      if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } })) return 'plan-guard: P 禁止 git 操作';
       // THEN 写意图：bash 用增强写标记（含无空格重定向与解释器 -c/-e）且不含 plan 路径 → 拒绝。
       // run_code 与 bash 分离（planguard-falsepositive 根治，2026-09-03）：CODE_WRITE_RE（文件
       // 写 API）∪ CODE_SHELL_VERB_RE（内嵌 shell 裸动词）∪ CODE_REDIRECT_WRITE_RE
@@ -299,8 +324,9 @@ function safeKeys(ctx: unknown): string {
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
  *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
-export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local' }): Promise<void> {
+export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string }): Promise<void> {
   const kbMode = deps.kbMode ?? 'remote';
+  const getPagePrefix = deps.getPagePrefix ?? (() => 'projects/');
   console.error('[dsh-swarm][debug] installRoleTools role=' + role + ' task=' + deps.taskId);
   const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
     ? { actor: role, boundTaskId: deps.taskId } // Bare direct-call compatibility for tests.
@@ -320,10 +346,32 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     dt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
   };
   const want = new Set(namesFor[role]);
-  const registry = resolveToolRegistry(agentCtx);
+  const resolvedRegistry = resolveToolRegistry(agentCtx);
+  const registry = resolvedRegistry && {
+    register(definition: unknown) {
+      return resolvedRegistry.register(guardToolDefinition(definition as ToolDefinition, {
+        taskId: deps.taskId,
+        getTaskUnblockSeq: deps.taskId ? async () => {
+          const state = await deps.kanban.snapshot();
+          let unblockSeq = -1;
+          for (const event of state.events) {
+            if (event.taskId === deps.taskId && event.kind === 'task/unblocked') unblockSeq = event.seq;
+          }
+          return unblockSeq;
+        } : undefined,
+        onLimit: deps.taskId ? async (reason) => {
+          const state = await deps.kanban.snapshot();
+          const task = state.tasks.get(deps.taskId!);
+          if (!task) return { blocked: false, message: `绑定任务 ${deps.taskId} 不存在，未更改看板状态。` };
+          if (task.status !== 'running') return { blocked: false, message: `绑定任务 ${task.id} 当前状态为 ${task.status}，未改写该状态。` };
+          await deps.kanban.blockTask(task.id, reason, role, { boundTaskId: task.id });
+          return { blocked: true, message: `绑定任务 ${task.id} 已置为 blocked。` };
+        } : undefined,
+      }));
+    },
+  };
   if (!registry) {
-    console.error('[dsh-swarm][error] tool registry unavailable — role tools NOT registered (silent capability loss risk) role=' + role + ' task=' + (deps.taskId ?? '-') + ' ctxKeys=' + safeKeys(agentCtx));
-    return; // 保持返回不抛：本轮先取证，全角色 fail-fast 另行决策
+    throw new Error('[dsh-swarm] tool registry unavailable — role=' + role + ' task=' + (deps.taskId ?? '-') + ' ctxKeys=' + safeKeys(agentCtx));
   }
 
   for (const tool of allKanban) {
@@ -332,14 +380,14 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
   }
   if (role === 'w') {
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) registry.register(tool);
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) registry.register(tool);
     }
     // local：wiki 三原语不注册，W 经 skill 工具（preset 提供）自治查写；prefetch/spec 视图保留
     // 设计表：W 对规格卡只读（spec_card_view）
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
-    const worker = new WikiWorker(deps.kanban, deps.wiki, { pagePrefix: 'projects/', kbMode: deps.kbMode });
+    const worker = new WikiWorker(deps.kanban, deps.wiki, { pagePrefix: getPagePrefix, kbMode: deps.kbMode });
     const getTask = async (taskId: string) => {
       const state = await deps.kanban.snapshot();
       const t = state.tasks.get(taskId);
@@ -350,7 +398,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
   } else if (role === 'd') {
     // D：只读 KB——注册 wiki_read + wiki_search（均走 can('wiki-read')=w/d 只读兜底）；规格卡只读
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
         const name = (tool as { name?: string }).name;
         if (name === 'wiki_read' || name === 'wiki_search') registry.register(tool);
       }
@@ -359,7 +407,13 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
   } else if (role === 'p') {
-    // P：spec_card_view（只读）+ openspec 写工具由 base 提供
+    // P：KB 只读（仅 remote 模式）+ spec_card_view；wiki_write 不暴露；openspec 写工具由 base 提供
+    if (kbMode === 'remote') {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
+        const name = (tool as { name?: string }).name;
+        if (name === 'wiki_read' || name === 'wiki_search') registry.register(tool);
+      }
+    }
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
@@ -374,7 +428,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
         const n = (tool as { name?: string }).name;
         if (n === 'wiki_read' || n === 'wiki_search' || n === 'wiki_write') registry.register(tool);
       }
@@ -388,6 +442,76 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
   }
+}
+
+const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view']);
+
+/** Global execution boundary for persisted kbn task sessions and their children. */
+export function buildCompletedRoleSessionGuard(
+  kanban: KanbanService,
+  opts: { kbMode?: 'remote' | 'local'; pagePrefix?: string | (() => string) } = {},
+): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  return (execution) => {
+    const agent = execution.agent as { id?: unknown; session?: { header?: { id?: unknown; parentSession?: unknown; cwd?: unknown } } } | undefined;
+    const header = agent?.session?.header;
+    const ownId = typeof agent?.id === 'string' ? agent.id : header?.id;
+    const parentId = header?.parentSession;
+    const roleSession = [ownId, parentId].find((id) => typeof id === 'string' && /^kbn-t_/.test(id)) as string | undefined;
+    const marker = getSessionComposition(agent);
+    const markerTaskId = marker && typeof marker === 'object' ? marker.taskId : undefined;
+    if (typeof agent?.id === 'string' && typeof header?.id === 'string' && agent.id.startsWith('kbn-') && header.id.startsWith('kbn-') && agent.id !== header.id) {
+      return 'permission denied: conflicting role session identity';
+    }
+    if (roleSession && markerTaskId && roleSession.slice(4) !== markerTaskId) return 'permission denied: conflicting role task binding';
+    if (!roleSession && !markerTaskId) {
+      if ([ownId, parentId].some((id) => typeof id === 'string' && id.startsWith('kbn-') && !id.startsWith('kbn-v-'))) {
+        return 'permission denied: unknown role session identity';
+      }
+      return undefined;
+    }
+    const taskId = roleSession ? roleSession.slice(4) : markerTaskId!;
+    const name = String(execution.name ?? '');
+    const taskState = kanban.snapshotSync();
+    const task = taskState.tasks.get(taskId);
+    if (!task) return 'permission denied: unknown bound task';
+    if (task.status === 'done' || task.status === 'archived') {
+      if (ROLE_READ_TOOLS.has(name)) return undefined;
+      return '任务已完成，当前角色会话权限已终止；请走链级工作流/创建获授权新任务。';
+    }
+    if (task.status === 'blocked' && name !== 'kanban_comment' && !ROLE_READ_TOOLS.has(name)) {
+      return '当前任务已 blocked；请用 kanban_comment 转述错误，等待任务级恢复。';
+    }
+    if (task.assignee !== 'v' && (name === 'kanban_complete' || name === 'kanban_block' || name === 'kanban_heartbeat' || name === 'kanban_comment' || name.startsWith('prefetch_'))) {
+      const args = execution.arguments as { taskId?: unknown } | undefined;
+      if (args?.taskId !== task.id) return 'permission denied: role session may operate only on its bound task';
+    }
+    if (task.assignee === 'w' && name === 'run_code') return 'W 角色禁止 run_code/Code Mode；请使用当前任务获授权工具。';
+    if ((task.assignee === 'w' || task.assignee === 'dt') && name === 'wiki_write') {
+      const args = execution.arguments as { pagePath?: unknown } | undefined;
+      const pagePath = typeof args?.pagePath === 'string' ? args.pagePath : '';
+      const chain = taskState.chains.get(task.chainId);
+      const workspaceDir = chain?.workspaceDir;
+      if (!workspaceDir) return 'wiki-write-outside-task-namespace: chain workspace unavailable';
+      const repoSlug = buildRepoSlug(workspaceDir);
+      const prefix = typeof opts.pagePrefix === 'function' ? opts.pagePrefix() : opts.pagePrefix ?? 'projects/';
+      if (task.assignee === 'w' && pagePath !== `${prefix}${repoSlug}/${task.chainId}/${task.id}.md`) {
+        return 'wiki-write-outside-task-namespace: W may only write its current task page';
+      }
+      if (task.assignee === 'dt' && !isReviewNamespacePath(pagePath, task.chainId, repoSlug, prefix)) {
+        return 'wiki-write-outside-review-namespace: DT may only write its current chain review';
+      }
+    }
+    if (task.assignee === 'pt' || task.assignee === 'dt' || task.assignee === 'w') {
+      const repoRoot = typeof header?.cwd === 'string' ? header.cwd : '/';
+      const reviewer = task.assignee === 'dt'
+        ? (opts.kbMode === 'local' ? buildKbWriteGuard(ensureLocalKbRoot()) : buildDTWriteGuard(repoRoot, task.chainId, opts.pagePrefix))
+        : task.assignee === 'w' && opts.kbMode === 'local'
+          ? buildKbWriteGuard(ensureLocalKbRoot())
+          : buildReadOnlyWriteGuard(repoRoot);
+      return reviewer(execution);
+    }
+    return undefined;
+  };
 }
 
 // ── 0.1.0 delegation：全局子代理写护栏────────────────────────────
@@ -424,6 +548,7 @@ export interface SubagentGuardDeps {
   /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
    *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
   readPreset?(agent: unknown): string;
+  getPagePrefix?(): string;
 }
 
 /** 全局子代理写护栏：仅 DT 角色会话的"子代理"（preset === 'kanban-dt' 且
@@ -448,7 +573,7 @@ export function buildSubagentTreeGuard(deps: SubagentGuardDeps = {}): (execution
     let chainId = '';
     const taskId = parent.slice('kbn-'.length);
     chainId = deps.getTaskChainId?.(taskId) ?? dtTaskChainIds.get(taskId) ?? '';
-    return buildDTWriteGuard(repoRoot, chainId)(execution);
+    return buildDTWriteGuard(repoRoot, chainId, deps.getPagePrefix?.() ?? 'projects/')(execution);
   };
 }
 
@@ -492,7 +617,7 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
         }
       }
     }
-    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true })(execution);
     if (baseReason) return baseReason;
     return undefined;
   };
@@ -593,6 +718,34 @@ export interface StandaloneDtGuardDeps {
   /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
    *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
   readPreset?(agent: unknown): string;
+  getPagePrefix?(): string;
+}
+
+export function buildStandaloneWGuard(deps: StandaloneDtGuardDeps & { kbMode?: 'remote' | 'local' } = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const readPreset = deps.readPreset ?? headerPresetOf;
+  return (execution) => {
+    const header = extractSessionHeader(execution.agent);
+    if (!header || readPreset(execution.agent) !== 'kanban-w' || isRoleComposed(execution.agent)) return undefined;
+    const id = (execution.agent as { id?: unknown } | undefined)?.id;
+    if ([id, header.parentSession].some((value) => typeof value === 'string' && /^kbn-t_/.test(value))) return undefined;
+    if (execution.name === 'run_code') return 'W 角色禁止 run_code/Code Mode';
+    return deps.kbMode === 'local'
+      ? buildKbWriteGuard(ensureLocalKbRoot())(execution)
+      : buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+  };
+}
+
+export function buildStandalonePtGuard(deps: StandaloneDtGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const readPreset = deps.readPreset ?? headerPresetOf;
+  return (execution) => {
+    const header = extractSessionHeader(execution.agent);
+    if (!header || readPreset(execution.agent) !== 'kanban-pt' || isRoleComposed(execution.agent)) return undefined;
+    const id = (execution.agent as { id?: unknown } | undefined)?.id;
+    if (typeof id === 'string' && id.startsWith('kbn-')) return undefined;
+    if (typeof header.parentSession === 'string' && header.parentSession.startsWith('kbn-')) return undefined;
+    if (String(execution.name ?? '').startsWith('kanban_')) return 'standalone-pt: 独立评审模式不使用看板工具';
+    return buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+  };
 }
 
 export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
@@ -618,6 +771,7 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
       if (name === 'kanban_complete' || name === 'kanban_block' || name === 'kanban_comment' || name === 'kanban_heartbeat' || name === 'kanban_create') {
         return 'standalone-dt: 独立评审模式不使用看板工具';
       }
+      if (DIRECT_WRITE_TOOLS.has(name)) return 'standalone-dt: 独立评审只读，禁止直接写入或编辑文件';
       if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
         const args = execution?.arguments ?? {};
         // 扩权参数教学拦截：独立评审只读无扩权场景，宿主 bash/write/edit schema 仍广播
@@ -636,11 +790,12 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
               const verb = m?.[1];
               // 反选：仅禁变更动词与双态动词的变更子形态；提取不到动词 fail-closed 拒
               if (!verb || GIT_MUTATION_VERBS.has(verb)) return STANDALONE_GIT_DENY;
+              if (hasGitWriteOutputOption(seg, m!)) return STANDALONE_GIT_DENY;
               const sub = dualVerbGitDenyReason(verb, seg.slice((m!.index ?? 0) + m![0].length), STANDALONE_GIT_DENY);
               if (sub) return sub;
             }
           }
-          const baseReason = buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+          const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true })(execution);
           if (baseReason) return baseReason;
         }
         return undefined;
@@ -648,7 +803,8 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
       if (name === 'wiki_write') {
         const args = execution?.arguments ?? {};
         const pagePath = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['pagePath'] ?? '' : '');
-        if (!isStandaloneReviewNamespacePath(pagePath)) return 'wiki-write-outside-reviews-namespace: 独立评审仅可写 projects/<repo>/reviews/<主题>-<日期>/';
+        const prefix = deps.getPagePrefix?.() ?? 'projects/';
+        if (!pagePath.startsWith(prefix) || !isStandaloneReviewNamespacePath('projects/' + pagePath.slice(prefix.length))) return 'wiki-write-outside-reviews-namespace: 独立评审仅可写当前 KB 前缀的 reviews 命名空间';
         return undefined;
       }
       return undefined;
@@ -680,20 +836,20 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
  *  工具边界只放行 projects/... 命名空间——双锁死（任何路径都写不进）。与链上 DT local
  *  行为一致（走 skill/fs 工具而非 wiki 原语）；wiki_read/wiki_search 不受写路径白名单
  *  约束，照常注册。
- *  registry 缺失（测试裸 Context）→ return，与 registerMainSessionTools 同款防御。 */
+ *  registry 缺失会阻止 dispatcher 启动，避免无守卫的独立评审工具面。 */
 export function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider): void {
   const registry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
-  if (!registry) return; // 测试裸 Context 无 tools 服务，跳过注册
+  if (!registry || typeof registry.register !== 'function') throw new Error('standalone reviewer tool registry unavailable');
   const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
     ? { actor: 'dt' } // Bare direct-call compatibility for tests.
     : resolveCaller(exec, undefined, ctx);
-  registry.register(buildOcrReviewTool({ getCaller: caller })); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
+  registry.register(guardToolDefinition(buildOcrReviewTool({ getCaller: caller }))); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
   const kbMode = configProvider.mode;
   const wiki = (kbMode === 'local'
     ? new LocalWikiClient(ensureLocalKbRoot())
     : ((ctx.get('wiki') as WikiVaultClient | undefined) ?? new WikiVaultClient(() => configProvider.getEffective().wikiVault))) as WikiVaultClient;
-  for (const tool of buildWikiTools(wiki, caller)) {
+  for (const tool of buildWikiTools(wiki, caller, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/')) {
     if (kbMode === 'local' && (tool as { name?: string }).name === 'wiki_write') continue;
-    registry.register(tool);
+    registry.register(guardToolDefinition(tool));
   }
 }

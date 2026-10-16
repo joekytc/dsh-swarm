@@ -35,8 +35,14 @@ describe('permission matrix', () => {
   it('wiki-write only w and dt', () => {
     expect(can('wiki-write', 'w', t)).toBe(true);
     expect(can('wiki-write', 'dt', t)).toBe(true);
+    expect(can('wiki-write', 'p', t)).toBe(false);
     expect(can('wiki-write', 'd', t)).toBe(false);
     expect(can('wiki-write', 'pt', t)).toBe(false);
+  });
+  it('wiki-read allows P without granting wiki-write', () => {
+    expect(can('wiki-read', 'p', t)).toBe(true);
+    expect(can('wiki-read', 'pt', t)).toBe(false);
+    expect(can('wiki-write', 'p', t)).toBe(false);
   });
   it('create-rework-task only for system', () => {
     expect(can('create-rework-task', 'system', null)).toBe(true);

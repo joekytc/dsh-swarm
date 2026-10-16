@@ -80,19 +80,20 @@ export async function getVAgent(
     const presets = (agentCtx as { get?(n: string): unknown }).get?.('agentPresets') as
       | { mount(ctx: Context, id?: string): Promise<unknown> }
       | undefined;
-    if (presets) {
-      // preset mount 失败即抛（fail-fast），不再 console.error 静默放行——V 会话
-      // 无 persona 基座不得裸奔。抛错 → create/resume 失败 → getVAgent 抛 → 主推进路径并入
-      // 异常收场（stall 计数，超限 [create-failed] + blockChain）；候选循环对非 model
-      // 错误立即失败（isModelUnavailableError=false → throw），不会被候选切换吞掉。
-      // mountOrRecompose（2026-09-21）：V 会话跨进程重启 resume / 重入 setup 时二次 mount
-      // 会撞宿主 dsh-scope 一次性绑定——already-bound 收敛为 recompose 官方重链，其余照抛。
-      const vSessionId = orch.sessionId ?? 'kbn-v-' + orch.chainId;
-      try {
-        await mountOrRecompose(presets as unknown as { mount(ctx: unknown, id: string): Promise<unknown>; recompose?(ctx: unknown, id: string): Promise<unknown> }, agentCtx, V_SESSION_PRESET_ID);
-      } catch (err) {
-        throw new Error(V_SESSION_PRESET_ID + ' preset mount failed for ' + vSessionId + ': ' + String(err));
-      }
+    const vSessionId = orch.sessionId ?? 'kbn-v-' + orch.chainId;
+    if (!presets || typeof presets.mount !== 'function') {
+      throw new Error(V_SESSION_PRESET_ID + ' preset registry unavailable for ' + vSessionId);
+    }
+    // preset mount 失败即抛（fail-fast），不再 console.error 静默放行——V 会话
+    // 无 persona 基座不得裸奔。抛错 → create/resume 失败 → getVAgent 抛 → 主推进路径并入
+    // 异常收场（stall 计数，超限 [create-failed] + blockChain）；候选循环对非 model
+    // 错误立即失败（isModelUnavailableError=false → throw），不会被候选切换吞掉。
+    // mountOrRecompose（2026-09-21）：V 会话跨进程重启 resume / 重入 setup 时二次 mount
+    // 会撞宿主 dsh-scope 一次性绑定——already-bound 收敛为 recompose 官方重链，其余照抛。
+    try {
+      await mountOrRecompose(presets as unknown as { mount(ctx: unknown, id: string): Promise<unknown>; recompose?(ctx: unknown, id: string): Promise<unknown> }, agentCtx, V_SESSION_PRESET_ID);
+    } catch (err) {
+      throw new Error(V_SESSION_PRESET_ID + ' preset mount failed for ' + vSessionId + ': ' + String(err));
     }
     await installRoleTools(agentCtx, 'v', { kanban: deps.kanban, wiki: deps.wiki });
     // setup 完整成功（mount + 工具面）后写身份标记——live 复用校验依据（同 agent-runner 组合标记机制）。

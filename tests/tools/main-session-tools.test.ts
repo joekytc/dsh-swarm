@@ -134,6 +134,156 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       expect(old.kind).toBe('none');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+
+  it('schema-invalid custom-tool arguments return actionable guidance before route side effects', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-invalid-'));
+    planningBySession.delete('session_main');
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = {
+        get(key: string) {
+          if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
+          if (key === 'kanban') return { service: svc };
+          if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+          return undefined;
+        },
+      } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((tool) => tool.name === 'kanban_route')!;
+      const exec = { agent: { session: { header: { id: 'schema-error-session', cwd: '/ws' } } } };
+
+      await expect(route.execute({ message: 42 }, exec)).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);
+      expect(planningBySession.has('session_main')).toBe(false);
+      expect((await svc.snapshot()).chains.size).toBe(0);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('caps equivalent tool arguments at 3 and all calls to one tool at 10 per session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-call-cap-'));
+    planningBySession.delete('session_main');
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = {
+        get(key: string) {
+          if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
+          if (key === 'kanban') return { service: svc };
+          if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+          return undefined;
+        },
+      } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((tool) => tool.name === 'kanban_route')!;
+      const session = { header: { id: 'call-cap-session', cwd: '/ws' } };
+      const exec = { agent: { session } };
+      const equivalentArgs = [
+        { message: 'not-a-route', intent: 'unknown' },
+        { intent: 'unknown', message: 'not-a-route' },
+      ];
+
+      for (const args of [equivalentArgs[0], equivalentArgs[1], equivalentArgs[0]]) {
+        await expect(route.execute(args, exec)).resolves.toMatchObject({ kind: 'none' });
+      }
+      await expect(route.execute(equivalentArgs[1], exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+
+      const freshSessionExec = { agent: { session: { header: { id: 'fresh-call-cap-session', cwd: '/ws' } } } };
+      await expect(route.execute({ message: 'new-session-call' }, freshSessionExec)).resolves.toMatchObject({ kind: 'none' });
+
+      // Use distinct JSON argument values to hit the independent per-tool budget.
+      for (let index = 0; index < 7; index += 1) {
+        await expect(route.execute({ message: `plain-${index}` }, exec)).resolves.toMatchObject({ kind: 'none' });
+      }
+      await expect(route.execute({ message: 'plain-7' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次/);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears tool-call retry counters when a session agent is disposed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-call-cap-dispose-'));
+    planningBySession.delete('session_main');
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const globalRegistry = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const scopedRegistry = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const listeners = new Map<string, (event: { agent: unknown }) => unknown>();
+      const agent = {
+        id: 'disposed-main-agent',
+        session: { header: { id: 'call-cap-disposed-session', agentPreset: 'swarm', cwd: '/ws' } },
+        ctx: { tools: { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { scopedRegistry.set(def.name ?? '', def); return () => scopedRegistry.delete(def.name ?? ''); } } },
+      };
+      const ctx = {
+        get(key: string) {
+          if (key === 'tools') return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { globalRegistry.set(def.name ?? '', def); return () => globalRegistry.delete(def.name ?? ''); } };
+          if (key === 'kanban') return { service: svc };
+          if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+          if (key === 'agents') return { list: () => [agent] };
+          return undefined;
+        },
+        on(event: string, listener: (event: { agent: unknown }) => unknown) {
+          listeners.set(event, listener);
+          return () => undefined;
+        },
+        effect() { return undefined; },
+      } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = scopedRegistry.get('kanban_route')!;
+      const exec = { agent };
+      const args = { message: 'before-dispose' };
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(route.execute(args, exec)).resolves.toMatchObject({ kind: 'none' });
+      }
+      await expect(route.execute(args, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+
+      listeners.get('agent/disposed')?.({ agent });
+
+      await expect(route.execute(args, exec)).resolves.toMatchObject({ kind: 'none' });
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('main-only tools keep argument guidance when registered into a live agent scope', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-scoped-'));
+    planningBySession.delete('session_main');
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const globalTools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const scopedTools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const agent = {
+        id: 'main-agent',
+        session: { header: { id: 'main-scoped-session', agentPreset: 'swarm', cwd: '/ws' } },
+        ctx: { tools: { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { scopedTools.set(def.name ?? '', def); return () => {}; } } },
+      };
+      const ctx = {
+        get(key: string) {
+          if (key === 'tools') return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { globalTools.set(def.name ?? '', def); return () => {}; } };
+          if (key === 'kanban') return { service: svc };
+          if (key === 'wiki') return { search: async () => [], write: async (path: string) => ({ path }) };
+          if (key === 'agents') return { list: () => [agent] };
+          return undefined;
+        },
+        on: () => () => {},
+        effect: (register: () => () => void) => register(),
+      } as unknown as Context;
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = scopedTools.get('kanban_route')!;
+
+      await expect(route.execute({ message: false }, { agent })).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);
+      expect((await svc.snapshot()).chains.size).toBe(0);
+      expect(globalTools.has('kanban_route')).toBe(false);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('kanban_route /openspec: workspace-mismatch 闸2', () => {

@@ -30,7 +30,7 @@ export declare function buildPhaseInstruction(phase: VPhase, ctx: {
 }, kbMode: 'remote' | 'local'): string;
 /** 提取 P 交接里 pt_decision 的 reason（PT 阶段注入 V context，供 PT 卡 body 引用评审理由）。 */
 export declare function extractPtReason(state: BoardState, chainId: string): string;
-/** 评审 issues 统一格式化（对账/遗留建议注入用）：`- [severity] title — detail（location）`。 */
+/** 评审 issues 统一格式化：保留定位、依据、问题/建议、refs、对账状态与证据指针。 */
 export declare function formatIssues(issues: ReviewEvidence['issues']): string;
 /** 最近一次 PT review/passed 的 issues（pass 时即非阻塞建议留档）：建 D 卡时注入「评审遗留建议」。
  *  取事件 payload.evidence（recordReview 落盘），按 reviewTaskId 回查任务确认 pt/review-plan 归属。 */

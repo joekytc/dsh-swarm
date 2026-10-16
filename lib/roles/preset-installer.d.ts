@@ -28,7 +28,7 @@ export interface PresetCtxLike {
 /** 解析包内单个 preset 的组合与元数据为宿主 registry 定义；组合缺失返回 undefined。 */
 export declare function readPresetDefinition(pkgDir: string, id: string): PresetDefinitionLike | undefined;
 /** 路径二：运行时注册全部包内 preset；返回注册成功/失败 id 列表与成功项的撤销句柄（组合缺失的 id 不计）。 */
-export declare function registerRolePresets(registry: PresetRegistryLike, ids: readonly string[], pkgDir?: string): Promise<{
+export declare function registerRolePresets(registry: PresetRegistryLike, ids: readonly string[], pkgDir?: string, signal?: AbortSignal): Promise<{
     registered: string[];
     failed: string[];
     disposers: Array<() => Promise<void>>;
@@ -42,7 +42,7 @@ export interface RolePresetInstallReport {
     /** 运行时注册失败的 preset id。 */
     runtimeFailed: string[];
     /** 路径二实际形态：runtime=已注册；unavailable=宿主无 agentPresets 服务（仅目录写生效）。 */
-    runtimeMode: 'runtime' | 'unavailable';
+    runtimeMode: 'runtime' | 'unavailable' | 'aborted';
 }
 /**
  * 双路安装入口。目录写同步完成并即时留痕；运行时注册等服务就绪后完成并留痕。
@@ -50,6 +50,7 @@ export interface RolePresetInstallReport {
  */
 export declare function installRolePresets(ctx: PresetCtxLike, opts?: {
     registerWaitMs?: number;
+    signal?: AbortSignal;
 }): Promise<RolePresetInstallReport>;
 /** 角色 preset 挂载的容器面（dsh-agent-presets roster 的最小结构类型）。 */
 export interface PresetMountLike {

@@ -37,6 +37,8 @@ export class KanbanProvider extends Service {
     // P1 实测闸装配（组合根）：complete 前派生 GateOutcome → 分支核对 → 实测执行/打回/警报。
     // hook 绝不 throw：意外异常记日志并返回 null（基建故障静默，既有决议）。
     // diff 基准：规格卡 targetBranch 优先，回落 body 的 TARGET_BRANCH（resolveDiffBase）。
+    // 若声明值恰好是当前 feature branch（常见于 TARGET_BRANCH 指实施分支），改用 origin/HEAD；
+    // 默认分支不可解析时保留 null diff，让纯策略层按既有 alarm-skip 留痕，不能把自 diff 为空误判为无测试。
     this.service.setGateHook(async (task, handoff): Promise<GateHookVerdict> => {
       try {
         // 热读取（同 wikiVault.baseUrl 先例，getEffective）：配置面板改 gates 后无需重建即生效。
@@ -44,8 +46,18 @@ export class KanbanProvider extends Service {
         const metadata = (handoff.metadata ?? {}) as Record<string, unknown>;
         const wt = typeof metadata['worktree_dir'] === 'string' ? metadata['worktree_dir'] : '';
         // 同步直读链规格卡 targetBranch（不 snapshot），交 resolveDiffBase 按「字段 > body 文本」取基准
-        const base = resolveDiffBase(task.body ?? '', this.service.specCardBranchOf(task.chainId));
+        let base = resolveDiffBase(task.body ?? '', this.service.specCardBranchOf(task.chainId));
+        let currentBranch: string | null = null;
         let diffFiles: string[] | null = null;
+        if (wt.trim() && base) {
+          currentBranch = await gitCurrentBranch(wt);
+          if (!currentBranch) {
+            base = null;
+          } else if (base === currentBranch) {
+            const defaultBranch = await gitDefaultBranch(wt);
+            base = defaultBranch && defaultBranch !== currentBranch ? defaultBranch : null;
+          }
+        }
         if (wt.trim() && base) {
           const diff = await gitDiffNames(wt, base);
           // 声明的基准分支在仓库中不存在（bad revision）→ 声明方硬错误：bounce 打回修正（不静默不误警）；
@@ -62,7 +74,7 @@ export class KanbanProvider extends Service {
         if (outcome.kind === 'alarm-skip') return { skipped: true, reason: outcome.reason };
         if (outcome.kind === 'bounce') return { ok: false, detail: outcome.reason };
         // run：分支一致性核对（⑦ 不一致由静默 skip 升级为 bounce 打回）
-        const current = await gitCurrentBranch(outcome.commands[0]!.cwd);
+        const current = currentBranch ?? await gitCurrentBranch(outcome.commands[0]!.cwd);
         if (!branchMatches(current, metadata['branch']))
           return { ok: false, detail: `分支不一致：声明 ${String(metadata['branch'] ?? '')}，实际 ${current ?? 'unknown'}——先同步分支再重交` };
         const report = await runGateCommands(outcome.commands, { timeoutMs: cfg.timeoutMs, forbidden: cfg.forbidden });
@@ -147,6 +159,17 @@ export class KanbanProvider extends Service {
 function gitCurrentBranch(wt: string): Promise<string | null> {
   return new Promise((resolve) => {
     const child = spawn('git', ['-C', wt, 'rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => resolve(code === 0 ? out.trim() || null : null));
+  });
+}
+
+/** origin/HEAD 的跟踪分支是当前 feature branch 被派生的默认基准。无该符号引用时返回 null。 */
+function gitDefaultBranch(wt: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn('git', ['-C', wt, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { stdio: ['ignore', 'pipe', 'ignore'] });
     let out = '';
     child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
     child.on('error', () => resolve(null));

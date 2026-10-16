@@ -5,8 +5,9 @@ import type { WikiWorker } from '../roles/wiki-worker.js';
 import type { Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 
-function guard(action: Parameters<typeof can>[0], caller: ToolCaller) {
+function guard(action: Parameters<typeof can>[0], caller: ToolCaller, taskId?: string) {
   if (!can(action, caller.actor, null)) throw new Error('permission denied: ' + action);
+  if (!taskId || !caller.boundTaskId || taskId !== caller.boundTaskId) throw new Error('permission denied: prefetch task must match the bound task');
 }
 
 /** 预取工具工厂（W 角色 agent scope）：file/external/kb 三模式，产物引用登记（原汁原味，禁压缩）。 */
@@ -22,7 +23,7 @@ export function buildPrefetchTools(worker: WikiWorker, getTask: (taskId: string)
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string; source: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('prefetch', caller);
+        guard('prefetch', caller, args.taskId);
         const task = await getTask(args.taskId);
         const out = await worker.executePrefetch(task, 'file', args.source);
         return out as unknown as JsonValue;
@@ -38,7 +39,7 @@ export function buildPrefetchTools(worker: WikiWorker, getTask: (taskId: string)
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string; source?: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('prefetch', caller);
+        guard('prefetch', caller, args.taskId);
         const task = await getTask(args.taskId);
         const out = await worker.executePrefetch(task, 'external', args.source ?? '');
         return out as unknown as JsonValue;
@@ -54,7 +55,7 @@ export function buildPrefetchTools(worker: WikiWorker, getTask: (taskId: string)
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string; source?: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('prefetch', caller);
+        guard('prefetch', caller, args.taskId);
         const task = await getTask(args.taskId);
         const out = await worker.executePrefetch(task, 'kb', args.source ?? '');
         return out as unknown as JsonValue;

@@ -100,7 +100,7 @@ export async function handleReviewCompletion(
       : 'D 已按上一轮 issues 返工。按 persona 对返工产物实证校验+评审，输出 verdict+issues 入交接 metadata.review_evidence。',
     '## 上一轮评审未通过 issues（必须先逐条对账，再提新问题）',
     formatIssues(evidence.issues) || '  -（无）',
-    '对账规则：每条旧 issue 给出三态结论——已修复（resolved=true）/未修复（resolved=false，detail 原样沿用）/部分修复（resolved=false，detail 注明剩余部分）；未修复旧 issue 必须原样保留在 issues 中，禁止跳过对账只提新问题。',
+    '对账规则：每条旧 issue 给出三态结论——已修复（resolved=true）/未修复（resolved=false，problem/detail 原样沿用）/部分修复（resolved=false，problem/detail 注明剩余部分）；保留原 suggestion/fix、refs、legacy；未修复旧 issue 必须原样保留，禁止跳过对账只提新问题。',
   ].join('\n');
   const cycle = await deps.kanban.createReworkCycle({
     sourceTaskId: currentTarget.id,

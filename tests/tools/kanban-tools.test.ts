@@ -108,5 +108,25 @@ describe('kanban tools', () => {
     expect(bad.join('; ')).toMatch(/metadata.*must be an object/);
     const ok = validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } } }, '');
     expect(ok).toEqual([]);
+    const schema = t.parameters as unknown as { properties?: { metadata?: { description?: string } } };
+    expect(schema.properties?.metadata?.description).toContain('metadata.worktree_dir');
+  });
+
+  it('kanban_complete returns actionable D v1 worktree_dir guidance without blocking on a missing field', async () => {
+    const service = svc();
+    const chain = await service.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+    const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+    await service.claimTask(task.id, 'system');
+    const tools = buildKanbanTools(service, () => ({ actor: 'd' as Actor, boundTaskId: task.id }));
+    const complete = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { execute(args: unknown): Promise<unknown> };
+
+    await expect(complete.execute({
+      taskId: task.id,
+      summary: 'implementation',
+      metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+    })).rejects.toThrow(/metadata\.worktree_dir.*absolute.*task body.*status unchanged/i);
+    const state = await service.snapshot();
+    expect(state.tasks.get(task.id)?.status).toBe('running');
+    expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
   });
 });

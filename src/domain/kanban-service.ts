@@ -1,6 +1,8 @@
 // src/domain/kanban-service.ts
+import { isAbsolute } from 'node:path';
 import type { EventStore } from './event-store.js';
 import { project, applyTo } from './projection.js';
+import { transitionTask } from './state-machine.js';
 import { can, type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
@@ -59,6 +61,16 @@ function reviewAdviceSection(body: string): string | undefined {
 
 /** 返工卡「本轮修复清单」节（2026-09-15 P0-3）：系统确定性注入上一轮评审 issues 全文——
  *  旧实现 body 逐字拷贝源卡，返工方看不到要修什么 → 全文重写 → 判据面再生（ch_1_mu235xfz 根因 L1/L4）。 */
+function appendIssueTextFields(lines: string[], issue: ReviewIssue): void {
+  if (issue.problem) lines.push(`  - 违反: ${issue.problem}`);
+  if (issue.detail && issue.detail !== issue.problem) {
+    lines.push(`  - ${issue.problem ? 'detail' : '说明'}: ${issue.detail}`);
+  }
+  const suggestion = issue.suggestion || issue.fix;
+  if (suggestion) lines.push(`  - 建议改法: ${suggestion}`);
+  if (issue.suggestion && issue.fix && issue.suggestion !== issue.fix) lines.push(`  - fix: ${issue.fix}`);
+}
+
 function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
   if (!issues || issues.length === 0) return '\n\n## 本轮修复清单\n未提供 issues；先核对上轮拒绝原因，不猜测修复范围。';
   const unresolved = issues.filter((i) => i.resolved !== true);
@@ -79,9 +91,7 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
       if (i.evidence) lines.push(`  - evidence: ${JSON.stringify(i.evidence)}`);
       if (i.location) lines.push(`  - 定位: ${i.location}`);
       if (i.basis) lines.push(`  - 依据: ${i.basis}`);
-      if (i.problem) lines.push(`  - 违反: ${i.problem}`);
-      if (i.detail) lines.push(`  - 说明: ${i.detail}`);
-      if (i.fix) lines.push(`  - 建议改法: ${i.fix}`);
+      appendIssueTextFields(lines, i);
     }
   }
   if (resolved.length > 0) {
@@ -93,9 +103,7 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
       if (i.evidence) lines.push(`  - evidence: ${JSON.stringify(i.evidence)}`);
       if (i.location) lines.push(`  - 定位: ${i.location}`);
       if (i.basis) lines.push(`  - 依据: ${i.basis}`);
-      if (i.problem) lines.push(`  - 违反: ${i.problem}`);
-      if (i.detail) lines.push(`  - 说明: ${i.detail}`);
-      if (i.fix) lines.push(`  - 建议改法: ${i.fix}`);
+      appendIssueTextFields(lines, i);
     }
   }
   return lines.join('\n');
@@ -116,6 +124,10 @@ export type EvidenceCheckSummary = { results: Array<{ title: string; severity: s
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export class KanbanService {
   private state: BoardState;
+  /** Execution guards require a synchronous read of persisted task state. */
+  snapshotSync(): BoardState {
+    return project(this.store.readAllSync());
+  }
   private readonly store: EventStore;
   // kb_url host 前缀硬校验基准（config.wikiVault.baseUrl）。null = 不校验前缀（兼容测试/旧调用）。
   // 配置面板热生效：改为 getter，每次校验时取最新值——改 baseUrl 无需重建服务。
@@ -351,7 +363,15 @@ export class KanbanService {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');
+    transitionTask(t.status, 'task/completed');
     if (!handoff.summary.trim()) throw new Error('handoff summary required');
+    const checklistChain = this.state.chains.get(t.chainId);
+    if (t.assignee === 'd' && t.mode === 'execute' && checklistChain?.checklistContractVersion === 1) {
+      const worktreeDir = handoff.metadata?.['worktree_dir'];
+      if (typeof worktreeDir !== 'string' || !worktreeDir || worktreeDir.trim() !== worktreeDir || !isAbsolute(worktreeDir)) {
+        throw new Error('kanban_complete input error: metadata.worktree_dir is required for D(execute) on checklist-v1 chains and must be a non-empty absolute path string (example: /repo/.worktrees/feature). Put it inside metadata; a path written only in the task body is not used. Correct the argument and retry while the task is running; this validation error leaves status unchanged. If the task is already blocked, use kanban_comment with the original reason and required action, wait for human task-level unblock, then claim before retrying.');
+      }
+    }
     // D(execute) 完成必须带 git 产物证据（changed_files + commit/push 至少其一）——
     // 执行者语义硬校验；human 为信任锚（GUI 强制收尾）可豁免，但链完成门禁仍会拦截无证据链。
     if (t.assignee === 'd' && t.mode === 'execute' && actor !== 'human' && !hasDeliveryEvidence(handoff)) {
@@ -625,10 +645,10 @@ export class KanbanService {
     return this.state.tasks.get(taskId)!;
   }
 
-  async comment(taskId: string, body: string, actor: Actor): Promise<KanbanEvent> {
+  async comment(taskId: string, body: string, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<KanbanEvent> {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
-    if (!can('comment', actor, t)) throw new Error('permission denied');
+    if (!can('comment', actor, t, opts)) throw new Error('permission denied');
     return this.emit({ chainId: t.chainId, taskId, kind: 'task/commented', payload: { body }, author: actor, at: Date.now() });
   }
 
@@ -796,7 +816,9 @@ export class KanbanService {
           branch: metadata['branch'], worktree_dir: metadata['worktree_dir'] }
       : { artifacts_path: metadata['artifacts_path'], page_path: metadata['page_path'] };
     const facts = source.assignee === 'd' ? ['changed_files', 'commit_hash', 'push', 'tdd'] : ['artifacts_path', 'pt_decision', 'checklist_contract'];
-    const advice = reviewAdviceSection(source.body);
+    const advice = source.assignee === 'd' && source.body.includes('PT pass 留档的非阻塞建议')
+      ? undefined
+      : reviewAdviceSection(source.body);
     const adviceFence = '`'.repeat(Math.max(3, ...[...(advice ?? '').matchAll(/`+/g)].map(match => match[0].length + 1)));
     const previousReview = [...state.events].reverse().find(e => e.taskId === reviewTaskId && e.kind === 'review/failed');
     const body = [
@@ -808,7 +830,7 @@ export class KanbanService {
       '凭据由系统在会话装配期注入',
       '## 源卡关键事实摘要',
       `source=${source.id} status=${source.status}`,
-      `已完成项: ${state.handoffs.get(source.id)?.summary ?? '(缺失)'}`,
+      ...(source.assignee === 'p' ? [] : [`已完成项: ${state.handoffs.get(source.id)?.summary ?? '(缺失)'}`]),
       ...facts.filter(key => metadata[key] !== undefined).map(key => `${key}=${JSON.stringify(metadata[key])}`),
       `上轮被拒原因: ${reason || (previousReview ? 'review/failed seq=' + previousReview.seq : '(缺失)')}`,
       ...(advice ? [adviceFence + 'markdown', advice, adviceFence] : []),

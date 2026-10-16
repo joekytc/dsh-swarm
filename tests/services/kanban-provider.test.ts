@@ -3,7 +3,7 @@ import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Config, type KanbanConfig } from '../../src/config.js';
@@ -296,6 +296,48 @@ describe('KanbanProvider gate hook diff 基准故障分类（真实 git）', () 
       tdd: { test_files: ['tests/a.test.ts'] },
     },
     completedAt: Date.now(),
+  });
+
+  it('TARGET_BRANCH 等于当前 feature branch 时，按 origin/HEAD 检测已提交的 JS 测试文件', async () => {
+    const env = await setup('TARGET_BRANCH=feat', false);
+    try {
+      const mainCommit = git(env.wt, 'rev-parse', 'main').trim();
+      git(env.wt, 'update-ref', 'refs/remotes/origin/main', mainCommit);
+      git(env.wt, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+
+      mkdirSync(join(env.wt, 'src'), { recursive: true });
+      writeFileSync(join(env.wt, 'src', 'a.js'), 'export const value = 1;\n');
+      mkdirSync(join(env.wt, 'tests'), { recursive: true });
+      writeFileSync(join(env.wt, 'tests', 'a.test.js'), "import { it } from 'vitest';\nit('runs', () => {});\n");
+      git(env.wt, 'add', 'src/a.js', 'tests/a.test.js');
+      git(env.wt, 'commit', '-m', 'add implementation and test');
+      const commitHash = git(env.wt, 'rev-parse', 'HEAD').trim();
+
+      const vitestBin = join(env.wt, 'node_modules', '.bin', 'vitest');
+      mkdirSync(join(env.wt, 'node_modules', '.bin'), { recursive: true });
+      writeFileSync(vitestBin, '#!/bin/sh\nexit 0\n');
+      chmodSync(vitestBin, 0o755);
+
+      const done = await env.provider.service.completeTask(env.dTaskId, {
+        summary: 'impl',
+        metadata: {
+          worktree_dir: env.wt,
+          commit_hash: commitHash,
+          branch: 'feat',
+          changed_files: ['src/a.js', 'tests/a.test.js'],
+          push: 'origin/feat',
+          tdd: { test_files: ['tests/a.test.js'], test_first: true },
+        },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: env.dTaskId });
+
+      expect(done.status).toBe('done');
+      const taskEvents = (await env.provider.service.snapshot()).events.filter((event) => event.taskId === env.dTaskId);
+      const gatePassed = taskEvents.find((event) => event.kind === 'task/gate-passed');
+      expect(gatePassed).toBeDefined();
+      expect(taskEvents.map((event) => event.kind)).not.toContain('task/gate-skipped');
+      expect(String(gatePassed?.payload['detail'])).toContain('npx --no-install vitest run tests/a.test.js');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
   it('声明的基准分支不存在（bad revision）→ gate bounce 打回，不再静默/误警放行', async () => {

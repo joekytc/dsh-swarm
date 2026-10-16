@@ -87,11 +87,11 @@ function turnEndFake(turns: Array<{ type: string; time?: number; data: Record<st
   };
 }
 
-async function setupTask(completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file') {
+async function setupTask(completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-'));
   const svc = new KanbanService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
-  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', targetBranch);
   await svc.approveSpecCard(card.id, 'human');
   const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
   return { svc, dir, t, card };
@@ -109,7 +109,8 @@ function fakeToolRegistry() {
     registered,
     register(def: { name?: string }) { registered.push(def); },
     get(name: string, _scope?: unknown) { return registered.find((d) => d.name === name); },
-    guard: (_g: unknown) => {},
+    guard: (_g: unknown) => () => {},
+    restrict: (_filter: unknown) => () => {},
   };
 }
 
@@ -127,7 +128,7 @@ async function runRoleCaptureGuards(assignee: 'p' | 'w' | 'pt', mode: 'openspec'
     get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
     agent: { session: { append: (k: string, v: unknown) => { appends.push([k, v]); } } },
     // register：installRoleTools 探测 registry 用（truthy 才继续；缺省会导致 registry.register 未定义抛错）
-    tools: { register: () => () => {}, guard: (g: (e: unknown) => string | undefined) => { guards.push(g); } },
+    tools: { register: () => () => {}, guard: (g: (e: unknown) => string | undefined) => { guards.push(g); return () => {}; }, restrict: () => () => {}, get: () => undefined },
     on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
   };
   const agents = {
@@ -359,7 +360,7 @@ describe('AgentRunner', () => {
             pending.push((async () => {
               // 落盘形态：{type,seq,time,data:{name}}（经 toolName 才读得到 name）
               events.push({ type: 'tool-call', seq: events.length + 1, time: Date.now(), data: { name: 'kanban_comment' } });
-              await svc.comment(t.id, '交付内容写进评论里', 'w').then(() => {});
+              await svc.comment(t.id, '交付内容写进评论里', 'w', { boundTaskId: t.id }).then(() => {});
             })());
           });
           const whenIdle = vi.fn(async () => { await Promise.all(pending); });
@@ -744,7 +745,7 @@ describe('AgentRunner', () => {
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
         agent: { session: { append: (k: string, v: unknown) => { appends.push([k, v]); } } },
-        tools: undefined,
+        tools: { register: () => () => {}, guard: () => () => {} },
         on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
       };
       const agents = {
@@ -1174,8 +1175,8 @@ describe('AgentRunner', () => {
   it('Q3 P: sandbox danger-full-access + plan write guard mounted (openspec/changes 写边界)', async () => {
     const { appends, guards } = await runRoleCaptureGuards('p', 'openspec');
     expect(appends).toContainEqual(['sandbox/mode', { mode: 'danger-full-access', source: 'delegation' }]);
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     // 写源码 → 拒绝（禁改动源码为工具级硬约束）
     expect(g({ name: 'write', arguments: { path: '/ws/main/src/foo.ts' } })).toContain('openspec/changes');
     expect(g({ name: 'bash', arguments: { command: 'git commit -m x' } })).toContain('git');
@@ -1187,8 +1188,8 @@ describe('AgentRunner', () => {
   it('Q3 W: sandbox danger-full-access + read-only guard mounted (fs 零写)', async () => {
     const { appends, guards } = await runRoleCaptureGuards('w', 'file');
     expect(appends).toContainEqual(['sandbox/mode', { mode: 'danger-full-access', source: 'delegation' }]);
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     // 一切 fs 写拒绝（含 openspec/changes 内）
     expect(g({ name: 'write', arguments: { path: '/ws/main/openspec/changes/autoNote-tab/design.md' } })).toMatch(/write-to-repo-source-denied/);
   });
@@ -1197,11 +1198,11 @@ describe('AgentRunner', () => {
     const { appends, guards } = await runRoleCaptureGuards('pt', 'review-plan');
     expect(appends).toContainEqual(['sandbox/mode', { mode: 'workspace-write', source: 'delegation' }]);
     expect(appends).not.toContainEqual(['sandbox/mode', { mode: 'danger-full-access', source: 'delegation' }]);
-    expect(guards).toHaveLength(1); // 既有只读护栏
+    expect(guards).toHaveLength(2); // task lifecycle + 既有只读护栏
   });
 
   it('DT 上下文注入评审引擎配置事实（managed）——模型不再靠陈旧交接猜模式', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl');
+    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl', 'develop');
     try {
       let ctx = '';
       const cfg = { reviewEngine: { mode: 'managed', managed: { provider: 'jz', model: 'deepseek-v4-flash' } } };
@@ -1222,7 +1223,7 @@ describe('AgentRunner', () => {
   });
 
   it('DT 上下文注入委托模式（delegate）→ preview→rule→自评', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl');
+    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl', 'develop');
     try {
       let ctx = '';
       const probeOcrFn = vi.fn(async () => ({ installed: true, version: 'v1', binPath: '/usr/local/bin/ocr' }));
@@ -1291,10 +1292,14 @@ describe('AgentRunner', () => {
 });
 
 /** OpenSpec checklist contract 注入测试：v1 链（P 已交合同）+ 指定阶段的 running 卡。 */
-async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' | 'review-impl' | 'kb', opts: { v1: boolean; refs?: string[] } = { v1: true }) {
+async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' | 'review-impl' | 'kb', opts: { v1: boolean; refs?: string[]; targetBranch?: string } = { v1: true }) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-'));
   const svc = new KanbanService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', ...(opts.v1 ? { checklistContractVersion: 1 as const } : {}) }, 'human');
+  if (opts.targetBranch) {
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', opts.targetBranch);
+    await svc.approveSpecCard(card.id, 'human');
+  }
   const contract = {
     checklistContractVersion: 1 as const,
     artifactsPath: '/ws/main/openspec/changes/add-tab',
@@ -1314,7 +1319,7 @@ async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' |
     // W3 语义前提：链上已有终态 D(execute)
     const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute' }, 'v');
     await svc.claimTask(d.id, 'system');
-    await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a'], commit_hash: 'abc123', push: true, tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+    await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a'], commit_hash: 'abc123', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
   }
   const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee, mode }, 'v');
   return { svc, dir, t, contract };
@@ -1389,7 +1394,7 @@ describe('resume delta input', () => {
     try {
       await svc.claimTask(t.id, 'system');
       await svc.blockTask(t.id, 'needs a decision', 'system');
-      await svc.comment(t.id, 'model evidence must not return', 'd');
+      await svc.comment(t.id, 'model evidence must not return', 'd', { boundTaskId: t.id });
       await svc.comment(t.id, 'H'.repeat(240), 'human');
       await svc.unblockTask(t.id, 'approved specific retry', 'human');
       const state = await svc.snapshot();
@@ -1547,7 +1552,7 @@ it('D resume repeats branch in both next-step and checklist completion requireme
 });
 
 it('DT resume refreshes current review-engine procedure and scoped test discipline', async () => {
-  const { svc, dir, t: task } = await setupChecklistChain('dt', 'review-impl');
+  const { svc, dir, t: task } = await setupChecklistChain('dt', 'review-impl', { v1: true, targetBranch: 'develop' });
   try {
     task.body = 'FULL_BODY_MUST_NOT_REPLAY';
     const config = { reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } } };
@@ -1564,7 +1569,7 @@ it('DT resume refreshes current review-engine procedure and scoped test discipli
     expect(managed).not.toContain('FULL_BODY_MUST_NOT_REPLAY');
     config.reviewEngine.mode = 'delegate';
     const delegated = buildContext(provider, task, await svc.snapshot(), true);
-    expect(delegated).toContain("ocr_review{sub:'preview'}");
+    expect(delegated).toContain("ocr_review{sub:'preview', from:'develop'");
     expect(delegated).toContain("ocr_review{sub:'rule'}");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

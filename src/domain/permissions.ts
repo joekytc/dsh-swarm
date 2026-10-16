@@ -2,7 +2,7 @@ import type { Role, Task } from './types.js';
 
 export type KanbanAction =
   | 'create-task' | 'create-chain' | 'claim' | 'complete' | 'block' | 'unblock'
-  | 'comment' | 'heartbeat' | 'archive'
+  | 'comment' | 'view' | 'heartbeat' | 'archive'
   | 'spec-approve' | 'spec-edit' | 'spec-attach' | 'wiki-write' | 'wiki-read' | 'prefetch'
   | 'audit-confirm' // 链完成验收核对确认（仅 human）
   | 'update-title' // 链/任务标题改名（仅 human，GUI）
@@ -31,6 +31,8 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
     case 'heartbeat':
       return bound;
     case 'comment':
+      return actor === 'human' || actor === 'system' || actor === 'v' || bound;
+    case 'view':
       return true;
     case 'unblock':
       return actor === 'human';
@@ -48,8 +50,8 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
       // 交付质量链：w 写 KB 正文；dt 仅写 projects/<repoSlug>/<chain>/review/ 评审命名空间（ToolGuard 层再收窄路径）
       return actor === 'w' || actor === 'dt';
     case 'wiki-read':
-      // w/d 读 KB 正文；dt 需读 KB 校验（评审只读）；pt 无 wiki 工具面
-      return actor === 'w' || actor === 'd' || actor === 'dt';
+      // w/d/p 读 KB 正文；dt 需读 KB 校验（评审只读）；pt 无 wiki 工具面
+      return actor === 'w' || actor === 'd' || actor === 'p' || actor === 'dt';
     case 'prefetch':
       return actor === 'w';
     case 'audit-confirm':

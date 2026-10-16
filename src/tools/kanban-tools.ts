@@ -4,12 +4,12 @@ import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { KanbanService } from '../domain/kanban-service.js';
 import { can } from '../domain/permissions.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
-import type { TaskMode, Role } from '../domain/types.js';
+import type { TaskMode, Role, Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 export type { ToolCaller } from './tool-caller.js';
 
-function guard(action: Parameters<typeof can>[0], caller: ToolCaller, task = null) {
-  if (!can(action, caller.actor, task)) throw new Error('permission denied: ' + action);
+function guard(action: Parameters<typeof can>[0], caller: ToolCaller, task: Task | null = null) {
+  if (!can(action, caller.actor, task, { boundTaskId: caller.boundTaskId })) throw new Error('permission denied: ' + action);
 }
 
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
@@ -24,7 +24,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('comment', caller);
+        guard('view', caller);
         const state = await service.snapshot();
         const task = state.tasks.get(args.taskId);
         if (!task) throw new Error('unknown task: ' + args.taskId);
@@ -42,7 +42,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { chainId: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('comment', caller);
+        guard('view', caller);
         const state = await service.snapshot();
         const chain = state.chains.get(args.chainId);
         if (!chain) throw new Error('unknown chain: ' + args.chainId);
@@ -98,7 +98,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         // metadata 用官方 object schema（2026-09-21：{type:'json'} 不施加约束，模型双重编码字符串静默
         // 穿透到 delivery 闸才爆出误导性 "delivery required"——open object = 必须对象、键值任意，字符串
         // 由运行时 ToolArgsError "must be an object" 单轮拦截。additionalProperties 必填（DSL 硬规则）。
-        metadata: { type: 'object', additionalProperties: true, description: 'Machine-readable handoff: changed_files/verification/kb_url... W3/kb may add report = { requirement, status, branch, tasks: [{ ref, text, done }], acceptance, verification, leftovers?, todos? } (delivery-report fields; tasks mirrors the OpenSpec plan checklist openspec/changes/<id>/tasks.md verbatim, done = checked; ref = the dsh-task marker ref — REQUIRED on checklist-contract v1 chains, optional/legacy-compatible otherwise). Pass the object itself — never a JSON-encoded string.' },
+        metadata: { type: 'object', additionalProperties: true, description: 'Machine-readable handoff: changed_files/verification/kb_url... W3/kb may add report = { requirement, status, branch, tasks: [{ ref, text, done }], acceptance, verification, leftovers?, todos? } (delivery-report fields; tasks mirrors the OpenSpec plan checklist openspec/changes/<id>/tasks.md verbatim, done = checked; ref = the dsh-task marker ref — REQUIRED on checklist-contract v1 chains, optional/legacy-compatible otherwise). D(execute) on checklist-v1 chains also requires metadata.worktree_dir as a non-empty absolute execution-worktree path inside this object; a path in task body is not used. Pass the object itself — never a JSON-encoded string.' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string; summary: string; metadata?: JsonValue }, exec?: ToolExecContext) {
@@ -147,7 +147,10 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { taskId: string; body: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        const ev = await service.comment(args.taskId, args.body, caller.actor);
+        const task = (await service.snapshot()).tasks.get(args.taskId);
+        if (!task) throw new Error('unknown task: ' + args.taskId);
+        guard('comment', caller, task);
+        const ev = await service.comment(args.taskId, args.body, caller.actor, { boundTaskId: caller.boundTaskId });
         return ev as unknown as JsonValue;
       },
     }),
@@ -161,7 +164,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
       async execute(args: { assignee?: Role; status?: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        guard('comment', caller);
+        guard('view', caller);
         const list = await service.listTasks(args as never);
         return list as unknown as JsonValue;
       },

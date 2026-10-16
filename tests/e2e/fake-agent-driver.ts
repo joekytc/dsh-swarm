@@ -84,7 +84,7 @@ export async function runFullChain(
       await svc.completeTask(t.id, { summary: 'plan', metadata: { artifacts_path: E2E_CONTRACT.artifactsPath, pt_decision: ptDecision, checklist_contract: E2E_CONTRACT }, completedAt: Date.now() }, 'p', { boundTaskId: t.id });
     } else if (step.assignee === 'd') {
       // v2 D=执行者：complete 必须带 git 产物证据（changed_files + commit_hash/push）与 TDD 声明（tdd.test_files）
-      await svc.completeTask(t.id, { summary: 'impl', metadata: { changed_files: ['auth.ts'], verification: ['pytest'], commit_hash: 'deadbeef', push: true, tdd: { test_files: ['tests/test_auth.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: t.id });
+      await svc.completeTask(t.id, { summary: 'impl', metadata: { changed_files: ['auth.ts'], verification: ['pytest'], commit_hash: 'deadbeef', push: true, worktree_dir: '/ws/.worktrees/feature', tdd: { test_files: ['tests/test_auth.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: t.id });
     } else if (step.assignee === 'pt') {
       await svc.completeTask(t.id, { summary: 'reviewed', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'pass', issues: [] } }, completedAt: Date.now() }, 'pt', { boundTaskId: t.id });
     } else if (step.assignee === 'dt') {

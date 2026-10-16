@@ -7,16 +7,18 @@ import { isRoleComposed } from '../dispatcher/session-identity.js';
 export { isRoleComposed };
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
-export declare function isReviewNamespacePath(pagePath: string, chainId: string): boolean;
+export declare function isReviewNamespacePath(pagePath: string, chainId: string, repoSlug?: string, prefix?: string): boolean;
 /**
  * DT 写护栏 = PT 只读护栏（源码/git/写标记 bash 拒绝）+ wiki_write 仅 review namespace 收窄。
  * repoRoot 为 D 目标仓库；chainId 用于 wiki 评审命名空间校验。
  */
-export declare function buildDTWriteGuard(repoRoot: string, chainId: string): (execution: {
+export declare function buildDTWriteGuard(repoRoot: string, chainId: string, prefix?: string | (() => string)): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
-export declare function buildReadOnlyWriteGuard(_repoRoot: string): (execution: {
+export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
+    skipGitCheck?: boolean;
+}): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
@@ -48,7 +50,17 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     wiki: WikiVaultClient;
     taskId?: string;
     kbMode?: 'remote' | 'local';
+    getPagePrefix?: () => string;
 }): Promise<void>;
+/** Global execution boundary for persisted kbn task sessions and their children. */
+export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, opts?: {
+    kbMode?: 'remote' | 'local';
+    pagePrefix?: string | (() => string);
+}): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
 export interface SubagentGuardDeps {
@@ -57,6 +69,7 @@ export interface SubagentGuardDeps {
     /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
      *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
     readPreset?(agent: unknown): string;
+    getPagePrefix?(): string;
 }
 /** 全局子代理写护栏：仅 DT 角色会话的"子代理"（preset === 'kanban-dt' 且
  *  header.parentSession 为 kbn-<taskId> 前缀）应用 buildDTWriteGuard。判据：parentSession
@@ -120,7 +133,20 @@ export interface StandaloneDtGuardDeps {
     /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
      *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
     readPreset?(agent: unknown): string;
+    getPagePrefix?(): string;
 }
+export declare function buildStandaloneWGuard(deps?: StandaloneDtGuardDeps & {
+    kbMode?: 'remote' | 'local';
+}): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
+export declare function buildStandalonePtGuard(deps?: StandaloneDtGuardDeps): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (execution: {
     name?: string;
     arguments?: unknown;
@@ -137,5 +163,5 @@ export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (e
  *  工具边界只放行 projects/... 命名空间——双锁死（任何路径都写不进）。与链上 DT local
  *  行为一致（走 skill/fs 工具而非 wiki 原语）；wiki_read/wiki_search 不受写路径白名单
  *  约束，照常注册。
- *  registry 缺失（测试裸 Context）→ return，与 registerMainSessionTools 同款防御。 */
+ *  registry 缺失会阻止 dispatcher 启动，避免无守卫的独立评审工具面。 */
 export declare function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider): void;

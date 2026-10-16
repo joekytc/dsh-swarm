@@ -26,7 +26,7 @@ async function freshChain() {
   await svc.completeTask(w2.id, { summary: 'sync', metadata: { kb_url: 'http://kb/1', page_path: 'projects/x/plan.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute', parents: [w2.id] }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 结果沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
   return { svc, dir, chain, w3 };
@@ -89,7 +89,7 @@ describe('buildCompletionMessage', () => {
       await svc.approveSpecCard(card2.id, 'human');
       const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
       const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
       await svc.completeTask(w3b.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
@@ -114,7 +114,7 @@ describe('buildCompletionMessage', () => {
       await svc2.approveSpecCard(card2.id, 'human');
       const d2 = await svc2.createTask({ chainId: chain2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
       await svc2.claimTask(d2.id, 'system');
-      await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
+      await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
       const w3b = await svc2.createTask({ chainId: chain2.id, title: 'w3b', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc2.claimTask(w3b.id, 'system');
       await svc2.completeTask(w3b.id, { summary: 's', metadata: { kb_url: '', page_path: 'wiki/local.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
@@ -179,7 +179,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       await svc.approveSpecCard(card2.id, 'human');
       const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
       const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
       await svc.completeTask(w3b.id, {
@@ -213,7 +213,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
         await svc2.approveSpecCard(card2.id, 'human');
         const d2 = await svc2.createTask({ chainId: c2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
         await svc2.claimTask(d2.id, 'system');
-        await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
+        await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
         const w3c = await svc2.createTask({ chainId: c2.id, title: 'w3c', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
         await svc2.claimTask(w3c.id, 'system');
         await svc2.completeTask(w3c.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ tasks: [] }) }, completedAt: Date.now() }, 'w', { boundTaskId: w3c.id });
@@ -276,7 +276,7 @@ describe('parseChainReportForChain（v1/legacy 分版）', () => {
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
       const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
       await svc.claimTask(d.id, 'system');
-      await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+      await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
       const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
       await svc.claimTask(w3.id, 'system');
       await svc.completeTask(w3.id, {

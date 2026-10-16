@@ -2,6 +2,7 @@ node_modules/
 *.tsbuildinfo
 .superpowers/
 .history
+.learnings
 
 # build artifacts / tool caches
 *.tgz

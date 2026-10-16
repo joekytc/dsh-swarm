@@ -4,6 +4,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JSON_SCHEMA, load as loadYaml, Type } from 'js-yaml';
+import type { Context } from '@deepseek-ai/cordis';
+import { registerRoleRuntimeCleanup } from './runtime-lifecycle.js';
 
 /**
  * 角色裁剪 preset 的双路安装：
@@ -147,15 +149,23 @@ export async function registerRolePresets(
   registry: PresetRegistryLike,
   ids: readonly string[],
   pkgDir = packagePresetsDir(),
+  signal?: AbortSignal,
 ): Promise<{ registered: string[]; failed: string[]; disposers: Array<() => Promise<void>> }> {
   const registered: string[] = [];
   const failed: string[] = [];
   const disposers: Array<() => Promise<void>> = [];
   for (const id of ids) {
+    if (signal?.aborted) break;
     const definition = readPresetDefinition(pkgDir, id);
     if (!definition) continue;
     try {
-      disposers.push(await registry.register(definition));
+      const dispose = await registry.register(definition);
+      if (signal?.aborted) {
+        try { await dispose(); }
+        catch (err) { console.warn('[dsh-swarm] role preset cancellation cleanup failed ' + id + ': ' + String(err)); }
+        break;
+      }
+      disposers.push(dispose);
       registered.push(id);
     } catch (err) {
       // 插件重 apply 时定义已在 registry：与首次注册语义等价，按成功计
@@ -171,19 +181,32 @@ export async function registerRolePresets(
 }
 
 /** 短轮询等待宿主 agentPresets 服务就绪；超时返回 undefined（降级仅目录写）。 */
-async function waitForPresets(ctx: PresetCtxLike, timeoutMs: number): Promise<PresetRegistryLike | undefined> {
+async function waitForPresets(ctx: PresetCtxLike, timeoutMs: number, signal?: AbortSignal): Promise<PresetRegistryLike | undefined> {
+  if (signal?.aborted) return undefined;
   const started = Date.now();
   return new Promise((resolve) => {
-    const poll = setInterval(() => {
-      const found = ctx.get?.('agentPresets');
+    let settled = false;
+    let poll: ReturnType<typeof setInterval>;
+    const finish = (registry: PresetRegistryLike | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(registry);
+    };
+    const onAbort = () => finish(undefined);
+    poll = setInterval(() => {
+      let found: unknown;
+      try { found = ctx.get?.('agentPresets'); }
+      catch { finish(undefined); return; }
       if (found) {
-        clearInterval(poll);
-        resolve(found as PresetRegistryLike);
+        finish(found as PresetRegistryLike);
       } else if (Date.now() - started >= timeoutMs) {
-        clearInterval(poll);
-        resolve(undefined);
+        finish(undefined);
       }
     }, 500);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -196,29 +219,52 @@ export interface RolePresetInstallReport {
   /** 运行时注册失败的 preset id。 */
   runtimeFailed: string[];
   /** 路径二实际形态：runtime=已注册；unavailable=宿主无 agentPresets 服务（仅目录写生效）。 */
-  runtimeMode: 'runtime' | 'unavailable';
+  runtimeMode: 'runtime' | 'unavailable' | 'aborted';
 }
 
 /**
  * 双路安装入口。目录写同步完成并即时留痕；运行时注册等服务就绪后完成并留痕。
  * 返回前目录写已落盘；注册部分异步收敛（fire-and-forget 调用方须 catch）。
  */
-export async function installRolePresets(ctx: PresetCtxLike, opts: { registerWaitMs?: number } = {}): Promise<RolePresetInstallReport> {
+export async function installRolePresets(ctx: PresetCtxLike, opts: { registerWaitMs?: number; signal?: AbortSignal } = {}): Promise<RolePresetInstallReport> {
+  if (opts.signal?.aborted) return { dirWritten: [], runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
   const dirWritten = writeUserDirPresets();
   console.info('[dsh-swarm] role preset dir write: ' + (dirWritten.length ? dirWritten.join(',') : 'none'));
-  const registry = await waitForPresets(ctx, opts.registerWaitMs ?? REGISTER_WAIT_MS);
+  if (opts.signal?.aborted) return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
+  const registry = await waitForPresets(ctx, opts.registerWaitMs ?? REGISTER_WAIT_MS, opts.signal);
+  if (opts.signal?.aborted) {
+    console.info('[dsh-swarm] role preset runtime registration cancelled after dispose');
+    return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
+  }
   if (!registry) {
     console.warn('[dsh-swarm] role presets installed: dir-write=' + (dirWritten.join(',') || 'none')
       + ' runtime-register=none (agentPresets service unavailable; directory write only)');
     return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'unavailable' };
   }
-  const { registered, failed, disposers } = await registerRolePresets(registry, PRESET_IDS);
+  const { registered, failed, disposers } = await registerRolePresets(registry, PRESET_IDS, packagePresetsDir(), opts.signal);
+  if (opts.signal?.aborted) {
+    const cleanup = await Promise.allSettled(disposers.splice(0).map((dispose) => dispose()));
+    for (const result of cleanup) {
+      if (result.status === 'rejected') console.warn('[dsh-swarm] role preset cancellation cleanup failed: ' + String(result.reason));
+    }
+    console.info('[dsh-swarm] role preset runtime registration cancelled after dispose');
+    return { dirWritten, runtimeRegistered: [], runtimeFailed: failed, runtimeMode: 'aborted' };
+  }
   console.info('[dsh-swarm] role presets installed: dir-write=' + (dirWritten.join(',') || 'none')
     + ' runtime-register=' + (registered.join(',') || 'none')
     + (failed.length ? ' failed=' + failed.join(',') : ''));
-  // 插件卸载/重载时撤销注册，避免宿主 registry 留下失效定义（官方 register 契约：声明方持有 disposer）。
-  (ctx as unknown as { on?(name: string, fn: () => void): unknown }).on?.('dispose', () => {
-    for (const dispose of disposers.splice(0)) void dispose().catch(() => {});
+  // 与全局角色护栏共用一个 Cordis effect；卸载时先撤运行时 preset，再撤护栏。
+  registerRoleRuntimeCleanup(ctx as Context, async () => {
+    const errors: string[] = [];
+    for (const dispose of disposers.splice(0).reverse()) {
+      try { await dispose(); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        errors.push(message);
+        console.warn('[dsh-swarm] role preset runtime cleanup failed: ' + message);
+      }
+    }
+    if (errors.length > 0) throw new Error(errors.join('; '));
   });
   const report: RolePresetInstallReport = { dirWritten, runtimeRegistered: registered, runtimeFailed: failed, runtimeMode: 'runtime' };
   return report;

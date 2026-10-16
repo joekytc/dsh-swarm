@@ -11,8 +11,8 @@ import { semanticParentDeps } from '../domain/task-parents.js';
 import { slimParentMetadata } from './context-dedup.js';
 
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
- *  handoff 的 metadata.checklist_contract——不落父 metadata 瘦身通道，taskRefs 超长不得截断。
- *  legacy 链只注入兼容提示，不伪造 refs。 */
+ *  handoff 的 metadata.checklist_contract。首轮 D/DT/W3 保留完整 refs；D 返工只引用卡体里的 issue refs，
+ *  通过 tasksPath 按需展开其余清单。legacy 链只注入兼容提示，不伪造 refs。 */
 function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3', linkedRework = false): string {
   const chain = state.chains.get(chainId);
   if (!chain || chain.checklistContractVersion !== 1) {
@@ -37,9 +37,36 @@ function checklistContractSection(state: BoardState, chainId: string, stage: 'd'
     '## OpenSpec checklist contract',
     `- artifactsPath: ${c.artifactsPath}`,
     `- tasksPath: ${c.tasksPath}（P 主工作目录源路径；执行副本 = feature worktree 同相对路径）`,
-    `- taskRefs(${c.taskRefs.length}): ${c.taskRefs.join(', ')}`,
+    stage === 'd' && linkedRework
+      ? `- taskRefs(${c.taskRefs.length}): 本轮只处理任务体「本轮修复清单」中的未解决 issue refs；其他 refs 保持原状态，完整清单按需从 tasksPath 读取。`
+      : `- taskRefs(${c.taskRefs.length}): ${c.taskRefs.join(', ')}`,
     duty,
   ].join('\n');
+}
+
+/** PT 已通过后留档的非阻塞建议不属于 D 当前交付范围，避免随任务体重复注入。 */
+function stripNonblockingPtAdvice(body: string): string {
+  if (!body.includes('PT pass 留档的非阻塞建议')) return body;
+  const lines = body.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.trim() === '## 评审遗留建议');
+  if (start < 0) return body;
+  let openFence: { line: number; character: string; length: number } | undefined;
+  for (let index = 0; index < start; index += 1) {
+    const marker = lines[index]!.trim().match(/^(`{3,}|~{3,})/)?.[1];
+    if (!marker) continue;
+    if (!openFence) openFence = { line: index, character: marker[0]!, length: marker.length };
+    else if (marker[0] === openFence.character && marker.length >= openFence.length) openFence = undefined;
+  }
+  if (openFence) {
+    const closing = lines.findIndex((line, index) => {
+      const marker = line.trim().match(/^(`{3,}|~{3,})\s*$/)?.[1];
+      return index > start && marker?.[0] === openFence!.character && marker.length >= openFence!.length;
+    });
+    if (closing < 0 || !lines.slice(openFence.line, closing + 1).join('\n').includes('PT pass 留档的非阻塞建议')) return body;
+    return [...lines.slice(0, openFence.line), ...lines.slice(closing + 1)].join('\n').trim();
+  }
+  const end = lines.findIndex((line, index) => index > start && /^##\s/.test(line.trim()));
+  return [...lines.slice(0, start), ...(end < 0 ? [] : lines.slice(end))].join('\n').trim();
 }
 
 function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | null {
@@ -51,28 +78,61 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
 
 function completeKeys(task: Task): string {
   if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
-  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,tdd(test_files,test_first|skipped.reason)';
+  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(test_files,test_first|skipped.reason)';
   if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=vitest),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason))';
   if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
   return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
 }
 
-function reviewEngineSection(configProvider: ConfigProvider): string {
+function reviewTargetBranch(task: Task, state: BoardState): { branch: string; source: string } | null {
+  const chain = state.chains.get(task.chainId);
+  const spec = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  const isSafe = (branch: string): boolean => /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-');
+  if (spec?.status === 'approved' && typeof spec.targetBranch === 'string') {
+    const branch = spec.targetBranch.trim();
+    if (branch && isSafe(branch)) return { branch, source: 'approved SpecCard.targetBranch' };
+  }
+  for (const parentId of task.parents) {
+    const parent = state.tasks.get(parentId);
+    if (!parent || parent.assignee !== 'd' || parent.mode !== 'execute') continue;
+    const match = parent.body.match(/^[ \t]*TARGET_BRANCH=([A-Za-z0-9._/-]+)[ \t]*$/m);
+    if (match && isSafe(match[1]!)) return { branch: match[1]!, source: `D parent task ${parent.id} TARGET_BRANCH` };
+  }
+  return null;
+}
+
+function reviewEngineSection(configProvider: ConfigProvider, task: Task, state: BoardState): string {
   const re = configProvider.getEffective().reviewEngine as
     | { mode?: 'delegate' | 'managed'; managed?: { provider?: string; model?: string } }
     | undefined;
   const mode = re?.mode ?? 'delegate';
   const provider = re?.managed?.provider ?? '';
   const model = re?.managed?.model ?? '';
+  const base = reviewTargetBranch(task, state);
   return [
+    '## DT diff base',
+    base ? `- target_branch=${base.branch}（source=${base.source}）` : '- target_branch 未解析：SpecCard 无已批准 targetBranch 且 D 父卡未提供确认值。不得猜测或调用 ocr_review；调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。',
     '## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）',
     `- reviewEngine.mode = ${mode}${provider && model ? `（managed: provider=${provider} model=${model}）` : ''}`,
-    mode === 'managed'
-      ? "- 托管：调 ocr_review{sub:'managed', from:<TARGET_BRANCH>, to:<branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）"
-      : "- 委托：ocr_review{sub:'preview'} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审",
+    !base
+      ? '- 基准分支缺失时禁止执行评审工具；先按 target-branch-unresolved 阻止并请求补充。'
+      : mode === 'managed'
+        ? `- 托管：调 ocr_review{sub:'managed', from:'${base.branch}', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）`
+        : `- 委托：ocr_review{sub:'preview', from:'${base.branch}', to:<metadata.branch>} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审`,
     '- 测试验收范围：运行 `npx vitest run <tdd.test_files>`；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
     '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
   ].join('\n');
+}
+
+/** PT/DT 已有完整 Spec 与专用合同输入；只传下游决策需要的结构化 handoff 字段，不重放长 summary。 */
+function parentMetadataForReview(assignee: Task['assignee'], metadata: Record<string, unknown>): Record<string, unknown> {
+  const keys = assignee === 'pt'
+    ? ['artifacts_path', 'pt_decision', 'checklist_contract']
+    : assignee === 'dt'
+      ? ['artifacts_path', 'branch', 'worktree_dir', 'changed_files', 'commit_hash', 'push', 'tdd', 'verification', 'pre_existing_failures']
+      : null;
+  if (!keys) return slimParentMetadata(metadata);
+  return Object.fromEntries(keys.filter(key => metadata[key] !== undefined).map(key => [key, metadata[key]]));
 }
 
 function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvider): string {
@@ -87,6 +147,13 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     .filter(id => ['done', 'archived'].includes(state.tasks.get(id)?.status ?? ''))
     .map(id => {
       const handoff = state.handoffs.get(id);
+      if (task.assignee === 'd' && task.reworkReviewTaskId) {
+        if (id === source?.id) return `${id} status=${state.tasks.get(id)!.status}: source summary and implementation facts are in the repair card.`;
+        const refs = ['page_path', 'kb_url', 'artifacts_path', 'branch', 'worktree_dir']
+          .filter(key => typeof handoff?.metadata[key] === 'string')
+          .map(key => `${key}=${handoff!.metadata[key]}`);
+        return `${id} status=${state.tasks.get(id)!.status}: ${refs.join('; ') || 'full handoff available via kanban_show on demand'}`;
+      }
       const facts = ['commit_hash', 'changed_files', 'branch', 'worktree_dir', 'artifacts_path']
         .filter(key => handoff?.metadata[key] !== undefined)
         .map(key => `${key}=${JSON.stringify(handoff!.metadata[key])}`);
@@ -100,7 +167,7 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     '## Progress', ...progress,
     '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(task)}`,
   ];
-  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider));
+  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider, task, state));
   const lastFailure = state.events.filter(e => e.taskId === task.id && (e.kind === 'task/failed' || e.kind === 'task/blocked')).at(-1);
   if (lastFailure) parts.push('last failure: ' + String(lastFailure.payload['reason'] ?? ''));
   const stage = checklistStageOf(task, state);
@@ -108,7 +175,10 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     const resolved = resolveChainChecklistContract(state, task.chainId);
     let copy = resolved.kind === 'v1'
       ? ['## OpenSpec checklist contract', `artifactsPath=${resolved.contract.artifactsPath}`, `tasksPath=${resolved.contract.tasksPath}`,
-        `taskRefs=${resolved.contract.taskRefs.join(',')}`, `complete metadata: ${completeKeys(task)}`,
+        task.reworkReviewTaskId
+          ? `taskRefs(${resolved.contract.taskRefs.length})=current issue refs in the original repair card; other refs stay unchanged.`
+          : `taskRefs=${resolved.contract.taskRefs.join(',')}`,
+        `complete metadata: ${completeKeys(task)}`,
         stage === 'd' ? task.reworkReviewTaskId ? '返工保留已勾 [x]，禁止伪造翻转；本轮 issue refs 关联新的修复 commit_hash，DT 对同 refs 给 resolved=true。' : '逐项验证后勾选并同提交；保留任务文本与 marker；复制 change 到 feature worktree。' : '只读核对，不得代勾；W3 report.tasks 按 ref/text/done 原序如实映射。'].join('\n')
       : checklistContractSection(state, task.chainId, stage);
     const bytes = Buffer.byteLength(copy, 'utf8');
@@ -131,7 +201,10 @@ export function buildContext(
   if ((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd') {
     const environment = task.parents.flatMap(id => {
       const metadata = state.handoffs.get(id)?.metadata ?? {};
-      return ['page_path', 'branch', 'worktree_dir'].flatMap(key => typeof metadata[key] === 'string' ? [`${key}=${metadata[key]}`] : []);
+      const keys = task.assignee === 'd'
+        ? ['page_path', 'kb_url', 'branch', 'worktree_dir']
+        : ['page_path', 'branch', 'worktree_dir'];
+      return keys.flatMap(key => typeof metadata[key] === 'string' ? [`${key}=${metadata[key]}`] : []);
     });
     if (environment.length) parts.push('## Environment\n' + environment.join('\n'));
   }
@@ -141,12 +214,12 @@ export function buildContext(
   }
   // D(execute) = 唯一执行者（danger-full-access，无权限提示）——目标仓库内实际写代码 + git 提交推送
   if (task.assignee === 'd' && task.mode === 'execute') {
-    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete metadata 必须带 changed_files、commit_hash 或 push、tdd（代码必须 test_files/test_first；仅文档配置可 skipped.reason）。');
-    else parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一，否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
+    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 test_files/test_first；仅文档配置可 skipped.reason）。');
+    else parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
   }
   if (task.body) parts.push(`## Body
-${task.body}`);
-  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider));
+${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
+  if (task.assignee === 'dt') parts.push(reviewEngineSection(configProvider, task, state));
   // W local KB 模式：注入本地库根 + llm-wiki 用法 + 排序原则 + 交付约定（remote 模式不注入）。
   // 库内复制/移动补句：DIRECT cp/mv/mkdir 工具永远匹配不到 KB 目标（无 path/file_path
   // 实参）会被护栏拒绝——必须显式指引 W 用 write 工具做库内复制/移动。
@@ -175,7 +248,16 @@ ${task.body}`);
   // 规格卡六段 + 附件注入（经 Chain.specCardId），角色 agent 的输入契约，原汁原味
   const chain = state.chains.get(task.chainId);
   const specCard = chain?.specCardId ? state.specCards.get(chain.specCardId) : null;
-  if (specCard && task.reworkOfTaskId) {
+  if (specCard && task.assignee === 'd') {
+    parts.push([
+      '## Spec card reference',
+      `id=${specCard.id} status=${specCard.status}${specCard.targetBranch ? ` targetBranch=${specCard.targetBranch}` : ''}`,
+      `attachments=${specCard.attachments.map((a) => `${a.kind}:${a.ref}`).join(' | ') || '(none)'}`,
+      task.reworkOfTaskId
+        ? '- 返工增量只按本卡未解决 issue refs；不重读源卡、KB 项目页或完整 OpenSpec 文档。定位有具体信息缺口时才通过 spec_card_view 或对应文件引用展开。'
+        : '- 首轮按任务体与 tasksPath 逐项实施；只在具体语义缺口时通过 spec_card_view 或计划章节引用展开。',
+    ].join('\n'));
+  } else if (specCard && task.assignee === 'w' && task.reworkOfTaskId) {
     parts.push(`## Spec attachments\n${specCard.attachments.map(a => `${a.kind}:${a.ref}`).join(' | ')}`);
   } else if (specCard && task.assignee === 'w' && task.mode === 'kb') {
     parts.push(`## Spec card (approved)\nproblem: ${specCard.sections.problem.split(/[。！？\n]/, 1)[0]}\nattachments: ${specCard.attachments.map(a => `${a.kind}:${a.ref}`).join(' | ')}`);
@@ -191,12 +273,25 @@ ${task.body}`);
       `attachments: ${specCard.attachments.map((a) => `${a.kind}:${a.ref}`).join(' | ')}`,
     );
   }
-  const parents = task.parents.map((pid) => state.handoffs.get(pid)).filter(Boolean);
+  const parents = task.parents.map((pid) => ({ taskId: pid, handoff: state.handoffs.get(pid) })).filter((x) => x.handoff);
   if (parents.length > 0) {
-    parts.push('## Parent task results');
-    for (const h of parents) {
-      parts.push(`- summary: ${h!.summary}`);
-      parts.push(`- metadata: ${JSON.stringify(slimParentMetadata((h!.metadata ?? {}) as Record<string, unknown>))}`);
+    if (task.assignee === 'd') {
+      parts.push('## Parent task references');
+      for (const parent of parents) parts.push(`- taskId=${parent.taskId}`);
+      parts.push('- page_path/kb_url 已從 handoff 預載到 Environment；只有缺少其他必需字段時才调用 kanban_show 读取完整 handoff。');
+    } else if (task.assignee === 'pt' || task.assignee === 'dt') {
+      parts.push('## Parent task evidence');
+      for (const { taskId, handoff } of parents) {
+        const metadata = parentMetadataForReview(task.assignee, (handoff!.metadata ?? {}) as Record<string, unknown>);
+        parts.push(`- taskId=${taskId}`);
+        if (Object.keys(metadata).length) parts.push(`  metadata=${JSON.stringify(metadata)}`);
+      }
+    } else {
+      parts.push('## Parent task results');
+      for (const { handoff } of parents) {
+        parts.push(`- summary: ${handoff!.summary}`);
+        parts.push(`- metadata: ${JSON.stringify(slimParentMetadata((handoff!.metadata ?? {}) as Record<string, unknown>))}`);
+      }
     }
   }
   // OpenSpec checklist contract：仅 D/DT/W3 注入（W2/P/PT 不适用）；v1 合同直接取自同链最新

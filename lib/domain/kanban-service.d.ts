@@ -32,6 +32,8 @@ export type EvidenceCheckSummary = {
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export declare class KanbanService {
     private state;
+    /** Execution guards require a synchronous read of persisted task state. */
+    snapshotSync(): BoardState;
     private readonly store;
     private readonly getKbUrlBase;
     private emitQueue;
@@ -117,7 +119,9 @@ export declare class KanbanService {
     failTask(taskId: string, reason: string, actor: Actor, opts?: {
         infra?: boolean;
     }): Promise<Task>;
-    comment(taskId: string, body: string, actor: Actor): Promise<KanbanEvent>;
+    comment(taskId: string, body: string, actor: Actor, opts?: {
+        boundTaskId?: string;
+    }): Promise<KanbanEvent>;
     archiveTask(taskId: string, actor: Actor): Promise<Task>;
     /** 仅 draft 规格卡可挂附件（V 挂清单附件（/openspec: 建链）/ human GUI 上传）。 */
     addSpecCardAttachment(cardId: string, attachment: SpecCardAttachment, actor: Actor): Promise<SpecCard>;

@@ -11,7 +11,8 @@ export type ReviewVerdict = 'pass' | 'fail';
 export interface ReviewIssue {
     severity: 'critical' | 'high' | 'medium' | 'low';
     title: string;
-    detail: string;
+    /** Legacy issue text; current reviewers may use problem instead. */
+    detail?: string;
     location?: string;
     resolved: boolean;
     /** 依据（上游声明引用或计划内部矛盾点）——评审方运行时扩展字段，注入返工时保留。 */
@@ -20,6 +21,8 @@ export interface ReviewIssue {
     problem?: string;
     /** 可执行修改建议（怎么改）——返工方最需要的字段。 */
     fix?: string;
+    /** 当前评审协议的可执行建议字段；fix 作为历史别名继续读取。 */
+    suggestion?: string;
     /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。收敛闸据此判定旧账是否清零（漏标=false=视为新问题，方向安全）。 */
     legacy?: boolean;
     /** 本轮问题关联的 tasks.md 合同 ref；返工轮增量判定据此核验 checkbox 转移。 */

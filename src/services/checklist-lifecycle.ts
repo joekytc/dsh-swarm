@@ -129,7 +129,7 @@ export async function evaluateChecklistLifecycle(
   const rel = relative(chain.workspaceDir, contract.tasksPath);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return fail('[checklist-contract] tasksPath outside chain workspace: ' + contract.tasksPath);
   const execDir = await deps.resolveExecutionDir(task, handoff, state);
-  if (!execDir) return fail('checklist execution dir unresolved (worktree_dir missing)');
+  if (!execDir) return fail('checklist execution dir unresolved: no usable worktree_dir was found in the D(execute) handoff metadata. D must submit metadata.worktree_dir as a non-empty absolute worktree path; task-body text is not used. Use kanban_comment to explain the full reason and required action, wait for 任务级人工恢复, then claim before retrying.');
   const markdown = await deps.readText(join(execDir, rel));
   if (markdown === null) return fail('checklist tasks file unreadable: ' + join(execDir, rel));
   const snapshot = validateChecklistSnapshot(contract, markdown);

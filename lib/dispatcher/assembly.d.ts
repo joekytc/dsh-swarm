@@ -39,7 +39,10 @@ export interface DispatcherRuntime {
  *  （kanban → wiki → defaultModel → orchestrations/saveOrchs → vOrch → auditor → waker →
  *  runner → watchdog → dispatcher）。 */
 export declare function buildDispatcherRuntime(ctx: Context, configProvider: ConfigProvider, storageDir: string, logFile: string, provider: KanbanProvider, agents: unknown): DispatcherRuntime;
-/** 调度层装配：事件唤醒 V（逐阶段建卡）+ 每任务一次性角色 agent + 心跳看门狗。
- *  仅在 agents 与 kanban 服务同时可用时由插件入口调用（不依赖可能已错过的 ready 事件）。
- *  收 ConfigProvider——storageDir 取启动时快照；wiki/模型链经 getEffective() 调用时热读取。 */
+/** 注册 standalone/child role 全局执行护栏；成功前不得安装可启动这些角色的 preset。 */
+export declare function registerGlobalRoleGuards(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService): void;
+/** Role presets are made available only after their global execution guards are live. */
+export declare function installRolePresetsAfterGuards<T>(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService, installPresets: () => T): T;
+/** Dispatcher ticks start only after the asynchronous runtime preset registration is complete. */
+export declare function startDispatcherAfterRolePresets<T>(installation: PromiseLike<unknown>, start: () => T, signal?: AbortSignal): Promise<T | undefined>;
 export declare function startDispatcher(ctx: Context, configProvider: ConfigProvider): void;

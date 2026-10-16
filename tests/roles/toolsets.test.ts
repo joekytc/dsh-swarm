@@ -1,7 +1,15 @@
 import { describe, it, expect, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { load } from 'js-yaml';
+import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
 import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard } from '../../src/roles/toolsets.js';
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
+import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
 async function registeredFor(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt') {
   const names: string[] = [];
@@ -40,14 +48,107 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(names).not.toContain('wiki_write');
     expect(names).not.toContain('kanban_create');
   });
-  it('P: task tools + spec view; no create/wiki', async () => {
+  it('role-registered tools cap identical calls at 3 and per-tool calls at 10, isolated by session and tool name', async () => {
+    const registered = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+    const searched: string[] = [];
+    const read: string[] = [];
+    const ctx = { tools: { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { registered.set(def.name ?? '', def); }) } };
+    const wiki = {
+      baseUrl: 'https://kb.test',
+      search: async (query: string) => { searched.push(query); return []; },
+      read: async (pagePath: string) => { read.push(pagePath); return { path: pagePath }; },
+      write: async (pagePath: string) => ({ path: pagePath }),
+    };
+    await installRoleTools(ctx as never, 'd', { kanban: {} as never, wiki: wiki as never });
+    const search = registered.get('wiki_search')!;
+    const readTool = registered.get('wiki_read')!;
+    const session = { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } };
+    const exec = { agent: { session } };
+
+    for (let index = 0; index < 3; index += 1) {
+      await expect(search.execute({ q: 'same-query' }, exec)).resolves.toEqual([]);
+    }
+    await expect(search.execute({ q: 'same-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+    expect(searched).toEqual(['same-query', 'same-query', 'same-query']);
+
+    for (let index = 0; index < 7; index += 1) {
+      await expect(search.execute({ q: `query-${index}` }, { agent: { session: { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
+    }
+    await expect(search.execute({ q: 'query-over-limit' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次/);
+    expect(searched).toHaveLength(10);
+
+    await expect(readTool.execute({ pagePath: 'projects/example/page.md' }, exec)).resolves.toEqual({ path: 'projects/example/page.md' });
+    expect(read).toEqual(['projects/example/page.md']);
+    await expect(search.execute({ q: 'same-query' }, { agent: { session: { header: { id: 'other-role-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
+    expect(searched).toHaveLength(11);
+  });
+  it('reaching a call cap blocks the bound running task with the real tool failure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tool-call-cap-block-'));
+    try {
+      const kanban = new KanbanService(new FileEventStore(dir));
+      const chain = await kanban.createChain({ title: 'call cap', ownerSessionId: 'session-owner' }, 'human');
+      const card = await kanban.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await kanban.approveSpecCard(card.id, 'human');
+      const task = await kanban.createTask({ chainId: chain.id, title: 'D task', assignee: 'd', mode: 'execute' }, 'v');
+      await kanban.claimTask(task.id, 'system');
+      const registered = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const ctx = { tools: { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { registered.set(def.name ?? '', def); }) } };
+      const searched: string[] = [];
+      const wiki = {
+        baseUrl: 'https://kb.test',
+        search: async (query: string) => { searched.push(query); throw new Error('permission denied: wiki-read'); },
+        read: async () => ({}),
+        write: async (pagePath: string) => ({ path: pagePath }),
+      };
+      const blockTask = vi.spyOn(kanban, 'blockTask');
+      await installRoleTools(ctx as never, 'd', { kanban, wiki: wiki as never, taskId: task.id });
+      const search = registered.get('wiki_search')!;
+      const exec = { agent: { session: { header: { id: 'session-d', agentPreset: 'kanban-d' } } } };
+
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(search.execute({ q: 42 }, exec)).rejects.toThrow(/invalid arguments: "q" must be a string/);
+        expect((await kanban.snapshot()).tasks.get(task.id)?.status).toBe('running');
+      }
+      await expect(search.execute({ q: 42 }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次.*invalid arguments: "q" must be a string/);
+
+      expect(blockTask).toHaveBeenCalledOnce();
+      expect(blockTask.mock.calls[0]?.[0]).toBe(task.id);
+      expect(blockTask.mock.calls[0]?.[1]).toContain('invalid arguments: "q" must be a string');
+      expect(blockTask.mock.calls[0]?.[2]).toBe('d');
+      expect((await kanban.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+      expect(searched).toEqual([]);
+      await expect(search.execute({ q: 'corrected query' }, exec)).rejects.toThrow(/已因工具调用超限暂停[\s\S]*kanban_comment/);
+      expect(searched).toEqual([]);
+      const comment = registered.get('kanban_comment')!;
+      await expect(comment.execute({ taskId: task.id, body: '权限错误：wiki_read 参数已校验，需检查真实权限配置。' }, exec)).resolves.toBeTruthy();
+
+      const variedTask = await kanban.createTask({ chainId: chain.id, title: 'D varied-argument task', assignee: 'd', mode: 'execute' }, 'v');
+      await kanban.claimTask(variedTask.id, 'system');
+      const variedRegistry = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const variedCtx = { tools: { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { variedRegistry.set(def.name ?? '', def); }) } };
+      await installRoleTools(variedCtx as never, 'd', { kanban, wiki: wiki as never, taskId: variedTask.id });
+      const variedSearch = variedRegistry.get('wiki_search')!;
+      const variedExec = { agent: { session: { header: { id: 'session-d-varied', agentPreset: 'kanban-d' } } } };
+      for (let index = 0; index < 10; index += 1) {
+        await expect(variedSearch.execute({ q: `query-${index}` }, variedExec)).rejects.toThrow('permission denied: wiki-read');
+      }
+      expect((await kanban.snapshot()).tasks.get(variedTask.id)?.status).toBe('running');
+      await expect(variedSearch.execute({ q: 'query-10' }, variedExec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次.*permission denied: wiki-read/);
+      expect(blockTask).toHaveBeenCalledTimes(2);
+      expect(blockTask.mock.calls[1]?.[0]).toBe(variedTask.id);
+      expect(blockTask.mock.calls[1]?.[1]).toContain('permission denied: wiki-read');
+      expect((await kanban.snapshot()).tasks.get(variedTask.id)?.status).toBe('blocked');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it('P: task tools + spec view + read-only KB; no create/write', async () => {
     const names = await registeredFor('p');
     expect(names).toEqual(expect.arrayContaining([
-      'spec_card_view', 'kanban_complete', 'kanban_block', 'kanban_heartbeat',
+      'spec_card_view', 'wiki_read', 'wiki_search', 'kanban_complete', 'kanban_block', 'kanban_heartbeat',
     ]));
     expect(names).not.toContain('kanban_create');
     expect(names).not.toContain('wiki_write');
-    expect(names).not.toContain('wiki_search');
   });
   it('PT: task tools + spec view; no create/wiki/exec', async () => {
     const names = await registeredFor('pt');
@@ -66,8 +167,8 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(guard({ name: 'write', arguments: { path: repo + '/src/a.ts', content: 'x' } } as never)).toMatch(/write-to-repo-source-denied/);
     expect(guard({ name: 'edit', arguments: { file_path: repo + '/README.md' } } as never)).toMatch(/write-to-repo-source-denied/);
     // git mutation → 拒绝
-    expect(guard({ name: 'bash', arguments: { command: 'cd ' + repo + ' && git apply p.diff' } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(guard({ name: 'bash', arguments: { command: 'git -C ' + repo + ' push' } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(guard({ name: 'bash', arguments: { command: 'cd ' + repo + ' && git apply p.diff' } } as never)).toMatch(/Git 只读护栏/);
+    expect(guard({ name: 'bash', arguments: { command: 'git -C ' + repo + ' push' } } as never)).toMatch(/Git 只读护栏/);
     // 含写标记且指向 repo → 拒绝
     expect(guard({ name: 'bash', arguments: { command: 'touch ' + repo + '/a.txt' } } as never)).toMatch(/write-to-repo-source-denied/);
     // 只读命令 → 放行（undefined）
@@ -92,6 +193,12 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(isReviewNamespacePath('../etc/passwd', 'ch_1')).toBe(false); // 相对路径穿越拒绝
     expect(isReviewNamespacePath('/etc/passwd', 'ch_1')).toBe(false); // 绝对系统路径拒绝
   });
+  it('DT scoped guard reads the current pagePrefix when configuration changes', () => {
+    let pagePrefix = 'projects/';
+    const guard = buildDTWriteGuard('/ws/repo', 'ch_1', (() => pagePrefix) as never);
+    pagePrefix = 'archive/projects/';
+    expect(guard({ name: 'wiki_write', arguments: { pagePath: 'archive/projects/ws/ch_1/review/dt_1.md' } } as never)).toBeUndefined();
+  });
   it('DT ToolGuard denies source writes and allows verification commands', async () => {
     const repo = '/ws/repo';
     const guard = buildDTWriteGuard(repo, 'ch_1');
@@ -100,7 +207,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     // run_code 子调用写源码（code 含写标记 + repo 路径）→ 拒绝
     expect(guard({ name: 'run_code', arguments: { code: 'fs.writeFileSync("' + repo + '/src/a.ts", "x")' } } as never)).toMatch(/write-to-repo-source-denied/);
     // git mutation → 拒绝
-    expect(guard({ name: 'bash', arguments: { command: 'git -C ' + repo + ' commit -m x' } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(guard({ name: 'bash', arguments: { command: 'git -C ' + repo + ' commit -m x' } } as never)).toMatch(/Git 只读护栏/);
     // wiki_write 越出 review namespace → 拒绝
     expect(guard({ name: 'wiki_write', arguments: { pagePath: 'projects/ws/ch_1/other.md', content: 'x' } } as never)).toMatch(/wiki-write-outside-review-namespace/);
     // wiki_write 在 review namespace → 放行
@@ -149,6 +256,16 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
     expect(guard({ name: 'bash', arguments: { command: 'git status' } } as never)).toBeUndefined();
     expect(guard({ name: 'bash', arguments: { command: 'git -C /ws/main log --oneline -5' } } as never)).toBeUndefined();
     expect(guard({ name: 'bash', arguments: { command: 'git show HEAD' } } as never)).toBeUndefined();
+  });
+  it('P 只读 Git 查询拒绝输出文件与 fsck lost-found 写参数', () => {
+    for (const command of [
+      'git diff --output=/ws/main/src/leak.ts HEAD',
+      'git show -o /ws/main/src/leak.ts HEAD',
+      'git log --output /ws/main/src/leak.ts -1',
+      'git fsck --lost-found',
+    ]) {
+      expect(guard({ name: 'bash', arguments: { command } } as never) ?? 'allowed', command).toContain('git');
+    }
   });
   it('W 用只读护栏：一切 fs 写拒绝（含 openspec/changes 内）', () => {
     const wg = buildReadOnlyWriteGuard('/ws/main');
@@ -319,6 +436,25 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
 
 describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace 内写一律拒）', () => {
   const wg = buildReadOnlyWriteGuard('/ws/main');
+  it('PT/DT/W shared bash boundary denies Git global-option mutations and keeps read verbs', () => {
+    const guards = [buildReadOnlyWriteGuard('/ws/main'), buildDTWriteGuard('/ws/main', 'ch_1'), buildKbWriteGuard('/tmp/kb')];
+    for (const guard of guards) {
+      for (const command of [
+        'git --no-pager merge main', 'git -c x=y merge main', 'git status; git --no-pager merge main', 'git --unexpected status',
+        'git diff --output=/ws/main/src/leak.ts HEAD', 'git diff --output "/ws/main/src/leak.ts" HEAD',
+        'git show -o "/ws/main/src/leak.ts" HEAD',
+        "git log '--output=/ws/main/src/leak.ts' -1", 'git fsck --lost-found',
+      ]) {
+        expect(guard({ name: 'bash', arguments: { command } }), command).toMatch(/Git|git/);
+      }
+      for (const command of [
+        'git status', 'git --no-pager show HEAD', 'git -c x=y diff HEAD',
+        'git rev-list --count HEAD', 'git merge-base main feat', 'git grep -o pattern HEAD',
+      ]) {
+        expect(guard({ name: 'bash', arguments: { command } }), command).toBeUndefined();
+      }
+    }
+  });
   it('I2: 直接写工具 repo 外路径拒绝（write file_path=/tmp/x）', () => {
     expect(wg({ name: 'write', arguments: { file_path: '/tmp/x', content: 'x' } } as never)).toMatch(/write-to-repo-source-denied/);
   });
@@ -377,16 +513,6 @@ describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace �
     expect(wg({ name: 'run_code', arguments: { code: 'require("child_process").execSync("cp /tmp/x src/foo.ts")' } } as never)).toMatch(/write-to-repo-source-denied/);
   });
 });
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import { load } from 'js-yaml';
-import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
-import { KanbanService } from '../../src/domain/kanban-service.js';
-import { FileEventStore } from '../../src/domain/event-store.js';
-import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
-import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
-
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 interface PresetRow { id?: string; name?: string; disabled?: boolean }
@@ -492,7 +618,8 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
       await runner.runTask(t.id);
       const setup = capturedSetup as (agentCtx: unknown) => Promise<void>;
       const agentCtx = {
-        get: (n: string) => (n === 'agentPresets' ? fakePresets : undefined),
+        get: (n: string) => (n === 'agentPresets' ? fakePresets : n === 'tools' ? agentCtx.tools : undefined),
+        tools: { register: () => () => {}, guard: () => () => {} },
         agent: { session: { append: vi.fn() } },
         on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
       };
@@ -595,14 +722,19 @@ describe('installRoleTools kbMode（W 角色知识库双模式：D2 local 裁剪
     expect(names).toContain('prefetch_file');
     expect(names).toContain('spec_card_view');
   });
-  it('local 模式：D/DT 不注册任何 wiki 工具', async () => {
+  it('local 模式：D/DT/P 不注册 remote wiki 工具', async () => {
     expect(await registeredForWith('d', { kbMode: 'local' })).not.toContain('wiki_read');
     expect(await registeredForWith('dt', { kbMode: 'local' })).not.toContain('wiki_write');
+    expect(await registeredForWith('p', { kbMode: 'local' })).not.toContain('wiki_search');
+    expect(await registeredForWith('p', { kbMode: 'local' })).not.toContain('wiki_read');
   });
   it('remote 模式：W/D/DT wiki 工具面与现状一致（回归）', async () => {
     expect(await registeredForWith('w', { kbMode: 'remote' })).toEqual(expect.arrayContaining(['wiki_search', 'wiki_read', 'wiki_write']));
     expect(await registeredForWith('d', { kbMode: 'remote' })).toEqual(expect.arrayContaining(['wiki_read', 'wiki_search']));
     expect(await registeredForWith('dt', { kbMode: 'remote' })).toEqual(expect.arrayContaining(['wiki_read', 'wiki_write']));
+    const p = await registeredForWith('p', { kbMode: 'remote' });
+    expect(p).toEqual(expect.arrayContaining(['wiki_read', 'wiki_search']));
+    expect(p).not.toContain('wiki_write');
   });
 });
 
@@ -678,31 +810,21 @@ describe('installRoleTools registry 解析防御（直取 .tools / ctx.get 回�
     } finally { err.mockRestore(); }
   });
 
-  it('ctx.get("tools") 无 register / 返回非对象 → 不采用回退，走全空告警（不抛错、不注册）', async () => {
+  it('ctx.get("tools") 无 register / 返回非对象 → fail closed', async () => {
     for (const bad of [undefined, {}, { register: 'not-a-fn' }]) {
       const ctx = { get: (n: string) => (n === 'tools' ? bad : undefined) };
       const err = spyErr();
       try {
-        await expect(installRoleTools(ctx as never, 'p', { kanban: {} as never, wiki: {} as never })).resolves.toBeUndefined();
-        const unavailable = msgs(err).find((m) => m.includes(ERR_UNAVAILABLE));
-        expect(unavailable).toBeTruthy();
-        expect(unavailable).toContain('role=p');
-        expect(unavailable).toContain('task=-');
-        expect(unavailable).toContain('ctxKeys=get');
+        await expect(installRoleTools(ctx as never, 'p', { kanban: {} as never, wiki: {} as never })).rejects.toThrow(/tool registry unavailable.*role=p.*task=-.*ctxKeys=get/);
       } finally { err.mockRestore(); }
     }
   });
 
-  it('两者皆无 → 不抛错、不注册、error 日志含 role/taskId/ctxKeys 采样', async () => {
+  it('两者皆无 → fail closed 并带 role/taskId/ctxKeys', async () => {
     const ctx = { agent: { session: {} } }; // 无 tools、get('tools') 无果；ctxKeys 应含 agent
     const err = spyErr();
     try {
-      await expect(installRoleTools(ctx as never, 'v', { kanban: {} as never, wiki: {} as never, taskId: 't_9' })).resolves.toBeUndefined();
-      const unavailable = msgs(err).find((m) => m.includes(ERR_UNAVAILABLE));
-      expect(unavailable).toBeTruthy();
-      expect(unavailable).toContain('role=v');
-      expect(unavailable).toContain('task=t_9');
-      expect(unavailable).toContain('ctxKeys=agent');
+      await expect(installRoleTools(ctx as never, 'v', { kanban: {} as never, wiki: {} as never, taskId: 't_9' })).rejects.toThrow(/tool registry unavailable.*role=v.*task=t_9.*ctxKeys=agent/);
     } finally { err.mockRestore(); }
   });
 });
@@ -788,7 +910,7 @@ describe('buildStandaloneDtGuard (独立评审全局 guard)', () => {
 
   it('①独立 DT bash：git 查询/clone/fetch/裸 checkout·switch 放行（反选：仅禁变更）', () => {
     for (const cmd of [
-      'git status', 'git log --oneline -5', 'git clone https://github.com/x/y.git /tmp/y', 'git -C /ws/repo fetch --all',
+      'git status', 'git log --oneline -5', 'git clone https://github.com/x/y.git /tmp/y', 'git clone -o upstream https://github.com/x/y.git /tmp/y', 'git --no-pager clone https://github.com/x/y.git /tmp/y', 'git -C /ws/repo fetch --all', 'git -c x=y fetch --all',
       'echo hi && git diff HEAD~1',
       // 查询补充与双态动词只读面
       'git rev-list --count HEAD', 'git merge-base main feat', 'git cat-file -t abc', 'git reflog',
@@ -798,6 +920,16 @@ describe('buildStandaloneDtGuard (独立评审全局 guard)', () => {
       'git checkout main', 'git checkout -q feat && git diff HEAD~1', 'git switch main',
     ]) {
       expect(g(exec('bash', { command: cmd }))).toBeUndefined();
+    }
+  });
+
+  it('①-a 独立 DT 只读 Git 动词：输出文件与 fsck lost-found 写参数拒绝', () => {
+    for (const command of [
+      'git diff --output=/ws/repo/src/leak.ts HEAD',
+      'git show -o /ws/repo/src/leak.ts HEAD',
+      'git fsck --lost-found',
+    ]) {
+      expect(g(exec('bash', { command })) ?? 'allowed', command).toContain('standalone-dt:');
     }
   });
 
@@ -818,8 +950,8 @@ describe('buildStandaloneDtGuard (独立评审全局 guard)', () => {
   it('①-c 独立 DT bash/write/edit：扩权参数教学拦截（防宿主 invalid justification 晦涩报错）', () => {
     expect(g(exec('bash', { command: 'rtk git status', justification: '' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
     expect(g(exec('bash', { command: 'git checkout main', sandbox_permissions: 'full-access' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
-    expect(g(exec('write', { file_path: '/ws/repo/a.ts', content: 'x', justification: '需要写入' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
-    expect(g(exec('edit', { file_path: '/ws/repo/a.ts', old_string: 'a', new_string: 'b', sandbox_permissions: 'full-access' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
+    expect(g(exec('write', { file_path: '/ws/repo/a.ts', content: 'x', justification: '需要写入' }))).toContain('禁止直接写入');
+    expect(g(exec('edit', { file_path: '/ws/repo/a.ts', old_string: 'a', new_string: 'b', sandbox_permissions: 'full-access' }))).toContain('禁止直接写入');
     // 去参后恢复 git 反选与只读基座判定
     expect(g(exec('bash', { command: 'rtk git status' }))).toBeUndefined();
   });
@@ -963,10 +1095,33 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
     }
   });
 
-  it('裸 Context（无 tools 服务）跳过注册不抛错', () => {
+  it('standalone reviewer tools enforce the same per-session duplicate-call limit', async () => {
+    const definitions = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+    const searched: string[] = [];
+    const wikiMock = {
+      baseUrl: 'https://kb.test',
+      search: async (query: string) => { searched.push(query); return []; },
+      read: async () => ({}),
+      write: async (pagePath: string) => ({ path: pagePath }),
+    };
+    const registry = { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { definitions.set(def.name ?? '', def); }) };
+    const ctx = { get: (key: string) => key === 'tools' ? registry : key === 'wiki' ? wikiMock : undefined };
+    const configProvider = { mode: 'remote', getEffective: () => ({ wikiVault: { baseUrl: 'https://kb.test' } }) };
+    registerStandaloneReviewerTools(ctx as never, configProvider as never);
+    const search = definitions.get('wiki_search')!;
+    const exec = { agent: { session: { header: { id: 'standalone-review-session', agentPreset: 'dt' } } } };
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(search.execute({ q: 'same-review-query' }, exec)).resolves.toEqual([]);
+    }
+    await expect(search.execute({ q: 'same-review-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+    expect(searched).toEqual(['same-review-query', 'same-review-query', 'same-review-query']);
+  });
+
+  it('裸 Context（无 tools 服务）fail closed', () => {
     const ctx = { get: () => undefined };
     const configProvider = { mode: 'remote', getEffective: () => ({}) };
-    expect(() => registerStandaloneReviewerTools(ctx as never, configProvider as never)).not.toThrow();
+    expect(() => registerStandaloneReviewerTools(ctx as never, configProvider as never)).toThrow(/tool registry unavailable/);
   });
 });
 

@@ -142,4 +142,25 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     const checklist = await client.read('wiki/queries/checklists/x.md');
     expect(checklist.rawMd).toContain('#/page/wiki/sources/ch_c1/t_t1.md');
   });
+
+  it('remote 自定义 pagePrefix：清单页与 W 页仍参与互链登记', async () => {
+    const { svc } = makeState('x');
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
+    await svc.addSpecCardAttachment(card.id, { name: '清单', kind: 'kb', ref: 'archive/projects/ws/checklists/req.md' }, 'v');
+    const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
+    await svc.claimTask(w2.id, 'system');
+    await svc.completeTask(w2.id, {
+      summary: 's',
+      metadata: { kb_url: 'http://x/#/page/archive/projects/ws/ch_x/t_1.md', page_path: 'archive/projects/ws/ch_x/t_1.md' },
+      completedAt: Date.now(),
+    }, 'w', { boundTaskId: w2.id });
+    const readFn = vi.fn(async (p: string) => ({ path: p, rawMd: '# page\n' }));
+    const writeFn = vi.fn(async (p: string, _content: string) => ({ path: p }));
+
+    await syncKbLinks({ read: readFn, write: writeFn }, await svc.snapshot(), w2.id, 'archive/projects/');
+
+    expect(writeFn.mock.calls.some((c) => c[0] === 'archive/projects/ws/checklists/req.md')).toBe(true);
+    expect(writeFn.mock.calls.some((c) => c[0] === 'archive/projects/ws/ch_x/t_1.md')).toBe(true);
+  });
 });

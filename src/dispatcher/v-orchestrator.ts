@@ -287,7 +287,8 @@ export class VOrchestrator {
 
       // KB 页路径规则（W2/W3 wiki_write pagePath 确定性下发）——repoSlug 由链 workspaceDir 派生，
       // V 不需计算，直接把路径模板写入建卡 context；链无 workspaceDir 时注入空串（不拦截建卡）。
-      const kbPageRoot = chain?.workspaceDir ? `projects/${buildRepoSlug(chain.workspaceDir)}` : null;
+      const pagePrefix = this.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
+      const kbPageRoot = chain?.workspaceDir ? `${pagePrefix}${buildRepoSlug(chain.workspaceDir)}` : null;
 
       const context = [
         '# V 编排轮次（逐阶段创建）',
@@ -309,7 +310,7 @@ export class VOrchestrator {
         '## 立即动作（本轮唯一任务）',
         `调用 kanban_create 创建本阶段唯一任务卡：chainId=${chainId}，assignee=${expect.assignee}，mode=${expect.mode}，parents=${JSON.stringify(parents)}，title 自拟（按本阶段语义命名），body 按下述阶段要求撰写。`,
         (kbPageRoot
-          ? `## KB 页路径规则（W2/W3 wiki_write pagePath 固定格式）\n${kbPageRoot}/ch_${chainId}/t_<新建卡id>.md（repoSlug=${kbPageRoot.slice('projects/'.length)}，系统由链 workspaceDir 派生；W2/W3 均用本链此规则，禁止自造路径）`
+          ? `## KB 页路径规则（W2/W3 wiki_write pagePath 固定格式）\n${kbPageRoot}/${chainId}/<新建卡id>.md（repoSlug=${buildRepoSlug(chain!.workspaceDir!)}，系统由链 workspaceDir 派生；W2/W3 均用本链此规则，禁止自造路径）`
           : ''),
         buildPhaseInstruction(orch.phase, { chainId: orch.chainId }, this.configProvider.mode),
         (ptReason ? '## P 判定需要计划评审的理由\n' + ptReason : ''),

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { Config, type KanbanConfig } from './config.js';
 export declare const name = "dsh-swarm";
 export { Config };
+export declare const inject: string[];
 /** 等待多个服务同时可用后再接线（如 tools 先于 kanban 出现时，单服务轮询会过早执行）。
  *  超时 = 宿主启动慢或服务缺失，该接线永不执行——必须响亮点名缺失服务与接线用途。
  *  双路告警：console.warn（宿主控制台）+ log 回调（落 dispatcher.log）。

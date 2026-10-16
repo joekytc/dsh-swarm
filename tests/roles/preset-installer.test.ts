@@ -27,6 +27,52 @@ describe('installRolePresets (swarm)', () => {
     expect(raw).toContain('name: 蜂群模式');
     expect(raw).toContain('一句话需求直达交付');
   }, 15000);
+
+  it('取消中的插件不会在 dispose 后迟到注册 role presets', async () => {
+    vi.useFakeTimers();
+    try {
+      const definitions: unknown[] = [];
+      let registryReady = false;
+      const registry = { register: async (definition: unknown) => { definitions.push(definition); return async () => {}; } };
+      const controller = new AbortController();
+      const pending = installRolePresets({ get: () => registryReady ? registry : undefined } as never, {
+        registerWaitMs: 60_000,
+        signal: controller.signal,
+      });
+
+      controller.abort();
+      registryReady = true;
+      await vi.advanceTimersByTimeAsync(500);
+      const report = await pending;
+      expect(report.runtimeMode).toBe('aborted');
+      expect(report.runtimeRegistered).toEqual([]);
+      expect(definitions).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('卸载等待并清理运行时注册的所有 preset', async () => {
+    let unregistered = 0;
+    let disposeLifecycle!: () => Promise<void>;
+    const registry = {
+      register: async () => async () => { await Promise.resolve(); unregistered += 1; },
+    };
+    const ctx = {
+      get: (name: string) => name === 'agentPresets' ? registry : undefined,
+      effect(execute: () => () => unknown) {
+        const cleanup = execute();
+        disposeLifecycle = async () => { await cleanup(); };
+        return disposeLifecycle;
+      },
+    };
+
+    const report = await installRolePresets(ctx as never, { registerWaitMs: 5 });
+    expect(report.runtimeMode).toBe('runtime');
+    expect(report.runtimeRegistered.length).toBeGreaterThan(0);
+
+    await disposeLifecycle();
+
+    expect(unregistered).toBe(report.runtimeRegistered.length);
+  });
 });
 
 describe('mountOrRecompose（2026-09-21 scope 一次性绑定事故修复）', () => {

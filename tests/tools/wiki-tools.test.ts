@@ -55,4 +55,10 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
     await expect(def.execute({ pagePath: 'projects/repo/ch_1/review/r1.md', content: '# x' })).resolves.toMatchObject({ path: 'projects/repo/ch_1/review/r1.md' });
     await expect(def.execute({ pagePath: 'projects/repo/checklists/req.md', content: '# x' })).resolves.toMatchObject({ path: 'projects/repo/checklists/req.md' });
   });
+  it('custom pagePrefix is honored by the write allowlist', async () => {
+    const wiki = { baseUrl: 'http://kb.test', write: vi.fn(async (path: string) => ({ path })) } as unknown as WikiVaultClient;
+    const tool = buildWikiTools(wiki, () => ({ actor: 'w' }), () => 'archive/projects/').find((item) => item.name === 'wiki_write')!;
+    await expect(tool.execute({ pagePath: 'archive/projects/repo/ch_1/t_1.md', content: 'x' }, {} as never)).resolves.toMatchObject({ path: 'archive/projects/repo/ch_1/t_1.md' });
+    await expect(tool.execute({ pagePath: 'projects/repo/ch_1/t_1.md', content: 'x' }, {} as never)).rejects.toThrow(/kb-rejected/);
+  });
 });

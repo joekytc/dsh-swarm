@@ -24,7 +24,7 @@ async function freshWithDTask(chainInput: { checklistContractVersion?: 1 } = {})
 function handoffWithTdd(): Handoff {
   return {
     summary: 'impl',
-    metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, tdd: { test_files: ['a.test.ts'], test_first: true } },
+    metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'], test_first: true } },
     completedAt: Date.now(),
   };
 }

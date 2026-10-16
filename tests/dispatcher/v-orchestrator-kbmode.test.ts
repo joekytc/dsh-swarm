@@ -93,7 +93,14 @@ describe('v-orchestrator 消费点接线（D9 修复轮）', () => {
         session: { events },
       };
       const agents = {
-        create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.({ on: () => () => {} } as never); return { agent }; }),
+        create: vi.fn(async (opts: { setup?: (c: never) => void }) => {
+          opts.setup?.({
+            on: () => () => {},
+            get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined,
+            tools: { register: () => () => {} },
+          } as never);
+          return { agent };
+        }),
         resume: vi.fn(async () => ({ agent })),
       };
       const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, localConfigProvider, new Map(), {} as unknown as WikiVaultClient);

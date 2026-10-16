@@ -2,6 +2,7 @@ import type { WaiverAgents } from '../services/review-waiver.js';
 import { resolveCaller, type ToolExecContext } from './tool-caller.js';
 import type { Context } from '@deepseek-ai/cordis';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { clearToolCallSession, guardToolDefinition } from './tool-call-guard.js';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { readdirSync } from 'node:fs';
@@ -258,8 +259,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'sms_send']);
   const registry = {
     register(tool: ToolDefinition) {
-      if (tool.name.startsWith('planning_') || mainOnly.has(tool.name)) mainTools.push(tool);
-      else globalRegistry.register(tool);
+      const guarded = guardToolDefinition(tool);
+      if (tool.name.startsWith('planning_') || mainOnly.has(tool.name)) mainTools.push(guarded);
+      else globalRegistry.register(guarded);
     },
   };
 
@@ -543,7 +545,12 @@ function registerMainToolScopes(
     finally { synchronizing = false; }
   };
   ctx.on('agent/created', async ({ agent }) => { liveAgents.add(agent); synchronize(); return undefined; });
-  ctx.on('agent/disposed', ({ agent }) => { liveAgents.delete(agent); clear(agent); });
+  ctx.on('agent/disposed', ({ agent }) => {
+    liveAgents.delete(agent);
+    clear(agent);
+    const sessionId = (agent as { session?: { header?: { id?: unknown } } }).session?.header?.id;
+    if (typeof sessionId === 'string') clearToolCallSession(sessionId);
+  });
   // Recompose publishes tools/change before select commits agent-preset/selected.
   // Read the composed scope again; the immutable creation header can be stale.
   ctx.on('tools/change', synchronize);

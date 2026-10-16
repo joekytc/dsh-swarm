@@ -292,7 +292,10 @@ describe('evaluateChecklistLifecycle', () => {
     const handoff: Handoff = { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 };
     const run = (state: BoardState, deps: Partial<ChecklistLifecycleDeps>, h: Handoff = handoff) =>
       evaluateChecklistLifecycle(d, h, state, { resolveExecutionDir: () => WORKTREE, readText: () => checkedAll, readCommitDiff: () => diffAll, ...deps });
-    expect(await run(v1State([d]), { resolveExecutionDir: () => null })).toEqual({ ok: false, reason: 'checklist execution dir unresolved (worktree_dir missing)' });
+    const missingExecutionDir = await run(v1State([d]), { resolveExecutionDir: () => null });
+    expect(missingExecutionDir).toMatchObject({ ok: false, reason: expect.stringContaining('metadata.worktree_dir') });
+    expect(missingExecutionDir && 'reason' in missingExecutionDir ? missingExecutionDir.reason : '').toContain('kanban_comment');
+    expect(missingExecutionDir && 'reason' in missingExecutionDir ? missingExecutionDir.reason : '').toContain('任务级人工恢复');
     expect(await run(v1State([d]), { readText: () => null }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist tasks file unreadable') : false))).toBe(true);
     expect(await run(v1State([d]), { readText: () => '- [x] drifted <!-- dsh-task:9.9 -->' }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist snapshot mismatch') : false))).toBe(true);
     expect(await run(v1State([d]), {}, { summary: 'impl', metadata: { worktree_dir: WORKTREE, changed_files: ['src/model.ts', 'openspec/changes/add-tab/tasks.md'] }, completedAt: 2 }).then((v) => (v && 'reason' in v ? v.reason.startsWith('checklist commit_hash missing') : false))).toBe(true);

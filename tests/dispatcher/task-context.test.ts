@@ -1,0 +1,267 @@
+import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
+
+describe('task context', () => {
+  it('requires D completion metadata to include the absolute execution worktree path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'D context', ownerSessionId: 's' }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      const state = await service.snapshot();
+      const configProvider = { mode: 'remote' } as unknown as Parameters<typeof buildContext>[0];
+
+      const context = buildContext(configProvider, task, state, false);
+      expect(context).toContain('metadata.worktree_dir（当前执行 worktree 的非空绝对路径');
+      expect(context).toContain('metadata.worktree_dir');
+      const resumeContext = buildContext(configProvider, task, state, true);
+      expect(resumeContext).toContain('worktree_dir(absolute execution path)');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('uses D references plus repair delta instead of replaying full source context', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-progressive-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'D context', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      await service.createSpecCard(chain.id, {
+        problem: 'One sentence problem', solution: 'FULL_SPEC_SOLUTION_SHOULD_STAY_LAZY',
+        user_stories: ['A user story'], impl_decisions: ['A decision'], testing: 'FULL_SPEC_TESTING_SHOULD_STAY_LAZY',
+        out_of_scope: 'Outside scope',
+      }, 'human');
+      const spec = [...(await service.snapshot()).specCards.values()][0]!;
+      await service.approveSpecCard(spec.id, 'human');
+
+      const artifactsPath = '/repo/openspec/changes/feature';
+      const tasksPath = `${artifactsPath}/tasks.md`;
+      const refs = Array.from({ length: 25 }, (_, i) => `task-${String(i + 1).padStart(3, '0')}`);
+      const plan = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+      await service.claimTask(plan.id, 'system');
+      await service.completeTask(plan.id, {
+        summary: 'plan complete',
+        metadata: { artifacts_path: artifactsPath, pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath, taskRefs: refs } },
+        completedAt: Date.now(),
+      }, 'p', { boundTaskId: plan.id });
+
+      const parent = await service.createTask({ chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb' }, 'v');
+      await service.claimTask(parent.id, 'system');
+      await service.completeTask(parent.id, {
+        summary: 'PARENT_LONG_SUMMARY_SHOULD_STAY_LAZY',
+        metadata: { page_path: 'projects/repo/feature.md', kb_url: 'https://kb.test/feature', source_artifacts_path: artifactsPath, source_files: ['PARENT_SOURCE_FILE_LIST_SHOULD_STAY_LAZY'] },
+        completedAt: Date.now(),
+      }, 'w', { boundTaskId: parent.id });
+
+      const source = await service.createTask({
+        chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', parents: [parent.id],
+        body: 'TARGET_REPO=/repo\nTARGET_BRANCH=feat/d\nCURRENT_TASK_DETAILS\n## 评审遗留建议\nOLD_NONBLOCKING_PT_ADVICE\n以上「评审遗留建议」为 PT pass 留档的非阻塞建议，已完整复制；执行时按规格卡与计划完成实现，并在自检中覆盖对应行为。',
+      }, 'v');
+      const state = await service.snapshot();
+      const configProvider = { mode: 'remote' } as unknown as Parameters<typeof buildContext>[0];
+
+      const firstRun = buildContext(configProvider, source, state, false);
+      expect(firstRun).toContain('CURRENT_TASK_DETAILS');
+      expect(firstRun).toContain('## Spec card reference');
+      expect(firstRun).toContain('spec_card_view');
+      expect(firstRun).toContain('首轮按任务体与 tasksPath 逐项实施');
+      expect(firstRun).not.toContain('FULL_SPEC_SOLUTION_SHOULD_STAY_LAZY');
+      expect(firstRun).not.toContain('PARENT_LONG_SUMMARY_SHOULD_STAY_LAZY');
+      expect(firstRun).not.toContain('PARENT_SOURCE_FILE_LIST_SHOULD_STAY_LAZY');
+      expect(firstRun).not.toContain('OLD_NONBLOCKING_PT_ADVICE');
+      expect(firstRun).toContain('page_path=projects/repo/feature.md');
+      expect(firstRun).toContain('kb_url=https://kb.test/feature');
+      expect(firstRun).toContain(parent.id);
+      expect(firstRun).toContain('task-025'); // First-pass D still receives the full checklist contract.
+
+      const rework = {
+        ...source,
+        id: 't_rework',
+        title: '[返工] D',
+        reworkOfTaskId: source.id,
+        reworkReviewTaskId: 'dt-review',
+        reviewStatus: 'pending' as const,
+        body: `## 返工性质\n只处理当前 issue refs。\n\n\`\`\`markdown\n## 评审遗留建议\nOLD_NONBLOCKING_PT_ADVICE\n以上「评审遗留建议」为 PT pass 留档的非阻塞建议，已完整复制。\n\`\`\`\n\n## 本轮修复清单\n- current issue only\n- refs: ["task-001"]\nCURRENT_REPAIR_DELTA`,
+      };
+      const repairContext = buildContext(configProvider, rework as never, state, false);
+      expect(repairContext).toContain('CURRENT_REPAIR_DELTA');
+      expect(repairContext).toContain(tasksPath);
+      expect(repairContext).toContain('taskRefs(25)');
+      expect(repairContext).toContain('task-001'); // The current issue ref remains in the card body.
+      expect(repairContext).toContain('不重读源卡、KB 项目页或完整 OpenSpec 文档');
+      expect(repairContext).not.toContain('task-025'); // Unrelated refs are deferred to tasks.md.
+      expect(repairContext).not.toContain('PARENT_LONG_SUMMARY_SHOULD_STAY_LAZY');
+      expect(repairContext).not.toContain('FULL_SPEC_SOLUTION_SHOULD_STAY_LAZY');
+      expect(repairContext).not.toContain('OLD_NONBLOCKING_PT_ADVICE');
+      expect(repairContext).toContain('page_path=projects/repo/feature.md');
+      expect(repairContext).toContain(parent.id);
+
+      const resumedRepair = buildContext(configProvider, rework as never, state, true);
+      expect(resumedRepair).toContain(tasksPath);
+      expect(resumedRepair).toContain('taskRefs(25)=current issue refs in the original repair card');
+      expect(resumedRepair).not.toContain('task-025');
+      expect(resumedRepair).not.toContain('PARENT_LONG_SUMMARY_SHOULD_STAY_LAZY');
+      expect(resumedRepair).toContain('page_path=projects/repo/feature.md');
+      expect(resumedRepair).toContain('kb_url=https://kb.test/feature');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('PT parent handoff uses artifact and decision metadata without replaying the long plan summary', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-pt-parent-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'PT context', ownerSessionId: 's' }, 'human');
+      const p = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+      const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id], body: 'PT_TASK_DELTA' }, 'v');
+      const state = await service.snapshot();
+      const taskRefs = Array.from({ length: 34 }, (_, i) => `1.${i + 1}`);
+      state.handoffs.set(p.id, {
+        summary: 'DUPLICATED_PLAN_SUMMARY '.repeat(40),
+        metadata: {
+          artifacts_path: '/repo/openspec/changes/set-state',
+          pt_decision: { needed: true, reason: 'many tasks' },
+          checklist_contract: {
+            checklistContractVersion: 1, artifactsPath: '/repo/openspec/changes/set-state',
+            tasksPath: '/repo/openspec/changes/set-state/tasks.md', taskRefs,
+          },
+          irrelevant_parent_blob: 'IRRELEVANT_PARENT_METADATA '.repeat(30),
+        },
+        completedAt: 1,
+      });
+
+      const context = buildContext({ mode: 'remote' } as never, pt, state, false);
+      expect(context).toContain('PT_TASK_DELTA');
+      expect(context).toContain('/repo/openspec/changes/set-state');
+      expect(context).toContain('"needed":true');
+      expect(context).toContain('"taskRefs":["1.1"');
+      expect(context).toContain('"1.34"]');
+      expect(context).not.toContain('DUPLICATED_PLAN_SUMMARY');
+      expect(context).not.toContain('IRRELEVANT_PARENT_METADATA');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('DT parent handoff keeps all reviewable branch, worktree, file, commit and test evidence without summary duplication', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-parent-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT context', ownerSessionId: 's' }, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      const changedFiles = Array.from({ length: 25 }, (_, i) => `src/feature-${i + 1}.ts`);
+      const testFiles = ['tests/feature.test.ts', 'tests/feature-edge.test.ts'];
+      state.handoffs.set(d.id, {
+        summary: 'DUPLICATED_IMPLEMENTATION_SUMMARY '.repeat(30),
+        metadata: {
+          branch: 'feat/set-state', worktree_dir: '/repo/.worktrees/set-state', changed_files: changedFiles,
+          commit_hash: 'abcdef0123456789', push: 'origin/feat/set-state',
+          tdd: { test_files: testFiles, test_first: true },
+          verification: { focused_tests: 'exit 0; 19 passed', build: 'exit 0', lint: 'exit 0' },
+          pre_existing_failures: [{ file: 'tests/unrelated.test.ts', reason: 'baseline', evidence: 'outside scope' }],
+          review_evidence: { issues: ['SELF_REVIEW_DUPLICATE '.repeat(50)] },
+          irrelevant_parent_blob: 'IRRELEVANT_PARENT_METADATA '.repeat(30),
+        },
+        completedAt: 1,
+      });
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, false);
+      expect(context).toContain('"branch":"feat/set-state"');
+      expect(context).toContain('"worktree_dir":"/repo/.worktrees/set-state"');
+      expect(context).toContain('src/feature-25.ts');
+      expect(context).toContain('"commit_hash":"abcdef0123456789"');
+      expect(context).toContain('origin/feat/set-state');
+      expect(context).toContain('tests/feature-edge.test.ts');
+      expect(context).toContain('"test_first":true');
+      expect(context).toContain('19 passed');
+      expect(context).toContain('tests/unrelated.test.ts');
+      expect(context).not.toContain('DUPLICATED_IMPLEMENTATION_SUMMARY');
+      expect(context).not.toContain('SELF_REVIEW_DUPLICATE');
+      expect(context).not.toContain('IRRELEVANT_PARENT_METADATA');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['approved SpecCard targetBranch takes precedence', 'release/1.0', 'TARGET_BRANCH=stale-parent', 'release/1.0', 'approved SpecCard.targetBranch'],
+    ['D parent TARGET_BRANCH is the fallback', undefined, 'TARGET_BRANCH=feat/confirmed', 'feat/confirmed', 'D parent task'],
+  ] as const)('DT resolves managed review base from %s', async (_case, specBranch, dBody, expectedBranch, expectedSource) => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-branch-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT target branch', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const card = await service.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human', specBranch);
+      await service.approveSpecCard(card.id, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', body: dBody }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      const configProvider = {
+        mode: 'remote',
+        getEffective: () => ({ reviewEngine: { mode: 'managed', managed: { provider: 'reviewer', model: 'review-model' } } }),
+      } as never;
+
+      const context = buildContext(configProvider, dt, state, false);
+      expect(context).toContain(`target_branch=${expectedBranch}`);
+      expect(context).toContain(`source=${expectedSource}`);
+      expect(context).toContain(`from:'${expectedBranch}'`);
+      expect(context).toContain('to:<metadata.branch>');
+      expect(context).not.toContain('from:<TARGET_BRANCH>');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('DT blocks for target-branch-unresolved instead of guessing when SpecCard and D parent omit it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-branch-missing-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT missing target branch', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const card = await service.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      await service.approveSpecCard(card.id, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=/repo' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      const configProvider = {
+        mode: 'remote', getEffective: () => ({ reviewEngine: { mode: 'managed' } }),
+      } as never;
+
+      const context = buildContext(configProvider, dt, state, false);
+      expect(context).toContain('target-branch-unresolved');
+      expect(context).toContain('kanban_block');
+      expect(context).toContain('不得猜测');
+      expect(context).not.toContain('from:<TARGET_BRANCH>');
+      expect(context).not.toContain("from:'<branch>'");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['p', 'openspec'],
+    ['pt', 'review-plan'],
+    ['dt', 'review-impl'],
+  ] as const)('%s rework context retains the complete approved spec basis', async (assignee, mode) => {
+    const dir = mkdtempSync(join(tmpdir(), `task-context-${assignee}-spec-`));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: `${assignee} rework spec`, ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const card = await service.createSpecCard(chain.id, {
+        problem: 'APPROVED_PROBLEM_FACT', solution: 'APPROVED_SOLUTION_FACT', user_stories: ['APPROVED_USER_STORY_FACT'],
+        impl_decisions: ['APPROVED_DECISION_FACT'], testing: 'APPROVED_TESTING_FACT', out_of_scope: 'APPROVED_OUT_OF_SCOPE_FACT',
+      }, 'human');
+      await service.approveSpecCard(card.id, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: `${assignee} task`, assignee, mode, body: 'TASK_SPECIFIC_REPAIR_DELTA' }, 'v');
+      const state = await service.snapshot();
+      const repair = { ...task, reworkOfTaskId: 'root-task', reviewStatus: 'pending' as const };
+      const configProvider = { mode: 'remote', getEffective: () => ({}) } as never;
+
+      const context = buildContext(configProvider, repair as never, state, false);
+      for (const fact of [
+        'APPROVED_PROBLEM_FACT', 'APPROVED_SOLUTION_FACT', 'APPROVED_USER_STORY_FACT',
+        'APPROVED_DECISION_FACT', 'APPROVED_TESTING_FACT', 'APPROVED_OUT_OF_SCOPE_FACT', 'TASK_SPECIFIC_REPAIR_DELTA',
+      ]) expect(context).toContain(fact);
+      expect(context).toContain('## Spec card (approved)');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});

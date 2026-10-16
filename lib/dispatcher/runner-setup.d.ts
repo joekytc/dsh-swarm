@@ -13,7 +13,7 @@ import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type SetupAgent } from './session-identity.js';
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
- *  guard 注册顺序 = 契约：PT/DT 护栏在 markRoleComposition 后、P/W 护栏随后、git 凭据最后。 */
+ *  guard 注册顺序 = 契约：PT/DT 或 P/W 护栏成功后才标记角色组合，git 凭据最后。 */
 export declare function createTaskSetup(deps: {
     ctx: Context;
     kanban: KanbanService;

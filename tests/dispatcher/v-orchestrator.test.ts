@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
-import { PHASE_INSTRUCTIONS, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
+import { formatIssues, PHASE_INSTRUCTIONS, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -10,6 +10,10 @@ import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
 /** Task 7：stub ConfigProvider——getEffective() 返回传入基线配置（机械适配 VOrchestrator 构造签名）。 */
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
+
+function fakeVSetupCtx(on: (event: string, listener: unknown) => unknown = () => () => {}) {
+  return { on, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined, tools: { register: () => () => {} } };
+}
 
 /** 共享假 ctx（既有 V 测试迁移用）：freshChain 的链已带 workspaceDir=/ws/main，
  *  resolveByPath 恒命中 → 归组走既有工作区直接 attach，不弹 ask。
@@ -68,7 +72,7 @@ function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-as
     followup,
     create: vi.fn(async (opts: { setup?: (c: never) => void }) => {
       // agentCtx 需提供 on（V setup 注册 agent/request waterfall 强制思考等级）
-      opts.setup?.({ on: () => () => {} } as never);
+      opts.setup?.(fakeVSetupCtx() as never);
       return { agent };
     }),
     resume: vi.fn(async () => ({ agent })), // 同一 V 会话延续
@@ -96,7 +100,7 @@ function fakeReviewV(svc: KanbanService) {
   const agent = { followup, whenIdle, session: { events } };
   return {
     followup,
-    create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.({ on: () => () => {} } as never); return { agent }; }),
+    create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.(fakeVSetupCtx() as never); return { agent }; }),
     resume: vi.fn(async () => ({ agent })),
   };
 }
@@ -258,7 +262,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       // 断言三要素：① 规则段标题 ② projects/<repoSlug>/ch_<chainId> 前缀 ③ t_<新建卡id>.md 路径模板
       expect(fakeV.lastContext).toContain('KB 页路径规则');
       expect(fakeV.lastContext).toContain('projects/repo/ch_');
-      expect(fakeV.lastContext).toContain(`projects/repo/ch_${chain.id}/t_<新建卡id>.md`);
+      expect(fakeV.lastContext).toContain(`projects/repo/${chain.id}/<新建卡id>.md`);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -394,7 +398,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       const whenIdle = vi.fn(async () => { await Promise.all(pending); });
       const agent = { followup, whenIdle, session: { events } };
       const agents = {
-        create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.({ on: () => () => {} } as never); return { agent }; }),
+        create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.(fakeVSetupCtx() as never); return { agent }; }),
         resume: vi.fn(async () => ({ agent })),
       };
       const orchMap = new Map<string, ChainOrchestration>();
@@ -707,7 +711,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       await svc.completeTask(pt1.id, {
         summary: 'rev',
         metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'fail', issues: [
-          { severity: 'high', title: 'Slice B 混行为', detail: '一个用例断言多个互不依赖结果', location: 'tasks.md:39-50', resolved: false },
+          { severity: 'high', title: 'Slice B 混行为', detail: 'legacy detail', location: 'tasks.md:39-50', basis: 'approved spec §3', problem: '一个用例断言多个互不依赖结果', suggestion: '拆成独立测试项', refs: ['1.5'], resolved: false, legacy: true },
         ] } },
         completedAt: Date.now(),
       }, 'pt', { boundTaskId: pt1.id });
@@ -720,7 +724,14 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       expect(review2.body).toContain('上一轮评审未通过 issues');
       expect(review2.body).toContain('Slice B 混行为');
       expect(review2.body).toContain('tasks.md:39-50');
+      expect(review2.body).toContain('basis: approved spec §3');
+      expect(review2.body).toContain('problem: 一个用例断言多个互不依赖结果');
+      expect(review2.body).toContain('suggestion: 拆成独立测试项');
+      expect(review2.body).toContain('refs: 1.5');
+      expect(review2.body).toContain('resolved=false');
+      expect(review2.body).toContain('legacy=true');
       expect(review2.body).toContain('三态');
+      expect(review2.body).toContain('problem/detail 原样沿用');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -765,7 +776,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } };
       const agents = {
         create: vi.fn(async (opts: { setup?: (c: unknown) => Promise<void> }) => {
-          await opts.setup?.({ on: (_e: string, l: unknown) => { listeners.push(l as never); return () => {}; } } as never);
+          await opts.setup?.(fakeVSetupCtx((_e: string, l: unknown) => { listeners.push(l as never); return () => {}; }) as never);
           return { agent };
         }),
         resume: vi.fn(async () => ({ agent })),
@@ -1058,6 +1069,31 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
 });
 
 describe('Task 4: V 会话 persona 注入加固（mount fail-fast + live 复用身份校验）', () => {
+  it('缺少 agentPresets registry → V setup 失败，未把裸会话交给 V 轮', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] as Array<Record<string, unknown>> } };
+      const agents = {
+        create: vi.fn(async (opts: { setup?: (c: unknown) => Promise<void> }) => {
+          await opts.setup?.({ ...fakeVSetupCtx(), get: () => undefined } as never);
+          return { agent };
+        }),
+        resume: vi.fn(async () => ({ agent })),
+      };
+      const orchMap = new Map<string, ChainOrchestration>();
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      await orch.wakeV(chain.id);
+      expect(orchMap.get(chain.id)!.stallCount).toBe(1);
+      expect(agent.followup).not.toHaveBeenCalled();
+      const logged = errSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).toContain('kanban-v preset registry unavailable');
+      await vi.advanceTimersByTimeAsync(0);
+    } finally { vi.useRealTimers(); errSpy.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('① mount 抛错 → agents.create 路径抛错并入异常收场计 stall（错误消息含 preset id + sessionId，未把半裸会话交给 V 轮）', async () => {
     const { svc, dir, chain, card } = await freshChain();
     vi.useFakeTimers(); // 吞 stall 轮调度的 rewake 定时器
@@ -1101,7 +1137,7 @@ describe('Task 4: V 会话 persona 注入加固（mount fail-fast + live 复用�
       const agents = {
         get: vi.fn((id: string) => (id === 'kbn-v-' + chain.id ? agent : undefined)),
         create: vi.fn(async (opts: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
-          await opts.setup?.({ on: () => () => {} } as never, agent as never); // setup 完整成功 → 写身份标记（0.2.0 双参：agent 显式传第二参）
+          await opts.setup?.(fakeVSetupCtx() as never, agent as never); // setup 完整成功 → 写身份标记（0.2.0 双参：agent 显式传第二参）
           return { agent };
         }),
         resume: vi.fn(async () => { throw new Error('resume must not be called when live marker matches'); }),
@@ -1130,7 +1166,7 @@ describe('Task 4: V 会话 persona 注入加固（mount fail-fast + live 复用�
         get: vi.fn((id: string) => (id === 'kbn-v-' + chain.id ? unmarkedAgent : undefined)),
         create: vi.fn(async () => { throw new Error('create must not be called when sessionId exists'); }),
         resume: vi.fn(async (opts: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
-          await opts.setup?.({ on: () => () => {} } as never, healedAgent as never); // resume 重跑 setup → 身份自愈（0.2.0 双参：agent 显式传第二参）
+          await opts.setup?.(fakeVSetupCtx() as never, healedAgent as never); // resume 重跑 setup → 身份自愈（0.2.0 双参：agent 显式传第二参）
           return { agent: healedAgent };
         }),
       };
@@ -1161,7 +1197,7 @@ describe('Task 4: V 会话 persona 注入加固（mount fail-fast + live 复用�
         create: vi.fn(async () => { throw new Error('create must not be called when sessionId exists'); }),
         resume: vi.fn(async (opts: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
           resumed = true;
-          await opts.setup?.({ on: () => () => {} } as never, agent as never); // 0.2.0 双参：agent 显式传第二参 → setup 写标记
+          await opts.setup?.(fakeVSetupCtx() as never, agent as never); // 0.2.0 双参：agent 显式传第二参 → setup 写标记
           return { agent };
         }),
       };
@@ -1183,7 +1219,7 @@ describe('Task 5: 宿主形态防御（session.events 可为 undefined，ch_4_mt
   function fakeAgentsWith(agent: unknown) {
     return {
       create: vi.fn(async (opts: { setup?: (c: never) => void }) => {
-        opts.setup?.({ on: () => () => {} } as never);
+        opts.setup?.(fakeVSetupCtx() as never);
         return { agent };
       }),
       resume: vi.fn(async () => ({ agent })),
@@ -1251,31 +1287,41 @@ describe('Task 5: 宿主形态防御（session.events 可为 undefined，ch_4_mt
 });
 
 describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
-  it('P 指令含 pt_decision 硬键与 kb-insufficient 显式阻断通道', () => {
-    expect(PHASE_INSTRUCTIONS['p']).toContain('pt_decision');
-    expect(PHASE_INSTRUCTIONS['p']).toContain('kb-insufficient');
-    expect(PHASE_INSTRUCTIONS['p']).toContain('kanban_block');
-  });
-  it('P1: PHASE_INSTRUCTIONS.p 明令写入仓库 openspec/changes/ 且允许只读自查', () => {
+  it('P card prompt keeps the approved-spec basis and delivery fallback without repeating the full role contract', () => {
     const p = PHASE_INSTRUCTIONS['p']!;
+    expect(p).toContain('Spec card (approved)');
+    expect(p).toContain('body 只写本轮目标、路径与增量，不复述规格');
     expect(p).toContain('openspec/changes/');
-    expect(p).toContain('只读自查');
     expect(p).toContain('proposal.md');
-  });
-  it('P acceptance criteria restrict tests to task-related tdd.test_files', () => {
-    const p = PHASE_INSTRUCTIONS.p!;
-    expect(p).toContain('完成判据禁止把全量测试或全仓库测试作为门禁');
-    expect(p).toContain('测试验证口径只写任务相关文件的 tdd.test_files 清单');
-  });
-  it('P1: PHASE_INSTRUCTIONS.p 含 pt_decision 复杂度判定清单（spec.md≥3 等触发项）', () => {
-    const p = PHASE_INSTRUCTIONS['p']!;
-    expect(p).toContain('spec.md');
+    expect(p).toContain('pt_decision');
+    expect(p).toContain('checklist_contract');
+    expect(p).toContain('kb-insufficient');
+    expect(p).toContain('不改代码');
+    expect(p).toContain('greenfield');
     expect(p).toContain('needed=true');
-    expect(p).toContain('needed=false');
+    expect(p).toContain('跨 ≥2 模块/目录或改公共 API');
+    expect(p).toContain('破坏性(breaking)/API/数据格式/迁移');
+    expect(p).toContain('互斥方案');
+    expect(p).toContain('tasks ≥8');
+    expect(p).toContain('核心模块');
+    expect(p).toContain('安全/权限/并发/迁移');
+    expect(p).toContain('specs 中 spec.md ≥3');
+    expect(p).toContain('needed=true 时 reason 必填');
+    expect(p).toContain('needed=false 须全部满足反向条件');
+    expect(p).toContain('禁止把全量测试或全仓库测试作为完成门禁');
+    expect(p).toContain('只列任务相关 tdd.test_files');
   });
-  it('PT 指令为只读评审（理由见上）', () => {
-    expect(PHASE_INSTRUCTIONS['pt']).toContain('只读');
-    expect(PHASE_INSTRUCTIONS['pt']).toContain('review_evidence');
+  it('PT card prompt keeps review basis, issue contract and read-only fallback compact', () => {
+    const pt = PHASE_INSTRUCTIONS['pt']!;
+    expect(pt).toContain('Spec card (approved)');
+    expect(pt).toContain('五要素');
+    expect(pt).toContain('review_evidence');
+    expect(pt).toContain('basis/problem/suggestion');
+    expect(pt).toContain('三态对账');
+    expect(pt).toContain('legacy');
+    expect(pt).toContain('只读');
+    expect(pt).toContain('artifacts_path');
+    expect(pt).not.toContain('澄清清单/规格卡条目↔任务双向映射');
   });
   it('D 指令停止 merge-back，要求 branch metadata', () => {
     const d = PHASE_INSTRUCTIONS['d']!;
@@ -1318,28 +1364,54 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(dt).toContain('留痕');
     expect(dt).toContain('不阻断');
   });
-  it('PHASE_INSTRUCTIONS carry P/PT positioning-decision keywords (2026-09-03 决议)', () => {
-    // P：结构准备度 + 协议遵循说明节（与 persona-p 同义同源）
-    expect(PHASE_INSTRUCTIONS.p).toContain('单一、可独立核对的完成判据');
-    expect(PHASE_INSTRUCTIONS.p).toContain('上游协议遵循说明');
-    // PT：五要素 + 对账 + issues 四要素（与 persona-pt 同义同源）
-    expect(PHASE_INSTRUCTIONS.pt).toContain('结构准备度');
-    expect(PHASE_INSTRUCTIONS.pt).toContain('上游协议遵循说明');
-    expect(PHASE_INSTRUCTIONS.pt).toContain('三态对账');
-    expect(PHASE_INSTRUCTIONS.pt).toContain('四要素');
-    // D：评审遗留建议随卡传递
-    expect(PHASE_INSTRUCTIONS.d).toContain('评审遗留建议');
+  it('DT card prompt retains scoped evidence and read-only delivery guardrails without repeating the full review procedure', () => {
+    const dt = PHASE_INSTRUCTIONS.dt!;
+    expect(dt).toContain('metadata.branch');
+    expect(dt).toContain('metadata.worktree_dir');
+    expect(dt).toContain('npx vitest run <tdd.test_files>');
+    expect(dt).toContain('ocr_review');
+    expect(dt).toContain('review-tool-unavailable');
+    expect(dt).toContain('仅 target_branch 已解析时按配置引擎调用 ocr_review');
+    expect(dt).toContain('refs');
+    expect(dt).toContain('只读');
+    expect(dt).toContain('review_evidence.test');
+    expect(dt).not.toContain('功能核对：对象初始状态与');
   });
-  it('PHASE_INSTRUCTIONS carry 2026-09-15 收敛决议关键词（义务对称 / 收敛口径 / 评审源正相关）', () => {
-    // P：需求对齐逐条映射 + 逻辑一致性唯一路径 + 不写执行层阶段态判据 + 返工轮定点修复
-    expect(PHASE_INSTRUCTIONS.p).toContain('逐条双向映射');
-    expect(PHASE_INSTRUCTIONS.p).toContain('收敛为唯一路径');
-    expect(PHASE_INSTRUCTIONS.p).toContain('不写执行层阶段态判据');
-    expect(PHASE_INSTRUCTIONS.p).toContain('本轮修复清单');
-    // PT：legacy 标记 + 收敛口径 + 评审源正相关 + TDD 归属（不在协议对账范围）
-    expect(PHASE_INSTRUCTIONS.pt).toContain('legacy=true');
-    expect(PHASE_INSTRUCTIONS.pt).toContain('评审源正相关');
-    expect(PHASE_INSTRUCTIONS.pt).toContain('不在对账范围');
+  it('issue formatter preserves current and legacy evidence fields with aliases', () => {
+    const formatted = formatIssues([{
+      severity: 'high', title: 'missing behavior', location: 'tasks.md:4',
+      basis: 'approved spec §2', problem: 'callback errors stop later listeners',
+      suggestion: 'isolate each callback', detail: 'legacy detail alias', fix: 'legacy fix alias',
+      refs: ['1.4'], resolved: false, legacy: true,
+      evidence: { file: '/tmp/review/test.log', command: 'npx vitest run tests/a.test.ts', exit: 1 },
+    }]);
+    expect(formatted).toContain('location: tasks.md:4');
+    expect(formatted).toContain('basis: approved spec §2');
+    expect(formatted).toContain('problem: callback errors stop later listeners');
+    expect(formatted).toContain('detail: legacy detail alias');
+    expect(formatted).toContain('suggestion: isolate each callback');
+    expect(formatted).toContain('fix: legacy fix alias');
+    expect(formatted).toContain('refs: 1.4');
+    expect(formatted).toContain('resolved=false');
+    expect(formatted).toContain('legacy=true');
+    expect(formatted).toContain('evidence={"file":"/tmp/review/test.log","command":"npx vitest run tests/a.test.ts","exit":1}');
+  });
+  it('formatIssues accepts historical detail/fix aliases when canonical fields are absent', () => {
+    const formatted = formatIssues([{
+      severity: 'medium', title: 'old issue shape', detail: 'detail alias', fix: 'fix alias', resolved: false,
+    }]);
+    expect(formatted).toContain('problem: detail alias');
+    expect(formatted).toContain('suggestion: fix alias');
+  });
+  it('formatIssues emits only one alias when problem/detail and suggestion/fix are identical', () => {
+    const formatted = formatIssues([{
+      severity: 'low', title: 'same aliases', detail: 'same problem', problem: 'same problem',
+      fix: 'same suggestion', suggestion: 'same suggestion', resolved: false,
+    }]);
+    expect(formatted.match(/problem: same problem/g)).toHaveLength(1);
+    expect(formatted).not.toContain('detail: same problem');
+    expect(formatted.match(/suggestion: same suggestion/g)).toHaveLength(1);
+    expect(formatted).not.toContain('fix: same suggestion');
   });
   it('w2/w3 指令 pagePath 逐字取「KB 页路径规则」下发路径', () => {
     expect(PHASE_INSTRUCTIONS['w2']).toContain('「KB 页路径规则」');

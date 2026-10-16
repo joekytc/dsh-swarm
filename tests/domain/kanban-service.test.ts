@@ -30,7 +30,7 @@ async function createV1DtReview(svc: KanbanService) {
   await svc.claimTask(d.id, 'system');
   await svc.completeTask(d.id, {
     summary: 'implementation',
-    metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+    metadata: { worktree_dir: '/repo/.worktrees/feature', changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
     completedAt: Date.now(),
   }, 'd', { boundTaskId: d.id });
   const review = await svc.createTask({ chainId: chain.id, title: 'implementation review', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
@@ -52,6 +52,66 @@ function dtFailHandoff(issue: Record<string, unknown>) {
 }
 
 describe('KanbanService', () => {
+  it.each([
+    ['missing', undefined],
+    ['relative', 'worktrees/feature'],
+    ['not a string', { path: '/repo/worktrees/feature' }],
+  ])('rejects D v1 completion with %s worktree_dir without blocking the task', async (_case, worktreeDir) => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      const metadata: Record<string, unknown> = {
+        changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true },
+      };
+      if (worktreeDir !== undefined) metadata.worktree_dir = worktreeDir;
+
+      await expect(svc.completeTask(task.id, { summary: 'implementation', metadata, completedAt: Date.now() }, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/metadata\.worktree_dir.*absolute.*task body.*status unchanged/i);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('allows D v1 completion after worktree_dir is supplied as an absolute path', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+
+      const done = await svc.completeTask(task.id, {
+        summary: 'implementation',
+        metadata: { worktree_dir: '/repo/.worktrees/feature', changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: task.id });
+      expect(done.status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects complete on a blocked task before running completion hooks and gives recovery steps', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'blocked completion', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'checklist execution dir unresolved', 'system');
+      let gateCalls = 0;
+      svc.setGateHook(async () => { gateCalls += 1; return { ok: true, detail: 'gate passed' }; });
+      const eventCount = (await svc.snapshot()).events.length;
+
+      await expect(svc.completeTask(task.id, {
+        summary: 'implementation',
+        metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: task.id })).rejects.toThrow(/illegal transition.*kanban_comment.*任务级人工恢复.*claim/i);
+      expect(gateCalls).toBe(0);
+      expect((await svc.snapshot()).events).toHaveLength(eventCount);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('unblockTask requires and persists a human reason', async () => {
     const { svc, dir } = await fresh();
     try {
@@ -563,12 +623,13 @@ describe('KanbanService', () => {
       await svc.claimTask(p.id, 'system');
       await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
       // recordReview(failed)：仅 system 可发；投影更新 target.reviewStatus
-      const issue = { severity: 'high' as const, title: 'x', detail: 'y', location: 'tasks.md:3', basis: 'requirement 1', problem: 'missing edge case', fix: 'add validation', refs: ['1.1'], resolved: false };
+      const issue = { severity: 'high' as const, title: 'x', detail: 'legacy detail differs', location: 'tasks.md:3', basis: 'requirement 1', problem: 'missing edge case', suggestion: 'add validation', fix: 'legacy fix differs', refs: ['1.1'], resolved: false };
       await svc.recordReview('t_pt', p.id, { verdict: 'fail', issues: [issue] }, 'system');
       const st1 = await svc.snapshot();
       expect(st1.tasks.get(p.id)!.reviewStatus).toBe('failed');
       // createReworkTask：仅 system；原 task 保持 done；新 task 带 rework 字段
-      const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 't_pt', reason: 'review failed', issues: [issue] }, 'system');
+      const duplicateIssue = { severity: 'medium' as const, title: 'same text aliases', detail: 'same problem', problem: 'same problem', suggestion: 'same suggestion', fix: 'same suggestion', resolved: false };
+      const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 't_pt', reason: 'review failed', issues: [issue, duplicateIssue] }, 'system');
       expect(rework.id).not.toBe(p.id);
       expect(rework.sessionId).toBe('kbn-' + rework.id);
       expect(rework.resumeSessionId).toBeNull(); // 2026-09-07：返工=独立会话，不继承源卡会话（reworkOfTaskId 溯源）
@@ -580,7 +641,11 @@ describe('KanbanService', () => {
       expect(rework.body).toContain('tasks.md:3');
       expect(rework.body).toContain('requirement 1');
       expect(rework.body).toContain('missing edge case');
+      expect(rework.body).toContain('legacy detail differs');
       expect(rework.body).toContain('add validation');
+      expect(rework.body).toContain('legacy fix differs');
+      expect(rework.body.match(/same problem/g)).toHaveLength(1);
+      expect(rework.body.match(/same suggestion/g)).toHaveLength(1);
       expect(rework.parents).toEqual(['t_x']); // parents 继承
       const st2 = await svc.snapshot();
       expect(st2.tasks.get(p.id)!.status).toBe('done'); // 原任务保持 done
@@ -762,10 +827,12 @@ describe('KanbanService', () => {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's_1' }, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', body: '## P 阶段任务体要求（计划者，非执行者）…', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 0 }, 'p', { boundTaskId: p.id });
+      await svc.completeTask(p.id, { summary: 'SOURCE_PLAN_SUMMARY_DUPLICATES_ARTIFACT_AND_SPEC '.repeat(20), metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 0 }, 'p', { boundTaskId: p.id });
       const rework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: 'x', reason: 'review failed' }, 'system');
       expect(rework.body).not.toContain(p.body);
       expect(rework.body).toContain('本轮修复清单');
+      expect(rework.body).toContain('artifacts_path=/ws/plan.md');
+      expect(rework.body).not.toContain('SOURCE_PLAN_SUMMARY_DUPLICATES_ARTIFACT_AND_SPEC');
       expect(rework.body.length).toBeGreaterThan(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1229,6 +1296,35 @@ describe('focused rework body', () => {
       const second = await svc.createReworkTask({ sourceTaskId: rework.id, reviewTaskId: 'dt2', reason: 'another repair' }, 'system');
       expect(second.body.match(/```/g)).toHaveLength(2);
       expect(second.body).toContain('\n## 评审遗留建议\nKeep this original advice\n```');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('omits only explicitly nonblocking PT advice from a D rework card', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'focused D rework', ownerSessionId: 's' }, 'human');
+      const source = await svc.createTask({
+        chainId: chain.id, title: 'D task', assignee: 'd', mode: 'execute',
+        body: 'TARGET_REPO=/repo\nTARGET_BRANCH=feat/fix\n## 评审遗留建议\nOLD_NONBLOCKING_PT_ADVICE\n以上「评审遗留建议」为 PT pass 留档的非阻塞建议，已完整复制。',
+      }, 'v');
+      expect(source.assignee).toBe('d');
+      expect(source.body).toContain('PT pass 留档的非阻塞建议');
+      await svc.claimTask(source.id, 'system');
+      await svc.completeTask(source.id, {
+        summary: 'source implementation',
+        metadata: { changed_files: ['src/a.ts'], commit_hash: 'abcd', branch: 'feat/fix', worktree_dir: '/repo-wt', tdd: { test_files: ['a.test.ts'], test_first: true } },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: source.id });
+
+      const rework = await svc.createReworkTask({
+        sourceTaskId: source.id, reviewTaskId: 'dt-review', reason: 'current DT review failed',
+        issues: [{ severity: 'medium', title: 'CURRENT_DT_ISSUE', detail: 'CURRENT_DT_ISSUE_DETAIL', refs: ['1.10'], resolved: false }],
+      }, 'system');
+
+      expect(rework.body).not.toContain('OLD_NONBLOCKING_PT_ADVICE');
+      expect(rework.body).toContain('CURRENT_DT_ISSUE');
+      expect(rework.body).toContain('CURRENT_DT_ISSUE_DETAIL');
+      expect(rework.body).toContain('refs: ["1.10"]');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
