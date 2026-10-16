@@ -60,7 +60,15 @@ describe('resolveDiffBase（body TARGET_BRANCH 解析）', () => {
   });
 });
 
-describe('deriveGatePlan', () => {
+describe('deriveGatePlan（核验语义，零执行）', () => {
+  const declared = { ...wt, tdd: { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['internal/store/store_test.go'] } };
+  const sourceOk = { ok: true };
+  const hitOk = { match: 'hit-ok' as const, complete: true, sessionId: 'kbn-t1', seq: 12 };
+  const plan = (over: Record<string, unknown>) => deriveGatePlan({
+    ...base, handoff: { metadata: declared }, diffFiles: ['src/a.ts', 'tests/a.test.go'],
+    sourceCheck: sourceOk, sessionCheck: hitOk, ...over,
+  } as Parameters<typeof deriveGatePlan>[0]);
+
   it('gates disabled → silent-skip', () => {
     expect(deriveGatePlan({ ...base, config: { enabled: false }, handoff: { metadata: wt }, diffFiles: ['src/a.ts'] }))
       .toEqual({ kind: 'silent-skip', reason: 'gates disabled' });
@@ -81,28 +89,59 @@ describe('deriveGatePlan', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { skipped: { reason: 'docs' } } } }, diffFiles: ['src/a.ts'] });
     expect(r.kind).toBe('bounce');
   });
-  it('test_files 空缺 → bounce（不再静默）', () => {
-    expect(deriveGatePlan({ ...base, handoff: { metadata: wt }, diffFiles: ['src/a.ts'] }).kind).toBe('bounce');
-  });
-  it('test_files 路径违规 → bounce', () => {
-    const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['../esc.ts'] } } }, diffFiles: ['tests/esc.test.ts'] });
-    expect(r.kind).toBe('bounce');
-  });
-  it('声明 test_files 但 diff 零测试变更 → bounce（拿旧测试交差）', () => {
+  it('T7 legacy 卡（无 command/source）→ alarm-skip 留痕放行，不失流也不 bounce', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/old.test.ts'] } } }, diffFiles: ['src/a.ts'] });
+    expect(r).toEqual({ kind: 'alarm-skip', reason: expect.stringContaining('legacy 声明缺 tdd.command/source') });
+  });
+  it('无 tdd 声明（更老卡）→ alarm-skip（不回退到 bounce）', () => {
+    expect(deriveGatePlan({ ...base, handoff: { metadata: wt }, diffFiles: ['src/a.ts'] }).kind).toBe('alarm-skip');
+  });
+  it('T1 命令含 shell 构造 → bounce（理由=不可核验 + 正确写法指引）', () => {
+    const r = plan({ handoff: { metadata: { ...wt, tdd: { command: 'go test ./... && echo ok', source: 'Makefile#test' } } } });
     expect(r.kind).toBe('bounce');
+    expect((r as { reason: string }).reason).toContain('不可核验');
+    expect((r as { reason: string }).reason).toContain('拆成单条 argv 命令');
   });
-  it('声明与 diff 匹配 → run + vitest 命令', () => {
-    const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/a.test.ts'] } } }, diffFiles: ['src/a.ts', 'tests/a.test.ts'] });
-    expect(r).toEqual({ kind: 'run', commands: [{ command: 'npx --no-install vitest run tests/a.test.ts', cwd: '/wt/x', source: 'tdd' }] });
+  it('test_files 路径违规（含 .. 段/元字符）→ bounce', () => {
+    expect(plan({ handoff: { metadata: { ...wt, tdd: { ...(declared.tdd as object), test_files: ['../esc.ts'] } } } }).kind).toBe('bounce');
+    expect(plan({ handoff: { metadata: { ...wt, tdd: { ...(declared.tdd as object), test_files: ['a;git push'] } } } }).kind).toBe('bounce');
   });
-  it('diff 不可得 + 合法声明 → alarm-skip（留痕放行，不再静默 run）', () => {
-    const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/a.test.ts'] } } }, diffFiles: null });
-    expect(r.kind).toBe('alarm-skip');
+  it('T2/T3 source 锚不成立 → bounce（理由=命令出处不可证实，带期望/实际）', () => {
+    const r = plan({ sourceCheck: { ok: false, reason: "source 文件不可读：期望 /wt/x/Makefile（worktree /wt/x 内的 'Makefile'）" } });
+    expect(r).toEqual({ kind: 'bounce', reason: expect.stringContaining('命令出处不可证实') });
+    expect((r as { reason: string }).reason).toContain('/wt/x/Makefile');
   });
-  it('shell 元字符注入 → bounce（既有防线回归）', () => {
-    const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['a;git push'] } } }, diffFiles: ['tests/a.test.ts'] });
+  it('source 核验事实缺失 → alarm-skip（不阻断）', () => {
+    expect(plan({ sourceCheck: null }).kind).toBe('alarm-skip');
+  });
+  it('T4/T12 会话命中且无失败标记 → verify（含命令/出处/会话证据）', () => {
+    const r = plan({});
+    expect(r).toEqual({
+      kind: 'verify',
+      checks: {
+        command: 'go test ./...', source: 'Makefile#test', runner: 'go-unit',
+        testFiles: ['internal/store/store_test.go'], sessionId: 'kbn-t1', seq: 12,
+      },
+    });
+  });
+  it('T5b 命中但执行失败 → bounce（禁止把失败执行当通过）', () => {
+    const r = plan({ sessionCheck: { match: 'hit-failed', complete: true, sessionId: 'kbn-t1', seq: 12, note: '结果带失败标记（result seq 13）' } });
     expect(r.kind).toBe('bounce');
+    expect((r as { reason: string }).reason).toContain('kbn-t1');
+    expect((r as { reason: string }).reason).toContain('seq 12');
+  });
+  it('T5 全树可读且确无该命令 → bounce（理由含会话 id）', () => {
+    const r = plan({ sessionCheck: { match: 'none', complete: true, sessionId: 'kbn-t1' } });
+    expect(r.kind).toBe('bounce');
+    expect((r as { reason: string }).reason).toContain('无命令');
+    expect((r as { reason: string }).reason).toContain('kbn-t1');
+  });
+  it('T6 会话核验不可得 / 树不完整且无命中 → alarm-skip（不得误 bounce）', () => {
+    expect(plan({ sessionCheck: null }).kind).toBe('alarm-skip');
+    expect(plan({ sessionCheck: { match: 'none', complete: false, sessionId: 'kbn-t1' } }).kind).toBe('alarm-skip');
+  });
+  it('diff 不可得不再阻断核验（仅 tdd.skipped 分支受影响）', () => {
+    expect(plan({ diffFiles: null }).kind).toBe('verify');
   });
 });
 

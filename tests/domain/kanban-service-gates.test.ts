@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
-import type { Handoff } from '../../src/domain/types.js';
+import { KanbanService, resolveDeclaredRunner } from '../../src/domain/kanban-service.js';
+import type { Handoff, Task } from '../../src/domain/types.js';
 
 // P1 实测闸（Task 4）：completeTask 内嵌 gateHook（装配层注入；**human 无豁免**，2026-09-02 决议）。
 // hook ok=false → 拒绝完成（卡留 running）+ task/gate-failed；ok=true → task/gate-passed 后正常完成；
@@ -281,5 +281,45 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
       const done = await svc2.completeTask(taskId2, handoffWithTdd(), 'd', { boundTaskId: taskId2 });
       expect(done.status).toBe('done');
     } finally { rmSync(dir2, { recursive: true, force: true }); }
+  });
+});
+
+// F3 复审轮 runner 回溯：复审 DT 卡的 parents=[返工 D]，返工 D 常不重报 tdd.runner，
+// 只沿直接 parents 取会让 DT 正确写的 go-unit 被误判不一致 → 纯函数层验证有界回溯语义。
+describe('resolveDeclaredRunner（C7 + F3 复审轮回溯，纯函数）', () => {
+  const handoff = (runner?: string): Handoff => ({ summary: 's', completedAt: 0, metadata: runner ? { tdd: { runner } } : {} });
+  const task = (id: string, reworkOfTaskId: string | null = null) => ({ id, reworkOfTaskId }) as unknown as Task;
+
+  it('直接 parents 有声明 → 取该 runner（首评卡父卡=D 交卡）', () => {
+    const handoffs = new Map([['d1', handoff('go-unit')]]);
+    expect(resolveDeclaredRunner(['d1'], handoffs, new Map([['d1', task('d1')]]))).toBe('go-unit');
+  });
+  it('复审卡 parents=[返工 D]（返工未重报）→ 沿 reworkOfTaskId 回溯原 D 卡取声明', () => {
+    const handoffs = new Map([['d1', handoff('go-unit')], ['rw1', handoff()]]);
+    const tasks = new Map([['rw1', task('rw1', 'd1')], ['d1', task('d1')]]);
+    expect(resolveDeclaredRunner(['rw1'], handoffs, tasks)).toBe('go-unit');
+  });
+  it('返工卡重报 runner → 自身声明优先于溯源链', () => {
+    const handoffs = new Map([['d1', handoff('vitest')], ['rw1', handoff('flutter')]]);
+    const tasks = new Map([['rw1', task('rw1', 'd1')]]);
+    expect(resolveDeclaredRunner(['rw1'], handoffs, tasks)).toBe('flutter');
+  });
+  it('回溯有界 ≤3 层：超出上限或成环 → null（调用方回落 vitest）', () => {
+    // 声明在溯源链第 4 跳（rw1 → d2 → d3 → d4 → d5，d5 有声明）→ 超出 ≤3 层上限，不可达
+    const chainHandoffs = new Map([['d5', handoff('go-unit')]]);
+    const chainTasks = new Map([
+      ['rw1', task('rw1', 'd2')], ['d2', task('d2', 'd3')], ['d3', task('d3', 'd4')], ['d4', task('d4', 'd5')], ['d5', task('d5')],
+    ]);
+    expect(resolveDeclaredRunner(['rw1'], chainHandoffs, chainTasks)).toBeNull();
+    // 环 rw1 ↔ rw2：不得死循环，返回 null
+    const cyclicHandoffs = new Map([['rw1', handoff()], ['rw2', handoff()]]);
+    const cyclicTasks = new Map([['rw1', task('rw1', 'rw2')], ['rw2', task('rw2', 'rw1')]]);
+    expect(resolveDeclaredRunner(['rw1'], cyclicHandoffs, cyclicTasks)).toBeNull();
+  });
+  it('空白/非字符串 runner 视为未声明；tasks 缺卡不炸', () => {
+    const handoffs = new Map([['rw1', handoff('  ')], ['d1', handoff()]]);
+    const tasks = new Map([['rw1', task('rw1', 'd1')]]);
+    expect(resolveDeclaredRunner(['rw1'], handoffs, tasks)).toBeNull();
+    expect(resolveDeclaredRunner(['ghost'], new Map(), new Map())).toBeNull();
   });
 });
