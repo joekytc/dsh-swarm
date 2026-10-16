@@ -1442,6 +1442,31 @@ describe('D 首卡子代理驱动注入', () => {
   });
 });
 
+// S8（执行闸 v2）：D 上下文必须告诉模型「闸会真跑你声明的命令」，而非旧的「闸只核验」。
+describe('D 执行者职责注入（执行闸 v2 文案）', () => {
+  it('首轮：说明闸会真实执行 tdd.command（只跑该命令、环境类失败不计账）', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1'] });
+    try {
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
+      expect(text).toContain('## 执行者职责');
+      expect(text).toContain('真实执行你声明的 tdd.command');
+      expect(text).toContain('argv 形式的单条命令');
+      expect(text).toContain('不额外跑 build');
+      expect(text).toContain('环境类失败不计你的账');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('返工：同样说明闸会真实执行 tdd.command 且环境类失败不计账', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1'] });
+    try {
+      const task = { ...t, reworkOfTaskId: 'source-d', reviewStatus: 'pending' as const };
+      const text = buildContext(stubConfigProvider(), task, await svc.snapshot(), false);
+      expect(text).toContain('真实执行你声明的 tdd.command');
+      expect(text).toContain('不计你的账');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 
 describe('resume delta input', () => {
   it('keeps decisions, terminal progress and all refs while omitting the original body and spec', async () => {

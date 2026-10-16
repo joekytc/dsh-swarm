@@ -319,19 +319,29 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 
 D 只有带 `tdd` 才能完成——`test_files`（含 `test_first`）或 `skipped.reason`
 （二选一，见 `delivery-evidence.ts`）。DT 的 `review_evidence` 必须携带 `tdd`；
-只要声明了 `tdd.test_files`，runner 就必须是 `vitest`（`test.runner`），而在 `pass`
-裁决下还须 `test_first === true`（见 `review-evidence.ts`）。这让"测试确实跑过、且先写测试"
-成为机器校验的属性，而非一句声明。
+只要声明了 `tdd.test_files`，`test.runner` 就必须等于 D 卡声明的 `tdd.runner`
+（语言无关——D 未声明时回落 `vitest`），而在 `pass` 裁决下还须 `test_first === true`
+（见 `review-evidence.ts`）。这让"测试确实跑过、且先写测试"成为机器校验的属性，
+而非一句声明——闸也不再只信声明：它会**真跑**声明的命令（见下）。
 
-#### 闸门跳过警报与声明互证
+#### 闸门：真实执行 + 声明互证
 
-声明与 diff 不一致时实测闸不再无声放行（仍有三类静默跳过、不发事件：
-`gates.enabled=false`、交接缺 `worktree_dir`、非 `d:execute` 卡）：
+`d:execute` 卡声明 `tdd.command` + `tdd.source` 后，闸会经宿主 `ShellExecutor` 在卡片的
+worktree 里**真执行**该命令（沙箱/超时/输出上限由宿主负责）；执行前另有三道前置门——
+命令必须可 argv 化（不得含 shell 构造）、`test_files` 必须是 worktree 内的合法相对路径、
+`tdd.source`（命令出处 `<路径>#<锚>`）必须能在该文件中证实：命中完整命令串，或
+`bin + 首个非选项参数`，或 `bin` 与锚的结构段在该文件中同现。此外还会核对 worktree 分支。
+裁决来自执行事实：`exitCode !== 0`（126/127 或 shell 报 `command not found` 例外 → 环境类），
+或 `exitCode === 0` 但输出命中严格失败标记 → **打回**；超时、命令根本没跑起来、执行器不可用
+→ **环境类**。
 
-- **`task/gate-skipped` 事件**——声明 `tdd.skipped` 在 diff 为纯文档/配置时放行，diff 取不到时保守放行（alarm-skip）；两者都留痕审计。否则闸门**打回**（同会话修复重交）。
-- **声明↔实际互证**——声明 `test_files` 但 diff 无测试文件变更（拿旧测试交差）、`test_files` 为空、路径违规、分支不一致，一律**打回**而非静默跳过。
-- 累计打回 3 次后任务 **blocked 转人工**（`gave_up: gate bounced 3 times`）。
-- 闸门实测输出原文落盘至 `<storageDir>/gate-logs/<taskId>.log`（路径写入 gate 事件 detail）。
+仍有三类静默跳过、不发事件：`gates.enabled=false`、交接缺 `worktree_dir`、非 `d:execute` 卡。
+
+- **`task/gate-skipped` 事件**——声明 `tdd.skipped` 在 diff 为纯文档/配置时放行，diff 取不到时保守放行（alarm-skip）；diff 带测试或代码则**打回**。**环境类**（超时、命令根本没跑起来、执行器不可用）同样走跳过，且**不算 D 的账**：不消耗打回预算；其 reason 带本任务累计次数（`环境类放行（本任务累计第 N 次）`），让"闸一直在跳过"保持可见。legacy 卡缺 `command`/`source` 也留痕放行。
+- **声明↔实际互证**——`test_files` 为空、路径违规、命令不可 argv 化、source 出处不可证实、分支不一致，一律**打回**而非静默跳过。（声明 `test_files` 但 diff 无测试变更已不再打回——闸改为真执行该命令。）
+- 累计打回 3 次后任务 **blocked 转人工**（`gave_up: gate bounced 3 times`），计数按任务累计。
+- 闸门实测输出原文落盘至 `<storageDir>/gate-logs/<taskId>.log`（路径写入 gate 事件 detail）；落盘失败不影响裁决（detail 记为 `(log write failed)`）。
+- 会话日志留痕（`session-evidence: …`，取自 D 会话树）**只写进 detail**，绝不改变裁决。
 - `review_evidence.lint` 必须为结构化对象（与 `build`/`typecheck` 同口径）；`null`/标量拒收。
 
 #### 评审问题取证（PR2，默认关）

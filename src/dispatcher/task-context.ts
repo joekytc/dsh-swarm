@@ -101,7 +101,7 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
 
 function completeKeys(task: Task): string {
   if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
-  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(runner,command,source,test_files,test_first|skipped.reason)';
+  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(runner,command,source,test_files,test_first|skipped.reason；闸会在该 worktree 真实执行 command)';
   if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=<D 声明的 runner>),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason))';
   if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
   return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
@@ -237,9 +237,9 @@ export function buildContext(
   }
   // D(execute) = 唯一执行者（danger-full-access，无权限提示）——目标仓库内实际写代码 + git 提交推送
   if (task.assignee === 'd' && task.mode === 'execute') {
-    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
+    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时闸会在 metadata.worktree_dir 里真实执行你声明的 tdd.command（退出码非 0 或输出明确失败信号即打回，detail 带退出码与输出尾部；命令不存在/超时等环境类失败不计你的账），且只跑该命令、不额外跑 build。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
     else {
-      parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
+      parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。complete 时闸会在 metadata.worktree_dir 里真实执行你声明的 tdd.command 并据此裁决（只跑该命令、不额外跑 build/打包；命令不存在/超时等环境类失败不计你的账），因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
       const subagentDriven = subagentDrivenSection(state, task);
       if (subagentDriven) parts.push(subagentDriven);
     }

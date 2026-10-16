@@ -308,21 +308,35 @@ orchestrator never builds a downstream card on a blocked parent:
 
 D completes only with `tdd` — `test_files` (with `test_first`) or `skipped.reason`
 (XOR, `delivery-evidence.ts`). DT's `review_evidence` must carry `tdd`; whenever
-`tdd.test_files` are declared the runner must be `vitest` (`test.runner`), and on a
-`pass` verdict `test_first === true` must hold (`review-evidence.ts`). This makes
-"tests actually ran, and were written first" a machine-checked property rather than
-a claim.
+`tdd.test_files` are declared `test.runner` must equal the runner D declared in
+`tdd.runner` (language-agnostic — when D declares none it falls back to `vitest`),
+and on a `pass` verdict `test_first === true` must hold (`review-evidence.ts`). This
+makes "tests actually ran, and were written first" a machine-checked property rather
+than a claim — and the gate does not take the claim on faith: it **really runs** the
+declared command (see below).
 
-#### Gate skip alarm & declaration cross-check 
+#### Gate: real execution & declaration cross-check
 
-A declaration that disagrees with the diff no longer passes the gate silently
-(three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
-without `worktree_dir`, and non-`d:execute` cards):
+A `d:execute` card declaring `tdd.command` + `tdd.source` is checked by **executing
+the command** in the card's worktree through the host `ShellExecutor` (sandbox,
+timeout and output caps are the host's), after three pre-gates — the command must be
+argv-parsable (no shell constructs), `test_files` must be valid in-worktree relative
+paths, and `tdd.source` (the command's provenance, `<path>#<anchor>`) must be
+provable in that file: either the full command string, or `bin + first non-option
+argument`, or the `bin` together with the anchor's structural segments. The worktree
+branch is cross-checked too. The verdict comes from the execution facts: `exitCode
+!== 0` (except 126/127 or a shell "command not found" diagnostic → environment class)
+or a strict failure mark in the output on `exitCode === 0` → **bounce**; timeout, a
+command that never started, or an unavailable executor → **environment class**.
 
-- **`task/gate-skipped` event** — a declared `tdd.skipped` is allowed when the diff is pure docs/config, or when the diff cannot be computed (conservative alarm-skip); both leave the event as an audit trail. Otherwise the gate **bounces** the card back (same session, agent fixes and re-completes).
-- **Declaration ↔ reality cross-check** — declaring `test_files` with no test-file change in the diff (stale-test handoff), an empty `test_files`, an invalid path, or a branch mismatch all **bounce** instead of silently skipping.
-- After 3 cumulative bounces the task is **blocked for human review** (`gave_up: gate bounced 3 times`).
-- Gate runs now archive raw output to `<storageDir>/gate-logs/<taskId>.log` (path is referenced in the gate event detail).
+Three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
+without `worktree_dir`, and non-`d:execute` cards.
+
+- **`task/gate-skipped` event** — a declared `tdd.skipped` is allowed when the diff is pure docs/config, or when the diff cannot be computed (conservative alarm-skip); a diff carrying tests or code **bounces**. The **environment class** is skipped as well and is **not charged against D**: it does not consume the bounce budget, and its reason carries the per-task cumulative count (`环境类放行（本任务累计第 N 次）`) so a gate that keeps skipping stays visible. Legacy cards without `command`/`source` skip with an audit trail too.
+- **Declaration ↔ reality cross-check** — an empty `test_files`, an invalid path, a non-argv command, an unprovable `source`, or a branch mismatch all **bounce** instead of silently skipping. (Declaring `test_files` with no test-file change in the diff no longer bounces — the gate executes the command instead.)
+- After 3 cumulative bounces the task is **blocked for human review** (`gave_up: gate bounced 3 times`); bounces are counted per task.
+- Gate runs archive the raw output to `<storageDir>/gate-logs/<taskId>.log` (path is referenced in the gate event detail); a failed archive leaves the verdict untouched and the detail says `(log write failed)`.
+- The session-log trail (`session-evidence: …`, collected from the D session tree) is **recorded in the detail only** — it never changes the verdict.
 - `review_evidence.lint` must be a structured object (aligning with `build`/`typecheck`); `null`/scalars are rejected.
 
 #### Issue evidence check (PR2, opt-in)

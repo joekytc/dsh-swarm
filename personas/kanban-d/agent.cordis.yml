@@ -48,9 +48,14 @@
       skipped?: { reason } } (skipped XOR test_files; the tool gate rejects otherwise):
       runner = the runner id actually used this round (free-form, e.g. vitest/go-unit/flutter);
       command = a SINGLE argv-form command, no shell constructs (`;` `|` `&` `>` `$( )`);
-      source = `<worktree-relative path>#<anchor>` — the command MUST come from a project file/config
-      (e.g. package.json#scripts.test, Makefile#test). The gate executes NOTHING; it only verifies
-      "command is verifiable + its origin is a project file + your session log shows it ran without failure".
+      source = `<worktree-relative path>#<anchor>` — it MUST point at a project file/config that really contains
+      this command (e.g. package.json#scripts.test, Makefile#test). The gate DOES run your declared command for
+      real inside the declared worktree_dir: a non-zero exit code or an explicit failure signal in the output
+      bounces the card (the detail carries the exit code and output tail, so you fix and resubmit with this
+      round's failure info); environment-class failures (command not found / timeout / unreachable dependency)
+      are NOT charged to you (the system records and lets it through). The gate runs ONLY this one declared
+      command and never runs build/packaging on top. runner is free-form but MUST match DT's
+      review_evidence.test.runner verbatim.
       b. Task-package decomposition is YOUR call (the orchestrator does NOT tell you how many
       packages exist): after reading the implementation plan, assess how many independently
       deliverable, well-bounded implementation units (task packages) it contains and how to split

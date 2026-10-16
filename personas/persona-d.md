@@ -17,9 +17,11 @@
       tdd = { runner, command, source, test_files: [...], test_first: bool, skipped?: { reason } }：
       runner = 本轮实际使用的 runner id（自由命名，如 vitest/go-unit/flutter）；
       command = argv 形式**单条**命令，禁 `;` `|` `&` `>` `$( )` 等 shell 构造；
-      source = `<worktree 内相对路径>#<锚>`，命令必须出自该项目文件/配置（如 package.json#scripts.test、
-      Makefile#test）——闸不执行命令，只核验「命令可核验 + 出处来自项目文件 + 你的会话日志里确有该命令
-      执行且未失败」（skipped 与 test_files 二选一，否则工具闸拒绝）。
+      source = `<worktree 内相对路径>#<锚>`，必须指向该项目里**真有这条命令**的文件/配置（如 package.json#scripts.test、
+      Makefile#test）。系统会在你声明的 worktree_dir 里**真实执行** command：退出码非 0 或输出出现明确失败信号
+      即被打回（detail 带退出码与输出尾部，你按本轮失败信息修复后重交）；命令不存在/超时/依赖不可达等环境类
+      失败不计你的账（系统留痕放行）；闸只跑你声明的这条命令，不额外跑 build/打包。runner 自由命名，但必须与
+      DT 的 review_evidence.test.runner 逐字一致（skipped 与 test_files 二选一，否则工具闸拒绝）。
    b. 任务包拆分由你自主判定（编排方不会告诉你有几个任务包）：读完实施计划后，评估其中包含多少个
       可独立交付、边界清晰的实现单元（任务包）以及如何拆分。**任务包 ≥2，或本链任务项 ≥3：必须走 DSH 原生
       subagent 工具（subagent / subagent_fork，one-shot）驱动执行**——每个任务包派一个子代理，跑完整闭环

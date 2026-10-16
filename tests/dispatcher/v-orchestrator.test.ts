@@ -1346,6 +1346,18 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('source');
     expect(d).not.toContain('固定用 vitest'); // 旧框架硬绑定已废除
   });
+  it('S8: D 模板说明闸会真实执行声明的命令（argv 单条 + 环境类失败不计账 + 不额外跑 build）', () => {
+    const d = PHASE_INSTRUCTIONS.d!;
+    expect(d).toContain('真实执行'); // 新口径：闸不再只核验，会在 worktree 里跑 command
+    expect(d).toContain('argv');
+    expect(d).toContain('单条');
+    expect(d).toContain('不计你的账'); // 环境类失败（命令不存在/超时/依赖不可达）
+    expect(d).toContain('不会额外跑 build'); // E8：只跑声明的测试命令
+    expect(d).toContain('逐字一致'); // runner 须与 DT review_evidence.test.runner 一致
+    expect(d).not.toContain('闸不执行任何命令'); // 旧口径已删
+    expect(d).not.toContain('闸不执行命令');
+    expect(d).not.toContain('会话日志里确有该命令');
+  });
   it('D records only pre-existing failures outside scoped tests and does not exempt scoped failures', () => {
     const d = PHASE_INSTRUCTIONS.d!;
     expect(d).toContain('metadata.pre_existing_failures');
@@ -1375,6 +1387,13 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(dt).toContain('全量');
     expect(dt).toContain('留痕');
     expect(dt).toContain('不阻断');
+  });
+  it('S8: DT 模板说明闸已在 D 交卡时真实执行过 command，DT 仍须独立复核', () => {
+    const dt = PHASE_INSTRUCTIONS.dt!;
+    expect(dt).toContain('真实执行过');
+    expect(dt).toContain('gate detail');
+    expect(dt).toContain('独立复核');
+    expect(dt).toContain('逐字一致'); // 保留 test.runner 与 D 声明一致的既有要求
   });
   it('DT card prompt retains scoped evidence and read-only delivery guardrails without repeating the full review procedure', () => {
     const dt = PHASE_INSTRUCTIONS.dt!;
