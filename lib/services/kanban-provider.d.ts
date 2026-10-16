@@ -20,7 +20,6 @@ export declare class KanbanProvider extends Service {
     onChainDeleted: ((chainId: string) => Promise<void> | void) | null;
     /** 人工确认后的 dispatcher merge handler；没有 dispatcher 时 GUI 返回 503。 */
     onMergeConfirmed: ((chainId: string) => Promise<'merged' | 'failed' | 'skipped'>) | null;
-    private readonly gateLogDir;
     constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider);
 }
 /** 评审证据核验 hook 的装配依赖（PR2）：配置热读 + 看板状态快照。

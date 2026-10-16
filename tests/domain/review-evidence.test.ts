@@ -77,12 +77,46 @@ describe('validateReviewEvidence', () => {
     expect(validateReviewEvidence('dt', handoff({ review_evidence: { ...base, tdd: { test_files: ['a.test.ts'], test_first: true } } }))).toEqual([]);
     // fail 评审允许 test_first=false（如实记录违规）
     expect(validateReviewEvidence('dt', handoff({ review_evidence: { ...base, verdict: 'fail', tdd: { test_files: ['a.test.ts'], test_first: false } } }))).toEqual([]);
-    // runner 必须为 vitest：无 runner（test: { exit: 0 }）→ missing
-    expect(validateReviewEvidence('dt', handoff({ review_evidence: { ...base, test: { exit: 0 }, tdd: { test_files: ['a.test.ts'], test_first: true } } }))).toContain("review_evidence.test.runner 必须为 'vitest'（键名 runner，与 D 卡 gate 实测口径一致）");
-    // runner=jest → missing
-    expect(validateReviewEvidence('dt', handoff({ review_evidence: { ...base, test: { exit: 0, runner: 'jest' }, tdd: { test_files: ['a.test.ts'], test_first: true } } }))).toContain("review_evidence.test.runner 必须为 'vitest'（键名 runner，与 D 卡 gate 实测口径一致）");
+    // runner 必须为 vitest：无 runner（test: { exit: 0 }）→ missing（dRunner 缺省 = 回落 vitest）
+    const noRunner = validateReviewEvidence('dt', handoff({ review_evidence: { ...base, test: { exit: 0 }, tdd: { test_files: ['a.test.ts'], test_first: true } } }));
+    expect(noRunner).toHaveLength(1);
+    expect(noRunner[0]).toContain("review_evidence.test.runner 必须为 'vitest'");
+    expect(noRunner[0]).toContain('实际值=(缺失)');
+    // runner=jest → missing（文案带实际值）
+    const jestRunner = validateReviewEvidence('dt', handoff({ review_evidence: { ...base, test: { exit: 0, runner: 'jest' }, tdd: { test_files: ['a.test.ts'], test_first: true } } }));
+    expect(jestRunner).toHaveLength(1);
+    expect(jestRunner[0]).toContain("review_evidence.test.runner 必须为 'vitest'");
+    expect(jestRunner[0]).toContain('实际值="jest"');
     // skipped 合法分支（doc-only，base 带 runner=vitest）→ 完整通过
     expect(validateReviewEvidence('dt', handoff({ review_evidence: { ...base, tdd: { skipped: { reason: 'doc-only' } } } }))).toEqual([]);
+  });
+
+  it('T8 DT 一致性：test.runner 必须等于 D 声明的 tdd.runner（dRunner 通道）；无声明回落 vitest', () => {
+    const base = {
+      verdict: 'pass' as const, issues: [],
+      build: { exit: 0 }, lint: { exit: 0 }, diff: { files: ['store.go'] },
+      git: { branch: 'feat/x' }, openCodeReview: { conclusion: 'pass' },
+      tdd: { test_files: ['internal/store/store_test.go'], test_first: true },
+    };
+    const ev = (runner: unknown) => handoff({ review_evidence: { ...base, test: { exit: 0, runner } } });
+    // D 声明 go-unit、DT 写 vitest → 拒，文案含期望值与实际值（agent 一轮自纠）
+    const mismatch = validateReviewEvidence('dt', ev('vitest'), undefined, 'go-unit');
+    expect(mismatch).toHaveLength(1);
+    expect(mismatch[0]).toContain("必须为 'go-unit'");
+    expect(mismatch[0]).toContain('须等于 D 卡声明的 tdd.runner');
+    expect(mismatch[0]).toContain('实际值="vitest"');
+    // 一致 → 通过
+    expect(validateReviewEvidence('dt', ev('go-unit'), undefined, 'go-unit')).toEqual([]);
+    expect(validateReviewEvidence('dt', ev('go-unit'), undefined, '  go-unit  ')).toEqual([]); // trim 后比对
+    // C7 回落：dRunner 为 null/undefined/纯空白 → 仍按 vitest 校验（现网兼容）
+    expect(validateReviewEvidence('dt', ev('vitest'), undefined, null)).toEqual([]);
+    expect(validateReviewEvidence('dt', ev('vitest'), undefined, '   ')).toEqual([]);
+    const fallbackMismatch = validateReviewEvidence('dt', ev('go-unit'), undefined, null);
+    expect(fallbackMismatch).toHaveLength(1);
+    expect(fallbackMismatch[0]).toContain("必须为 'vitest'");
+    expect(fallbackMismatch[0]).toContain('实际值="go-unit"');
+    // PT 不适用 runner 通道（dRunner 传入也不影响 PT 分支）
+    expect(validateReviewEvidence('pt', handoff({ artifacts_path: '/p.md', review_evidence: { verdict: 'pass', issues: [] } }), undefined, 'go-unit')).toEqual([]);
   });
 
   it('DT: lint 口径对齐 build——null/标量拒收，对象通过（PR1 堵 lint:null 溜闸）', () => {

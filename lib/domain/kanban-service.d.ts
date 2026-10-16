@@ -6,9 +6,9 @@ export type KanbanListener = (event: KanbanEvent) => void;
 export declare function firstSentence(text: string): string;
 /** 默认链标题：【需求】<一句话需求描述>。来源优先级 /plan: rest 首句 → checklist.problem 首句 → 未命名需求。 */
 export declare function buildChainTitle(requirementName: string | null, _openspecRest: string, problem: string): string;
-/** gate hook 三态裁决（PR1 互证）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
+/** gate hook 三态裁决（PR1 互证，**零执行**核验语义）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
  * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed）；
- * {ok,detail}=真跑或打回（ok=false → gate-failed + throw 同会话修复重交）。 */
+ * {ok,detail}=核验（核验不通过 ok=false → gate-failed + throw 同会话修复重交）。 */
 export type GateHookVerdict = {
     ok: boolean;
     detail: string;
@@ -29,6 +29,14 @@ export type EvidenceCheckSummary = {
         detail: string;
     }>;
 } | null;
+/** DT 一致性输入通道（C7/M1，纯函数：只读 task parents / rework 溯源与 handoffs 映射，零 IO）：
+ * 从 DT 卡 parents 对应任务的 handoff 取第一个 metadata.tdd.runner 非空字符串——
+ * 首评卡父卡是 D 交卡；**复审卡父卡是 D 返工卡**，返工 D 未必重报 tdd.runner（未重报时 DT 侧
+ * 正确写 go-unit 反而会被判不一致而误拦），故直接 parents 无 runner 时沿 `reworkOfTaskId`
+ * 有界回溯原 D 卡（≤3 层、带去重防环），取第一个非空 runner。
+ * 全部都没有 → null（validateReviewEvidence 回落 'vitest'，现网兼容）。 */
+export declare const MAX_RUNNER_LOOKBACK_HOPS = 3;
+export declare function resolveDeclaredRunner(parents: readonly string[], handoffs: ReadonlyMap<string, Handoff>, tasks: ReadonlyMap<string, Task>): string | null;
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export declare class KanbanService {
     private state;

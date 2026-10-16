@@ -655,6 +655,51 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('T8 DT 一致性输入通道：从 DT 卡 parents 解析 D 声明的 tdd.runner（无声明回落 vitest）', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'dt runner', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      // D 交卡声明 runner=go-unit（语言无关链）
+      const d = await svc.createTask({ chainId: chain.id, title: 'impl', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d.id, 'system');
+      await svc.completeTask(d.id, {
+        summary: 'impl',
+        metadata: {
+          branch: 'feat/x', changed_files: ['internal/store/store.go'], commit_hash: 'abc1234',
+          tdd: { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['internal/store/store_test.go'], test_first: true },
+        },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: d.id });
+      const review = await svc.createTask({ chainId: chain.id, title: 'review', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      await svc.claimTask(review.id, 'system');
+      const evidence = (runner: unknown) => ({
+        review_evidence: {
+          verdict: 'pass' as const, issues: [],
+          test: { exit: 0, runner }, build: { exit: 0 }, lint: { exit: 0 },
+          diff: { files: ['internal/store/store.go'] }, git: { branch: 'feat/x' },
+          openCodeReview: { conclusion: 'pass' },
+          tdd: { test_files: ['internal/store/store_test.go'], test_first: true },
+        },
+      });
+      // DT 沿用旧口径写 vitest → 拒（文案含期望 go-unit 与实际 vitest）
+      await expect(svc.completeTask(review.id, { summary: 'review', metadata: evidence('vitest'), completedAt: Date.now() }, 'dt', { boundTaskId: review.id }))
+        .rejects.toThrow(/test\.runner 必须为 'go-unit'.*实际值="vitest"/);
+      // 与 D 声明一致 → 通过
+      expect((await svc.completeTask(review.id, { summary: 'review', metadata: evidence('go-unit'), completedAt: Date.now() }, 'dt', { boundTaskId: review.id })).status).toBe('done');
+      // 第二个 D 卡不声明 runner（legacy 口径）→ DT 写 vitest 仍通过（回落）
+      const d2 = await svc.createTask({ chainId: chain.id, title: 'impl2', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d2.id, 'system');
+      await svc.completeTask(d2.id, {
+        summary: 'impl2',
+        metadata: { branch: 'feat/y', changed_files: ['src/model.ts'], commit_hash: 'def5678', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: d2.id });
+      const review2 = await svc.createTask({ chainId: chain.id, title: 'review2', assignee: 'dt', mode: 'review-impl', parents: [d2.id] }, 'v');
+      await svc.claimTask(review2.id, 'system');
+      expect((await svc.completeTask(review2.id, { summary: 'review', metadata: evidence('vitest'), completedAt: Date.now() }, 'dt', { boundTaskId: review2.id })).status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('createReworkTask keeps source done and links rework fields', async () => {
     const { svc, dir } = await fresh();
     try {

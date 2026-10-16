@@ -8,14 +8,18 @@ import type { Handoff, ReviewEvidence } from './types.js';
  *
  * - PT（计划评审）：必需 verdict + issues + 计划结构字段（对齐需求/完整性/逻辑交互一致性的产物引用）。
  * - DT（实现评审）：必需 verdict + test(exit 0) + build/typecheck/lint + diff 非空 + git 证据 +
- *   ocr/fallback 结论 + issues 处置。
+ *   ocr/fallback 结论 + issues 处置；test.runner 必须等于 D 卡声明的 tdd.runner（语言无关化，
+ *   由调用方经 dRunner 传入；无声明回落 'vitest'，现网兼容）。
  *
+ * @param dRunner DT 一致性输入通道：D 交卡/返工卡 metadata.tdd.runner（调用方从 DT 卡 parents 解析）；
+ *   trim 后非空才作为期望值，否则回落 'vitest'。
  * @returns 缺失清单（空数组 = 证据完整）。
  */
 export function validateReviewEvidence(
   role: 'pt' | 'dt',
   handoff: Handoff | undefined,
   checklistTaskRefs?: readonly string[],
+  dRunner?: string | null,
 ): string[] {
   const missing: string[] = [];
   if (!handoff) return ['handoff missing'];
@@ -91,8 +95,14 @@ export function validateReviewEvidence(
       if (!Array.isArray(tdd.test_files) || tdd.test_files.length === 0) {
         missing.push('review_evidence.tdd (test_files)');
       }
-      if (ev.test && typeof ev.test === 'object' && ev.test['runner'] !== 'vitest') {
-        missing.push("review_evidence.test.runner 必须为 'vitest'（键名 runner，与 D 卡 gate 实测口径一致）");
+      if (ev.test && typeof ev.test === 'object') {
+        // DT 一致性（语言无关化）：期望 runner = D 卡声明的 tdd.runner；D 未声明（legacy/老链）回落 vitest。
+        // 文案带期望值与实际值，agent 不读源码也能一轮自纠。
+        const expectedRunner = typeof dRunner === 'string' && dRunner.trim() ? dRunner.trim() : 'vitest';
+        const actualRunner = (ev.test as Record<string, unknown>)['runner'];
+        if (actualRunner !== expectedRunner) {
+          missing.push(`review_evidence.test.runner 必须为 '${expectedRunner}'（须等于 D 卡声明的 tdd.runner；D 未声明时回落 'vitest'；键名 runner；实际值=${actualRunner === undefined ? '(缺失)' : JSON.stringify(actualRunner)}）`);
+        }
       }
       if (ev.verdict === 'pass' && tdd.test_first !== true) {
         missing.push('review_evidence.tdd (test_first=true)');

@@ -110,9 +110,9 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
   return lines.join('\n');
 }
 
-/** gate hook 三态裁决（PR1 互证）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
+/** gate hook 三态裁决（PR1 互证，**零执行**核验语义）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
  * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed）；
- * {ok,detail}=真跑或打回（ok=false → gate-failed + throw 同会话修复重交）。 */
+ * {ok,detail}=核验（核验不通过 ok=false → gate-failed + throw 同会话修复重交）。 */
 export type GateHookVerdict = { ok: boolean; detail: string } | { skipped: true; reason: string } | null;
 /** 同一任务实测闸打回上限（累计计数）：超过后 blockTask 转人工。
  * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。 */
@@ -121,6 +121,39 @@ export const MAX_GATE_BOUNCES = 3;
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
  * （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。 */
 export type EvidenceCheckSummary = { results: Array<{ title: string; severity: string; state: string; detail: string }> } | null;
+
+/** DT 一致性输入通道（C7/M1，纯函数：只读 task parents / rework 溯源与 handoffs 映射，零 IO）：
+ * 从 DT 卡 parents 对应任务的 handoff 取第一个 metadata.tdd.runner 非空字符串——
+ * 首评卡父卡是 D 交卡；**复审卡父卡是 D 返工卡**，返工 D 未必重报 tdd.runner（未重报时 DT 侧
+ * 正确写 go-unit 反而会被判不一致而误拦），故直接 parents 无 runner 时沿 `reworkOfTaskId`
+ * 有界回溯原 D 卡（≤3 层、带去重防环），取第一个非空 runner。
+ * 全部都没有 → null（validateReviewEvidence 回落 'vitest'，现网兼容）。 */
+export const MAX_RUNNER_LOOKBACK_HOPS = 3;
+
+export function resolveDeclaredRunner(
+  parents: readonly string[], handoffs: ReadonlyMap<string, Handoff>, tasks: ReadonlyMap<string, Task>,
+): string | null {
+  const runnerOf = (taskId: string): string | null => {
+    const tdd = (handoffs.get(taskId)?.metadata ?? {})['tdd'];
+    if (!tdd || typeof tdd !== 'object' || Array.isArray(tdd)) return null;
+    const runner = (tdd as { runner?: unknown }).runner;
+    return typeof runner === 'string' && runner.trim() ? runner.trim() : null;
+  };
+  for (const parentId of parents) {
+    const direct = runnerOf(parentId);
+    if (direct) return direct;
+    const seen = new Set<string>(parents);
+    let current = tasks.get(parentId)?.reworkOfTaskId ?? null;
+    for (let hop = 0; hop < MAX_RUNNER_LOOKBACK_HOPS && current; hop++) {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const inherited = runnerOf(current);
+      if (inherited) return inherited;
+      current = tasks.get(current)?.reworkOfTaskId ?? null;
+    }
+  }
+  return null;
+}
 
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export class KanbanService {
@@ -139,9 +172,9 @@ export class KanbanService {
   private onChainExecutionDoneHook: ((chainId: string) => void | Promise<void>) | null = null;
   // W2/W3 完成互链登记钩子（dispatcher 注入：拿 page_path → 机械写三方互链，失败不阻塞完成）
   private onTaskCompletedHook: ((taskId: string) => void | Promise<void>) | null = null;
-  // 实测闸钩子（装配层注入：gate-policy 派生 + gate-runner 实测执行 + 分支核对）。
+  // 实测闸钩子（装配层注入：gate-policy 派生 + **零执行**三重机械核验 + 分支核对；gate-runner 已退役）。
   // 三态（PR1 互证）：null=不适用（静默零事件，行为不变）；{skipped,reason}=警报放行；
-  // {ok,detail}=真跑（ok=false → gate-failed + throw 打回，同会话修复重交）。
+  // {ok,detail}=核验（ok=false → gate-failed + throw 打回，同会话修复重交）。
   // **无 actor 参数——human 无豁免**（2026-09-02 决议收紧）。
   private gateHook: ((task: Task, handoff: Handoff) => Promise<GateHookVerdict>) | null = null;
   // 评审证据核验钩子（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发 review/evidence-check 事件留痕
@@ -415,7 +448,9 @@ export class KanbanService {
           // A legacy result means no completed P contract exists; match the checklist lifecycle gate's compatibility policy.
         }
       }
-      const missing = validateReviewEvidence(t.assignee === 'pt' ? 'pt' : 'dt', handoff, checklistTaskRefs);
+      // DT 一致性输入通道（C7）：从 DT 卡 parents（D 交卡/返工卡，返工缺声明时沿 reworkOfTaskId 回溯原 D 卡）解析 D 声明的 tdd.runner。
+      const dRunner = t.assignee === 'dt' ? resolveDeclaredRunner(t.parents, this.state.handoffs, this.state.tasks) : null;
+      const missing = validateReviewEvidence(t.assignee === 'pt' ? 'pt' : 'dt', handoff, checklistTaskRefs, dRunner);
       if (missing.length > 0) {
         throw new Error('review evidence required: ' + missing.join(', '));
       }
@@ -449,7 +484,7 @@ export class KanbanService {
     }
     // v2 断代：w:file 交付键随旧 w1 预取阶段移除，manifest 校验块同步删除
     // （validatePrefetchManifest 仍保留于 prefetch-manifest.ts，供清单 schema 校验复用）。
-    // 实测闸：hook 由装配层注入（gate-policy 派生 + gate-runner 实测执行 + 分支核对），
+    // 实测闸：hook 由装配层注入（gate-policy 派生 + **零执行**三重机械核验 + 分支核对；gate-runner 已退役），
     // 三态语义见 GateHookVerdict。**无 human 豁免**（2026-09-02 决议收紧）；
     // ok=false → gate-failed 事件 + 拒绝 complete（卡留 running，throw 经工具边界回 D 会话）；
     // 累计打回 ≥MAX_GATE_BOUNCES → blockTask 转人工（防同会话无限循环；人工 unblock 不重置计数——语义取舍见台账）。

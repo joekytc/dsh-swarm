@@ -9,5 +9,7 @@ import type { Handoff } from './types.js';
  * commit_hash：提交哈希字符串；push：布尔或描述串（已推送）。
  */
 export declare function hasDeliveryEvidence(handoff: Handoff | undefined): boolean;
-/** D(execute) 的 TDD 声明（2026-08-26）：tdd 必须存在且结构合法——test_files 与 skipped 二选一（XOR）。 */
+/** D(execute) 的 TDD 声明（2026-08-26）：tdd 必须存在且结构合法——test_files 与 skipped 二选一（XOR）。
+ * 新链（语言无关化）建议同时声明 runner/command/source；缺失**不在本层阻断**——这里不因缺三键返回 false，
+ * 老链否则会断流；缺声明由闸走 alarm-skip 留痕（见 gate-policy 的 legacy 分支），语义与错误可由 DT 兜底。 */
 export declare function hasTddDeclaration(handoff: Handoff | undefined): boolean;
