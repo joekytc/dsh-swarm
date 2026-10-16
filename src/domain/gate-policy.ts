@@ -1,28 +1,27 @@
 // src/domain/gate-policy.ts
 /** kanban_complete 闸派生（纯函数，零 IO）。
- * 2026-10-16 判据层语言无关化：闸**零执行**——插件侧不再跑任何命令，改为「D 受约束声明 + 三重机械核验」：
- *  - verify：三重核验全过（命令可 argv 化 + source 出处锚成立 + D 会话树日志里确有其 bash 调用且无失败标记）
- *  - bounce：命令不可核验 / 出处不可证实 / 声明与实际执行不符 / 分支不一致（同会话 throw 修复重交）
- *  - alarm-skip：核验不可得（legacy 卡缺 command/source、会话日志缺失或不完整）→ task/gate-skipped 留痕放行
+ * 2026-10-17 执行闸 v2（§9 用户裁决）：闸**真执行** D 声明的测试命令，§1 的三重核验降级为**前置门 + 留痕层**：
+ *  - execute：前置门全过（argv 可解析 + test_files 合法 + source 出处锚成立）→ 交装配层执行，由执行结果裁决
+ *  - bounce：命令不可 argv 化（注入面）/ test_files 路径非法 / 出处不可证实 / 分支不一致 / 执行未通过
+ *  - alarm-skip：核验不可得（legacy 卡缺 command/source、source 锚未核验）→ task/gate-skipped 留痕放行
  *  - silent-skip：不适用（gates disabled / 非 d-execute / 旧卡无 worktree）
- * 事实（diff、source 锚核验、会话核验）由装配层取，本层只裁决——沿用 diffFiles 既有的两段式。 */
+ * 事实（diff、source 锚核验、执行结果、日志闸留痕、工作区差异）由装配层取，本层只裁决——
+ * 沿用 diffFiles 既有的两段式；**日志闸（session-tree + matchSessionRun）只进 detail 留痕，不参与判据**（E3）。 */
 import { isAbsolute } from 'node:path';
 import { isTestFile } from './tdd-classify.js';
 import { parseArgvCommand } from './tdd-command.js';
 
-/** 核验通过的检查项（留痕口径：命令 / 出处 / runner / 会话证据）。 */
-export interface GateChecks {
+/** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
+export interface ExecutePlan {
   command: string;
   source: string;
   runner: string | null;
   testFiles: string[] | null;
-  /** 命中的会话 id（D 会话或其后代委派会话）与事件 seq。 */
-  sessionId: string;
-  seq: number | null;
+  workdir: string;
 }
 
 export type GateOutcome =
-  | { kind: 'verify'; checks: GateChecks }
+  | { kind: 'execute'; plan: ExecutePlan }
   | { kind: 'bounce'; reason: string }
   | { kind: 'alarm-skip'; reason: string }
   | { kind: 'silent-skip'; reason: string };
@@ -30,15 +29,19 @@ export type GateOutcome =
 /** source 锚核验事实（装配层读 worktree 文件后传入）。 */
 export interface GateSourceCheck { ok: boolean; reason?: string }
 
-/** 会话日志核验事实（装配层取 D 会话树后传入；null=不可得 → alarm-skip）。 */
-export interface GateSessionCheck {
-  match: 'hit-ok' | 'hit-failed' | 'none';
-  /** 会话树是否完整可读（false = 部分子会话不可读 → 不得据此 bounce）。 */
-  complete: boolean;
-  sessionId: string;
-  seq?: number;
-  note?: string;
+/** 一次命令执行的客观事实（与执行器实现无关；provider 直接透传 runTddCommand 的结果）。 */
+export interface GateRunFact {
+  kind: 'pass' | 'fail' | 'env';
+  reason: string;
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+  durationMs: number;
+  outputTail: string;
 }
+
+/** 留痕钩子（**不参与判定**）：日志闸留痕 + 工作区告警。 */
+export interface GateHooks { sessionTrace?: string; workspaceDelta?: string }
 
 export type SkippedVerdict =
   | { action: 'allow-alarm'; reason: string }
@@ -103,8 +106,8 @@ export function branchMatches(current: string | null, declared: unknown): boolea
 interface TddDecl { command?: unknown; source?: unknown; runner?: unknown; test_files?: unknown; skipped?: unknown }
 
 /** 相对路径 + 不得含 .. 段（含 a/../b 形式，一并拒绝，从简从严）。
- * 另限字符 allowlist [A-Za-z0-9._/-]：2026-10-16 起 test_files **不再被拼进 bash -c**（闸零执行），
- * 白名单改为「声明形状校验」——路径必须落在 worktree 内、不得带旗标或 shell 元字符，避免坏声明混过留痕。 */
+ * 另限字符 allowlist [A-Za-z0-9._/-]：命令由宿主 ShellExecutor 以 `bash -c` 形态执行（A2），
+ * 白名单同时挡住旗标/元字符混入声明——路径必须落在 worktree 内。 */
 const isSafeRelativeTestFile = (f: string): boolean =>
   /^[A-Za-z0-9._/-]+$/.test(f) && !isAbsolute(f) && !f.split(/[/\\]/).includes('..')
   && !f.startsWith('-'); // 拒绝以 - 开头的条目：防旗标注入（如 --passWithNoTests 使 0 tests matched 也 exit 0）
@@ -117,8 +120,6 @@ export function deriveGatePlan(input: {
   diffFiles?: string[] | null;
   /** source 锚核验事实（装配层读 worktree 文件）；null/缺省=未核验。 */
   sourceCheck?: GateSourceCheck | null;
-  /** 会话日志核验事实（装配层取 D 会话树）；null/缺省=不可得。 */
-  sessionCheck?: GateSessionCheck | null;
 }): GateOutcome {
   const m = input.handoff.metadata ?? {};
   const diff = input.diffFiles ?? null;
@@ -136,8 +137,8 @@ export function deriveGatePlan(input: {
   const command = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
   const source = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
   if (!command || !source)
-    return { kind: 'alarm-skip', reason: 'legacy 声明缺 tdd.command/source，未核验（留痕放行）——新链须声明 runner/command/source' };
-  // ① 语法可核验性（argv 形式单条命令才能与会话日志逐字对账）
+    return { kind: 'alarm-skip', reason: 'legacy 声明缺 tdd.command/source，未执行（留痕放行）——新链须声明 runner/command/source' };
+  // ① 前置门：命令可 argv 化（宿主以 bash -c 执行，shell 构造既是注入面也是不可核验面）
   const parsed = parseArgvCommand(command);
   if (!parsed.ok) return { kind: 'bounce', reason: '命令不可核验：' + parsed.reason };
   const files = Array.isArray(tdd?.test_files)
@@ -145,29 +146,45 @@ export function deriveGatePlan(input: {
     : [];
   if (!files.every(isSafeRelativeTestFile))
     return { kind: 'bounce', reason: 'invalid test_files path (relative in-worktree required)' };
-  // ② source 出处锚
+  // ② 前置门：source 出处锚（挡住凭空捏造命令）
   if (input.sourceCheck == null) return { kind: 'alarm-skip', reason: 'source 出处锚未核验（核验事实不可得）——留痕放行' };
   if (!input.sourceCheck.ok) return { kind: 'bounce', reason: '命令出处不可证实：' + (input.sourceCheck.reason ?? source) };
-  // ③ 会话日志实跑
-  const session = input.sessionCheck;
-  if (session == null)
-    return { kind: 'alarm-skip', reason: `会话日志不可得，命令 '${command}' 是否实跑未核验——留痕放行` };
-  if (session.match === 'none' && !session.complete)
-    return { kind: 'alarm-skip', reason: `D 会话树不完整（部分子会话不可读），未核验命令 '${command}' 是否实跑——留痕放行` };
-  if (session.match === 'hit-ok') {
-    return {
-      kind: 'verify',
-      checks: {
-        command, source,
-        runner: typeof tdd?.runner === 'string' && tdd.runner.trim() ? tdd.runner.trim() : null,
-        testFiles: files.length > 0 ? files : null,
-        sessionId: session.sessionId,
-        seq: session.seq ?? null,
-      },
-    };
+  // 前置门全过 → 交装配层执行（执行闸；结果由 resolveGateVerdict 裁决）
+  return {
+    kind: 'execute',
+    plan: {
+      command, source,
+      runner: typeof tdd?.runner === 'string' && tdd.runner.trim() ? tdd.runner.trim() : null,
+      testFiles: files.length > 0 ? files : null,
+      workdir: wt.trim(),
+    },
+  };
+}
+
+/** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。
+ *  - run === null（执行器不可用/未执行）→ skipped：留痕放行，不阻断链；
+ *  - env（环境类：超时/命令不存在/沙箱不可用…）→ skipped：**不计 D 的账**（不消耗 MAX_GATE_BOUNCES 预算）；
+ *  - fail → ok:false：detail 带命令 / 退出码 / 判据理由 / 输出尾部，便于 D 一轮自纠；
+ *  - pass → ok:true：detail 带日志闸留痕（sessionTrace）与工作区告警（workspaceDelta）。
+ *  **日志闸只进 detail，绝不参与判定**（E3 降级为留痕/告警）。 */
+export function resolveGateVerdict(input: {
+  plan: ExecutePlan;
+  run: GateRunFact | null;
+  hooks?: GateHooks;
+}): { ok: boolean; detail: string } | { skipped: true; reason: string } {
+  const { plan, run } = input;
+  if (run === null) return { skipped: true, reason: '执行器不可用/未执行——留痕放行' };
+  if (run.kind === 'env') return { skipped: true, reason: `环境类：${run.reason}——不计 D 的账，留痕放行` };
+  const trace = typeof input.hooks?.sessionTrace === 'string' && input.hooks.sessionTrace.trim()
+    ? input.hooks.sessionTrace.trim()
+    : 'session-evidence: unavailable';
+  const delta = typeof input.hooks?.workspaceDelta === 'string' && input.hooks.workspaceDelta.trim()
+    ? `｜工作区告警：${input.hooks.workspaceDelta.trim()}`
+    : '';
+  if (run.kind === 'fail') {
+    const exit = `退出码 ${run.exitCode === null ? 'null' : run.exitCode}`;
+    const signal = run.signal ? `｜信号 ${run.signal}` : '';
+    return { ok: false, detail: `执行闸未通过：命令 ${plan.command}｜${exit}${signal}｜${run.reason}｜输出尾部：${run.outputTail}${delta}` };
   }
-  const where = `会话 ${session.sessionId} seq ${session.seq ?? '?'}`;
-  if (session.match === 'hit-failed')
-    return { kind: 'bounce', reason: `声明与实际执行不符：${where} 中命令 '${command}' 执行未通过${session.note ? '（' + session.note + '）' : ''}——先在会话里跑通再重交` };
-  return { kind: 'bounce', reason: `声明与实际执行不符：D 会话树（根 ${session.sessionId}，含子孙委派会话）全树可读但无命令 '${command}' 的执行记录——请实际执行后重交` };
+  return { ok: true, detail: `执行闸通过：命令 ${plan.command}｜退出码 0｜耗时 ${run.durationMs}ms｜${trace}${delta}` };
 }

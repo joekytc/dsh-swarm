@@ -3,7 +3,7 @@ import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -11,13 +11,12 @@ import { Config, type KanbanConfig } from '../../src/config.js';
 import { apply, name } from '../../src/index.js';
 import { ConfigProvider } from '../../src/services/config-provider.js';
 import { KanbanProvider } from '../../src/services/kanban-provider.js';
-import { sessionSlugForCwd } from '../../src/services/session-tree.js';
 import type { OpenSpecChecklistContractV1 } from '../../src/domain/openspec-checklist.js';
 import type { Handoff } from '../../src/domain/types.js';
 
-// F5 零执行探针：给 `node:child_process` 装记录型包装（转发真实实现，行为不变），
-// 用于断言闸核验路径**不 spawn 被声明命令**（kanban-provider 自身 git branch/diff 的 spawn 保留，
-// 断言按 argv 限定范围，不把 git 调用算进去）。
+// 执行闸探针：给 `node:child_process` 装记录型包装（转发真实实现，行为不变），用于断言闸执行
+// **走宿主 ShellExecutor（测试注入的假 shell 服务）而非自建 spawn**；kanban-provider 自身 git 调用保留，
+// 断言按 argv 限定范围（只允许 `git ...`，不得出现 shell 包装或声明命令）。
 const spawned = vi.hoisted(() => ({ calls: [] as Array<{ command: string; args: string[] }> }));
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -268,11 +267,16 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
   });
 });
 
-// 实测闸（核验语义、**零执行**，真实 git）：diff 基准故障分类 + 「命令可核验 + source 锚 + 会话日志实跑」三重核验。
-// 闸不再 spawn 任何命令：T4 用例故意用不存在的 bin（若被真执行必失败）。
-describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
+// 执行闸（2026-10-17 §9 裁决：核验语义 → **执行语义**，真实 git）：
+// 前置门（argv 可解析 + source 出处锚成立）通过后**真执行** D 声明的命令——执行器 = 宿主 ShellExecutor
+// （测试注入假 `shell` 服务并计数；闸绝不 child_process spawn 声明命令），由执行结果裁决；
+// 日志闸（session-tree + matchSessionRun）**降级为留痕**（只进 detail，绝不改 verdict）。
+describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   interface LiveAgent { id: string; session: { snapshotEvents: () => unknown[]; header?: { id?: string; parentSession?: string; cwd?: string } } }
-  interface Env { root: string; wt: string; provider: KanbanProvider; chainId: string; dTaskId: string; live: LiveAgent[] }
+  interface ShellCall { command: string; workdir: string }
+  interface ShellResult { exitCode: number | null; signal?: string | null; timedOut?: boolean; stdout?: string; stderr?: string }
+  type ShellImpl = (spec: { command: string; workdir: string }) => ShellResult
+  interface Env { root: string; wt: string; provider: KanbanProvider; chainId: string; pTaskId: string; dTaskId: string; live: LiveAgent[]; shellCalls: ShellCall[] }
 
   // 每个用例独立 $DSH_HOME：事件存储与会话落盘都落在临时目录（不触碰真实 home）
   let dshHome = '';
@@ -292,9 +296,13 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
   }
 
+  /** 默认执行器：真通过（exit 0、输出无失败标记）。 */
+  const passShell: ShellImpl = () => ({ exitCode: 0, stdout: 'ok  \tproject\t0.31s' });
+
   /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。
-   *  活会话注册表以空数组注入（测试按键入内容断言 gate hook 的会话核验）。 */
-  async function setup(dBody: string, plainDir: boolean): Promise<Env> {
+   *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
+   *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
+  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null } = {}): Promise<Env> {
     const root = mkdtempSync(join(tmpdir(), 'kbp-gate-'));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
@@ -311,7 +319,27 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     const ctx = new Context();
     const configProvider = new ConfigProvider(ctx, cfg, join(root, 'cfg'));
     const live: LiveAgent[] = [];
+    const shellCalls: ShellCall[] = [];
     ctx.provide('agents' as never, { list: () => live } as never);
+    if (opts.shell !== null) {
+      const impl = opts.shell ?? passShell;
+      // 宿主 ShellExecutor 形状（dsh-shell）：resolve(spec) → execute → result()
+      ctx.provide('shell' as never, {
+        resolve: (req: Record<string, unknown>) => req,
+        execute: async (spec: Record<string, unknown>) => {
+          const call = { command: String(spec['command'] ?? ''), workdir: String(spec['workdir'] ?? '') };
+          shellCalls.push(call);
+          const r = impl(call);
+          return {
+            result: async () => ({
+              exitCode: r.exitCode, signal: r.signal ?? null, timedOut: r.timedOut ?? false, timeoutMs: 60000, aborted: false,
+              ...(r.stdout === undefined ? {} : { stdout: { text: r.stdout, truncated: false } }),
+              ...(r.stderr === undefined ? {} : { stderr: { text: r.stderr, truncated: false } }),
+            }),
+          };
+        },
+      } as never);
+    }
     const provider = new KanbanProvider(ctx, cfg, configProvider);
     const svc = provider.service;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
@@ -320,7 +348,7 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: repo, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
     const d = await svc.createTask({ chainId: chain.id, title: 'd', body: dBody, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
     await svc.claimTask(d.id, 'system');
-    return { root, wt, provider, chainId: chain.id, dTaskId: d.id, live };
+    return { root, wt, provider, chainId: chain.id, pTaskId: p.id, dTaskId: d.id, live, shellCalls };
   }
 
   /** 会话事件（落盘/live 同形态）：该命令的 bash 调用 + 结果（H2：退出码只以文本标记出现）。 */
@@ -337,6 +365,10 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
   };
   const kinds = async (env: Env) =>
     (await env.provider.service.snapshot()).events.filter((e) => e.taskId === env.dTaskId).map((e) => e.kind);
+  const detailOf = async (env: Env, kind: string): Promise<string> => {
+    const ev = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === kind);
+    return String(ev?.payload['detail'] ?? '');
+  };
 
   const dHandoff = (env: Env): Handoff => ({
     summary: 'impl',
@@ -366,89 +398,62 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     completedAt: Date.now(),
   });
 
-  it('T4/T10 命中会话日志（成功）→ gate-passed；命令用不存在的 bin（若被真执行必失败）→ 证明闸零执行', async () => {
+  it('T4（语义反转）闸**恰执行一次**声明命令：走注入的宿主执行器，不经 child_process spawn', async () => {
     const env = await setup('', false);
     try {
+      // 命令用不存在的 bin：真执行必失败 → 通过即证明执行走的是注入执行器（宿主 ShellExecutor）
       const command = 'dsh-swarm-nonexistent-bin-xyz --run';
       const hash = commitMakefile(env, command);
       liveFor(env, sessionEvents(command, { text: 'ok  \tproject\t0.31s' }));
-      spawned.calls.length = 0; // F5 探针：只统计本次 completeTask（闸核验路径）内的 spawn
+      spawned.calls.length = 0; // 探针：只统计本次 completeTask 内的 child_process 调用
       const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
       expect(done.status).toBe('done');
+      // 恰执行一次：命令与执行目录都对，且仅一次
+      expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
       const events = (await env.provider.service.snapshot()).events.filter((e) => e.taskId === env.dTaskId);
       const passed = events.find((e) => e.kind === 'task/gate-passed');
       expect(passed).toBeDefined();
-      expect(String(passed!.payload['detail'])).toContain('核验通过（零执行）');
-      expect(String(passed!.payload['detail'])).toContain(command);
-      expect(String(passed!.payload['detail'])).toContain(`kbn-${env.dTaskId}`);
+      const detail = String(passed!.payload['detail']);
+      expect(detail).toContain('执行闸通过');
+      expect(detail).toContain(command);
+      expect(detail).toContain('退出码 0');
+      expect(detail).toContain('session-evidence: hit-ok');
+      // E10 证据落盘：detail 带 `evidence: <path>`，且该文件确实落在（临时 storageDir 的）gate-logs 下
+      const logPath = join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`);
+      expect(detail).toContain(`evidence: ${logPath}`);
+      expect(existsSync(logPath)).toBe(true);
+      expect(readFileSync(logPath, 'utf8')).toContain(`command=${command}`);
       expect(events.map((e) => e.kind)).not.toContain('task/gate-skipped');
       expect(events.map((e) => e.kind)).not.toContain('task/gate-failed');
-      // F5 探针：闸确实被调用（gate-passed 已落），且期间**零命令执行**——
-      // 只允许 kanban-provider 自身的 git 调用（branch/diff），不得出现声明命令/shell 包装。
-      expect(spawned.calls.length).toBeGreaterThan(0);
+      // 无 child_process 执行：期间只允许 kanban-provider 自身的 git 调用
       expect(spawned.calls.every((c) => c.command === 'git')).toBe(true);
-      const shellish = spawned.calls.filter((c) => ['bash', 'sh', 'zsh', 'cmd'].includes(c.command)
-        || c.args.some((a) => a.includes(command) || a === '-c'));
-      expect(shellish).toEqual([]);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 
-  it('T1/T2 命令含 shell 构造 / source 锚不成立 → gate-failed 打回（不同会话 throw）', async () => {
-    const env = await setup('', false);
-    try {
-      const command = 'go test ./... && echo ok';
-      const hash = commitMakefile(env, 'go test ./...');
-      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
-        .rejects.toThrow(/命令不可核验/);
-      expect(await kinds(env)).toContain('task/gate-failed');
-      // source 指向 worktree 内不存在的文件 → 出处不可证实
-      const env2 = await setup('', false);
-      try {
-        const h2 = commitMakefile(env2, 'go test ./...');
-        const bad = tddHandoff(env2, 'go test ./...', h2);
-        bad.metadata.tdd = { runner: 'unit', command: 'go test ./...', source: 'missing.mk#test', test_files: ['tests/a.test.js'] };
-        await expect(env2.provider.service.completeTask(env2.dTaskId, bad, 'd', { boundTaskId: env2.dTaskId }))
-          .rejects.toThrow(/命令出处不可证实/);
-      } finally { rmSync(env2.root, { recursive: true, force: true }); }
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  }, 30000);
-
-  it('T5b 命中但结果带失败标记（H2）→ gate-failed（不得把失败执行当通过）', async () => {
-    const env = await setup('', false);
-    try {
-      const command = 'go test ./...';
-      const hash = commitMakefile(env, command);
-      liveFor(env, sessionEvents(command, { text: 'FAIL\n[exit code: 1]' }));
-      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
-        .rejects.toThrow(/执行未通过/);
-      expect(await kinds(env)).toContain('task/gate-failed');
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  }, 30000);
-
-  it('T5 会话树全树可读但确无该命令 → gate-failed（附会话 id）', async () => {
-    const env = await setup('', false);
-    try {
-      const command = 'go test ./...';
-      const hash = commitMakefile(env, command);
-      liveFor(env, sessionEvents('go build ./...', { text: 'ok' }));
-      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
-        .rejects.toThrow(/声明与实际执行不符/);
-      const failed = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-failed');
-      expect(String(failed!.payload['detail'])).toContain(`kbn-${env.dTaskId}`);
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  }, 30000);
-
-  it('T6/T13 会话日志不可得（无活会话、落盘目录空）→ gate-skipped 留痕放行、链继续', async () => {
+  it('T5/T12/T13（语义反转）日志闸降级为留痕：会话日志缺失/无该命令都**不改 verdict**，只进 detail', async () => {
+    // 落盘根为空 → 会话树不可得 → unavailable；gate-passed 仍成立
     const env = await setup('', false);
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
       const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
       expect(done.status).toBe('done');
-      const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
-      expect(skipped).toBeDefined();
-      expect(String(skipped!.payload['reason'])).toContain('会话日志不可得');
+      expect(await kinds(env)).toContain('task/gate-passed');
+      expect(await detailOf(env, 'task/gate-passed')).toContain('session-evidence: unavailable');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
+
+    // 会话树可读但确无该命令 → none；仍 gate-passed（日志闸不再打回）
+    const env2 = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env2, command);
+      liveFor(env2, sessionEvents('go build ./...', { text: 'ok' }));
+      const done = await env2.provider.service.completeTask(env2.dTaskId, tddHandoff(env2, command, hash), 'd', { boundTaskId: env2.dTaskId });
+      expect(done.status).toBe('done');
+      expect(await kinds(env2)).toContain('task/gate-passed');
+      expect(await detailOf(env2, 'task/gate-passed')).toContain('session-evidence: none');
+      expect(await kinds(env2)).not.toContain('task/gate-failed');
+    } finally { rmSync(env2.root, { recursive: true, force: true }); }
   }, 30000);
 
   /** 写落盘会话 fixture（子代理会话可能与父会话不同 cwd → 落在别的 slug 目录下，考验跨 slug 收集）。 */
@@ -466,80 +471,162 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat(frames));
   }
 
-  it('T12 命令只在子代理会话（parentSession=kbn-<taskId>）里 → 递归收集后命中通过，不误 bounce', async () => {
+  it('日志闸跨会话树留痕：命令只在子代理会话（落盘/活会话）里也命中 hit-ok，verdict 仍由执行决定', async () => {
+    // 落盘子会话（parentSession=kbn-<taskId>）
     const env = await setup('', false);
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
-      liveFor(env, sessionEvents('go build ./...', { text: 'ok' })); // D 会话里只有别的命令
+      liveFor(env, sessionEvents('go build ./...', { text: 'ok' }));
       writeDiskSession('--elsewhere-child--', 'session-child-1', sessionEvents(command, { text: 'ok' }), `kbn-${env.dTaskId}`);
       const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
       expect(done.status).toBe('done');
-      expect(await kinds(env)).toContain('task/gate-passed');
+      expect(await detailOf(env, 'task/gate-passed')).toContain('session-evidence: hit-ok');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
-  }, 30000);
 
-  it('F2 命令只在**未落盘**的活子会话（header.parentSession=kbn-<taskId>）里 → 并入会话树后命中，不误 bounce', async () => {
-    const env = await setup('', false);
+    // 未落盘的活子会话（header.parentSession）同样并入会话树
+    const env2 = await setup('', false);
     try {
       const command = 'go test ./...';
-      const hash = commitMakefile(env, command);
-      const rootId = `kbn-${env.dTaskId}`;
-      env.live.push({
-        id: rootId,
-        session: { header: { id: rootId }, snapshotEvents: () => sessionEvents('go build ./...', { text: 'ok' }) },
-      });
-      // 子代理会话仅活在内存（落盘延迟/未落盘）：只能靠活会话 header.parentSession 发现
-      env.live.push({
-        id: 'session-live-child',
-        session: { header: { id: 'session-live-child', parentSession: rootId }, snapshotEvents: () => sessionEvents(command, { text: 'ok' }) },
-      });
-      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      const hash = commitMakefile(env2, command);
+      const rootId = `kbn-${env2.dTaskId}`;
+      env2.live.push({ id: rootId, session: { header: { id: rootId }, snapshotEvents: () => sessionEvents('go build ./...', { text: 'ok' }) } });
+      env2.live.push({ id: 'session-live-child', session: { header: { id: 'session-live-child', parentSession: rootId }, snapshotEvents: () => sessionEvents(command, { text: 'ok' }) } });
+      const done = await env2.provider.service.completeTask(env2.dTaskId, tddHandoff(env2, command, hash), 'd', { boundTaskId: env2.dTaskId });
       expect(done.status).toBe('done');
-      expect(await kinds(env)).toContain('task/gate-passed');
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
+      expect(await detailOf(env2, 'task/gate-passed')).toContain('session-evidence: hit-ok');
+    } finally { rmSync(env2.root, { recursive: true, force: true }); }
   }, 30000);
 
-  it('F6 cwd 提示取自活 D 会话 header.cwd（非事件存储目录）：根桶不可列举 → 取数不全 → 降级 alarm-skip 不误 bounce', async () => {
-    const env = await setup('', false);
-    const bucket = join(dshHome, 'sessions', sessionSlugForCwd('/tmp/f6-live-cwd'));
-    mkdirSync(bucket, { recursive: true });
+  it('fail → task/gate-failed：detail 含命令/退出码/判据理由/输出尾部，打回同会话修复', async () => {
+    const env = await setup('', false, { shell: () => ({ exitCode: 1, stdout: 'FAIL internal/store', stderr: '[exit code: 1]' }) });
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
-      const rootId = `kbn-${env.dTaskId}`;
-      // 活 D 会话 header.cwd = 该桶；只有 hint 取真实 cwd 时才会命中此桶并因「根桶不可列举」降级
-      env.live.push({ id: rootId, session: { header: { id: rootId, cwd: '/tmp/f6-live-cwd' }, snapshotEvents: () => sessionEvents('go build ./...', { text: 'ok' }) } });
-      chmodSync(bucket, 0o000);
-      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
-      expect(done.status).toBe('done'); // 取数不全 → 留痕放行，绝不 bounce
+      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/执行闸未通过/);
+      expect(env.shellCalls.length).toBe(1);
+      const detail = await detailOf(env, 'task/gate-failed');
+      expect(detail).toContain(command);
+      expect(detail).toContain('退出码 1');
+      expect(detail).toContain('FAIL internal/store');
+      expect(await kinds(env)).not.toContain('task/gate-passed');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('env（环境类：超时）→ task/gate-skipped：不计 D 的账，bounces 不增长（多轮也不转人工）', async () => {
+    const env = await setup('', false, { shell: () => ({ exitCode: null, timedOut: true }) });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const first = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(first.status).toBe('done'); // 留痕放行，不 throw
       expect(await kinds(env)).toContain('task/gate-skipped');
-      expect(await kinds(env)).not.toContain('task/gate-failed');
-    } finally {
-      chmodSync(bucket, 0o755);
-      rmSync(env.root, { recursive: true, force: true });
-    }
-  }, 30000);
+      // F4：环境类放行可观测——reason 带本任务累计次数（只观测，不改成 block）
+      expect(String((await env.provider.service.snapshot()).events
+        .find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped')!.payload['reason']))
+        .toContain('环境类放行（本任务累计第 1 次）');
+      expect(String((await env.provider.service.snapshot()).events
+        .find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped')!.payload['reason'])).toContain('不计 D 的账');
+      // 再两轮环境类（同链新 D 卡）：全程零 gate-failed → bounces 计数保持 0 → 不进 blocked
+      for (let i = 0; i < 2; i++) {
+        const d = await env.provider.service.createTask({ chainId: env.chainId, title: `d${i}`, assignee: 'd', mode: 'execute', parents: [env.pTaskId] }, 'v');
+        await env.provider.service.claimTask(d.id, 'system');
+        const done = await env.provider.service.completeTask(d.id, tddHandoff(env, command, hash), 'd', { boundTaskId: d.id });
+        expect(done.status).toBe('done');
+      }
+      const state = await env.provider.service.snapshot();
+      expect(state.events.filter((e) => e.kind === 'task/gate-failed').length).toBe(0);
+      expect(state.events.filter((e) => e.kind === 'task/blocked').length).toBe(0);
+      expect([...state.tasks.values()].every((t) => t.status !== 'blocked')).toBe(true);
+      expect(env.shellCalls.length).toBe(3); // 每次 complete 都真执行了一次（环境类判定来自执行结果）
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 90000);
 
-  it('T13 落盘兜底命中（无活会话，D 会话 + 事件都在落盘 zstd 里）→ gate-passed', async () => {
+  it('E10 证据落盘失败（gate-logs 路径被文件占位，不可写）→ verdict 不变、detail 带 (log write failed)、不抛', async () => {
     const env = await setup('', false);
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
-      writeDiskSession('--dsh-storages-kanban--', `kbn-${env.dTaskId}`, sessionEvents(command, { text: 'ok' }));
+      // 用普通文件占住 gate-logs 目录位（事件存储写的是同目录下的其他文件，不受影响）
+      const storageRoot = join(dshHome, 'storages', 'kanban');
+      mkdirSync(storageRoot, { recursive: true });
+      writeFileSync(join(storageRoot, 'gate-logs'), 'not a directory\n');
       const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
-      expect(done.status).toBe('done');
+      expect(done.status).toBe('done'); // 落盘失败不影响 complete
       expect(await kinds(env)).toContain('task/gate-passed');
+      expect(await detailOf(env, 'task/gate-passed')).toContain('(log write failed)');
+      expect(await kinds(env)).not.toContain('task/gate-failed');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 
-  it('T7 legacy 卡（仅 test_files、无 command/source）→ gate-skipped 留痕放行（老链不断流）', async () => {
+  it('执行器不可用（ctx.get(\'shell\') 缺失）→ task/gate-skipped 留痕放行', async () => {
+    const env = await setup('', false, { shell: null });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(String(skipped!.payload['reason'])).toContain('执行器不可用');
+      expect(env.shellCalls).toEqual([]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('T7 legacy 卡（仅 test_files、无 command/source）→ gate-skipped 留痕放行（不执行，老链不断流）', async () => {
     const env = await setup('', false);
     try {
       const done = await env.provider.service.completeTask(env.dTaskId, dHandoff(env), 'd', { boundTaskId: env.dTaskId });
       expect(done.status).toBe('done');
       const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
       expect(String(skipped!.payload['reason'])).toContain('legacy 声明缺 tdd.command/source');
+      expect(env.shellCalls).toEqual([]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('T1 命令含 shell 构造（&&）→ gate-failed 打回，且**未执行**（执行器 0 次）', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./... && echo ok';
+      const hash = commitMakefile(env, 'go test ./...');
+      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/命令不可核验/);
+      expect(await kinds(env)).toContain('task/gate-failed');
+      expect(env.shellCalls).toEqual([]); // 注入面：不执行
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('T2 source 锚不成立 → gate-failed 打回，且**未执行**', async () => {
+    const env = await setup('', false);
+    try {
+      const hash = commitMakefile(env, 'go test ./...');
+      const bad = tddHandoff(env, 'go test ./...', hash);
+      bad.metadata.tdd = { runner: 'unit', command: 'go test ./...', source: 'missing.mk#test', test_files: ['tests/a.test.js'] };
+      await expect(env.provider.service.completeTask(env.dTaskId, bad, 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/命令出处不可证实/);
+      expect(await kinds(env)).toContain('task/gate-failed');
+      expect(env.shellCalls).toEqual([]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('E7 工作区：执行前后 git status 出现被跟踪文件变更 → detail 含工作区告警且 verdict 不变（不回滚）', async () => {
+    const env = await setup('', false, {
+      shell: ({ workdir }) => {
+        writeFileSync(join(workdir, 'Makefile'), 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n# touched by declared command\n');
+        return { exitCode: 0, stdout: 'ok ./... 0.31s' };
+      },
+    });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const detail = await detailOf(env, 'task/gate-passed');
+      expect(detail).toContain('工作区告警');
+      expect(detail).toContain('被跟踪文件变更');
+      expect(detail).toContain('Makefile');
+      // 只告警不回滚：D 执行留下的变更保留
+      expect(readFileSync(join(env.wt, 'Makefile'), 'utf8')).toContain('touched by declared command');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 
@@ -583,7 +670,7 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
       expect(kinds).not.toContain('task/completed');
       expect(kinds).not.toContain('task/gate-skipped');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
-  });
+  }, 30000);
 
   it('其他 git 故障（执行目录非仓库）→ 基准不可得 → tdd.skipped 走 alarm-skip 留痕放行', async () => {
     const env = await setup('TARGET_BRANCH=main', true);
@@ -599,16 +686,16 @@ describe('KanbanProvider gate hook（核验语义 / 零执行）', () => {
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 
-  it('分支不一致（声明 branch 与 worktree 实际分支不符）→ gate-failed 打回', async () => {
+  it('分支不一致（声明 branch 与 worktree 实际分支不符）→ gate-failed 打回，且**未执行**', async () => {
     const env = await setup('', false);
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
-      liveFor(env, sessionEvents(command, { text: 'ok' }));
       const handoff = tddHandoff(env, command, hash);
       handoff.metadata.branch = 'main';
       await expect(env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId }))
         .rejects.toThrow(/分支不一致/);
+      expect(env.shellCalls).toEqual([]); // 先核对分支再执行：不在错分支上跑命令
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 });

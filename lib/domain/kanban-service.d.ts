@@ -6,9 +6,9 @@ export type KanbanListener = (event: KanbanEvent) => void;
 export declare function firstSentence(text: string): string;
 /** 默认链标题：【需求】<一句话需求描述>。来源优先级 /plan: rest 首句 → checklist.problem 首句 → 未命名需求。 */
 export declare function buildChainTitle(requirementName: string | null, _openspecRest: string, problem: string): string;
-/** gate hook 三态裁决（PR1 互证，**零执行**核验语义）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
- * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed）；
- * {ok,detail}=核验（核验不通过 ok=false → gate-failed + throw 同会话修复重交）。 */
+/** gate hook 三态裁决（PR1 互证 → 2026-10-17 执行闸 v2）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
+ * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed；含**环境类**执行失败）；
+ * {ok,detail}=执行闸裁决（ok=false → gate-failed + throw 同会话修复重交）。 */
 export type GateHookVerdict = {
     ok: boolean;
     detail: string;
@@ -16,8 +16,9 @@ export type GateHookVerdict = {
     skipped: true;
     reason: string;
 } | null;
-/** 同一任务实测闸打回上限（累计计数）：超过后 blockTask 转人工。
- * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。 */
+/** 同一任务执行闸打回上限（累计计数）：超过后 blockTask 转人工。
+ * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。
+ * **环境类失败不消耗预算**（走 task/gate-skipped，天然不增长本计数），故 3 次全部留给真实失败。 */
 export declare const MAX_GATE_BOUNCES = 3;
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
  * （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。 */

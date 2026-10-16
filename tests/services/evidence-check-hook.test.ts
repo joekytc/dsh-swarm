@@ -83,4 +83,49 @@ describe('buildEvidenceCheckHook（装配路径：delegation 留痕 + issues 三
 
     await expect(hook(dtTask(['d1']), noopHandoff({}))).resolves.toBeNull();
   });
+
+  it('注入 exec 走 L3 重放（E9 共用执行器）：onExpiry 之外的调用透传命令/执行目录', async () => {
+    const handoffs = new Map<string, Handoff>([['d1', noopHandoff({ worktree_dir: '/wt/feature' })]]);
+    const state = fakeState({ parents: [{ id: 'd1', assignee: 'd', mode: 'execute' }], handoffs });
+    const calls: Array<{ command: string; workdir: string }> = [];
+    const hook = buildEvidenceCheckHook({
+      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+      snapshot: async () => state,
+      exec: () => async (req) => {
+        calls.push({ command: req.command, workdir: req.workdir });
+        return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
+      },
+    });
+
+    const summary = await hook(dtTask(['d1']), noopHandoff({
+      review_evidence: {
+        issues: [{
+          severity: 'high', title: 'replay target', resolved: false,
+          evidence: { file: '/nonexistent-evidence-file-xyz.txt', command: 'npm test', exit: 0 },
+        }],
+      },
+    }));
+    expect(calls).toEqual([{ command: 'npm test', workdir: '/wt/feature' }]);
+    expect(summary!.results.some((r) => r.state === 'matches')).toBe(true);
+  });
+
+  it('exec 取不到（null）→ could-not-replay（不阻断）', async () => {
+    const handoffs = new Map<string, Handoff>([['d1', noopHandoff({ worktree_dir: '/wt/feature' })]]);
+    const state = fakeState({ parents: [{ id: 'd1', assignee: 'd', mode: 'execute' }], handoffs });
+    const hook = buildEvidenceCheckHook({
+      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+      snapshot: async () => state,
+      exec: () => null,
+    });
+
+    const summary = await hook(dtTask(['d1']), noopHandoff({
+      review_evidence: {
+        issues: [{
+          severity: 'high', title: 'replay target', resolved: false,
+          evidence: { file: '/nonexistent-evidence-file-xyz.txt', command: 'npm test', exit: 0 },
+        }],
+      },
+    }));
+    expect(summary!.results.some((r) => r.state === 'could-not-replay')).toBe(true);
+  });
 });

@@ -1,6 +1,6 @@
 // tests/domain/gate-policy.test.ts
 import { describe, expect, it } from 'vitest';
-import { classifySkippedDeclaration, classifyTestFilesDeclaration, deriveGatePlan, resolveDiffBase, branchMatches } from '../../src/domain/gate-policy.js';
+import { classifySkippedDeclaration, classifyTestFilesDeclaration, deriveGatePlan, resolveDiffBase, branchMatches, resolveGateVerdict, type ExecutePlan, type GateRunFact } from '../../src/domain/gate-policy.js';
 
 const base = { assignee: 'd', mode: 'execute', config: { enabled: true } };
 const wt = { worktree_dir: '/wt/x' };
@@ -60,13 +60,12 @@ describe('resolveDiffBase（body TARGET_BRANCH 解析）', () => {
   });
 });
 
-describe('deriveGatePlan（核验语义，零执行）', () => {
+describe('deriveGatePlan（执行语义：前置门 → execute）', () => {
   const declared = { ...wt, tdd: { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['internal/store/store_test.go'] } };
   const sourceOk = { ok: true };
-  const hitOk = { match: 'hit-ok' as const, complete: true, sessionId: 'kbn-t1', seq: 12 };
   const plan = (over: Record<string, unknown>) => deriveGatePlan({
     ...base, handoff: { metadata: declared }, diffFiles: ['src/a.ts', 'tests/a.test.go'],
-    sourceCheck: sourceOk, sessionCheck: hitOk, ...over,
+    sourceCheck: sourceOk, ...over,
   } as Parameters<typeof deriveGatePlan>[0]);
 
   it('gates disabled → silent-skip', () => {
@@ -89,14 +88,14 @@ describe('deriveGatePlan（核验语义，零执行）', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { skipped: { reason: 'docs' } } } }, diffFiles: ['src/a.ts'] });
     expect(r.kind).toBe('bounce');
   });
-  it('T7 legacy 卡（无 command/source）→ alarm-skip 留痕放行，不失流也不 bounce', () => {
+  it('T7 legacy 卡（无 command/source）→ alarm-skip 留痕放行（不执行、不失流也不 bounce）', () => {
     const r = deriveGatePlan({ ...base, handoff: { metadata: { ...wt, tdd: { test_files: ['tests/old.test.ts'] } } }, diffFiles: ['src/a.ts'] });
     expect(r).toEqual({ kind: 'alarm-skip', reason: expect.stringContaining('legacy 声明缺 tdd.command/source') });
   });
   it('无 tdd 声明（更老卡）→ alarm-skip（不回退到 bounce）', () => {
     expect(deriveGatePlan({ ...base, handoff: { metadata: wt }, diffFiles: ['src/a.ts'] }).kind).toBe('alarm-skip');
   });
-  it('T1 命令含 shell 构造 → bounce（理由=不可核验 + 正确写法指引）', () => {
+  it('T1 命令含 shell 构造 → bounce（不可核验 + 注入面，未执行）', () => {
     const r = plan({ handoff: { metadata: { ...wt, tdd: { command: 'go test ./... && echo ok', source: 'Makefile#test' } } } });
     expect(r.kind).toBe('bounce');
     expect((r as { reason: string }).reason).toContain('不可核验');
@@ -111,37 +110,100 @@ describe('deriveGatePlan（核验语义，零执行）', () => {
     expect(r).toEqual({ kind: 'bounce', reason: expect.stringContaining('命令出处不可证实') });
     expect((r as { reason: string }).reason).toContain('/wt/x/Makefile');
   });
-  it('source 核验事实缺失 → alarm-skip（不阻断）', () => {
+  it('source 核验事实缺失 → alarm-skip（不阻断、不执行）', () => {
     expect(plan({ sourceCheck: null }).kind).toBe('alarm-skip');
   });
-  it('T4/T12 会话命中且无失败标记 → verify（含命令/出处/会话证据）', () => {
-    const r = plan({});
-    expect(r).toEqual({
-      kind: 'verify',
-      checks: {
+  it('前置门全过 → execute：产出执行计划（命令/出处/runner/testFiles/workdir）', () => {
+    expect(plan({})).toEqual({
+      kind: 'execute',
+      plan: {
         command: 'go test ./...', source: 'Makefile#test', runner: 'go-unit',
-        testFiles: ['internal/store/store_test.go'], sessionId: 'kbn-t1', seq: 12,
+        testFiles: ['internal/store/store_test.go'], workdir: '/wt/x',
       },
     });
   });
-  it('T5b 命中但执行失败 → bounce（禁止把失败执行当通过）', () => {
-    const r = plan({ sessionCheck: { match: 'hit-failed', complete: true, sessionId: 'kbn-t1', seq: 12, note: '结果带失败标记（result seq 13）' } });
-    expect(r.kind).toBe('bounce');
-    expect((r as { reason: string }).reason).toContain('kbn-t1');
-    expect((r as { reason: string }).reason).toContain('seq 12');
+  it('runner/test_files 缺省 → null（不阻断执行）', () => {
+    const r = plan({ handoff: { metadata: { ...wt, tdd: { command: 'make test', source: 'Makefile#test' } } } });
+    expect(r).toEqual({ kind: 'execute', plan: { command: 'make test', source: 'Makefile#test', runner: null, testFiles: null, workdir: '/wt/x' } });
   });
-  it('T5 全树可读且确无该命令 → bounce（理由含会话 id）', () => {
-    const r = plan({ sessionCheck: { match: 'none', complete: true, sessionId: 'kbn-t1' } });
-    expect(r.kind).toBe('bounce');
-    expect((r as { reason: string }).reason).toContain('无命令');
-    expect((r as { reason: string }).reason).toContain('kbn-t1');
+  it('diff 不可得不再阻断（仅 tdd.skipped 分支受影响）', () => {
+    expect(plan({ diffFiles: null }).kind).toBe('execute');
   });
-  it('T6 会话核验不可得 / 树不完整且无命中 → alarm-skip（不得误 bounce）', () => {
-    expect(plan({ sessionCheck: null }).kind).toBe('alarm-skip');
-    expect(plan({ sessionCheck: { match: 'none', complete: false, sessionId: 'kbn-t1' } }).kind).toBe('alarm-skip');
+});
+
+describe('resolveGateVerdict（执行闸裁决：三态映射）', () => {
+  const plan: ExecutePlan = {
+    command: 'go test ./...', source: 'Makefile#test', runner: 'go-unit',
+    testFiles: ['internal/store/store_test.go'], workdir: '/wt/x',
+  };
+  const hooks = { sessionTrace: 'session-evidence: hit-ok (kbn-t1 seq 12)', workspaceDelta: '被跟踪文件变更 Makefile' };
+  const withHooks = (h: typeof hooks | undefined) => (h === undefined ? {} : { hooks: h });
+  const fact = (over: Partial<GateRunFact> = {}): GateRunFact => ({
+    kind: 'pass', reason: '退出码 0 且输出无失败标记', exitCode: 0, signal: null, timedOut: false,
+    durationMs: 42, outputTail: 'ok  \tproject\t0.31s', ...over,
   });
-  it('diff 不可得不再阻断核验（仅 tdd.skipped 分支受影响）', () => {
-    expect(plan({ diffFiles: null }).kind).toBe('verify');
+
+  it('run=null（执行器不可用/未执行）→ skipped 留痕放行', () => {
+    expect(resolveGateVerdict({ plan, run: null })).toEqual({ skipped: true, reason: '执行器不可用/未执行——留痕放行' });
+    expect(resolveGateVerdict({ plan, run: null, ...withHooks(hooks) })).toEqual({ skipped: true, reason: '执行器不可用/未执行——留痕放行' });
+  });
+  it('env（环境类）→ skipped：理由带原因且明示不计 D 的账', () => {
+    const run = fact({ kind: 'env', reason: '命令超时被杀（环境类：不计 D 的账）', exitCode: null, timedOut: true, outputTail: '' });
+    const r = resolveGateVerdict({ plan, run, ...withHooks(hooks) });
+    expect(r).toEqual({ skipped: true, reason: '环境类：命令超时被杀（环境类：不计 D 的账）——不计 D 的账，留痕放行' });
+  });
+  it('fail → ok:false：detail 含命令 / 退出码 / 判据理由 / 输出尾部', () => {
+    const run = fact({ kind: 'fail', reason: '退出码非 0：1', exitCode: 1, durationMs: 7, outputTail: 'FAIL internal/store\n[exit code: 1]' });
+    const r = resolveGateVerdict({ plan, run, ...withHooks(hooks) });
+    expect(r).toMatchObject({ ok: false });
+    const detail = (r as { ok: false; detail: string }).detail;
+    expect(detail).toContain('go test ./...');
+    expect(detail).toContain('退出码 1');
+    expect(detail).toContain('退出码非 0：1');
+    expect(detail).toContain('FAIL internal/store');
+    expect(detail).toContain('工作区告警：被跟踪文件变更 Makefile');
+  });
+  it('fail 带信号（无退出码）→ detail 含信号名', () => {
+    const run = fact({ kind: 'fail', reason: '无退出码（进程被信号杀死：SIGKILL）', exitCode: null, signal: 'SIGKILL', outputTail: 'killed' });
+    const detail = (resolveGateVerdict({ plan, run }) as { detail: string }).detail;
+    expect(detail).toContain('退出码 null');
+    expect(detail).toContain('SIGKILL');
+  });
+  it('pass → ok:true：detail 含命令 / 退出码 0 / 日志闸留痕与工作区告警', () => {
+    const r = resolveGateVerdict({ plan, run: fact(), ...withHooks(hooks) });
+    expect(r).toMatchObject({ ok: true });
+    const detail = (r as { ok: true; detail: string }).detail;
+    expect(detail).toContain('go test ./...');
+    expect(detail).toContain('退出码 0');
+    expect(detail).toContain('session-evidence: hit-ok (kbn-t1 seq 12)');
+    expect(detail).toContain('工作区告警：被跟踪文件变更 Makefile');
+  });
+  it('无 hooks → detail 显式写 session-evidence: unavailable（留痕缺省，不影响判定）', () => {
+    expect((resolveGateVerdict({ plan, run: fact() }) as { detail: string }).detail).toContain('session-evidence: unavailable');
+  });
+  it('矩阵：四种执行事实 ×（有/无 hooks）——日志闸留痕绝不改变裁决', () => {
+    const facts: Array<{ run: GateRunFact | null; expect: 'skipped' | 'fail' | 'pass' }> = [
+      { run: null, expect: 'skipped' },
+      { run: fact({ kind: 'env', reason: '执行器异常（spawn ENOENT）', exitCode: null }), expect: 'skipped' },
+      { run: fact({ kind: 'fail', reason: '退出码非 0：2', exitCode: 2, outputTail: 'FAIL' }), expect: 'fail' },
+      { run: fact(), expect: 'pass' },
+    ];
+    for (const h of [undefined, hooks]) {
+      for (const { run, expect: want } of facts) {
+        const r = resolveGateVerdict({ plan, run, ...withHooks(h) });
+        if (want === 'skipped') expect(r).toHaveProperty('skipped', true);
+        else expect(r).toMatchObject({ ok: want === 'pass' });
+      }
+    }
+  });
+  it('日志闸命中/缺失（hit-failed/none）只进 detail：verdict 仍由执行结果决定', () => {
+    const pass = fact();
+    const hitFailed = resolveGateVerdict({ plan, run: pass, hooks: { sessionTrace: 'session-evidence: hit-failed (kbn-t1 seq 12)' } });
+    const none = resolveGateVerdict({ plan, run: pass, hooks: { sessionTrace: 'session-evidence: none' } });
+    expect(hitFailed).toMatchObject({ ok: true });
+    expect(none).toMatchObject({ ok: true });
+    expect((hitFailed as { detail: string }).detail).toContain('session-evidence: hit-failed');
+    expect((none as { detail: string }).detail).toContain('session-evidence: none');
   });
 });
 

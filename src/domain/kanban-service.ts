@@ -110,12 +110,13 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
   return lines.join('\n');
 }
 
-/** gate hook 三态裁决（PR1 互证，**零执行**核验语义）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
- * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed）；
- * {ok,detail}=核验（核验不通过 ok=false → gate-failed + throw 同会话修复重交）。 */
+/** gate hook 三态裁决（PR1 互证 → 2026-10-17 执行闸 v2）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
+ * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed；含**环境类**执行失败）；
+ * {ok,detail}=执行闸裁决（ok=false → gate-failed + throw 同会话修复重交）。 */
 export type GateHookVerdict = { ok: boolean; detail: string } | { skipped: true; reason: string } | null;
-/** 同一任务实测闸打回上限（累计计数）：超过后 blockTask 转人工。
- * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。 */
+/** 同一任务执行闸打回上限（累计计数）：超过后 blockTask 转人工。
+ * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。
+ * **环境类失败不消耗预算**（走 task/gate-skipped，天然不增长本计数），故 3 次全部留给真实失败。 */
 export const MAX_GATE_BOUNCES = 3;
 
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
@@ -172,9 +173,9 @@ export class KanbanService {
   private onChainExecutionDoneHook: ((chainId: string) => void | Promise<void>) | null = null;
   // W2/W3 完成互链登记钩子（dispatcher 注入：拿 page_path → 机械写三方互链，失败不阻塞完成）
   private onTaskCompletedHook: ((taskId: string) => void | Promise<void>) | null = null;
-  // 实测闸钩子（装配层注入：gate-policy 派生 + **零执行**三重机械核验 + 分支核对；gate-runner 已退役）。
-  // 三态（PR1 互证）：null=不适用（静默零事件，行为不变）；{skipped,reason}=警报放行；
-  // {ok,detail}=核验（ok=false → gate-failed + throw 打回，同会话修复重交）。
+  // 执行闸钩子（装配层注入：gate-policy 派生前置门 + 宿主 ShellExecutor 真执行 + 日志闸降级留痕 + 分支核对）。
+  // 三态（PR1 互证 → 2026-10-17 执行闸 v2）：null=不适用（静默零事件，行为不变）；{skipped,reason}=警报放行
+  //（含环境类失败，**不计入 bounces 预算**）；{ok,detail}=执行闸裁决（ok=false → gate-failed + throw 打回，同会话修复重交）。
   // **无 actor 参数——human 无豁免**（2026-09-02 决议收紧）。
   private gateHook: ((task: Task, handoff: Handoff) => Promise<GateHookVerdict>) | null = null;
   // 评审证据核验钩子（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发 review/evidence-check 事件留痕
@@ -484,8 +485,10 @@ export class KanbanService {
     }
     // v2 断代：w:file 交付键随旧 w1 预取阶段移除，manifest 校验块同步删除
     // （validatePrefetchManifest 仍保留于 prefetch-manifest.ts，供清单 schema 校验复用）。
-    // 实测闸：hook 由装配层注入（gate-policy 派生 + **零执行**三重机械核验 + 分支核对；gate-runner 已退役），
-    // 三态语义见 GateHookVerdict。**无 human 豁免**（2026-09-02 决议收紧）；
+    // 执行闸：hook 由装配层注入（gate-policy 派生前置门 + 宿主 ShellExecutor 真执行 + 日志闸降级留痕），
+    // 三态语义：null=silent-skip（不适用，零事件）；{skipped}=alarm-skip（legacy/核验不可得/**环境类**，
+    // **不计入 bounces 预算**——走 task/gate-skipped，天然不增长下面的计数）；
+    // {ok}=执行闸裁决（fail 计入 bounces）。**无 human 豁免**（2026-09-02 决议收紧）；
     // ok=false → gate-failed 事件 + 拒绝 complete（卡留 running，throw 经工具边界回 D 会话）；
     // 累计打回 ≥MAX_GATE_BOUNCES → blockTask 转人工（防同会话无限循环；人工 unblock 不重置计数——语义取舍见台账）。
     if (this.gateHook) {

@@ -1,16 +1,14 @@
-/** 核验通过的检查项（留痕口径：命令 / 出处 / runner / 会话证据）。 */
-export interface GateChecks {
+/** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
+export interface ExecutePlan {
     command: string;
     source: string;
     runner: string | null;
     testFiles: string[] | null;
-    /** 命中的会话 id（D 会话或其后代委派会话）与事件 seq。 */
-    sessionId: string;
-    seq: number | null;
+    workdir: string;
 }
 export type GateOutcome = {
-    kind: 'verify';
-    checks: GateChecks;
+    kind: 'execute';
+    plan: ExecutePlan;
 } | {
     kind: 'bounce';
     reason: string;
@@ -26,14 +24,20 @@ export interface GateSourceCheck {
     ok: boolean;
     reason?: string;
 }
-/** 会话日志核验事实（装配层取 D 会话树后传入；null=不可得 → alarm-skip）。 */
-export interface GateSessionCheck {
-    match: 'hit-ok' | 'hit-failed' | 'none';
-    /** 会话树是否完整可读（false = 部分子会话不可读 → 不得据此 bounce）。 */
-    complete: boolean;
-    sessionId: string;
-    seq?: number;
-    note?: string;
+/** 一次命令执行的客观事实（与执行器实现无关；provider 直接透传 runTddCommand 的结果）。 */
+export interface GateRunFact {
+    kind: 'pass' | 'fail' | 'env';
+    reason: string;
+    exitCode: number | null;
+    signal: string | null;
+    timedOut: boolean;
+    durationMs: number;
+    outputTail: string;
+}
+/** 留痕钩子（**不参与判定**）：日志闸留痕 + 工作区告警。 */
+export interface GateHooks {
+    sessionTrace?: string;
+    workspaceDelta?: string;
 }
 export type SkippedVerdict = {
     action: 'allow-alarm';
@@ -73,6 +77,21 @@ export declare function deriveGatePlan(input: {
     diffFiles?: string[] | null;
     /** source 锚核验事实（装配层读 worktree 文件）；null/缺省=未核验。 */
     sourceCheck?: GateSourceCheck | null;
-    /** 会话日志核验事实（装配层取 D 会话树）；null/缺省=不可得。 */
-    sessionCheck?: GateSessionCheck | null;
 }): GateOutcome;
+/** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。
+ *  - run === null（执行器不可用/未执行）→ skipped：留痕放行，不阻断链；
+ *  - env（环境类：超时/命令不存在/沙箱不可用…）→ skipped：**不计 D 的账**（不消耗 MAX_GATE_BOUNCES 预算）；
+ *  - fail → ok:false：detail 带命令 / 退出码 / 判据理由 / 输出尾部，便于 D 一轮自纠；
+ *  - pass → ok:true：detail 带日志闸留痕（sessionTrace）与工作区告警（workspaceDelta）。
+ *  **日志闸只进 detail，绝不参与判定**（E3 降级为留痕/告警）。 */
+export declare function resolveGateVerdict(input: {
+    plan: ExecutePlan;
+    run: GateRunFact | null;
+    hooks?: GateHooks;
+}): {
+    ok: boolean;
+    detail: string;
+} | {
+    skipped: true;
+    reason: string;
+};
