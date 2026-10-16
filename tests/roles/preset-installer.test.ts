@@ -28,6 +28,17 @@ describe('installRolePresets (swarm)', () => {
     expect(raw).toContain('一句话需求直达交付');
   }, 15000);
 
+  it('安装产物的子代理派发深度上限为 1：kanban-d 双工具、kanban-dt 单工具', async () => {
+    await installRolePresets({}, { registerWaitMs: 5 });
+    // 产物路径来源：安装器路径一目录写目标 = $DSH_HOME/.agent-presets/<presetId>/agent.cordis.yml（userPresetsRoot()）
+    const d = readFileSync(join(userPresetsRoot(), 'kanban-d', 'agent.cordis.yml'), 'utf8');
+    const dt = readFileSync(join(userPresetsRoot(), 'kanban-dt', 'agent.cordis.yml'), 'utf8');
+    expect((d.match(/maxDepth: 1/g) ?? []).length).toBe(2); // tool-subagent + tool-subagent-fork
+    expect((dt.match(/maxDepth: 1/g) ?? []).length).toBe(1); // tool-subagent
+    expect(d).not.toContain('maxDepth: 3');
+    expect(dt).not.toContain('maxDepth: 3');
+  }, 15000);
+
   it('取消中的插件不会在 dispose 后迟到注册 role presets', async () => {
     vi.useFakeTimers();
     try {

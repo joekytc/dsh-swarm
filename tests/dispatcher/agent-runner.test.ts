@@ -1416,6 +1416,22 @@ describe('D 首卡子代理驱动注入', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('v1 链但合同损坏（invalid）：走兼容文案，不含阈值 N≥3', async () => {
+    // invalid 态来源：链标 checklistContractVersion=1，但同链无已完成 P/openspec handoff
+    //（无合法 v1 checklist_contract）→ resolveChainChecklistContract 返回 kind='invalid'。
+    const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-invalid-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', checklistContractVersion: 1 }, 'human');
+      await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee: 'd', mode: 'execute' }, 'v');
+      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
+      expect(text).toContain('子代理驱动');
+      expect(text).toContain('委派深度上限 1 层');
+      expect(text).not.toContain('N≥3');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('返工卡：不注入子代理驱动', async () => {
     const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2', '1.3'] });
     try {
