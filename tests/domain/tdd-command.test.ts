@@ -38,7 +38,7 @@ describe('checkCommandSource（② source 出处锚，T2/T3）', () => {
   const readFrom = (map: Record<string, string>) => async (p: string): Promise<string | null> =>
     Object.prototype.hasOwnProperty.call(map, p) ? map[p]! : null;
 
-  it('文件含完整命令串 → 锚成立', async () => {
+  it('档 1：文件含完整命令串 → 锚成立', async () => {
     const r = await checkCommandSource(wt, 'scripts/test.sh#run', 'go test ./...',
       readFrom({ '/wt/feat/scripts/test.sh': '#!/bin/sh\ngo test ./...\n' }));
     expect(r.ok).toBe(true);
@@ -48,10 +48,22 @@ describe('checkCommandSource（② source 出处锚，T2/T3）', () => {
       readFrom({ '/wt/feat/Makefile': 'test:\n\tgo test ./...\n' }));
     expect(r.ok).toBe(true);
   });
-  it('package.json#scripts.test：锚尾段命中 → 锚成立', async () => {
+  it('档 2：只含 `bin + 首个非选项参数`（无完整命令串）→ 锚成立', async () => {
     const r = await checkCommandSource(wt, 'package.json#scripts.test', 'npx --no-install vitest run',
-      readFrom({ '/wt/feat/package.json': '{"scripts":{"test":"vitest run"}}' }));
+      readFrom({ '/wt/feat/package.json': '{"scripts":{"test":"npx vitest run --reporter=dot"}}' }));
     expect(r.ok).toBe(true);
+  });
+  it('档 3：bin 与 anchor 的**结构段**同现（无完整串/无 bin+子命令）→ 锚成立', async () => {
+    const r = await checkCommandSource(wt, 'package.json#scripts.test', 'npx --no-install vitest run',
+      readFrom({ '/wt/feat/package.json': '{"bin":{"npx":"x"},"scripts":{"test":"dsh-runner"}}' }));
+    expect(r.ok).toBe(true);
+  });
+  it('F5：仅有裸 `test` 单词（无 bin 落点）→ 不成立', async () => {
+    const r = await checkCommandSource(wt, 'Makefile#test', 'go test ./...',
+      readFrom({ '/wt/feat/Makefile': '# test\n' }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('锚不成立');
+    expect(r.reason).toContain('go test');
   });
   it('T2 文件不存在 → bounce 口径（reason 带期望路径与实际）', async () => {
     const r = await checkCommandSource(wt, 'Makefile#test', 'go test ./...', readFrom({}));
@@ -59,12 +71,13 @@ describe('checkCommandSource（② source 出处锚，T2/T3）', () => {
     expect(r.reason).toContain('/wt/feat/Makefile');
     expect(r.reason).toContain('不可读');
   });
-  it('T3 文件存在但文中不含命令/脚本名/锚 → 锚不成立', async () => {
+  it('T3 文件存在但文中不含命令/锚段 → 锚不成立（reason 写清期望的三种形态）', async () => {
     const r = await checkCommandSource(wt, 'Makefile#lint', 'flutter test integration_test',
       readFrom({ '/wt/feat/Makefile': 'build:\n\tgo build ./...\n' }));
     expect(r.ok).toBe(false);
     expect(r.reason).toContain('锚不成立');
     expect(r.reason).toContain('flutter test integration_test');
+    expect(r.reason).toContain('bin + 首个非选项参数');
   });
   it('source 路径逃逸（绝对路径 / .. 段）→ 拒绝', async () => {
     const read = readFrom({});
