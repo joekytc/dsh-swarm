@@ -112,6 +112,38 @@ describe('kanban tools', () => {
     expect(schema.properties?.metadata?.description).toContain('metadata.worktree_dir');
   });
 
+  it('kanban_complete: L1 schema 声明 metadata.delegation 为严格对象（additionalProperties:false + 必填整数）', () => {
+    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
+    const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
+      parameters: { properties: { metadata: { properties: { delegation: {
+        additionalProperties?: boolean; required?: string[]; description?: string;
+        properties: Record<string, { type?: string; required?: boolean }>;
+      } } } } };
+    };
+    const delegation = t.parameters.properties.metadata.properties.delegation;
+    expect(delegation).toBeDefined();
+    expect(delegation.additionalProperties).toBe(false);
+    // DSL 的 property 级 `required: true` 在 dsh-tools 编译期收敛为对象级 required 数组
+    // （runSchemaCompiler property-map-tail），故此处按编译产物断言必填键。
+    expect(delegation.required).toEqual(expect.arrayContaining(['packages', 'subagents']));
+    expect(delegation.required).toHaveLength(2);
+    expect(delegation.properties.packages.type).toBe('integer');
+    expect(delegation.properties.subagents.type).toBe('integer');
+    expect(delegation.properties.reason?.type).toBe('string');
+    expect(delegation.properties.reason?.required).toBeUndefined(); // reason 可选
+  });
+
+  it('kanban_complete: L1 用同源 validateJsonSchemaValue 校验 delegation——字符串数字/缺键/额外键被拒，合法放行', () => {
+    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
+    const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { parameters: Parameters<typeof validateJsonSchemaValue>[0] };
+    const check = (delegation: unknown) => validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { delegation } }, '').join('; ');
+    expect(check({ packages: '2', subagents: 0 })).toMatch(/metadata\.delegation\.packages" must be an integer/);
+    expect(check({ packages: 1 })).toMatch(/missing required property "metadata\.delegation\.subagents"/);
+    expect(check({ packages: 1, subagents: 0, foo: 1 })).toMatch(/metadata\.delegation\.foo" is not a declared property/);
+    expect(check({ packages: 1, subagents: 0, reason: '单包' })).toBe('');
+    expect(validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { changed_files: ['a.ts'] } }, '')).toEqual([]);
+  });
+
   it('kanban_complete returns actionable D v1 worktree_dir guidance without blocking on a missing field', async () => {
     const service = svc();
     const chain = await service.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');

@@ -1,6 +1,51 @@
 // tests/domain/delegation.test.ts
 import { describe, expect, it } from 'vitest';
-import { delegationTraceResults, parseDelegation } from '../../src/domain/delegation.js';
+import { delegationTraceResults, parseDelegation, validateDelegation } from '../../src/domain/delegation.js';
+
+describe('validateDelegation（严格校验：空数组 = 合法；delegation 可选但一提供即严格）', () => {
+  it('合法：两字段 / 带非空 reason / 零值边界 → 无错误', () => {
+    expect(validateDelegation({ packages: 2, subagents: 1 })).toEqual([]);
+    expect(validateDelegation({ packages: 1, subagents: 0, reason: ' 单点改动 ' })).toEqual([]);
+    expect(validateDelegation({ packages: 0, subagents: 0 })).toEqual([]);
+  });
+  it('非对象（null / 数组 / 字符串 / 数字 / undefined）→ 一条类型错，含实际类型', () => {
+    expect(validateDelegation(null).join('; ')).toMatch(/delegation must be an object \(got null\)/);
+    expect(validateDelegation([]).join('; ')).toMatch(/delegation must be an object \(got array\)/);
+    expect(validateDelegation('packages=2').join('; ')).toMatch(/delegation must be an object \(got string\)/);
+    expect(validateDelegation(2).join('; ')).toMatch(/delegation must be an object \(got number\)/);
+    expect(validateDelegation(undefined).join('; ')).toMatch(/delegation must be an object \(got undefined\)/);
+  });
+  it('缺 packages / subagents → missing required property，带字段路径', () => {
+    expect(validateDelegation({ subagents: 0 }).join('; ')).toMatch(/missing required property "delegation\.packages"/);
+    expect(validateDelegation({ packages: 2 }).join('; ')).toMatch(/missing required property "delegation\.subagents"/);
+    expect(validateDelegation({})).toHaveLength(2);
+  });
+  it('字符串数字 "2"（含只给一半）→ 非负整数错，带字段路径与实际值', () => {
+    const errs = validateDelegation({ packages: '2', subagents: 0 });
+    expect(errs.join('; ')).toMatch(/delegation\.packages must be a non-negative integer \(got string "2"\)/);
+    expect(errs).toHaveLength(1);
+  });
+  it('非整数 2.5 / NaN / Infinity → 非负整数错，带字段路径', () => {
+    expect(validateDelegation({ packages: 2.5, subagents: 0 }).join('; ')).toMatch(/delegation\.packages must be a non-negative integer/);
+    expect(validateDelegation({ packages: Number.NaN, subagents: 0 }).join('; ')).toMatch(/delegation\.packages must be a non-negative integer/);
+    expect(validateDelegation({ packages: 0, subagents: Number.POSITIVE_INFINITY }).join('; ')).toMatch(/delegation\.subagents must be a non-negative integer/);
+  });
+  it('负数 → 非负整数错（DSL 无 minimum 下界，由本层兜底）', () => {
+    expect(validateDelegation({ packages: -1, subagents: 0 }).join('; ')).toMatch(/delegation\.packages must be a non-negative integer \(got number -1\)/);
+    expect(validateDelegation({ packages: 0, subagents: -3 }).join('; ')).toMatch(/delegation\.subagents must be a non-negative integer/);
+  });
+  it('reason 存在但非非空字符串（空串 / 纯空白 / null / 数字）→ 报错，带字段路径', () => {
+    expect(validateDelegation({ packages: 1, subagents: 0, reason: '' }).join('; ')).toMatch(/delegation\.reason must be a non-empty string when present/);
+    expect(validateDelegation({ packages: 1, subagents: 0, reason: '   ' }).join('; ')).toMatch(/delegation\.reason must be a non-empty string when present/);
+    expect(validateDelegation({ packages: 1, subagents: 0, reason: null }).join('; ')).toMatch(/delegation\.reason must be a non-empty string when present \(got null\)/);
+    expect(validateDelegation({ packages: 1, subagents: 0, reason: 7 }).join('; ')).toMatch(/delegation\.reason must be a non-empty string when present/);
+  });
+  it('未声明键（foo）→ 报未声明属性，列出允许键', () => {
+    const errs = validateDelegation({ packages: 1, subagents: 0, foo: 1 });
+    expect(errs.join('; ')).toMatch(/"delegation\.foo" is not a declared property \(allowed: packages, subagents, reason\)/);
+    expect(errs).toHaveLength(1);
+  });
+});
 
 describe('parseDelegation（schema 单点封装）', () => {
   it('合法两字段 → 解析（reason 缺省不补）', () => {

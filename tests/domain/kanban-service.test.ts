@@ -372,6 +372,46 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('delegation（可选）：提供即严格校验——合法与缺省均通过（L2 领域层）', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const evidence = { changed_files: ['a.ts'], commit_hash: 'deadbeef', tdd: { test_files: ['a.test.ts'], test_first: true } };
+      // 带合法 delegation → 通过（不阻断）
+      const d = await svc.createTask({ chainId: chain.id, title: 'd-delegation-ok', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d.id, 'system');
+      const done = await svc.completeTask(d.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: 2, subagents: 1, reason: '两包并行' } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+      expect(done.status).toBe('done');
+      // 不带 delegation → 同样通过（缺省合法，D 卡不受影响）
+      const d2 = await svc.createTask({ chainId: chain.id, title: 'd-no-delegation', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d2.id, 'system');
+      const done2 = await svc.completeTask(d2.id, { summary: 'impl', metadata: { ...evidence }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
+      expect(done2.status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('delegation 非法（负数 / 额外键）→ 打回并 emit task/blocked', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const evidence = { changed_files: ['a.ts'], commit_hash: 'deadbeef', tdd: { test_files: ['a.test.ts'], test_first: true } };
+      const d = await svc.createTask({ chainId: chain.id, title: 'd-delegation-bad', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d.id, 'system');
+      // 负数非负整数违规（DSL 表达不了，仅 L2 可拦）
+      await expect(svc.completeTask(d.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: -1, subagents: 0 } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id }))
+        .rejects.toThrow(/delegation invalid/);
+      const blocked = (await svc.snapshot()).events.find((e) => e.taskId === d.id && e.kind === 'task/blocked');
+      expect(blocked).toBeDefined();
+      expect(String(blocked!.payload.reason)).toContain('delegation invalid');
+      expect(String(blocked!.payload.reason)).toContain('delegation.packages');
+      // 额外键 → 同样打回（另起一张卡：上一张已被打回转 blocked，不能重复 complete）
+      const d2 = await svc.createTask({ chainId: chain.id, title: 'd-delegation-extra-key', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(d2.id, 'system');
+      await expect(svc.completeTask(d2.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: 1, subagents: 0, foo: 1 } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id }))
+        .rejects.toThrow(/delegation invalid.*not a declared property/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('C1: chain does not complete when D(execute) lacks delivery evidence even after W3 done', async () => {
     const { svc, dir } = await fresh();
     try {
