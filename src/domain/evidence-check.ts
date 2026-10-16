@@ -28,7 +28,7 @@ export function paperCheck(content: string | null, claimedExit: number): 'matche
   return Number(m[1]) === claimedExit ? 'matches' : 'mismatch';
 }
 
-/** shell 元字符：rest 中出现任一即拒绝——整串命令会交给 `bash -c` 执行（gate-runner），
+/** shell 元字符：rest 中出现任一即拒绝——整串命令会交给 `bash -c` 执行（证据重放 evidence-replay L3），
  * 前缀白名单只保证"以安全工具开头"，元字符可拼接任意后续命令（`npm test && rm -rf`）。 */
 const SHELL_META: RegExp = /[;|&`$()<>\n'"\\]/;
 

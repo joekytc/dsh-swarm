@@ -1216,7 +1216,7 @@ describe('AgentRunner', () => {
       expect(ctx).toContain('provider=jz model=deepseek-v4-flash');
       expect(ctx).toContain("sub:'managed'");
       expect(ctx).toContain('不得当现状');
-      expect(ctx).toContain('npx vitest run <tdd.test_files>');
+      expect(ctx).toContain('按 D 声明的 `tdd.runner`/`tdd.command` 复核');
       expect(ctx).toContain('全量结果仅留痕不阻断');
       expect(ctx).toContain('禁止以范围外基线失败否定任务相关验证');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1620,7 +1620,7 @@ it('DT resume refreshes current review-engine procedure and scoped test discipli
     expect(managed).toContain('provider=current-provider model=current-model');
     expect(managed).toContain("ocr_review{sub:'managed'");
     expect(managed).toContain('status !==');
-    expect(managed).toContain('npx vitest run <tdd.test_files>');
+    expect(managed).toContain('按 D 声明的 `tdd.runner`/`tdd.command` 复核');
     expect(managed).toContain('全量结果仅留痕不阻断');
     expect(managed).not.toContain('FULL_BODY_MUST_NOT_REPLAY');
     config.reviewEngine.mode = 'delegate';

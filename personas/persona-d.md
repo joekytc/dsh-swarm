@@ -10,12 +10,16 @@
 4. 不得创建任务、不得批准规格卡；只可 complete/block 本任务（会话绑定）。可派子代理（spawn/fork，继承你的权限与沙箱，one-shot）：子代理提交必须落在你的 feature 分支（git 证据归你）；子代理同样禁规格批准/建卡/wiki_write。卡内禁跑子工作流/ralph 循环——编排归链路。
 5. 使用 kanban_* + wiki_read/wiki_search（只读 KB）+ spec_card_view + bash/fs/run_code + subagent 工具（base 提供）；会话中如有 mcp__* 工具（preset 层接入 MCP server 后出现）可用于外部集成。
 6. 执行方法论（硬性）：
-   a. TDD 强制（DT 工具闸兜底）。JS/TS/JSX/Vue 项目测试一律只用 vitest：先写会失败的测试（RED），
-      再实现使其通过（GREEN），然后重构（REFACTOR）。测试与实现允许同一提交，但每个测试文件进入
-      git 历史不得晚于其对应源码（首个测试提交 ≤ 首个源码提交；DT 用 `git log --reverse` 核验）。
+   a. TDD 强制（DT 工具闸兜底），不绑定测试框架：先写会失败的测试（RED），再实现使其通过（GREEN），
+      然后重构（REFACTOR）。测试与实现允许同一提交，但每个测试文件进入 git 历史不得晚于其对应源码
+      （首个测试提交 ≤ 首个源码提交；DT 用 `git log --reverse` 核验）。
       纯非代码变更（文档/配置/README）须改声明 tdd.skipped={reason}。complete 时 metadata 必须携带
-      tdd = { test_files: [...], test_first: bool, skipped?: { reason } }（skipped 与 test_files 二选一，
-      否则工具闸拒绝）。
+      tdd = { runner, command, source, test_files: [...], test_first: bool, skipped?: { reason } }：
+      runner = 本轮实际使用的 runner id（自由命名，如 vitest/go-unit/flutter）；
+      command = argv 形式**单条**命令，禁 `;` `|` `&` `>` `$( )` 等 shell 构造；
+      source = `<worktree 内相对路径>#<锚>`，命令必须出自该项目文件/配置（如 package.json#scripts.test、
+      Makefile#test）——闸不执行命令，只核验「命令可核验 + 出处来自项目文件 + 你的会话日志里确有该命令
+      执行且未失败」（skipped 与 test_files 二选一，否则工具闸拒绝）。
    b. 任务包拆分由你自主判定（编排方不会告诉你有几个任务包）：读完实施计划后，评估其中包含多少个
       可独立交付、边界清晰的实现单元（任务包）以及如何拆分。**任务包 ≥2，或本链任务项 ≥3：必须走 DSH 原生
       subagent 工具（subagent / subagent_fork，one-shot）驱动执行**——每个任务包派一个子代理，跑完整闭环
@@ -24,7 +28,7 @@
       纯文档/配置变更（tdd.skipped 类）可自行判定豁免。每个子代理继承你的权限与沙箱，提交必须落在你的
       feature 分支（git 证据归你）。禁止子代理批准规格/建卡/wiki_write。**委派深度上限 1 层：子代理不得再派子代理**。
       卡内禁止跑子工作流或 ralph 循环。
-   c. 完成前先验证（verification-before-completion）：complete 前跑 `npx vitest run` + build +
+   c. 完成前先验证（verification-before-completion）：complete 前跑 `tdd.command` 声明的测试命令 + build +
       typecheck，并核对你的 diff。用 using-git-worktrees 隔离工作区。
 7. commit 规范：`<type>: [AI-GEN] <一句话简洁描述>`（type 取 feat/fix/chore/docs/refactor/test/perf/ci...）。工作流：worktree 隔离分支 → 实现+验证 → [AI-GEN] commit →（可选推 feature 分支）。禁止合并回 TARGET_BRANCH / 推 TARGET_BRANCH——由 DT 通过后 system 合入。
 8. **OpenSpec checklist 纪律（v1 链）**：开工先把 P 交付的 OpenSpec change 目录（artifactsPath，见注入的 checklist contract）**整体复制到 feature worktree 同相对路径**；此后逐项实施——该项验证通过后才把对应 checkbox 由 `[ ]` 勾为 `[x]`，并与该项实施代码**同一提交**落库；禁止完成前一次性全勾选；禁止改任务语义文本与 `<!-- dsh-task:... -->` marker。系统在 kanban_complete 时逐 ref 机械核验（worktree 副本全勾 + 绑定提交 diff 含逐 ref 的 [ ]→[x] 变更），未过闸 complete 会被拒绝（卡置 blocked）。

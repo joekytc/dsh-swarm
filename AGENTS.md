@@ -66,7 +66,7 @@ python tests/e2e/gui-check.py --url http://127.0.0.1:3080/   # GUI 冒烟（需�
 ## 5. 运行时事实（易错边界，规则化记录）
 
 - **会话扫描作用域**：`ctx.get('agents').list()` 返回整个 DSH 进程所有活会话（含其他项目主会话）。扫描必须用 `Chain.workspaceDir` + `isPathInside(session.header.cwd, workspaceDir)` 收窄。逻辑 id `'session_main'` 匹配不到真实会话 id，路由不能只靠它。
-- **写判定**：run_code 看实际派发子调用 `tool/code-dispatch-start`/`tool/code-dispatch`，按 `rootCallId` 关联外层 `tool/call` 的 `callId`。直接写工具=write/edit/rm/mv/cp/mkdir/mkfile；bash 需命中写标记；read/glob/grep 与只读 bash 不算写。bash 重定向写标记正则用 `\s>>?`（`>` 前必须有空白，否则 `2>/dev/null`、`2>&1` 只读重定向被误判为写）；此正则在 toolsets.ts 与 chain-auditor.ts 各一份，改动须两处同步。
+- **写判定**：run_code 看实际派发子调用 `tool/code-dispatch-start`/`tool/code-dispatch`，按 `rootCallId` 关联外层 `tool/call` 的 `callId`。直接写工具=write/edit/rm/mv/cp/mkdir/mkfile；bash 需命中写标记；read/glob/grep 与只读 bash 不算写。写标记正则的**单一来源是 `src/domain/write-markers.ts`**（toolsets.ts 与 chain-auditor.ts 均 import，改一处即两侧生效）；bash 重定向写标记用 `\s>>?`（`>` 前必须有空白，否则 `2>/dev/null`、`2>&1` 只读重定向被误判为写）。语言工具链标记（`AUDIT_TOOLCHAIN_RE`：mvn/gradle/go/pip/poetry/cargo/dotnet/xcodebuild/flutter）**只服务链审计**（chain-auditor 的越权写识别），**不进** `buildReadOnlyWriteGuard`——否则 DT/W/PT 在 Go/Flutter 项目连 `go test` 取证都会被拒。
 - **模板字符串写正则**：`\b` 变退格符(U+0008)、`\s` 变裸 s，正则静默失效。必须双重转义 `\\b`/`\\s`；写盘后 `xxd`/sed 抽查字节（应见 0x5c 0x62 / 0x5c 0x73）。
 - **网关缓存回放（from-cache）**：远程网关回复缓存键对 messages 前缀/工具结果不敏感，可能把旧回复整包回放给不同请求（`responseModel='from-cache'`、usage 0/0、零工具调用）——口播可与工具结果完全脱节。判定一律以 session.jsonl 的 tool/result 为准；V 轮零产出+from-cache 由 v-orchestrator 按 stall 处理。
 - **V 上下文纪律**：wakeV 勿每次注入完整规格卡+全任务列表而不压缩；V 会话保持 live 时优先 followup 续用，勿重复 create/resume。
@@ -85,7 +85,7 @@ python tests/e2e/gui-check.py --url http://127.0.0.1:3080/   # GUI 冒烟（需�
 
 - 改领域层后：typecheck 0 错误 + vitest 全绿 + build 成功才提交。
 - 消费/新增会话事件时统一走 session-events.ts。
-- 新增写判定逻辑时与 toolsets.ts 的 BASH_WRITE_RE 对齐。
+- 新增写判定逻辑时与 `src/domain/write-markers.ts` 的写标记对齐（单一来源）。
 
 ### Ask first
 

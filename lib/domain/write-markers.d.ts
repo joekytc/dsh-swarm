@@ -12,3 +12,8 @@ export declare const BASH_WRITE_RE: RegExp;
  *  及其 Sync 变体）；Python 侧：open() 写模式精确版（'w'/'a'/'w+'/'a+' 及 wb/ab 等变体，
  *  读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
 export declare const CODE_WRITE_RE: RegExp;
+/** 非 JS 语言工具链的构建/测试动词（mvn/gradle/go/pip/poetry/cargo/dotnet/xcodebuild/flutter）。
+ *  **仅服务链审计**（dispatcher/chain-auditor 的越权写识别）：这些动词会写产物（target/、build/、
+ *  依赖缓存、模拟器产物），属审计意义上的写能力。**不得**并入 buildReadOnlyWriteGuard 的拦截路径
+ *  ——否则 DT/W/PT 在 Go/Flutter 项目里连 `go test` 取证都会被拒（只读护栏只拦真实文件写与 git mutation）。 */
+export declare const AUDIT_TOOLCHAIN_RE: RegExp;

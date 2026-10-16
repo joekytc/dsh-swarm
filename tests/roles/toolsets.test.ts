@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { load } from 'js-yaml';
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
 import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard } from '../../src/roles/toolsets.js';
+import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE } from '../../src/domain/write-markers.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
@@ -473,6 +474,20 @@ describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace �
   it('I2: 只读命令仍放行（cat / git show）', () => {
     expect(wg({ name: 'bash', arguments: { command: 'cat /tmp/a.ts' } } as never)).toBeUndefined();
     expect(wg({ name: 'bash', arguments: { command: 'git -C /ws/main show HEAD' } } as never)).toBeUndefined();
+  });
+  // R5：语言工具链标记只在链审计侧生效，不进只读护栏——否则 DT/W/PT 在 Go/Flutter 项目无法跑测试取证
+  it('R5: 工具链测试命令在只读护栏放行（DT 可跑 go test/gradle/xcodebuild）', () => {
+    const guards = [buildReadOnlyWriteGuard('/ws/main'), buildDTWriteGuard('/ws/main', 'ch_1')];
+    for (const command of ['go test ./...', 'go build ./...', './gradlew test', 'flutter test', 'xcodebuild -scheme App test', 'cargo test', 'mvn test', 'dotnet test']) {
+      for (const guard of guards) {
+        expect(guard({ name: 'bash', arguments: { command } }), command).toBeUndefined();
+      }
+    }
+    // 命令本身不含文件写标记，只由审计侧工具链正则识别（护栏零改动的机械证据）
+    expect(BASH_WRITE_RE.test('go test ./...')).toBe(false);
+    expect(AUDIT_TOOLCHAIN_RE.test('go test ./...')).toBe(true);
+    expect(AUDIT_TOOLCHAIN_RE.test('go vet ./...')).toBe(false); // 仅 build|test|mod 计入
+    expect(AUDIT_TOOLCHAIN_RE.test('xcodebuild -scheme App test')).toBe(true);
   });
   // ── Fix round 2/5：F2 DT run_code Python 写 API 全覆盖（fail-closed）──
   it('F2: run_code Python open() 写模式拒绝（open(path,"w")/open(path,"a")/open(path,"w+")）', () => {

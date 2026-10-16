@@ -1337,11 +1337,14 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('禁止探测、猜测或改写');
     expect(d).not.toContain('来自规格卡/用户声明'); // 旧措辞已废弃（优先级不再含糊）
   });
-  it('P1: PHASE_INSTRUCTIONS.d 含 TDD/vitest 硬要求', () => {
+  it('P1: PHASE_INSTRUCTIONS.d 含语言无关 TDD 硬要求（runner/command/source，不绑定框架）', () => {
     const d = PHASE_INSTRUCTIONS['d']!;
     expect(d).toContain('TDD');
-    expect(d).toContain('vitest');
     expect(d).toContain('tdd');
+    expect(d).toContain('runner');
+    expect(d).toContain('command');
+    expect(d).toContain('source');
+    expect(d).not.toContain('固定用 vitest'); // 旧框架硬绑定已废除
   });
   it('D records only pre-existing failures outside scoped tests and does not exempt scoped failures', () => {
     const d = PHASE_INSTRUCTIONS.d!;
@@ -1367,7 +1370,8 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
   });
   it('DT validates scoped tests; full-suite failures are recorded but cannot reject scoped success', () => {
     const dt = PHASE_INSTRUCTIONS.dt!;
-    expect(dt).toContain('npx vitest run <tdd.test_files>');
+    expect(dt).toContain('tdd.runner');
+    expect(dt).toContain('tdd.command');
     expect(dt).toContain('全量');
     expect(dt).toContain('留痕');
     expect(dt).toContain('不阻断');
@@ -1376,7 +1380,7 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     const dt = PHASE_INSTRUCTIONS.dt!;
     expect(dt).toContain('metadata.branch');
     expect(dt).toContain('metadata.worktree_dir');
-    expect(dt).toContain('npx vitest run <tdd.test_files>');
+    expect(dt).toContain('tdd.runner');
     expect(dt).toContain('ocr_review');
     expect(dt).toContain('review-tool-unavailable');
     expect(dt).toContain('仅 target_branch 已解析时按配置引擎调用 ocr_review');

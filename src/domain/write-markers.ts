@@ -15,3 +15,9 @@ export const BASH_WRITE_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|in
  *  及其 Sync 变体）；Python 侧：open() 写模式精确版（'w'/'a'/'w+'/'a+' 及 wb/ab 等变体，
  *  读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
 export const CODE_WRITE_RE = /(?:\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink|rmSync|rm|mkdirSync|mkdir|cpSync|renameSync)\b|\bwriteFile\(|\bfs\s*\.\s*(?:write|append|createWrite)|\bopen\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+
+/** 非 JS 语言工具链的构建/测试动词（mvn/gradle/go/pip/poetry/cargo/dotnet/xcodebuild/flutter）。
+ *  **仅服务链审计**（dispatcher/chain-auditor 的越权写识别）：这些动词会写产物（target/、build/、
+ *  依赖缓存、模拟器产物），属审计意义上的写能力。**不得**并入 buildReadOnlyWriteGuard 的拦截路径
+ *  ——否则 DT/W/PT 在 Go/Flutter 项目里连 `go test` 取证都会被拒（只读护栏只拦真实文件写与 git mutation）。 */
+export const AUDIT_TOOLCHAIN_RE = /(?:\bmvn\b|\bgradlew?\b|\bgo\s+(?:build|test|mod)\b|\bpip3?\b|\bpoetry\b|\bcargo\b|\bdotnet\b|\bxcodebuild\b|\bflutter\b)/i;

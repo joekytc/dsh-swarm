@@ -6,7 +6,7 @@ import type { AuditEvidence, Task } from '../domain/types.js';
 import { eventType, isRunCodeDispatchEvent, toolArgs, toolName } from './session-events.js';
 import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
-import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 
 /**
  * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
@@ -22,8 +22,8 @@ import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/writ
  *    b. 行为判定：run_code 按实际派发子调用（新旧宿主双名 tool/code-dispatch[-start] /
  *       tool/ptc-dispatch[-start]，经 rootCallId 关联外层调用）判定是否真的发生写，而非把
  *       run_code 一律视为写；
- *    c. 只读排除：bash 命令 / 兜底 code 字符串仅当含写操作标记（BASH_WRITE_RE）且
- *       含 workspacesRoot 路径时才计为写证据；纯只读排查（ls/cat/glob/read/grep）不产生证据。
+ *    c. 只读排除：bash 命令 / 兜底 code 字符串仅当含写操作标记（BASH_WRITE_RE ∪ 语言工具链标记
+ *       AUDIT_TOOLCHAIN_RE）且含 workspacesRoot 路径时才计为写证据；纯只读排查（ls/cat/glob/read/grep）不产生证据。
  * 2. 产物归属核对（fallback，机械可测）：枚举 workspaces/<chainId>/ 下条目；
  *    角色 agent 只写各自任务工作区（workspaces/<chainId>/<taskId>/），
  *    链工作区根下非任务 id 的条目 = 无主产物（疑似主 agent 越权写）→ 证据。
@@ -77,9 +77,10 @@ function dataField(e: unknown, key: string): unknown {
 }
 
 /** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；定义见 src/domain/write-markers.ts，
- *  覆盖 bash 写动词与 JS/Python 文件写 API）。 */
+ *  覆盖 bash 写动词与 JS/Python 文件写 API）。审计侧额外并入语言工具链标记（mvn/go/pip/flutter…）：
+ *  这些动词只在链审计里算写能力，不进只读护栏（否则 DT 在 Go/Flutter 项目无法跑测试取证）。 */
 function hasWriteMarker(text: string): boolean {
-  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text);
+  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text) || AUDIT_TOOLCHAIN_RE.test(text);
 }
 
 /** 判定单个工具调用是否构成写证据（行为判定 + 只读排除）。

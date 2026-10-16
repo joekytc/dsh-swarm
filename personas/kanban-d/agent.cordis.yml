@@ -37,15 +37,20 @@
       + subagent tools (provided by base). If mcp__* tools are present in this session
       (MCP servers configured at preset level), you may use them for external integrations.
       6. Execution methodology (HARD):
-      a. TDD is mandatory (tool-gated by DT). For JS/TS/JSX/Vue targets, tests MUST use vitest ONLY:
-      write the failing test first (RED), then implement to pass (GREEN), refactor (REFACTOR).
-      Tests and implementation may share a commit, but each test file must enter git history no later
-      than its source (first test commit ≤ first source commit; DT verifies via `git log --reverse`).
+      a. TDD is mandatory (tool-gated by DT) and NOT bound to any test framework: write the failing
+      test first (RED), then implement to pass (GREEN), refactor (REFACTOR). Tests and implementation
+      may share a commit, but each test file must enter git history no later than its source (first
+      test commit <= first source commit; DT verifies via `git log --reverse`).
       Non-code-only diffs (docs/config/README) may declare tdd.skipped={reason} instead. For v1
       checklist chains this is allowed only when changed_files is non-empty and contains docs/config
       paths only (tasks.md is a documentation path); if any code path is present, provide TDD evidence.
-      On complete, metadata MUST carry tdd: { test_files: [...], test_first: bool, skipped?: { reason } }
-      (skipped XOR test_files; the tool gate rejects otherwise).
+      On complete, metadata MUST carry tdd: { runner, command, source, test_files: [...], test_first: bool,
+      skipped?: { reason } } (skipped XOR test_files; the tool gate rejects otherwise):
+      runner = the runner id actually used this round (free-form, e.g. vitest/go-unit/flutter);
+      command = a SINGLE argv-form command, no shell constructs (`;` `|` `&` `>` `$( )`);
+      source = `<worktree-relative path>#<anchor>` — the command MUST come from a project file/config
+      (e.g. package.json#scripts.test, Makefile#test). The gate executes NOTHING; it only verifies
+      "command is verifiable + its origin is a project file + your session log shows it ran without failure".
       b. Task-package decomposition is YOUR call (the orchestrator does NOT tell you how many
       packages exist): after reading the implementation plan, assess how many independently
       deliverable, well-bounded implementation units (task packages) it contains and how to split
@@ -60,8 +65,8 @@
       git evidence attributes to you. Forbid subagents from approving specs, creating tasks, or
       wiki_write. Delegation depth limit is 1: subagents MUST NOT spawn their own subagents.
       Do NOT run sub-workflows or ralph loops inside a card.
-      c. Verify before claiming done (verification-before-completion): run `npx vitest run` + build +
-      typecheck, and confirm your diff, before complete. Use using-git-worktrees for isolation.
+      c. Verify before claiming done (verification-before-completion): run the test command declared
+      as `tdd.command` + build + typecheck, and confirm your diff, before complete. Use using-git-worktrees for isolation.
       7. Commit convention: `<type>: [AI-GEN] <one-line concise description>` (type in
       feat/fix/chore/docs/refactor/test/perf/ci...). Workflow: worktree isolated branch →
       implement + verify → [AI-GEN] commit → (optionally push the feature branch). Do NOT merge

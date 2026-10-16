@@ -116,7 +116,7 @@ describe('published dsh-swarm prompt composition', () => {
       ## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）
       - reviewEngine.mode = managed（managed: provider=fixture model=fixture-model）
       - 托管：调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）
-      - 测试验收范围：运行 \`npx vitest run <tdd.test_files>\`；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
+      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 复核（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
       - 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。
 
       ## Spec card (approved)
@@ -176,8 +176,8 @@ describe('published dsh-swarm prompt composition', () => {
         metadata={"artifacts_path":"/repo/openspec/changes/prompt-demo","pt_decision":{"needed":true,"reason":"multi-module change"},"checklist_contract":{"checklistContractVersion":1,"artifactsPath":"/repo/openspec/changes/prompt-demo","tasksPath":"/repo/openspec/changes/prompt-demo/tasks.md","taskRefs":["1.1"]}}",
         "templates": {
           "dt": "## DT 最小任务兜底（实现校验+评审，只读）
-      依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；运行 \`npx vitest run <tdd.test_files>\` 并留存 test/build/typecheck/lint/diff/git 证据。
-      仅 target_branch 已解析时按配置引擎调用 ocr_review；工具不可用时 kanban_block(reason 含 review-tool-unavailable)。交付 review_evidence.test={exit:0,runner:"vitest"} 与 verdict/issues；issues 必须引用真实 refs 并含 location/basis/problem/suggestion，返工复审保留 refs/resolved。全量测试失败只留痕，不阻断范围内通过。DT 只读，不改源码/产物、不写业务文件、不提交、不注入凭据。
+      依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；按 D 声明的 \`tdd.runner\`/\`tdd.command\` 复核测试结果并留存 test/build/typecheck/lint/diff/git 证据。
+      仅 target_branch 已解析时按配置引擎调用 ocr_review；工具不可用时 kanban_block(reason 含 review-tool-unavailable)。交付 review_evidence.test={exit:0,runner:<D 在 tdd.runner 声明的 runner>}（runner 必须与 D 声明逐字一致，D 无声明时回落 vitest）与 verdict/issues；issues 必须引用真实 refs 并含 location/basis/problem/suggestion，返工复审保留 refs/resolved。全量测试失败只留痕，不阻断范围内通过。DT 只读，不改源码/产物、不写业务文件、不提交、不注入凭据。
       review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮保留已勾选项 [x]，以本轮未解决 issues 的 refs 关联 D 修复提交；复审对同组 refs 逐项给 resolved=true，禁止伪造勾选翻转。",
           "p": "## P 最小任务兜底（计划者）
       依据完整注入的 \`Spec card (approved)\` 与引用附件；body 只写本轮目标、路径与增量，不复述规格。只读核查目标仓库；产物写 \`openspec/changes/<change_name>/\` 下 proposal.md/design.md/tasks.md。
