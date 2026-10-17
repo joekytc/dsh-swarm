@@ -132,9 +132,9 @@ describe('full chain e2e (R20 semantics)', () => {
       expect(state0.chains.get(chainId)!.checklistContractVersion).toBe(1);
       const approvedSpec = state0.specCards.get(state0.chains.get(chainId)!.specCardId!)!;
       expect(approvedSpec.status).toBe('approved');
-      expect(approvedSpec.attachments).toEqual(expect.arrayContaining([
+      expect(approvedSpec.attachments.filter((attachment) => attachment.kind === 'file-prefetch')).toEqual([
         expect.objectContaining({ kind: 'file-prefetch', ref: repo }),
-      ]));
+      ]);
 
       const contract: OpenSpecChecklistContractV1 = {
         checklistContractVersion: 1,
@@ -150,6 +150,7 @@ describe('full chain e2e (R20 semantics)', () => {
       await svc.claimTask(w2.id, 'system');
       await svc.completeTask(w2.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: "projects/repo/ch_1/t_w2.md" }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
       const d = await svc.createTask({ chainId, title: 'd', assignee: 'd', mode: 'execute', parents: [w2.id], body: `TARGET_REPO=${repo}` }, 'v');
+      expect(d.body).toBe(`TARGET_REPO=${repo}`);
       await svc.claimTask(d.id, 'system');
 
       const dHandoff = (commitHash: string): Handoff => ({

@@ -284,7 +284,7 @@ Task 6 commit ID 在最终交付报告中给出。两份外层计划文档只在
 - **发现**：独立整分支审查指出 `classifyRunVerdict` 只在 `exitCode === null` 时检查 signal；`exitCode=0 + signal=SIGTERM + 干净输出` 会被判 pass，与计划和时序图的“任何非空 signal 都失败”规则冲突。
 - **修复**：保留超时最高优先级；随后任何非空 signal 立即判 fail；只有无 signal 且退出码为 null 才判 env；之后处理非零退出码，最后由 exit 0 输出标记补充判定。新增 exit 0 + SIGTERM 回归测试。已有 timeout + signal 用例继续断言 env。
 - **改动范围**：`src/domain/run-verdict.ts`、`tests/domain/run-verdict.test.ts`、生成的 `lib/domain/run-verdict.js`、本清单。构建额外触及的 `lib/domain/run-verdict.d.ts` 已恢复；无其余生成文件改动。
-- **独立复审状态**：本次会话没有可用的 `multi_agent_v1`，所以没有声称 Task 7 获得独立子代理复审；验证为控制器实际运行结果。
+- **独立复审状态**：Task 7 由子代理 Zeno（`01a14b14-be66-79e0-9d94-9a80267b96d5`）实施并自验；未另派 Task 7 专项 reviewer。全分支独立复审仍待控制器派发；本清单不把实现者自验称为独立复审。
 
 | 阶段 | 命令 | 原始结果 / 退出码 |
 |---|---|---|
@@ -353,3 +353,54 @@ exit_code=0
 ```
 
 未运行全量测试（由控制器负责）；本次没有 DSH profile / live ShellExecutor 运行态验收。Task 7 实现提交：`62b54f08ea9cfb48bcd8f83296b24d1073684da7`（`fix(gates): fail on any non-empty signal`）。
+
+## Task 8 — replay、提示语与 D 授权 fixture 对齐
+
+- Replay 现在只在无 signal、exitCode 非 null 且与声明相等时返回 `matches`。非空 signal 即使伴随 `exitCode=0` 也返回 `differs`；无 signal 时相等的非零退出码仍可 `matches`，因为这是证据对比，不是 gate pass/fail。注释已明确 `command not found` 的非零结果不是环境类。
+- D/DT 提示和中英文 README 统一为：超时优先归环境类；否则任何非空 signal 都失败，不论 exitCode；仅 null exit 且无 signal 属环境类；ShellExecutor 基础设施缺失/拒绝仍属环境类；command-not-found 非零退出属于真实失败结果。只有 system `task/gate-passed` 证明系统执行了 D 声明命令并接受结果；skipped/无事件为 unverified，failed 不单独证明执行。DT 仍只读，不重跑任意 D 命令。
+- README 不再承诺声明命令无条件运行；目标仓库唯一授权来自同链已批准 SpecCard 的唯一 `file-prefetch` 附件，D 正文必须含规范化后匹配的唯一绝对 `TARGET_REPO` 标记。
+- full-chain 与 clean-fs D fixture 明确断言 SpecCard 已批准、恰有一个匹配仓库附件，且 D task body 保留匹配标记。
+
+### Task 8 RED / GREEN 与验证
+
+```text
+$ rtk npm test -- tests/services/evidence-replay.test.ts -t 'signal termination never matches'
+Tests  1 failed | 23 skipped (24)
+AssertionError: expected 'matches' to be 'differs'
+exit_code=1
+```
+
+```text
+$ rtk npm test -- tests/services/evidence-replay.test.ts
+Tests  24 passed (24)
+exit_code=0
+```
+
+```text
+$ rtk env DSH_HOME=/private/tmp/dsh-swarm-task8-focused npm test -- tests/services/evidence-replay.test.ts tests/dispatcher/v-orchestrator.test.ts tests/dispatcher/task-context.test.ts tests/e2e/full-chain.test.ts tests/roles/clean-fs-tools.test.ts
+Test Files  5 passed (5)
+Tests  118 passed (118)
+exit_code=0
+```
+
+```text
+$ rtk npm run typecheck
+> tsc -p tsconfig.json --noEmit
+exit_code=0
+```
+
+```text
+$ rtk npm run build
+> tsc -p tsconfig.build.json && npm run build:client
+> node scripts/build-client.mjs
+build:client -> lib/client.js (160703 bytes)
+exit_code=0
+```
+
+```text
+$ rtk git diff --check
+(no output)
+exit_code=0
+```
+
+未运行全量测试。控制器提供的全量日志记录 1757 项中 12 项失败，仅作为既有基线参考。未执行 DSH profile / live ShellExecutor 验收。当前环境没有可用的子代理派发工具，因此 Task 8 没有独立子代理复审；控制器已按白名单逐项复核 diff 与产物，不能把该复核称作独立审查。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。

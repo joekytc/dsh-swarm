@@ -322,7 +322,9 @@ D 只有带 `tdd` 才能完成——`test_files`（含 `test_first`）或 `skipp
 只要声明了 `tdd.test_files`，`test.runner` 就必须与 D 卡的 `tdd.runner` 一致；
 旧 D handoff 未声明 runner 时，DT 才使用兼容回退 `vitest`；在 `pass` 裁决下还须 `test_first === true`
 （见 `review-evidence.ts`）。这让"测试确实跑过、且先写测试"成为机器校验的属性，
-而非一句声明——闸也不再只信声明：它会**真跑**声明的命令（见下）。
+而非一句声明。只有开关启用且全部前置门通过时，闸才会执行声明命令；只有 system
+`task/gate-passed` 事件证明闸已执行 D 声明命令并接受结果。`task/gate-skipped` 或无事件
+为 unverified；`task/gate-failed` 可能表示执行前置门拒绝，也可能表示命令失败。
 
 交接 schema 为兼容旧卡仍将 `runner` 设为可选。新 D 指令要求代码变更声明
 `runner`，但旧 handoff 即使缺少它，只要 `command` 与 `source` 有效，闸仍可执行；
@@ -330,17 +332,19 @@ DT 仅在 D 卡没有 runner 声明时回落到 `vitest`。
 
 #### 闸门：真实执行 + 声明互证
 
-`d:execute` 卡声明 `tdd.command` + `tdd.source` 后，闸会经宿主 `ShellExecutor` 在卡片的
-worktree 里**真执行**该命令；超时与输出上限由宿主管理，执行策略仍是
+只有 `gates.enabled=true` 且全部前置门通过后，`d:execute` 卡的 `tdd.command` +
+`tdd.source` 才会经宿主 `ShellExecutor` 在卡片 worktree 里**执行**；超时与输出上限由宿主管理，执行策略仍是
 `danger-full-access`。闸会比较 worktree 与声明目标仓库的 Git common-dir，并只用验证后的规范路径；
 这只绑定目标仓库，`workspaceRoot` 不是访问边界，命令仍可访问宿主文件与进程。执行前另有三道前置门——
 命令必须可 argv 化（不得含 shell 构造）、`test_files` 必须是 worktree 内的合法相对路径、
 `tdd.source`（命令出处 `<路径>#<锚>`）必须能在该文件中证实：命中完整命令串，或
 `bin + 首个非选项参数`，或 `bin` 与锚的结构段在该文件中同现。此外还会核对 worktree 分支。
-裁决按结构性执行事实：超时优先归环境类；无退出码时，有信号则**打回**，无信号则归环境类；
-任何非零退出码都**打回**，包括 126/127 和 `command not found`；退出码为 0 时，输出命中严格
-失败标记则**打回**，否则通过。`ShellExecutor` 缺失或调用被拒也归环境类；输出文本不能把非零
-退出码改判为环境类。
+目标授权仅取自同链已批准 SpecCard 的唯一 `file-prefetch` 附件；D 卡必须含唯一绝对路径
+`TARGET_REPO` 标记，并与该附件规范化后相同。缺失、歧义、不可解析或不匹配均 fail-closed。
+裁决按结构性执行事实：超时优先归环境类；超时以外任何非空 signal 都**打回**，不论退出码；
+仅无退出码且无 signal 才归环境类。任何非零退出码都**打回**，包括 126/127 和
+`command not found`；退出码为 0 时，输出命中严格失败标记则**打回**，否则通过。
+`ShellExecutor` 缺失或调用被拒也归环境类；输出文本不能把非零退出码改判为环境类。
 
 只有 `gates.enabled=true`（默认值）时才运行闸。设为 `false` 会静默关闭闸且不发事件；
 另两类静默跳过为交接缺 `worktree_dir`、非 `d:execute` 卡。

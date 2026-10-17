@@ -312,8 +312,10 @@ D completes only with `tdd` — `test_files` (with `test_first`) or `skipped.rea
 D handoff has no runner, DT must use the compatibility fallback `vitest`,
 and on a `pass` verdict `test_first === true` must hold (`review-evidence.ts`). This
 makes "tests actually ran, and were written first" a machine-checked property rather
-than a claim — and the gate does not take the claim on faith: it **really runs** the
-declared command (see below).
+than a claim. The gate executes the declared command only when enabled and all
+preconditions pass; only a system `task/gate-passed` event proves it ran the D-declared
+command and accepted its result. `task/gate-skipped` or no event is unverified, while
+`task/gate-failed` may describe a preflight rejection or a command failure.
 
 The handoff schema keeps `runner` optional for old cards. New D instructions require
 it for code changes, but the gate can still execute a valid `command` + `source` when
@@ -322,9 +324,10 @@ when the D card has no runner declaration.
 
 #### Gate: real execution & declaration cross-check
 
-A `d:execute` card declaring `tdd.command` + `tdd.source` is checked by **executing
-the command** in the card's worktree through the host `ShellExecutor`; timeout and
-output caps are host-managed, while the execution policy remains `danger-full-access`.
+When the gate is enabled and all preconditions pass, a `d:execute` card declaring
+`tdd.command` + `tdd.source` is checked by **executing the command** in the card's
+worktree through the host `ShellExecutor`; timeout and output caps are host-managed,
+while the execution policy remains `danger-full-access`.
 The gate compares Git common-dir identity with the declared target repository and
 uses the validated canonical worktree path. This binds which repository is targeted,
 but `workspaceRoot` is not a containment boundary: the command can still access host
@@ -333,12 +336,16 @@ argv-parsable (no shell constructs), `test_files` must be valid in-worktree rela
 paths, and `tdd.source` (the command's provenance, `<path>#<anchor>`) must be
 provable in that file: either the full command string, or `bin + first non-option
 argument`, or the `bin` together with the anchor's structural segments. The worktree
-branch is cross-checked too. The verdict uses structural execution facts: timeout
-takes priority and is environment-class; with no exit code, a signal is **bounce**
-and no signal is environment-class; every nonzero exit is **bounce**, including
-126/127 and `command not found`; on exit 0, a strict failure mark is **bounce** and
-otherwise the result passes. A missing or rejected `ShellExecutor` call is
-environment-class. Output text cannot reclassify a nonzero exit.
+branch is cross-checked too. Target authorization comes only from the sole
+`file-prefetch` attachment on the chain's approved SpecCard. The D body must contain
+exactly one absolute `TARGET_REPO` marker that resolves to the same path; a missing,
+ambiguous, unresolved, or mismatched source fails closed. The verdict uses structural
+execution facts: timeout takes priority and is environment-class; otherwise any
+non-empty signal is **bounce**, regardless of exit code; only a null exit code with no
+signal is environment-class. Every nonzero exit is **bounce**, including 126/127 and
+`command not found`; on exit 0, a strict failure mark is **bounce** and otherwise the
+result passes. A missing or rejected `ShellExecutor` call is environment-class.
+Output text cannot reclassify a nonzero exit.
 
 Three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
 without `worktree_dir`, and non-`d:execute` cards. The gate runs only when

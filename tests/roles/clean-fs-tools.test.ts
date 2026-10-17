@@ -183,8 +183,14 @@ describe('agent-runner 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/
       if (assignee === 'd') {
         await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: workspaceDir }, 'v');
         await svc.approveSpecCard(card.id, 'human');
+        const approved = (await svc.snapshot()).specCards.get(card.id)!;
+        expect(approved.status).toBe('approved');
+        expect(approved.attachments.filter((attachment) => attachment.kind === 'file-prefetch')).toEqual([
+          expect.objectContaining({ kind: 'file-prefetch', ref: workspaceDir }),
+        ]);
       }
       const t = await svc.createTask({ chainId: chain.id, title: 't', assignee, mode: mode as never, ...(assignee === 'd' ? { body: `TARGET_REPO=${workspaceDir}` } : {}) }, 'v');
+      if (assignee === 'd') expect(t.body).toBe(`TARGET_REPO=${workspaceDir}`);
       let capturedSetup: unknown = null;
       const agents = {
         create: async (o: { setup?: unknown }) => {

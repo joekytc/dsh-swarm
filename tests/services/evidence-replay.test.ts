@@ -131,6 +131,12 @@ describe('checkIssueEvidence 三级递进', () => {
     expect(r[0]!.detail).toContain('replay confirmed exit 0');
     expect(calls).toEqual([{ command: 'npx --no-install vitest run x', workdir: '/wt/feature', timeoutMs: 1234 }]);
   });
+  it('signal termination never matches a claimed exit even when the exit codes agree', async () => {
+    const { exec, calls } = fakeExec({ exitCode: 0, signal: 'SIGTERM' });
+    const r = await checkIssueEvidence({ issues: issues(claimed(0)), ...cfg, worktreeDir: '/wt', readFile: async () => '[exit code: 1]\nFAIL', exec });
+    expect(r[0]!.state).toBe('differs');
+    expect(calls).toHaveLength(1);
+  });
   it('L3 重放 exit 不一致 → differs（假证据实锤，不阻塞仅留痕）', async () => {
     const { exec, calls } = fakeExec({ exitCode: 2, output: 'x' });
     const r = await checkIssueEvidence({ issues: issues(claimed(0)), ...cfg, worktreeDir: '/wt', readFile: async () => '[exit code: 1]\nFAIL', exec });

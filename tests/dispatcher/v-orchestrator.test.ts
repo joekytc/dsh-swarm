@@ -1356,7 +1356,9 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('单条');
     expect(d).toContain('超时优先归环境类');
     expect(d).toContain('ShellExecutor 缺失或调用被拒');
-    expect(d).toContain('任何非零退出码，都打回');
+    expect(d).toContain('任何非空 signal 都打回，不论退出码');
+    expect(d).toContain('仅无退出码且无 signal 才归环境类');
+    expect(d).toContain('任何非零退出码（包括 126/127、command not found）都打回');
     expect(d).toContain('不会额外跑 build'); // E8：只跑声明的测试命令
     expect(d).toContain('逐字一致'); // runner 须与 DT review_evidence.test.runner 一致
   });
@@ -1397,6 +1399,9 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(dt).toContain('不得从 D complete/handoff 推断命令已运行');
     expect(dt).toContain('task/gate-skipped');
     expect(dt).toContain('task/gate-failed');
+    expect(dt).toContain('只有 task/gate-passed 证明闸已执行 D 声明命令并接受结果');
+    expect(dt).toContain('task/gate-skipped 或无事件为 unverified');
+    expect(dt).toContain('任何非空 signal 都打回，不论退出码');
     expect(dt).toContain('独立判断验证范围与证据充分性');
     expect(dt).toContain('gate result/detail');
   });

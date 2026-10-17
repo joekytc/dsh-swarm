@@ -23,5 +23,5 @@ export interface RunVerdict {
 export declare const RUN_FAIL_MARK_RE: RegExp;
 /** Diagnostic text matcher retained for consumers; never used to classify infrastructure. */
 export declare const RUN_ENV_MARK_RE: RegExp;
-/** 判据（顺序即优先级，见文件头）：超时 → 无退出码（信号/执行器无结果）→ 退出码非 0 → 退出码 0 的输出标记。 */
+/** 判据（顺序即优先级，见文件头）：超时 → 任意 signal → 无退出码且无 signal → 退出码非 0 → 退出码 0 的输出标记。 */
 export declare function classifyRunVerdict(facts: RunFacts): RunVerdict;
