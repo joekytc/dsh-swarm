@@ -308,29 +308,50 @@ orchestrator never builds a downstream card on a blocked parent:
 
 D completes only with `tdd` — `test_files` (with `test_first`) or `skipped.reason`
 (XOR, `delivery-evidence.ts`). DT's `review_evidence` must carry `tdd`; whenever
-`tdd.test_files` are declared `test.runner` must equal the runner D declared in
-`tdd.runner` (language-agnostic — when D declares none it falls back to `vitest`),
+`tdd.test_files` are declared, `test.runner` must match D's `tdd.runner`; if a legacy
+D handoff has no runner, DT must use the compatibility fallback `vitest`,
 and on a `pass` verdict `test_first === true` must hold (`review-evidence.ts`). This
 makes "tests actually ran, and were written first" a machine-checked property rather
 than a claim — and the gate does not take the claim on faith: it **really runs** the
 declared command (see below).
 
+The handoff schema keeps `runner` optional for old cards. New D instructions require
+it for code changes, but the gate can still execute a valid `command` + `source` when
+an older declaration omits it. DT uses `vitest` only as its compatibility fallback
+when the D card has no runner declaration.
+
 #### Gate: real execution & declaration cross-check
 
 A `d:execute` card declaring `tdd.command` + `tdd.source` is checked by **executing
-the command** in the card's worktree through the host `ShellExecutor` (sandbox,
-timeout and output caps are the host's), after three pre-gates — the command must be
+the command** in the card's worktree through the host `ShellExecutor`; timeout and
+output caps are host-managed, while the execution policy remains `danger-full-access`.
+The gate compares Git common-dir identity with the declared target repository and
+uses the validated canonical worktree path. This binds which repository is targeted,
+but `workspaceRoot` is not a containment boundary: the command can still access host
+files and processes. Three pre-gates run first — the command must be
 argv-parsable (no shell constructs), `test_files` must be valid in-worktree relative
 paths, and `tdd.source` (the command's provenance, `<path>#<anchor>`) must be
 provable in that file: either the full command string, or `bin + first non-option
 argument`, or the `bin` together with the anchor's structural segments. The worktree
-branch is cross-checked too. The verdict comes from the execution facts: `exitCode
-!== 0` (except 126/127 or a shell "command not found" diagnostic → environment class)
-or a strict failure mark in the output on `exitCode === 0` → **bounce**; timeout, a
-command that never started, or an unavailable executor → **environment class**.
+branch is cross-checked too. The verdict uses structural execution facts: timeout
+takes priority and is environment-class; with no exit code, a signal is **bounce**
+and no signal is environment-class; every nonzero exit is **bounce**, including
+126/127 and `command not found`; on exit 0, a strict failure mark is **bounce** and
+otherwise the result passes. A missing or rejected `ShellExecutor` call is
+environment-class. Output text cannot reclassify a nonzero exit.
 
 Three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
-without `worktree_dir`, and non-`d:execute` cards.
+without `worktree_dir`, and non-`d:execute` cards. The gate runs only when
+`gates.enabled=true` (default); setting it to `false` silently disables the gate and
+emits no event.
+
+The before/after worktree delta uses `git status --porcelain --untracked-files=no`:
+only tracked-file changes enter gate evidence; untracked files are ignored.
+
+Completion is single-flight per task: a concurrent second completion for the same
+task is rejected before it can run a duplicate gate. Different task IDs can complete
+concurrently. Within one DT evidence-replay invocation, identical worktree/command
+pairs share one execution; this deduplication does not cross invocations.
 
 - **`task/gate-skipped` event** — a declared `tdd.skipped` is allowed when the diff is pure docs/config, or when the diff cannot be computed (conservative alarm-skip); a diff carrying tests or code **bounces**. The **environment class** is skipped as well and is **not charged against D**: it does not consume the bounce budget, and its reason carries the per-task cumulative count (`环境类放行（本任务累计第 N 次）`) so a gate that keeps skipping stays visible. Legacy cards without `command`/`source` skip with an audit trail too.
 - **Declaration ↔ reality cross-check** — an empty `test_files`, an invalid path, a non-argv command, an unprovable `source`, or a branch mismatch all **bounce** instead of silently skipping. (Declaring `test_files` with no test-file change in the diff no longer bounces — the gate executes the command instead.)
@@ -539,7 +560,7 @@ flowchart TB
 
     subgraph Services ["services/"]
         PROVIDER["kanban-provider (gate + evidence wiring)"]
-        GATERUN["gate-runner / gate-evidence / evidence-replay"]
+        GATERUN["shell-runner / gate-evidence / evidence-replay"]
         OCRCLI["ocr-cli"]
         IMD["im-delivery"]
         CFG["config-provider"]
@@ -581,8 +602,8 @@ flowchart TB
   the role tool faces, main-session tools (`kanban_route` + read-only subset), and
   the `/kanban/*` HTTP/SSE bridge.
 - **Services** (`src/services/`) — provider wiring (`kanban-provider` installs the gate
-  and evidence-check hooks), the gate runner / evidence replay, `ocr-cli`, IM delivery
-  and the config provider; the scheduler itself (`src/dispatcher/dispatcher.ts`)
+  and evidence-check hooks), `shell-runner`, `gate-evidence`, `evidence-replay`,
+  `ocr-cli`, IM delivery and the config provider; the scheduler itself (`src/dispatcher/dispatcher.ts`)
   belongs to the Dispatcher layer.
 - **Dispatcher** (`src/dispatcher/`) — event wake, phase orchestration, one-shot
   agent runner (persona preset mounting, model candidate chain, ToolGuard
@@ -598,7 +619,7 @@ Quality gates (see `AGENTS.md`):
 
 ```bash
 npm run typecheck   # tsc -p tsconfig.json --noEmit  (0 errors)
-npm test            # vitest run  (all green)
+npm test            # run the Vitest suite
 npm run build       # tsc -p tsconfig.build.json + build:client (lib/client.js)
 ```
 

@@ -90,6 +90,15 @@ describe('published dsh-swarm prompt composition', () => {
       },
       completedAt: 1,
     });
+    state.events.push({
+      seq: Math.max(0, ...state.events.map(event => event.seq)) + 1,
+      chainId: chain.id,
+      taskId: d.id,
+      kind: 'task/gate-skipped',
+      payload: { reason: 'gates disabled; no gate command ran' },
+      author: 'system',
+      at: 2,
+    });
     const configProvider = { mode: 'remote', getEffective: () => ({ reviewEngine: { mode: 'managed', managed: { provider: 'fixture', model: 'fixture-model' } } }) } as never;
     const stable = (text: string): string => [
       [chain.id, '<chain>'], [specCard.id, '<spec>'], [p.id, '<p-task>'], [pt.id, '<pt-task>'], [d.id, '<d-task>'], [dt.id, '<dt-task>'],
@@ -100,6 +109,19 @@ describe('published dsh-swarm prompt composition', () => {
       pt: stable(buildContext(configProvider, pt, state, false)),
       dt: stable(buildContext(configProvider, dt, state, false)),
     };
+    const dPrompt = buildContext(configProvider, d, state, false);
+    const dReworkPrompt = buildContext(configProvider, { ...d, reworkOfTaskId: 'source-d-task' }, state, false);
+    expect(PHASE_INSTRUCTIONS.d).toContain('只有 gates.enabled=true');
+    expect(PHASE_INSTRUCTIONS.d).toContain('不能声称命令已运行');
+    for (const prompt of [dPrompt, dReworkPrompt]) {
+      expect(prompt).toContain('gates.enabled=true');
+      expect(prompt).toContain('complete 本身不证明命令运行');
+    }
+    expect(messages.templates.dt).toContain('D-gate execution 标记为 unverified');
+    expect(messages.templates.dt).toContain('报告证据缺口');
+    expect(messages.templates.dt).toContain('不得重跑任意 D 命令或绕过 DT 只读 guard');
+    expect(messages.dt).not.toContain('task/gate-skipped');
+    expect(messages.dt).not.toContain('no gate command ran');
     expect(messages).toMatchInlineSnapshot(`
       {
         "dt": "# Task <dt-task>: Implementation review
@@ -116,7 +138,7 @@ describe('published dsh-swarm prompt composition', () => {
       ## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）
       - reviewEngine.mode = managed（managed: provider=fixture model=fixture-model）
       - 托管：调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）
-      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 复核（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
+      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。若上下文没有提供 D 闸结果与明细，将 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 guard。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，如实说明缺证。若有闸结果明细，核对其与实际命令、退出结果和 worktree 的对应关系；skipped 不证明命令运行或通过，failed 可能是执行前打回或运行失败。无论是否有闸明细，仍须独立判断验证范围和证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
       - 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。
 
       ## Spec card (approved)
@@ -176,7 +198,7 @@ describe('published dsh-swarm prompt composition', () => {
         metadata={"artifacts_path":"/repo/openspec/changes/prompt-demo","pt_decision":{"needed":true,"reason":"multi-module change"},"checklist_contract":{"checklistContractVersion":1,"artifactsPath":"/repo/openspec/changes/prompt-demo","tasksPath":"/repo/openspec/changes/prompt-demo/tasks.md","taskRefs":["1.1"]}}",
         "templates": {
           "dt": "## DT 最小任务兜底（实现校验+评审，只读）
-      依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；按 D 声明的 \`tdd.runner\`/\`tdd.command\` 复核测试结果并留存 test/build/typecheck/lint/diff/git 证据。闸已在 D 交卡时于其 worktree 真实执行过 \`tdd.command\`，执行结果留痕在 D 卡 gate detail 里（含退出码与输出尾部）；DT 仍须独立复核验收范围与证据可信度，不得仅凭闸通过就认定测试充分。
+      依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估测试证据并留存 test/build/typecheck/lint/diff/git 证据。D 卡 complete 本身不证明闸已执行。若 DT 上下文没有提供 D 闸结果与明细，必须把 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，也不得重跑任意 D 命令或绕过 DT 只读 guard。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，明确标记缺证。若上下文提供 gate result/detail，核对其是否能证明实际命令、退出结果与 worktree；\`task/gate-skipped\` 不代表命令运行或通过，\`task/gate-failed\` 可能是执行前打回或命令执行失败，不能仅凭事件类型断言运行事实。无论是否有闸结果，仍须独立判断验证范围与证据充分性。
       仅 target_branch 已解析时按配置引擎调用 ocr_review；工具不可用时 kanban_block(reason 含 review-tool-unavailable)。交付 review_evidence.test={exit:0,runner:<D 在 tdd.runner 声明的 runner>}（runner 必须与 D 声明逐字一致，D 无声明时回落 vitest）与 verdict/issues；issues 必须引用真实 refs 并含 location/basis/problem/suggestion，返工复审保留 refs/resolved。全量测试失败只留痕，不阻断范围内通过。DT 只读，不改源码/产物、不写业务文件、不提交、不注入凭据。
       review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮保留已勾选项 [x]，以本轮未解决 issues 的 refs 关联 D 修复提交；复审对同组 refs 逐项给 resolved=true，禁止伪造勾选翻转。",
           "p": "## P 最小任务兜底（计划者）

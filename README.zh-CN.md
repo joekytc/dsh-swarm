@@ -319,25 +319,40 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 
 D 只有带 `tdd` 才能完成——`test_files`（含 `test_first`）或 `skipped.reason`
 （二选一，见 `delivery-evidence.ts`）。DT 的 `review_evidence` 必须携带 `tdd`；
-只要声明了 `tdd.test_files`，`test.runner` 就必须等于 D 卡声明的 `tdd.runner`
-（语言无关——D 未声明时回落 `vitest`），而在 `pass` 裁决下还须 `test_first === true`
+只要声明了 `tdd.test_files`，`test.runner` 就必须与 D 卡的 `tdd.runner` 一致；
+旧 D handoff 未声明 runner 时，DT 才使用兼容回退 `vitest`；在 `pass` 裁决下还须 `test_first === true`
 （见 `review-evidence.ts`）。这让"测试确实跑过、且先写测试"成为机器校验的属性，
 而非一句声明——闸也不再只信声明：它会**真跑**声明的命令（见下）。
+
+交接 schema 为兼容旧卡仍将 `runner` 设为可选。新 D 指令要求代码变更声明
+`runner`，但旧 handoff 即使缺少它，只要 `command` 与 `source` 有效，闸仍可执行；
+DT 仅在 D 卡没有 runner 声明时回落到 `vitest`。
 
 #### 闸门：真实执行 + 声明互证
 
 `d:execute` 卡声明 `tdd.command` + `tdd.source` 后，闸会经宿主 `ShellExecutor` 在卡片的
-worktree 里**真执行**该命令（沙箱/超时/输出上限由宿主负责）；执行前另有三道前置门——
+worktree 里**真执行**该命令；超时与输出上限由宿主管理，执行策略仍是
+`danger-full-access`。闸会比较 worktree 与声明目标仓库的 Git common-dir，并只用验证后的规范路径；
+这只绑定目标仓库，`workspaceRoot` 不是访问边界，命令仍可访问宿主文件与进程。执行前另有三道前置门——
 命令必须可 argv 化（不得含 shell 构造）、`test_files` 必须是 worktree 内的合法相对路径、
 `tdd.source`（命令出处 `<路径>#<锚>`）必须能在该文件中证实：命中完整命令串，或
 `bin + 首个非选项参数`，或 `bin` 与锚的结构段在该文件中同现。此外还会核对 worktree 分支。
-裁决来自执行事实：`exitCode !== 0`（126/127 或 shell 报 `command not found` 例外 → 环境类），
-或 `exitCode === 0` 但输出命中严格失败标记 → **打回**；超时、命令根本没跑起来、执行器不可用
-→ **环境类**。
+裁决按结构性执行事实：超时优先归环境类；无退出码时，有信号则**打回**，无信号则归环境类；
+任何非零退出码都**打回**，包括 126/127 和 `command not found`；退出码为 0 时，输出命中严格
+失败标记则**打回**，否则通过。`ShellExecutor` 缺失或调用被拒也归环境类；输出文本不能把非零
+退出码改判为环境类。
 
-仍有三类静默跳过、不发事件：`gates.enabled=false`、交接缺 `worktree_dir`、非 `d:execute` 卡。
+只有 `gates.enabled=true`（默认值）时才运行闸。设为 `false` 会静默关闭闸且不发事件；
+另两类静默跳过为交接缺 `worktree_dir`、非 `d:execute` 卡。
 
-- **`task/gate-skipped` 事件**——声明 `tdd.skipped` 在 diff 为纯文档/配置时放行，diff 取不到时保守放行（alarm-skip）；diff 带测试或代码则**打回**。**环境类**（超时、命令根本没跑起来、执行器不可用）同样走跳过，且**不算 D 的账**：不消耗打回预算；其 reason 带本任务累计次数（`环境类放行（本任务累计第 N 次）`），让"闸一直在跳过"保持可见。legacy 卡缺 `command`/`source` 也留痕放行。
+执行前后工作区差异使用 `git status --porcelain --untracked-files=no`：只有已跟踪文件变化进入
+闸证据；未跟踪文件忽略。
+
+同一任务完成采用单飞保护：该任务尚在完成时再次提交完成会被拒绝，不会重复执行闸；
+不同 task ID 仍可并发完成。一次 DT 证据重放调用内，相同 worktree/command 只执行一次；
+去重不跨调用。
+
+- **`task/gate-skipped` 事件**——声明 `tdd.skipped` 在 diff 为纯文档/配置时放行，diff 取不到时保守放行（alarm-skip）；diff 带测试或代码则**打回**。**环境类**（超时、无退出码且无信号、ShellExecutor 基础设施调用异常）同样走跳过，且**不算 D 的账**：不消耗打回预算；其 reason 带本任务累计次数（`环境类放行（本任务累计第 N 次）`），让"闸一直在跳过"保持可见。legacy 卡缺 `command`/`source` 也留痕放行。
 - **声明↔实际互证**——`test_files` 为空、路径违规、命令不可 argv 化、source 出处不可证实、分支不一致，一律**打回**而非静默跳过。（声明 `test_files` 但 diff 无测试变更已不再打回——闸改为真执行该命令。）
 - 累计打回 3 次后任务 **blocked 转人工**（`gave_up: gate bounced 3 times`），计数按任务累计。
 - 闸门实测输出原文落盘至 `<storageDir>/gate-logs/<taskId>.log`（路径写入 gate 事件 detail）；落盘失败不影响裁决（detail 记为 `(log write failed)`）。
@@ -512,7 +527,7 @@ flowchart TB
 
     subgraph Services ["services/"]
         PROVIDER["kanban-provider (gate + evidence wiring)"]
-        GATERUN["gate-runner / gate-evidence / evidence-replay"]
+        GATERUN["shell-runner / gate-evidence / evidence-replay"]
         OCRCLI["ocr-cli"]
         IMD["im-delivery"]
         CFG["config-provider"]
@@ -552,7 +567,7 @@ flowchart TB
 - **集成层**（`src/tools/`、`src/routes/`）—— cordis 工具与路由：角色工具面、主会话
   工具（`kanban_route` + 只读子集）、`/kanban/*` HTTP/SSE 桥。
 - **服务层**（`src/services/`）—— provider 装配（`kanban-provider` 安装实测闸与取证核验
-  钩子）、闸门执行与证据重放、`ocr-cli`、IM 投递与配置 provider；调度器本体
+  钩子）、`shell-runner`、`gate-evidence`、`evidence-replay`、`ocr-cli`、IM 投递与配置 provider；调度器本体
   （`src/dispatcher/dispatcher.ts`）归入调度层。
 - **调度层**（`src/dispatcher/`）—— 事件唤醒、相位编排、一次性 agent 运行器（persona
   preset 挂载、模型候选链、ToolGuard 安装）、看门狗、链路审计器、合并闸门。
@@ -566,7 +581,7 @@ flowchart TB
 
 ```bash
 npm run typecheck   # tsc -p tsconfig.json --noEmit  (0 errors)
-npm test            # vitest run（全绿）
+npm test            # 运行 Vitest 测试套件
 npm run build       # tsc -p tsconfig.build.json + build:client (lib/client.js)
 ```
 

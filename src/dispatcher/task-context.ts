@@ -101,8 +101,8 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
 
 function completeKeys(task: Task): string {
   if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
-  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(runner,command,source,test_files,test_first|skipped.reason；闸会在该 worktree 真实执行 command)';
-  if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=<D 声明的 runner>),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason))';
+  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(runner,command,source,test_files,test_first|skipped.reason；闸仅在 gates.enabled=true 且仓库绑定、command/source、test_files、分支等前置门通过后执行；complete 不证明执行)';
+  if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=<D 声明的 runner>),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason),D-gate execution=verified|unverified；缺闸明细时标记unverified并报告证据缺口，不推断或重跑任意D命令)';
   if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
   return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
 }
@@ -142,7 +142,7 @@ function reviewEngineSection(configProvider: ConfigProvider, task: Task, state: 
       : mode === 'managed'
         ? `- 托管：调 ocr_review{sub:'managed', from:'${base.branch}', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）`
         : `- 委托：ocr_review{sub:'preview', from:'${base.branch}', to:<metadata.branch>} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审`,
-    '- 测试验收范围：按 D 声明的 `tdd.runner`/`tdd.command` 复核（`review_evidence.test.runner` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
+    '- 测试验收范围：按 D 声明的 `tdd.runner`/`tdd.command` 评估（`review_evidence.test.runner` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。若上下文没有提供 D 闸结果与明细，将 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 guard。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，如实说明缺证。若有闸结果明细，核对其与实际命令、退出结果和 worktree 的对应关系；skipped 不证明命令运行或通过，failed 可能是执行前打回或运行失败。无论是否有闸明细，仍须独立判断验证范围和证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
     '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
   ].join('\n');
 }
@@ -237,9 +237,9 @@ export function buildContext(
   }
   // D(execute) = 唯一执行者（danger-full-access，无权限提示）——目标仓库内实际写代码 + git 提交推送
   if (task.assignee === 'd' && task.mode === 'execute') {
-    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时闸会在 metadata.worktree_dir 里真实执行你声明的 tdd.command（退出码非 0 或输出明确失败信号即打回，detail 带退出码与输出尾部；命令不存在/超时等环境类失败不计你的账），且只跑该命令、不额外跑 build。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
+    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会以规范路径执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。仓库身份核验不是沙箱，执行策略仍为 danger-full-access，可访问宿主其他文件与进程。超时优先归环境类；ShellExecutor 缺失/调用被拒或无退出码且无信号也归环境类留痕、不计账；无退出码但有信号或任何非零退出码均打回，退出码为 0 但明确失败标记也打回。命令输出文字不能把非零退出码改判环境类。闸只跑该命令、不额外跑 build。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
     else {
-      parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 full-access（可写目标仓库与 git 凭据已注入），不要做只读对齐/校验交差。complete 时闸会在 metadata.worktree_dir 里真实执行你声明的 tdd.command 并据此裁决（只跑该命令、不额外跑 build/打包；命令不存在/超时等环境类失败不计你的账），因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
+      parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 danger-full-access，可访问宿主文件与进程；闸只核验 worktree 与 TARGET_REPO 同属一个 Git 仓库并使用规范路径，这不是沙箱。不要做只读对齐/校验交差。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。超时优先归环境类；ShellExecutor 缺失/调用被拒或无退出码且无信号也归环境类留痕、不计账；否则无退出码但有信号或任何非零退出码均打回，退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令，不额外跑 build/打包。因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
       const subagentDriven = subagentDrivenSection(state, task);
       if (subagentDriven) parts.push(subagentDriven);
     }
