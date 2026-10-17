@@ -46,6 +46,7 @@ export declare class KanbanService {
     private readonly store;
     private readonly getKbUrlBase;
     private emitQueue;
+    private readonly completingTasks;
     private readonly listeners;
     private onChainExecutionDoneHook;
     private onTaskCompletedHook;
@@ -102,6 +103,7 @@ export declare class KanbanService {
     completeTask(taskId: string, handoff: Handoff, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
+    private completeTaskOnce;
     /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
     requestChainMerge(chainId: string): Promise<KanbanEvent>;
     /** 人工确认合入（reason 入事件流）；状态保持 awaiting，执行器成功后另发 chain/completed。 */

@@ -7,7 +7,7 @@
  * replay 特有安全门（allowPrefixes 前缀白名单 + forbidden 子串黑名单）留在本层**先校验**，不下沉到执行器
  * （执行器只管执行，白名单是重放路径自己的授权面）。 */
 import { isAllowedCommand, paperCheck, parseIssueEvidence, type EvidenceState } from '../domain/evidence-check.js';
-import { runTddCommand, type ShellRunExec } from './shell-runner.js';
+import { runTddCommand, type ShellRunExec, type ShellRunOutcome } from './shell-runner.js';
 
 export interface EvidenceCheckResult { title: string; severity: string; state: EvidenceState; detail: string }
 
@@ -38,6 +38,7 @@ export async function checkIssueEvidence(input: { issues: unknown } & ReplayCfg)
   const list = Array.isArray(input.issues) ? (input.issues as unknown[]) : [];
   const forbidden = input.forbidden ?? ['rm -rf /', 'git push'];
   const out: EvidenceCheckResult[] = [];
+  const replayResults = new Map<string, ShellRunOutcome>();
   for (const rawIssue of list) {
     // 评审 Important：per-issue 容错——被核验者塞 null/标量元素不得让整批核验无痕消失
     if (typeof rawIssue !== 'object' || rawIssue === null) {
@@ -81,10 +82,15 @@ export async function checkIssueEvidence(input: { issues: unknown } & ReplayCfg)
       out.push({ title, severity, state: 'could-not-replay', detail: 'replay executor unavailable（宿主 shell 执行器不可用）— needs-human' });
       continue;
     }
-    const run = await runTddCommand(
-      { exec: input.exec, timeoutMs: input.timeoutMs },
-      { command: ev.command, workdir: input.worktreeDir },
-    );
+    const replayKey = JSON.stringify([input.worktreeDir, ev.command]);
+    let run = replayResults.get(replayKey);
+    if (!run) {
+      run = await runTddCommand(
+        { exec: input.exec, timeoutMs: input.timeoutMs },
+        { command: ev.command, workdir: input.worktreeDir },
+      );
+      replayResults.set(replayKey, run);
+    }
     // 评审 Important：环境类（超时/命令不存在/沙箱不可用/执行器异常）≠ 假证据——归 could-not-replay，
     // 仅真实执行（含非零退出）与声明不符才判 differs（四态语义准确性）
     if (run.kind === 'env') {

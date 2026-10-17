@@ -168,6 +168,7 @@ export class KanbanService {
   // 配置面板热生效：改为 getter，每次校验时取最新值——改 baseUrl 无需重建服务。
   private readonly getKbUrlBase: (() => string | undefined) | null;
   private emitQueue: Promise<void> = Promise.resolve();
+  private readonly completingTasks = new Set<string>();
   private readonly listeners = new Set<KanbanListener>();
   // W3 收尾钩子（dispatcher 注入：先审计产物归属，再请求人工合入确认）。
   private onChainExecutionDoneHook: ((chainId: string) => void | Promise<void>) | null = null;
@@ -395,6 +396,16 @@ export class KanbanService {
   }
 
   async completeTask(taskId: string, handoff: Handoff, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<Task> {
+    if (this.completingTasks.has(taskId)) throw new Error('task completion already in progress: ' + taskId);
+    this.completingTasks.add(taskId);
+    try {
+      return await this.completeTaskOnce(taskId, handoff, actor, opts);
+    } finally {
+      this.completingTasks.delete(taskId);
+    }
+  }
+
+  private async completeTaskOnce(taskId: string, handoff: Handoff, actor: Actor, opts: { boundTaskId?: string }): Promise<Task> {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');

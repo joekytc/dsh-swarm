@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService, resolveDeclaredRunner } from '../../src/domain/kanban-service.js';
 import type { Handoff, Task } from '../../src/domain/types.js';
+import { runTddCommand, type ShellRunExec } from '../../src/services/shell-runner.js';
 
 // P1 实测闸（Task 4）：completeTask 内嵌 gateHook（装配层注入；**human 无豁免**，2026-09-02 决议）。
 // hook ok=false → 拒绝完成（卡留 running）+ task/gate-failed；ok=true → task/gate-passed 后正常完成；
@@ -58,6 +59,131 @@ function dtHandoffWithEvidence(): Handoff {
 
 const gateKindsOf = async (svc: KanbanService) =>
   (await svc.snapshot()).events.filter((e) => e.kind.startsWith('task/gate')).map((e) => e.kind);
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('completeTask concurrency', () => {
+  it('rejects duplicate completion before a second gate execution', async () => {
+    const { svc, dir, taskId } = await freshWithDTask();
+    const entered = deferred();
+    const release = deferred();
+    let executions = 0;
+    const exec: ShellRunExec = async () => {
+      executions += 1;
+      if (executions === 1) { entered.resolve(); await release.promise; }
+      return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
+    };
+    svc.setGateHook(async () => {
+      const run = await runTddCommand({ exec, timeoutMs: 1000 }, { command: 'npm test', workdir: '/wt' });
+      return { ok: run.kind === 'pass', detail: run.reason };
+    });
+    const first = svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
+    try {
+      await entered.promise;
+      await expect(svc.completeTask(taskId, handoffWithTdd(), 'human'))
+        .rejects.toThrow(/completion.*in progress/i);
+      expect(executions).toBe(1);
+      release.resolve();
+      await expect(first).resolves.toMatchObject({ status: 'done' });
+      const events = (await svc.snapshot()).events.filter((e) => e.taskId === taskId);
+      expect(events.filter((e) => e.kind === 'task/gate-passed')).toHaveLength(1);
+      expect(events.filter((e) => e.kind === 'task/completed')).toHaveLength(1);
+      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
+        .rejects.not.toThrow(/in progress/i);
+      expect(executions).toBe(1);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['evidence', 'checklist'] as const)('keeps the guard while the %s hook is pending', async (stage) => {
+    const { svc, dir, taskId } = await freshWithDtTask();
+    const entered = deferred();
+    const release = deferred();
+    const calls = { gate: 0, evidence: 0, checklist: 0 };
+    svc.setGateHook(async () => { calls.gate += 1; return null; });
+    svc.setEvidenceCheckHook(async () => {
+      calls.evidence += 1;
+      if (stage === 'evidence' && calls.evidence === 1) { entered.resolve(); await release.promise; }
+      return { results: [{ title: 'i', severity: 'high', state: 'matches', detail: 'replayed' }] };
+    });
+    svc.setChecklistLifecycleHook(async () => {
+      calls.checklist += 1;
+      if (stage === 'checklist' && calls.checklist === 1) { entered.resolve(); await release.promise; }
+      return { ok: true };
+    });
+    const first = svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId });
+    try {
+      await entered.promise;
+      await expect(svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId }))
+        .rejects.toThrow(/completion.*in progress/i);
+      expect(calls.gate).toBe(1);
+      expect(calls.evidence).toBe(1);
+      release.resolve();
+      await expect(first).resolves.toMatchObject({ status: 'done' });
+      expect(calls).toEqual({ gate: 1, evidence: 1, checklist: 1 });
+      const events = (await svc.snapshot()).events.filter((e) => e.taskId === taskId);
+      expect(events.filter((e) => e.kind === 'review/evidence-check')).toHaveLength(1);
+      expect(events.filter((e) => e.kind === 'task/completed')).toHaveLength(1);
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['validation', 'gate verdict', 'gate exception'] as const)('releases the guard after %s failure', async (failure) => {
+    const { svc, dir, taskId } = await freshWithDTask();
+    try {
+      svc.setGateHook(async () => {
+        if (failure === 'gate exception') throw new Error('executor failed');
+        return { ok: false, detail: 'exit 1' };
+      });
+      const invalid = handoffWithTdd();
+      if (failure === 'validation') invalid.summary = '';
+      const error = failure === 'validation' ? /handoff summary required/ : failure === 'gate verdict' ? /gate failed/ : /executor failed/;
+      await expect(svc.completeTask(taskId, invalid, 'd', { boundTaskId: taskId })).rejects.toThrow(error);
+      svc.setGateHook(async () => ({ ok: true, detail: 'exit 0' }));
+      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
+        .resolves.toMatchObject({ status: 'done' });
+      expect((await svc.snapshot()).events.filter((e) => e.taskId === taskId && e.kind === 'task/completed')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('allows another task to complete while the first gate is pending', async () => {
+    const { svc, dir, taskId, chainId } = await freshWithDTask();
+    const other = await svc.createTask({ chainId, title: 'other', assignee: 'd', mode: 'execute' }, 'v');
+    await svc.claimTask(other.id, 'system');
+    const entered = deferred();
+    const release = deferred();
+    const seen: string[] = [];
+    svc.setGateHook(async (task) => {
+      seen.push(task.id);
+      if (task.id === taskId) { entered.resolve(); await release.promise; }
+      return { ok: true, detail: 'exit 0' };
+    });
+    const first = svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
+    try {
+      await entered.promise;
+      await expect(svc.completeTask(other.id, handoffWithTdd(), 'd', { boundTaskId: other.id }))
+        .resolves.toMatchObject({ status: 'done' });
+      expect((await svc.snapshot()).tasks.get(taskId)!.status).toBe('running');
+      expect(seen).toEqual([taskId, other.id]);
+      release.resolve();
+      await expect(first).resolves.toMatchObject({ status: 'done' });
+    } finally {
+      release.resolve();
+      await Promise.allSettled([first]);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('completeTask gateHook（实测闸）', () => {
   it('hook ok:false → throw + 卡留 running + task/gate-failed 事件（无 task/completed）', async () => {

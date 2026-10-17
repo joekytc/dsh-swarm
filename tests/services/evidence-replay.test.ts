@@ -23,6 +23,88 @@ function fakeExec(result: { exitCode: number | null; signal?: string | null; tim
 }
 
 describe('checkIssueEvidence 三级递进', () => {
+  it('replays a shared command once and compares each issue against its own claimed exit', async () => {
+    const { exec, calls } = fakeExec({ exitCode: 2 });
+    const files: string[] = [];
+    const r = await checkIssueEvidence({
+      ...cfg, worktreeDir: '/wt', exec,
+      issues: [
+        { title: 'first', severity: 'high', evidence: { ...claimed(0), file: '/first.log' } },
+        { title: 'second', severity: 'critical', evidence: { ...claimed(2), file: '/second.log' } },
+        { title: 'third', severity: 'low', evidence: { ...claimed(1), file: '/third.log' } },
+      ],
+      readFile: async (file) => { files.push(file); return null; },
+    });
+    expect(calls).toEqual([{ command: 'npx --no-install vitest run x', workdir: '/wt', timeoutMs: 1234 }]);
+    expect(files).toEqual(['/first.log', '/second.log', '/third.log']);
+    expect(r).toEqual([
+      { title: 'first', severity: 'high', state: 'differs', detail: expect.stringContaining('claimed 0') },
+      { title: 'second', severity: 'critical', state: 'matches', detail: 'replay confirmed exit 2' },
+      { title: 'third', severity: 'low', state: 'differs', detail: expect.stringContaining('claimed 1') },
+    ]);
+  });
+
+  it('executes different commands separately within one invocation', async () => {
+    const { exec, calls } = fakeExec({ exitCode: 0 });
+    const r = await checkIssueEvidence({
+      ...cfg, worktreeDir: '/wt', exec, readFile: async () => null,
+      issues: [
+        { title: 'first', evidence: claimed(0) },
+        { title: 'second', evidence: { ...claimed(0), command: 'npx --no-install vitest run y' } },
+        { title: 'third', evidence: claimed(0) },
+      ],
+    });
+    expect(calls.map((call) => call.command)).toEqual(['npx --no-install vitest run x', 'npx --no-install vitest run y']);
+    expect(r.map((result) => result.state)).toEqual(['matches', 'matches', 'matches']);
+  });
+
+  it.each(['/wt/first', '/wt/second'])('does not share replay results with a later invocation in %s', async (worktreeDir) => {
+    const calls: string[] = [];
+    const exec: ShellRunExec = async (req) => {
+      calls.push(req.workdir);
+      return { exitCode: calls.length - 1, signal: null, timedOut: false, output: '', durationMs: 1 };
+    };
+    const input = { ...cfg, issues: issues(claimed(0)), readFile: async () => null, exec };
+    const first = await checkIssueEvidence({ ...input, worktreeDir: '/wt/first' });
+    const second = await checkIssueEvidence({ ...input, worktreeDir });
+    expect(calls).toEqual(['/wt/first', worktreeDir]);
+    expect(first[0]!.state).toBe('matches');
+    expect(second[0]!.state).toBe('differs');
+  });
+
+  it.each(['timeout', 'exception'] as const)('reuses an unavailable replay result after %s without retrying for duplicate issues', async (failure) => {
+    let calls = 0;
+    const exec: ShellRunExec = async () => {
+      calls += 1;
+      if (failure === 'exception') throw new Error('executor unavailable');
+      return { exitCode: null, signal: null, timedOut: true, output: '', durationMs: 1 };
+    };
+    const r = await checkIssueEvidence({
+      ...cfg, worktreeDir: '/wt', exec, readFile: async () => null,
+      issues: [{ title: 'first', evidence: claimed(0) }, { title: 'second', evidence: claimed(1) }],
+    });
+    expect(calls).toBe(1);
+    expect(r.map((result) => result.state)).toEqual(['could-not-replay', 'could-not-replay']);
+    expect(r.map((result) => result.title)).toEqual(['first', 'second']);
+    expect(r.every((result) => result.detail.includes('replay env'))).toBe(true);
+  });
+
+  it('still checks each paper record independently of a cached command result', async () => {
+    const { exec, calls } = fakeExec({ exitCode: 0 });
+    const r = await checkIssueEvidence({
+      ...cfg, worktreeDir: '/wt', exec,
+      issues: [
+        { title: 'replay', evidence: claimed(0) },
+        { title: 'paper', evidence: { ...claimed(1), file: '/paper.log' } },
+        { title: 'cached', evidence: claimed(1) },
+      ],
+      readFile: async (file) => file === '/paper.log' ? '[exit code: 1]' : null,
+    });
+    expect(calls).toHaveLength(1);
+    expect(r.map((result) => result.state)).toEqual(['matches', 'matches', 'differs']);
+    expect(r[1]!.detail).toBe('paper check ok: /paper.log');
+  });
+
   it('L1 无 evidence → not-provided（不执行任何东西；low 严重度）', async () => {
     const { exec, calls } = fakeExec({ exitCode: 0 });
     const r = await checkIssueEvidence({ issues: [{ severity: 'low', title: 'i1', resolved: false, evidence: undefined }], ...cfg, worktreeDir: '/wt', readFile: async () => null, exec });
