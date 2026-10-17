@@ -31,7 +31,7 @@
 ### P1：执行结果不能被输出文本伪装
 
 - **风险**：测试命令可打印“command not found”或类似环境文字，掩盖真实非零退出；126/127 也可能被误放行。
-- **修复口径**：超时优先归环境类；无退出码且无信号归环境类；无退出码但有信号归失败；每个非零退出码（含 126/127）归失败。只有退出码为 0 时，输出失败标记才作为补充失败依据。ShellExecutor 基础设施调用异常归环境类。输出文本不能改变非零退出结果。
+- **修复口径**：超时优先归环境类；超时以外，任何非空 signal 均归失败，与退出码是否为 0 或 null 无关；其后，无退出码且无信号归环境类；每个非零退出码（含 126/127）归失败。只有退出码为 0 且无 signal 时，输出失败标记才作为补充失败依据。ShellExecutor 基础设施调用异常归环境类。输出文本不能改变非零退出结果。
 - **证据**：`src/domain/run-verdict.ts`、`src/services/shell-runner.ts`；`tests/domain/run-verdict.test.ts`、`tests/services/kanban-provider.test.ts`。
 - **提交**：纳入 Task 1 的执行闸修复；仓库绑定与回放加固提交为 `3b059a1`、`504f9b8`。
 
@@ -278,3 +278,78 @@ Task 6 初始实现经独立整分支审查，审查发现本节记录的 symlin
 首轮 8 文件回归有 1 项 merge 期望值仍使用 macOS `/var` 词法路径；改为 `realpathSync(repo)` 后最终 280/280 通过。外部 greenfield 测试首轮也因 `/private/var` 含 `/var` 子串导致否定断言过宽；改为精确匹配问答目标字段后 1/1 通过。两次均为测试断言修正，最终实现验证使用上表命令。
 
 Task 6 commit ID 在最终交付报告中给出。两份外层计划文档只在外层工作区原地更新，保持未暂存、未提交。
+
+### Task 7：signal verdict 优先级修复（2026-10-18）
+
+- **发现**：独立整分支审查指出 `classifyRunVerdict` 只在 `exitCode === null` 时检查 signal；`exitCode=0 + signal=SIGTERM + 干净输出` 会被判 pass，与计划和时序图的“任何非空 signal 都失败”规则冲突。
+- **修复**：保留超时最高优先级；随后任何非空 signal 立即判 fail；只有无 signal 且退出码为 null 才判 env；之后处理非零退出码，最后由 exit 0 输出标记补充判定。新增 exit 0 + SIGTERM 回归测试。已有 timeout + signal 用例继续断言 env。
+- **改动范围**：`src/domain/run-verdict.ts`、`tests/domain/run-verdict.test.ts`、生成的 `lib/domain/run-verdict.js`、本清单。构建额外触及的 `lib/domain/run-verdict.d.ts` 已恢复；无其余生成文件改动。
+- **独立复审状态**：本次会话没有可用的 `multi_agent_v1`，所以没有声称 Task 7 获得独立子代理复审；验证为控制器实际运行结果。
+
+| 阶段 | 命令 | 原始结果 / 退出码 |
+|---|---|---|
+| RED | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task7-red-20261018 npm test -- tests/domain/run-verdict.test.ts` | 新增用例收到 `pass` 而预期 `fail`；24 passed、1 failed；exit 1 |
+| GREEN | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task7-green-20261018 npm test -- tests/domain/run-verdict.test.ts` | 1 file、25/25 tests passed；exit 0 |
+| Typecheck | `rtk npm run typecheck` | `> tsc -p tsconfig.json --noEmit`；exit 0 |
+| Build | `rtk npm run build` | `> tsc -p tsconfig.build.json && npm run build:client`；`> node scripts/build-client.mjs`；生成 `lib/client.js (160703 bytes)`；exit 0 |
+| Diff whitespace | `rtk git diff --check` | 无输出；exit 0 |
+
+#### Task 7 RED 原始输出
+
+```text
+> @joekytc/dsh-swarm@0.5.2 test
+> vitest run tests/domain/run-verdict.test.ts
+
+ RUN  v3.2.7 /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher
+
+ ❯ tests/domain/run-verdict.test.ts (25 tests | 1 failed) 13ms
+   × classifyRunVerdict（判据矩阵） > exitCode=0 + signal=SIGTERM 且非超时 → fail 6ms
+     → expected 'pass' to be 'fail' // Object.is equality
+
+ FAIL  tests/domain/run-verdict.test.ts > classifyRunVerdict（判据矩阵） > exitCode=0 + signal=SIGTERM 且非超时 → fail
+AssertionError: expected 'pass' to be 'fail' // Object.is equality
+
+Expected: "fail"
+Received: "pass"
+
+ ❯ tests/domain/run-verdict.test.ts:56:20
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 24 passed (25)
+   Start at  02:17:31
+   Duration  327ms (transform 48ms, setup 0ms, collect 44ms, tests 13ms, environment 0ms, prepare 62ms)
+
+exit_code=1
+```
+
+#### Task 7 GREEN、Typecheck、Build 原始输出
+
+```text
+> @joekytc/dsh-swarm@0.5.2 test
+> vitest run tests/domain/run-verdict.test.ts
+
+ RUN  v3.2.7 /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher
+
+ ✓ tests/domain/run-verdict.test.ts (25 tests) 7ms
+
+ Test Files  1 passed (1)
+      Tests  25 passed (25)
+   Start at  02:17:46
+   Duration  305ms (transform 48ms, setup 0ms, collect 41ms, tests 7ms, environment 0ms, prepare 60ms)
+
+exit_code=0
+```
+
+```text
+> tsc -p tsconfig.json --noEmit
+exit_code=0
+```
+
+```text
+> tsc -p tsconfig.build.json && npm run build:client
+> node scripts/build-client.mjs
+build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)
+exit_code=0
+```
+
+未运行全量测试（由控制器负责）；本次没有 DSH profile / live ShellExecutor 运行态验收。Task 7 提交 hash 在紧随代码提交后的清单记录提交中补录。

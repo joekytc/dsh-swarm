@@ -51,6 +51,11 @@ describe('classifyRunVerdict（判据矩阵）', () => {
     expect(v.kind).toBe('fail');
     expect(v.reason).toContain('SIGKILL');
   });
+  it('exitCode=0 + signal=SIGTERM 且非超时 → fail', () => {
+    const v = facts({ exitCode: 0, signal: 'SIGTERM', timedOut: false, output: '' });
+    expect(v.kind).toBe('fail');
+    expect(v.reason).toContain('SIGTERM');
+  });
   it('exitCode=null + signal=null（执行器没拿到结果）→ env，reason 说明非退出码/信号', () => {
     const v = facts({ exitCode: null, signal: null });
     expect(v.kind).toBe('env');
