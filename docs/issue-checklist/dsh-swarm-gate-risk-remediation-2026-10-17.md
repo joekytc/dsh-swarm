@@ -2,7 +2,7 @@
 
 日期：2026-10-17
 分支：`feat/refact-dispatcher`
-范围：Tasks 1–3 已提交的实现修复；Task 4 的 README、D/DT 提示、prompt composition 测试、lockfile 与生成文件；Task 5 的 DT 脱敏 gate 摘要；Task 6 将目标仓库绑定到已批准 SpecCard 唯一 file-prefetch 附件，并更新 greenfield、返工与外层计划文档口径。
+范围：Tasks 1–3 已提交的实现修复；Task 4 的 README、D/DT 提示、prompt composition 测试、lockfile 与生成文件；Task 5 的 DT 脱敏 gate 摘要；Task 6 将目标仓库绑定到已批准 SpecCard 唯一 file-prefetch 附件，并更新 greenfield、返工与外层计划文档口径；Task 7 将任意非空 signal（超时除外）统一判 fail。
 
 ## 审计结论
 
@@ -352,4 +352,4 @@ build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refa
 exit_code=0
 ```
 
-未运行全量测试（由控制器负责）；本次没有 DSH profile / live ShellExecutor 运行态验收。Task 7 提交 hash 在紧随代码提交后的清单记录提交中补录。
+未运行全量测试（由控制器负责）；本次没有 DSH profile / live ShellExecutor 运行态验收。Task 7 实现提交：`62b54f08ea9cfb48bcd8f83296b24d1073684da7`（`fix(gates): fail on any non-empty signal`）。
