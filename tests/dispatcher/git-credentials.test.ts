@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gitAuthHeader, injectGitCredentials, resolveGitPat, resolveGitPatFromCtx } from '../../src/dispatcher/git-credentials.js';
@@ -52,6 +52,28 @@ describe('injectGitCredentials (M4 repo-local http extraheader)', () => {
       const out = execFileSync('git', ['-C', dir, 'config', '--local', '--get', 'http.https://gitlab.jianzhikeji.com/jz-fe/dsh-dashboard.git.extraheader'], { encoding: 'utf8' }).trim();
       expect(out).toBe('AUTHORIZATION: basic ' + Buffer.from('oauth2:glpat-sekret').toString('base64'));
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('does not write credentials to a parent repository when the target is nested', () => {
+    const parentDir = mkdtempSync(join(tmpdir(), 'gitcred-parent-'));
+    const nestedDir = join(parentDir, 'nested-target');
+    const origin = 'https://example.test/parent.git';
+    const existingCredentialUrl = 'https://example.test/existing.git';
+    const dummyPat = 'task-9-dummy-token';
+    try {
+      execFileSync('git', ['init', '-q', parentDir]);
+      execFileSync('git', ['-C', parentDir, 'remote', 'add', 'origin', origin]);
+      execFileSync('git', ['-C', parentDir, 'config', '--local', `http.${existingCredentialUrl}.extraheader`, 'AUTHORIZATION: basic existing-parent-header']);
+      mkdirSync(nestedDir);
+
+      expect(execFileSync('git', ['-C', nestedDir, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim()).toBe(origin);
+      const res = injectGitCredentials(nestedDir, dummyPat);
+
+      expect(res.ok).toBe(false);
+      const config = execFileSync('git', ['-C', parentDir, 'config', '--local', '--list'], { encoding: 'utf8' }).trim().split('\n');
+      expect(config).toContain(`http.${existingCredentialUrl}.extraheader=AUTHORIZATION: basic existing-parent-header`);
+      expect(config.some((entry) => entry.startsWith(`http.${origin}.extraheader=`))).toBe(false);
+      expect(config.join('\n')).not.toContain(dummyPat);
+    } finally { rmSync(parentDir, { recursive: true, force: true }); }
   });
   it('fails gracefully (ok=false) when the dir is not a git repo with http origin', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gitcred2-'));

@@ -406,3 +406,14 @@ exit_code=0
 Task 8 实施由子代理 Hubble（`01a14b1f-b021-7882-937c-61b92dd6aba8`）完成；单独的 Task 8 reviewer 尚未完成，复审状态为 pending。控制器另外核对了白名单、diff 与验证产物，但不把它称作独立复审。
 
 未运行全量测试。控制器提供的 full-suite 日志记录 1757 项中 12 项失败，不能把 12 项都归为基线：其中 7 项是已知基线失败；其余失败包括过期的 prompt assertions、full-chain fixture 缺少批准目标、clean-fs D fixture 缺少批准目标，以及两个并行运行时的 5 秒超时。Task 8 的定向测试已通过；最终串行全量复跑将确定修复后剩余失败，本轮未执行该复跑。未执行 DSH profile / live ShellExecutor 验收。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。
+
+## Task 9 — PAT 注入限定在目标 Git 根
+
+- **风险与修复：** `git -C <nested-dir> remote get-url origin` 会继承父仓库 remote；若随后执行 `config --local`，PAT 会写入父仓库。`injectGitCredentials` 现在先 `realpath` 目标，再读取 `git rev-parse --show-toplevel` 并规范化 Git 根；两者不相等、目标缺失/无法解析或不是 Git 仓库时返回 `{ok:false, detail}`，不会查询 origin 或写 config。通过校验后，origin 查询和配置写入都只使用 canonical 目标路径。
+- **回归测试：** 新增真实临时父仓库、HTTP origin 和嵌套目录；父仓库预置另一条凭据配置。断言嵌套目标跳过注入、已有配置保留、父仓库没有目标 origin 的 extraheader，也没有 dummy PAT。原有 Git 根注入用例保留。
+- **RED：** `rtk npm test -- tests/dispatcher/git-credentials.test.ts -t 'does not write credentials to a parent repository when the target is nested'`；新增用例失败：`expected true to be false`，收到 `true`；1 failed、7 skipped；exit 1。
+- **GREEN：** `rtk npm test -- tests/dispatcher/git-credentials.test.ts`；1 file、8/8 tests passed；exit 0。
+- **Typecheck：** `rtk npm run typecheck`；输出 `> tsc -p tsconfig.json --noEmit`；exit 0。
+- **Build：** `rtk npm run build`；输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`，生成 `lib/client.js (160703 bytes)`；exit 0。生成文件仅更新 `lib/dispatcher/git-credentials.js`，无 `.d.ts` 改动。
+- **保留边界：** session setup 时 greenfield 仓库可能尚无 HTTP `origin`，因此 PAT 注入仍会跳过；feature push 可选。本次不扩大凭据生命周期，也不在 D 执行后重试注入。
+- **复核限制：** 本会话没有可用的子代理调度工具；未声称独立子代理审查。控制器按 brief 核对了变更边界与生成文件。未运行全量测试，未做 profile/live ShellExecutor 验收。
