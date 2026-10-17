@@ -403,4 +403,6 @@ $ rtk git diff --check
 exit_code=0
 ```
 
-未运行全量测试。控制器提供的全量日志记录 1757 项中 12 项失败，仅作为既有基线参考。未执行 DSH profile / live ShellExecutor 验收。当前环境没有可用的子代理派发工具，因此 Task 8 没有独立子代理复审；控制器已按白名单逐项复核 diff 与产物，不能把该复核称作独立审查。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。
+Task 8 实施由子代理 Hubble（`01a14b1f-b021-7882-937c-61b92dd6aba8`）完成；单独的 Task 8 reviewer 尚未完成，复审状态为 pending。控制器另外核对了白名单、diff 与验证产物，但不把它称作独立复审。
+
+未运行全量测试。控制器提供的 full-suite 日志记录 1757 项中 12 项失败，不能把 12 项都归为基线：其中 7 项是已知基线失败；其余失败包括过期的 prompt assertions、full-chain fixture 缺少批准目标、clean-fs D fixture 缺少批准目标，以及两个并行运行时的 5 秒超时。Task 8 的定向测试已通过；最终串行全量复跑将确定修复后剩余失败，本轮未执行该复跑。未执行 DSH profile / live ShellExecutor 验收。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。
