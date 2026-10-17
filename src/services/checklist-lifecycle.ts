@@ -89,7 +89,7 @@ function changedFilesOf(handoff: Handoff): string[] | null {
 }
 
 function hasImplementationFile(files: string[], tasksPath: string): boolean {
-  const sourceFile = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|swift|c|h|cc|cpp|cs|php|rb|sh|sql|vue|svelte|html|css|scss)$/i;
+  const sourceFile = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|dart|scala|swift|c|h|cc|cpp|cs|php|rb|sh|sql|vue|svelte|html|css|scss)$/i;
   return files.some((file) => file !== tasksPath && sourceFile.test(file));
 }
 

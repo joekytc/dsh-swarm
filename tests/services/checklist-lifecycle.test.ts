@@ -152,6 +152,22 @@ describe('evaluateChecklistLifecycle', () => {
     expect(await read(['src/model.ts', 'openspec/changes/add-tab/tasks.md'])).toEqual({ ok: true });
   });
 
+  it.each(['lib/model.dart', 'build.gradle.kts', 'src/main/Model.scala'])(
+    'D 普通轮识别 %s 为实现文件并要求与 tasks.md 同提交',
+    async (implementationFile) => {
+      const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+      const state = v1State([d]);
+      const read = (changedFiles: string[]) => evaluateChecklistLifecycle(
+        d,
+        { summary: 'impl', metadata: { worktree_dir: WORKTREE, commit_hash: 'abc123', changed_files: changedFiles }, completedAt: 2 },
+        state,
+        baseDeps({ [WORKTREE + '/openspec/changes/add-tab/tasks.md']: checkedAll }, { abc123: diffAll }),
+      );
+      expect(await read([implementationFile])).toEqual({ ok: false, reason: 'checklist-commit-pair-mismatch: implementation and tasks.md must share the bound commit' });
+      expect(await read([implementationFile, 'openspec/changes/add-tab/tasks.md'])).toEqual({ ok: true });
+    },
+  );
+
   it('D v1 rejects changed_files strings with an actionable list-shape error', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const verdict = await evaluateChecklistLifecycle(
