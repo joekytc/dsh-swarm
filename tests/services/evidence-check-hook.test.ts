@@ -1,7 +1,7 @@
 // tests/services/evidence-check-hook.test.ts
 // 覆盖 kanban-provider 装配路径：父卡 delegation 留痕 + issues 三级核验 → 合并汇总。
 // Use minimal BoardState fixtures; replay binding cases also use temporary Git repositories.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ function fakeConfig(config: { evidenceReplay: ReplayCfg; gates?: { forbidden: st
 }
 
 function fakeState(input: {
-  parents: Array<{ id: string; assignee: string; mode: string; body?: string }>;
+  parents: Array<{ id: string; chainId?: string; assignee: string; mode: string; body?: string }>;
   handoffs: Map<string, Handoff>;
 }): BoardState {
   const { parents, handoffs } = input;
@@ -27,7 +27,7 @@ function fakeState(input: {
 }
 
 const noopHandoff = (metadata: Record<string, unknown>): Handoff => ({ summary: 'done', metadata, completedAt: 1 });
-const dtTask = (parents: string[]): Task => ({ id: 'dt1', parents } as unknown as Task);
+const dtTask = (parents: string[]): Task => ({ id: 'dt1', chainId: 'ch1', parents } as unknown as Task);
 
 describe('buildEvidenceCheckHook（装配路径：delegation 留痕 + issues 三级核验）', () => {
   it('父卡 delegation 声明多包未派子代理 → 返回非 null 且含 delegation 留痕（differs）', async () => {
@@ -140,10 +140,18 @@ describe('buildEvidenceCheckHook bound parent-D replay', () => {
   }] } });
 
   function stateFor(target: string, wt: unknown): BoardState {
-    return fakeState({
-      parents: [{ id: 'd1', assignee: 'd', mode: 'execute', body: target ? `TARGET_REPO=${target}` : '' }],
+    const state = fakeState({
+      parents: [{ id: 'd1', chainId: 'ch1', assignee: 'd', mode: 'execute', body: target ? `TARGET_REPO=${target}` : '' }],
       handoffs: new Map([['d1', noopHandoff({ worktree_dir: wt })]]),
     });
+    state.chains.set('ch1', { id: 'ch1', title: 'chain', status: 'executing', rootTaskId: null, specCardId: 'sc1', ownerSessionId: 's', workspaceDir: root, createdAt: 1 });
+    state.specCards.set('sc1', {
+      id: 'sc1', chainId: 'ch1', status: 'approved',
+      sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+      attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
+      targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+    });
+    return state;
   }
 
   it('replays against the exact canonical bound parent-D worktree', async () => {
@@ -163,7 +171,7 @@ describe('buildEvidenceCheckHook bound parent-D replay', () => {
     expect(summary?.results).toMatchObject([{ state: 'matches' }]);
   });
 
-  it.each(['missing-target', 'unavailable-target', 'non-git-target', 'missing-worktree', 'unavailable-worktree', 'mismatched', 'whitespace'])
+  it.each(['missing-target', 'unavailable-target', 'non-git-target', 'missing-worktree', 'unavailable-worktree', 'mismatched', 'whitespace', 'attacker-selected-both'])
     ('returns could-not-replay for %s with zero executor calls', async (scenario) => {
       let target = repo;
       let wt: unknown = worktree;
@@ -174,6 +182,7 @@ describe('buildEvidenceCheckHook bound parent-D replay', () => {
       if (scenario === 'unavailable-worktree') wt = join(root, 'missing-worktree');
       if (scenario === 'mismatched') wt = foreign;
       if (scenario === 'whitespace') { wt = `${foreign} `; symlinkSync(worktree, wt as string); }
+      if (scenario === 'attacker-selected-both') { target = foreign; wt = foreign; }
       let calls = 0;
       let resolutions = 0;
       const hook = buildEvidenceCheckHook({
@@ -192,6 +201,18 @@ describe('buildEvidenceCheckHook bound parent-D replay', () => {
       expect(calls).toBe(0);
       expect(resolutions).toBe(0);
     });
+
+  it('fails closed when D names and runs a second Git repo not approved by the SpecCard', async () => {
+    const calls = vi.fn(async () => ({ exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 }));
+    const hook = buildEvidenceCheckHook({
+      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+      snapshot: async () => stateFor(foreign, foreign),
+      exec: () => calls,
+    });
+    const summary = await hook(dtTask(['d1']), review());
+    expect(summary?.results).toMatchObject([{ state: 'could-not-replay' }]);
+    expect(calls).not.toHaveBeenCalled();
+  });
 
   it('keeps a missing executor nonblocking after a successful binding', async () => {
     const hook = buildEvidenceCheckHook({

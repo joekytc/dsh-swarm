@@ -51,9 +51,10 @@ function branchIsSafe(git: GitRun, branch: string, cwd: string): boolean {
 }
 
 /** 从 D(execute) 终态卡解析合入输入；不完整输入不能被当成免合入链。 */
-export function resolveMergeInput(dTask: Task, state: BoardState, fallbackRepo: string): MergeInput | null {
-  const repoDir = resolveTargetRepoDir(dTask, state, fallbackRepo, false);
-  if (!repoDir || !existsSync(resolve(repoDir))) return null;
+export function resolveMergeInput(dTask: Task, state: BoardState, _fallbackRepo: string): MergeInput | null {
+  const target = resolveTargetRepoDir(dTask, state);
+  if (target.kind !== 'resolved' || !existsSync(resolve(target.repoDir))) return null;
+  const repoDir = target.repoDir;
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   const upstream = typeof card?.targetBranch === 'string' && card.targetBranch.trim() ? card.targetBranch.trim() : null;
@@ -378,10 +379,10 @@ export async function runMergeGate(
   return result;
 }
 
-function mergeInputProblem(dTask: Task, state: BoardState, fallbackRepo: string): string {
-  const rawRepo = resolveTargetRepoDir(dTask, state, fallbackRepo, false);
-  if (!rawRepo) return 'TARGET_REPO is missing; keep the chain awaiting confirmation and repair the D card';
-  if (!existsSync(resolve(rawRepo))) return `TARGET_REPO does not exist: ${rawRepo}`;
+function mergeInputProblem(dTask: Task, state: BoardState, _fallbackRepo: string): string {
+  const targetRepo = resolveTargetRepoDir(dTask, state);
+  if (targetRepo.kind === 'rejected') return targetRepo.reason;
+  if (!existsSync(resolve(targetRepo.repoDir))) return `Approved TARGET_REPO does not exist: ${targetRepo.repoDir}; rebuild the chain with a fresh /openspec and approve one valid file-prefetch repository target`;
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   const target = typeof card?.targetBranch === 'string' && card.targetBranch.trim()
@@ -399,6 +400,7 @@ export async function mergeDAfterReview(
   kanban: KanbanService,
   chainId: string,
   fallbackRepo: string,
+  executeMerge: typeof runMergeGate = runMergeGate,
 ): Promise<'merged' | 'failed' | 'skipped'> {
   const state = await kanban.snapshot();
   const dTask = [...state.tasks.values()].find((task) =>
@@ -409,7 +411,7 @@ export async function mergeDAfterReview(
     await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} ${mergeInputProblem(dTask, state, fallbackRepo)}`, 'system');
     return 'failed';
   }
-  return runMergeGate(kanban, state, dTask, input);
+  return executeMerge(kanban, state, dTask, input);
 }
 
 function logLine(file: string, message: string): void {

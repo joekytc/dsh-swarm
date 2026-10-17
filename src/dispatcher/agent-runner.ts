@@ -13,7 +13,7 @@ import { toolName, isGuardSynthesizedReply, lastTurnEnd, eventType } from './ses
 import { logToDispatcherLog } from './dispatcher-log.js';
 import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
-import { isPathInside, resolveTargetRepoDir } from './target-repo.js';
+import { classifyPathContainment, resolveTargetRepoDir } from './target-repo.js';
 import { buildContext } from './task-context.js';
 import { createTaskSetup } from './runner-setup.js';
 import type { AgentLike } from './session-identity.js';
@@ -87,26 +87,54 @@ export class AgentRunner {
       // D(execute)：目标仓库解析（供前置授权判定 + git 凭据注入目标 + 上下文）；
       // 会话 cwd 不再指向仓库（会话必须在主 agent 工作空间）。
       const isDExecute = task.assignee === 'd' && task.mode === 'execute';
-      const dRepo = isDExecute ? resolveTargetRepoDir(task, state, sessionCwd) : null;
+      let dRepo: string | null = null;
+      if (isDExecute) {
+        const target = resolveTargetRepoDir(task, state);
+        if (target.kind === 'rejected') {
+          const reason = `target-repo-${target.code}: ${target.reason}`;
+          await this.kanban.comment(taskId, `D 执行已暂停：${target.reason}`, 'system');
+          await this.kanban.claimTask(taskId, 'system');
+          await this.kanban.blockTask(taskId, reason, 'system');
+          return;
+        }
+        dRepo = target.repoDir;
+      }
 
       // D 目标仓库在会话工作空间外 → 跑 D 前先询问用户是否允许（一次授权，D 以 full-access 执行不再逐次提示）。
       // 不允许/无询问通道 → claim+block 等待人工放行（状态机要求 running 才能 block）；
       // 放行后再次调度会重新询问。授权前不创建会话，permissionBlockedTasks 避免误走 resume。
-      if (isDExecute && dRepo && !isPathInside(dRepo, sessionCwd)) {
-        const allowed = await this.requestRepoPermission(task, dRepo, sessionCwd);
-        if (!allowed) {
-          await this.kanban.comment(taskId, 'D 执行需要访问会话工作空间外的目标仓库 ' + dRepo + '（会话工作空间：' + sessionCwd + '）。请在 GUI 解除阻塞以允许（再次调度会重新询问），或中止该链路。', 'system');
+      if (isDExecute && dRepo) {
+        const containment = classifyPathContainment(dRepo, sessionCwd);
+        if (containment.kind === 'unresolved') {
+          const reason = 'target-repo-path-unresolved: 无法安全解析会话工作空间或已批准目标路径；请检查符号链接，必要时用 /openspec 新建链并配置有效仓库目标';
+          await this.kanban.comment(taskId, 'D 执行已暂停：' + reason, 'system');
           await this.kanban.claimTask(taskId, 'system');
-          await this.kanban.blockTask(taskId, 'repo-outside-workspace: 目标仓库 ' + dRepo + ' 在会话工作空间外，需用户授权', 'system');
-          permissionBlockedTasks.add(taskId);
+          await this.kanban.blockTask(taskId, reason, 'system');
           return;
         }
-        permissionBlockedTasks.delete(taskId);
+        // 后续 setup、凭据注入与权限提示只使用 realpath 目标，避免 symlink alias 绕过越界授权。
+        dRepo = containment.targetPath;
+        if (containment.kind === 'outside') {
+          const allowed = await this.requestRepoPermission(task, containment.targetPath, containment.workspacePath);
+          if (!allowed) {
+            await this.kanban.comment(taskId, 'D 执行需要访问会话工作空间外的目标仓库 ' + containment.targetPath + '（会话工作空间：' + containment.workspacePath + '）。请在 GUI 解除阻塞以允许（再次调度会重新询问），或中止该链路。', 'system');
+            await this.kanban.claimTask(taskId, 'system');
+            await this.kanban.blockTask(taskId, 'repo-outside-workspace: 目标仓库 ' + containment.targetPath + ' 在会话工作空间外，需用户授权', 'system');
+            permissionBlockedTasks.add(taskId);
+            return;
+          }
+          permissionBlockedTasks.delete(taskId);
+        }
       }
 
-      // resume 判定 = 有运行历史（attempts>0 或存在 claimed 事件）且不是「无会话授权阻塞」的任务；
-      // 后者虽有 claimed 事件但从未创建会话，必须走 create 而非 resume（否则 resume 不存在会话抛错）。
+      // resume 判定 = 有运行历史（attempts>0 或存在 claimed 事件）且不是尚无 session 的前置阻塞任务；
+      // target-repo block 由持久事件识别，修复授权后必须 create，而非 resume 不存在的 session。
+      const lastTargetRepoBlock = [...state.events].reverse().find((event) =>
+        event.taskId === taskId && event.kind === 'task/blocked' && String(event.payload['reason'] ?? '').startsWith('target-repo-'));
+      const targetRepairNeedsSession = task.attempts === 0 && !!lastTargetRepoBlock &&
+        !state.events.some((event) => event.taskId === taskId && event.kind === 'task/claimed' && event.seq > lastTargetRepoBlock.seq);
       const hasRunHistory = !permissionBlockedTasks.has(taskId) &&
+        !targetRepairNeedsSession &&
         (task.attempts > 0 || state.events.some((e) => e.taskId === taskId && e.kind === 'task/claimed'));
 
       let agent: AgentLike | undefined;
@@ -233,6 +261,7 @@ export class AgentRunner {
         return;
       }
       if (!agent) return; // 防御：候选链耗尽已在上方 block(model-unavailable)/throw 处理
+      permissionBlockedTasks.delete(taskId);
 
       // 本轮增量事件基线——agent 拿到之后、followup 之前记录。
       // 0.1.2（DSH-0.1.2-A4-03）：Session.events 已移除 → followup 前记录 seq 基线，

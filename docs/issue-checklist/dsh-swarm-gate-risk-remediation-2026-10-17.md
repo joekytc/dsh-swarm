@@ -2,11 +2,11 @@
 
 日期：2026-10-17
 分支：`feat/refact-dispatcher`
-范围：Tasks 1–3 已提交的实现修复；Task 4 在本嵌套仓库中的 README 中英文版、D/DT 提示、prompt composition 测试、lockfile、生成的 `lib/dispatcher` 文件及本清单。外层父仓库两份计划文档由单独工作项修改并单独核对，不属于本嵌套仓库提交范围。
+范围：Tasks 1–3 已提交的实现修复；Task 4 的 README、D/DT 提示、prompt composition 测试、lockfile 与生成文件；Task 5 的 DT 脱敏 gate 摘要；Task 6 将目标仓库绑定到已批准 SpecCard 唯一 file-prefetch 附件，并更新 greenfield、返工与外层计划文档口径。
 
 ## 审计结论
 
-- 闸门执行路径、退出结果判定、同任务重复完成、DT 证据重放去重、清单语言识别及用户文档已逐项对照源码和现有测试。
+- 闸门执行路径、退出结果判定、同任务重复完成、DT 证据重放去重、清单语言识别、目标仓库授权与用户文档已逐项对照源码和定向测试。
 - `danger-full-access` 是保留的运行策略。Git 仓库身份绑定和规范路径只约束目标仓库选择，不限制命令访问宿主文件或进程；这是明确保留的 E2 残余风险。
 - 本轮没有做 DSH profile 重启后的真实 ShellExecutor 验收。源码、测试与构建结果不等于运行态验收。
 - 两份外层实施计划已由单独的文档实施者编辑：§1–§8 标为历史设计，§9 标为当前模型；更新 E2、E4/E5/E6/E7、当前 `shell-runner` 组件名称、目标仓库绑定及 T6/T10/T14 测试迁移说明。它们在外层父仓库中仍是预先存在的未跟踪文件，修改后保持未提交；不纳入本嵌套仓库 Task 4 提交。
@@ -16,9 +16,17 @@
 ### P1：目标仓库和执行目录必须一致
 
 - **风险**：D 闸或 DT 重放可能在声明目标仓库之外执行；路径解析差异也可能导致校验一个路径、执行另一个路径。
-- **修复**：执行前比较目标仓库与 worktree 的 Git common-dir，拒绝不匹配或带首尾空格的路径，并把 realpath 规范路径用于执行。DT 重放也先做同一绑定；未绑定时不调用 ShellExecutor。
+- **修复**：Task 6 将目标仓库唯一绑定到已批准 SpecCard 的唯一 `file-prefetch` 附件，D 正文必须只有一个绝对 `TARGET_REPO` 且真实路径规范化后相同。授权边界对 workspace 与 target 都做 realpath；greenfield 缺失后缀从最近可解析祖先 realpath 拼回，无法解析的 symlink/realpath 错误 fail-closed。workspace 内 symlink 若指向外部仓库，D 派发前必须询问用户并显示 canonical target。D 启动前拒绝缺失、歧义、未批准、相对或不匹配来源；不回退到会话 cwd/存储目录/默认目录。仓库初始化后再比较目标与 worktree 的 Git common-dir，并把 canonical worktree 路径用于执行；DT replay 和 merge 复用同一权威解析。greenfield 附件由 `manifest.repo.localPath` 写入，目录可在 D 创建前不存在，D 可先 mkdir 再 git init。
 - **证据**：`src/services/worktree-binding.ts`、`src/services/kanban-provider.ts`；`tests/services/worktree-binding.test.ts`、`tests/services/kanban-provider.test.ts`、`tests/services/evidence-check-hook.test.ts`。
 - **提交**：`3b059a1`（初始绑定）、`504f9b8`（重放绑定与规范路径修复）。
+
+### P1：目标仓库路径必须来自获批规格卡（Task 6）
+
+- **风险**：common-dir 只证明 worktree 与解析器选中的仓库相同，无法证明该仓库就是用户批准的仓库。D 正文与 worktree 若同时指向另一真实仓库，旧实现可能执行、重放或合并到错误目标。
+- **修复**：已批准 SpecCard 中唯一 `file-prefetch` 附件是唯一权威；D 正文必须包含唯一绝对 `TARGET_REPO` 并匹配附件。解析结果为显式 `resolved/rejected`；runner 在创建 full-access D session、询问越界授权或注入凭据前拒绝无效来源并给出修复提示。Gate bounce 且 ShellExecutor 调用数为 0；DT replay 不执行；merge 拒绝。附件路径即使暂不存在也允许 greenfield D 启动，Git common-dir/存在性只在仓库初始化后的 gate/merge 环节检查。
+- **返工与旧卡**：D 返工按整行复制含空格的 `TARGET_REPO`；不从附件替缺失 marker。已批准 SpecCard 不能原地编辑/增加附件，且链投影仍绑定首张 SpecCard；缺少或有歧义的仓库附件无法在当前链修复，必须通过新的 `/openspec` 重建链，并在批准前配置唯一有效的 `file-prefetch` 目标。marker 与批准目标不一致时同样 fail-closed，不回退猜测。
+- **证据**：`src/dispatcher/target-repo.ts`、`agent-runner.ts`、`phase-model.ts`、`src/services/kanban-provider.ts`、`merge-gate.ts`、`kanban-service.ts`；对应 target-repo、agent-runner、provider、evidence-check-hook、merge-gate、kanban-service 定向测试。
+- **greenfield 来源确认**：`prefix-router.ts` 对每个 `/openspec` 链都从 `planning.checklist.manifest.repo.localPath` 添加 file-prefetch 附件；greenfield 不例外。附件代表获批路径，不代表目录已经存在。
 
 ### P1：执行结果不能被输出文本伪装
 
@@ -155,7 +163,7 @@ tests/e2e/prompt-loader-composition.test.ts
 - 摘要每个父卡一行，包含事件类型、seq、状态；无事件明确 `unverified`。不读出或序列化 event payload，不注入 detail、reason、output tail、command 或原始命令输出。
 - 提示说明 passed 是 system gate 执行 D 声明命令并接受结果；skipped/缺失为 unverified；failed 可能来自 preflight 或命令失败，不能推断已执行。DT 继续独立审查范围，禁止重跑任意 D 命令或绕过只读 ToolGuard。
 - 未新增工具/API、依赖或权限；E2 `danger-full-access` 保持不变。全量测试留给控制器。
-- 本次会话未提供 `multi_agent_v1` 子代理派发工具；实现与 diff 复核由控制器完成，未将串行自审标称为独立子代理审查。
+- Task 5 由子代理 `01a14ad5-964c-7fd1-84e5-913dfc9bad2b` 实施；之后派发的整分支独立审查覆盖了 Task 5，并发现本审计前述目标仓库权威缺口。Task 6 修复后的独立复审状态仍待确认；本清单不把控制器验证称为子代理复审。
 
 ### TDD 与验证记录
 
@@ -212,3 +220,61 @@ tests/dispatcher/task-context.test.ts
 ```
 
 最终 Task 5 commit ID 在完成报告中给出。
+
+## Task 6：目标仓库授权来源 fail-closed
+
+### 修复结论
+
+- 已批准 SpecCard 的唯一 `file-prefetch` 附件是仓库目标唯一权威。必须存在已批准且绑定当前链的 SpecCard、唯一绝对附件 ref、以及唯一绝对 `TARGET_REPO` marker；附件和正文路径均真实路径规范化后必须相同，D 派发授权会同时 canonicalize workspace 与 target。
+- 解析器不检查附件目录是否已存在：greenfield 附件由 `/openspec` 从 `manifest.repo.localPath` 写入，D 可在目录尚不存在时启动并先创建目录。Git common-dir/存在性留在仓库初始化后的 gate/merge 环节检查。
+- 无可信来源时，AgentRunner 在 D session、越界授权询问、setup/凭据注入前给出 comment 并 block。D gate 记 gate-failed、ShellExecutor 调用为 0；DT replay 不调用执行器且留下目标拒绝原因；merge 返回 failed。已批准 SpecCard 的附件不能原地编辑/添加，链投影仍绑定首张 SpecCard；缺失或歧义附件必须提示用户通过新的 `/openspec` 重建链，并在批准前提供唯一有效的 file-prefetch 目标。
+- D 返工只复制唯一完整 `TARGET_REPO` 行，保留含空格路径；不会从附件替缺失正文 marker。`TARGET_BRANCH` 仍按安全单 token 解析。目标路径不可信时不提供猜测或附件 fallback。
+- `danger-full-access` 和有效目标位于会话 workspace 外时的用户授权询问均保留。此授权仍不构成文件系统沙箱。
+
+### TDD、定向验证与构建
+
+| 阶段 | 命令 | 原始结果 / 退出码 |
+|---|---|---|
+| RED：正文路径不再是权威 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-red-20261018 npm test -- tests/dispatcher/target-repo.test.ts` | 10 failed、1 passed；旧实现仍优先返回正文仓库；exit 1 |
+| RED：greenfield 目标目录允许尚不存在 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-greenfield-red-20261018 npm test -- tests/dispatcher/target-repo.test.ts` | 1 failed、11 passed；旧存在性检查拒绝附件路径；exit 1 |
+| RED：返工保留含空格路径 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-rework-red-20261018b npm test -- tests/domain/kanban-service.test.ts -t "copies only truthful execution environment"` | 1 failed、74 skipped；旧 `\\S+` 截断为 `/approved/workspace`；exit 1 |
+| RED：修复授权后重新派发 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-reapprove-red-20261018 npm test -- tests/dispatcher/agent-runner.test.ts -t "creates a fresh D session after the target is approved"` | 1 failed、70 skipped；旧逻辑在 pre-session block 后误走 resume；exit 1 |
+| GREEN：resolver / DT replay / merge | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-core-green-20261018 npm test -- tests/dispatcher/target-repo.test.ts tests/services/evidence-check-hook.test.ts tests/dispatcher/merge-gate.test.ts` | 3 files passed、36/36；exit 0 |
+| GREEN：provider gate / 实际第二仓库攻击 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-provider-final-isolated-20261018 npm test -- tests/services/kanban-provider.test.ts` | `Test Files 1 passed (1)`、`Tests 39 passed (39)`；exit 0。D 正文与 worktree 同指第二真实 Git 仓库时 ShellExecutor 调用数为 0 |
+| GREEN：D runner 错仓与 greenfield 启动 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-runner-final-20261018 npm test -- tests/dispatcher/agent-runner.test.ts -t "rejects a second existing Git repo|starts from an approved greenfield path|creates a fresh D session after the target is approved"` | `Tests 3 passed | 68 skipped (71)`；exit 0。错仓在 session setup 前 block；批准且尚不存在的 greenfield 路径允许 create D session |
+| GREEN：D 返工 marker | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-rework-final-20261018 npm test -- tests/domain/kanban-service.test.ts -t "copies only truthful execution environment"` | `Tests 1 passed | 74 skipped (75)`；exit 0 |
+| GREEN：修复/重新批准后 fresh D session | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-reapprove-persist-green-20261018b npm test -- tests/dispatcher/agent-runner.test.ts -t "creates a fresh D session after the target is approved"` | 1 passed、70 skipped；exit 0；第二次 dispatch 使用新建 AgentRunner，验证依赖持久事件而非实例内记忆 |
+| Prompt composition | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-prompt-final-20261018 npm test -- tests/e2e/prompt-loader-composition.test.ts` | `Test Files 1 passed (1)`、`Tests 1 passed (1)`；exit 0 |
+| Typecheck | `rtk npm run typecheck` | 输出 `> tsc -p tsconfig.json --noEmit`；exit 0 |
+| Build | `rtk npm run build` | 输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`、`build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)`；exit 0 |
+| whitespace check | `rtk git diff --check` | 无输出；exit 0 |
+
+Task 6 初始实现经独立整分支审查，审查发现本节记录的 symlink 授权 P1；本次已补修复和定向测试。历史定向回归 80 项记录不替代下方 follow-up 验证。完整测试包按范围留给控制器；profile/live ShellExecutor 未验收。follow-up diff 没有新的独立子代理复审，最终报告会明确区分自动验证与独立审查状态。
+
+### P1 复审补充：符号链接越界
+
+- 独立整分支复审发现 workspace 内 symlink 指向外部 Git 仓库时，词法前缀判断会漏掉越界授权询问。
+- 修复后，已有路径均通过 `realpath`；greenfield 缺失后缀由最近可解析祖先的 realpath 拼回。workspace 和 target 同时 canonicalize；无法解析的符号链接或 realpath 错误在 session/setup 前 block。越界授权问答与阻塞说明均显示 canonical target。
+- 回归覆盖：workspace 内 symlink 指向外部目录；批准附件 symlink 返回 realpath；外部 alias 下的 greenfield 仍判越界；workspace symlink canonicalization；dangling symlink 与 loop fail-closed；workspace 内不存在的 greenfield 判 inside；workspace 外不存在的 greenfield 在 D session 前请求授权并显示 canonical target。
+- 凭据边界：AgentRunner 回归断言拒绝授权后 `agents.create` 未调用；源码中 setup callback 与 `injectGitCredentials` 仅在 session create 之后执行，因此该断言证明凭据注入未启动，不增加额外测试 seam。
+- Merge branch guard：非法 branch metadata 用例传入有效 `approvedRepo`，避免先在 target-repo 授权处退出；该断言现在覆盖 branch validation。
+- 错误恢复：批准卡附件缺失或歧义时，不能提示“修复并重新批准此卡”。卡片编辑/加附件只允许 draft，链投影绑定首张 SpecCard；必须让用户通过新的 `/openspec` 重建链，并在批准前配置一个有效的仓库附件。greenfield 在 D session setup 时可能还没有 HTTP `origin`，PAT 注入因此可能跳过；当前 feature push 可选，尚无证据证明这阻断预期流程。本项只记录限制，不扩大凭据处理。
+- 本轮对复审发现的 P1 作了针对性修复与控制器验证；此 follow-up 没有新的独立子代理复审，本清单不把自审称为独立复审。
+
+### 2026-10-18 follow-up 验证
+
+| 检查 | 命令 | 原始结果 / 退出码 |
+|---|---|---|
+| RED：路径前缀绕过 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-symlink-red-20261018 npm test -- tests/dispatcher/target-repo.test.ts tests/dispatcher/agent-runner.test.ts -t 'isPathInside resolves|contains missing greenfield|fails closed when realpath|approved symlink'` | `target-repo.test.ts` 3 failed、13 skipped；旧词法 containment 把 workspace 内外部 symlink、外部 alias greenfield、loop 都判 inside；AgentRunner 标题未匹配过滤器而未运行；exit 1 |
+| RED：D 授权问答 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-symlink-runner-red-20261018 npm test -- tests/dispatcher/agent-runner.test.ts -t 'asks permission for an in-workspace symlink'` | 1 failed、71 skipped；旧逻辑没有弹出权限问题；exit 1 |
+| 外部 greenfield 边界 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-greenfield-outside-20261018b npm test -- tests/dispatcher/agent-runner.test.ts -t 'non-existent external greenfield target'` | 1 passed、72 skipped；canonical 最近祖先 + 缺失后缀出现在权限问题中，拒绝后 `agents.create` 未调用；exit 0 |
+| 定向回归 | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task6-final-focused-20261018c npm test -- tests/dispatcher/target-repo.test.ts tests/dispatcher/agent-runner.test.ts tests/dispatcher/merge-gate.test.ts tests/services/kanban-provider.test.ts tests/services/evidence-replay.test.ts tests/services/evidence-check-hook.test.ts tests/domain/kanban-service.test.ts tests/domain/kanban-service-gates.test.ts --reporter=dot` | 8 files passed、280/280 tests；exit 0 |
+| Typecheck | `rtk npm run typecheck` | 输出 `> tsc -p tsconfig.json --noEmit`；exit 0 |
+| Build 与生成文件 | `rtk npm run build` | 输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`、`build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)`；exit 0 |
+| Diff whitespace | `rtk git diff --check` | 无输出；exit 0 |
+
+本次没有运行完整测试套件；按请求留给控制器。上表的定向验证不代表 DSH profile/live ShellExecutor 验收。
+
+首轮 8 文件回归有 1 项 merge 期望值仍使用 macOS `/var` 词法路径；改为 `realpathSync(repo)` 后最终 280/280 通过。外部 greenfield 测试首轮也因 `/private/var` 含 `/var` 子串导致否定断言过宽；改为精确匹配问答目标字段后 1/1 通过。两次均为测试断言修正，最终实现验证使用上表命令。
+
+Task 6 commit ID 在最终交付报告中给出。两份外层计划文档只在外层工作区原地更新，保持未暂存、未提交。

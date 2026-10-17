@@ -1,19 +1,26 @@
-import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
-import { isAlreadyMerged, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';
+import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';
 
 function dTask(body: string): Task {
   return { id: 't_d', chainId: 'ch_1', title: 'd', body, assignee: 'd', status: 'done', mode: 'execute', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_d', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' };
 }
 
-function stateWith(d: Task, metadata: Record<string, unknown>, events: Array<{ taskId: string | null; kind: string; payload: Record<string, unknown>; author?: string }>): BoardState {
-  const chains = new Map([['ch_1', { id: 'ch_1', title: 'c', status: 'awaiting-merge-confirm' as const, rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
-  return { chains, tasks: new Map([[d.id, d]]), specCards: new Map(), handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), events: events as KanbanEvent[] };
+function stateWith(d: Task, metadata: Record<string, unknown>, events: Array<{ taskId: string | null; kind: string; payload: Record<string, unknown>; author?: string }>, approvedRepo?: string): BoardState {
+  const chains = new Map([['ch_1', { id: 'ch_1', title: 'c', status: 'awaiting-merge-confirm' as const, rootTaskId: null, specCardId: approvedRepo ? 'sc_1' : null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
+  const specCards = approvedRepo ? new Map([['sc_1', {
+    id: 'sc_1', chainId: 'ch_1', status: 'approved' as const,
+    sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+    attachments: [{ name: 'approved repository', kind: 'file-prefetch' as const, ref: approvedRepo }],
+    targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+  }]]) : new Map();
+  return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), events: events as KanbanEvent[] };
 }
 
 describe('resolveMergeInput', () => {
@@ -21,9 +28,9 @@ describe('resolveMergeInput', () => {
     const repo = mkdtempSync(join(tmpdir(), 'merge-input-'));
     try {
       const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=main`);
-      const state = stateWith(d, { branch: 'feat/abc', worktree_dir: '/work/feature' }, []);
+      const state = stateWith(d, { branch: 'feat/abc', worktree_dir: '/work/feature' }, [], repo);
       expect(resolveMergeInput(d, state, '/fallback')).toEqual({
-        repoDir: repo, targetBranch: 'main', featureBranch: 'feat/abc', greenfield: false, worktreeDir: '/work/feature',
+        repoDir: realpathSync(repo), targetBranch: 'main', featureBranch: 'feat/abc', greenfield: false, worktreeDir: '/work/feature',
       });
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
@@ -32,16 +39,38 @@ describe('resolveMergeInput', () => {
     const repo = mkdtempSync(join(tmpdir(), 'merge-input-card-'));
     try {
       const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=body-main`);
-      const state = stateWith(d, { branch: 'feat/change' }, []);
+      const state = stateWith(d, { branch: 'feat/change' }, [], repo);
       state.chains.set('ch_1', { ...state.chains.get('ch_1')!, specCardId: 'sc_1' });
       state.specCards.set('sc_1', {
         id: 'sc_1', chainId: 'ch_1', status: 'approved',
         sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-        attachments: [], targetBranch: 'release/stable', rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+        attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }], targetBranch: 'release/stable', rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       });
       expect(resolveMergeInput(d, state, '/fallback')?.targetBranch).toBe('release/stable');
-      expect(resolveMergeInput(d, stateWith(d, { branch: '--upload-pack=/tmp/x' }, []), '/fallback')).toBeNull();
+      expect(resolveMergeInput(d, stateWith(d, { branch: '--upload-pack=/tmp/x' }, [], repo), '/fallback')).toBeNull();
     } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('refuses merge when body and worktree agree on a second Git repo not approved by the SpecCard', async () => {
+    const approved = mkdtempSync(join(tmpdir(), 'merge-approved-'));
+    const foreign = mkdtempSync(join(tmpdir(), 'merge-foreign-'));
+    try {
+      execFileSync('git', ['-C', approved, 'init', '-q']);
+      execFileSync('git', ['-C', foreign, 'init', '-q']);
+      const d = dTask(`TARGET_REPO=${foreign}\nTARGET_BRANCH=main`);
+      const state = stateWith(d, { branch: 'feat/attacker', worktree_dir: foreign }, [], approved);
+      expect(resolveMergeInput(d, state, '/fallback')).toBeNull();
+      const comments: string[] = [];
+      const kanban = {
+        snapshot: async () => state,
+        comment: async (_taskId: string, body: string) => { comments.push(body); },
+      } as unknown as KanbanService;
+      const mergeAttempt = vi.fn(async () => 'merged' as const);
+      const result = await mergeDAfterReview(kanban, 'ch_1', '/fallback', mergeAttempt as never);
+      expect(result).toBe('failed');
+      expect(mergeAttempt).not.toHaveBeenCalled();
+      expect(comments[0]).toMatch(/approved|TARGET_REPO|repair/i);
+    } finally { rmSync(approved, { recursive: true, force: true }); rmSync(foreign, { recursive: true, force: true }); }
   });
 });
 

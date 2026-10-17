@@ -874,9 +874,15 @@ export class KanbanService {
     const metadata = state.handoffs.get(source.id)?.metadata ?? {};
     const chain = state.chains.get(source.chainId);
     const spec = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-    const marker = (key: string): string | undefined => source.body.match(new RegExp(key + '\\s*=\\s*(\\S+)'))?.[1];
+    const marker = (key: string): string | undefined => {
+      if (key === 'TARGET_REPO') {
+        const matches = [...source.body.matchAll(/^[\t ]*TARGET_REPO[\t ]*=[\t ]*([^\r\n]*)[\t ]*$/gm)];
+        return matches.length === 1 ? matches[0]![1]!.trim() || undefined : undefined;
+      }
+      return source.body.match(/^[\t ]*TARGET_BRANCH[\t ]*=[\t ]*(\S+)/m)?.[1];
+    };
     const environment = source.assignee === 'd'
-      ? { TARGET_REPO: marker('TARGET_REPO') ?? spec?.attachments.find(a => a.kind === 'file-prefetch')?.ref,
+      ? { TARGET_REPO: marker('TARGET_REPO'),
           TARGET_BRANCH: spec?.status === 'approved' ? spec.targetBranch ?? marker('TARGET_BRANCH') : marker('TARGET_BRANCH'),
           branch: metadata['branch'], worktree_dir: metadata['worktree_dir'] }
       : { artifacts_path: metadata['artifacts_path'], page_path: metadata['page_path'] };

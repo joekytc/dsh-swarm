@@ -1354,13 +1354,17 @@ describe('focused rework body', () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'fix', ownerSessionId: 's' }, 'human');
-      const source = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=/repo\nTARGET_BRANCH=develop\nORIGINAL_WORKFLOW\n## 评审遗留建议\nKeep this original advice' }, 'v');
+      const approvedRepo = '/approved/workspace repo';
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', 'develop');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: approvedRepo }, 'v');
+      await svc.approveSpecCard(card.id, 'human');
+      const source = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${approvedRepo}\nTARGET_BRANCH=develop\nORIGINAL_WORKFLOW\n## 评审遗留建议\nKeep this original advice` }, 'v');
       await svc.claimTask(source.id, 'system');
       await svc.completeTask(source.id, { summary: 'baseline implementation', metadata: { changed_files: ['src/a.ts'], commit_hash: 'abcd', branch: 'feat/a', worktree_dir: '/repo-wt', tdd: { test_files: ['a.test.ts'] }, arbitrary: 'DO_NOT_COPY' }, completedAt: Date.now() }, 'd', { boundTaskId: source.id });
       const rework = await svc.createReworkTask({ sourceTaskId: source.id, reviewTaskId: 'dt', reason: 'failed validation', issues: [{ severity: 'high', title: 'fix state', resolved: false, detail: 'FULL_ISSUE_DETAIL', refs: ['1.1'], legacy: true, evidence: { file: '/evidence/fix.log', command: 'npm test', exit: 1 } }] }, 'system');
       expect(rework.body.replace(/```[\s\S]*?```/g, '').match(/^## /gm)).toHaveLength(4);
       expect(rework.body).toContain('\n## 评审遗留建议\nKeep this original advice');
-      expect(rework.body).toContain('TARGET_REPO=/repo');
+      expect(rework.body).toContain(`TARGET_REPO=${approvedRepo}`);
       expect(rework.body).toContain('TARGET_BRANCH=develop');
       expect(rework.body).toContain('worktree_dir=/repo-wt');
       expect(rework.body).toContain('branch=feat/a');

@@ -121,6 +121,9 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
     const svc = env.provider.service;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: env.repo, checklistContractVersion: 1 }, 'human');
     env.chainId = chain.id;
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+    await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: env.repo }, 'v');
+    await svc.approveSpecCard(card.id, 'human');
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
     await svc.claimTask(p.id, 'system');
     await svc.completeTask(p.id, {
@@ -129,7 +132,7 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
       completedAt: Date.now(),
     }, 'p', { boundTaskId: p.id });
     env.pTaskId = p.id;
-    const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+    const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${env.repo}`, parents: [p.id] }, 'v');
     await svc.claimTask(d.id, 'system');
     env.dTaskId = d.id;
   }
@@ -186,10 +189,13 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
       const svc = env.provider.service;
       // legacy 链：无 checklist_contract 的 P 也能交付，D 无合同放行
       const legacyChain = await svc.createChain({ title: 'legacy', ownerSessionId: 's', workspaceDir: env.repo }, 'human');
+      const legacyCard = await svc.createSpecCard(legacyChain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(legacyCard.id, { name: 'approved repository', kind: 'file-prefetch', ref: env.repo }, 'v');
+      await svc.approveSpecCard(legacyCard.id, 'human');
       const lp = await svc.createTask({ chainId: legacyChain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(lp.id, 'system');
       await svc.completeTask(lp.id, { summary: 'plan', metadata: { artifacts_path: env.contract.artifactsPath, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: lp.id });
-      const ld = await svc.createTask({ chainId: legacyChain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [lp.id] }, 'v');
+      const ld = await svc.createTask({ chainId: legacyChain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${env.repo}`, parents: [lp.id] }, 'v');
       await svc.claimTask(ld.id, 'system');
       const legacyDone = await svc.completeTask(ld.id, dHandoff(env, 'beefbeef'), 'd', { boundTaskId: ld.id });
       expect(legacyDone.status).toBe('done');
@@ -318,7 +324,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。
    *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
    *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
-  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean } = {}): Promise<Env> {
+  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean; markerRepo?: string } = {}): Promise<Env> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
@@ -359,10 +365,14 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     const provider = new KanbanProvider(ctx, cfg, configProvider);
     const svc = provider.service;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+    await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
+    await svc.approveSpecCard(card.id, 'human');
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
     await svc.claimTask(p.id, 'system');
     await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: repo, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-    const d = await svc.createTask({ chainId: chain.id, title: 'd', body: opts.targetRepo === false ? dBody : `TARGET_REPO=${repo}\n${dBody}`, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+    const markerRepo = opts.markerRepo ?? repo;
+    const d = await svc.createTask({ chainId: chain.id, title: 'd', body: opts.targetRepo === false ? dBody : `TARGET_REPO=${markerRepo}\n${dBody}`, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
     await svc.claimTask(d.id, 'system');
     return { root, repo, wt, provider, chainId: chain.id, pTaskId: p.id, dTaskId: d.id, live, shellCalls };
   }
@@ -482,19 +492,39 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
-  it.each(['', 'TARGET_REPO=/nonexistent/dsh-swarm-task1-target'])('skips unresolved target %j without using workspace/storage fallback', async (body) => {
-    const env = await setup(body, false, { targetRepo: false });
+  it('rejects a second real repository selected by both D body and worktree before ShellExecutor', async () => {
+    const env = await setup('', false);
+    try {
+      const foreign = join(env.root, 'foreign');
+      mkdirSync(foreign);
+      git(foreign, 'init', '-b', 'feat');
+      git(foreign, 'config', 'user.name', 'tester');
+      git(foreign, 'config', 'user.email', 'tester@test');
+      const foreignEnv = { ...env, repo: foreign, wt: foreign };
+      const command = 'go test ./...';
+      const hash = commitMakefile(foreignEnv, command);
+      const attack = await setup('', false, { markerRepo: foreign });
+      try {
+        const handoff = tddHandoff({ ...attack, repo: foreign, wt: foreign }, command, hash);
+        await expect(attack.provider.service.completeTask(attack.dTaskId, handoff, 'd', { boundTaskId: attack.dTaskId }))
+          .rejects.toThrow(/approved|TARGET_REPO|repository/i);
+        expect(attack.shellCalls).toEqual([]);
+        expect(await kinds(attack)).toContain('task/gate-failed');
+      } finally { rmSync(attack.root, { recursive: true, force: true }); }
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('bounces a D card with no TARGET_REPO marker instead of falling back to the approved attachment', async () => {
+    const env = await setup('', false, { targetRepo: false });
     try {
       const command = 'go test ./...';
       const hash = commitMakefile(env, command);
-      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
-      expect(done.status).toBe('done');
+      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/TARGET_REPO|marker|approved/i);
       const state = await env.provider.service.snapshot();
-      const skipped = state.events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
-      expect(skipped?.payload.reason).toContain('target repository unavailable');
-      expect(skipped?.payload.reason).toContain('session-evidence: unavailable');
+      const failed = state.events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-failed');
+      expect(failed?.payload.detail).toMatch(/TARGET_REPO|marker|approved/i);
       expect(env.shellCalls).toEqual([]);
-      expect(await kinds(env)).not.toContain('task/gate-passed');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 

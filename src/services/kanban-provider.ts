@@ -67,8 +67,11 @@ export class KanbanProvider extends Service {
           taskId: task.id, command, liveAgents: listLiveAgents(this.ctx),
           cwd: resolveSessionCwd(this.ctx, task, state),
         });
+        const target = resolveTargetRepoDir(task, state);
+        if (target.kind === 'rejected')
+          return { ok: false, detail: traced(`target repository rejected: ${target.reason} command not executed`) };
         const binding = await checkWorktreeBinding({
-          targetRepoDir: resolveTargetRepoDir(task, state, this.gateLogDir, false),
+          targetRepoDir: target.repoDir,
           worktreeDir: metadata['worktree_dir'],
         });
         if (binding.kind === 'alarm-skip') return { skipped: true, reason: traced(binding.reason) };
@@ -326,15 +329,20 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
       const issues = (handoff.metadata?.['review_evidence'] as { issues?: unknown } | undefined)?.issues;
       // Replay may only execute in the canonical, repository-bound parent-D directory.
       let worktreeDir: string | null = null;
+      let targetRepoFailure: string | null = null;
       const parentD = parentTasks.find((t) => t.assignee === 'd' && t.mode === 'execute');
       if (cfg.enabled && Array.isArray(issues) && issues.length > 0 && parentD) {
-        const binding = await checkWorktreeBinding({
-          targetRepoDir: resolveTargetRepoDir(parentD, state, '', false),
-          worktreeDir: state.handoffs.get(parentD.id)?.metadata?.['worktree_dir'],
-        });
-        if (binding.kind === 'bound') worktreeDir = binding.workdir;
+        const target = resolveTargetRepoDir(parentD, state);
+        if (target.kind === 'rejected') targetRepoFailure = target.reason;
+        else {
+          const binding = await checkWorktreeBinding({
+            targetRepoDir: target.repoDir,
+            worktreeDir: state.handoffs.get(parentD.id)?.metadata?.['worktree_dir'],
+          });
+          if (binding.kind === 'bound') worktreeDir = binding.workdir;
+        }
       }
-      const evidenceResults = Array.isArray(issues) && issues.length > 0
+      const rawEvidenceResults = Array.isArray(issues) && issues.length > 0
         ? await checkIssueEvidence({
           issues,
           replayEnabled: cfg.enabled, timeoutMs: cfg.timeoutMs, allowPrefixes: cfg.allowPrefixes,
@@ -344,6 +352,9 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
           exec: worktreeDir ? deps.exec?.() ?? null : null,
         })
         : [];
+      const evidenceResults = targetRepoFailure
+        ? rawEvidenceResults.map((result) => ({ ...result, detail: [result.detail, targetRepoFailure].filter(Boolean).join('; ') }))
+        : rawEvidenceResults;
       const results = [...evidenceResults, ...delegationResults];
       return results.length > 0 ? { results } : null;
     } catch (error) {

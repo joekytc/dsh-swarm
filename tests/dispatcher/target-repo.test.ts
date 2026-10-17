@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isPathInside, resolveTargetRepoDir } from '../../src/dispatcher/target-repo.js';
+import { classifyPathContainment, isPathInside, resolveTargetRepoDir } from '../../src/dispatcher/target-repo.js';
 import type { BoardState, SpecCard, Task } from '../../src/domain/types.js';
 
 function task(body: string, chainId = 'ch_1'): Task {
@@ -13,46 +13,112 @@ function stateWithCard(card: SpecCard | null, chainId = 'ch_1'): BoardState {
   const specCards = card ? new Map([['sc_1', card]]) : new Map();
   return { chains, tasks: new Map(), specCards, handoffs: new Map(), auditWarnings: new Map(), events: [] };
 }
+function specCard(repo: string, opts: { status?: 'draft' | 'approved'; refs?: string[] } = {}): SpecCard {
+  return {
+    id: 'sc_1', chainId: 'ch_1', status: opts.status ?? 'approved',
+    sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+    attachments: (opts.refs ?? [repo]).map((ref, i) => ({ name: `repo ${i + 1}`, kind: 'file-prefetch' as const, ref })),
+    targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+  };
+}
 
-describe('resolveTargetRepoDir (R20 D execute cwd)', () => {
-  it('prefers the TARGET_REPO marker in the task body (existing dir)', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'repo-'));
+describe('resolveTargetRepoDir (D execution target authority)', () => {
+  it('accepts one absolute body marker only when it normalizes to the approved attachment', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'approved-repo-'));
     try {
-      const fallback = '/nonexistent/fallback';
-      const got = resolveTargetRepoDir(task(`TARGET_REPO=${dir}\n执行规格卡 solution/testing`), stateWithCard(null), fallback);
-      expect(got).toBe(dir);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      const state = stateWithCard(specCard(repo));
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${join(repo, 'sub', '..')}\nexecute`), state);
+      expect(result).toEqual({ kind: 'resolved', repoDir: realpathSync(repo) });
+    } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
-  it('falls back to the spec card file-prefetch attachment ref', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'repo2-'));
+  it('resolves an approved matching greenfield target before its directory exists', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'greenfield-parent-'));
+    const repo = join(parent, 'not-created-yet');
     try {
-      const card: SpecCard = {
-        id: 'sc_1', chainId: 'ch_1', status: 'approved',
-        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-        attachments: [{ name: 'repo facts', kind: 'file-prefetch', ref: dir }],
-        targetBranch: null,
-        rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
-      };
-      // body 无 TARGET_REPO 标记 → 用规格卡附件 ref
-      const got = resolveTargetRepoDir(task('执行规格卡'), stateWithCard(card), '/fallback');
-      expect(got).toBe(dir);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(existsSync(repo)).toBe(false);
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${repo}\nGREENFIELD=1`), stateWithCard(specCard(repo)));
+      expect(result).toEqual({ kind: 'resolved', repoDir: join(realpathSync(parent), 'not-created-yet') });
+    } finally { rmSync(parent, { recursive: true, force: true }); }
   });
 
-  it('skips nonexistent candidates and falls back to the default dir', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'repo3-'));
+  it('returns the realpath for an approved repository symlink', () => {
+    const root = mkdtempSync(join(tmpdir(), 'approved-repo-realpath-'));
+    const outside = join(root, 'actual-repo');
+    const alias = join(root, 'repo-link');
     try {
-      const card: SpecCard = {
-        id: 'sc_1', chainId: 'ch_1', status: 'approved',
-        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-        attachments: [{ name: 'file-prefetch', kind: 'file-prefetch', ref: '/nonexistent/repo' }],
-        targetBranch: null,
-        rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
-      };
-      const got = resolveTargetRepoDir(task('TARGET_REPO=/also/nonexistent'), stateWithCard(card), dir);
-      expect(got).toBe(dir); // 回退默认（已存在）
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      mkdirSync(outside);
+      symlinkSync(outside, alias, 'dir');
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${alias}`), stateWithCard(specCard(alias)));
+      expect(result).toEqual({ kind: 'resolved', repoDir: realpathSync(outside) });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('rejects an approved attachment whose symlink cannot be resolved', () => {
+    const root = mkdtempSync(join(tmpdir(), 'approved-repo-dangling-'));
+    const alias = join(root, 'repo-link');
+    try {
+      symlinkSync(join(root, 'missing-target'), alias, 'dir');
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${alias}`), stateWithCard(specCard(alias)));
+      expect(result).toMatchObject({ kind: 'rejected', code: 'attachment-path-invalid' });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('does not trust a body marker or fall back when the approved SpecCard is missing', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'unapproved-repo-'));
+    try {
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${repo}`), stateWithCard(null));
+      expect(result.kind).toBe('rejected');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['missing file-prefetch attachment', []],
+    ['ambiguous file-prefetch attachments', ['/one', '/two']],
+  ])('rejects %s without selecting another candidate', (_label, refs) => {
+    const repo = mkdtempSync(join(tmpdir(), 'attachment-repo-'));
+    try {
+      const state = stateWithCard(specCard(repo, { refs }));
+      const result = resolveTargetRepoDir(task(`TARGET_REPO=${repo}`), state);
+      if (result.kind !== 'rejected') throw new Error('expected target resolution to be rejected');
+      expect(result.kind).toBe('rejected');
+      expect(result.reason).toContain('/openspec');
+      expect(result.reason).not.toContain('重新批准');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('fails closed when a legacy SpecCard has no attachments array', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'legacy-spec-card-'));
+    try {
+      const card = { ...specCard(repo), attachments: undefined } as unknown as SpecCard;
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${repo}`), stateWithCard(card)).kind).toBe('rejected');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('rejects an unapproved SpecCard even when its attachment and body match', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'draft-repo-'));
+    try {
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${repo}`), stateWithCard(specCard(repo, { status: 'draft' }))).kind).toBe('rejected');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['missing marker', 'implement the card'],
+    ['relative marker', 'TARGET_REPO=repo'],
+    ['mismatched marker', 'TARGET_REPO=/another/existing/repository'],
+    ['ambiguous markers', 'TARGET_REPO=/repo-a\nTARGET_REPO=/repo-b'],
+  ])('rejects a %s instead of using the attachment or fallback', (_label, body) => {
+    const repo = mkdtempSync(join(tmpdir(), 'marker-repo-'));
+    try {
+      expect(resolveTargetRepoDir(task(body), stateWithCard(specCard(repo))).kind).toBe('rejected');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('rejects a relative approved attachment and never resolves it against process cwd', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'relative-attachment-'));
+    try {
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${repo}`), stateWithCard(specCard(repo, { refs: ['repo'] }))).kind).toBe('rejected');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
   it('isPathInside: parent containment（含等于）', () => {
@@ -61,20 +127,59 @@ describe('resolveTargetRepoDir (R20 D execute cwd)', () => {
     expect(isPathInside(ws + '/repo', ws)).toBe(true);
     expect(isPathInside(ws + '/repo/sub', ws)).toBe(true);
     expect(isPathInside('/Users/jc/Documents/other/repo', ws)).toBe(false);
-    expect(isPathInside('/Users/jc/Documents/workspaceX', ws)).toBe(false); // 前缀陷阱
+    expect(isPathInside('/Users/jc/Documents/workspaceX', ws)).toBe(false);
   });
 
-  it('resolves relative marker against process cwd', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'repo4-'));
+  it('isPathInside resolves an in-workspace symlink to its external real target', () => {
+    const root = mkdtempSync(join(tmpdir(), 'containment-symlink-'));
+    const ws = join(root, 'workspace');
+    const outside = join(root, 'outside');
+    const link = join(ws, 'repo-link');
     try {
-      const cwd = process.cwd();
-      process.chdir(dir);
-      try {
-        mkdirSync(join(dir, 'sub'));
-        const got = resolveTargetRepoDir(task('TARGET_REPO=sub'), stateWithCard(null), '/fallback');
-        // macOS getcwd 规范化 /var → /private/var，故用解析后的 cwd 断言
-        expect(got).toBe(join(process.cwd(), 'sub'));
-      } finally { process.chdir(cwd); }
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      mkdirSync(ws);
+      mkdirSync(outside);
+      symlinkSync(outside, link, 'dir');
+      expect(isPathInside(link, ws)).toBe(false);
+      expect(isPathInside(join(link, 'future-repo'), ws)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('isPathInside contains missing greenfield paths by their nearest real ancestor', () => {
+    const root = mkdtempSync(join(tmpdir(), 'containment-greenfield-'));
+    const ws = join(root, 'workspace');
+    const wsAlias = join(root, 'workspace-alias');
+    const outside = join(root, 'outside');
+    const externalAlias = join(ws, 'external-alias');
+    try {
+      mkdirSync(ws);
+      mkdirSync(outside);
+      symlinkSync(ws, wsAlias, 'dir');
+      symlinkSync(outside, externalAlias, 'dir');
+      expect(isPathInside(join(ws, 'new', 'repo'), ws)).toBe(true);
+      expect(isPathInside(join(ws, 'new', 'repo'), wsAlias)).toBe(true);
+      expect(isPathInside(join(outside, 'new', 'repo'), ws)).toBe(false);
+      expect(isPathInside(join(externalAlias, 'new', 'repo'), ws)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('marks greenfield paths through a dangling symlink unresolved', () => {
+    const root = mkdtempSync(join(tmpdir(), 'containment-dangling-'));
+    const ws = join(root, 'workspace');
+    const dangling = join(ws, 'dangling');
+    try {
+      mkdirSync(ws);
+      symlinkSync(join(root, 'missing-target'), dangling, 'dir');
+      expect(classifyPathContainment(join(dangling, 'new-repo'), ws)).toEqual({ kind: 'unresolved' });
+      expect(isPathInside(join(dangling, 'new-repo'), ws)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('fails closed when realpath cannot resolve a symlink loop', () => {
+    const root = mkdtempSync(join(tmpdir(), 'containment-loop-'));
+    const loop = join(root, 'loop');
+    try {
+      symlinkSync(loop, loop, 'dir');
+      expect(isPathInside(loop, root)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

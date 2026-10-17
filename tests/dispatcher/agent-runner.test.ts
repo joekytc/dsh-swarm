@@ -4,7 +4,7 @@ import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, readFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
@@ -737,6 +737,7 @@ describe('AgentRunner', () => {
       const svc = new KanbanService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo + '\n执行规格卡 solution/testing' }, 'v');
 
@@ -792,6 +793,7 @@ describe('AgentRunner', () => {
       const svc = new KanbanService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
       const createSpy = vi.fn();
@@ -814,6 +816,7 @@ describe('AgentRunner', () => {
       const svc = new KanbanService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
       const asked: string[] = [];
@@ -849,6 +852,165 @@ describe('AgentRunner', () => {
       const state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('done'); // 真实 complete 正常收尾（未被 protocol_violation block）
     } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('asks permission for an in-workspace symlink to an external repo and shows its canonical path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-symlink-auth-'));
+    const ws = mkdtempSync(join(tmpdir(), 'runner-symlink-auth-ws-'));
+    const externalRepo = mkdtempSync(join(tmpdir(), 'runner-symlink-auth-target-'));
+    const alias = join(ws, 'repo-link');
+    try {
+      symlinkSync(externalRepo, alias, 'dir');
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: alias }, 'v');
+      await svc.approveSpecCard(card.id, 'human');
+      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + alias }, 'v');
+      const asked: string[] = [];
+      const createSpy = vi.fn(async () => { throw new Error('D session must not start after permission denial'); });
+      const ctx = {
+        get: (name: string) => {
+          if (name === 'agents') return { create: createSpy };
+          if (name === 'userQuestions') return { ask: async (req: { questions: Array<{ question: string; detail: string }> }) => {
+            asked.push(req.questions[0]!.question + '\n' + req.questions[0]!.detail);
+            return { answers: [{ id: 'd-repo-permission', selected: ['不允许'] }] };
+          } };
+          return undefined;
+        },
+      };
+
+      await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
+
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain(realpathSync(externalRepo));
+      expect(asked[0]).not.toContain(alias);
+      expect(createSpy).not.toHaveBeenCalled();
+      expect((await svc.snapshot()).tasks.get(t.id)!.status).toBe('blocked');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(externalRepo, { recursive: true, force: true });
+    }
+  });
+
+  it('asks permission for a non-existent external greenfield target using its canonical path before creating D session', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-'));
+    const ws = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-ws-'));
+    const externalParent = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-parent-'));
+    const target = join(externalParent, 'new project', 'repo');
+    try {
+      expect(existsSync(target)).toBe(false);
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'greenfield', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: target }, 'v');
+      await svc.approveSpecCard(card.id, 'human');
+      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${target}\nGREENFIELD=1` }, 'v');
+      const asked: string[] = [];
+      const createSpy = vi.fn(async () => { throw new Error('D session must not start after permission denial'); });
+      const ctx = {
+        get: (name: string) => {
+          if (name === 'agents') return { create: createSpy };
+          if (name === 'userQuestions') return { ask: async (req: { questions: Array<{ question: string; detail: string }> }) => {
+            asked.push(req.questions[0]!.question + '\n' + req.questions[0]!.detail);
+            return { answers: [{ id: 'd-repo-permission', selected: ['不允许'] }] };
+          } };
+          return undefined;
+        },
+      };
+
+      await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
+
+      const canonicalTarget = join(realpathSync(externalParent), 'new project', 'repo');
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain(`目标仓库 ${canonicalTarget} 执行`);
+      expect(asked[0]).not.toContain(`目标仓库 ${target} 执行`);
+      expect(createSpy).not.toHaveBeenCalled();
+      expect((await svc.snapshot()).tasks.get(t.id)!.status).toBe('blocked');
+      expect(existsSync(target)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(ws, { recursive: true, force: true });
+      rmSync(externalParent, { recursive: true, force: true });
+    }
+  });
+
+  it('D(execute) rejects a second existing Git repo before permission, session setup, or credentials', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'runner-d-authority-'));
+    const ws = mkdtempSync(join(tmpdir(), 'runner-d-authority-ws-'));
+    const approved = join(ws, 'approved');
+    const foreign = mkdtempSync(join(tmpdir(), 'runner-d-foreign-'));
+    try {
+      execFileSync('git', ['init', '-q', approved]);
+      execFileSync('git', ['init', '-q', foreign]);
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: approved }, 'v');
+      await svc.approveSpecCard(card.id, 'human');
+      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${foreign}` }, 'v');
+      const createSpy = vi.fn(async () => { throw new Error('unexpected D session creation'); });
+      const askSpy = vi.fn(async () => ({ answers: [{ id: 'd-repo-permission', selected: ['允许'] }] }));
+      const ctx = { get: (name: string) => name === 'agents' ? { create: createSpy } : name === 'userQuestions' ? { ask: askSpy } : undefined };
+      const runner = new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('blocked');
+      expect(state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked')?.payload['reason']).toMatch(/approved|TARGET_REPO|repair/i);
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(askSpy).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); rmSync(foreign, { recursive: true, force: true }); }
+  });
+
+  it('D(execute) starts from an approved greenfield path before its directory exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-d-greenfield-'));
+    const ws = mkdtempSync(join(tmpdir(), 'runner-d-greenfield-ws-'));
+    const repo = join(ws, 'new project');
+    try {
+      expect(existsSync(repo)).toBe(false);
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'greenfield', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
+      await svc.approveSpecCard(card.id, 'human');
+      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}\nGREENFIELD=1` }, 'v');
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) };
+      const createSpy = vi.fn(async () => ({ agent }));
+      const askSpy = vi.fn();
+      const ctx = { get: (name: string) => name === 'agents' ? { create: createSpy } : name === 'userQuestions' ? { ask: askSpy } : undefined };
+      await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(askSpy).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
+  });
+
+  it('creates a fresh D session after the target is approved and a pre-session block is unblocked', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-d-reapprove-'));
+    const ws = mkdtempSync(join(tmpdir(), 'runner-d-reapprove-ws-'));
+    const repo = join(ws, 'new repo');
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'reapprove', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
+      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}` }, 'v');
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) };
+      const createSpy = vi.fn(async () => ({ agent }));
+      const resumeSpy = vi.fn(async () => { throw new Error('must create a session after pre-session block'); });
+      const ctx = fakeCtx({ create: createSpy, resume: resumeSpy });
+
+      await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
+      expect((await svc.snapshot()).tasks.get(t.id)!.status).toBe('blocked');
+      await svc.approveSpecCard(card.id, 'human');
+      await svc.unblockTask(t.id, 'approved target and D card repaired', 'human');
+      await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
+
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(resumeSpy).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
   });
 
   it('resume after protocol violation injects review guidance (block reason + recent comments)', async () => {
@@ -1216,7 +1378,9 @@ describe('AgentRunner', () => {
       expect(ctx).toContain('provider=jz model=deepseek-v4-flash');
       expect(ctx).toContain("sub:'managed'");
       expect(ctx).toContain('不得当现状');
-      expect(ctx).toContain('按 D 声明的 `tdd.runner`/`tdd.command` 复核');
+      expect(ctx).toContain('unverified (no direct D(execute) parent in this chain)');
+      expect(ctx).toContain('D 卡 complete 本身不证明闸已执行');
+      expect(ctx).toContain('不得重跑任意 D 命令或绕过 DT 只读 ToolGuard');
       expect(ctx).toContain('全量结果仅留痕不阻断');
       expect(ctx).toContain('禁止以范围外基线失败否定任务相关验证');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1295,11 +1459,10 @@ describe('AgentRunner', () => {
 async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' | 'review-impl' | 'kb', opts: { v1: boolean; refs?: string[]; targetBranch?: string } = { v1: true }) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-'));
   const svc = new KanbanService(new FileEventStore(dir));
-  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', ...(opts.v1 ? { checklistContractVersion: 1 as const } : {}) }, 'human');
-  if (opts.targetBranch) {
-    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', opts.targetBranch);
-    await svc.approveSpecCard(card.id, 'human');
-  }
+  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: dir, ...(opts.v1 ? { checklistContractVersion: 1 as const } : {}) }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', opts.targetBranch);
+  await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: dir }, 'v');
+  await svc.approveSpecCard(card.id, 'human');
   const contract = {
     checklistContractVersion: 1 as const,
     artifactsPath: '/ws/main/openspec/changes/add-tab',
@@ -1321,7 +1484,7 @@ async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' |
     await svc.claimTask(d.id, 'system');
     await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a'], commit_hash: 'abc123', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'] } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
   }
-  const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee, mode }, 'v');
+  const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee, mode, ...(assignee === 'd' ? { body: `TARGET_REPO=${dir}` } : {}) }, 'v');
   return { svc, dir, t, contract };
 }
 
@@ -1442,27 +1605,30 @@ describe('D 首卡子代理驱动注入', () => {
   });
 });
 
-// S8（执行闸 v2）：D 上下文必须告诉模型「闸会真跑你声明的命令」，而非旧的「闸只核验」。
-describe('D 执行者职责注入（执行闸 v2 文案）', () => {
-  it('首轮：说明闸会真实执行 tdd.command（只跑该命令、环境类失败不计账）', async () => {
+// D context explains the gate's conditional execution and evidence boundary.
+describe('D 执行者职责注入（条件执行与证据边界）', () => {
+  it('首轮：说明启用闸且前置门通过后才执行；complete 不证明命令运行', async () => {
     const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1'] });
     try {
       const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
       expect(text).toContain('## 执行者职责');
-      expect(text).toContain('真实执行你声明的 tdd.command');
+      expect(text).toContain('gates.enabled=true');
+      expect(text).toContain('目标仓库绑定、command/source、test_files、分支等前置门均通过后');
+      expect(text).toContain('complete 本身不证明命令运行');
       expect(text).toContain('argv 形式的单条命令');
       expect(text).toContain('不额外跑 build');
-      expect(text).toContain('环境类失败不计你的账');
+      expect(text).toContain('归环境类留痕、不计账');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('返工：同样说明闸会真实执行 tdd.command 且环境类失败不计账', async () => {
+  it('返工：仍说明条件执行和 complete 证据边界', async () => {
     const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1'] });
     try {
       const task = { ...t, reworkOfTaskId: 'source-d', reviewStatus: 'pending' as const };
       const text = buildContext(stubConfigProvider(), task, await svc.snapshot(), false);
-      expect(text).toContain('真实执行你声明的 tdd.command');
-      expect(text).toContain('不计你的账');
+      expect(text).toContain('gates.enabled=true');
+      expect(text).toContain('目标仓库绑定、command/source、test_files、分支等前置门均通过后');
+      expect(text).toContain('complete 本身不证明命令运行');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -1645,7 +1811,8 @@ it('DT resume refreshes current review-engine procedure and scoped test discipli
     expect(managed).toContain('provider=current-provider model=current-model');
     expect(managed).toContain("ocr_review{sub:'managed'");
     expect(managed).toContain('status !==');
-    expect(managed).toContain('按 D 声明的 `tdd.runner`/`tdd.command` 复核');
+    expect(managed).toContain('unverified (no direct D(execute) parent in this chain)');
+    expect(managed).toContain('不得重跑任意 D 命令或绕过 DT 只读 ToolGuard');
     expect(managed).toContain('全量结果仅留痕不阻断');
     expect(managed).not.toContain('FULL_BODY_MUST_NOT_REPLAY');
     config.reviewEngine.mode = 'delegate';
