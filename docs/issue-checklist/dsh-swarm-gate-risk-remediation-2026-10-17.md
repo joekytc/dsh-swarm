@@ -52,7 +52,7 @@
 
 - **E2 残余风险**：`ShellExecutor` 使用 `danger-full-access`。`workspaceRoot` 不是沙箱边界；D 声明的命令仍能访问宿主文件和进程。仓库身份绑定不改变这一点。本轮没有降级策略，也没有声称已隔离执行。
 - **运行态验收**：未重启现有 DSH profile，也未读取更新后持久化的 ShellExecutor 事件。因此没有真实 profile 通过证据。
-- **闸结果可观测性**：当前 `buildContext` 不注入 `task/gate-*` 事件；`kanban_show` 返回 task/handoff/comments，`kanban_chain` 返回 handoffs/comments，二者都不提供 gate-event detail。除非上下文明示提供该明细，DT 无法从当前上下文核验 D 闸是否实际执行。D 卡 complete 不能证明命令执行；无闸结果明细时必须将 D-gate execution 标记为 unverified 并报告证据缺口，不能由 D complete 推断已执行，也不能重跑任意 D 命令或绕过 DT 只读 guard。`src/domain/write-markers.ts` 的 `BASH_WRITE_RE` 包含 `make`，因此 DT 的只读 guard 会拒绝 `make test`；本轮不扩展 API 或上下文注入，作为保留的可观测性与验证限制。
+- **闸结果可观测性（Task 5 已实现上下文摘要）**：`kanban_show` 仍只返回 task/handoff/comments，`kanban_chain` 仍只返回 handoffs/comments；`buildContext` 为 DT 加入只读摘要，每个直接同链 D(execute) 父卡仅显示最新一条 system `task/gate-*` 事件的类型、seq 和状态。`task/gate-passed` 表示 system gate 执行了 D 声明命令并接受结果；`task/gate-skipped` 或无事件为 unverified；`task/gate-failed` 可能是执行前置门或命令失败，不能单独证明命令执行。摘要不含事件 detail、reason、output tail、命令或原始输出。DT 仍须独立判断验证范围，保持只读，不得重跑任意 D 命令或绕过 ToolGuard。`src/domain/write-markers.ts` 的 `BASH_WRITE_RE` 仍包含 `make`，因此 DT 只读 guard 会拒绝 `make test`；本项不新增工具/API，也不改变权限。
 - **外层计划文档状态**：`docs/superpowers/plans/dsh-swarm-language-agnostic-verification-plan-2026-10-16.md` 与 `docs/superpowers/plans/dsh-swarm-gate-sequence-diagram-2026-10-17.md` 已在外层工作区更新：§1–§8 为历史设计、§9 为当前模型；E2、E4/E5/E6/E7、shell-runner 组件名称、目标仓库绑定及 T6/T10/T14 迁移均已同步。父仓库状态为两份文件未跟踪，属于预先存在的外层文件；它们保持未提交，也不纳入本嵌套仓库提交。
 - **全量集成验证**：Task 2 记录的全包结果为 1719/1726，7 个失败与基线相同；Task 3 的全包运行没有可恢复的最终摘要。本轮 Task 4 不运行全量套件。最终全量套件、集成 typecheck/build 和 whole-branch 独立复审证据均待控制器验证；这里不推断或填造结果。
 
@@ -146,3 +146,69 @@ tests/e2e/prompt-loader-composition.test.ts
 `docs/superpowers/plans/2026-10-17-dsh-swarm-gate-risk-remediation.md` 保持未跟踪、未暂存；外层两份计划也不属于本提交。
 
 最终全分支独立复审与全量集成结果仍待单独核验；本表只记录本轮定向验证，不替代未运行的全量套件或 whole-branch review。
+
+## Task 5：DT 直接 D 父卡 gate 状态摘要
+
+### 修复范围
+
+- `src/dispatcher/task-context.ts` 仅为 DT 上下文挑选同链、直接 D(execute) 父卡的 system `task/gate-passed`、`task/gate-failed`、`task/gate-skipped` 事件；每个父卡仅输出 seq 最新的一条，resume 与首次上下文都覆盖。
+- 摘要每个父卡一行，包含事件类型、seq、状态；无事件明确 `unverified`。不读出或序列化 event payload，不注入 detail、reason、output tail、command 或原始命令输出。
+- 提示说明 passed 是 system gate 执行 D 声明命令并接受结果；skipped/缺失为 unverified；failed 可能来自 preflight 或命令失败，不能推断已执行。DT 继续独立审查范围，禁止重跑任意 D 命令或绕过只读 ToolGuard。
+- 未新增工具/API、依赖或权限；E2 `danger-full-access` 保持不变。全量测试留给控制器。
+- 本次会话未提供 `multi_agent_v1` 子代理派发工具；实现与 diff 复核由控制器完成，未将串行自审标称为独立子代理审查。
+
+### TDD 与验证记录
+
+| 检查 | 命令 | 原始结果 / 退出码 |
+|---|---|---|
+| RED（首次实现前） | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task5-red-20261018 npm test -- tests/dispatcher/task-context.test.ts` | exit 1；14 tests 中新增 4 项失败、原有 10 项通过，失败原因是上下文尚无 gate 摘要 |
+| Focused GREEN | `rtk env DSH_HOME=/private/tmp/dsh-swarm-task5-verify-20261018 npm test -- tests/dispatcher/task-context.test.ts` | exit 0；1 file、15/15 tests 通过 |
+| Typecheck | `rtk npm run typecheck` | exit 0；输出 `> tsc -p tsconfig.json --noEmit` |
+| Build 与生成文件审查 | `rtk npm run build` | exit 0；输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`、`build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)`；已核对 `lib/dispatcher/task-context.js` 仅含对应源文件生成改动 |
+
+### Task 5 原始验证输出
+
+Focused GREEN（exit 0）：
+
+```text
+> @joekytc/dsh-swarm@0.5.2 test
+> vitest run tests/dispatcher/task-context.test.ts
+
+ RUN  v3.2.7 /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher
+
+ ✓ tests/dispatcher/task-context.test.ts (15 tests) 247ms
+
+ Test Files  1 passed (1)
+      Tests  15 passed (15)
+```
+
+Typecheck（exit 0）：
+
+```text
+> tsc -p tsconfig.json --noEmit
+```
+
+Build（exit 0）：
+
+```text
+> tsc -p tsconfig.build.json && npm run build:client
+> node scripts/build-client.mjs
+build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)
+```
+
+本轮回归覆盖：双 D 父卡分别只显示各自最新事件；不显示旧事件；排除非 system、非直接父卡及跨链事件；缺失/跳过标为 unverified；detail/reason/output tail/raw command output 不泄露；resume context 同样注入；非 DT context 不注入。
+
+### Task 5 提交边界
+
+仅提交 Task 5 所属 source、test、生成 `lib/dispatcher/task-context.js` 与本审计清单。两份外层 `docs/superpowers/plans/` 文件在外层工作区原地更新，保持未暂存、未提交，不计入嵌套仓库提交。
+
+提交前以 `rtk git diff --cached --name-only` 核验，staged path 恰为：
+
+```text
+docs/issue-checklist/dsh-swarm-gate-risk-remediation-2026-10-17.md
+lib/dispatcher/task-context.js
+src/dispatcher/task-context.ts
+tests/dispatcher/task-context.test.ts
+```
+
+最终 Task 5 commit ID 在完成报告中给出。

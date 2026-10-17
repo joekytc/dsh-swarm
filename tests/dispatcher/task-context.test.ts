@@ -19,6 +19,7 @@ describe('task context', () => {
       const context = buildContext(configProvider, task, state, false);
       expect(context).toContain('metadata.worktree_dir（当前执行 worktree 的非空绝对路径');
       expect(context).toContain('metadata.worktree_dir');
+      expect(context).not.toContain('## D gate event summary');
       const resumeContext = buildContext(configProvider, task, state, true);
       expect(resumeContext).toContain('worktree_dir(absolute execution path)');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -180,6 +181,120 @@ describe('task context', () => {
       expect(context).not.toContain('DUPLICATED_IMPLEMENTATION_SUMMARY');
       expect(context).not.toContain('SELF_REVIEW_DUPLICATE');
       expect(context).not.toContain('IRRELEVANT_PARENT_METADATA');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('summarizes only the latest system gate event for each direct D execute parent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gates-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT gate evidence', ownerSessionId: 's' }, 'human');
+      const firstD = await service.createTask({ chainId: chain.id, title: 'First D parent', assignee: 'd', mode: 'execute' }, 'v');
+      const secondD = await service.createTask({ chainId: chain.id, title: 'Second D parent', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [firstD.id, secondD.id] }, 'v');
+      const state = await service.snapshot();
+      state.events.push(
+        { seq: 81, chainId: chain.id, taskId: firstD.id, kind: 'task/gate-passed', payload: {}, author: 'system', at: 1 },
+        { seq: 82, chainId: chain.id, taskId: secondD.id, kind: 'task/gate-failed', payload: {}, author: 'system', at: 2 },
+        { seq: 85, chainId: chain.id, taskId: firstD.id, kind: 'task/gate-failed', payload: {}, author: 'system', at: 3 },
+        { seq: 86, chainId: chain.id, taskId: secondD.id, kind: 'task/gate-passed', payload: {}, author: 'system', at: 4 },
+      );
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, false);
+      const gateSummary = context.split('## D gate event summary (read-only)\n')[1]?.split('\n\n## ')[0] ?? '';
+      expect(context).toContain(`latest task/gate-failed seq=85 status=failed; execution unverified (D parent ${firstD.id})`);
+      expect(context).toContain(`latest task/gate-passed seq=86 status=verified (D parent ${secondD.id})`);
+      expect(gateSummary.match(/^- latest /gm)).toHaveLength(2);
+      expect(context).not.toContain(`seq=81`);
+      expect(context).not.toContain(`seq=82`);
+      expect(context).toContain('task/gate-passed means the system gate executed the D-declared command and accepted its result');
+      expect(context).toContain('task/gate-failed may be a preflight or command failure and does not by itself prove execution');
+      expect(buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, true))
+        .toContain(`latest task/gate-failed seq=85 status=failed; execution unverified (D parent ${firstD.id})`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('excludes non-system, non-parent and cross-chain gate events', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-scope-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT gate scope', ownerSessionId: 's' }, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D parent', assignee: 'd', mode: 'execute' }, 'v');
+      const unrelatedD = await service.createTask({ chainId: chain.id, title: 'Unrelated D', assignee: 'd', mode: 'execute' }, 'v');
+      const otherChain = await service.createChain({ title: 'Other chain', ownerSessionId: 's' }, 'human');
+      const otherChainD = await service.createTask({ chainId: otherChain.id, title: 'Other-chain D', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      state.events.push(
+        { seq: 91, chainId: chain.id, taskId: d.id, kind: 'task/gate-passed', payload: {}, author: 'human', at: 1 },
+        { seq: 92, chainId: chain.id, taskId: unrelatedD.id, kind: 'task/gate-failed', payload: {}, author: 'system', at: 2 },
+        { seq: 93, chainId: otherChain.id, taskId: otherChainD.id, kind: 'task/gate-passed', payload: {}, author: 'system', at: 3 },
+        { seq: 94, chainId: otherChain.id, taskId: d.id, kind: 'task/gate-failed', payload: {}, author: 'system', at: 4 },
+      );
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, false);
+      expect(context).toContain(`unverified (no system gate event; D parent ${d.id})`);
+      for (const seq of [91, 92, 93, 94]) expect(context).not.toContain(`seq=${seq}`);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['missing event', []],
+    ['skipped event', [{ seq: 91, kind: 'task/gate-skipped' as const, payload: { reason: 'SKIPPED_REASON_SECRET' } }]],
+  ])('marks %s as unverified', async (_label, gateEvents) => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-unverified-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT missing gate event', ownerSessionId: 's' }, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      state.events.push(...gateEvents.map(event => ({
+        seq: event.seq,
+        chainId: chain.id,
+        taskId: d.id,
+        kind: event.kind,
+        payload: event.payload,
+        author: 'system',
+        at: event.seq,
+      })));
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, false);
+      if (gateEvents.length === 0) {
+        expect(context).toContain(`unverified (no system gate event; D parent ${d.id})`);
+      } else {
+        expect(context).toContain(`latest task/gate-skipped seq=91 status=unverified (D parent ${d.id})`);
+        expect(context).not.toContain('SKIPPED_REASON_SECRET');
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not expose gate detail, reason, output tail or raw command output in DT context', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-redaction-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'DT gate redaction', ownerSessionId: 's' }, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      const state = await service.snapshot();
+      state.events.push({
+        seq: 101,
+        chainId: chain.id,
+        taskId: d.id,
+        kind: 'task/gate-passed',
+        payload: {
+          detail: 'DETAIL_SECRET', reason: 'REASON_SECRET', outputTail: 'OUTPUT_TAIL_SECRET',
+          output: 'RAW_COMMAND_OUTPUT_SECRET', command: 'RAW_COMMAND_SECRET',
+        },
+        author: 'system',
+        at: 1,
+      });
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, false);
+      expect(context).toContain('latest task/gate-passed seq=101 status=verified');
+      for (const secret of ['DETAIL_SECRET', 'REASON_SECRET', 'OUTPUT_TAIL_SECRET', 'RAW_COMMAND_OUTPUT_SECRET', 'RAW_COMMAND_SECRET']) {
+        expect(context).not.toContain(secret);
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
