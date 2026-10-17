@@ -1346,17 +1346,19 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(d).toContain('source');
     expect(d).not.toContain('固定用 vitest'); // 旧框架硬绑定已废除
   });
-  it('S8: D 模板说明闸会真实执行声明的命令（argv 单条 + 环境类失败不计账 + 不额外跑 build）', () => {
+  it('D 模板说明命令只在开关与前置门通过后执行（其余留痕，不额外跑 build）', () => {
     const d = PHASE_INSTRUCTIONS.d!;
-    expect(d).toContain('真实执行'); // 新口径：闸不再只核验，会在 worktree 里跑 command
+    expect(d).toContain('gates.enabled=true');
+    expect(d).toContain('目标仓库 Git common-dir 绑定成功');
+    expect(d).toContain('全部通过后');
+    expect(d).toContain('不能声称命令已运行');
     expect(d).toContain('argv');
     expect(d).toContain('单条');
-    expect(d).toContain('不计你的账'); // 环境类失败（命令不存在/超时/依赖不可达）
+    expect(d).toContain('超时优先归环境类');
+    expect(d).toContain('ShellExecutor 缺失或调用被拒');
+    expect(d).toContain('任何非零退出码，都打回');
     expect(d).toContain('不会额外跑 build'); // E8：只跑声明的测试命令
     expect(d).toContain('逐字一致'); // runner 须与 DT review_evidence.test.runner 一致
-    expect(d).not.toContain('闸不执行任何命令'); // 旧口径已删
-    expect(d).not.toContain('闸不执行命令');
-    expect(d).not.toContain('会话日志里确有该命令');
   });
   it('D records only pre-existing failures outside scoped tests and does not exempt scoped failures', () => {
     const d = PHASE_INSTRUCTIONS.d!;
@@ -1388,12 +1390,15 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(dt).toContain('留痕');
     expect(dt).toContain('不阻断');
   });
-  it('S8: DT 模板说明闸已在 D 交卡时真实执行过 command，DT 仍须独立复核', () => {
+  it('DT 模板把缺少 D 闸证据标为 unverified，仍要求独立复核', () => {
     const dt = PHASE_INSTRUCTIONS.dt!;
-    expect(dt).toContain('真实执行过');
-    expect(dt).toContain('gate detail');
-    expect(dt).toContain('独立复核');
-    expect(dt).toContain('逐字一致'); // 保留 test.runner 与 D 声明一致的既有要求
+    expect(dt).toContain('D-gate execution 标记为 unverified');
+    expect(dt).toContain('D 卡 complete 本身不证明闸已执行');
+    expect(dt).toContain('不得从 D complete/handoff 推断命令已运行');
+    expect(dt).toContain('task/gate-skipped');
+    expect(dt).toContain('task/gate-failed');
+    expect(dt).toContain('独立判断验证范围与证据充分性');
+    expect(dt).toContain('gate result/detail');
   });
   it('DT card prompt retains scoped evidence and read-only delivery guardrails without repeating the full review procedure', () => {
     const dt = PHASE_INSTRUCTIONS.dt!;
