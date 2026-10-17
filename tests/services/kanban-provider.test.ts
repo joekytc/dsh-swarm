@@ -3,7 +3,7 @@ import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, existsSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -319,7 +319,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
    *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
    *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
   async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean } = {}): Promise<Env> {
-    const root = mkdtempSync(join(tmpdir(), 'kbp-gate-'));
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
     mkdirSync(repo, { recursive: true });
@@ -424,6 +424,40 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       expect(done.status).toBe('done');
       expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
       expect(await kinds(env)).toContain('task/gate-passed');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('passes the exact canonical bound worktree to the execution plan and executor', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const alias = join(env.root, 'worktree-alias');
+      symlinkSync(env.wt, alias);
+      const handoff = tddHandoff(env, command, hash);
+      handoff.metadata.worktree_dir = alias;
+      const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      expect(env.shellCalls).toEqual([{ command, workdir: realpathSync(env.wt) }]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('rejects a trailing-whitespace alias whose trimmed path is a different repository', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const foreign = join(env.root, 'foreign');
+      mkdirSync(foreign);
+      git(foreign, 'init', '-b', 'feat');
+      symlinkSync(env.wt, `${foreign} `);
+      const handoff = tddHandoff(env, command, hash);
+      handoff.metadata.worktree_dir = `${foreign} `;
+      await expect(env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/whitespace/);
+      expect(env.shellCalls).toEqual([]);
+      expect(await kinds(env)).toContain('task/gate-failed');
+      expect(await kinds(env)).not.toContain('task/completed');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 

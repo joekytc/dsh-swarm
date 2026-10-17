@@ -16,9 +16,15 @@ export type WorktreeBindingResult =
 export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise<WorktreeBindingResult> {
   if (!input.targetRepoDir || !isAbsolute(input.targetRepoDir))
     return { kind: 'alarm-skip', reason: 'target repository unavailable; command not executed' };
-  if (typeof input.worktreeDir !== 'string' || !input.worktreeDir.trim() || !isAbsolute(input.worktreeDir))
+  if (typeof input.worktreeDir === 'string' && input.worktreeDir !== input.worktreeDir.trim())
+    return { kind: 'bounce', reason: 'invalid worktree directory: leading/trailing whitespace; command not executed' };
+  if (typeof input.worktreeDir !== 'string' || !input.worktreeDir || !isAbsolute(input.worktreeDir))
     return { kind: 'alarm-skip', reason: 'worktree directory unavailable; command not executed' };
-  const workdir = input.worktreeDir;
+  let workdir: string;
+  try { workdir = await realpath(input.worktreeDir); }
+  catch { return { kind: 'alarm-skip', reason: 'worktree directory unavailable; command not executed' }; }
+  if (workdir !== workdir.trim())
+    return { kind: 'bounce', reason: 'invalid canonical worktree directory: leading/trailing whitespace; command not executed' };
   const [targetCommon, worktreeCommon] = await Promise.all([
     gitCommonDir(input.targetRepoDir), gitCommonDir(workdir),
   ]);

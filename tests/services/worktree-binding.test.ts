@@ -27,7 +27,7 @@ describe('checkWorktreeBinding', () => {
 
   it('binds a linked worktree using the canonical common Git directory', async () => {
     expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: worktree })).toEqual({
-      kind: 'bound', workdir: worktree, commonDir: realpathSync(join(repo, '.git')),
+      kind: 'bound', workdir: realpathSync(worktree), commonDir: realpathSync(join(repo, '.git')),
     });
   });
 
@@ -35,6 +35,32 @@ describe('checkWorktreeBinding', () => {
     const alias = join(root, 'alias');
     symlinkSync(repo, alias);
     expect(await checkWorktreeBinding({ targetRepoDir: alias, worktreeDir: worktree })).toMatchObject({ kind: 'bound' });
+  });
+
+  it('returns the canonical execution path for a symlinked worktree', async () => {
+    const alias = join(root, 'worktree-alias');
+    symlinkSync(worktree, alias);
+    expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: alias })).toMatchObject({
+      kind: 'bound', workdir: realpathSync(worktree),
+    });
+  });
+
+  it.each(['leading', 'trailing'])('rejects %s whitespace in the execution path', async (side) => {
+    const worktreeDir = side === 'leading' ? ` ${worktree}` : `${worktree} `;
+    if (side === 'trailing') symlinkSync(worktree, worktreeDir);
+    expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir })).toMatchObject({
+      kind: 'bounce', reason: expect.stringContaining('whitespace'),
+    });
+  });
+
+  it('rejects a canonical worktree path ending in whitespace even through a clean alias', async () => {
+    const spaced = join(root, 'spaced-worktree ');
+    git(repo, 'worktree', 'add', '-b', 'spaced', spaced);
+    const alias = join(root, 'clean-alias');
+    symlinkSync(spaced, alias);
+    expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: alias })).toMatchObject({
+      kind: 'bounce', reason: expect.stringContaining('whitespace'),
+    });
   });
 
   it('rejects a different repository', async () => {

@@ -103,7 +103,8 @@ export class KanbanProvider extends Service {
           } catch (error) { sourceCheck = null; console.error('[dsh-swarm] gate source check failed: ' + String(error)); }
         }
         const outcome = deriveGatePlan({
-          assignee: task.assignee, mode: task.mode, handoff,
+          assignee: task.assignee, mode: task.mode,
+          handoff: { ...handoff, metadata: { ...metadata, worktree_dir: wt } },
           config: { enabled: cfg.enabled }, diffFiles, sourceCheck,
         });
         if (outcome.kind === 'silent-skip') return null; // 不适用：零事件（旧语义）
@@ -316,10 +317,6 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
       const parentTasks = task.parents
         .map((pid) => state.tasks.get(pid))
         .filter((t): t is NonNullable<typeof t> => Boolean(t));
-      const parentsWithMeta = parentTasks.map((t) => ({
-        assignee: t.assignee, mode: t.mode,
-        metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
-      }));
       // D 交卡 delegation 留痕：父卡直接取全部 parents（首评卡父卡=D 交卡，复审卡父卡=D 返工卡），
       // 只留痕不阻断——结果并入同一汇总，故 issues 为空时也可能有内容可落。
       const delegationResults = delegationTraceResults(parentTasks.map((t) => ({
@@ -327,17 +324,24 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
         metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
       })));
       const issues = (handoff.metadata?.['review_evidence'] as { issues?: unknown } | undefined)?.issues;
-      // worktree 解析边界（评审 Minor 固化）：一层 parents 解析覆盖现网全部建卡路径
-      //（首评卡 parents=d:execute；复审卡 parents=[rework 卡] 直接命中）；
-      // rework source 为 DT 卡等未命中场景 fail-safe → could-not-replay 不执行。
+      // Replay may only execute in the canonical, repository-bound parent-D directory.
+      let worktreeDir: string | null = null;
+      const parentD = parentTasks.find((t) => t.assignee === 'd' && t.mode === 'execute');
+      if (cfg.enabled && Array.isArray(issues) && issues.length > 0 && parentD) {
+        const binding = await checkWorktreeBinding({
+          targetRepoDir: resolveTargetRepoDir(parentD, state, '', false),
+          worktreeDir: state.handoffs.get(parentD.id)?.metadata?.['worktree_dir'],
+        });
+        if (binding.kind === 'bound') worktreeDir = binding.workdir;
+      }
       const evidenceResults = Array.isArray(issues) && issues.length > 0
         ? await checkIssueEvidence({
           issues,
           replayEnabled: cfg.enabled, timeoutMs: cfg.timeoutMs, allowPrefixes: cfg.allowPrefixes,
           forbidden: deps.configProvider.getEffective().gates?.forbidden,
-          worktreeDir: resolveTargetWorktree(parentsWithMeta),
+          worktreeDir,
           readFile: (p) => readFile(p, 'utf8').catch(() => null),
-          exec: deps.exec?.() ?? null,
+          exec: worktreeDir ? deps.exec?.() ?? null : null,
         })
         : [];
       const results = [...evidenceResults, ...delegationResults];

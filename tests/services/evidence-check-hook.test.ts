@@ -1,7 +1,11 @@
 // tests/services/evidence-check-hook.test.ts
 // 覆盖 kanban-provider 装配路径：父卡 delegation 留痕 + issues 三级核验 → 合并汇总。
-// 只用手造 BoardState（tasks/handoffs 两个 Map 的最小形态）+ 假 configProvider，不触真实 IO/事件存储。
-import { describe, expect, it } from 'vitest';
+// Use minimal BoardState fixtures; replay binding cases also use temporary Git repositories.
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { buildEvidenceCheckHook } from '../../src/services/kanban-provider.js';
 import type { BoardState, Handoff, Task } from '../../src/domain/types.js';
 import type { ConfigProvider } from '../../src/services/config-provider.js';
@@ -14,12 +18,12 @@ function fakeConfig(config: { evidenceReplay: ReplayCfg; gates?: { forbidden: st
 }
 
 function fakeState(input: {
-  parents: Array<{ id: string; assignee: string; mode: string }>;
+  parents: Array<{ id: string; assignee: string; mode: string; body?: string }>;
   handoffs: Map<string, Handoff>;
 }): BoardState {
   const { parents, handoffs } = input;
   const tasks = new Map(parents.map((p) => [p.id, p]));
-  return { tasks, handoffs } as unknown as BoardState;
+  return { tasks, handoffs, chains: new Map(), specCards: new Map() } as unknown as BoardState;
 }
 
 const noopHandoff = (metadata: Record<string, unknown>): Handoff => ({ summary: 'done', metadata, completedAt: 1 });
@@ -84,31 +88,6 @@ describe('buildEvidenceCheckHook（装配路径：delegation 留痕 + issues 三
     await expect(hook(dtTask(['d1']), noopHandoff({}))).resolves.toBeNull();
   });
 
-  it('注入 exec 走 L3 重放（E9 共用执行器）：onExpiry 之外的调用透传命令/执行目录', async () => {
-    const handoffs = new Map<string, Handoff>([['d1', noopHandoff({ worktree_dir: '/wt/feature' })]]);
-    const state = fakeState({ parents: [{ id: 'd1', assignee: 'd', mode: 'execute' }], handoffs });
-    const calls: Array<{ command: string; workdir: string }> = [];
-    const hook = buildEvidenceCheckHook({
-      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
-      snapshot: async () => state,
-      exec: () => async (req) => {
-        calls.push({ command: req.command, workdir: req.workdir });
-        return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
-      },
-    });
-
-    const summary = await hook(dtTask(['d1']), noopHandoff({
-      review_evidence: {
-        issues: [{
-          severity: 'high', title: 'replay target', resolved: false,
-          evidence: { file: '/nonexistent-evidence-file-xyz.txt', command: 'npm test', exit: 0 },
-        }],
-      },
-    }));
-    expect(calls).toEqual([{ command: 'npm test', workdir: '/wt/feature' }]);
-    expect(summary!.results.some((r) => r.state === 'matches')).toBe(true);
-  });
-
   it('exec 取不到（null）→ could-not-replay（不阻断）', async () => {
     const handoffs = new Map<string, Handoff>([['d1', noopHandoff({ worktree_dir: '/wt/feature' })]]);
     const state = fakeState({ parents: [{ id: 'd1', assignee: 'd', mode: 'execute' }], handoffs });
@@ -127,5 +106,100 @@ describe('buildEvidenceCheckHook（装配路径：delegation 留痕 + issues 三
       },
     }));
     expect(summary!.results.some((r) => r.state === 'could-not-replay')).toBe(true);
+  });
+});
+
+
+describe('buildEvidenceCheckHook bound parent-D replay', () => {
+  let root: string;
+  let repo: string;
+  let worktree: string;
+  let foreign: string;
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' });
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'bound-replay-')));
+    repo = join(root, 'repo');
+    worktree = join(root, 'feature');
+    foreign = join(root, 'foreign');
+    mkdirSync(repo);
+    git(repo, 'init', '-b', 'main');
+    git(repo, 'config', 'user.name', 'tester');
+    git(repo, 'config', 'user.email', 'tester@test');
+    writeFileSync(join(repo, 'README.md'), '# test\n');
+    git(repo, 'add', 'README.md');
+    git(repo, 'commit', '-m', 'init');
+    git(repo, 'worktree', 'add', '-b', 'feature', worktree);
+    mkdirSync(foreign);
+    git(foreign, 'init');
+  });
+  afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+  const review = () => noopHandoff({ review_evidence: { issues: [{
+    severity: 'high', title: 'bound replay target', resolved: false,
+    evidence: { file: join(root, 'missing-evidence.txt'), command: 'npm test', exit: 0 },
+  }] } });
+
+  function stateFor(target: string, wt: unknown): BoardState {
+    return fakeState({
+      parents: [{ id: 'd1', assignee: 'd', mode: 'execute', body: target ? `TARGET_REPO=${target}` : '' }],
+      handoffs: new Map([['d1', noopHandoff({ worktree_dir: wt })]]),
+    });
+  }
+
+  it('replays against the exact canonical bound parent-D worktree', async () => {
+    const alias = join(root, 'alias');
+    symlinkSync(worktree, alias);
+    const calls: Array<{ command: string; workdir: string }> = [];
+    const hook = buildEvidenceCheckHook({
+      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+      snapshot: async () => stateFor(repo, alias),
+      exec: () => async (req) => {
+        calls.push({ command: req.command, workdir: req.workdir });
+        return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
+      },
+    });
+    const summary = await hook(dtTask(['d1']), review());
+    expect(calls).toEqual([{ command: 'npm test', workdir: realpathSync(worktree) }]);
+    expect(summary?.results).toMatchObject([{ state: 'matches' }]);
+  });
+
+  it.each(['missing-target', 'unavailable-target', 'non-git-target', 'missing-worktree', 'unavailable-worktree', 'mismatched', 'whitespace'])
+    ('returns could-not-replay for %s with zero executor calls', async (scenario) => {
+      let target = repo;
+      let wt: unknown = worktree;
+      if (scenario === 'missing-target') target = '';
+      if (scenario === 'unavailable-target') target = join(root, 'missing-target');
+      if (scenario === 'non-git-target') { target = join(root, 'plain'); mkdirSync(target); }
+      if (scenario === 'missing-worktree') wt = undefined;
+      if (scenario === 'unavailable-worktree') wt = join(root, 'missing-worktree');
+      if (scenario === 'mismatched') wt = foreign;
+      if (scenario === 'whitespace') { wt = `${foreign} `; symlinkSync(worktree, wt as string); }
+      let calls = 0;
+      let resolutions = 0;
+      const hook = buildEvidenceCheckHook({
+        configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+        snapshot: async () => stateFor(target, wt),
+        exec: () => {
+          resolutions++;
+          return async () => {
+            calls++;
+            return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
+          };
+        },
+      });
+      const summary = await hook(dtTask(['d1']), review());
+      expect(summary?.results).toMatchObject([{ state: 'could-not-replay' }]);
+      expect(calls).toBe(0);
+      expect(resolutions).toBe(0);
+    });
+
+  it('keeps a missing executor nonblocking after a successful binding', async () => {
+    const hook = buildEvidenceCheckHook({
+      configProvider: fakeConfig({ evidenceReplay: replay(true) }),
+      snapshot: async () => stateFor(repo, worktree),
+      exec: () => null,
+    });
+    const summary = await hook(dtTask(['d1']), review());
+    expect(summary?.results).toMatchObject([{ state: 'could-not-replay', detail: expect.stringContaining('executor unavailable') }]);
   });
 });
