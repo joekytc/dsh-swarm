@@ -99,6 +99,7 @@ describe('published dsh-swarm prompt composition', () => {
       author: 'system',
       at: 2,
     });
+    const gateSkippedSeq = state.events.find(event => event.taskId === d.id && event.kind === 'task/gate-skipped')!.seq;
     const configProvider = { mode: 'remote', getEffective: () => ({ reviewEngine: { mode: 'managed', managed: { provider: 'fixture', model: 'fixture-model' } } }) } as never;
     const stable = (text: string): string => [
       [chain.id, '<chain>'], [specCard.id, '<spec>'], [p.id, '<p-task>'], [pt.id, '<pt-task>'], [d.id, '<d-task>'], [dt.id, '<dt-task>'],
@@ -120,8 +121,8 @@ describe('published dsh-swarm prompt composition', () => {
     expect(messages.templates.dt).toContain('D-gate execution 标记为 unverified');
     expect(messages.templates.dt).toContain('报告证据缺口');
     expect(messages.templates.dt).toContain('不得重跑任意 D 命令或绕过 DT 只读 guard');
-    expect(messages.dt).not.toContain('task/gate-skipped');
-    expect(messages.dt).not.toContain('no gate command ran');
+    expect(messages.dt).toContain(`latest task/gate-skipped seq=${gateSkippedSeq} status=unverified (D parent <d-task>)`);
+    expect(messages.dt).not.toContain('gates disabled; no gate command ran');
     expect(messages).toMatchInlineSnapshot(`
       {
         "dt": "# Task <dt-task>: Implementation review
@@ -138,8 +139,13 @@ describe('published dsh-swarm prompt composition', () => {
       ## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）
       - reviewEngine.mode = managed（managed: provider=fixture model=fixture-model）
       - 托管：调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）
-      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。若上下文没有提供 D 闸结果与明细，将 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 guard。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，如实说明缺证。若有闸结果明细，核对其与实际命令、退出结果和 worktree 的对应关系；skipped 不证明命令运行或通过，failed 可能是执行前打回或运行失败。无论是否有闸明细，仍须独立判断验证范围和证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
+      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，task/gate-passed 表示闸已执行 D 声明命令并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能仅凭事件类型推断执行。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
       - 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。
+
+      ## D gate event summary (read-only)
+      - latest task/gate-skipped seq=9 status=unverified (D parent <d-task>)
+      - task/gate-passed means the system gate executed the D-declared command and accepted its result; task/gate-skipped or no event means unverified; task/gate-failed may be a preflight or command failure and does not by itself prove execution.
+      - This summary omits event detail and command output. DT must review verification scope independently, remain read-only, and never rerun arbitrary D commands or bypass its ToolGuard.
 
       ## Spec card (approved)
       problem: APPROVED_PROBLEM
