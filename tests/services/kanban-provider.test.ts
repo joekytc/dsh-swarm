@@ -17,11 +17,25 @@ import type { Handoff } from '../../src/domain/types.js';
 // 执行闸探针：给 `node:child_process` 装记录型包装（转发真实实现，行为不变），用于断言闸执行
 // **走宿主 ShellExecutor（测试注入的假 shell 服务）而非自建 spawn**；kanban-provider 自身 git 调用保留，
 // 断言按 argv 限定范围（只允许 `git ...`，不得出现 shell 包装或声明命令）。
-const spawned = vi.hoisted(() => ({ calls: [] as Array<{ command: string; args: string[] }> }));
+const spawned = vi.hoisted(() => ({
+  calls: [] as Array<{ command: string; args: string[] }>,
+  identityFault: null as 'hang' | 'overflow' | 'throw' | null,
+}));
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
     ...actual,
+    execFile: ((command: string, args: readonly string[], options: unknown, callback: unknown) => {
+      spawned.calls.push({ command, args: [...args] });
+      if (command === 'git' && args.includes('--git-common-dir') && spawned.identityFault) {
+        if (spawned.identityFault === 'throw') throw new Error('identity probe unavailable');
+        const script = spawned.identityFault === 'hang'
+          ? 'setInterval(() => {}, 1000)'
+          : 'process.stdout.write("x".repeat(1024 * 1024))';
+        return (actual.execFile as (...a: unknown[]) => unknown)(process.execPath, ['-e', script], options, callback);
+      }
+      return (actual.execFile as (...a: unknown[]) => unknown)(command, args, options, callback);
+    }) as typeof actual.execFile,
     spawn: ((command: string, args?: readonly string[], options?: unknown) => {
       spawned.calls.push({ command: String(command), args: [...(args ?? [])] });
       return (actual.spawn as (...a: unknown[]) => unknown)(command, args, options);
@@ -276,18 +290,20 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   interface ShellCall { command: string; workdir: string }
   interface ShellResult { exitCode: number | null; signal?: string | null; timedOut?: boolean; stdout?: string; stderr?: string }
   type ShellImpl = (spec: { command: string; workdir: string }) => ShellResult
-  interface Env { root: string; wt: string; provider: KanbanProvider; chainId: string; pTaskId: string; dTaskId: string; live: LiveAgent[]; shellCalls: ShellCall[] }
+  interface Env { root: string; repo: string; wt: string; provider: KanbanProvider; chainId: string; pTaskId: string; dTaskId: string; live: LiveAgent[]; shellCalls: ShellCall[] }
 
   // 每个用例独立 $DSH_HOME：事件存储与会话落盘都落在临时目录（不触碰真实 home）
   let dshHome = '';
   let prevHome: string | undefined;
   beforeEach(() => {
+    spawned.identityFault = null;
     prevHome = process.env.DSH_HOME;
     dshHome = mkdtempSync(join(tmpdir(), 'kbp-dsh-home-'));
     process.env.DSH_HOME = dshHome;
     mkdirSync(join(dshHome, 'sessions'), { recursive: true }); // 宿主必有会话落盘根；空根 ≠ 不可读
   });
   afterEach(() => {
+    spawned.identityFault = null;
     if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
     rmSync(dshHome, { recursive: true, force: true });
   });
@@ -302,7 +318,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。
    *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
    *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
-  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null } = {}): Promise<Env> {
+  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean } = {}): Promise<Env> {
     const root = mkdtempSync(join(tmpdir(), 'kbp-gate-'));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
@@ -346,9 +362,9 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
     await svc.claimTask(p.id, 'system');
     await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: repo, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-    const d = await svc.createTask({ chainId: chain.id, title: 'd', body: dBody, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
+    const d = await svc.createTask({ chainId: chain.id, title: 'd', body: opts.targetRepo === false ? dBody : `TARGET_REPO=${repo}\n${dBody}`, assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
     await svc.claimTask(d.id, 'system');
-    return { root, wt, provider, chainId: chain.id, pTaskId: p.id, dTaskId: d.id, live, shellCalls };
+    return { root, repo, wt, provider, chainId: chain.id, pTaskId: p.id, dTaskId: d.id, live, shellCalls };
   }
 
   /** 会话事件（落盘/live 同形态）：该命令的 bash 调用 + 结果（H2：退出码只以文本标记出现）。 */
@@ -396,6 +412,143 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       tdd: { runner: 'unit', command, source: 'Makefile#test', test_files: ['tests/a.test.js'], test_first: true },
     },
     completedAt: Date.now(),
+  });
+
+  it('accepts a linked worktree of the declared target repository', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      expect(env.wt).not.toBe(env.repo);
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
+      expect(await kinds(env)).toContain('task/gate-passed');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('rejects a different repository before any ShellExecutor call', async () => {
+    const env = await setup('', false);
+    try {
+      const other = join(env.root, 'other');
+      mkdirSync(other);
+      git(other, 'init', '-b', 'feat');
+      git(other, 'config', 'user.name', 'tester');
+      git(other, 'config', 'user.email', 'tester@test');
+      const command = 'go test ./...';
+      const foreign = { ...env, wt: other };
+      const hash = commitMakefile(foreign, command);
+      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(foreign, command, hash), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/repository mismatch/);
+      expect(env.shellCalls).toEqual([]);
+      const detail = await detailOf(env, 'task/gate-failed');
+      expect(detail).toContain('repository mismatch');
+      expect(detail).toContain('session-evidence: unavailable');
+      expect(await kinds(env)).not.toContain('task/completed');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it.each(['', 'TARGET_REPO=/nonexistent/dsh-swarm-task1-target'])('skips unresolved target %j without using workspace/storage fallback', async (body) => {
+    const env = await setup(body, false, { targetRepo: false });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const state = await env.provider.service.snapshot();
+      const skipped = state.events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(skipped?.payload.reason).toContain('target repository unavailable');
+      expect(skipped?.payload.reason).toContain('session-evidence: unavailable');
+      expect(env.shellCalls).toEqual([]);
+      expect(await kinds(env)).not.toContain('task/gate-passed');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it.each(['hang', 'overflow', 'throw'] as const)('skips a Git identity probe that encounters %s without executing', async (fault) => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      spawned.identityFault = fault;
+      const started = Date.now();
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      expect(Date.now() - started).toBeLessThan(7000);
+      const skipped = (await env.provider.service.snapshot()).events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(skipped?.payload.reason).toContain('Git identity unavailable');
+      expect(skipped?.payload.reason).toContain('session-evidence: unavailable');
+      expect(env.shellCalls).toEqual([]);
+    } finally { spawned.identityFault = null; rmSync(env.root, { recursive: true, force: true }); }
+  }, 10000);
+
+  it.each([1, 126, 127])('keeps exit %d with command-not-found output as a gate failure', async (exitCode) => {
+    const env = await setup('', false, { shell: () => ({ exitCode, stdout: 'bash: go: command not found' }) });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      liveFor(env, sessionEvents(command, { text: 'ok' }));
+      await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId }))
+        .rejects.toThrow(/执行闸未通过/);
+      expect(await detailOf(env, 'task/gate-failed')).toContain('session-evidence: hit-ok');
+      expect(await kinds(env)).not.toContain('task/gate-skipped');
+      expect(env.shellCalls).toHaveLength(1);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('includes session trace in an environment skip', async () => {
+    const env = await setup('', false, { shell: () => ({ exitCode: null, timedOut: true }) });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      liveFor(env, sessionEvents(command, { text: 'ok' }));
+      await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      const skipped = (await env.provider.service.snapshot()).events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(skipped?.payload.reason).toContain('session-evidence: hit-ok');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('ignores untracked build products in status deltas and persisted evidence', async () => {
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      writeFileSync(join(workdir, 'build-cache.tmp'), 'generated');
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(await detailOf(env, 'task/gate-passed')).not.toContain('工作区告警');
+      const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
+      expect(log).not.toContain('build-cache.tmp');
+      expect(existsSync(join(env.wt, 'build-cache.tmp'))).toBe(true);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('turns an unexpected hook error into a visible skip', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      vi.spyOn(env.provider.service, 'specCardBranchOf').mockImplementationOnce(() => { throw new Error('gate dependency failed'); });
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const skipped = (await env.provider.service.snapshot()).events.find(e => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
+      expect(skipped?.payload.reason).toContain('gate dependency failed');
+      expect(skipped?.payload.reason).toContain('session-evidence: unavailable');
+      expect(env.shellCalls).toEqual([]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  });
+
+  it('executes legacy declarations with no runner when command/source are valid', async () => {
+    const env = await setup('', false);
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const handoff = tddHandoff(env, command, hash);
+      delete (handoff.metadata.tdd as Record<string, unknown>).runner;
+      const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
   it('T4（语义反转）闸**恰执行一次**声明命令：走注入的宿主执行器，不经 child_process spawn', async () => {
@@ -510,6 +663,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       expect(detail).toContain(command);
       expect(detail).toContain('退出码 1');
       expect(detail).toContain('FAIL internal/store');
+      expect(detail).toContain('session-evidence: unavailable');
       expect(await kinds(env)).not.toContain('task/gate-passed');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
@@ -530,7 +684,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
         .find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped')!.payload['reason'])).toContain('不计 D 的账');
       // 再两轮环境类（同链新 D 卡）：全程零 gate-failed → bounces 计数保持 0 → 不进 blocked
       for (let i = 0; i < 2; i++) {
-        const d = await env.provider.service.createTask({ chainId: env.chainId, title: `d${i}`, assignee: 'd', mode: 'execute', parents: [env.pTaskId] }, 'v');
+        const d = await env.provider.service.createTask({ chainId: env.chainId, title: `d${i}`, body: `TARGET_REPO=${env.repo}`, assignee: 'd', mode: 'execute', parents: [env.pTaskId] }, 'v');
         await env.provider.service.claimTask(d.id, 'system');
         const done = await env.provider.service.completeTask(d.id, tddHandoff(env, command, hash), 'd', { boundTaskId: d.id });
         expect(done.status).toBe('done');
@@ -569,6 +723,11 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       expect(done.status).toBe('done');
       const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
       expect(String(skipped!.payload['reason'])).toContain('执行器不可用');
+      expect(String(skipped!.payload['reason'])).toContain('环境类放行（本任务累计第 1 次）');
+      expect(String(skipped!.payload['reason'])).toContain('session-evidence: unavailable');
+      const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
+      expect(log).toContain('verdict=env');
+      expect(log).toContain('宿主 shell 执行器不可用');
       expect(env.shellCalls).toEqual([]);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
@@ -580,6 +739,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       expect(done.status).toBe('done');
       const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
       expect(String(skipped!.payload['reason'])).toContain('legacy 声明缺 tdd.command/source');
+      expect(String(skipped!.payload['reason'])).toContain('session-evidence: unavailable');
       expect(env.shellCalls).toEqual([]);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
@@ -672,7 +832,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 
-  it('其他 git 故障（执行目录非仓库）→ 基准不可得 → tdd.skipped 走 alarm-skip 留痕放行', async () => {
+  it('unavailable worktree Git identity emits a visible skip', async () => {
     const env = await setup('TARGET_BRANCH=main', true);
     try {
       const handoff = dHandoff(env);
@@ -682,7 +842,9 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       const ev = (await env.provider.service.snapshot()).events
         .find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
       expect(ev).toBeDefined();
-      expect(String(ev!.payload['reason'])).toContain('diff unavailable');
+      expect(String(ev!.payload['reason'])).toContain('Git identity unavailable');
+      expect(String(ev!.payload['reason'])).toContain('session-evidence: unavailable');
+      expect(env.shellCalls).toEqual([]);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);
 

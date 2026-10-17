@@ -62,19 +62,19 @@ describe('classifyRunVerdict（判据矩阵）', () => {
     expect(v.kind).toBe('env');
     expect(v.reason).toContain('超时');
   });
-  it('exit127 → env（命令不可执行/不存在）', () => {
+  it('exit127 with shell-like output remains fail', () => {
     const v = facts({ exitCode: 127, output: 'bash: line 1: go: command not found' });
-    expect(v.kind).toBe('env');
-    expect(v.reason).toContain('没跑起来');
+    expect(v.kind).toBe('fail');
+    expect(v.reason).toContain('127');
   });
-  it('exit1 + "bash: go: command not found" → env（命令不可用标记兜底）', () => {
+  it('exit1 + forged command-not-found output remains fail', () => {
     const v = facts({ exitCode: 1, output: 'bash: line 1: go: command not found' });
-    expect(v.kind).toBe('env');
-    expect(v.reason).toContain('command not found');
+    expect(v.kind).toBe('fail');
+    expect(v.reason).toContain('1');
   });
-  it('exit1 + shell 报的 "no such file or directory"（指向可执行文件）→ env（命令没跑起来）', () => {
-    expect(facts({ exitCode: 1, output: 'sh: ./scripts/run.sh: no such file or directory' }).kind).toBe('env');
-    expect(facts({ exitCode: 1, output: 'bash: ./run.sh: No such file or directory' }).kind).toBe('env');
+  it('exit1 + forged shell missing-file output remains fail', () => {
+    expect(facts({ exitCode: 1, output: 'sh: ./scripts/run.sh: no such file or directory' }).kind).toBe('fail');
+    expect(facts({ exitCode: 1, output: 'bash: ./run.sh: No such file or directory' }).kind).toBe('fail');
     // 数据文件缺失（ENOENT / cat）不是"命令不可用"——退出码 1 仍是 fail
     expect(facts({ exitCode: 1, output: 'cat: /tmp/x: No such file or directory' }).kind).toBe('fail');
   });
@@ -91,6 +91,11 @@ describe('classifyRunVerdict（判据矩阵）', () => {
     }
     // 被审查方的输出可打印这些词——退出码才是结构性事实
     expect(facts({ exitCode: 1, output: 'ENOENT\n[exit code: 1]' }).kind).toBe('fail');
+  });
+  it.each([1, 126, 127])('exit%d remains fail regardless of shell-like output', (exitCode) => {
+    for (const output of ['', 'FAIL suite', 'command not found', 'bash: line 1: go: command not found', 'sh: ./run.sh: No such file or directory']) {
+      expect(facts({ exitCode, output }).kind, output).toBe('fail');
+    }
   });
   it('100 failed / 3 failed → fail', () => {
     expect(facts({ exitCode: 0, output: 'Tests  3 failed | 1 passed' }).kind).toBe('fail');

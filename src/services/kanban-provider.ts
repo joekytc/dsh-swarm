@@ -1,7 +1,9 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { homedir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
 import { FileEventStore } from '../domain/event-store.js';
 import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, type ExecutePlan, type GateSourceCheck } from '../domain/gate-policy.js';
@@ -42,18 +44,36 @@ export class KanbanProvider extends Service {
     // 通过后经**宿主 ShellExecutor**（`ctx.get('shell')`）真执行 D 声明的命令，由执行结果裁决；
     // 日志闸（session-tree + matchSessionRun）降级为留痕（写入 detail，**不参与 verdict**），
     // 环境类失败不计 D 的账（skipped → task/gate-skipped，不消耗 MAX_GATE_BOUNCES 预算）。
-    // hook 绝不 throw：意外异常记日志并返回 null（基建故障静默，既有决议）。
+    // Unexpected hook failures emit a visible skip; null is reserved for inapplicable gates.
     // diff 基准：规格卡 targetBranch 优先，回落 body 的 TARGET_BRANCH（resolveDiffBase）——仅供 tdd.skipped 判定。
     // 若声明值恰好是当前 feature branch（常见于 TARGET_BRANCH 指实施分支），改用 origin/HEAD；
     // 默认分支不可解析时保留 null diff，让纯策略层按既有 alarm-skip 留痕，不能把自 diff 为空误判为无测试。
     // 三态：null=silent-skip（不适用，零事件）；{skipped}=alarm-skip（legacy/核验不可得/**环境类**，不计入 bounces 预算）；
     // {ok}=执行闸裁决（ok=false → task/gate-failed，计入 bounces）。
     this.service.setGateHook(async (task, handoff): Promise<GateHookVerdict> => {
+      let sessionTrace = 'session-evidence: unavailable';
+      const traced = (detail: string): string => `${detail}｜${sessionTrace}`;
       try {
+        if (!(task.assignee === 'd' && task.mode === 'execute')) return null;
         // 热读取（同 wikiVault.baseUrl 先例，getEffective）：配置面板改 gates 后无需重建即生效。
         const cfg = configProvider.getEffective().gates ?? { enabled: true, timeoutMs: 600000, forbidden: ['rm -rf /', 'git push'] };
+        if (!cfg.enabled) return null;
         const metadata = (handoff.metadata ?? {}) as Record<string, unknown>;
-        const wt = typeof metadata['worktree_dir'] === 'string' ? metadata['worktree_dir'] : '';
+        const state = this.service.snapshotSync();
+        const tdd = metadata['tdd'] as { command?: unknown; source?: unknown } | undefined;
+        const command = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
+        const source = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
+        sessionTrace = await collectSessionTrace({
+          taskId: task.id, command, liveAgents: listLiveAgents(this.ctx),
+          cwd: resolveSessionCwd(this.ctx, task, state),
+        });
+        const binding = await checkWorktreeBinding({
+          targetRepoDir: resolveTargetRepoDir(task, state, this.gateLogDir, false),
+          worktreeDir: metadata['worktree_dir'],
+        });
+        if (binding.kind === 'alarm-skip') return { skipped: true, reason: traced(binding.reason) };
+        if (binding.kind === 'bounce') return { ok: false, detail: traced(binding.reason) };
+        const wt = binding.workdir;
         // 同步直读链规格卡 targetBranch（不 snapshot），交 resolveDiffBase 按「字段 > body 文本」取基准
         let base = resolveDiffBase(task.body ?? '', this.service.specCardBranchOf(task.chainId));
         let currentBranch: string | null = null;
@@ -72,13 +92,10 @@ export class KanbanProvider extends Service {
           // 声明的基准分支在仓库中不存在（bad revision）→ 声明方硬错误：bounce 打回修正（不静默不误警）；
           // 其余 git 故障 → diffFiles=null，deriveGatePlan 走 alarm-skip 留痕放行（基准不可得语义）。
           if (diff.error?.kind === 'bad-revision')
-            return { ok: false, detail: `声明的 diff 基准分支 ${base} 在仓库中不存在（${diff.error.message}）——修正 TARGET_BRANCH/规格卡 target_branch 后重交` };
+            return { ok: false, detail: traced(`声明的 diff 基准分支 ${base} 在仓库中不存在（${diff.error.message}）——修正 TARGET_BRANCH/规格卡 target_branch 后重交`) };
           diffFiles = diff.files;
         }
         // 核验事实（两段式：装配层取事实，纯函数只裁决）
-        const tdd = metadata['tdd'] as { command?: unknown; source?: unknown } | undefined;
-        const command = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
-        const source = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
         let sourceCheck: GateSourceCheck | null = null;
         if (wt.trim() && command && source) {
           try {
@@ -90,26 +107,20 @@ export class KanbanProvider extends Service {
           config: { enabled: cfg.enabled }, diffFiles, sourceCheck,
         });
         if (outcome.kind === 'silent-skip') return null; // 不适用：零事件（旧语义）
-        if (outcome.kind === 'alarm-skip') return { skipped: true, reason: outcome.reason };
-        if (outcome.kind === 'bounce') return { ok: false, detail: outcome.reason };
+        if (outcome.kind === 'alarm-skip') return { skipped: true, reason: traced(outcome.reason) };
+        if (outcome.kind === 'bounce') return { ok: false, detail: traced(outcome.reason) };
         // execute：分支一致性核对（⑦ 不一致由静默 skip 升级为 bounce 打回）——先核对再执行，不在错分支上跑命令
         const current = currentBranch ?? (wt.trim() ? await gitCurrentBranch(wt) : null);
+        if (current === null) return { skipped: true, reason: traced('Git branch unavailable; command not executed') };
         if (!branchMatches(current, metadata['branch']))
-          return { ok: false, detail: `分支不一致：声明 ${String(metadata['branch'] ?? '')}，实际 ${current ?? 'unknown'}——先同步分支再重交` };
+          return { ok: false, detail: traced(`分支不一致：声明 ${String(metadata['branch'] ?? '')}，实际 ${current}——先同步分支再重交`) };
         const plan = outcome.plan;
-        // 执行器**惰性取**（构造期宿主服务可能未挂载，构造期拿不到会永久失效）→ 拿不到则 run=null，走 skipped 留痕
+        // Resolve the optional executor lazily; the runner records a missing service as env.
         const exec = shellExecFrom(this.ctx);
-        // 工作区快照（E7）：执行前后各取一次 `git status --porcelain`，差异**只描述**（不清理、不回滚）
+        // Compare tracked status before/after execution without altering the worktree.
         const statusBefore = await gitStatusPorcelain(plan.workdir);
-        const run = exec === null
-          ? null
-          : await runTddCommand({ exec, timeoutMs: cfg.timeoutMs }, { command: plan.command, workdir: plan.workdir });
+        const run = await runTddCommand({ exec, timeoutMs: cfg.timeoutMs }, { command: plan.command, workdir: plan.workdir });
         const workspaceDelta = describeWorkspaceDelta(statusBefore, await gitStatusPorcelain(plan.workdir));
-        // 日志闸**降级为留痕**（E3）：结果只进 detail，绝不参与 verdict
-        const sessionTrace = await collectSessionTrace({
-          taskId: task.id, command: plan.command, liveAgents: listLiveAgents(this.ctx),
-          cwd: resolveSessionCwd(this.ctx, task, this.service.snapshotSync()),
-        });
         const verdict = resolveGateVerdict({
           plan, run,
           hooks: { sessionTrace, ...(workspaceDelta === undefined ? {} : { workspaceDelta }) },
@@ -117,15 +128,15 @@ export class KanbanProvider extends Service {
         // E10 证据落盘：每轮 execute 一条记录追加写 gate-logs/<taskId>.log，路径进 detail/reason；
         // 落盘失败不影响 verdict（旁路留档，不是判据）
         const evidence = await writeGateEvidence(this.gateLogDir, task.id, { plan, run, sessionTrace, workspaceDelta });
-        if (!('skipped' in verdict)) return { ...verdict, detail: `${verdict.detail}｜evidence: ${evidence}` };
+        if (!('skipped' in verdict)) return { ...verdict, detail: `${verdict.ok ? verdict.detail : traced(verdict.detail)}｜evidence: ${evidence}` };
         // F4：环境类放行可观测——把同 task **累计**环境类放行次数写进 reason（只观测，不改成 block；E5 不变）
         const reason = verdict.reason.includes('环境类')
           ? await this.annotateEnvSkip(task.id, verdict.reason)
           : verdict.reason;
-        return { skipped: true, reason: `${reason}｜evidence: ${evidence}` };
+        return { skipped: true, reason: `${traced(reason)}｜evidence: ${evidence}` };
       } catch (error) {
-        console.error('[dsh-swarm] gate hook failed (zero-awareness skip): ' + String(error));
-        return null;
+        console.error('[dsh-swarm] gate hook failed (visible skip): ' + String(error));
+        return { skipped: true, reason: traced('gate hook unavailable: ' + String(error)) };
       }
     });
     // PR2 评审证据核验装配：DT 卡 complete 时三级核验（缺证标记/纸面核对/白名单重放）。
@@ -266,30 +277,19 @@ async function writeGateEvidence(
 /** 工作区快照不可得标记（非仓库/git 故障）：不阻断裁决，也不产告警。 */
 const STATUS_UNAVAILABLE = '(unavailable)';
 
-/** 工作区快照：`git -C <worktree> status --porcelain`（跟踪态变更 + 未跟踪）；失败 → 不可得标记。 */
-function gitStatusPorcelain(wt: string): Promise<string> {
-  return new Promise((resolve) => {
-    const child = spawn('git', ['-C', wt, 'status', '--porcelain'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.on('error', () => resolve(STATUS_UNAVAILABLE));
-    child.on('close', (code) => resolve(code === 0 ? out : STATUS_UNAVAILABLE));
-  });
+/** Only tracked-file changes belong in the status evidence. */
+async function gitStatusPorcelain(wt: string): Promise<string> {
+  const result = await probeGit(wt, ['status', '--porcelain', '--untracked-files=no']);
+  return result.code === 0 ? result.stdout : STATUS_UNAVAILABLE;
 }
 
-/** 执行前后工作区差异（E7）：**只描述**新增未跟踪 / 被跟踪文件变更——不清理、不回滚、不阻断。
- *  快照不可得或无差异 → undefined（无告警）。 */
+/** Describe tracked status changes without cleaning, reverting, or blocking. */
 function describeWorkspaceDelta(before: string, after: string): string | undefined {
   if (before === STATUS_UNAVAILABLE || after === STATUS_UNAVAILABLE) return undefined;
   const seen = new Set(before.split('\n').filter((l) => l.trim()));
-  const added = after.split('\n').filter((l) => l.trim()).filter((l) => !seen.has(l));
-  if (added.length === 0) return undefined;
-  const untracked = added.filter((l) => l.startsWith('??')).map((l) => l.slice(3).trim());
-  const tracked = added.filter((l) => !l.startsWith('??')).map((l) => l.slice(3).trim());
-  const parts: string[] = [];
-  if (tracked.length > 0) parts.push(`被跟踪文件变更 ${summarizeFiles(tracked)}`);
-  if (untracked.length > 0) parts.push(`新增未跟踪 ${summarizeFiles(untracked)}`);
-  return parts.join('｜');
+  const tracked = after.split('\n').filter((l) => l.trim() && !l.startsWith('??') && !seen.has(l))
+    .map((l) => l.slice(3).trim());
+  return tracked.length > 0 ? `被跟踪文件变更 ${summarizeFiles(tracked)}` : undefined;
 }
 
 function summarizeFiles(files: string[]): string {
@@ -349,62 +349,47 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
   };
 }
 
-function gitCurrentBranch(wt: string): Promise<string | null> {
+/** Read-only Git probes fail visibly at callers instead of hanging or collecting unbounded output. */
+function probeGit(wt: string, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn('git', ['-C', wt, 'rev-parse', '--abbrev-ref', 'HEAD'], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.on('error', () => resolve(null));
-    child.on('close', (code) => resolve(code === 0 ? out.trim() || null : null));
+    try {
+      execFile('git', ['-C', wt, ...args], {
+        encoding: 'utf8', timeout: 5000, maxBuffer: 64 * 1024, killSignal: 'SIGKILL',
+      }, (error, stdout, stderr) => resolve({
+        code: error ? (typeof error.code === 'number' ? error.code : null) : 0,
+        stdout, stderr,
+      }));
+    } catch { resolve({ code: null, stdout: '', stderr: '' }); }
   });
 }
 
-/** origin/HEAD 的跟踪分支是当前 feature branch 被派生的默认基准。无该符号引用时返回 null。 */
-function gitDefaultBranch(wt: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const child = spawn('git', ['-C', wt, 'symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], { stdio: ['ignore', 'pipe', 'ignore'] });
-    let out = '';
-    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.on('error', () => resolve(null));
-    child.on('close', (code) => resolve(code === 0 ? out.trim() || null : null));
-  });
+async function gitCurrentBranch(wt: string): Promise<string | null> {
+  const result = await probeGit(wt, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  return result.code === 0 ? result.stdout.trim() || null : null;
 }
 
-/** git show --format= <hash> -- <path>：绑定提交中该文件的 diff；任何失败 → null（checklist fail-closed）。 */
-function gitShowFileDiff(cwd: string, commitHash: string, path: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    const child = spawn('git', ['-C', cwd, 'show', '--format=', commitHash, '--', path], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.on('error', () => resolve(null));
-    child.on('close', (code) => resolve(code === 0 ? out : null));
-  });
+/** Resolve the default upstream branch when the declared diff base equals the feature branch. */
+async function gitDefaultBranch(wt: string): Promise<string | null> {
+  const result = await probeGit(wt, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  return result.code === 0 ? result.stdout.trim() || null : null;
 }
 
-/** gitDiffNames 失败分类结果：files=null 表示不可得；error.kind 区分
- *  bad-revision（声明的基准分支不存在 → 闸门 bounce 打回）与 git-failed（其他 git 故障 → 基准不可得，alarm 放行）。 */
+async function gitShowFileDiff(wt: string, commitHash: string, relativePath: string): Promise<string | null> {
+  const result = await probeGit(wt, ['show', '--format=', commitHash, '--', relativePath]);
+  return result.code === 0 ? result.stdout : null;
+}
+
 interface DiffNamesResult {
   files: string[] | null;
   error?: { kind: 'bad-revision' | 'git-failed'; message: string };
 }
 
-/** git diff --name-only base...HEAD；失败 → files=null 并按 stderr 分类错误（见 DiffNamesResult）。 */
-function gitDiffNames(wt: string, base: string): Promise<DiffNamesResult> {
-  return new Promise((resolve) => {
-    const child = spawn('git', ['-C', wt, 'diff', '--name-only', `${base}...HEAD`], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    let err = '';
-    child.stdout.on('data', (c: Buffer) => { out += c.toString('utf8'); });
-    child.stderr.on('data', (c: Buffer) => { err += c.toString('utf8'); });
-    child.on('error', (e) => resolve({ files: null, error: { kind: 'git-failed', message: String(e) } }));
-    child.on('close', (code) => {
-      if (code !== 0) {
-        const message = err.trim() || `git diff exit ${code}`;
-        // git 对不存在分支的报错特征：`bad revision`（旧版）/ `unknown revision or path not in the working tree`（新版）
-        const kind = /bad revision|unknown revision|not a valid object name/.test(message) ? 'bad-revision' : 'git-failed';
-        return resolve({ files: null, error: { kind, message } });
-      }
-      resolve({ files: out.split('\n').map((s) => s.trim()).filter(Boolean) });
-    });
-  });
+async function gitDiffNames(wt: string, base: string): Promise<DiffNamesResult> {
+  const result = await probeGit(wt, ['diff', '--name-only', `${base}...HEAD`]);
+  if (result.code !== 0) {
+    const message = result.stderr.trim() || `git diff exit ${result.code}`;
+    const kind = result.code !== null && /bad revision|unknown revision|not a valid object name/.test(message) ? 'bad-revision' : 'git-failed';
+    return { files: null, error: { kind, message } };
+  }
+  return { files: result.stdout.split('\n').map((s) => s.trim()).filter(Boolean) };
 }
