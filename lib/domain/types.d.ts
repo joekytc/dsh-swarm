@@ -54,6 +54,8 @@ export interface ReviewEvidence {
         reason: string;
     };
     tdd?: TddEvidence;
+    /** DT 对 tdd.unavailable 计划的显式审批（D 交接侧不自行声明）。 */
+    tddUnavailableApproved?: boolean;
     test?: Record<string, unknown>;
     build?: Record<string, unknown>;
     typecheck?: Record<string, unknown>;

@@ -36,6 +36,19 @@ describe('validateReviewEvidence', () => {
     expect(dtFailOk).toEqual([]);
   });
 
+  it('DT must explicitly approve an unavailable TDD plan', () => {
+    const base = {
+      verdict: 'pass', issues: [],
+      test: { exit: 0, total: 1, runner: 'vitest' }, build: { exit: 0 }, lint: { exit: 0 },
+      diff: { files: ['a.ts'] }, git: { branch: 'x' }, openCodeReview: { conclusion: 'pass' },
+      tdd: { test_files: ['a.ts'], test_first: true },
+    };
+    const without = validateReviewEvidence('dt', handoff({ review_evidence: base }), false, null, true);
+    expect(without).toContain('review_evidence.tddUnavailableApproved 必须为 true（D 的冻结计划为 unavailable，需 DT 显式审批）');
+    const withFlag = validateReviewEvidence('dt', handoff({ review_evidence: { ...base, tddUnavailableApproved: true } }), false, null, true);
+    expect(withFlag).toEqual([]);
+  });
+
   it('complete valid evidence returns empty list', () => {
     const ptOk = handoff({
       artifacts_path: '/ws/plan.md',

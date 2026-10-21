@@ -14,4 +14,4 @@ import type { Handoff } from './types.js';
  *   trim 后非空才作为期望值，否则回落 'vitest'。
  * @returns 缺失清单（空数组 = 证据完整）。
  */
-export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, requireIssueRefs?: boolean, dRunner?: string | null): string[];
+export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, requireIssueRefs?: boolean, dRunner?: string | null, requireTddUnavailableApproval?: boolean): string[];

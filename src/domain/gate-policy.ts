@@ -314,10 +314,11 @@ export function evaluateTddGate(
     if (!plan.unavailable || !plan.unavailable.reason || plan.unavailable.evidence.length === 0) {
       return { ok: false, alarms, reason: 'unavailable 计划必须带 reason 与非空 evidence' };
     }
-    if (tdd?.unavailableApproved !== true) {
-      return { ok: false, alarms, reason: 'unavailable 计划必须经 DT 审批（tdd.unavailableApproved=true）' };
-    }
-    return { ok: true, alarms: ['alarm-skip:tdd-unavailable'] };
+    // DT 在 D 完成后审批；此处只留痕，审批由 DT 交接的 tddUnavailableApproved 强制。
+    return {
+      ok: true,
+      alarms: [tdd?.unavailableApproved === true ? 'alarm-skip:tdd-unavailable' : 'alarm-verify:tdd-unavailable-pending-dt'],
+    };
   }
 
   if (plan.docsOnly) {

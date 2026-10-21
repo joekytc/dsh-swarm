@@ -53,6 +53,8 @@ export interface ReviewEvidence {
   /** 收敛闸降级留痕（2026-09-15）：verdict 由 fail 降级为 pass 时记录原判定与原因，审计可查。 */
   downgraded?: { from: ReviewVerdict; reason: string };
   tdd?: TddEvidence;
+  /** DT 对 tdd.unavailable 计划的显式审批（D 交接侧不自行声明）。 */
+  tddUnavailableApproved?: boolean;
   test?: Record<string, unknown>;
   build?: Record<string, unknown>;
   typecheck?: Record<string, unknown>;

@@ -11,8 +11,11 @@ async function fresh(kbUrlBase?: string) {
   return { svc, dir };
 }
 
-async function createV1DtReview(svc: KanbanService) {
+async function createV1DtReview(svc: KanbanService, tddPlan?: Record<string, unknown>) {
   const chain = await svc.createChain({ title: 'v1 review refs', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+  if (tddPlan) {
+    await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, tddPlan as never);
+  }
   const p = await svc.createTask({ chainId: chain.id, title: 'plan', assignee: 'p', mode: 'openspec' }, 'v');
   const contract = {
     checklistContractVersion: 1 as const,
@@ -241,6 +244,23 @@ describe('KanbanService', () => {
     try {
       const { review } = await createV1DtReview(svc);
       const done = await svc.completeTask(review.id, dtFailHandoff({ severity: 'high', title: 'unknown ref', detail: 'checked against tasks.md by the lifecycle gate', refs: ['9.9'], resolved: false }), 'dt', { boundTaskId: review.id });
+      expect(done.status).toBe('done');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('DT must explicitly approve an unavailable TDD plan', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const { review } = await createV1DtReview(svc, { version: 1, mode: 'unavailable', unavailable: { reason: 'no node', evidence: ['node missing'] } });
+      const evidence = {
+        verdict: 'pass', issues: [],
+        test: { exit: 0, runner: 'vitest' }, build: { exit: 0 }, lint: { exit: 0 },
+        diff: { files: ['src/model.ts'] }, git: { branch: 'feat/x' }, openCodeReview: { conclusion: 'pass' },
+        tdd: { test_files: ['src/model.test.ts'], test_first: true },
+      };
+      await expect(svc.completeTask(review.id, { summary: 'rev', metadata: { review_evidence: evidence }, completedAt: Date.now() }, 'dt', { boundTaskId: review.id }))
+        .rejects.toThrow(/tddUnavailableApproved/);
+      const done = await svc.completeTask(review.id, { summary: 'rev', metadata: { review_evidence: { ...evidence, tddUnavailableApproved: true } }, completedAt: Date.now() }, 'dt', { boundTaskId: review.id });
       expect(done.status).toBe('done');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

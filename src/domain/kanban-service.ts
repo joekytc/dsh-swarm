@@ -492,11 +492,15 @@ export class KanbanService {
       }
       // DT 一致性输入通道（C7）：从 DT 卡 parents（D 交卡/返工卡，返工缺声明时沿 reworkOfTaskId 回溯原 D 卡）解析 D 声明的 tdd.runner。
       const dRunner = t.assignee === 'dt' ? resolveDeclaredRunner(t.parents, this.state.handoffs, this.state.tasks) : null;
+      const specCardId = this.state.chains.get(t.chainId)?.specCardId;
+      const unavailablePlan = t.assignee === 'dt'
+        && (specCardId ? this.state.specCards.get(specCardId)?.tddPlan?.mode : undefined) === 'unavailable';
       const missing = validateReviewEvidence(
         t.assignee === 'pt' ? 'pt' : 'dt',
         handoff,
         t.assignee === 'dt' && this.state.chains.get(t.chainId)?.checklistContractVersion === 1,
         dRunner,
+        unavailablePlan,
       );
       if (missing.length > 0) {
         throw new Error('review evidence required: ' + missing.join(', '));

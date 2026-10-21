@@ -247,11 +247,10 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
     expect(evaluateTddGate(docsPlan, meta({ skipped: { reason: 'docs-only' } }), facts({ diff: [{ status: 'A', path: 'package.json' }] })).ok).toBe(false);
   });
 
-  it('unavailable：reason + evidence + DT 审批标记齐备才放行', () => {
+  it('unavailable：reason + evidence 齐备即放行，审批交给 DT', () => {
     const unavailable: TddPlanV1 = { version: 1, mode: 'unavailable', unavailable: { reason: '无 Node 环境', evidence: ['node --version 失败'] } };
-    const r = evaluateTddGate(unavailable, meta({}), facts());
-    expect(r.ok).toBe(false);
-    expect(r.reason).toContain('unavailableApproved');
+    expect(evaluateTddGate(unavailable, meta({}), facts()))
+      .toEqual({ ok: true, alarms: ['alarm-verify:tdd-unavailable-pending-dt'] });
     expect(evaluateTddGate(unavailable, meta({ unavailableApproved: true }), facts()))
       .toEqual({ ok: true, alarms: ['alarm-skip:tdd-unavailable'] });
     const bare: TddPlanV1 = { version: 1, mode: 'unavailable', unavailable: { reason: '', evidence: [] } };

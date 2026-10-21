@@ -20,7 +20,8 @@
       SpecCard.tddPlan — tdd: the existingRunner/plan command ran with green.exit=0 (never
       substitute or rerun a different command); RED evidence is one of: test commit precedes the
       implementation, same commit with tdd.red.exit!=0 plus failure output, or no commit order and
-      you check the real output; unavailable: reason+evidence+DT approval required; docsOnly: pure
+      you check the real output; unavailable: reason+evidence required, and approve it by writing
+      review_evidence.tddUnavailableApproved=true (completion is rejected without it); docsOnly: pure
       docs/config only; (b) build/typecheck/lint pass (or waived when the language has none);
       (c) diff is non-empty vs base; (d) spec alignment (covers solution/testing, stays in
       scope); (e) git artifact evidence exists and is checkable (changed_files/commit_hash/push

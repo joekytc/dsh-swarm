@@ -21,6 +21,7 @@ export function validateReviewEvidence(
   handoff: Handoff | undefined,
   requireIssueRefs = false,
   dRunner?: string | null,
+  requireTddUnavailableApproval = false,
 ): string[] {
   const missing: string[] = [];
   if (!handoff) return ['handoff missing'];
@@ -46,6 +47,9 @@ export function validateReviewEvidence(
         missing.push(`review_evidence.issues[${index}].refs must be a non-empty array of checklist refs`);
       }
     });
+  }
+  if (role === 'dt' && requireTddUnavailableApproval && ev.tddUnavailableApproved !== true) {
+    missing.push('review_evidence.tddUnavailableApproved 必须为 true（D 的冻结计划为 unavailable，需 DT 显式审批）');
   }
   // 2026-09-15 口径锁死（P1-7，仅 PT）：fail 必须至少一条未解决的 critical/high——
   // persona 口径「fail = 存在 critical/high」机械落地，防 medium 冒充阻断（ch_1_mu235xfz R3 summary 实录）。
