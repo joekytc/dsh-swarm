@@ -79,6 +79,22 @@ describe('tdd_bootstrap tool', () => {
     expect(out).toEqual({ status: 'blocked', reason: 'tdd_bootstrap requires a bound task' });
   });
 
+  it('refuses to bootstrap the chain workspace without an explicit worktree', async () => {
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map([['t1', { id: 't1', chainId: 'c1' }]]),
+        chains: new Map([['c1', { id: 'c1', specCardId: 's1', workspaceDir: '/repo' }]]),
+        specCards: new Map([['s1', { id: 's1', tddPlan: { version: 1, mode: 'tdd', plan: payload } }]]),
+      }),
+    } as never;
+    const run = vi.fn(async () => ok);
+    const built = buildTddBootstrapTool({ kanban, run, getCaller: () => ({ actor: 'd', boundTaskId: 't1' }) });
+    const out = await (built as unknown as { execute(a: unknown, e: unknown): Promise<Record<string, unknown>> })
+      .execute({}, exec('/repo'));
+    expect(out).toEqual({ status: 'blocked', reason: 'repo must be the task worktree (pass repo=<worktree path>); refusing to bootstrap the chain workspace' });
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('infers only the verified stacks', () => {
     expect(inferTddStack(payload)).toBe('vite-vue');
     expect(inferTddStack({ ...payload, devDependencies: { vitest: '3.2.4', react: '18.3.1' } })).toBe('vite-react');
