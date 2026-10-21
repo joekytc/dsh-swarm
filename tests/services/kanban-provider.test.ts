@@ -3,7 +3,7 @@ import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, existsSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, existsSync, lstatSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -324,7 +324,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。
    *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
    *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
-  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean; markerRepo?: string } = {}): Promise<Env> {
+  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean; markerRepo?: string; baselineFiles?: Record<string, string>; verification?: unknown | ((repo: string) => unknown) } = {}): Promise<Env> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
@@ -333,6 +333,10 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     git(repo, 'config', 'user.name', 'tester');
     git(repo, 'config', 'user.email', 'tester@test');
     writeFileSync(join(repo, 'README.md'), '# t\n');
+    for (const [name, content] of Object.entries(opts.baselineFiles ?? {})) {
+      mkdirSync(join(repo, name, '..'), { recursive: true });
+      writeFileSync(join(repo, name), content);
+    }
     git(repo, 'add', '.');
     git(repo, 'commit', '-m', 'init');
     if (plainDir) mkdirSync(wt, { recursive: true });
@@ -365,7 +369,8 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     const provider = new KanbanProvider(ctx, cfg, configProvider);
     const svc = provider.service;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
-    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+    const verification = typeof opts.verification === 'function' ? (opts.verification as (repo: string) => unknown)(repo) : opts.verification;
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, verification as never);
     await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
     await svc.approveSpecCard(card.id, 'human');
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
@@ -422,6 +427,118 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       tdd: { runner: 'unit', command, source: 'Makefile#test', test_files: ['tests/a.test.js'], test_first: true },
     },
     completedAt: Date.now(),
+  });
+
+  describe('verification declaration gate', () => {
+    const BASELINE_MAKEFILE = 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n';
+    const commandDeclaration = (baselineSha: string, testFiles: string[] = []) => ({
+      version: 1, mode: 'command', command: 'go test ./...', source: 'Makefile#test',
+      baselineRef: 'main', baselineSha, ...(testFiles.length ? { testFiles } : {}),
+    });
+    const commitFile = (env: Env, path: string, content: string): string => {
+      mkdirSync(join(env.wt, path, '..'), { recursive: true });
+      writeFileSync(join(env.wt, path), content);
+      git(env.wt, 'add', path);
+      git(env.wt, 'commit', '-m', 'add ' + path);
+      return git(env.wt, 'rev-parse', 'HEAD').trim();
+    };
+
+    it('executes the declared command when tdd matches verbatim and the baseline source exists', async () => {
+      const env = await setup('', false, {
+        baselineFiles: { Makefile: BASELINE_MAKEFILE },
+        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+      });
+      try {
+        const command = 'go test ./...';
+        const hash = commitFile(env, 'src/a.ts', 'export const a = 1;\n');
+        const handoff = tddHandoff(env, command, hash);
+        const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+        expect(done.status).toBe('done');
+        expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
+        expect(await kinds(env)).toContain('task/gate-passed');
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('bounces when tdd.command differs from the declaration', async () => {
+      const env = await setup('', false, {
+        baselineFiles: { Makefile: BASELINE_MAKEFILE },
+        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+      });
+      try {
+        const hash = commitFile(env, 'src/a.ts', 'export const a = 1;\n');
+        await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'npm test', hash), 'd', { boundTaskId: env.dTaskId }))
+          .rejects.toThrow(/验证声明/);
+        expect(env.shellCalls).toEqual([]);
+        expect(await kinds(env)).toContain('task/gate-failed');
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('bounces when the declared source does not exist in the baseline', async () => {
+      const env = await setup('', false, {
+        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+      });
+      try {
+        const hash = commitMakefile(env, 'go test ./...');
+        await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'go test ./...', hash), 'd', { boundTaskId: env.dTaskId }))
+          .rejects.toThrow(/基线/);
+        expect(env.shellCalls).toEqual([]);
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('allows a new test file under an existing runner (absent from baseline)', async () => {
+      const env = await setup('', false, {
+        baselineFiles: { Makefile: BASELINE_MAKEFILE },
+        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim(), ['tests/new.test.ts']),
+      });
+      try {
+        const hash = commitFile(env, 'tests/new.test.ts', 'it("x", () => {});\n');
+        const handoff = tddHandoff(env, 'go test ./...', hash);
+        handoff.metadata.changed_files = ['tests/new.test.ts'];
+        handoff.metadata.tdd = { runner: 'unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/new.test.ts'], test_first: true };
+        const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+        expect(done.status).toBe('done');
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('bounces when new infrastructure (dependency manifest) is added', async () => {
+      const env = await setup('', false, {
+        baselineFiles: { Makefile: BASELINE_MAKEFILE },
+        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+      });
+      try {
+        const hash = commitFile(env, 'package.json', '{"scripts":{"test":"go test ./..."}}\n');
+        await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'go test ./...', hash), 'd', { boundTaskId: env.dTaskId }))
+          .rejects.toThrow(/基建/);
+        expect(env.shellCalls).toEqual([]);
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('manual declaration skips execution and requires the declared skipped reason', async () => {
+      const env = await setup('', false, {
+        verification: { version: 1, mode: 'manual', reason: '仓库无验证设施', manual: ['人工核对页面计数'] },
+      });
+      try {
+        const handoff = dHandoff(env);
+        handoff.metadata.tdd = { skipped: { reason: '仓库无验证设施' } };
+        const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+        expect(done.status).toBe('done');
+        expect(env.shellCalls).toEqual([]);
+        expect(await kinds(env)).toContain('task/gate-skipped');
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('manual declaration bounces a missing or mismatched skipped reason', async () => {
+      const env = await setup('', false, {
+        verification: { version: 1, mode: 'manual', reason: '仓库无验证设施', manual: ['人工核对页面计数'] },
+      });
+      try {
+        const handoff = dHandoff(env);
+        handoff.metadata.tdd = { skipped: { reason: '别的原因' } };
+        await expect(env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId }))
+          .rejects.toThrow(/reason/);
+        expect(env.shellCalls).toEqual([]);
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
   });
 
   it('accepts a linked worktree of the declared target repository', async () => {
@@ -586,6 +703,125 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       expect(existsSync(join(env.wt, 'build-cache.tmp'))).toBe(true);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
+
+  it('E7 detects further changes to a tracked file that was already dirty before the gate', async () => {
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      writeFileSync(join(workdir, 'Makefile'), 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n# changed by gate\n');
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      writeFileSync(join(env.wt, 'Makefile'), 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n# already dirty\n');
+      const statusBefore = git(env.wt, 'status', '--porcelain', '--untracked-files=no');
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      const statusAfter = git(env.wt, 'status', '--porcelain', '--untracked-files=no');
+      expect(statusAfter).toBe(statusBefore);
+      expect(done.status).toBe('done');
+      const detail = await detailOf(env, 'task/gate-passed');
+      expect(detail).toContain('工作区告警');
+      expect(detail).toContain('Makefile');
+      expect(detail).not.toContain('already dirty');
+      expect(detail).not.toContain('changed by gate');
+      const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
+      expect(log).toContain('workspaceDelta=被跟踪文件变更 Makefile');
+      expect(log).not.toContain('already dirty');
+      expect(log).not.toContain('changed by gate');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('E7 detects tracked mode changes on an already dirty file without changing the gate verdict', async () => {
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      chmodSync(join(workdir, 'Makefile'), 0o755);
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      writeFileSync(join(env.wt, 'Makefile'), 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n# already dirty\n');
+      const statusBefore = git(env.wt, 'status', '--porcelain', '--untracked-files=no');
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(git(env.wt, 'status', '--porcelain', '--untracked-files=no')).toBe(statusBefore);
+      expect(done.status).toBe('done');
+      const detail = await detailOf(env, 'task/gate-passed');
+      expect(detail).toContain('工作区告警');
+      expect(detail).toContain('Makefile');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('E7 reports a tracked regular file replaced by a symlink without changing the gate verdict', async () => {
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      unlinkSync(join(workdir, 'Makefile'));
+      symlinkSync('README.md', join(workdir, 'Makefile'));
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      const hash = commitMakefile(env, command);
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(lstatSync(join(env.wt, 'Makefile')).isSymbolicLink()).toBe(true);
+      expect(done.status).toBe('done');
+      const detail = await detailOf(env, 'task/gate-passed');
+      expect(detail).toContain('工作区告警');
+      expect(detail).toContain('Makefile');
+      expect(detail).not.toContain('# t');
+      const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
+      expect(log).toContain('workspaceDelta=被跟踪文件变更 Makefile');
+      expect(log).not.toContain('# t');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('E7 safely reports special and ordinary tracked paths', async () => {
+    const special = 'odd\nname\rfile.txt';
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      writeFileSync(join(workdir, special), 'special gate secret');
+      writeFileSync(join(workdir, 'ordinary.txt'), 'ordinary gate secret');
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      commitMakefile(env, command);
+      writeFileSync(join(env.wt, special), 'special already dirty secret');
+      writeFileSync(join(env.wt, 'ordinary.txt'), 'ordinary already dirty secret');
+      git(env.wt, 'add', '--', special, 'ordinary.txt');
+      git(env.wt, 'commit', '-m', 'track unusual path fixtures');
+      // Keep both paths tracked and dirty before the gate, with the newline path passed as argv.
+      writeFileSync(join(env.wt, special), 'special pre-gate secret');
+      writeFileSync(join(env.wt, 'ordinary.txt'), 'ordinary pre-gate secret');
+      const hash = git(env.wt, 'rev-parse', 'HEAD').trim();
+      const done = await env.provider.service.completeTask(env.dTaskId, tddHandoff(env, command, hash), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      const detail = await detailOf(env, 'task/gate-passed');
+      expect(detail).toContain('odd\\x0aname\\x0dfile.txt');
+      expect(detail).toContain('ordinary.txt');
+      expect(detail).not.toContain('secret');
+      const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
+      expect(log).toContain('odd\\x0aname\\x0dfile.txt');
+      expect(log).toContain('ordinary.txt');
+      expect(log).not.toContain('secret');
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
+
+  it('gate skips before E7 snapshot when HEAD is unborn', async () => {
+    const env = await setup('', false, { shell: ({ workdir }) => {
+      writeFileSync(join(workdir, 'Makefile'), 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n# changed in unborn HEAD\n');
+      return { exitCode: 0, stdout: 'ok' };
+    } });
+    try {
+      const command = 'go test ./...';
+      const previousCommit = commitMakefile(env, command);
+      git(env.wt, 'checkout', '--orphan', 'feat-unborn');
+      expect(() => execFileSync('git', ['-C', env.wt, 'rev-parse', '--verify', 'HEAD'], { stdio: 'ignore' })).toThrow();
+      const handoff = tddHandoff(env, command, previousCommit);
+      (handoff.metadata as Record<string, unknown>)['branch'] = 'feat-unborn';
+      const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
+      expect(await kinds(env)).toContain('task/gate-skipped');
+      const skipped = (await env.provider.service.snapshot()).events.find((event) => event.taskId === env.dTaskId && event.kind === 'task/gate-skipped');
+      expect(skipped?.payload.reason).toContain('Git branch unavailable; command not executed');
+      expect(env.shellCalls).toHaveLength(0);
+    } finally { rmSync(env.root, { recursive: true, force: true }); }
+  }, 30000);
 
   it('turns an unexpected hook error into a visible skip', async () => {
     const env = await setup('', false);

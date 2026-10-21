@@ -1349,6 +1349,66 @@ describe('SpecCard targetBranch（diff 基准真源）', () => {
 });
 
 
+describe('SpecCard verification（验证声明合同）', () => {
+  const SECTIONS = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
+  const command = { version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test' };
+  const manual = { version: 1 as const, mode: 'manual' as const, reason: '无验证设施', manual: ['人工核对结果'] };
+
+  it('创建时带声明 → 落库并回放保留', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, command);
+      expect(card.verification).toEqual(command);
+      const state = await svc.snapshot();
+      expect(state.specCards.get(card.id)!.verification).toEqual(command);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('非法声明 → 拒绝建卡（error 指向具体字段）', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', null, { version: 1, mode: 'command', command: 'npm test' } as never))
+        .rejects.toThrow(/source/);
+      expect((await svc.snapshot()).specCards.size).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('旧链无声明 → 允许创建与批准（兼容）', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human');
+      expect(card.verification).toBeNull();
+      await expect(svc.approveSpecCard(card.id, 'human')).resolves.toMatchObject({ status: 'approved' });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('旧事件回放（payload 无 verification）投影为 null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-svc-'));
+    try {
+      const store = new FileEventStore(dir);
+      await store.append({ chainId: 'ch_legacy', taskId: null, kind: 'chain/created', author: 'human', at: 1, payload: { id: 'ch_legacy', title: 'legacy', status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: null, checklistContractVersion: null, createdAt: 1 } });
+      await store.append({ chainId: 'ch_legacy', taskId: null, kind: 'spec-card/created', author: 'human', at: 2, payload: { id: 'sc_legacy', chainId: 'ch_legacy', status: 'draft', sections: SECTIONS, attachments: [], targetBranch: null, rawDialogueRef: null, approvedAt: null, approvedBy: null } });
+      const state = await new KanbanService(store).snapshot();
+      expect(state.specCards.get('sc_legacy')!.verification).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  it('manual 声明批准通过；损坏的已存声明（回放旧事件）批准前置校验拒绝', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const ok = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, manual);
+      await expect(svc.approveSpecCard(ok.id, 'human')).resolves.toMatchObject({ status: 'approved' });
+      const broken = await svc.createSpecCard(chain.id, SECTIONS, 'human');
+      const state = await svc.snapshot();
+      state.specCards.set(broken.id, { ...state.specCards.get(broken.id)!, verification: { version: 1, mode: 'manual', manual: ['x'] } as never });
+      await expect(svc.approveSpecCard(broken.id, 'human')).rejects.toThrow(/reason/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe('focused rework body', () => {
   it('copies only truthful execution environment and terminal facts into four sections', async () => {
     const { svc, dir } = await fresh();

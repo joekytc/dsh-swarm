@@ -13,7 +13,7 @@ import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
 import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
-import { BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { BASH_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 export { isRoleComposed };
 import { buildKanbanTools, type ToolCaller } from '../tools/kanban-tools.js';
 import { buildSpecCardTools } from '../tools/spec-card-tools.js';
@@ -23,7 +23,9 @@ import { buildOcrReviewTool } from '../tools/ocr-review-tools.js';
 import { WikiWorker } from './wiki-worker.js';
 import { buildRepoSlug } from '../domain/memory.js';
 
-/** DIRECT_WRITE_TOOLS / BASH_WRITE_RE / CODE_WRITE_RE 定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
+/** DIRECT_WRITE_TOOLS / BASH_WRITE_RE 定义见 src/domain/write-markers.ts（护栏与审计共用）。
+ *  护栏只认 bash 入口：蜂群各角色 preset 显式 native（run_code 不存在），
+ *  ptc 会令直呼 bash/fs/kanban_* 全部 UNKNOWN_TOOL，故角色会话不存在 run_code 入口。 */
 
 /** git 只读动词白名单：命中则 git 命令放行；其余 git 动词（含 checkout/branch/stash/merge/commit/push 等）一律拒绝。
  *  反选比枚举 mutation 更全：新增 mutation 动词无需维护。config/remote 兼具读写语义但仅改 .git 元数据不改源码，
@@ -42,15 +44,33 @@ function hasGitWriteOutputOption(segment: string, match: RegExpMatchArray): bool
   return writesOutputFile || (match[1] === 'fsck' && options.includes('--lost-found'));
 }
 
-/** Shared PT/DT/W shell boundary: only parsed Git read verbs may execute. */
-function readOnlyGitDenyReason(execution: { name?: string; arguments?: unknown }): string | undefined {
+/** git 命令词判定：git 之前不得是路径/文件名字符（`.git/HEAD`、`foo.git`、`src/git` 不是 git 命令）。
+ *  只用 `\bgit\b` 会把 `cat .git/HEAD` 这类纯只读命令误判为 git 命令——提取不到动词后按 fail-closed 拒绝。 */
+const GIT_COMMAND_RE = /(?<![\w.\/\\-])git\b/;
+
+/** 纯文本 shell 段（echo/printf/logger）：内容不执行，含命令替换时仍按命令扫描。
+ *  否则 `echo "=== git branch ... ==="` 会被当成 git 命令误拒（实测 1 次）。 */
+const INERT_SHELL_TEXT_RE = /^(?:echo|printf|logger)\b/;
+
+function isInertShellTextSegment(segment: string): boolean {
+  if (!INERT_SHELL_TEXT_RE.test(segment.trim())) return false;
+  return !/\$\(|`/.test(segment);
+}
+
+/** Shared PT/DT/W shell boundary: only parsed Git read verbs may execute.
+ *  allowGitVerb 供调用方按会话用途追加只读形态（缺省不影响既有护栏）。 */
+function readOnlyGitDenyReason(
+  execution: { name?: string; arguments?: unknown },
+  allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean,
+): string | undefined {
   if (execution.name !== 'bash') return undefined;
   const args = execution.arguments as { command?: unknown } | undefined;
   const command = typeof args?.command === 'string' ? args.command : '';
   for (const segment of command.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
-    if (!/\bgit\b/.test(segment)) continue;
+    if (isInertShellTextSegment(segment)) continue;
+    if (!GIT_COMMAND_RE.test(segment)) continue;
     const match = segment.match(/\bgit(?:\s+(?:--no-pager|-p|-v|--bare|--literal-pathspecs|--no-replace-objects|-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--namespace=\S+))*\s+([a-zA-Z][\w-]*)/);
-    if (!match || !GIT_READ_VERBS.has(match[1]!)) return 'Git 只读护栏：仅允许 status/log/show/diff 等只读命令';
+    if (!match || !(GIT_READ_VERBS.has(match[1]!) || allowGitVerb?.(segment, match[1]!, match) === true)) return 'Git 只读护栏：仅允许 status/log/show/diff 等只读命令';
     if (hasGitWriteOutputOption(segment, match)) return 'Git 只读护栏：不允许通过 Git 输出参数写文件或创建 lost-found';
   }
   return undefined;
@@ -63,31 +83,6 @@ function readOnlyGitDenyReason(execution: { name?: string; arguments?: unknown }
  *  源码原地改写，P 写护栏硬约束须识别，与 BASH_WRITE_RE 同源）。 */
 const GUARD_WRITE_INTENT_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\b(?:sed|perl|awk)\s+-i\b|\b(?:node|python|python3|perl|ruby|php|sh|bash)\s+-[ec]\b|(?<!2)>>|(?<!2)(?<!>)>)/i;
 
-/** run_code（JS/TS/Python 程序）重定向写意图：仅带空格形态 \s>>?（run_code 内嵌 shell 字符串的
- *  `echo x > f` 重定向，与 BASH_WRITE_RE 的带空格形态同源）。对 run_code 必须与 bash 的
- *  GUARD_WRITE_INTENT_RE 分离（planguard-falsepositive 根治）：
- *  1) 无空格 `>` 规则移除——JS 里 `=>`（箭头函数）、`remaining>0`（比较）是运算符而非重定向，
- *     误判致 P 会话 openspec 裸 edit 随机被拒（15 次误报实证，2026-09-03）；
- *  2) GUARD 写动词（touch/mkdir/rm/…）与解释器 -c/-e、原地编辑器 -i 移除——真文件写由
- *     CODE_WRITE_RE 补回覆盖（writeFile/mkdir/unlink/open 写模式/os./pathlib/shutil），
- *     内嵌 shell 裸动词由 CODE_SHELL_VERB_RE 补回覆盖，内嵌 shell 重定向由
- *     本正则覆盖。三层分工与 accepted-risk 见 CODE_SHELL_VERB_RE 注释。 */
-const CODE_REDIRECT_WRITE_RE = /\s>>?/;
-
-/** run_code 内嵌 shell 裸动词写意图：CODE_WRITE_RE 只含文件写
- *  API，不含裸 shell 动词——run_code 字符串派发的 shell 命令（`child_process.exec('cp /tmp/x
- *  src/foo.ts')`）会绕过写护栏。词表对齐 GUARD_WRITE_INTENT_RE 动词清单中 CODE_WRITE_RE 未覆盖
- *  的部分（rm/mkdir 已由 CODE_WRITE_RE 覆盖不重复；touch/rmdir/make/cmake 按评审定版不纳入）。
- *  word boundary 形态：JS 里作为独立词出现即拦（copy/cpSync/mkdirSync 等复合词不误伤），
- *  误伤率与 GUARD 复用旧版一致可接受。三层分工：内嵌 shell 动词由本词表覆盖；重定向由
- *  CODE_REDIRECT_WRITE_RE（带空格 \s>>?）覆盖；JS/Python 文件写 API 由 CODE_WRITE_RE 覆盖。
- *  accepted-risk：内嵌 shell 无空格重定向（`exec('cat t>src/y')`）与 JS 运算符（=>、比较）
- *  在正则上不可分辨——无空格 `>` 规则一旦保留即复活 planguard-falsepositive 运算符误报
- *  （15 次实证），GUARD 复用旧版拦得住它但误报面更大，取舍为放行（accepted-risk）；
- *  run_code 带空格比较 `a > b` 且同 code 含 openspec/changes 路径时仍可能误拒（残余面小，
- *  失败可恢复——模型改用 write 工具重试即可）。 */
-const CODE_SHELL_VERB_RE = /\b(?:cp|mv|tee|dd|chmod|chown|ln|install|truncate)\b/i;
-
 /** 剥去 shell 重定向目标 token 外壳的一层引号（' " `）（修复引号包裹 plan 路径的误拒）。
  *  仅剥对称外壳一层；剥完仍走 resolve+isPlanPath，.. / 绝对路径逃逸不被削弱。 */
 function stripShellQuotes(tok: string): string {
@@ -98,15 +93,13 @@ function stripShellQuotes(tok: string): string {
   return tok;
 }
 
-/** 从 bash/run_code 写意图命令提取实际写目标路径。
- *  redirectRe 按入口分流：bash 传 BASH_REDIRECT_TARGET_RE（无空格形态），run_code 传
- *  CODE_REDIRECT_TARGET_RE（带空格形态）——两形态各自命名，禁止共享开关参数。
- *  另提取 writeFileSync(/appendFileSync( 首个字符串实参；提取不到返回空数组（调用方据此
- *  fail-closed 或放行）。 */
-function extractWriteTargets(cmd: string, redirectRe: RegExp): string[] {
+/** 从 bash 写意图命令提取实际写目标路径。
+ *  另提取 writeFileSync(/appendFileSync( 首个字符串实参（bash -c / node -e 单行内联写 API）；
+ *  提取不到返回空数组（调用方据此 fail-closed 或放行）。 */
+function extractWriteTargets(cmd: string): string[] {
   const out: string[] = [];
   let m: RegExpExecArray | null;
-  while ((m = redirectRe.exec(cmd)) !== null) {
+  while ((m = BASH_REDIRECT_TARGET_RE.exec(cmd)) !== null) {
     if (m[1]) out.push(stripShellQuotes(m[1]));
   }
   const apiRe = /\b(?:writeFileSync|appendFileSync)\s*\(\s*(['"`])(.*?)\1/g;
@@ -131,12 +124,6 @@ function extractWriteTargets(cmd: string, redirectRe: RegExp): string[] {
  *  fd2 stderr 豁免沿用 lookbehind（重定向符前（首个 > 前）字符非 '2' 才算，2>/dev/null、2>&1、
  *  2>>err.log 不命中），且禁止从 >> 的第二个 > 起匹配。仅用于 bash 入口。 */
 const BASH_REDIRECT_TARGET_RE = /(?:(?<!2)>>|(?<!2)(?<!>)>)\s*([^\s;&|<>]+)/g;
-
-/** run_code 重定向目标提取（带空格形态）：run_code 是 JS/TS/Python 程序代码，无空格 `>` 是
- *  运算符（箭头 =>、比较 remaining>0），旧版无空格形态会把 `>0` 的 "0" 提取成写目标 →
- *  isPlanPath("0")=false → openspec 裸 edit 随机误拒（15 次误报实证）。故只认带空格重定向
- *  （run_code 内嵌 shell 字符串 `echo x > /tmp/f`），与 CODE_REDIRECT_WRITE_RE 同源。 */
-const CODE_REDIRECT_TARGET_RE = /\s>>?\s*([^\s;&|<>]+)/g;
 
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
@@ -165,29 +152,36 @@ export function buildDTWriteGuard(repoRoot: string, chainId: string, prefix: str
     return base(execution);
   };
 }
-export function buildReadOnlyWriteGuard(_repoRoot: string, opts: { skipGitCheck?: boolean } = {}): (execution: { name?: string; arguments?: unknown }) => string | undefined {
+/** 去掉引号内的字面文本再判写意图：awk `NR>=60`、grep 的 `"a>b"` 不是重定向/写动词。
+ *  单引号恒为字面量；双引号含命令替换（$() / 反引号）时保持原文，避免漏判可执行内容。 */
+function stripInertQuotedText(command: string): string {
+  let out = command.replace(/'[^']*'/g, "''");
+  if (!/\$\(|`/.test(out)) out = out.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  return out;
+}
+
+export function buildReadOnlyWriteGuard(
+  _repoRoot: string,
+  opts: { skipGitCheck?: boolean; allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean } = {},
+): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   return (execution) => {
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
     if (!opts.skipGitCheck) {
-      const gitReason = readOnlyGitDenyReason(execution);
+      const gitReason = readOnlyGitDenyReason(execution, opts.allowGitVerb);
       if (gitReason) return gitReason;
     }
     // 全名拦截——只读会话（W/PT/DT）fs 写无条件拒绝，不再依赖 repoRoot 子串 / hitsRepo。
     // W 是 danger-full-access（无 workspace-write sandbox 兜底），可写 repo 外任意路径（~/x、/tmp/x、
     // 其他项目源码），故必须工具级全名拦截封死。非写工具（read/glob/grep/wiki_* 等）照常放行。
     if (DIRECT_WRITE_TOOLS.has(name)) return 'write-to-repo-source-denied: read-only reviewer must not modify repo sources';
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(args && typeof args === 'object' ? ((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '') : '');
-      // bash 用 BASH_WRITE_RE（写动词 + git mutation + 带空格重定向）∪ GUARD_WRITE_INTENT_RE
+    if (name === 'bash') {
+      const cmd = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['command'] ?? '' : '');
+      // BASH_WRITE_RE（写动词 + git mutation + 带空格重定向）∪ GUARD_WRITE_INTENT_RE
       // （无空格重定向 + 解释器 -c/-e）——全名拦截，写标记即拒，无论目标是否在 repo 内。
-      // run_code 与 bash 分离（planguard-falsepositive 根治）：CODE_WRITE_RE（文件写 API）
-      // ∪ CODE_SHELL_VERB_RE（内嵌 shell 裸动词，exec cp/mv 不再绕过）∪
-      // CODE_REDIRECT_WRITE_RE（带空格重定向）——无空格 > 在 JS 里是运算符（=>、比较），
-      // 不能复用 GUARD_WRITE_INTENT_RE（P 会话 15 次误报实证）。
-      const isWrite = name === 'run_code'
-        ? CODE_WRITE_RE.test(cmd) || CODE_SHELL_VERB_RE.test(cmd) || CODE_REDIRECT_WRITE_RE.test(cmd)
-        : BASH_WRITE_RE.test(cmd) || GUARD_WRITE_INTENT_RE.test(cmd);
+      // 引号内字面量先剥离：`awk 'NR>=60'` 的比较符不是重定向（实测误拒）。
+      const scan = stripInertQuotedText(cmd);
+      const isWrite = BASH_WRITE_RE.test(scan) || GUARD_WRITE_INTENT_RE.test(scan);
       if (cmd && isWrite) return 'write-to-repo-source-denied: ' + name + ' with write marker';
     }
     return undefined;
@@ -196,10 +190,7 @@ export function buildReadOnlyWriteGuard(_repoRoot: string, opts: { skipGitCheck?
 
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
- *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
- *  审查修订：extractWriteTargets 保持既有双参签名（cmd, redirectRe），按入口分流
- *  传 BASH_REDIRECT_TARGET_RE / CODE_REDIRECT_TARGET_RE（与 buildPlanWriteGuard 同款）——
- *  单参调用会在首个写意图命令上 TypeError。 */
+ *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。 */
 export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const base = buildReadOnlyWriteGuard(kbRoot);
   const isKbTarget = (t: string): boolean => isInsideKbRoot(kbRoot, t);
@@ -214,11 +205,11 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
       if (target && isKbTarget(target)) return undefined;
       return baseReason;
     }
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(a['command'] ?? a['code'] ?? '');
+    if (name === 'bash') {
+      const cmd = String(a['command'] ?? '');
       if (!cmd) return baseReason;
-      // 双参签名 + 按入口分流 redirect 正则（审查修订）；targets 为空 = 写意图但提取不到目标 → fail-closed 拒绝
-      const targets = extractWriteTargets(cmd, name === 'bash' ? BASH_REDIRECT_TARGET_RE : CODE_REDIRECT_TARGET_RE);
+      // targets 为空 = 写意图但提取不到目标 → fail-closed 拒绝
+      const targets = extractWriteTargets(cmd);
       if (targets.length > 0 && targets.every(isKbTarget)) return undefined;
       return baseReason;
     }
@@ -228,7 +219,7 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
 
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash/run_code 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
+ *  bash 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
  *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
  *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
@@ -266,28 +257,19 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
       if (isPlanPath(target)) return undefined;
       return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
     }
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(a['command'] ?? a['code'] ?? '');
+    if (name === 'bash') {
+      const cmd = String(a['command'] ?? '');
       if (!cmd) return undefined;
       // Git command text uses the same verb + write-capable-option deny policy as PT/DT/W.
-      // A synthetic bash execution keeps nested run_code text under the same parser.
       if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } })) return 'plan-guard: P 禁止 git 操作';
-      // THEN 写意图：bash 用增强写标记（含无空格重定向与解释器 -c/-e）且不含 plan 路径 → 拒绝。
-      // run_code 与 bash 分离（planguard-falsepositive 根治，2026-09-03）：CODE_WRITE_RE（文件
-      // 写 API）∪ CODE_SHELL_VERB_RE（内嵌 shell 裸动词）∪ CODE_REDIRECT_WRITE_RE
-      // （带空格重定向）——无空格 > 在 JS 里是运算符（=>、比较 remaining>0），
-      // GUARD_WRITE_INTENT_RE 复用致 openspec 裸 edit 随机误拒（15 次实证）；GUARD 动词/
-      // 解释器对 run_code 移除的论证见 CODE_REDIRECT_WRITE_RE / CODE_SHELL_VERB_RE 注释。
-      const isWrite = name === 'run_code'
-        ? CODE_WRITE_RE.test(cmd) || CODE_SHELL_VERB_RE.test(cmd) || CODE_REDIRECT_WRITE_RE.test(cmd)
-        : GUARD_WRITE_INTENT_RE.test(cmd);
-      if (isWrite) {
+      // THEN 写意图：增强写标记（写动词 + 无空格重定向 + 解释器 -c/-e + 原地编辑器 -i）
+      // 且不含 plan 路径 → 拒绝；含 plan 标记仍逐条校验实际写目标。
+      if (GUARD_WRITE_INTENT_RE.test(cmd)) {
         if (!isPlanCmd(cmd)) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
         // 含 plan 标记仍须验证实际写目标——重定向 >/>> 目标与 writeFileSync(/appendFileSync(
         // 首个字符串实参，逐条 resolve + isPlanPath（与 write/edit 入口同款判定，杀同款
-        // openspec/changes/../.. 穿越写源码，补齐 bash/run_code 入口）。任一条目标不通过 → 拒绝。
-        // 重定向形态按入口分流：bash 无空格（>f 合法写），run_code 带空格（无空格 > 是运算符）。
-        const targets = extractWriteTargets(cmd, name === 'run_code' ? CODE_REDIRECT_TARGET_RE : BASH_REDIRECT_TARGET_RE);
+        // openspec/changes/../.. 穿越写源码）。任一条目标不通过 → 拒绝。
+        const targets = extractWriteTargets(cmd);
         if (targets.length === 0) {
           // 快速防线：命令同时含 openspec/changes 与 .. 但目标解析不出（无法提取）→ fail-closed 拒绝
           if (cmd.includes('..')) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
@@ -446,6 +428,113 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
 
 const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view']);
 
+// ── 角色工具 allowlist（P0-1，设计 §5.1）────────────────────────────────────
+// 期望集按角色固定；自有层（kanban_*/wiki_*/prefetch_*/spec_card_view/ocr_review）
+// 不写入 allow——宿主 restrict 只裁剪继承面，自有层本就可见。
+const ROLE_EXPECTED_TOOLS: Record<Exclude<Role, 'v'>, readonly string[]> = {
+  d: ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
+    'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents', 'wiki_read', 'wiki_search'],
+  p: ['read', 'glob', 'grep', 'bash', 'write', 'wiki_read', 'wiki_search'],
+  w: ['read', 'wiki_read', 'wiki_search', 'wiki_write'],
+  pt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search'],
+  dt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search', 'ocr_review'],
+};
+
+/** 自有层工具：注册在 agent 自身层，restrict 不裁剪，也不得出现在 allow。 */
+const ROLE_OWN_TOOL_RE = /^(?:kanban_|wiki_|prefetch_)/;
+const ROLE_OWN_TOOL_NAMES = new Set(['spec_card_view', 'ocr_review']);
+
+const DEFAULT_MCP_ALLOW_SERVERS = ['tapd', 'semble', 'codegraph'] as const;
+/** 只放开查询类 MCP 工具；create/update/delete/index 等写操作默认关闭。 */
+const MCP_QUERY_TOOL_RE = /^mcp__[A-Za-z0-9_-]+__(?:get|list|search|query|read|show|find|count|describe|health|discover|check|inspect|view)[_A-Za-z0-9-]*$/i;
+const BIG_TOOL_PREFIX_RE = /^(?:mcp__)?(?:gitlab|chrome|yapi|connector)(?:__|_|$)/i;
+const RESTRICT_PROBE_NAME = '__dsh_swarm_restriction_probe__';
+
+type RestrictFilter = { allow?: string[]; deny?: string[] };
+type RestrictableTools = { restrict(filter: RestrictFilter): unknown };
+
+function resolveRestrictableTools(agentCtx: unknown): RestrictableTools | undefined {
+  const direct = (agentCtx as { tools?: Partial<RestrictableTools> }).tools;
+  if (direct && typeof direct.restrict === 'function') return direct as RestrictableTools;
+  const fallback = (agentCtx as { get?(name: string): unknown }).get?.('tools');
+  return fallback && typeof (fallback as Partial<RestrictableTools>).restrict === 'function' ? fallback as RestrictableTools : undefined;
+}
+
+/** 继承可见面（restrictableNames）只能由宿主错误文本给出：restrict 校验失败时
+ *  列出 known global tools（未知名字整体抛错，不落地任何限制）。 */
+function restrictableNames(tools: RestrictableTools): Set<string> | undefined {
+  try {
+    tools.restrict({ deny: [RESTRICT_PROBE_NAME] });
+    return undefined;
+  } catch (error) {
+    const match = /known global tools:\s*([^;]*)/.exec(error instanceof Error ? error.message : String(error));
+    if (!match) return undefined;
+    const listed = match[1]!.trim();
+    if (listed === '' || listed === '(none)') return new Set();
+    return new Set(listed.split(',').map((name) => name.trim().replace(/^"|"$/g, '')).filter(Boolean));
+  }
+}
+
+function mcpAllowNames(visible: Set<string>, servers: string[]): string[] {
+  return [...visible].filter((name) => {
+    const server = /^mcp__([A-Za-z0-9_-]+)__/.exec(name)?.[1];
+    return server !== undefined && servers.includes(server) && MCP_QUERY_TOOL_RE.test(name);
+  });
+}
+
+/** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
+ *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */
+export function applyRoleToolRestriction(
+  agentCtx: unknown,
+  role: Role,
+  opts: RoleToolRestrictionOptions = {},
+): { mode: 'allow' | 'deny' | 'none'; names: string[] } {
+  const warn = opts.warn ?? ((message: string) => console.warn(message));
+  const expected = role === 'v' ? undefined : ROLE_EXPECTED_TOOLS[role];
+  if (!expected || expected.length === 0) return { mode: 'none', names: [] };
+  const tools = resolveRestrictableTools(agentCtx);
+  if (!tools) {
+    warn('[dsh-swarm] role tool restriction skipped for ' + role + ': tools.restrict unavailable');
+    return { mode: 'none', names: [] };
+  }
+  const keep = (dispose: unknown): void => {
+    if (typeof dispose !== 'function') return;
+    const effect = (agentCtx as { effect?: (run: () => () => void) => unknown }).effect;
+    if (typeof effect === 'function') effect(() => dispose as () => void);
+  };
+  const visible = restrictableNames(tools);
+  if (visible) {
+    const allow = [...new Set([
+      ...expected.filter((name) => visible.has(name) && !ROLE_OWN_TOOL_RE.test(name) && !ROLE_OWN_TOOL_NAMES.has(name)),
+      ...mcpAllowNames(visible, opts.mcpAllow ?? [...DEFAULT_MCP_ALLOW_SERVERS]),
+    ])];
+    if (allow.length > 0) {
+      try {
+        keep(tools.restrict({ allow }));
+        return { mode: 'allow', names: allow };
+      } catch (error) {
+        warn('[dsh-swarm] role tool allow restriction failed for ' + role + ': ' + String(error));
+      }
+    }
+  }
+  const deny = visible ? [...visible].filter((name) => BIG_TOOL_PREFIX_RE.test(name)) : [];
+  if (deny.length > 0) {
+    try {
+      keep(tools.restrict({ deny }));
+      return { mode: 'deny', names: deny };
+    } catch (error) {
+      warn('[dsh-swarm] role tool deny restriction failed for ' + role + ': ' + String(error));
+    }
+  }
+  warn('[dsh-swarm] role tool restriction unavailable for ' + role + '; keeping the inherited surface');
+  return { mode: 'none', names: [] };
+}
+
+export interface RoleToolRestrictionOptions {
+  mcpAllow?: string[];
+  warn?: (msg: string) => void;
+}
+
 /** Global execution boundary for persisted kbn task sessions and their children. */
 export function buildCompletedRoleSessionGuard(
   kanban: KanbanService,
@@ -485,7 +574,6 @@ export function buildCompletedRoleSessionGuard(
       const args = execution.arguments as { taskId?: unknown } | undefined;
       if (args?.taskId !== task.id) return 'permission denied: role session may operate only on its bound task';
     }
-    if (task.assignee === 'w' && name === 'run_code') return 'W 角色禁止 run_code/Code Mode；请使用当前任务获授权工具。';
     if ((task.assignee === 'w' || task.assignee === 'dt') && name === 'wiki_write') {
       const args = execution.arguments as { pagePath?: unknown } | undefined;
       const pagePath = typeof args?.pagePath === 'string' ? args.pagePath : '';
@@ -536,10 +624,153 @@ export function unregisterDtTaskChain(taskId: string): void {
 
 /** 从 execution.agent 提取 session header（真实形态 agent.session.header，dsh-agent
  *  Session.header；取不到返回 undefined → 放行，DT 父会话 agent.ctx guard 兜底）。 */
-function extractSessionHeader(agent: unknown): { cwd?: string; parentSession?: string; agentPreset?: string } | undefined {
+function extractSessionHeader(agent: unknown): { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string } | undefined {
   const a = agent as { session?: { header?: unknown } } | undefined;
   const h = a?.session?.header;
-  return h && typeof h === 'object' ? (h as { cwd?: string; parentSession?: string; agentPreset?: string }) : undefined;
+  return h && typeof h === 'object' ? (h as { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string }) : undefined;
+}
+
+/** 预取子代理允许的工具面：仓库检视 + 工作目录 + 知识库只读。
+ *  structured_output 由委托运行时注册在子代理自有层，不受 scope 层 restrict 过滤，故不列入。 */
+export const PREFETCH_ALLOWED_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] as const;
+
+/** restrict 的 allow 可见面：只表达可裁剪的工具名，不含委托自带的 structured_output。 */
+export const PREFETCH_VISIBLE_TOOLS = PREFETCH_ALLOWED_TOOLS;
+
+/** 兜底核心集：working_directory / wiki_* 来自宿主独立包，版本不齐时不存在；
+ *  restrict 对任一未知名字整体抛错，故退到核心四件保住裁剪。 */
+export const PREFETCH_CORE_TOOLS = ['bash', 'read', 'grep', 'glob'] as const;
+
+/** 预取 manifest 必须给出 repo.remoteUrl，采集手段是 `git remote -v`，而共享 git 白名单刻意不含
+ *  remote（兼具读写语义）。故仅对预取子代理放行 remote 的列表/查询形态；写形态
+ *  （add/remove/rename/set-url/set-head/set-branches/prune/update/mv）一律拒绝，其它角色护栏不变。 */
+const PREFETCH_GIT_REMOTE_WRITE_SUBCOMMANDS = /^\s*(?:add|remove|rm|rename|set-url|set-head|set-branches|prune|update|mv)\b/;
+
+/** 预取专用：`git branch` 的只读 flag 白名单（列表/查询形态）。管理形态
+ *  （-d/-D/--delete、-m/-M/--move、-c/-C/--copy、--set-upstream-to/--unset-upstream/
+ *  --track/--no-track/--edit-description）不在名单内，任何裸位置参数（= 创建分支）也一律拒绝。 */
+const PREFETCH_GIT_BRANCH_READ_FLAGS = new Set([
+  '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
+  '--contains', '--merged', '--no-merged', '--points-at',
+]);
+
+/** shell 重定向 token（整词）：`>out`、`2>/dev/null`、`2>&1`——写形态已被写护栏拦截，
+ *  此处在解析 branch 参数时跳过，避免 `git branch --show-current 2>/dev/null` 被当成位置参数。 */
+const SHELL_REDIRECT_TOKEN_RE = /^\d*(?:>>?|<<?|>&)\S*$/;
+
+function isPrefetchReadOnlyBranchTail(tail: string): boolean {
+  const tokens = (tail.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((token) => token.replace(/^(['"])(.*)\1$/, '$2'));
+  let patternAllowed = false;
+  let patternUsed = false;
+  for (const token of tokens) {
+    if (SHELL_REDIRECT_TOKEN_RE.test(token)) continue;
+    if (!token.startsWith('-')) {
+      // `--list <pattern>` 的唯一位置参数是过滤模式，不是创建分支（实测误拒）。
+      if (patternAllowed && !patternUsed) { patternUsed = true; continue; }
+      return false; // 其它裸位置参数 = 创建分支
+    }
+    if (token === '--list' || token === '-l') patternAllowed = true;
+    if (PREFETCH_GIT_BRANCH_READ_FLAGS.has(token)) continue;
+    if (/^--(?:format|sort|contains|merged|no-merged|points-at)=/.test(token)) continue;
+    return false; // 未识别 flag fail-closed
+  }
+  return true;
+}
+
+/** 预取专属追加放行的只读 git 形态（共享白名单不动）。
+ *  show-ref / for-each-ref 只读；symbolic-ref 只有单位置参数是读；config 只放 --get/--list；
+ *  stash 只放 list/show。 */
+const PREFETCH_GIT_CONFIG_WRITE_RE = /(?:^|\s)(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)(?:\s|=|$)/;
+const PREFETCH_GIT_CONFIG_READ_RE = /(?:^|\s)(?:--get|--get-all|--get-regexp|--list|-l)(?:\s|=|$)/;
+
+function prefetchGitPositionals(tail: string): string[] {
+  return (tail.match(/'[^']*'|"[^"]*"|\S+/g) ?? [])
+    .map((token) => token.replace(/^(['"])(.*)\1$/, '$2'))
+    .filter((token) => !token.startsWith('-') && !SHELL_REDIRECT_TOKEN_RE.test(token));
+}
+
+function allowPrefetchGitVerb(segment: string, verb: string, match: RegExpMatchArray): boolean {
+  const tail = segment.slice((match.index ?? 0) + match[0].length);
+  if (verb === 'remote') return !PREFETCH_GIT_REMOTE_WRITE_SUBCOMMANDS.test(tail);
+  if (verb === 'branch') return isPrefetchReadOnlyBranchTail(tail);
+  if (verb === 'show-ref' || verb === 'for-each-ref') return true;
+  // symbolic-ref 读形态只有一个位置参数（refs/...）；带目标 ref 即写形态。
+  if (verb === 'symbolic-ref') return !/(?:^|\s)(?:-d|--delete)(?:\s|$)/.test(tail) && prefetchGitPositionals(tail).length <= 1;
+  if (verb === 'config') return PREFETCH_GIT_CONFIG_READ_RE.test(tail) && !PREFETCH_GIT_CONFIG_WRITE_RE.test(tail);
+  if (verb === 'stash') return /^\s*(?:list|show)\b/.test(tail);
+  return false;
+}
+
+// ── 预取子代理写护栏：按运行时登记的身份判定──────────────────────
+// 预取子代理继承调用方组合（引擎在子会话创建时 join 父 preset），不发布专用 preset
+// （agent preset 即用户可见的模式，不该为一次性子代理新增）。故身份锚只能是运行时事实：
+// 子会话 id（activation 返回后登记）+ 发起会话 id（activation 前登记，堵住子会话已发布
+// 到 childId 登记之间的窗口，childId 落地即撤销，避免整段运行期误锁同会话其他子代理）。
+// 仅 origin==='subagent' 受约束，发起会话自身恒放行。发起会话按引用计数，
+// 同会话并发多次预取时先结束者不会摘掉仍活着的另一个的锚。
+const prefetchChildIds = new Set<string>();
+const prefetchParentRefs = new Map<string, number>();
+
+export function registerPrefetchParent(sessionId: string): void {
+  prefetchParentRefs.set(sessionId, (prefetchParentRefs.get(sessionId) ?? 0) + 1);
+}
+export function unregisterPrefetchParent(sessionId: string): void {
+  const remaining = (prefetchParentRefs.get(sessionId) ?? 0) - 1;
+  if (remaining > 0) prefetchParentRefs.set(sessionId, remaining);
+  else prefetchParentRefs.delete(sessionId);
+}
+export function registerPrefetchChild(childId: string): void { prefetchChildIds.add(childId); }
+export function unregisterPrefetchChild(childId: string): void { prefetchChildIds.delete(childId); }
+
+/** 预取子代理身份判定：仅 origin=subagent，且命中已登记 childId 或发起会话窗口。
+ *  发起会话按引用计数，窗口期覆盖 childId 尚未登记的时段。 */
+export function isPrefetchChild(agent: unknown): boolean {
+  const header = extractSessionHeader(agent);
+  if (!header || header.origin !== 'subagent') return false;
+  const childId = typeof header.id === 'string' ? header.id : '';
+  const parentId = typeof header.parentSession === 'string' ? header.parentSession : '';
+  return (childId !== '' && prefetchChildIds.has(childId))
+    || (parentId !== '' && (prefetchParentRefs.get(parentId) ?? 0) > 0);
+}
+
+/** 已裁剪过的 agent：agent/created 只处理一次，避免重复 restrict 覆盖返回值/重复告警。 */
+const prefetchRestrictedAgents = new WeakSet<object>();
+
+type PrefetchToolsLike = { restrict?(filter: { allow: string[] }): unknown };
+
+/** 在子代理 scope 层裁剪工具面。restrict 只过滤 scope 继承面（global + ancestor），
+ *  子代理自有层注册的 structured_output 天然豁免。失败不影响子代理创建：
+ *  先按完整可见面裁，未知名字整体抛错时退到核心四件，仍失败则保留继承面并告警。 */
+export function restrictPrefetchTools(agent: unknown, warn: (message: string) => void = console.warn): void {
+  if (typeof agent !== 'object' || agent === null) return;
+  if (prefetchRestrictedAgents.has(agent)) return;
+  const agentCtx = (agent as { ctx?: { tools?: PrefetchToolsLike; get?(name: string): unknown } }).ctx;
+  const tools = agentCtx?.tools ?? agentCtx?.get?.('tools') as PrefetchToolsLike | undefined;
+  if (!tools?.restrict) return;
+  try {
+    tools.restrict({ allow: [...PREFETCH_VISIBLE_TOOLS] });
+  } catch (error) {
+    try {
+      tools.restrict({ allow: [...PREFETCH_CORE_TOOLS] });
+      warn('[dsh-swarm] prefetch tool restriction narrowed to the core set: ' + String(error));
+    } catch (fallbackError) {
+      warn('[dsh-swarm] prefetch tool restriction failed; the child keeps the inherited surface: ' + String(fallbackError));
+      return;
+    }
+  }
+  prefetchRestrictedAgents.add(agent);
+}
+
+export function buildPrefetchGuard(): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const allowed = new Set<string>(PREFETCH_ALLOWED_TOOLS);
+  const readOnly = buildReadOnlyWriteGuard('/', { allowGitVerb: allowPrefetchGitVerb });
+  return (execution) => {
+    if (!isPrefetchChild(execution?.agent)) return undefined;
+    // DSH registers this child-scoped sink to satisfy the requested outputSchema.
+    if (execution.name === 'structured_output') return undefined;
+    if (!allowed.has(execution.name ?? '')) return 'prefetch-tool-denied: repository inspection tools only (bash/read/grep/glob/working_directory/wiki_read/wiki_search) — report the limitation instead of retrying';
+    return readOnly(execution);
+  };
 }
 
 export interface SubagentGuardDeps {
@@ -585,7 +816,7 @@ export function buildSubagentTreeGuard(deps: SubagentGuardDeps = {}): (execution
  *  死循环——独立 DT 同款拦截）+ git 反选（与独立 DT 共用 GIT_MUTATION_VERBS/dualVerbGitDenyReason，
  *  buildPlanWriteGuard 同款分段提取判定，跳过 git 全局选项、提取不到动词 fail-closed，先行判定——
  *  git 变更动词多数同时命中只读基座的写标记，须以 swarm-guard 文案优先返回）+ 只读基座
- *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash/run_code 写标记）。其余会话恒放行
+ *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash 写标记）。其余会话恒放行
  *  （角色会话自有 agent scope 护栏兜底，双保险不叠加）。 */
 export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
   const readPreset = deps.readPreset ?? headerPresetOf;
@@ -594,15 +825,15 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
     if (!header || readPreset(execution?.agent) !== 'swarm') return undefined;
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
-    if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+    if (name === 'bash' || name === 'write' || name === 'edit') {
       // 扩权参数教学拦截：swarm 直聊会话是 danger-full-access 天花板（无更宽可升），
       // 模型带参会被宿主 approveEscalation 拒（2026-09-02 P 会话 30 连败同根；swarm 会话
       // 宿主直建、无 agent-runner setup 钩子装不了剥参 shadow，guard 拦截是唯一硬面）。
       if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
         return 'swarm-guard: 本会话为只读蜂群会话——不要传 sandbox_permissions/justification 扩权参数（天花板会话无可升级权限，带参必被宿主拒绝）；去掉该参数后重试';
       }
-      if (name === 'bash' || name === 'run_code') {
-        const cmd = String(args && typeof args === 'object' ? ((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '') : '');
+      if (name === 'bash') {
+        const cmd = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['command'] ?? '' : '');
         if (cmd) {
           const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
           for (const seg of segments) {
@@ -691,8 +922,8 @@ function dualVerbGitDenyReason(verb: string, rest: string, deny: string): string
  *  id 时）id 非 kbn- 前缀。不满足 → 不走独立规则。
  *  独立模式规则（按序）：
  *  1. kanban 写工具（complete/block/comment/heartbeat/create）→ 拒（独立评审不挂任务链）；
- *  2. bash/run_code/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
- *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash/run_code
+ *  2. bash/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
+ *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash
  *     再过 git 反选（swarm-guard 同款分段提取：&&/||/;/|/换行 分段、跳过全局选项、提取不到
  *     动词 fail-closed 拒）：仅禁变更动词与双态动词的变更子形态（见 GIT_STANDALONE_DENY_VERBS
  *     /standaloneGitDenyReason），查询、clone/fetch、裸 checkout/switch 放行；非 git 段不因
@@ -728,7 +959,6 @@ export function buildStandaloneWGuard(deps: StandaloneDtGuardDeps & { kbMode?: '
     if (!header || readPreset(execution.agent) !== 'kanban-w' || isRoleComposed(execution.agent)) return undefined;
     const id = (execution.agent as { id?: unknown } | undefined)?.id;
     if ([id, header.parentSession].some((value) => typeof value === 'string' && /^kbn-t_/.test(value))) return undefined;
-    if (execution.name === 'run_code') return 'W 角色禁止 run_code/Code Mode';
     return deps.kbMode === 'local'
       ? buildKbWriteGuard(ensureLocalKbRoot())(execution)
       : buildReadOnlyWriteGuard(header.cwd || '/')(execution);
@@ -772,7 +1002,7 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
         return 'standalone-dt: 独立评审模式不使用看板工具';
       }
       if (DIRECT_WRITE_TOOLS.has(name)) return 'standalone-dt: 独立评审只读，禁止直接写入或编辑文件';
-      if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+      if (name === 'bash' || name === 'write' || name === 'edit') {
         const args = execution?.arguments ?? {};
         // 扩权参数教学拦截：独立评审只读无扩权场景，宿主 bash/write/edit schema 仍广播
         // sandbox_permissions/justification（组合层行为，会话层改不掉），模型重试惯性带参
@@ -780,8 +1010,8 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
         if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
           return 'standalone-dt: 独立评审为只读会话——不要传 sandbox_permissions/justification 扩权参数（会触发宿主沙箱校验错误）；去掉该参数后重试';
         }
-        if (name === 'bash' || name === 'run_code') {
-          const cmd = String((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '');
+        if (name === 'bash') {
+          const cmd = String((args as Record<string, unknown>)['command'] ?? '');
           if (cmd) {
             const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
             for (const seg of segments) {

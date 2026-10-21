@@ -41,6 +41,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/audit-warning': 'exception',
   'chain/audit-confirmed': 'neutral',
   'chain/checklist-legacy': 'neutral', // legacy 链兼容留痕（非状态转换注记）
+  'chain/capability-missing': 'neutral', // 能力快照缺失留痕（按 local 继续）
   'chain/title-updated': 'neutral',
   'chain/im-delivery-failed': 'exception', // IM 投递失败留痕（非状态转换注记）
   'chain/reopened': 'running', // 人工恢复（blocked → executing）
@@ -83,6 +84,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'chain/audit-warning': '越权警告',
   'chain/audit-confirmed': '越权已确认',
   'chain/checklist-legacy': 'legacy 链兼容留痕',
+  'chain/capability-missing': '能力快照缺失留痕',
   'chain/title-updated': '链路改名',
   'chain/im-delivery-failed': 'IM 投递失败',
   'chain/reopened': '人工恢复链路',

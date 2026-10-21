@@ -25,4 +25,6 @@ export declare function createTaskSetup(deps: {
     isDExecute: boolean;
     dRepo: string | null | undefined;
     sessionCwd: string;
+    /** 当前候选模型的思考等级（undefined = 模型不接受 effort，请求里不得出现该字段）。 */
+    getReasoningEffort?: () => string | undefined;
 }): (agentCtx: Context, agent?: SetupAgent) => Promise<void>;

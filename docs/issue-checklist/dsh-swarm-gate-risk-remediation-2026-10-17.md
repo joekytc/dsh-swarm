@@ -2,14 +2,14 @@
 
 日期：2026-10-17
 分支：`feat/refact-dispatcher`
-范围：Tasks 1–3 已提交的实现修复；Task 4 的 README、D/DT 提示、prompt composition 测试、lockfile 与生成文件；Task 5 的 DT 脱敏 gate 摘要；Task 6 将目标仓库绑定到已批准 SpecCard 唯一 file-prefetch 附件，并更新 greenfield、返工与外层计划文档口径；Task 7 将任意非空 signal（超时除外）统一判 fail。
+范围：Tasks 1–10 的累计风险修复与验证记录。Tasks 1–8 涵盖 gate 判定、文档与角色提示、DT 脱敏摘要、目标仓库授权、signal 分类及 replay/fixture 对齐；Task 9 将 PAT 注入限制到目标 Git 根；Task 10 完善 E7 的 tracked 内容、index 与工作树 mode/type 净变化证据，并覆盖特殊路径和 unborn HEAD。各任务验证状态以对应任务记录为准；源码/build 与 DSH profile 运行态验收分开陈述。
 
 ## 审计结论
 
 - 闸门执行路径、退出结果判定、同任务重复完成、DT 证据重放去重、清单语言识别、目标仓库授权与用户文档已逐项对照源码和定向测试。
 - `danger-full-access` 是保留的运行策略。Git 仓库身份绑定和规范路径只约束目标仓库选择，不限制命令访问宿主文件或进程；这是明确保留的 E2 残余风险。
 - 本轮没有做 DSH profile 重启后的真实 ShellExecutor 验收。源码、测试与构建结果不等于运行态验收。
-- 两份外层实施计划已由单独的文档实施者编辑：§1–§8 标为历史设计，§9 标为当前模型；更新 E2、E4/E5/E6/E7、当前 `shell-runner` 组件名称、目标仓库绑定及 T6/T10/T14 测试迁移说明。它们在外层父仓库中仍是预先存在的未跟踪文件，修改后保持未提交；不纳入本嵌套仓库 Task 4 提交。
+- 两份外层实施计划是预先存在的未跟踪文件；本轮已只更新 E7 语义与流程，仍保持未跟踪、不纳入本嵌套仓库变更。
 
 ## 已处理风险（按优先级）
 
@@ -51,7 +51,7 @@
 
 ### P2：文档、提示与包元数据保持同一事实口径
 
-- **已对齐**：门禁仅在 `gates.enabled=true` 时运行（默认 true）；关闭时 silent-skip 且不发事件。新 D 提示要求代码任务声明 runner，但旧 handoff schema/runtime 仍兼容缺失 runner；DT 缺失时回退 `vitest`。工作区 delta 使用 `git status --porcelain --untracked-files=no`，不含未跟踪文件。闸架构名为 `shell-runner / gate-evidence / evidence-replay`，`gate-runner` 已退役。README 同步列出同任务单飞、跨 task 并发和单次 DT 重放去重。
+- **已对齐**：门禁仅在 `gates.enabled=true` 时运行（默认 true）；关闭时 silent-skip 且不发事件。新 D 提示要求代码任务声明 runner，但旧 handoff schema/runtime 仍兼容缺失 runner；DT 缺失时回退 `vitest`。工作区 delta 以 tracked porcelain、status 派生 index 元数据、工作树 mode/type 元数据及已脏 tracked 文件哈希对比净变化；只记录安全转义后的路径，忽略 untracked，不影响 verdict，Git 快照失败时 fail-open。闸架构名为 `shell-runner / gate-evidence / evidence-replay`，`gate-runner` 已退役。README 同步列出同任务单飞、跨 task 并发和单次 DT 重放去重。
 - **锁文件**：只补齐 package-lock 根 peer metadata 中的 `@deepseek-ai/dsh-shell`，未改依赖版本、未增依赖。
 - **证据**：`src/config.ts`、`src/domain/gate-policy.ts`、`src/dispatcher/phase-model.ts`、`src/dispatcher/task-context.ts`、`src/services/kanban-provider.ts`；既有测试见 `tests/domain/gate-policy.test.ts`、`tests/services/kanban-provider.test.ts`、`tests/domain/review-evidence.test.ts`。
 - **清理提交**：`06c190e` 移除误跟踪的内部 Task 报告；Task 4 提交记录本轮文档修订。
@@ -61,8 +61,8 @@
 - **E2 残余风险**：`ShellExecutor` 使用 `danger-full-access`。`workspaceRoot` 不是沙箱边界；D 声明的命令仍能访问宿主文件和进程。仓库身份绑定不改变这一点。本轮没有降级策略，也没有声称已隔离执行。
 - **运行态验收**：未重启现有 DSH profile，也未读取更新后持久化的 ShellExecutor 事件。因此没有真实 profile 通过证据。
 - **闸结果可观测性（Task 5 已实现上下文摘要）**：`kanban_show` 仍只返回 task/handoff/comments，`kanban_chain` 仍只返回 handoffs/comments；`buildContext` 为 DT 加入只读摘要，每个直接同链 D(execute) 父卡仅显示最新一条 system `task/gate-*` 事件的类型、seq 和状态。`task/gate-passed` 表示 system gate 执行了 D 声明命令并接受结果；`task/gate-skipped` 或无事件为 unverified；`task/gate-failed` 可能是执行前置门或命令失败，不能单独证明命令执行。摘要不含事件 detail、reason、output tail、命令或原始输出。DT 仍须独立判断验证范围，保持只读，不得重跑任意 D 命令或绕过 ToolGuard。`src/domain/write-markers.ts` 的 `BASH_WRITE_RE` 仍包含 `make`，因此 DT 只读 guard 会拒绝 `make test`；本项不新增工具/API，也不改变权限。
-- **外层计划文档状态**：`docs/superpowers/plans/dsh-swarm-language-agnostic-verification-plan-2026-10-16.md` 与 `docs/superpowers/plans/dsh-swarm-gate-sequence-diagram-2026-10-17.md` 已在外层工作区更新：§1–§8 为历史设计、§9 为当前模型；E2、E4/E5/E6/E7、shell-runner 组件名称、目标仓库绑定及 T6/T10/T14 迁移均已同步。父仓库状态为两份文件未跟踪，属于预先存在的外层文件；它们保持未提交，也不纳入本嵌套仓库提交。
-- **全量集成验证**：Task 2 记录的全包结果为 1719/1726，7 个失败与基线相同；Task 3 的全包运行没有可恢复的最终摘要。本轮 Task 4 不运行全量套件。最终全量套件、集成 typecheck/build 和 whole-branch 独立复审证据均待控制器验证；这里不推断或填造结果。
+- **外层计划文档状态**：两份 `docs/superpowers/plans/` 文件为预先存在的未跟踪文件。本轮只同步 E7 快照语义与流程，文件仍未跟踪。
+- **最终验证状态（2026-10-19）**：全量串行测试、当前代码 typecheck/build 与 E7/凭据定向测试已由控制器复跑；完整命令、原始摘要、退出码与独立复审状态见 Task 9/10。两项 preset-installer 失败与此前 serial 基线相同；DSH profile/live ShellExecutor 验收仍未做。
 
 ## Task 4 本轮验证记录
 
@@ -153,7 +153,7 @@ tests/e2e/prompt-loader-composition.test.ts
 
 `docs/superpowers/plans/2026-10-17-dsh-swarm-gate-risk-remediation.md` 保持未跟踪、未暂存；外层两份计划也不属于本提交。
 
-最终全分支独立复审与全量集成结果仍待单独核验；本表只记录本轮定向验证，不替代未运行的全量套件或 whole-branch review。
+复审状态按任务分别记录：Task 5 曾纳入整分支复审；Task 6–8 已完成补充交叉复审；Task 10 的源码、生成文件、测试和两份计划已完成独立复审。Task 10 串行全量集成结果见下文。以上不等于对整个插件设计与 DSH 运行态作完整认证。
 
 ## Task 5：DT 直接 D 父卡 gate 状态摘要
 
@@ -163,7 +163,7 @@ tests/e2e/prompt-loader-composition.test.ts
 - 摘要每个父卡一行，包含事件类型、seq、状态；无事件明确 `unverified`。不读出或序列化 event payload，不注入 detail、reason、output tail、command 或原始命令输出。
 - 提示说明 passed 是 system gate 执行 D 声明命令并接受结果；skipped/缺失为 unverified；failed 可能来自 preflight 或命令失败，不能推断已执行。DT 继续独立审查范围，禁止重跑任意 D 命令或绕过只读 ToolGuard。
 - 未新增工具/API、依赖或权限；E2 `danger-full-access` 保持不变。全量测试留给控制器。
-- Task 5 由子代理 `01a14ad5-964c-7fd1-84e5-913dfc9bad2b` 实施；之后派发的整分支独立审查覆盖了 Task 5，并发现本审计前述目标仓库权威缺口。Task 6 修复后的独立复审状态仍待确认；本清单不把控制器验证称为子代理复审。
+- Task 5 由子代理 `01a14ad5-964c-7fd1-84e5-913dfc9bad2b` 实施；后续整分支独立审查覆盖 Task 5，并发现本审计前述目标仓库权威缺口。Task 6 修复后的独立复审已由本轮 Task 6–8 交叉审查完成；未发现实现缺口。DSH profile/live ShellExecutor 仍未验收。
 
 ### TDD 与验证记录
 
@@ -249,7 +249,7 @@ tests/dispatcher/task-context.test.ts
 | Build | `rtk npm run build` | 输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`、`build:client -> /Users/jc/Documents/awsome-dsh-plugins/.worktrees/dsh-swarm-refact-dispatcher/lib/client.js (160703 bytes)`；exit 0 |
 | whitespace check | `rtk git diff --check` | 无输出；exit 0 |
 
-Task 6 初始实现经独立整分支审查，审查发现本节记录的 symlink 授权 P1；本次已补修复和定向测试。历史定向回归 80 项记录不替代下方 follow-up 验证。完整测试包按范围留给控制器；profile/live ShellExecutor 未验收。follow-up diff 没有新的独立子代理复审，最终报告会明确区分自动验证与独立审查状态。
+Task 6 初始实现经独立整分支审查，发现本节记录的 symlink 授权 P1；后续已修复并补充定向测试。历史定向回归 80 项不替代本轮验证。Task 6–8 后续改动已由独立 reviewer 交叉核对设计、源码与测试，没有未解决的代码/设计缺口；完整测试包与运行态结果仍按下文分别报告。
 
 ### P1 复审补充：符号链接越界
 
@@ -284,7 +284,7 @@ Task 6 commit ID 在最终交付报告中给出。两份外层计划文档只在
 - **发现**：独立整分支审查指出 `classifyRunVerdict` 只在 `exitCode === null` 时检查 signal；`exitCode=0 + signal=SIGTERM + 干净输出` 会被判 pass，与计划和时序图的“任何非空 signal 都失败”规则冲突。
 - **修复**：保留超时最高优先级；随后任何非空 signal 立即判 fail；只有无 signal 且退出码为 null 才判 env；之后处理非零退出码，最后由 exit 0 输出标记补充判定。新增 exit 0 + SIGTERM 回归测试。已有 timeout + signal 用例继续断言 env。
 - **改动范围**：`src/domain/run-verdict.ts`、`tests/domain/run-verdict.test.ts`、生成的 `lib/domain/run-verdict.js`、本清单。构建额外触及的 `lib/domain/run-verdict.d.ts` 已恢复；无其余生成文件改动。
-- **独立复审状态**：Task 7 由子代理 Zeno（`01a14b14-be66-79e0-9d94-9a80267b96d5`）实施并自验；未另派 Task 7 专项 reviewer。全分支独立复审仍待控制器派发；本清单不把实现者自验称为独立复审。
+- **独立复审状态**：Task 7 由子代理 Zeno（`01a14b14-be66-79e0-9d94-9a80267b96d5`）实施并自验；后续独立 reviewer 已与 Task 6、8 一并交叉核对判定规则、源码和测试，未发现实现缺口。该结论不代表整插件运行态验收。
 
 | 阶段 | 命令 | 原始结果 / 退出码 |
 |---|---|---|
@@ -356,7 +356,7 @@ exit_code=0
 
 ## Task 8 — replay、提示语与 D 授权 fixture 对齐
 
-- Replay 现在只在无 signal、exitCode 非 null 且与声明相等时返回 `matches`。非空 signal 即使伴随 `exitCode=0` 也返回 `differs`；无 signal 时相等的非零退出码仍可 `matches`，因为这是证据对比，不是 gate pass/fail。注释已明确 `command not found` 的非零结果不是环境类。
+- Replay 现在只在无 signal、exitCode 非 null 且与声明相等时返回 `matches`。非超时 signal（包括 `exitCode=0`）不能得到 `matches`；若同时超时，timeout 优先并归环境类。无 signal 时相等的非零退出码仍可 `matches`，因为这是证据对比，不是 gate pass/fail。注释已明确 `command not found` 的非零结果不是环境类。
 - D/DT 提示和中英文 README 统一为：超时优先归环境类；否则任何非空 signal 都失败，不论 exitCode；仅 null exit 且无 signal 属环境类；ShellExecutor 基础设施缺失/拒绝仍属环境类；command-not-found 非零退出属于真实失败结果。只有 system `task/gate-passed` 证明系统执行了 D 声明命令并接受结果；skipped/无事件为 unverified，failed 不单独证明执行。DT 仍只读，不重跑任意 D 命令。
 - README 不再承诺声明命令无条件运行；目标仓库唯一授权来自同链已批准 SpecCard 的唯一 `file-prefetch` 附件，D 正文必须含规范化后匹配的唯一绝对 `TARGET_REPO` 标记。
 - full-chain 与 clean-fs D fixture 明确断言 SpecCard 已批准、恰有一个匹配仓库附件，且 D task body 保留匹配标记。
@@ -403,17 +403,34 @@ $ rtk git diff --check
 exit_code=0
 ```
 
-Task 8 实施由子代理 Hubble（`01a14b1f-b021-7882-937c-61b92dd6aba8`）完成；单独的 Task 8 reviewer 尚未完成，复审状态为 pending。控制器另外核对了白名单、diff 与验证产物，但不把它称作独立复审。
+Task 8 实施由子代理 Hubble（`01a14b1f-b021-7882-937c-61b92dd6aba8`）完成；后续独立 reviewer 已与 Task 6、7 一并复核 replay 判据、提示语、fixture 与测试。唯一发现是本段 signal/timeout 表述不够精确，现已修正；没有待修复的代码或设计缺口。
 
-未运行全量测试。控制器提供的 full-suite 日志记录 1757 项中 12 项失败，不能把 12 项都归为基线：其中 7 项是已知基线失败；其余失败包括过期的 prompt assertions、full-chain fixture 缺少批准目标、clean-fs D fixture 缺少批准目标，以及两个并行运行时的 5 秒超时。Task 8 的定向测试已通过；最终串行全量复跑将确定修复后剩余失败，本轮未执行该复跑。未执行 DSH profile / live ShellExecutor 验收。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。
+Task 8 当时未运行全量测试；当时并行 full-suite 日志为 1757 项中 12 项失败，包含已知基线失败、过期 prompt assertions、fixture 授权缺失和并行超时。该历史结果已由 Task 10 的最终串行全量复跑补充，不应再作为当前最终结果引用。Task 8 定向测试通过；未执行 DSH profile/live ShellExecutor 验收。`danger-full-access` 保持原设置，目标仓库绑定不构成沙箱隔离。
 
 ## Task 9 — PAT 注入限定在目标 Git 根
 
 - **风险与修复：** `git -C <nested-dir> remote get-url origin` 会继承父仓库 remote；若随后执行 `config --local`，PAT 会写入父仓库。`injectGitCredentials` 现在先 `realpath` 目标，再读取 `git rev-parse --show-toplevel` 并规范化 Git 根；两者不相等、目标缺失/无法解析或不是 Git 仓库时返回 `{ok:false, detail}`，不会查询 origin 或写 config。通过校验后，origin 查询和配置写入都只使用 canonical 目标路径。
 - **回归测试：** 新增真实临时父仓库、HTTP origin 和嵌套目录；父仓库预置另一条凭据配置。断言嵌套目标跳过注入、已有配置保留、父仓库没有目标 origin 的 extraheader，也没有 dummy PAT。原有 Git 根注入用例保留。
 - **RED：** `rtk npm test -- tests/dispatcher/git-credentials.test.ts -t 'does not write credentials to a parent repository when the target is nested'`；新增用例失败：`expected true to be false`，收到 `true`；1 failed、7 skipped；exit 1。
-- **GREEN：** `rtk npm test -- tests/dispatcher/git-credentials.test.ts`；1 file、8/8 tests passed；exit 0。
+- **历史 GREEN（commit `4364590`）：** 当时的 `tests/dispatcher/git-credentials.test.ts` 为 1 file、8/8 passed、exit 0；仅代表该提交的文件版本。
 - **Typecheck：** `rtk npm run typecheck`；输出 `> tsc -p tsconfig.json --noEmit`；exit 0。
 - **Build：** `rtk npm run build`；输出 `> tsc -p tsconfig.build.json && npm run build:client`、`> node scripts/build-client.mjs`，生成 `lib/client.js (160703 bytes)`；exit 0。生成文件仅更新 `lib/dispatcher/git-credentials.js`，无 `.d.ts` 改动。
 - **保留边界：** session setup 时 greenfield 仓库可能尚无 HTTP `origin`，因此 PAT 注入仍会跳过；feature push 可选。本次不扩大凭据生命周期，也不在 D 执行后重试注入。
-- **复核限制：** 本会话没有可用的子代理调度工具；未声称独立子代理审查。控制器按 brief 核对了变更边界与生成文件。未运行全量测试，未做 profile/live ShellExecutor 验收。
+- **当前复核与验证：** Task 9 的 nested-root / linked-worktree 扩展曾由独立 reviewer 复核，无 actionable finding。控制器当前运行 `rtk proxy env DSH_HOME=/private/tmp/dsh-swarm-task9-controller-20261019 npm test -- tests/dispatcher/git-credentials.test.ts --reporter=dot`：`Test Files 1 passed (1)`、`Tests 9 passed (9)`；exit 0。Task 10 独立复审状态另见 Task 10。
+
+## Task 10 — E7 已脏跟踪文件的净变化证据
+
+- **风险：** 旧实现只比较 `git status --porcelain --untracked-files=no` 行。若跟踪文件在命令前已是 ` M`，命令再次改写内容后状态行不变，证据漏报。
+- **决策：** 执行前后比较有界 tracked porcelain 状态、由状态路径筛选的 `git ls-files --stage -z` index 元数据、`git diff-files --raw -z` 工作树 mode/type 元数据，以及已脏 tracked 路径内容 hash。index 查询用 literal pathspec，仅查 status 派生路径；index 与 hash 均按 argv 字节和保守输出预算分批，每次调用不超过 64 KiB。hash 路径逐个作为 argv 传递，换行/回车不会混淆。变化只输出控制字符安全转义后的路径；不记录文件内容，untracked 忽略，快照失败/超限 fail-open 且不改变 gate verdict。index 查询不依赖 `HEAD`。
+- **回归：** 覆盖已脏文件内容再次变化（porcelain 不变）、chmod/mode 元数据变化（porcelain 不变）、tracked 普通文件替换为 symlink 的 type 变化、换行/回车文件名与普通 tracked 文件同时变化且路径安全显示、不泄露内容、untracked build product 排除。另有真实 `checkout --orphan` 无 `HEAD` gate 测试：确认当前 gate 在 `gitCurrentBranch()` 的 `git rev-parse --abbrev-ref HEAD` 阶段先 skip、不调用 ShellExecutor；因此不声称 E7 snapshot 在无 HEAD gate 流程可达。snapshot 本身的 index 读取改用 `git ls-files --stage -z`，不引用 HEAD。
+- **RED：** `rtk proxy env DSH_HOME=/private/tmp/dsh-swarm-e7-red-20261019 npm test -- tests/services/kanban-provider.test.ts -t 'already dirty before the gate' --reporter=dot`；1 failed、39 skipped，因 detail 缺少工作区告警；exit 1。
+- **此前验证（第一版修复）：** E7 focused 3 passed/37 skipped、provider 40/40、typecheck/build 均 exit 0；这些结果早于本轮独立复审修正，不能替代下方最终验证。
+- **最终 E7 定向验证（2026-10-19）：** `rtk proxy env DSH_HOME=/private/tmp/dsh-swarm-e7-type-focused-20261019 npm test -- tests/services/kanban-provider.test.ts -t 'E7|untracked build products|HEAD is unborn' --reporter=dot`：`Test Files 1 passed (1)`、`Tests 7 passed | 37 skipped (44)`；exit 0。新增 symlink 类型回归 included。
+- **provider + credentials：** `rtk proxy env DSH_HOME=/private/tmp/dsh-swarm-e7-final-controller-current-20261019 npm test -- tests/services/kanban-provider.test.ts tests/dispatcher/git-credentials.test.ts --reporter=dot`：`Test Files 2 passed (2)`、`Tests 53 passed (53)`；exit 0。另单独跑当前 `tests/dispatcher/git-credentials.test.ts` 为 1 file、9/9 passed、exit 0。
+- **Typecheck：** 最终代码 `rtk proxy npm run typecheck`；无诊断输出；exit 0。
+- **Build：** 最终代码 `rtk proxy npm run build`；`build:client -> lib/client.js (160703 bytes)`；exit 0，生成的 `lib/services/kanban-provider.js` 已更新。
+- **Diff check：** `rtk proxy git diff --check`；无输出；exit 0。
+- **最终全量串行测试（2026-10-19）：** `rtk proxy env DSH_HOME=/private/tmp/dsh-swarm-risk-remediation-20261019-delivery npm test -- --maxWorkers=1`（原始日志：`/private/tmp/dsh-swarm-risk-remediation-20261019-delivery.log`）；`Test Files 1 failed | 106 passed (107)`，`Tests 2 failed | 1763 passed (1765)`，exit 1。仅失败为 `tests/preset-installer.test.ts > installRolePresets（双路安装） > 有 agentPresets 服务：对服务逐个 register（不假阳性）` 与 `... > agentPresets 服务延迟就绪：轮询等到后照常注册`，两项均为 `TypeError: ctx.effect is not a function`（`src/roles/runtime-lifecycle.ts:44`）。和此前 serial 结果是同两项失败；其余 106 个测试文件通过。
+- **运行态验收：** 未重启 DSH profile，未做 live ShellExecutor 验收。
+- **独立复审：** 子代理先后独立检查 E7 实现和计划，发现已脏文件 mode/type 漏报、旧 status-only 文档、特殊路径/HEAD 边界及清单陈旧记录；均已修复并由后续独立复审确认。最新复审确认 E7 源码、生成文件、测试和两份计划对齐；Task 6–8 也完成独立交叉复审。此处控制器只负责核实测试输出、更新清单与最终差异检查，不把自查算作独立审查。
+- **本轮新增复审修正：** index 查询只用 tracked status 派生路径，启用 `--literal-pathspecs`，按 argv 字节和每路径至多三个 index stage 的保守输出预算分批；hash 调用也按输出预算分批，防止大仓库超过 maxBuffer 使 E7 静默失效。特殊路径使用 argv 传输并对显示控制字符转义。

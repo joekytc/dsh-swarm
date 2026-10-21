@@ -25,6 +25,16 @@ function fakeRegistry(impl?: (definition: PresetDefinitionLike) => Promise<() =>
   return { registry, definitions };
 }
 
+/** 最小 ctx：registry 可选 + effect 句柄（运行时注册成功后安装器会挂共享清理 effect）。 */
+function fakePresetCtx(lookup: () => PresetRegistryLike | undefined): unknown {
+  return {
+    get: (name: string) => (name === 'agentPresets' ? lookup() : undefined),
+    effect(execute: () => () => unknown) {
+      return execute();
+    },
+  };
+}
+
 describe('readPresetDefinition（包内组合 → 宿主 registry 定义）', () => {
   it('kanban-v：元数据取自 preset.yml，plugins 取自 agent.cordis.yml 行', () => {
     const def = readPresetDefinition(packagePresetsDir(), 'kanban-v');
@@ -97,7 +107,7 @@ describe('installRolePresets（双路安装）', () => {
 
   it('有 agentPresets 服务：对服务逐个 register（不假阳性）', async () => {
     const { registry, definitions } = fakeRegistry();
-    const report = await installRolePresets({ get: (name) => (name === 'agentPresets' ? registry : undefined) }, { registerWaitMs: 5 });
+    const report = await installRolePresets(fakePresetCtx(() => registry) as never, { registerWaitMs: 5 });
     expect(report.runtimeMode).toBe('runtime');
     expect(report.runtimeRegistered).toEqual(['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm']);
     expect(report.runtimeFailed).toEqual([]);
@@ -108,7 +118,7 @@ describe('installRolePresets（双路安装）', () => {
     const { registry, definitions } = fakeRegistry();
     let ready = false;
     setTimeout(() => { ready = true; }, 30);
-    const report = await installRolePresets({ get: (name) => (ready && name === 'agentPresets' ? registry : undefined) }, { registerWaitMs: 5000 });
+    const report = await installRolePresets(fakePresetCtx(() => (ready ? registry : undefined)) as never, { registerWaitMs: 5000 });
     expect(report.runtimeMode).toBe('runtime');
     expect(definitions.length).toBe(7);
   }, 15000);

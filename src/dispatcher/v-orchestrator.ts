@@ -8,7 +8,9 @@ import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { resolveTaskParents } from '../domain/task-parents.js';
 import { missingParentDelivery } from '../domain/delivery-contract.js';
 import { buildRepoSlug } from '../domain/memory.js';
-import { toolArgs, toolName, replayModel } from './session-events.js';
+import { toolArgs, toolName, replayModel, turnEndOf } from './session-events.js';
+import { classifyTurnError, describeConfigError } from './agent-runner.js';
+import { formatVerificationFull } from '../domain/verification.js';
 import type { AgentModelOptions } from './model-candidates.js';
 import { getVAgent, sessionEventsOf, type AgentLike } from './v-session.js';
 import {
@@ -22,6 +24,17 @@ import {
   type ChainOrchestration,
   type VPhase,
 } from './phase-model.js';
+
+/** 会话最近一轮 turn/end 的错误（非 error 收场返回 null）；配置类判定统一走 classifyTurnError。 */
+function lastTurnErrorOf(agent: AgentLike): { code: string | null; message: string } | null {
+  const events = sessionEventsOf(agent);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const info = turnEndOf(events[i]);
+    if (!info) continue;
+    return info.kind === 'error' ? { code: info.code, message: info.message ?? '' } : null;
+  }
+  return null;
+}
 
 export class VOrchestrator {
   private readonly ctx: Context;
@@ -56,6 +69,8 @@ export class VOrchestrator {
   private static readonly STALL_REWAKE_DELAY_MS = 5_000;
 
   private rewakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
+  private capabilityAlarmed = new Set<string>();
   /** 同链 wakeV 并发防护：在途时后续唤醒合并为 pending，完成后补跑一次（事件不丢）。 */
   private waking = new Set<string>();
   private pendingWake = new Set<string>();
@@ -119,6 +134,12 @@ export class VOrchestrator {
     if (!chain) throw new Error('unknown chain: ' + chainId);
     const specCard = chain.specCardId ? state.specCards.get(chain.specCardId) : null;
     if (chain.status === 'completed' || chain.status === 'aborted' || chain.status === 'blocked') return;
+    // 旧链/手工建链无建链快照：留痕并按 local 继续，角色与闸不再探测。
+    if (!chain.capabilities && !this.capabilityAlarmed.has(chainId)) {
+      this.capabilityAlarmed.add(chainId);
+      console.warn('[dsh-swarm] alarm-skip:capabilities-missing chain=' + chainId + ' — 按 local 处理');
+      await this.kanban.noteCapabilityMissing(chainId);
+    }
     // 2026-09-15 恢复能力：人工恢复（chain/reopened）后重置 V 内建 stall 计数——每个恢复事件只消费一次
     //（不可每轮无条件清零，否则 stall 计数失效、[create-failed] 永不触发）。给足重试额度，避免因历史
     // stallCount 残留立即再撞上限（LRN-20260902-002：事件永不再来=永久停滞）。
@@ -298,6 +319,13 @@ export class VOrchestrator {
         // D 阶段额外注入 testing 段（执行指令依赖 solution/testing）；附件 ref 供 V 取真实仓库路径写 TARGET_REPO；
         // target_branch 值随卡下发（D 卡 body 的 TARGET_BRANCH 必须逐字回显，与 TARGET_REPO 同款载体闭环）
         specCard ? `## 规格卡\n${specCard.sections.problem}\n${specCard.sections.solution}${orch.phase === 'd' ? '\n' + specCard.sections.testing : ''}\n附件：${specCard.attachments.map((a) => `${a.kind}:${a.ref}`).join(' | ') || '(无)'}${orch.phase === 'd' && specCard.targetBranch ? `\n目标分支 target_branch：${specCard.targetBranch}（D 卡 body 的 TARGET_BRANCH 必须逐字回显此值，禁止改写/猜测）` : ''}` : '',
+        // 验证声明：V 只转写，不改写；D 卡 body 携带机械键值供 D 逐字执行与闸核对
+        (orch.phase === 'd' && specCard?.verification
+          ? [
+            formatVerificationFull(specCard.verification),
+            'D 卡 body 必须逐字写：VERIFICATION_MODE=<mode>；command 模式再写 VERIFICATION_COMMAND / VERIFICATION_SOURCE / VERIFICATION_TEST_FILES；manual 模式再写 VERIFICATION_REASON / VERIFICATION_MANUAL。禁止改写、补全或猜测验证命令。',
+          ].join('\n')
+          : ''),
         '## 当前任务\n' + [...state.tasks.values()].filter((t) => t.chainId === chainId)
           .map((t) => {
             const lastBlock = [...state.events].reverse().find((e) => e.taskId === t.id && e.kind === 'task/blocked');
@@ -333,6 +361,26 @@ export class VOrchestrator {
         // 与 turn 执行异常同收场（计 stall → scheduleRewake → 超限 [create-failed] + blockChain）。
         turnError = err;
         console.error('[dsh-swarm][debug] V turn error (treated as zero-output) chain=' + chainId + ' phase=' + orch.phase + ': ' + String(err));
+      }
+
+      // 配置错 fail-fast（P0-4）：模型/effort/模板变量错误重派必撞同一错误——本轮直接链级 block，
+      // 不重试、不 rewake；transient/unknown 仍走下方既有 stall 路径。
+      const turnAbort = turnError
+        ? { code: (turnError as { code?: string }).code ?? null, message: String(turnError) }
+        : agent ? lastTurnErrorOf(agent) : null;
+      const configError = turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'config' ? turnAbort : null;
+      if (configError) {
+        const detail = (configError.code ?? 'UNKNOWN') + ': ' + (configError.message || 'unknown turn error');
+        console.error('[dsh-swarm][debug] V config error (fail-fast) chain=' + chainId + ' phase=' + orch.phase + ': ' + detail);
+        const pending = this.rewakeTimers.get(chainId);
+        if (pending) { clearTimeout(pending); this.rewakeTimers.delete(chainId); }
+        try {
+          await this.kanban.blockChain(chainId, `[config-error] 阶段 ${orch.phase} 编排会话 turn 中止（配置类，已停止重试）: ${detail}。`
+            + describeConfigError(configError.code, configError.message));
+        } catch (err) {
+          console.error('[dsh-swarm][debug] blockChain failed chain=' + chainId + ': ' + String(err));
+        }
+        return;
       }
 
       // 建卡数量硬闸：本轮只允许一张期望匹配卡推进 phase——取第一张匹配卡，其余建卡不推进

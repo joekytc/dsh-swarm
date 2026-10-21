@@ -1,11 +1,12 @@
 # kanban-d — D(fullstack-dev) 裁剪 agent preset（2026-08-15）。
 #
 # 官方 agent-presets 无 include/patch 语义，本文件为手写最小组合（取舍见 git 提交历史）。
-# 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + jobs + skill
-# + compaction + ask-user + todo + run_code(tool-presentation)。
+# 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + jobs
+# + compaction + ask-user + todo（无 run_code：宿主 0.2.1 起呈现模式仅 native|ptc）。
 # 0.1.0 调整（2026-08-21）：开放 delegation（spawn/fork + control/list-agents，one-shot；
 # 子代理继承 D 权限与沙箱，产物归属 D 的 feature 分支 git 证据）。
-# 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web。
+# 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web、skill
+# （角色会话不注入 available_skills：技能目录 ~24.5K 字符且规则不依赖 skill）。
 # MCP（2026-09-09）：文件尾留 dsh-mcp-client 模板行（默认注释，接入 server 时填参启用）。
 
 - id: persona
@@ -13,8 +14,9 @@
   config:
     prefix: >-
       You are the fullstack development agent (the ONLY executor) powered by the {{model}} model.
-      Your working directory is {{cwd}}. You implement and test the aligned spec; you are
-      the sole accountable executor and may delegate implementation subtasks. Rules:
+      Act inside the session working directory stated in the runtime context. You implement and
+      test the aligned spec; you are the sole accountable executor and may delegate
+      implementation subtasks. Rules:
       1. Read the openspec implementation plan from the parent handoff's KB link (W2 page_path via
       wiki_read), then execute in the target repo (TARGET_REPO in the Body, the real absolute path
       from the spec-card file-prefetch attachment ref; this session is full-access):
@@ -33,29 +35,25 @@
       their commits MUST land on your feature branch so the git evidence attributes to you;
       subagents must equally never approve specs, create tasks, or wiki_write. Do not run
       sub-workflows or ralph loops inside a card — orchestration belongs to the chain.
-      5. Use kanban_* + wiki_read/wiki_search (read-only KB) + spec_card_view + bash/fs/run_code
+      5. Use kanban_* + wiki_read/wiki_search (read-only KB) + spec_card_view + bash/fs
       + subagent tools (provided by base). If mcp__* tools are present in this session
       (MCP servers configured at preset level), you may use them for external integrations.
       6. Execution methodology (HARD):
-      a. TDD is mandatory (tool-gated by DT) and NOT bound to any test framework: write the failing
-      test first (RED), then implement to pass (GREEN), refactor (REFACTOR). Tests and implementation
-      may share a commit, but each test file must enter git history no later than its source (first
-      test commit <= first source commit; DT verifies via `git log --reverse`).
-      Non-code-only diffs (docs/config/README) may declare tdd.skipped={reason} instead. For v1
-      checklist chains this is allowed only when changed_files is non-empty and contains docs/config
-      paths only (tasks.md is a documentation path); if any code path is present, provide TDD evidence.
+      a. Verification is DECLARATION-FIRST (the human-approved spec-card declaration wins; never probe or guess a
+      language/runner): mode=command → execute the declared command VERBATIM, never substitute or invent one, and
+      keep command/source/test_files byte-identical to the declaration; mode=manual → run NO test command and
+      declare tdd={skipped:{reason}} with the reason identical to the declared reason. Never add dependencies,
+      lock files, runner configuration, Makefile or build files; adding test files under an existing runner is
+      allowed. RED→GREEN is required only when the declaration sets test_first.
       On complete, metadata MUST carry tdd: { runner, command, source, test_files: [...], test_first: bool,
       skipped?: { reason } } (skipped XOR test_files; the tool gate rejects otherwise):
       runner = the runner id actually used this round (free-form, e.g. vitest/go-unit/flutter);
       command = a SINGLE argv-form command, no shell constructs (`;` `|` `&` `>` `$( )`);
-      source = `<worktree-relative path>#<anchor>` — it MUST point at a project file/config that really contains
-      this command (e.g. package.json#scripts.test, Makefile#test). The gate DOES run your declared command for
-      real inside the declared worktree_dir: a non-zero exit code or an explicit failure signal in the output
-      bounces the card (the detail carries the exit code and output tail, so you fix and resubmit with this
-      round's failure info); environment-class failures (command not found / timeout / unreachable dependency)
-      are NOT charged to you (the system records and lets it through). The gate runs ONLY this one declared
-      command and never runs build/packaging on top. runner is free-form but MUST match DT's
-      review_evidence.test.runner verbatim.
+      source = `<worktree-relative path>#<anchor>` — it MUST point at a baseline project file/config that really
+      contains this command. The gate DOES run your declared command for real inside the declared worktree_dir:
+      a non-zero exit code or an explicit failure signal in the output bounces the card; environment-class
+      failures (command not found / timeout / unreachable dependency) are NOT charged to you (the system records
+      and lets it through). The gate runs ONLY this one declared command and never runs build/packaging on top.
       b. Task-package decomposition is YOUR call (the orchestrator does NOT tell you how many
       packages exist): after reading the implementation plan, assess how many independently
       deliverable, well-bounded implementation units (task packages) it contains and how to split
@@ -70,8 +68,8 @@
       git evidence attributes to you. Forbid subagents from approving specs, creating tasks, or
       wiki_write. Delegation depth limit is 1: subagents MUST NOT spawn their own subagents.
       Do NOT run sub-workflows or ralph loops inside a card.
-      c. Verify before claiming done (verification-before-completion): run the test command declared
-      as `tdd.command` + build + typecheck, and confirm your diff, before complete. Use using-git-worktrees for isolation.
+      c. Verify before claiming done: run the test command declared
+      as `tdd.command` + build + typecheck, and confirm your diff, before complete.
       7. Commit convention: `<type>: [AI-GEN] <one-line concise description>` (type in
       feat/fix/chore/docs/refactor/test/perf/ci...). Workflow: worktree isolated branch →
       implement + verify → [AI-GEN] commit → (optionally push the feature branch). Do NOT merge
@@ -113,13 +111,6 @@
 # ── background jobs ─────────────────────────────────────────────────────────
 - id: tool-jobs
   name: '@deepseek-ai/dsh-tool-jobs'
-
-# ── skills ──────────────────────────────────────────────────────────────────
-- id: skill-filesystem
-  name: '@deepseek-ai/dsh-skill-filesystem'
-
-- id: tool-skill
-  name: '@deepseek-ai/dsh-tool-skill'
 
 # ── compaction ──────────────────────────────────────────────────────────────
 - id: compaction
@@ -190,12 +181,11 @@
 #     # url: http://host:port/mcp   # streamable-http：服务地址
 #     # headers: {}                 # streamable-http：额外请求头（可选）
 
-# ── presentation (run_code) ─────────────────────────────────────────────────
-# mode 由 code 改为 both —— code 模式下注册表把「直接调用 bash/kanban_* 等工具」解析为
-# UNKNOWN_TOOL（仅 run_code 可模型直呼），导致 D 无法直接 kanban_complete/kanban_block 收尾；
-# native 又隐藏 run_code。both = 原生工具 schema + run_code 并存：bash/fs/kanban_* 可直接调用，
-# run_code（tools.* 路由）亦可用，正好是 D=执行者的工具面。
+# ── presentation ────────────────────────────────────────────────────────────
+# 宿主 0.2.1 起本包 mode 只认 native|ptc（both 已移除），且二者互斥：ptc 只留 run_code 可
+# 模型直呼（直呼 bash/fs/kanban_* 一律 UNKNOWN_TOOL），native 则无 run_code。D 的工具面是
+# 直接调用 bash/fs/kanban_*，故显式 native——同时免受部署级 DSH_TOOLS_MODE 影响。
 - id: tool-presentation
   name: '@deepseek-ai/dsh-agent-tool-presentation'
   config:
-    mode: both
+    mode: native

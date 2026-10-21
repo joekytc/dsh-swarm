@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import { formatIssues, PHASE_INSTRUCTIONS, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import { resolveCapabilities } from '../../src/domain/capability.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -199,6 +200,33 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       // B3：create 与 resume 均传 setup 装配角色工具面
       expect(agents.create).toHaveBeenCalledWith(expect.objectContaining({ setup: expect.any(Function) }));
       expect(agents.resume).toHaveBeenCalledWith(expect.objectContaining({ setup: expect.any(Function) }));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('D phase context carries the approved verification declaration for the D card body', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vorch-verif-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'verif', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+      const verification = { version: 1 as const, mode: 'manual' as const, reason: '仓库无验证设施', manual: ['人工核对列表页计数'] };
+      const card = await svc.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human', null, verification);
+      await svc.approveSpecCard(card.id, 'human');
+      expect((await svc.snapshot()).specCards.get(card.id)!.verification).toEqual(verification);
+      const agents = fakeV(svc, chain.id, 'none');
+      const orchMap = new Map();
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      await orch.wakeV(chain.id);            // → p
+      await completePWithPtDecision(svc, false);
+      await orch.wakeV(chain.id);            // → w2
+      await completeBy(svc, 'w', 'kb');
+      await orch.wakeV(chain.id);            // → d
+      expect(fakeV.lastCreated.assignee).toBe('d');
+      expect(fakeV.lastContext).toContain('## Verification declaration（人工批准，逐字执行）');
+      expect(fakeV.lastContext).toContain('mode=manual');
+      expect(fakeV.lastContext).toContain('人工核对列表页计数');
+      expect(fakeV.lastContext).toContain('VERIFICATION_MODE=');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1472,5 +1500,118 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     const p = PHASE_INSTRUCTIONS['p']!;
     expect(p).toContain('greenfield');
     expect(p).toContain('openspec/changes/');
+  });
+});
+
+/** 假 V agent：本轮 turn 以指定 reason 结束（不建卡），供配置错/瞬时错误分流验证。 */
+function fakeVTurnEnd(reason: Record<string, unknown>) {
+  const events: Array<Record<string, unknown>> = [];
+  const followup = vi.fn(() => {
+    events.push({ type: 'turn/end', seq: events.length + 1, data: { turn: 1, reason } });
+  });
+  const whenIdle = vi.fn(async () => {});
+  const agent = { followup, whenIdle, session: { events } };
+  return {
+    followup,
+    create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.(fakeVSetupCtx() as never); return { agent }; }),
+    resume: vi.fn(async () => ({ agent })),
+  };
+}
+
+describe('配置错 fail-fast（P0-4）', () => {
+  it('config turn/end error(UNSUPPORTED_REASONING_EFFORT) → 1 轮内 blockChain，文案含字段与修法，不重试', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agents = fakeVTurnEnd({ kind: 'error', error: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'model "deepseek-v4" does not support effort "xhigh"' } });
+      const orchMap = new Map<string, ChainOrchestration>();
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      vi.useFakeTimers();
+      try {
+        await orch.wakeV(chain.id);
+        await vi.advanceTimersByTimeAsync(30_000); // 无 rewake 定时器可触发
+      } finally { vi.useRealTimers(); }
+      const state = await svc.snapshot();
+      expect(state.chains.get(chain.id)!.status).toBe('blocked');
+      expect(agents.followup).toHaveBeenCalledTimes(1);
+      expect(orchMap.get(chain.id)!.stallCount ?? 0).toBe(0);
+      const reason = String(state.events.find((e) => e.kind === 'chain/blocked' && e.chainId === chain.id)?.payload['reason'] ?? '');
+      expect(reason).toContain('reasoningEffort');
+      expect(reason).toContain('roles.models');
+      expect(reason).toContain('UNSUPPORTED_REASONING_EFFORT');
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('transient turn/end error(QUOTA) → 仍计 stall 走原有重试，不 blockChain', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agents = fakeVTurnEnd({ kind: 'error', error: { code: 'QUOTA', message: '429 quota exceeded' } });
+      const orchMap = new Map<string, ChainOrchestration>();
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      vi.useFakeTimers();
+      try {
+        await orch.wakeV(chain.id);
+        expect(orchMap.get(chain.id)!.stallCount).toBe(1);
+        expect((await svc.snapshot()).chains.get(chain.id)!.status).toBe('executing');
+        await vi.advanceTimersByTimeAsync(6_000); // 首轮 stall 的 rewake 定时器
+      } finally { vi.useRealTimers(); }
+      expect(agents.followup).toHaveBeenCalledTimes(2); // 原有 stall 重试仍在
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('能力快照缺失（旧链/手工建链）', () => {
+  it('链无 capabilities → 写 alarm-skip:capabilities-missing 留痕并按 local 继续建卡', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const agents = fakeV(svc, chain.id, 'none');
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map(), {} as unknown as WikiVaultClient);
+      await orch.wakeV(chain.id);
+      await svc.approveSpecCard(card.id, 'human');
+      await orch.wakeV(chain.id);
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('alarm-skip:capabilities-missing'))).toBe(true);
+      const alarm = (await svc.snapshot()).events.filter((e) => e.kind === 'chain/capability-missing' && e.chainId === chain.id);
+      expect(alarm).toHaveLength(1);
+      expect(alarm[0]!.payload['reason']).toBe('alarm-skip:capabilities-missing');
+      expect(fakeV.lastCreated.assignee).toBe('p');
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('链已带 capabilities → 不写 alarm', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vorch-cap-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    const capabilities = resolveCapabilities({
+      workspaceDir: '/ws/main', hasNodeToolchain: false,
+      openspec: { cli: { present: false }, layout: true },
+      installedSkills: [], registeredPresets: ['kanban-v'], mcpServers: [], requiredPresets: [], requiredMcp: [],
+      ocr: { cliPresent: false },
+    }).snapshot;
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', capabilities }, 'human');
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const agents = fakeV(svc, chain.id, 'none');
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map(), {} as unknown as WikiVaultClient);
+      await svc.approveSpecCard(card.id, 'human');
+      await orch.wakeV(chain.id);
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('alarm-skip:capabilities-missing'))).toBe(false);
+      expect((await svc.snapshot()).events.some((e) => e.kind === 'chain/capability-missing')).toBe(false);
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

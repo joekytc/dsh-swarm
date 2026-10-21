@@ -6,10 +6,38 @@ import { parsePrefix, handlePlanRoute, handleOpenspecRoute, handleLearningRoute,
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import type { PlanningChecklist } from '../../src/domain/planning-checklist.js';
+import type { CapabilityInput, CapabilityProbe } from '../../src/domain/capability.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 
 const cfg = DEFAULT_PREFIX_ROUTES;
 const FIRST_CARD_DEFAULTS = { ...OPENSPEC_FIRST_CARD };
+
+const capabilityInput = (over: Partial<CapabilityInput> = {}): CapabilityInput => ({
+  workspaceDir: '/ws',
+  hasNodeToolchain: true,
+  openspec: { cli: { present: false }, layout: true },
+  installedSkills: ['llm-wiki-skill'],
+  registeredPresets: ['kanban-v'],
+  mcpServers: ['tapd'],
+  requiredPresets: [],
+  requiredMcp: [],
+  ocr: { cliPresent: false },
+  ...over,
+});
+
+const fakeProbe = (input: CapabilityInput): CapabilityProbe => ({ probe: async () => input });
+
+/** 新链验证声明（P0-6）：manual 形态无需解析基线，便于纯单测。 */
+const MANUAL_VERIFICATION = { version: 1 as const, mode: 'manual' as const, reason: '目标仓库无验证设施', manual: ['人工核对结果'] };
+
+const planChecklist = (): PlanningChecklist => ({
+  spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+  manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
+  clarifications: [], doubts: [],
+  sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+  verification: MANUAL_VERIFICATION,
+});
+
 
 describe('prefix router', () => {
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, FIRST_CARD_DEFAULTS); });
@@ -46,6 +74,7 @@ describe('prefix router', () => {
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      verification: MANUAL_VERIFICATION,
     };
     // 防线D：建链成功后会同步等首卡——既有用例注入短超时，避免默认 120s 挂住（本用例无 V 建卡 → {pending:true}）
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
@@ -73,6 +102,7 @@ describe('prefix router', () => {
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      verification: MANUAL_VERIFICATION,
       ...(targetBranch !== undefined ? { targetBranch } : {}),
     });
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
@@ -82,6 +112,31 @@ describe('prefix router', () => {
     expect((await svc.snapshot()).specCards.get(r2.specCardId!)!.targetBranch).toBeNull();
   });
 
+  it('新链缺 verification → 拒绝建链并指回需求澄清', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-ver1-'))));
+    const { verification: _omit, ...noVerification } = planChecklist();
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: noVerification as PlanningChecklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main');
+    expect(r.approved).toBe(false);
+    expect(r.reason).toBe('verification-missing');
+    expect(r.guidance).toContain('/plan:');
+    const state = await svc.snapshot();
+    expect(state.chains.size).toBe(0);
+    expect(state.events.length).toBe(0);
+  });
+
+  it('新链 manual 声明 → 规格卡携带 verification（不用解析基线）', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-ver2-'))));
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main');
+    expect(r.approved).not.toBe(false);
+    const card = (await svc.snapshot()).specCards.get(r.specCardId!)!;
+    expect(card.verification).toEqual(MANUAL_VERIFICATION);
+  });
+
   it('workspace-unknown 护栏：workspaceDir 缺失时 fail-fast，禁止建链建卡', async () => {
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr3-'))));
     const checklist: PlanningChecklist = {
@@ -89,6 +144,7 @@ describe('prefix router', () => {
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      verification: MANUAL_VERIFICATION,
     };
     for (const ws of [null, '', '   ']) {
       const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: ws, checklist, checklistRef: 'projects/checklists/session_main.md' }, 'session_main');
@@ -167,6 +223,7 @@ describe('/openspec: 同步等首卡（防线D）', () => {
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      verification: MANUAL_VERIFICATION,
     };
   }
 
@@ -205,3 +262,64 @@ describe('/openspec: 同步等首卡（防线D）', () => {
     } finally { Object.assign(OPENSPEC_FIRST_CARD, prev); }
   });
 });
+
+describe('/openspec: 建链 preflight（能力三态）', () => {
+  afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, FIRST_CARD_DEFAULTS); });
+
+  it('布局缺失 → degraded + scaffold，链照常建立并冻结快照', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap1-'))));
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { probe: fakeProbe(capabilityInput({ openspec: { cli: { present: false }, layout: false } })) });
+    expect(r.approved).not.toBe(false);
+    expect(r.chainId).toBeDefined();
+    expect(r.capability?.snapshot.openspec.state).toBe('degraded');
+    expect(r.capability?.actions).toContainEqual({ kind: 'scaffold', target: 'openspec', changeRoot: '/ws/openspec/changes' });
+    const state = await svc.snapshot();
+    expect(state.chains.get(r.chainId!)!.capabilities).toEqual(r.capability!.snapshot);
+    const created = state.events.find((e) => e.kind === 'chain/created' && e.chainId === r.chainId)!;
+    expect(created.payload['capabilities']).toEqual(r.capability!.snapshot);
+  });
+
+  it('必需能力缺失 → blocked，返回 capability-required 且零副作用', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap2-'))));
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', {
+      probe: fakeProbe(capabilityInput({ registeredPresets: [], requiredPresets: ['kanban-d'] })),
+    });
+    expect(r.kind).toBe('openspec');
+    expect(r.approved).toBe(false);
+    expect(r.reason).toBe('capability-required');
+    expect(r.capability?.blocked).toBe(true);
+    expect(r.guidance).toContain('kanban-d');
+    const state = await svc.snapshot();
+    expect(state.chains.size).toBe(0);
+    expect(state.events.length).toBe(0);
+  });
+
+  it('可选能力缺失（ocr/skills）不阻断建链', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap3-'))));
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { probe: fakeProbe(capabilityInput({ installedSkills: [], ocr: { cliPresent: false } })) });
+    expect(r.approved).not.toBe(false);
+    expect(r.capability?.blocked).toBe(false);
+    expect(r.capability?.snapshot.ocr).toEqual({ available: false, mode: 'degraded', state: 'degraded' });
+  });
+
+  it('建卡复制链快照到 Task.capabilities', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap4-'))));
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { probe: fakeProbe(capabilityInput()) });
+    const task = await svc.createTask({ chainId: r.chainId!, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+    expect(task.capabilities).toEqual(r.capability!.snapshot);
+    const state = await svc.snapshot();
+    expect(state.tasks.get(task.id)!.capabilities).toEqual(r.capability!.snapshot);
+  });
+});
+

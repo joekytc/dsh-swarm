@@ -10,7 +10,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
   switch (ev.kind) {
     case 'chain/created': {
       const p = ev.payload as unknown as Chain;
-      next.chains = new Map(state.chains).set(p.id, { ...p, status: 'planning', workspaceDir: p.workspaceDir ?? null, checklistContractVersion: p.checklistContractVersion === 1 ? 1 : null });
+      next.chains = new Map(state.chains).set(p.id, { ...p, status: 'planning', workspaceDir: p.workspaceDir ?? null, checklistContractVersion: p.checklistContractVersion === 1 ? 1 : null, capabilities: p.capabilities ?? null });
       break;
     }
     case 'chain/executing':
@@ -35,7 +35,8 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       break;
     }
     // checklist legacy 事件只做兼容留痕，不改变链状态或投影字段
-    case 'chain/checklist-legacy': {
+    case 'chain/checklist-legacy':
+    case 'chain/capability-missing': {
       break;
     }
     // audit 事件不改 Chain 状态，只写验收核对视图（auditWarnings）
@@ -98,6 +99,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         resumeSessionId: p.resumeSessionId ?? null,
         reviewAttempt: p.reviewAttempt ?? 0,
         reviewStatus: p.reviewStatus ?? 'not-required',
+        capabilities: p.capabilities ?? null,
       };
       next.tasks = new Map(state.tasks).set(p.id, normalized);
       break;
@@ -144,7 +146,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     case 'spec-card/edited': {
       const p = ev.payload as unknown as SpecCard;
       // targetBranch 归一化：旧事件 payload 无该字段（或空/非串）→ null，存量事件日志可回放不炸
-      const card: SpecCard = { ...p, targetBranch: typeof p.targetBranch === 'string' && p.targetBranch ? p.targetBranch : null };
+      const card: SpecCard = { ...p, targetBranch: typeof p.targetBranch === 'string' && p.targetBranch ? p.targetBranch : null, verification: p.verification ?? null };
       next.specCards = new Map(state.specCards).set(p.id, card);
       // 规格卡创建时把链路的 specCardId 一并接线（事件溯源派生，无需额外事件）
       if (ev.kind === 'spec-card/created') {

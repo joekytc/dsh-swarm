@@ -236,6 +236,25 @@ describe('AgentRunner', () => {
       expect(String(blockEv.payload['reason'])).not.toContain('protocol_violation');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it('turn/end error(UNSUPPORTED_REASONING_EFFORT) → block reason 带字段与修法（P0-4）', async () => {
+    const { svc, dir, t } = await setupTask(false);
+    try {
+      const agents = {
+        create: turnEndFake([
+          { type: 'turn/end', time: 2, data: { turn: 1, reason: { kind: 'error', error: { message: 'model "deepseek-v4" does not support effort "xhigh"', code: 'UNSUPPORTED_REASONING_EFFORT' } } } },
+        ]),
+      };
+      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('blocked');
+      const reason = String(state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked')!.payload['reason']);
+      expect(reason).toContain('model-unavailable');
+      expect(reason).toContain('roles.models');
+      expect(reason).toContain('reasoningEffort');
+      expect(reason).toContain('修法');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('turn/end error(QUOTA) → failTask(infra:true)，attempts 不递增（瞬时错误靠 tick 重派）', async () => {
     const { svc, dir, t } = await setupTask(false);
     try {

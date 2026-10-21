@@ -5,6 +5,7 @@ import { project, applyTo } from './projection.js';
 import { transitionTask } from './state-machine.js';
 import { can, type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
+import type { CapabilitySnapshot } from './capability.js';
 import { hasDeliveryEvidence, hasTddDeclaration } from './delivery-evidence.js';
 import { validateDelegation } from './delegation.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
@@ -13,6 +14,7 @@ import { resolveChainChecklistContract } from './openspec-checklist.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
 import { resolveReviewTarget } from './review-target.js';
 import { isSafeBranchName } from './gate-policy.js';
+import { validateVerificationDeclaration, type VerificationDeclarationV1 } from './verification.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
 
@@ -285,16 +287,16 @@ export class KanbanService {
     return t;
   }
 
-  async createChain(input: { title: string; ownerSessionId: string; workspaceDir?: string | null; checklistContractVersion?: 1 }, actor: Actor): Promise<Chain> {
+  async createChain(input: { title: string; ownerSessionId: string; workspaceDir?: string | null; checklistContractVersion?: 1; capabilities?: CapabilitySnapshot | null }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
     // 工具边界硬拦：空标题链不得入库
     if (!input.title || !input.title.trim()) throw new Error('title required');
-    const chain: Chain = { id: nid('ch'), title: input.title, status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: input.ownerSessionId, workspaceDir: input.workspaceDir ?? null, checklistContractVersion: input.checklistContractVersion === 1 ? 1 : null, createdAt: Date.now() };
+    const chain: Chain = { id: nid('ch'), title: input.title, status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: input.ownerSessionId, workspaceDir: input.workspaceDir ?? null, checklistContractVersion: input.checklistContractVersion === 1 ? 1 : null, capabilities: input.capabilities ?? null, createdAt: Date.now() };
     await this.emit({ chainId: chain.id, taskId: null, kind: 'chain/created', payload: { ...chain }, author: actor, at: Date.now() });
     return chain;
   }
 
-  async createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null): Promise<SpecCard> {
+  async createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null, verification?: VerificationDeclarationV1 | null): Promise<SpecCard> {
     if (!can('spec-edit', actor, null)) throw new Error('permission denied');
     // targetBranch 服务端白名单校验（与 gate-policy resolveDiffBase 同款，拒 git 旗标注入）：
     // 缺省/空串 → null（存量链兼容，闸门回落 D 卡 body 文本解析）；非法值 → 拒绝建卡（失败要响亮）。
@@ -307,9 +309,18 @@ export class KanbanService {
         branch = t;
       }
     }
-    const card: SpecCard = { id: nid('sc'), chainId, status: 'draft', sections, attachments: [], targetBranch: branch, rawDialogueRef: null, approvedAt: null, approvedBy: null };
+    const declared = this.normalizeVerification(verification);
+    const card: SpecCard = { id: nid('sc'), chainId, status: 'draft', sections, attachments: [], targetBranch: branch, verification: declared, rawDialogueRef: null, approvedAt: null, approvedBy: null };
     await this.emit({ chainId, taskId: null, kind: 'spec-card/created', payload: { ...card }, author: actor, at: Date.now() });
     return card;
+  }
+
+  /** 验证声明入卡前硬校验：非法声明拒绝建卡（旧链缺省 → null）。 */
+  private normalizeVerification(v: VerificationDeclarationV1 | null | undefined): VerificationDeclarationV1 | null {
+    if (v === undefined || v === null) return null;
+    const checked = validateVerificationDeclaration(v);
+    if (!checked.ok) throw new Error('invalid verification declaration: ' + checked.errors.join('; '));
+    return checked.value;
   }
 
   /** 链规格卡的 targetBranch；无链/无卡/未声明 → null。直读内存 state。 */
@@ -332,6 +343,12 @@ export class KanbanService {
     if (!can('spec-approve', actor, null)) throw new Error('permission denied');
     const card = this.state.specCards.get(cardId);
     if (!card) throw new Error('unknown spec card: ' + cardId);
+    // 批准前置校验：已存声明必须完整（command 需 command+source；manual 需 reason+manual）。
+    // 缺省（旧链/回放旧事件）允许批准，闸按 alarm-skip:verification-missing 留痕。
+    if (card.verification !== undefined && card.verification !== null) {
+      const checked = validateVerificationDeclaration(card.verification);
+      if (!checked.ok) throw new Error('invalid verification declaration: ' + checked.errors.join('; '));
+    }
     await this.emit({ chainId: card.chainId, taskId: null, kind: 'spec-card/approved', payload: { id: cardId }, author: actor, at: Date.now() });
     const updated = this.state.specCards.get(cardId)!;
     // 规格卡批准 → 链路进入 executing（语义正确的事件：chain/executing）
@@ -356,6 +373,12 @@ export class KanbanService {
     return this.emit({ chainId, taskId: null, kind: 'chain/im-delivery-failed', payload: { detail }, author: actor, at: Date.now() });
   }
 
+  /** 链缺能力快照留痕（仅 system 机械记账）：旧链/手工建链无 preflight，按 local 继续。 */
+  async noteCapabilityMissing(chainId: string): Promise<KanbanEvent> {
+    await this.chainOf(chainId);
+    return this.emit({ chainId, taskId: null, kind: 'chain/capability-missing', payload: { reason: 'alarm-skip:capabilities-missing' }, author: 'system', at: Date.now() });
+  }
+
   async createTask(input: { chainId: string; title: string; body?: string; assignee: Role; mode: TaskMode; parents?: string[]; reviewAttempt?: number }, actor: Actor): Promise<Task> {
     if (!can('create-task', actor, null)) throw new Error('permission denied');
     // 工具边界硬拦：provided must be legal——空标题卡不得入库（GUI 曾现空标题链/卡）
@@ -378,7 +401,7 @@ export class KanbanService {
     const parents = input.parents && input.parents.length > 0
       ? input.parents
       : resolveTaskParents(this.state.tasks.values(), input.chainId, input.assignee, input.mode);
-    const task: Task = { id: nid('t'), chainId: input.chainId, title: input.title, body: input.body ?? '', assignee: input.assignee, status: 'todo', mode: input.mode, priority: 1, parents, children: [], createdBy: actor === 'human' ? 'human' : 'v', attempts: 0, heartbeats: [], sessionId: '', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: input.reviewAttempt ?? 0, reviewStatus: 'not-required' };
+    const task: Task = { id: nid('t'), chainId: input.chainId, title: input.title, body: input.body ?? '', assignee: input.assignee, status: 'todo', mode: input.mode, priority: 1, parents, children: [], createdBy: actor === 'human' ? 'human' : 'v', attempts: 0, heartbeats: [], sessionId: '', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: input.reviewAttempt ?? 0, reviewStatus: 'not-required', capabilities: chain.capabilities ?? null };
     task.sessionId = 'kbn-' + task.id; // 确定性会话 id：与角色会话 id 一致，供追踪定位与 resume
     await this.emit({ chainId: input.chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: actor, at: Date.now() });
     if (chain.rootTaskId === null) {

@@ -40,11 +40,10 @@ describe('role boundary execution', () => {
     expect(buildCompletedRoleSessionGuard(restarted)({ name: 'bash', arguments: { command: 'git merge main' }, agent })).toMatch(/任务已完成/);
   });
 
-  it('active W cannot use Code Mode, another task, or another wiki page', async () => {
+  it('active W cannot mutate git, use another task, or write another wiki page', async () => {
     const { service, own, other } = await cards();
     const guard = buildCompletedRoleSessionGuard(service);
     const agent = { id: `kbn-${own.id}`, session: { header: { id: `kbn-${own.id}`, agentPreset: 'ptc', cwd: '/repo' } } };
-    expect(guard({ name: 'run_code', arguments: { code: 'return await tools.bash({command:"git merge main"})' }, agent })).toMatch(/W 角色禁止 run_code/);
     expect(guard({ name: 'bash', arguments: { command: 'git merge main' }, agent })).toBeTruthy();
     expect(guard({ name: 'bash', arguments: { command: 'git --no-pager merge main' }, agent })).toBeTruthy();
     expect(guard({ name: 'bash', arguments: { command: 'git -c x=y merge main' }, agent })).toBeTruthy();
@@ -64,12 +63,11 @@ describe('role boundary execution', () => {
     expect(guard({ name: 'kanban_create', arguments: { chainId: own.chainId }, agent: { id: 'child-1', session: { header: { id: 'child-1', parentSession: vId, agentPreset: 'kanban-v' } } } })).toBeUndefined();
   });
 
-  it('standalone W retains KB tools but cannot execute code, mutate Git, or write files', () => {
+  it('standalone W retains KB tools but cannot mutate Git or write files', () => {
     const guard = buildStandaloneWGuard({ kbMode: 'remote' });
     const agent = { id: 'manual-w', session: { header: { id: 'manual-w', agentPreset: 'kanban-w', cwd: '/repo' } } };
     expect(guard({ name: 'wiki_read', arguments: { pagePath: 'projects/repo/x.md' }, agent })).toBeUndefined();
     expect(guard({ name: 'wiki_write', arguments: { pagePath: 'projects/repo/checklists/x.md' }, agent })).toBeUndefined();
-    expect(guard({ name: 'run_code', arguments: { code: 'return 1' }, agent })).toBeTruthy();
     expect(guard({ name: 'write', arguments: { file_path: '/repo/a.md' }, agent })).toBeTruthy();
     expect(guard({ name: 'bash', arguments: { command: 'git --no-pager merge main' }, agent })).toBeTruthy();
     expect(guard({ name: 'bash', arguments: { command: 'git status' }, agent })).toBeUndefined();

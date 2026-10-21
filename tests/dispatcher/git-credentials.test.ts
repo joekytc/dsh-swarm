@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gitAuthHeader, injectGitCredentials, resolveGitPat, resolveGitPatFromCtx } from '../../src/dispatcher/git-credentials.js';
@@ -66,14 +66,42 @@ describe('injectGitCredentials (M4 repo-local http extraheader)', () => {
       mkdirSync(nestedDir);
 
       expect(execFileSync('git', ['-C', nestedDir, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim()).toBe(origin);
+      const configPath = join(parentDir, '.git', 'config');
+      const configBefore = readFileSync(configPath);
       const res = injectGitCredentials(nestedDir, dummyPat);
 
       expect(res.ok).toBe(false);
+      expect(readFileSync(configPath).equals(configBefore)).toBe(true);
       const config = execFileSync('git', ['-C', parentDir, 'config', '--local', '--list'], { encoding: 'utf8' }).trim().split('\n');
       expect(config).toContain(`http.${existingCredentialUrl}.extraheader=AUTHORIZATION: basic existing-parent-header`);
       expect(config.some((entry) => entry.startsWith(`http.${origin}.extraheader=`))).toBe(false);
       expect(config.join('\n')).not.toContain(dummyPat);
     } finally { rmSync(parentDir, { recursive: true, force: true }); }
+  });
+  it('injects credentials into a linked worktree repository root', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'gitcred-worktree-'));
+    const mainDir = join(tempRoot, 'main');
+    const worktreeDir = join(tempRoot, 'linked');
+    const origin = 'https://example.test/linked.git';
+    const dummyPat = 'task-9-linked-dummy-token';
+    try {
+      execFileSync('git', ['init', '-q', mainDir]);
+      execFileSync('git', ['-C', mainDir, 'config', 'user.name', 'Test User']);
+      execFileSync('git', ['-C', mainDir, 'config', 'user.email', 'test@example.test']);
+      writeFileSync(join(mainDir, 'README.md'), 'fixture\n');
+      execFileSync('git', ['-C', mainDir, 'add', 'README.md']);
+      execFileSync('git', ['-C', mainDir, 'commit', '-q', '-m', 'fixture']);
+      execFileSync('git', ['-C', mainDir, 'remote', 'add', 'origin', origin]);
+      execFileSync('git', ['-C', mainDir, 'worktree', 'add', '-q', '--detach', worktreeDir, 'HEAD']);
+
+      const gitRoot = execFileSync('git', ['-C', worktreeDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+      expect(gitRoot).toBe(realpathSync(worktreeDir));
+      const res = injectGitCredentials(worktreeDir, dummyPat);
+
+      expect(res.ok).toBe(true);
+      const out = execFileSync('git', ['-C', worktreeDir, 'config', '--local', '--get', `http.${origin}.extraheader`], { encoding: 'utf8' }).trim();
+      expect(out).toBe(gitAuthHeader(dummyPat));
+    } finally { rmSync(tempRoot, { recursive: true, force: true }); }
   });
   it('fails gracefully (ok=false) when the dir is not a git repo with http origin', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gitcred2-'));

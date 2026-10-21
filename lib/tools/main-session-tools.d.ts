@@ -32,9 +32,23 @@ export declare function buildOpenspecNarrationRule(r: {
         pending: true;
     };
 }): string;
-export declare function buildSpawnPrefetch(ctx: Context): PlanningToolDeps['spawnPrefetch'] | undefined;
+/** 预取子代理挂载的组合：复用宿主内置 standard（bash + fs + fs-search）。
+ *  不新增自有 preset（会出现在新对话选择器里）；不挂 kanban-w（W 是知识官角色，
+ *  persona 带 cwd 等宿主模板变量，子会话只注册 provider/model，挂载会抛 unknown prompt variable）。
+ *  工具面由 agent.ctx.tools.restrict({ allow }) 在子代理 scope 层裁剪（见 registerPrefetchToolScope）；
+ *  structured_output 由委托运行时注册在子代理自有层，不受 restrict 过滤。
+ *  多出的工具仍由全局 guard 硬拦；本组合只提供工具供给，不承担身份。 */
+export declare const PREFETCH_PRESET = "standard";
+/** 预取子代理任务说明。本机 runtime 的 SubagentStartRequest 无 persona 字段/能力，
+ *  故作为 prompt 首段注入（而非系统提示词 section）；工具面与写边界由全局 guard 承担。 */
+export declare const PREFETCH_PERSONA = "# Repository fact prefetch\n\nYou are a read-only repository fact-collection subagent for a planning session: observe the repository and report what is actually there, with verbatim evidence.\n\n## Search priority\nWork down this order and widen only when the narrower step found nothing. Stop at the first step that answers the fact.\n1. Precise location: glob to narrow the directory, then grep with path/include. Locate the file first, then read the matching lines to obtain file:line.\n2. Similar implementations: grep for the same shape (hook name, props name, API constant, sibling component) to surface the repository's existing pattern.\n3. Call chain: grep import and call sites; use read-only git log for history. If a chain cannot be confirmed, say so in the conclusion \u2014 never guess.\n4. Broad match: only after steps 1-3 found nothing. Always bound it with path/include and exclude dist/, .history/, node_modules/.\n5. Read context: only when a located chunk lacks surrounding context. Use offset/limit for the slice; do not read whole large files.\n\n## Output volume\n- Prefer the file list first, then the lines. Never start with a repo-wide grep -rn.\n- Bound every result yourself: head -n / sed -n ranges, one concern per command.\n- A rejected call is not a dead end: adjust and keep observing with the tools that work. More attempts are fine; only repeat a rejected call for a genuinely different reason.\n\n## Tools\n- Use read, glob, grep and read-only shell queries (git status/log/show/branch/remote/show-ref/for-each-ref, ls, rg).\n- Use working_directory when the repository root must be confirmed.\n- Knowledge-base facts: search with wiki_search and read with wiki_read (read-only). Never write to the KB.\n- This session runs under a read-only guard. The guard is the hard boundary: operations that would modify the repository, escape the read-only surface, or delegate are rejected by the system.\n- No OS-level sandbox is claimed. Do not assert isolation you cannot verify.\n\n## Facts\n- Observed facts only. Never invent paths, branches, remote URLs or files.\n- Report the repository root as an absolute path; report every other path relative to it.\n- For each requested file report its state as exists | absent | content-hash.\n- For each fact point add one findings[] entry: question, conclusion, and evidence (path, lines, verbatim excerpt). If a fact cannot be confirmed, keep evidence empty and state that it was not found / does not exist in conclusion. Never cite a path you did not read.\n\n## Output\nReturn the prefetch manifest through the structured result. No prose, no markdown fences.";
+export declare function buildSpawnPrefetch(ctx: Context): NonNullable<PlanningToolDeps['spawnPrefetch']>;
 export declare function buildSpawnPrdCollect(ctx: Context, listSkills?: () => string[]): PlanningToolDeps['spawnPrdCollect'] | undefined;
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
  *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
 export declare function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider): void;
+/** 预取子代理工具面裁剪。时机：发起预取时先登记父会话（registerPrefetchParent），
+ *  子代理 agent/created 发生在 startActivation 内部且是 serial 事件，首个请求装配前生效，
+ *  因此窗口期内也能按父会话识别子代理。 */
+export declare function registerPrefetchToolScope(ctx: Context): void;

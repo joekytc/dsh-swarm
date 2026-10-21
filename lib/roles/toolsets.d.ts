@@ -18,23 +18,21 @@ export declare function buildDTWriteGuard(repoRoot: string, chainId: string, pre
 }) => string | undefined;
 export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
     skipGitCheck?: boolean;
+    allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean;
 }): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
- *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
- *  审查修订：extractWriteTargets 保持既有双参签名（cmd, redirectRe），按入口分流
- *  传 BASH_REDIRECT_TARGET_RE / CODE_REDIRECT_TARGET_RE（与 buildPlanWriteGuard 同款）——
- *  单参调用会在首个写意图命令上 TypeError。 */
+ *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。 */
 export declare function buildKbWriteGuard(kbRoot: string): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash/run_code 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
+ *  bash 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
  *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
  *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
@@ -63,6 +61,30 @@ export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, op
 }) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
+/** 预取子代理允许的工具面：仓库检视 + 工作目录 + 知识库只读。
+ *  structured_output 由委托运行时注册在子代理自有层，不受 scope 层 restrict 过滤，故不列入。 */
+export declare const PREFETCH_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "wiki_read", "wiki_search"];
+/** restrict 的 allow 可见面：只表达可裁剪的工具名，不含委托自带的 structured_output。 */
+export declare const PREFETCH_VISIBLE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "wiki_read", "wiki_search"];
+/** 兜底核心集：working_directory / wiki_* 来自宿主独立包，版本不齐时不存在；
+ *  restrict 对任一未知名字整体抛错，故退到核心四件保住裁剪。 */
+export declare const PREFETCH_CORE_TOOLS: readonly ["bash", "read", "grep", "glob"];
+export declare function registerPrefetchParent(sessionId: string): void;
+export declare function unregisterPrefetchParent(sessionId: string): void;
+export declare function registerPrefetchChild(childId: string): void;
+export declare function unregisterPrefetchChild(childId: string): void;
+/** 预取子代理身份判定：仅 origin=subagent，且命中已登记 childId 或发起会话窗口。
+ *  发起会话按引用计数，窗口期覆盖 childId 尚未登记的时段。 */
+export declare function isPrefetchChild(agent: unknown): boolean;
+/** 在子代理 scope 层裁剪工具面。restrict 只过滤 scope 继承面（global + ancestor），
+ *  子代理自有层注册的 structured_output 天然豁免。失败不影响子代理创建：
+ *  先按完整可见面裁，未知名字整体抛错时退到核心四件，仍失败则保留继承面并告警。 */
+export declare function restrictPrefetchTools(agent: unknown, warn?: (message: string) => void): void;
+export declare function buildPrefetchGuard(): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export interface SubagentGuardDeps {
     /** kbn-<taskId> → chainId 同步解析（缺省用 module 缓存；测试注入用）。 */
     getTaskChainId?(taskId: string): string | undefined;
@@ -92,7 +114,7 @@ export declare function buildSubagentTreeGuard(deps?: SubagentGuardDeps): (execu
  *  死循环——独立 DT 同款拦截）+ git 反选（与独立 DT 共用 GIT_MUTATION_VERBS/dualVerbGitDenyReason，
  *  buildPlanWriteGuard 同款分段提取判定，跳过 git 全局选项、提取不到动词 fail-closed，先行判定——
  *  git 变更动词多数同时命中只读基座的写标记，须以 swarm-guard 文案优先返回）+ 只读基座
- *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash/run_code 写标记）。其余会话恒放行
+ *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash 写标记）。其余会话恒放行
  *  （角色会话自有 agent scope 护栏兜底，双保险不叠加）。 */
 export declare function buildSwarmSessionGuard(deps?: SubagentGuardDeps): (execution: {
     name?: string;
@@ -107,8 +129,8 @@ export declare function buildSwarmSessionGuard(deps?: SubagentGuardDeps): (execu
  *  id 时）id 非 kbn- 前缀。不满足 → 不走独立规则。
  *  独立模式规则（按序）：
  *  1. kanban 写工具（complete/block/comment/heartbeat/create）→ 拒（独立评审不挂任务链）；
- *  2. bash/run_code/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
- *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash/run_code
+ *  2. bash/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
+ *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash
  *     再过 git 反选（swarm-guard 同款分段提取：&&/||/;/|/换行 分段、跳过全局选项、提取不到
  *     动词 fail-closed 拒）：仅禁变更动词与双态动词的变更子形态（见 GIT_STANDALONE_DENY_VERBS
  *     /standaloneGitDenyReason），查询、clone/fetch、裸 checkout/switch 放行；非 git 段不因

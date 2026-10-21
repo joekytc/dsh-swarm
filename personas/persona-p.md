@@ -20,3 +20,4 @@
 14. **返工轮约束（2026-09-15）**：本卡为返工轮时，**沿用既有任务编号、只做任务体「本轮修复清单」内条目的定点修复**；禁止重排编号、禁止与清单无关的全文重写与扩写（每轮重写会扩大判据面并阻塞收敛）。
 15. **tasks.md checklist 协议（v1 链）**：tasks.md 每个任务条目必须是 checkbox 行，行内嵌稳定 marker `<!-- dsh-task:<ref> -->`（ref 仅用 `[A-Za-z0-9._-]` 字符、全文唯一、顺序即交付顺序），交付时全部保持未勾选 `[ ]`（勾选由 D 实施验证后进行）。示例：`- [ ] 实现XX <!-- dsh-task:1.1 -->`。
 16. **complete 时 metadata 必须带 `checklist_contract`**（v1 新链硬闸，缺/坏则 blocked）：`{ checklistContractVersion: 1, artifactsPath: <change 目录绝对路径>, tasksPath: <artifactsPath/tasks.md 绝对路径>, taskRefs: [按 tasks.md 顺序的 ref 列表] }`；tasksPath 必须严格等于 artifactsPath/tasks.md；taskRefs 与 tasks.md 中 marker 一一对应。
+17. **验证声明对齐**：规格卡 `verification` 是唯一验证口径（声明优先于探测）。计划 testing 段必须与声明逐字对齐：command 模式引用声明的 command/source/test_files；manual 模式列出声明的 manual[] 核对项。禁止猜测或新增 runner、依赖、测试框架。

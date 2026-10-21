@@ -6,7 +6,8 @@ import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
 import { FileEventStore } from '../domain/event-store.js';
-import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, type ExecutePlan, type GateSourceCheck } from '../domain/gate-policy.js';
+import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, evaluateVerificationGate, type ExecutePlan, type GateSourceCheck, type VerificationGateFacts } from '../domain/gate-policy.js';
+import { splitVerificationSource, type VerificationDeclarationV1 } from '../domain/verification.js';
 import { checkCommandSource, matchSessionRun } from '../domain/tdd-command.js';
 import { runTddCommand, shellExecFrom, type ShellRunExec, type ShellRunOutcome } from './shell-runner.js';
 import { writeGateLog } from './gate-evidence.js';
@@ -99,6 +100,30 @@ export class KanbanProvider extends Service {
           diffFiles = diff.files;
         }
         // 核验事实（两段式：装配层取事实，纯函数只裁决）
+        const declaration = specCardVerificationOf(state, task.chainId);
+        if (declaration) {
+          const entries = wt.trim() ? await gitChangeEntries(wt, declaration.baselineSha ?? null) : [];
+          const split = declaration.source ? splitVerificationSource(declaration.source) : null;
+          const baseline = declaration.baselineSha && split && wt.trim()
+            ? await readBaselineSource(wt, declaration.baselineSha, split.path)
+            : { exists: false, text: null };
+          const facts: VerificationGateFacts = {
+            baselineSha: declaration.baselineSha ?? null,
+            baselineFileExists: (path) => split?.path === path && baseline.exists,
+            baselineFileContains: (path, needle) => split?.path === path
+              && typeof baseline.text === 'string' && baseline.text.includes(needle),
+            diff: entries,
+          };
+          const verdict = evaluateVerificationGate(declaration, metadata, facts);
+          if (!verdict.ok) return { ok: false, detail: traced('验证声明闸未通过：' + (verdict.reason ?? 'unknown')) };
+          if (verdict.alarms.length > 0) sessionTrace += '｜' + verdict.alarms.join(',');
+          // manual：不执行命令，由 DT 按 manual[] 核对人证（闸留痕但不阻断）
+          if (declaration.mode === 'manual') {
+            return { skipped: true, reason: traced('manual 验证声明：不执行命令，DT 按 manual[] 核对人证') };
+          }
+        } else {
+          sessionTrace += '｜alarm-skip:verification-missing';
+        }
         let sourceCheck: GateSourceCheck | null = null;
         if (wt.trim() && command && source) {
           try {
@@ -121,10 +146,10 @@ export class KanbanProvider extends Service {
         const plan = outcome.plan;
         // Resolve the optional executor lazily; the runner records a missing service as env.
         const exec = shellExecFrom(this.ctx);
-        // Compare tracked status before/after execution without altering the worktree.
-        const statusBefore = await gitStatusPorcelain(plan.workdir);
+        // Compare bounded tracked-file snapshots before/after without collecting or logging contents or altering the worktree.
+        const workspaceBefore = await gitTrackedSnapshot(plan.workdir);
         const run = await runTddCommand({ exec, timeoutMs: cfg.timeoutMs }, { command: plan.command, workdir: plan.workdir });
-        const workspaceDelta = describeWorkspaceDelta(statusBefore, await gitStatusPorcelain(plan.workdir));
+        const workspaceDelta = describeWorkspaceDelta(workspaceBefore, await gitTrackedSnapshot(plan.workdir));
         const verdict = resolveGateVerdict({
           plan, run,
           hooks: { sessionTrace, ...(workspaceDelta === undefined ? {} : { workspaceDelta }) },
@@ -278,22 +303,165 @@ async function writeGateEvidence(
   }
 }
 
-/** 工作区快照不可得标记（非仓库/git 故障）：不阻断裁决，也不产告警。 */
-const STATUS_UNAVAILABLE = '(unavailable)';
-
-/** Only tracked-file changes belong in the status evidence. */
-async function gitStatusPorcelain(wt: string): Promise<string> {
-  const result = await probeGit(wt, ['status', '--porcelain', '--untracked-files=no']);
-  return result.code === 0 ? result.stdout : STATUS_UNAVAILABLE;
+interface TrackedWorkspaceSnapshot {
+  status: Map<string, string>;
+  index: Map<string, string>;
+  worktreeMetadata: Map<string, string>;
+  worktree: Map<string, string>;
 }
 
-/** Describe tracked status changes without cleaning, reverting, or blocking. */
-function describeWorkspaceDelta(before: string, after: string): string | undefined {
-  if (before === STATUS_UNAVAILABLE || after === STATUS_UNAVAILABLE) return undefined;
-  const seen = new Set(before.split('\n').filter((l) => l.trim()));
-  const tracked = after.split('\n').filter((l) => l.trim() && !l.startsWith('??') && !seen.has(l))
-    .map((l) => l.slice(3).trim());
-  return tracked.length > 0 ? `被跟踪文件变更 ${summarizeFiles(tracked)}` : undefined;
+/** A failed or oversized snapshot is non-blocking and produces no workspace warning. */
+async function gitTrackedSnapshot(wt: string): Promise<TrackedWorkspaceSnapshot | null> {
+  const status = await probeGit(wt, ['status', '--porcelain', '--untracked-files=no', '--no-renames', '-z']);
+  if (status.code !== 0) return null;
+  const statusFiles = trackedStatusMetadata(status.stdout);
+  if (!statusFiles) return null;
+
+  const trackedPaths = [...statusFiles.keys()];
+  const indexFiles = await trackedIndexSnapshot(wt, trackedPaths);
+  if (!indexFiles) return null;
+
+  const worktreeMetadataResult = await probeGit(wt, ['diff-files', '--raw', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '-z']);
+  if (worktreeMetadataResult.code !== 0 && worktreeMetadataResult.code !== 1) return null;
+  const worktreeMetadata = trackedDiffMetadata(worktreeMetadataResult.stdout);
+  if (!worktreeMetadata) return null;
+
+  // Hash only tracked paths reported by status. Passing each path as an argv item keeps
+  // newline/carriage-return names unambiguous; both argv bytes and output stay bounded.
+  const paths = trackedPaths.filter((path) => !statusFiles.get(path)?.includes('D'));
+  const worktree = await trackedContentHashes(wt, paths);
+  if (!worktree) return null;
+  return { status: statusFiles, index: indexFiles, worktreeMetadata, worktree };
+}
+
+/** Describe net tracked-file changes without exposing contents, cleaning, reverting, or blocking. */
+function describeWorkspaceDelta(before: TrackedWorkspaceSnapshot | null, after: TrackedWorkspaceSnapshot | null): string | undefined {
+  if (!before || !after) return undefined;
+  const paths = new Set([...before.status.keys(), ...after.status.keys(), ...before.index.keys(), ...after.index.keys(), ...before.worktreeMetadata.keys(), ...after.worktreeMetadata.keys(), ...before.worktree.keys(), ...after.worktree.keys()]);
+  const tracked = [...paths].filter((path) =>
+    before.status.get(path) !== after.status.get(path)
+      || before.index.get(path) !== after.index.get(path)
+      || before.worktreeMetadata.get(path) !== after.worktreeMetadata.get(path)
+      || before.worktree.get(path) !== after.worktree.get(path));
+  return tracked.length > 0 ? `被跟踪文件变更 ${summarizeFiles(tracked.map(escapePathForDisplay))}` : undefined;
+}
+
+/** Parse git status --porcelain -z records into path → status; untracked paths are excluded by Git. */
+function trackedStatusMetadata(raw: string): Map<string, string> | undefined {
+  if (!raw) return new Map();
+  const records = raw.split('\0');
+  if (records.at(-1) === '') records.pop();
+  const files = new Map<string, string>();
+  for (const record of records) {
+    if (record.length < 4 || record[2] !== ' ') return undefined;
+    files.set(record.slice(3), record.slice(0, 2));
+  }
+  return files;
+}
+
+/** Parse Git raw metadata records only; the parser retains and emits no file-content data. */
+function trackedDiffMetadata(raw: string): Map<string, string> | undefined {
+  if (!raw) return new Map();
+  const records = raw.split('\0');
+  if (records.at(-1) === '') records.pop();
+  if (records.length % 2 !== 0) return undefined;
+  const files = new Map<string, string>();
+  for (let index = 0; index < records.length; index += 2) {
+    const metadata = records[index];
+    const path = records[index + 1];
+    if (!metadata.startsWith(':') || !path) return undefined;
+    files.set(path, metadata);
+  }
+  return files;
+}
+
+/** Parse git ls-files --stage -z records; unlike diff against HEAD this also works before the first commit. */
+function trackedIndexMetadata(raw: string): Map<string, string> | undefined {
+  if (!raw) return new Map();
+  const records = raw.split('\0');
+  if (records.at(-1) === '') records.pop();
+  const files = new Map<string, string[]>();
+  for (const record of records) {
+    const separator = record.indexOf('\t');
+    if (separator < 0) return undefined;
+    const metadata = record.slice(0, separator);
+    const path = record.slice(separator + 1);
+    if (!/^[0-7]{6} [0-9a-f]{40,64} [0-3]$/.test(metadata) || !path) return undefined;
+    files.set(path, [...(files.get(path) ?? []), metadata]);
+  }
+  return new Map([...files].map(([path, entries]) => [path, entries.sort().join('|')]));
+}
+
+/** Query only status-derived literal paths, with conservative per-call argv and output budgets. */
+async function trackedIndexSnapshot(wt: string, paths: string[]): Promise<Map<string, string> | null> {
+  const result = new Map<string, string>();
+  let batch: string[] = [];
+  let argvBytes = 0;
+  let outputBudget = 0;
+  const flush = async (): Promise<boolean> => {
+    if (batch.length === 0) return true;
+    const staged = await probeGit(wt, ['--literal-pathspecs', 'ls-files', '--stage', '-z', '--', ...batch]);
+    if (staged.code !== 0) return false;
+    const parsed = trackedIndexMetadata(staged.stdout);
+    if (!parsed || [...parsed.values()].some((metadata) => metadata.length > 256)) return false;
+    for (const [path, metadata] of parsed) result.set(path, metadata);
+    batch = [];
+    argvBytes = 0;
+    outputBudget = 0;
+    return true;
+  };
+  for (const path of paths) {
+    const pathBytes = Buffer.byteLength(path) + 1;
+    // Reserve for up to three index stages per path and fixed Git metadata per record.
+    const recordBudget = pathBytes * 3 + 256;
+    if (pathBytes > 48 * 1024 || recordBudget > 48 * 1024) return null;
+    if (argvBytes + pathBytes > 48 * 1024 || outputBudget + recordBudget > 48 * 1024) {
+      if (!(await flush())) return null;
+    }
+    batch.push(path);
+    argvBytes += pathBytes;
+    outputBudget += recordBudget;
+  }
+  if (!(await flush())) return null;
+  return result;
+}
+
+/** Hash tracked paths through argv in bounded batches; output contains object IDs only. */
+async function trackedContentHashes(wt: string, paths: string[]): Promise<Map<string, string> | null> {
+  const result = new Map<string, string>();
+  let batch: string[] = [];
+  let argvBytes = 0;
+  let outputBudget = 0;
+  const flush = async (): Promise<boolean> => {
+    if (batch.length === 0) return true;
+    const hashes = await probeGit(wt, ['hash-object', '--', ...batch]);
+    if (hashes.code !== 0) return false;
+    const values = hashes.stdout.trimEnd().split('\n');
+    if (values.length !== batch.length || values.some((value) => !/^[0-9a-f]{40,64}$/i.test(value))) return false;
+    batch.forEach((path, index) => result.set(path, values[index]));
+    batch = [];
+    argvBytes = 0;
+    outputBudget = 0;
+    return true;
+  };
+  for (const path of paths) {
+    const pathBytes = Buffer.byteLength(path) + 1;
+    const hashOutputBudget = 80;
+    if (pathBytes > 48 * 1024) return null;
+    if (argvBytes + pathBytes > 48 * 1024 || outputBudget + hashOutputBudget > 48 * 1024) {
+      if (!(await flush())) return null;
+    }
+    batch.push(path);
+    argvBytes += pathBytes;
+    outputBudget += hashOutputBudget;
+  }
+  if (!(await flush())) return null;
+  return result;
+}
+
+/** Escape control characters so unusual tracked filenames remain visible without injecting log lines. */
+function escapePathForDisplay(path: string): string {
+  return path.replace(/[\x00-\x1f\x7f]/g, (character) => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
 }
 
 function summarizeFiles(files: string[]): string {
@@ -362,6 +530,63 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
       return null;
     }
   };
+}
+
+/** 链规格卡上人工批准的验证声明（只读；旧链 → null）。 */
+function specCardVerificationOf(state: BoardState, chainId: string): VerificationDeclarationV1 | null {
+  const chain = state.chains.get(chainId);
+  const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  return card?.verification ?? null;
+}
+
+/** 当前变更集合（基线段 `diff --name-status` + 工作区/未跟踪状态），供 test_files 与禁自建判定。 */
+async function gitChangeEntries(wt: string, base: string | null): Promise<{ status: string; path: string }[]> {
+  const entries: { status: string; path: string }[] = [];
+  if (base) {
+    const diff = await probeGit(wt, ['diff', '--name-status', `${base}...HEAD`]);
+    if (diff.code === 0) {
+      for (const line of diff.stdout.split('\n')) {
+        const parts = line.split('\t');
+        const status = parts[0]?.trim() ?? '';
+        const path = parts[parts.length - 1]?.trim() ?? '';
+        if (status && parts.length > 1 && path) entries.push({ status, path });
+      }
+    }
+  }
+  const status = await probeGit(wt, ['status', '--porcelain', '--untracked-files=all']);
+  if (status.code === 0) {
+    for (const line of status.stdout.split('\n')) {
+      if (line.length < 4) continue;
+      entries.push({ status: line.slice(0, 2).trim() || 'M', path: line.slice(3).trim() });
+    }
+  }
+  return entries;
+}
+
+/** 基线提交中的文件事实（存在性 + 内容）；只读 git，不执行声明命令。 */
+async function readBaselineSource(wt: string, sha: string, path: string): Promise<{ exists: boolean; text: string | null }> {
+  const exists = (await probeGit(wt, ['cat-file', '-e', `${sha}:${path}`])).code === 0;
+  if (!exists) return { exists: false, text: null };
+  const shown = await probeGit(wt, ['show', `${sha}:${path}`]);
+  return { exists: true, text: shown.code === 0 ? shown.stdout : null };
+}
+
+/** 只读解析验证声明的基线提交（/openspec 建卡前填充 baselineRef/baselineSha）：
+ *  目标分支（或 origin/HEAD / HEAD）的 commit。失败返回 null——domain 不 spawn，调用方决定放行或拒绝。 */
+export async function resolveVerificationBaseline(
+  repoDir: string,
+  ref: string | null,
+): Promise<{ ref: string; sha: string } | null> {
+  const dir = typeof repoDir === 'string' ? repoDir.trim() : '';
+  if (!dir) return null;
+  const wanted = typeof ref === 'string' ? ref.trim() : '';
+  const candidates = wanted ? [wanted, `origin/${wanted}`] : ['origin/HEAD', 'HEAD', 'main', 'master'];
+  for (const candidate of candidates) {
+    const result = await probeGit(dir, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`]);
+    const sha = result.code === 0 ? result.stdout.trim() : '';
+    if (sha) return { ref: candidate, sha };
+  }
+  return null;
 }
 
 /** Read-only Git probes fail visibly at callers instead of hanging or collecting unbounded output. */

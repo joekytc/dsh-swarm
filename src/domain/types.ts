@@ -1,4 +1,6 @@
 // src/domain/types.ts
+import type { CapabilitySnapshot } from './capability.js';
+import type { VerificationDeclarationV1 } from './verification.js';
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 // 'execute'：D 阶段=执行者（实际写代码/git 提交推送）；'align' 保留兼容旧链路（只读对齐/校验语义已废弃）。
 // 'review-plan'：PT 计划评审卡；'review-impl'：DT 实现评审卡。
@@ -65,6 +67,7 @@ export type EventKind =
   | 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set'
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/checklist-legacy'
+  | 'chain/capability-missing' // 链缺能力快照的机械留痕（旧链/手工建链，按 local 继续）
   | 'chain/title-updated' // 链标题改名（GUI human only）
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved'
@@ -112,6 +115,8 @@ export interface Chain {
   /** 发起 /plan: 的主 agent 会话工作目录（角色会话统一创建于此，便于管理 profile 会话）。null=未捕获（GUI 建链），回退 kanban 存储。 */
   workspaceDir: string | null;
   checklistContractVersion?: 1 | null;
+  /** 建链 preflight 冻结的能力快照；null=旧链/手工建链（按 local 处理并留痕）。 */
+  capabilities?: CapabilitySnapshot | null;
   createdAt: number;
 }
 
@@ -123,6 +128,8 @@ export interface SpecCard {
   attachments: SpecCardAttachment[];
   /** diff 反证基准与合入目标分支；null=未声明（闸门回落 body 的 TARGET_BRANCH 解析）。 */
   targetBranch: string | null;
+  /** 人工批准的验证声明；null=旧链（闸留痕 alarm-skip:verification-missing）。 */
+  verification?: VerificationDeclarationV1 | null;
   rawDialogueRef: string | null;
   approvedAt: number | null;
   approvedBy: string | null;
@@ -154,6 +161,8 @@ export interface Task {
   reviewAttempt: number;
   /** 评审状态（普通卡 not-required）。 */
   reviewStatus: ReviewStatus;
+  /** 建卡时从 Chain 复制的能力快照；角色与闸只读。 */
+  capabilities?: CapabilitySnapshot | null;
 }
 
 export interface Handoff {

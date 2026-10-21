@@ -6,6 +6,7 @@ import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { installRoleTools } from '../roles/toolsets.js';
 import { mountOrRecompose } from '../roles/preset-installer.js';
 import { buildModelCandidates, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
+import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
 import { registerModelChain } from './model-chain.js';
 import { markSessionComposition, getSessionComposition } from './session-identity.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
@@ -58,17 +59,22 @@ export async function getVAgent(
   // 与 agent-runner.ts 的 installRoleTools 用法一致。
   // V 后台编排会话与 P/W/D 一致，显式设置 approval=never + sandbox=workspace-write，
   // 避免在无 preset 装配时因默认审批策略在后台无应答者而挂起（卡死调度器首轮 tick）。
+  // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
+  let activeEffort: string | undefined = 'high';
   const setup = async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
     // 思考等级强制（waterfall）：与 agent-runner 同缺陷——宿主 selection 无 create-options 覆盖层，
     // agentOptions.reasoningEffort 不被消费，V 编排会话思考等级会落回宿主默认。走 DSH agent/request
-    // waterfall 逐请求强制 'high'（宿主 installModelSelection 同机制），作用域仅本 V 会话。
+    // waterfall 逐请求强制（宿主 installModelSelection 同机制），作用域仅本 V 会话；
+    // 取值随候选切换，模型不接受 effort 时整字段省略。
     const scoped = agentCtx as unknown as {
       on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
     };
     scoped.on('agent/request', async (_payload, next) => {
       // 异常不吞：await next() 失败原样向上抛
       const resolved = await next();
-      return { ...resolved, reasoningEffort: 'high' };
+      if (activeEffort !== undefined) return { ...resolved, reasoningEffort: activeEffort };
+      const { reasoningEffort: _stale, ...rest } = resolved;
+      return rest;
     });
     // approval/sandbox 种子事件经 AgentSetup 第二参的 agent 显式直写（0.2.0 起 ctx.agent 挂载已移除）。
     const session = agent?.session;
@@ -102,7 +108,23 @@ export async function getVAgent(
   };
   // 模型候选链：V 会话 create/resume 按 primary→fallbacks 静默切换；
   // V 无任务卡可 block——全候选不可用抛最后错误（wakeV 调用方按既有错误路径处理）。
-  const candidates = buildModelCandidates(deps.configProvider.getEffective(), 'v', deps.defaultModel);
+  // 派发前按 LLM 目录裁剪：不存在的组合剔除；模型未声明思考等级 → 剥掉 effort（V 会话会强制写入）。
+  const built = buildModelCandidates(deps.configProvider.getEffective(), 'v', deps.defaultModel);
+  let candidates = built;
+  if (built.length > 0) {
+    let llm: LlmRuntimeLike | undefined;
+    try { llm = deps.ctx.get('llm') as LlmRuntimeLike | undefined; } catch { llm = undefined; }
+    const precheck = await filterCandidatesByCatalog(llm, built);
+    if (precheck.rejected.length > 0) {
+      console.error('[dsh-swarm][debug] V model precheck rejected chain=' + orch.chainId + ': '
+        + precheck.rejected.map((r) => `${r.candidate.provider}/${r.candidate.model}: ${r.reason}`).join('；'));
+    }
+    candidates = precheck.ok;
+    if (candidates.length === 0) {
+      throw new Error('model-unavailable: 配置的模型候选与 LLM 目录不匹配 —— '
+        + precheck.rejected.map((r) => `${r.candidate.provider}/${r.candidate.model}: ${r.reason}`).join('；'));
+    }
+  }
   const spawnWith = async (opts: { agentOptions?: AgentModelOptions }): Promise<AgentLike> => {
     if (orch.sessionId) {
       // V 会话首轮创建后保持 live，resume 会抛 "cannot prepare session while it is live"。
@@ -136,7 +158,10 @@ export async function getVAgent(
   if (candidates.length === 0) return spawnWith({});
   return spawnWithCandidates({
     candidates,
-    spawn: (c) => spawnWith({ agentOptions: c }),
+    spawn: (c) => {
+      activeEffort = c.reasoningEffort;
+      return spawnWith({ agentOptions: c });
+    },
     unavailableLogPrefix: 'V ',
     onSpawned: (s, i) => registerModelChain(s as unknown as object, { candidates, index: i }),
   });

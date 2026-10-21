@@ -256,8 +256,8 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 | **P** | 规划者 | 读取规格 + 仓库事实（含只读自查），编写 OpenSpec 实施计划，用 `pt_decision.needed` 决定是否需要 PT。绝不执行。 | 任务工具 + 规格查看，只读（仅写 `openspec/changes/`） |
 | **PT** | 计划评审者 | 对 P 的计划做只读评审（需求对齐、完整性、逻辑）。输出裁决 + 问题清单。 | 任务工具 + 规格查看，**只读 ToolGuard** |
 | **W** | 知识官 | W2/W3 知识库同步（`w:kb`）。绝不碰代码/git。 | 任务工具 + 远程 `wiki_search/read/write` / 本地 `skill`→llm-wiki + `prefetch_file`/`prefetch_external`/`prefetch_kb` + 只读规格查看 |
-| **D** | 执行者 | *唯一*写代码的角色：worktree → 实现 → 验证 → `[AI-GEN]` 提交 → 推送特性分支（合入规格声明的目标分支由 system 在 DT 通过后执行）。 | 任务工具 + wiki 只读 + bash/fs/run_code（完整开发面）+ subagent（spawn/fork/list-agents）|
-| **DT** | 实现评审者 | 实证验证 D 的工作（test/build/typecheck/diff/git + open-code-review），把评审页写入知识库。对仓库只读。 | 任务工具 + wiki 读写（评审命名空间）+ `ocr_review` + bash/fs/run_code，**只读 ToolGuard** |
+| **D** | 执行者 | *唯一*写代码的角色：worktree → 实现 → 验证 → `[AI-GEN]` 提交 → 推送特性分支（合入规格声明的目标分支由 system 在 DT 通过后执行）。 | 任务工具 + wiki 只读 + bash/fs（完整开发面）+ subagent（spawn/fork/list-agents）|
+| **DT** | 实现评审者 | 实证验证 D 的工作（test/build/typecheck/diff/git + open-code-review），把评审页写入知识库。对仓库只读。 | 任务工具 + wiki 读写（评审命名空间）+ `ocr_review` + bash/fs，**只读 ToolGuard** |
 
 ### 护栏详解
 
@@ -266,6 +266,11 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 `can(action, actor, task, { boundTaskId })` 定义于 `src/domain/permissions.ts`。
 "Bound" 表示该 actor 是*针对那个精确任务*派生的角色 agent 会话（`boundTaskId === task.id`，
 且 `complete` 还要求 `actor === task.assignee`）。
+
+工具执行时，仅顶层会话（`delegationDepth` 缺省或为零，且 `origin` 非 `subagent`）
+识别到 preset `swarm` 或 `ptc` 才派生 `human` actor。身份取自当前组合、会话投影或
+header；解析不回退到配置的默认 preset id，解析不到即不授权。空、自定义及未知 preset 均拒绝。
+这些主会话与 P 可调用 `wiki_search`/`wiki_read`，均无 `wiki_write` 权限。
 
 | 动作 | V | P | W | D | PT | DT | 人类 | 系统 |
 |---|---|---|---|---|---|---|---|---|
@@ -283,7 +288,7 @@ P 交付合同 ──> D 复制+逐项勾选 ──> DT 只读核对 ──> W3 
 | update-title | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | delete-chain | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | wiki-write | ❌ | ❌ | ✅ | ❌ | ❌ | ✅（评审命名空间） | ❌ | ❌ |
-| wiki-read | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
+| wiki-read | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅（主会话） | ❌ |
 | prefetch | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | audit-confirm | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | create-rework-task | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |

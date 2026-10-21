@@ -9,6 +9,27 @@ import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
 import { requiredDeliveryKeys } from '../domain/delivery-contract.js';
 import { semanticParentDeps } from '../domain/task-parents.js';
 import { slimParentMetadata } from './context-dedup.js';
+import { formatVerificationCompact, formatVerificationFull, formatVerificationSummary, type VerificationDeclarationV1 } from '../domain/verification.js';
+
+/** 链规格卡上人工批准的验证声明；无卡/旧链 → null（不投影）。 */
+function verificationOf(state: BoardState, task: Task): VerificationDeclarationV1 | null {
+  const chain = state.chains.get(task.chainId);
+  const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  return card?.verification ?? null;
+}
+
+/** 声明投影按角色分档：D 紧凑逐字执行 / P·PT·DT 完整 / W3 仅摘要；旧链空投影。 */
+function verificationSection(state: BoardState, task: Task): string | null {
+  const declaration = verificationOf(state, task);
+  if (!declaration) return null;
+  if (task.assignee === 'w') {
+    return task.mode === 'kb' && checklistStageOf(task, state) === 'w3' ? formatVerificationSummary(declaration) : null;
+  }
+  if (task.assignee === 'd' && task.mode === 'execute') return formatVerificationCompact(declaration);
+  const full = formatVerificationFull(declaration);
+  if (task.assignee === 'dt') return `${full}\n- capabilities.ocr.mode=${task.capabilities?.ocr?.mode ?? 'managed'}`;
+  return full;
+}
 
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
  *  handoff 的 metadata.checklist_contract。首轮 D/DT/W3 保留完整 refs；D 返工只引用卡体里的 issue refs，
@@ -234,6 +255,8 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     parts.push(reviewEngineSection(configProvider, task, state));
     parts.push(dGateEventSummary(task, state));
   }
+  const verification = verificationSection(state, task);
+  if (verification) parts.push(verification);
   const lastFailure = state.events.filter(e => e.taskId === task.id && (e.kind === 'task/failed' || e.kind === 'task/blocked')).at(-1);
   if (lastFailure) parts.push('last failure: ' + String(lastFailure.payload['reason'] ?? ''));
   const stage = checklistStageOf(task, state);
@@ -289,6 +312,8 @@ export function buildContext(
   }
   if (task.body) parts.push(`## Body
 ${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
+  const verification = verificationSection(state, task);
+  if (verification) parts.push(verification);
   if (task.assignee === 'dt') {
     parts.push(reviewEngineSection(configProvider, task, state));
     parts.push(dGateEventSummary(task, state));

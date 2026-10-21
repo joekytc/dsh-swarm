@@ -6,6 +6,112 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 
+describe('verification declaration projection', () => {
+  const command = {
+    version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test',
+    testFiles: ['tests/a.test.ts'], baselineRef: 'main', baselineSha: 'abc123',
+  };
+  const manual = { version: 1 as const, mode: 'manual' as const, reason: '仓库无验证设施', manual: ['人工核对页面计数'] };
+
+  async function chainWith(verification: unknown, capabilities: unknown = null) {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-verif-'));
+    const service = new KanbanService(new FileEventStore(dir));
+    const chain = await service.createChain({ title: 'verif', ownerSessionId: 's', workspaceDir: '/repo', capabilities: capabilities as never }, 'human');
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', null, verification as never);
+    await service.approveSpecCard(card.id, 'human');
+    return { dir, service, chain };
+  }
+
+  const configProvider = () => ({ mode: 'remote', getEffective: () => ({}) }) as never;
+
+  it('D gets the compact verbatim block with both constraints', async () => {
+    const { dir, service, chain } = await chainWith(command);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('## Verification declaration (must execute verbatim)');
+      expect(context).toContain('mode=command command="npm test" source=package.json#scripts.test test_files=tests/a.test.ts');
+      expect(context).toContain('kanban_block(reason=verification-unavailable)');
+      expect(context).toContain('禁止新增依赖/scripts/测试配置/构建文件');
+      expect(context).not.toContain('## Verification declaration（人工批准，逐字执行）');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('D compact block renders the manual form', async () => {
+    const { dir, service, chain } = await chainWith(manual);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('mode=manual reason=仓库无验证设施 manual=人工核对页面计数');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([['p', 'openspec'], ['pt', 'review-plan'], ['dt', 'review-impl']] as const)(
+    '%s gets the full declaration',
+    async (assignee, mode) => {
+      const { dir, service, chain } = await chainWith(manual);
+      try {
+        const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
+        const context = buildContext(configProvider(), task, await service.snapshot(), false);
+        expect(context).toContain('## Verification declaration（人工批准，逐字执行）');
+        expect(context).toContain('- mode=manual');
+        expect(context).toContain('- reason=仓库无验证设施');
+        expect(context).toContain('- manual=人工核对页面计数');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
+
+  it('W3 gets mode + manual summary only', async () => {
+    const { dir, service, chain } = await chainWith(manual);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      await service.claimTask(d.id, 'system');
+      await service.completeTask(d.id, {
+        summary: 'impl', completedAt: Date.now(),
+        metadata: { changed_files: ['a.ts'], commit_hash: 'abc', branch: 'feat', worktree_dir: '/repo/wt', tdd: { test_files: ['a.test.ts'] } },
+      }, 'd', { boundTaskId: d.id });
+      const w3 = await service.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+      const context = buildContext(configProvider(), w3, await service.snapshot(), false);
+      expect(context).toContain('## Verification declaration\n- mode=manual\n- manual: 人工核对页面计数');
+      expect(context).not.toContain('## Verification declaration（人工批准，逐字执行）');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('legacy chain without verification projects nothing', async () => {
+    const { dir, service, chain } = await chainWith(null);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).not.toContain('## Verification declaration');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('DT projection carries capabilities.ocr.mode (legacy default managed)', async () => {
+    const snapshot = {
+      openspec: { layout: true, validator: 'local', state: 'available' },
+      skills: { installed: [], state: 'available' },
+      presets: { registered: [], state: 'available' },
+      mcp: { tapd: false, semble: false, codegraph: false },
+      ocr: { available: false, mode: 'degraded', state: 'degraded' },
+    };
+    const withCaps = await chainWith(command, snapshot);
+    try {
+      const dt = await withCaps.service.createTask({ chainId: withCaps.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
+      const context = buildContext(configProvider(), dt, await withCaps.service.snapshot(), false);
+      expect(context).toContain('- capabilities.ocr.mode=degraded');
+    } finally { rmSync(withCaps.dir, { recursive: true, force: true }); }
+
+    const legacy = await chainWith(command);
+    try {
+      const dt = await legacy.service.createTask({ chainId: legacy.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
+      const context = buildContext(configProvider(), dt, await legacy.service.snapshot(), false);
+      expect(context).toContain('- capabilities.ocr.mode=managed');
+    } finally { rmSync(legacy.dir, { recursive: true, force: true }); }
+  });
+});
+
 describe('task context', () => {
   it('requires D completion metadata to include the absolute execution worktree path', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-'));

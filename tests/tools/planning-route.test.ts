@@ -15,6 +15,7 @@ const baseChecklist = {
   manifest: { repo: { localPath: '/ws', dirtyFiles: [] }, files: [] },
   clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+  verification: { version: 1, mode: 'manual', reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
 };
 
 describe('main-session planning route (v2)', () => {
@@ -35,16 +36,16 @@ describe('main-session planning route (v2)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string };
+      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
       expect(plan.kind).toBe('plan');
       let state = await svc.snapshot();
       expect(state.chains.size).toBe(0);
       // 保存清单
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      await save.execute({ checklist: baseChecklist }, { agent: { session: { header: { cwd: '/ws' } } } });
+      await save.execute({ checklist: baseChecklist }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } });
       // /openspec: 建链（防线D：建链成功后同步等首卡，本用例无 V 建卡 → 注入短超时走 {pending:true}）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; chainId?: string };
+      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
       state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
@@ -88,8 +89,8 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? new WikiVaultClient(() => ({ baseUrl: 'http://mock', pagePrefix: 'projects/' })) : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } });
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; approved?: boolean };
+      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } });
+      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; approved?: boolean };
       expect(open.kind).toBe('openspec');
       expect(open.approved).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -103,7 +104,7 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? new WikiVaultClient(() => ({ baseUrl: 'http://mock', pagePrefix: 'projects/' })) : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '普通消息，无前缀' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string };
+      const res = await route.execute({ message: '普通消息，无前缀' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
       expect(res.kind).toBe('none');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -120,8 +121,8 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? wiki : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } });
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; approved?: boolean; reason?: string; recovery?: string; checklistCandidates?: string[]; guidance?: string };
+      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } });
+      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; approved?: boolean; reason?: string; recovery?: string; checklistCandidates?: string[]; guidance?: string };
       expect(open.kind).toBe('openspec');
       expect(open.approved).toBe(false);
       expect(open.reason).toBe('no-checklist');
@@ -141,8 +142,8 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? wiki : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } });
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; approved?: boolean; recovery?: string; guidance?: string };
+      await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } });
+      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; approved?: boolean; recovery?: string; guidance?: string };
       expect(open.kind).toBe('openspec');
       expect(open.approved).toBe(false);
       expect(open.recovery).toBe('none');
@@ -161,7 +162,7 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? wiki : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, memory: { enabled: true, maxIndexEntries: 8 } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; guidance: string };
+      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; guidance: string };
       expect(res.kind).toBe('plan');
       expect(res.guidance).toContain('KB 记忆索引');
       expect(res.guidance).toContain('A 经验');
@@ -178,7 +179,7 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? wiki : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, memory: { enabled: true, maxIndexEntries: 8 } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; guidance: string };
+      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; guidance: string };
       expect(res.kind).toBe('plan');
       expect(res.guidance).not.toContain('KB 记忆索引');
       expect(res.guidance).toContain('看板工作流 v2');
@@ -194,7 +195,7 @@ describe('main-session planning route (v2)', () => {
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? { search: async () => [], write: async (p: string) => ({ path: p }) } : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, memory: { enabled: true, maxIndexEntries: 8 } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/learning' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; brief?: string; guidance?: string };
+      const res = await route.execute({ message: '/learning' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; brief?: string; guidance?: string };
       expect(res.kind).toBe('learning');
       expect(res.brief).toContain('【需求】优化登录');
       expect(res.guidance).toContain('planning_learning_save');
@@ -220,7 +221,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const EXEC = { agent: { session: { header: { cwd: '/ws' } } } };
+      const EXEC = { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
       // 1. 意图触发规划（零副作用）
       const plan = await route.execute({ message: '优化登录性能', intent: 'plan' }, EXEC) as { kind: string; guidance: string };
       expect(plan.kind).toBe('plan');

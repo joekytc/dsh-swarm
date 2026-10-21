@@ -32,5 +32,7 @@ export interface PresetCtxLike {
 /** 创建事实（header.agentPreset）：仅用于「会话创建时是什么」这类语义，或作为末级回退。
  *  需要「现在跑什么模式」一律用 {@link sessionPresetOf}。 */
 export declare function headerPresetOf(agent: unknown): string;
-/** 当前会话/agent 的 preset id（引擎真相 → 会话投影 → 创建 header → 默认 id → 空串）。 */
+/** Resolve session identity from live composition, projection or header; configuration defaults grant no identity. */
+export declare function activeSessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: unknown): string;
+/** Resolve the current preset, retaining the configured default fallback for non-identity consumers. */
 export declare function sessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: unknown): string;

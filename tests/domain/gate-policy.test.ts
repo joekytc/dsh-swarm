@@ -1,6 +1,10 @@
 // tests/domain/gate-policy.test.ts
 import { describe, expect, it } from 'vitest';
-import { classifySkippedDeclaration, classifyTestFilesDeclaration, deriveGatePlan, resolveDiffBase, branchMatches, resolveGateVerdict, type ExecutePlan, type GateRunFact } from '../../src/domain/gate-policy.js';
+import {
+  classifySkippedDeclaration, classifyTestFilesDeclaration, deriveGatePlan, resolveDiffBase, branchMatches,
+  resolveGateVerdict, evaluateVerificationGate, type ExecutePlan, type GateRunFact, type VerificationGateFacts,
+} from '../../src/domain/gate-policy.js';
+import type { VerificationDeclarationV1 } from '../../src/domain/verification.js';
 
 const base = { assignee: 'd', mode: 'execute', config: { enabled: true } };
 const wt = { worktree_dir: '/wt/x' };
@@ -128,6 +132,117 @@ describe('deriveGatePlan（执行语义：前置门 → execute）', () => {
   });
   it('diff 不可得不再阻断（仅 tdd.skipped 分支受影响）', () => {
     expect(plan({ diffFiles: null }).kind).toBe('execute');
+  });
+});
+
+describe('evaluateVerificationGate（验证声明闸：一致性 + 基线 source + 禁自建）', () => {
+  const declaration: VerificationDeclarationV1 = {
+    version: 1, mode: 'command', command: 'go test ./...', source: 'Makefile#test',
+    testFiles: ['tests/a.test.ts'], baselineRef: 'main', baselineSha: 'abc123',
+  };
+  const meta = (tdd: unknown) => ({ tdd }) as Record<string, unknown>;
+  const aligned = { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/a.test.ts'] };
+  const facts = (over: Partial<VerificationGateFacts> = {}): VerificationGateFacts => ({
+    baselineSha: 'abc123',
+    baselineFileExists: (p) => p === 'Makefile',
+    baselineFileContains: (p, needle) => p === 'Makefile' && needle === 'go test ./...',
+    diff: [{ status: 'M', path: 'src/a.ts' }, { status: 'A', path: 'tests/a.test.ts' }],
+    ...over,
+  });
+
+  it('旧链无声明 → ok + alarm-skip:verification-missing（不阻断）', () => {
+    expect(evaluateVerificationGate(null, meta(aligned), facts())).toEqual({ ok: true, alarms: ['alarm-skip:verification-missing'] });
+  });
+
+  it('command 声明与 tdd 逐字一致 + 基线 source 成立 → ok', () => {
+    expect(evaluateVerificationGate(declaration, meta(aligned), facts())).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('命令不一致 → bounce（带期望与实际）', () => {
+    const r = evaluateVerificationGate(declaration, meta({ ...aligned, command: 'npm test' }), facts());
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('go test ./...');
+    expect(r.reason).toContain('npm test');
+  });
+
+  it('source 不一致 → bounce', () => {
+    expect(evaluateVerificationGate(declaration, meta({ ...aligned, source: 'package.json#scripts.test' }), facts()).ok).toBe(false);
+  });
+
+  it('baselineSha 为空 → bounce（command 必须有基线）', () => {
+    expect(evaluateVerificationGate(declaration, meta(aligned), facts({ baselineSha: null })).ok).toBe(false);
+  });
+
+  it('source 文件在基线不存在 → bounce', () => {
+    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ baselineFileExists: () => false }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('Makefile');
+  });
+
+  it('基线内容不含命令/脚本名 → bounce', () => {
+    expect(evaluateVerificationGate(declaration, meta(aligned), facts({ baselineFileContains: () => false })).ok).toBe(false);
+  });
+
+  it('test_files 未出现在当前 diff/worktree → bounce', () => {
+    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'M', path: 'src/a.ts' }] }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('tests/a.test.ts');
+  });
+
+  it('既有 runner 下新增测试文件（基线不存在）→ 通过', () => {
+    const decl = { ...declaration, testFiles: ['tests/new.test.ts'] };
+    const r = evaluateVerificationGate(decl, meta({ ...aligned, test_files: ['tests/new.test.ts'] }),
+      facts({ diff: [{ status: 'A', path: 'tests/new.test.ts' }] }));
+    expect(r).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('新增依赖锁文件 / runner 配置 → bounce', () => {
+    for (const path of ['package-lock.json', 'vitest.config.ts', 'pnpm-lock.yaml']) {
+      const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'A', path }, { status: 'A', path: 'tests/a.test.ts' }] }));
+      expect(r.ok, path).toBe(false);
+    }
+  });
+
+  it('新增 Makefile 且基线无对应 source → bounce', () => {
+    const r = evaluateVerificationGate(declaration, meta(aligned), facts({
+      baselineFileExists: () => false, diff: [{ status: 'A', path: 'Makefile' }],
+    }));
+    expect(r.ok).toBe(false);
+  });
+
+  it('修改既有 package.json 但不引入新依赖/脚本 → 允许', () => {
+    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'M', path: 'package.json' }, { status: 'A', path: 'tests/a.test.ts' }] }));
+    expect(r.ok).toBe(true);
+  });
+
+  it('manual 声明：reason 匹配 + skipped → ok；无 skipped 或 reason 不等 → bounce', () => {
+    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
+    expect(evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ baselineSha: 'abc123' })))
+      .toEqual({ ok: true, alarms: [] });
+    expect(evaluateVerificationGate(manual, meta({}), facts()).ok).toBe(false);
+    const mismatch = evaluateVerificationGate(manual, meta({ skipped: { reason: '其他原因' } }), facts());
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.reason).toContain('无验证设施');
+  });
+
+  it('manual 基线不可解析 → ok + alarm-skip:baseline-unresolved', () => {
+    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
+    expect(evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ baselineSha: null })))
+      .toEqual({ ok: true, alarms: ['alarm-skip:baseline-unresolved'] });
+  });
+
+  it('manual 新增基建 → bounce', () => {
+    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
+    for (const path of ['package.json', 'Makefile', 'tests/harness/verify.py']) {
+      const r = evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ diff: [{ status: 'A', path }] }));
+      if (path === 'tests/harness/verify.py') expect(r.ok, path).toBe(true);
+      else expect(r.ok, path).toBe(false);
+    }
+  });
+
+  it('闸不执行命令：纯函数只消费事实（无 spawn 依赖）', () => {
+    const r = evaluateVerificationGate(declaration, meta(aligned), facts());
+    expect(Object.keys(r).sort()).toEqual(['alarms', 'ok']);
   });
 });
 

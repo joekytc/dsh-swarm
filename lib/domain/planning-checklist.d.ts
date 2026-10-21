@@ -19,6 +19,11 @@ export interface PlaceholderEntry {
     value: string;
     replace: string;
 }
+/** 决策的源码锚：path 必须已被 prefetch 核验过（manifest.files 或 findings.evidence）。 */
+export interface DecisionEvidence {
+    path: string;
+    lines?: string;
+}
 export interface PlanningChecklist {
     requirementName?: string;
     spec: SpecCardSections;
@@ -26,6 +31,7 @@ export interface PlanningChecklist {
     clarifications: Array<{
         q: string;
         a: string;
+        evidence?: DecisionEvidence[];
     }>;
     doubts: Array<{
         q: string;
@@ -47,8 +53,13 @@ export interface PlanningChecklist {
 }
 /** 闸2 禁词表：澄清答案中指代不明的缩写；宁窄后扩，避免误伤正常表述。 */
 export declare const FORBIDDEN_SHORTHANDS: string[];
-/** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。 */
-export declare function validatePlanningChecklist(raw: unknown): string[];
+/** 整段近似缩写判定：只看短答案，命中禁词即拒。 */
+export declare function shorthandAnswerHit(answer: string): string | undefined;
+/** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。
+ *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
+export declare function validatePlanningChecklist(raw: unknown, opts?: {
+    verifiedPaths?: Set<string>;
+}): string[];
 /** 需求澄清清单页标题：与任务卡 title 同源同逻辑（buildChainTitle），保证 KB 可检索。 */
 export declare function buildChecklistTitle(c: PlanningChecklist): string;
 /** 需求澄清清单落库 body：标题【需求】+ 各段可读 markdown（非裸 JSON）。KB 与临时目录两分支共用。 */

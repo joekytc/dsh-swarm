@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { buildSpawnPrefetch, buildSpawnPrdCollect, planningBySession, registerMainSessionTools } from '../../src/tools/main-session-tools.js';
+import { buildSpawnPrefetch, buildSpawnPrdCollect, planningBySession, registerMainSessionTools, registerPrefetchToolScope, PREFETCH_PERSONA } from '../../src/tools/main-session-tools.js';
+import { buildPrefetchGuard, registerPrefetchParent, unregisterPrefetchParent } from '../../src/roles/toolsets.js';
+import { PREFETCH_MANIFEST_SCHEMA } from '../../src/domain/prefetch-manifest.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -13,89 +15,266 @@ function fakeCtx(services: Record<string, unknown>): Context {
   return { get: (n: string) => services[n] } as unknown as Context;
 }
 
-/** 构造缝 stub：start 记录请求，返回 run（result/dispose 可定制）。 */
-function seamStub(result: { stopReason: string; output?: Array<{ type: string; text?: string }>; structured?: unknown; error?: string } = { stopReason: 'completed', structured: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] } }) {
-  const calls: Array<{ name: string; request: Record<string, unknown> }> = [];
+const MANIFEST = { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] };
+type ChildResult = { stopReason: string; output?: Array<{ type: string; text?: string }>; structured?: unknown; diagnostic?: string; error?: string };
+
+/** Public activation consumer and actual legacy consumer fixtures remain distinct. */
+function seamStub(result: ChildResult = { stopReason: 'completed', structured: MANIFEST }) {
   const dispose = vi.fn(async () => undefined);
-  const start = vi.fn(async (name: string, request: Record<string, unknown>) => {
-    calls.push({ name, request });
-    return { id: 'kbn-prefetch-child', result: Promise.resolve(result), dispose };
-  });
-  return { start, dispose, calls };
+  const start = vi.fn(async (_name: string, _request: Record<string, unknown>) => ({ id: 'legacy-child', result: Promise.resolve(result), dispose }));
+  const startActivation = vi.fn(async (_spec: Record<string, unknown>) => ({ childId: 'activation-child', result: Promise.resolve(result), dispose }));
+  const getProvider = vi.fn(() => ({ name: 'spawn', capabilities: { agentOptions: false, agentPreset: true, outputSchema: true, depthLimit: true } }));
+  return { start, startActivation, getProvider, dispose };
 }
 
 const PARENT = { id: 'agent-main', session: { id: 'session_main' } } as never;
+/** 子会话视角：引擎把父 preset 与父会话 id 写进子 header（origin=subagent）。 */
+const childExecution = (name: string) => ({
+  name, agent: { session: { header: { id: 'activation-child', parentSession: 'session_main', origin: 'subagent', cwd: '/ws/repo' } } },
+});
 
-describe('buildSpawnPrefetch (官方子代理缝)', () => {
-  it('无 subagents 服务 → undefined（prefetch 不可用）', () => {
-    expect(buildSpawnPrefetch(fakeCtx({}))).toBeUndefined();
-    expect(buildSpawnPrefetch(fakeCtx({ subagents: {} }))).toBeUndefined();
+describe('buildSpawnPrefetch (public consumer seam)', () => {
+  it('resolves a late runtime when executing the tool', async () => {
+    const services: Record<string, unknown> = {};
+    const spawn = buildSpawnPrefetch(fakeCtx(services))!;
+    await expect(spawn('x', '/ws/repo', PARENT)).rejects.toThrow(/subagents service unavailable/);
+    services.subagents = seamStub();
+    await expect(spawn('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
   });
-  it('缺 parent agent → 快速失败（不静默退化为无血缘会话）', async () => {
+
+  it('rejects missing parent before starting', async () => {
     const seam = seamStub();
-    const spawn = buildSpawnPrefetch(fakeCtx({ subagents: { start: seam.start } }))!;
-    await expect(spawn('x', '/ws/repo')).rejects.toThrow(/missing parent agent/);
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo')).rejects.toThrow(/missing parent agent/);
+    expect(seam.startActivation).not.toHaveBeenCalled();
+  });
+
+  it('rejects a parent without a session id — the read-only guard would have no anchor', async () => {
+    const seam = seamStub();
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', { id: 'agent-main' } as never))
+      .rejects.toThrow(/parent session id unavailable/);
+    expect(seam.startActivation).not.toHaveBeenCalled();
+  });
+
+  it('starts caller delivery with the exact parent, signal, cwd, schema and the read-only preset; attaches childId and disposes', async () => {
+    const seam = seamStub();
+    const attachSession = vi.fn(async (_sessionId: unknown) => undefined);
+    const entity = { id: 'ws-1', attachSession };
+    const signal = new AbortController().signal;
+    const ctx = fakeCtx({ subagents: seam, workspaceRegistry: { resolveByPath: async () => entity, create: async () => entity } });
+    expect(await buildSpawnPrefetch(ctx)!('inspect', '/ws/repo', PARENT, signal)).toBe(JSON.stringify(MANIFEST));
+    expect(seam.getProvider).toHaveBeenCalledWith('spawn');
+    expect(seam.startActivation).toHaveBeenCalledWith({
+      provider: 'spawn', label: 'prefetch', delivery: 'caller', signal,
+      request: { parent: PARENT, cwd: '/ws/repo', maxDepth: 1, agentPreset: 'standard',
+        prompt: [{ type: 'text', text: `${PREFETCH_PERSONA}\n\ninspect` }], outputSchema: PREFETCH_MANIFEST_SCHEMA },
+    });
+    expect(seam.start).not.toHaveBeenCalled();
+    expect(attachSession.mock.calls[0]?.[0]).toBe('activation-child');
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not require a persona capability and never sends a persona field', async () => {
+    const seam = seamStub();
+    seam.getProvider.mockReturnValue({ name: 'spawn', capabilities: { agentPreset: true, outputSchema: true, depthLimit: true } } as never);
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
+    const spec = seam.startActivation.mock.calls[0]?.[0] as { request: Record<string, unknown> };
+    expect(spec.request).not.toHaveProperty('persona');
+    expect(spec.request.agentPreset).toBe('standard');
+  });
+
+  it('persona 只约束目标与产出，不因 guard 拒绝就收工（拒绝=换路，不是终点）', () => {
+    expect(PREFETCH_PERSONA).toContain('not a dead end');
+    expect(PREFETCH_PERSONA).toContain('keep');
+    expect(PREFETCH_PERSONA).not.toMatch(/do not retry/i);
+    expect(PREFETCH_PERSONA).not.toMatch(/stop .*denied/i);
+  });
+
+  it('persona 写死检索优先级：精准定位 → 相似实现 → 调用链 → 宽匹配 → 读片段', () => {
+    const order = ['Precise location', 'Similar implementations', 'Call chain', 'Broad match', 'Read context'];
+    const positions = order.map((step) => PREFETCH_PERSONA.indexOf(step));
+    for (const [i, pos] of positions.entries()) {
+      expect(pos, order[i]).toBeGreaterThan(-1);
+      if (i > 0) expect(pos).toBeGreaterThan(positions[i - 1]!);
+    }
+    // 子代理工具面没有 semble / codegraph，persona 不得写不存在的工具。
+    expect(PREFETCH_PERSONA).not.toMatch(/semble|codegraph|mcp__/i);
+  });
+
+  it('persona 约束输出体积：禁止首步全仓 grep -rn，要求自行收窄', () => {
+    expect(PREFETCH_PERSONA).toContain('Never start with a repo-wide grep -rn');
+    expect(PREFETCH_PERSONA).toContain('dist/, .history/, node_modules/');
+    expect(PREFETCH_PERSONA).toContain('one concern per command');
+  });
+
+  it('persona 不重复 JSON 骨架（结构由 outputSchema 强制）', () => {
+    expect(PREFETCH_PERSONA).not.toContain('"repo":{"localPath"');
+  });
+
+  it('guards the child alone: pre-childId window, no sibling cross-talk, released after the run', async () => {
+    const seam = seamStub();
+    const guard = buildPrefetchGuard();
+    const sibling = { name: 'web_fetch', agent: { session: { header: { id: 'sibling-child', parentSession: 'session_main', origin: 'subagent' } } } };
+    const entity = { id: 'ws-1', attachSession: vi.fn(async () => undefined) };
+    seam.startActivation.mockImplementationOnce(async () => {
+      // childId 尚未落地：窗口期由发起会话登记兜住。
+      expect(guard(childExecution('read'))).toBeUndefined();
+      expect(guard(childExecution('write'))).toContain('prefetch');
+      return { childId: 'activation-child', result: Promise.resolve({ stopReason: 'completed', structured: MANIFEST }), dispose: seam.dispose };
+    });
+    const ctx = fakeCtx({ subagents: seam, workspaceRegistry: { resolveByPath: async () => {
+      // childId 已落地：同会话兄弟子代理不再被误锁，本子代理仍受约束。
+      expect(guard(sibling)).toBeUndefined();
+      expect(guard(childExecution('write'))).toContain('prefetch');
+      return entity;
+    }, create: async () => entity } });
+    await expect(buildSpawnPrefetch(ctx)!('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
+    expect(guard(childExecution('write'))).toBeUndefined();
+  });
+
+  it('drops the spawning-session registration when activation fails', async () => {
+    const seam = seamStub();
+    seam.startActivation.mockRejectedValueOnce(new Error('composition unavailable'));
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/activation start failed/);
+    const orphan = { name: 'write', agent: { session: { header: { id: 'other-child', parentSession: 'session_main', origin: 'subagent' } } } };
+    expect(buildPrefetchGuard()(orphan)).toBeUndefined();
+  });
+
+  it.each([
+    [{}, /incompatible subagents API.*startActivation/],
+    [{ startActivation: vi.fn() }, /incompatible subagents API.*getProvider/],
+    [{ ...seamStub(), getProvider: () => undefined }, /provider "spawn" unavailable/],
+  ])('reports distinct actionable preflight errors', async (runtime, message) => {
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: runtime }))!('x', '/ws/repo', PARENT)).rejects.toThrow(message);
+  });
+
+  it.each(['agentPreset', 'outputSchema', 'depthLimit'])('requires spawn capability %s without falling back to legacy', async (capability) => {
+    const seam = seamStub();
+    const provider = seam.getProvider();
+    (provider.capabilities as Record<string, boolean>)[capability] = false;
+    seam.getProvider.mockReturnValue(provider);
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(`missing capability: ${capability}`);
+    expect(seam.startActivation).not.toHaveBeenCalled();
     expect(seam.start).not.toHaveBeenCalled();
   });
-  it('正常路径：start("spawn") 传全契约字段（label/parent/maxDepth/toolFilter/outputSchema）+ attach run.id + 返回 structured + finally dispose', async () => {
+
+  it('reports rejected activation and never falls back to legacy', async () => {
     const seam = seamStub();
-    const attaches: string[] = [];
-    const entity = { id: 'ws-1', attachSession: async (sid: unknown) => { attaches.push(String(sid)); } };
-    const ctx = fakeCtx({
-      subagents: { start: seam.start },
-      workspaceRegistry: { resolveByPath: async (p: string) => (p === '/ws/repo' ? entity : undefined), create: async () => entity },
-    });
-    const spawn = buildSpawnPrefetch(ctx)!;
-    const out = await spawn('采集事实', '/ws/repo', PARENT);
-    // 契约断言：请求字段逐项钉死（对齐 memory 硬约束）
-    expect(seam.calls).toHaveLength(1);
-    const req = seam.calls[0]!.request;
-    expect(seam.calls[0]!.name).toBe('spawn');
-    expect(req['label']).toBe('prefetch');
-    expect(req['parent']).toBe(PARENT);
-    expect(req['maxDepth']).toBe(1);
-    expect(req['toolFilter']).toBeUndefined();
-    expect((req['outputSchema'] as { type: string }).type).toBe('object');
-    expect(req['prompt']).toEqual([{ type: 'text', text: '采集事实' }]);
-    // 归组用缝生成的子会话 id（run.id）
-    expect(attaches).toContain('kbn-prefetch-child');
-    // structured 优先
-    const parsed = JSON.parse(out) as { repo: { localPath: string } };
-    expect(parsed.repo.localPath).toBe('/ws/repo');
-    // dispose 必在 finally
+    seam.startActivation.mockRejectedValueOnce(new Error('composition unavailable'));
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/activation start failed.*composition unavailable/);
+    expect(seam.start).not.toHaveBeenCalled();
+  });
+
+  it.each(['error', 'aborted', 'max-tokens', 'refusal'])('disposes non-completed result %s and exposes diagnostic', async (stopReason) => {
+    const seam = seamStub({ stopReason, diagnostic: 'child diagnostic' });
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(`stopReason=${stopReason} — child diagnostic`);
     expect(seam.dispose).toHaveBeenCalledTimes(1);
   });
-  it('kanban-* 调用方使用完整采集白名单，主会话不传 toolFilter', async () => {
-    const requests: Array<Record<string, unknown>> = [];
-    const start = vi.fn(async (_name: string, request: Record<string, unknown>) => {
-      requests.push(request);
-      return { id: 'child', result: Promise.resolve({ stopReason: 'completed', structured: {} }), dispose: async () => undefined };
-    });
-    const ctx = fakeCtx({ subagents: { start } });
-    const spawn = buildSpawnPrefetch(ctx)!;
 
-    await spawn('kanban', '/ws/repo', { session: { header: { agentPreset: 'kanban-p' } } } as never);
-    await spawn('main', '/ws/repo', { session: { header: { agentPreset: 'default' } } } as never);
-
-    expect(requests[0]?.['toolFilter']).toEqual({ allow: ['bash', 'read', 'glob', 'grep', 'web_fetch', 'web_search', 'wiki_read', 'wiki_search', 'skill'] });
-    expect(requests[1]?.['toolFilter']).toBeUndefined();
-  });
-  it('非 completed 终止（stopReason=error）→ 抛错带诊断，且仍 dispose', async () => {
-    const seam = seamStub({ stopReason: 'error', error: 'child failed schema validation' });
-    const spawn = buildSpawnPrefetch(fakeCtx({ subagents: { start: seam.start } }))!;
-    await expect(spawn('x', '/ws/repo', PARENT)).rejects.toThrow(/stopReason=error.*schema validation/);
+  it('disposes after infrastructure result rejection', async () => {
+    const seam = seamStub();
+    seam.startActivation.mockImplementationOnce(async () => ({ childId: 'fault-child', result: Promise.reject(new Error('capture fault')), dispose: seam.dispose }));
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow('capture fault');
     expect(seam.dispose).toHaveBeenCalledTimes(1);
   });
-  it('start 被拒（能力不足/接线缺失）→ 抛错并带原因', async () => {
-    const start = vi.fn(async () => { throw new Error('provider "spawn" lacks capability: outputSchema'); });
-    const spawn = buildSpawnPrefetch(fakeCtx({ subagents: { start } }))!;
-    await expect(spawn('x', '/ws/repo', PARENT)).rejects.toThrow(/subagent start failed.*outputSchema/);
+
+  it('rejects a successful manifest when activation cleanup fails', async () => {
+    const seam = seamStub();
+    const cleanupError = new Error('cleanup failed');
+    seam.dispose.mockRejectedValueOnce(cleanupError);
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT))
+      .rejects.toThrow(/cleanup failed/);
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
   });
-  it('无 structured 时文本兜底（能力缺失防御）', async () => {
-    const seam = seamStub({ stopReason: 'completed', output: [{ type: 'text', text: '{"repo":{"localPath":"/a","dirtyFiles":[]},"files":[]}' }] });
-    const spawn = buildSpawnPrefetch(fakeCtx({ subagents: { start: seam.start } }))!;
-    const out = await spawn('x', '/ws/repo', PARENT);
-    expect(out).toContain('"/a"');
+
+  it('preserves operation and cleanup failures together', async () => {
+    const seam = seamStub({ stopReason: 'error', diagnostic: 'capture fault' });
+    const cleanupError = new Error('cleanup failed');
+    seam.dispose.mockRejectedValueOnce(cleanupError);
+    const error = await buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(AggregateError);
+    const aggregate = error as AggregateError;
+    expect(aggregate.message).toMatch(/capture fault.*cleanup failed/);
+    expect(aggregate.errors[0]).toBeInstanceOf(Error);
+    expect((aggregate.errors[0] as Error).message).toContain('stopReason=error — capture fault');
+    expect(aggregate.errors[1]).toBe(cleanupError);
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('disposes promptly on caller cancellation after activation publication', async () => {
+    const seam = seamStub();
+    const controller = new AbortController();
+    let settled!: (result: ChildResult) => void;
+    const result = new Promise<ChildResult>((resolve) => { settled = resolve; });
+    seam.startActivation.mockImplementationOnce(async () => ({ childId: 'cancel-child', result, dispose: seam.dispose }));
+    seam.dispose.mockImplementation(async () => { settled({ stopReason: 'aborted' }); });
+    const pending = buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT, controller.signal);
+    await vi.waitFor(() => expect(seam.startActivation).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await expect(pending).rejects.toThrow(/stopReason=aborted/);
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('structurally invalid manifest is not rejected at the spawn layer（纠偏/重试归 planning-tools）', async () => {
+    const seam = seamStub({ stopReason: 'completed', structured: {} });
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).resolves.toBe('{}');
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a non-JSON text result and disposes', async () => {
+    const seam = seamStub({ stopReason: 'completed', output: [{ type: 'text', text: 'not JSON' }] });
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/invalid prefetch manifest/);
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates the supported legacy text result without preset or toolFilter fields', async () => {
+    const seam = seamStub({ stopReason: 'completed', output: [{ type: 'text', text: JSON.stringify(MANIFEST) }] });
+    const signal = new AbortController().signal;
+    expect(await buildSpawnPrefetch(fakeCtx({ subagents: { start: seam.start } }))!('legacy', '/ws/repo', PARENT, signal)).toBe(JSON.stringify(MANIFEST));
+    expect(seam.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
+      parent: PARENT, signal, cwd: '/ws/repo', maxDepth: 1, outputSchema: PREFETCH_MANIFEST_SCHEMA,
+    }));
+    const request = seam.start.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(request).not.toHaveProperty('agentPreset');
+    expect(request).not.toHaveProperty('toolFilter');
+    expect(request).not.toHaveProperty('persona');
+    expect(request.prompt).toEqual([{ type: 'text', text: `${PREFETCH_PERSONA}\n\nlegacy` }]);
+    expect(seam.dispose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('registerPrefetchToolScope', () => {
+  it('restricts a prefetch child on agent/created through the registered parent window', () => {
+    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
+    const ctx = {
+      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
+    } as unknown as Context;
+    registerPrefetchToolScope(ctx);
+    registerPrefetchParent('session-x');
+    try {
+      const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
+      const agent = {
+        session: { header: { id: 'child-1', parentSession: 'session-x', origin: 'subagent', cwd: '/ws/repo' } },
+        ctx: { tools: { restrict } },
+      };
+      expect(listeners['agent/created']!({ agent })).toBeUndefined();
+      expect(restrict).toHaveBeenCalledTimes(1);
+      expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] });
+    } finally {
+      unregisterPrefetchParent('session-x');
+    }
+  });
+
+  it('leaves unrelated agents untouched', () => {
+    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
+    const ctx = {
+      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
+    } as unknown as Context;
+    registerPrefetchToolScope(ctx);
+    const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
+    listeners['agent/created']!({
+      agent: { session: { header: { id: 'main-1', origin: 'main', cwd: '/ws/repo' } }, ctx: { tools: { restrict } } },
+    });
+    expect(restrict).not.toHaveBeenCalled();
   });
 });
 
@@ -124,13 +303,13 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       expect(registry.map((t) => t.name)).toContain('kanban_route');
       expect(registry.map((t) => t.name)).toContain('planning_checklist_save');
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string };
+      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
       expect(plan.kind).toBe('plan');
       // 热生效：变更基线配置后，前缀路由按 getEffective() 最新值匹配（注册时未捕获旧值）
       baseConfig.prefixRoutes = { plan: '/p:', openspec: '/o:', learning: '/l', send: '/sms' };
-      const hot = await route.execute({ message: '/p: 需求二' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string };
+      const hot = await route.execute({ message: '/p: 需求二' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
       expect(hot.kind).toBe('plan');
-      const old = await route.execute({ message: '/plan: 需求三' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string };
+      const old = await route.execute({ message: '/plan: 需求三' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
       expect(old.kind).toBe('none');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -151,7 +330,7 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((tool) => tool.name === 'kanban_route')!;
-      const exec = { agent: { session: { header: { id: 'schema-error-session', cwd: '/ws' } } } };
+      const exec = { agent: { session: { header: { id: 'schema-error-session', agentPreset: 'swarm', cwd: '/ws' } } } };
 
       await expect(route.execute({ message: 42 }, exec)).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);
       expect(planningBySession.has('session_main')).toBe(false);
@@ -178,7 +357,7 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((tool) => tool.name === 'kanban_route')!;
-      const session = { header: { id: 'call-cap-session', cwd: '/ws' } };
+      const session = { header: { id: 'call-cap-session', agentPreset: 'swarm', cwd: '/ws' } };
       const exec = { agent: { session } };
       const equivalentArgs = [
         { message: 'not-a-route', intent: 'unknown' },
@@ -190,7 +369,7 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       }
       await expect(route.execute(equivalentArgs[1], exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
 
-      const freshSessionExec = { agent: { session: { header: { id: 'fresh-call-cap-session', cwd: '/ws' } } } };
+      const freshSessionExec = { agent: { session: { header: { id: 'fresh-call-cap-session', agentPreset: 'swarm', cwd: '/ws' } } } };
       await expect(route.execute({ message: 'new-session-call' }, freshSessionExec)).resolves.toMatchObject({ kind: 'none' });
 
       // Use distinct JSON argument values to hit the independent per-tool budget.
@@ -293,6 +472,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
     manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
     clarifications: [], doubts: [],
     sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+    verification: { version: 1 as const, mode: 'manual' as const, reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
   };
   function wmCtx(svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>): Context {
     return {
@@ -318,7 +498,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
         checklistSource: 'kb', requirementName: '优化登录',
       });
       const before = (await svc.snapshot()).chains.size;
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; approved?: boolean; reason?: string; error?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; approved?: boolean; reason?: string; error?: string };
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(false);
       expect(res.reason).toBe('workspace-mismatch');
@@ -361,6 +541,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
       manifest: { repo: { localPath, dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+      verification: { version: 1 as const, mode: 'manual' as const, reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
     };
   }
   function recoveryCtx(
@@ -395,7 +576,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
         checklist: checklistWith('/ws/x'), checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws/x' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/x' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
       expect(planningBySession.get('session_main')?.workspaceDir).toBe('/ws/x'); // 补捕①回写 planningBySession
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(true); // 不再 workspace-unknown
@@ -439,7 +620,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
       registerMainSessionTools(recoveryCtx(svc, registry, { wsResolve: (p) => (p === '/ws/x' ? { id: 'ws-x', attachSession: async () => undefined } : undefined) }), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.delete('session_main');
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws/x' } } } }) as { kind: string; approved?: boolean; reason?: string; recovery?: string; guidance?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/x' } } } }) as { kind: string; approved?: boolean; reason?: string; recovery?: string; guidance?: string };
       const saved = planningBySession.get('session_main');
       expect(saved?.workspaceDir).toBe('/ws/x'); // 补捕②写入
       expect(saved?.sessionId).toBe('session_main'); // PlanningContext 完整形状
@@ -480,7 +661,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
         checklist: checklistWith('/ws/elsewhere'), checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { cwd: '/ws' } } } }) as { kind: string; reason?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; reason?: string };
       expect(ask).not.toHaveBeenCalled();
       expect(create).not.toHaveBeenCalled();
       expect(planningBySession.get('session_main')?.workspaceDir).toBe('/ws/repo'); // 未被改写
@@ -668,19 +849,22 @@ describe('/sms 多机器人消歧（preset 匹配 / 交互选择）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('header 无 agentPreset → 回落 agentPresets.defaultId 仍能命中', async () => {
+  it('header 无 agentPreset → live composedPreset 授权并命中机器人', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'smsmulti2-'));
     try {
       const im = fakeIm2();
       const { svc } = await completedChain(dir);
       const registry: Tool[] = [];
       stubProbe([{ botId: 'wecom_a', agentPreset: 'swarm' }, { botId: 'wecom_b', agentPreset: 'kanban-dt' }]);
+      const agentCtx = {};
+      const composedPreset = vi.fn((candidate: unknown) => candidate === agentCtx ? 'swarm' : undefined);
       registerMainSessionTools(
-        smsCtx(svc, registry, im, { ...probeCtx, agentPresets: { defaultId: 'swarm' } }),
+        smsCtx(svc, registry, im, { ...probeCtx, agentPresets: { defaultId: 'ptc', composedPreset } }),
         smsConfigProvider(dir),
       );
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/sms' }, { agent: { session: { header: {} } } }) as { error?: string; botId?: string; via?: string };
+      const res = await route.execute({ message: '/sms' }, { agent: { ctx: agentCtx, session: { header: {} } } }) as { error?: string; botId?: string; via?: string };
+      expect(composedPreset).toHaveBeenCalledWith(agentCtx);
       expect(res.error).toBeUndefined();
       expect(res.botId).toBe('wecom_a');
       expect(res.via).toBe('preset');
@@ -833,7 +1017,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
     return { svc, registry };
   }
-  const EXEC = { agent: { session: { header: { cwd: '/ws' } } } };
+  const EXEC = { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
 
   it("intent:'plan' 无前缀 message → 走 plan 分支（等价于 /plan:）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent1-'));
@@ -912,6 +1096,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         manifest: { repo: { localPath: '/ws', dirtyFiles: [] }, files: [] },
         clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+        verification: { version: 1, mode: 'manual', reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
       } }, EXEC);
       // 3) intent:'openspec' + raw words message（无前缀）→ 合成 '/openspec: …' 必须进 handleOpenspecRoute
       //（防线D：无 V 建卡 → 注入短超时快速 pending，不挂测试）

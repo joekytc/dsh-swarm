@@ -1,5 +1,5 @@
 import type { Actor } from '../domain/permissions.js';
-import { sessionPresetOf, type PresetCtxLike } from '../dispatcher/session-preset.js';
+import { activeSessionPresetOf, type PresetCtxLike } from '../dispatcher/session-preset.js';
 
 /** Narrow ToolRunContext surface; task binding belongs to the factory closure. */
 export interface ToolExecContext { agent?: unknown; signal?: AbortSignal }
@@ -8,13 +8,19 @@ export type GetToolCaller = (exec?: ToolExecContext) => ToolCaller;
 
 /** Resolve the executing agent's current mode. Missing/unknown identities fail closed. */
 export function resolveCaller(exec: ToolExecContext, boundTaskId?: string, ctx?: PresetCtxLike): ToolCaller {
-  const agent = exec.agent as { ctx?: unknown; session?: { header?: unknown } } | undefined;
+  const agent = exec.agent as { ctx?: unknown; session?: { header?: { origin?: unknown; delegationDepth?: unknown } } } | undefined;
   if (!agent || typeof agent !== 'object' || !agent.session?.header) {
     throw new Error('permission denied: unresolved tool caller (missing exec.agent session)');
   }
-  const preset = sessionPresetOf(ctx ?? agent.ctx as PresetCtxLike | undefined, agent);
+  const preset = activeSessionPresetOf(ctx ?? agent.ctx as PresetCtxLike | undefined, agent);
   let actor: Actor;
-  if (preset === '' || preset === 'swarm' || preset === 'ptc') actor = 'human';
+  if (preset === 'swarm' || preset === 'ptc') {
+    const { origin, delegationDepth } = agent.session.header;
+    if (origin === 'subagent' || (delegationDepth !== undefined && delegationDepth !== 0)) {
+      throw new Error('permission denied: main-session authority requires a top-level session');
+    }
+    actor = 'human';
+  }
   else if (preset === 'dt') actor = 'dt';
   else {
     const role = preset.startsWith('kanban-') ? preset.slice('kanban-'.length) : '';

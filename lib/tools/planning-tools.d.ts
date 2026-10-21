@@ -2,6 +2,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
+import { type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
@@ -45,3 +46,40 @@ export interface PlanningToolDeps {
 }
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
 export declare function buildPlanningTools(deps: PlanningToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];
+/** planning_prefetch 完整返回体（未降级形态）。 */
+interface PrefetchToolResult {
+    ok: true;
+    manifest: PrefetchManifest;
+    tasks: Array<{
+        scope: string;
+        manifest: PrefetchManifest;
+    }>;
+    /** true = 至少一个 task 在自纠重试后仍失败，其余成功结果已正常合并。 */
+    partial?: boolean;
+    failedTasks?: Array<{
+        scope: string;
+        attempts: number;
+        error: string;
+    }>;
+    /** 机械纠偏留痕（行号改写、命令串当路径被丢弃等）。 */
+    degraded?: string[];
+}
+/** 降级留痕：compact 截断 excerpt，anchors 仅保留 path/lines。 */
+export interface PrefetchTruncation {
+    excerptLimit: number;
+    anchorsOnly: boolean;
+    omittedExcerptChars: number;
+    /** 降级时给主 agent 的取全文指引（pagePath 由调用方在返回体顶部追加）。 */
+    notice: string;
+    /** compact 级是否已按 finding 收敛摘录条数。 */
+    excerptsPerFinding?: number;
+}
+export interface PrefetchCompaction {
+    body: Record<string, unknown>;
+    /** null = 未超预算，body 即原样完整返回体。 */
+    truncated: PrefetchTruncation | null;
+}
+/** 返回体体积预算的纯函数实现：小结果原样返回；超预算按 excerpt 阶梯压缩（每 finding 一条摘录），
+ *  仍超预算再 anchors（evidence 只留 path/lines）。不读写任何外部状态。 */
+export declare function compactPrefetchResult(full: PrefetchToolResult): PrefetchCompaction;
+export {};

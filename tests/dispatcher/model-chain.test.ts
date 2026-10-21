@@ -67,7 +67,7 @@ describe('isSwitchableModelFailure', () => {
 });
 
 describe('agent/request 逐请求强制当前候选', () => {
-  it('已注册状态：provider/model/effort 覆盖为当前候选', async () => {
+  it('已注册状态：provider/model 覆盖为当前候选；候选无 effort 时不注入该参数', async () => {
     const agent = manualAgent(null);
     registerModelChain(agent as unknown as object, {
       candidates: [
@@ -83,7 +83,7 @@ describe('agent/request 逐请求强制当前候选', () => {
     ) as Record<string, unknown>;
     expect(out['provider']).toBe('jz');
     expect(out['model']).toBe('b');
-    expect(out['reasoningEffort']).toBe('high');
+    expect(out).not.toHaveProperty('reasoningEffort');
   });
   it('手动 kanban-w 会话：按 W 链主模型强制', async () => {
     const agent = manualAgent('kanban-w');

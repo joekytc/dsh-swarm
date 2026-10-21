@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js';
+import { registerPrefetchChild, unregisterPrefetchChild } from '../../src/roles/toolsets.js';
 
 function makeContext(
   get: (name: string) => unknown,
@@ -28,10 +29,20 @@ describe('role guard startup barrier', () => {
 
     installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {
       observedGuardCount = guards.length;
+      // 首个注册的全局 guard 是预取写护栏：身份锚是运行时登记的子会话 id，未登记者不受约束。
+      const prefetchGuard = guards[0] as (execution: unknown) => string | undefined;
+      const child = (id: string) => ({ name: 'write', agent: { session: { header: { id, parentSession: 'session_main', origin: 'subagent' } } } });
+      registerPrefetchChild('startup-prefetch-child');
+      try {
+        expect(prefetchGuard(child('startup-prefetch-child'))).toContain('prefetch-tool-denied');
+        expect(prefetchGuard(child('unregistered-child'))).toBeUndefined();
+      } finally {
+        unregisterPrefetchChild('startup-prefetch-child');
+      }
     });
 
-    expect(observedGuardCount).toBe(6);
-    expect(guards).toHaveLength(6);
+    expect(observedGuardCount).toBe(7);
+    expect(guards).toHaveLength(7);
   });
 
   it('skips preset installation if a required global guard cannot be installed', async () => {
@@ -97,7 +108,7 @@ describe('role guard startup barrier', () => {
     finishInstallation();
     await disposing;
 
-    expect(order).toEqual(['preset', 'guard-6', 'guard-5', 'guard-4', 'guard-3', 'guard-2', 'guard-1']);
+    expect(order).toEqual(['preset', 'guard-7', 'guard-6', 'guard-5', 'guard-4', 'guard-3', 'guard-2', 'guard-1']);
   });
 
   it('retains global guards if any runtime preset disposer fails', async () => {
@@ -121,9 +132,9 @@ describe('role guard startup barrier', () => {
       registerRoleRuntimeCleanup(pluginCtx as never, async () => {});
     });
 
-    expect(guards.size).toBe(6);
+    expect(guards.size).toBe(7);
     await Promise.allSettled(pluginEffects.map((dispose) => dispose())); // Cordis unload starts sibling effects concurrently.
-    expect(guards.size).toBe(6);
+    expect(guards.size).toBe(7);
 
     await Promise.all(rootEffects.map((dispose) => dispose()));
     expect(guards.size).toBe(0);
@@ -161,10 +172,10 @@ describe('role guard startup barrier', () => {
 
     install();
     install();
-    expect(guards).toHaveLength(6);
+    expect(guards).toHaveLength(7);
     await expect(disposers[0]!()).rejects.toThrow('dispose failed');
-    expect(disposed).toEqual([6, 5, 4, 3, 2, 1]);
+    expect(disposed).toEqual([7, 6, 5, 4, 3, 2, 1]);
     install();
-    expect(guards).toHaveLength(12);
+    expect(guards).toHaveLength(14);
   });
 });

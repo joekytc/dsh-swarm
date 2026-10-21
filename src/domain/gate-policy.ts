@@ -10,6 +10,7 @@
 import { isAbsolute } from 'node:path';
 import { isTestFile } from './tdd-classify.js';
 import { parseArgvCommand } from './tdd-command.js';
+import { splitVerificationSource, type VerificationDeclarationV1 } from './verification.js';
 
 /** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
 export interface ExecutePlan {
@@ -159,6 +160,97 @@ export function deriveGatePlan(input: {
       workdir: wt.trim(),
     },
   };
+}
+
+/** 验证声明闸事实（装配层采集：基线文件存在/内容、当前 diff 状态；闸本身不 spawn）。 */
+export interface VerificationGateFacts {
+  baselineSha: string | null;
+  baselineFileExists(path: string): boolean;
+  baselineFileContains(path: string, needle: string): boolean;
+  diff: { status: string; path: string }[];
+}
+
+/** 基建路径：依赖/锁文件、runner 配置、构建文件（新增即需基线 source 证明，否则 bounce）。 */
+const INFRA_BASENAMES: ReadonlySet<string> = new Set([
+  'package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb',
+  'go.mod', 'go.sum', 'requirements.txt', 'pyproject.toml', 'poetry.lock', 'Pipfile', 'Pipfile.lock',
+  'setup.py', 'setup.cfg', 'tox.ini', 'pytest.ini', 'noxfile.py',
+  'Cargo.toml', 'Cargo.lock', 'Gemfile', 'Gemfile.lock', 'composer.json', 'composer.lock',
+  'pubspec.yaml', 'pubspec.lock', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle',
+  'Makefile', 'makefile', 'GNUmakefile', 'CMakeLists.txt', 'tsconfig.json', 'Dockerfile',
+]);
+const INFRA_CONFIG_RE = /(^|\/)((jest|vitest|mocha|karma|playwright|cypress|ava|tap)\.config\.[cm]?[jt]s|\.[a-z]+rc(\.[a-z]+)?|\.github\/workflows\/.*)$/i;
+
+function isInfrastructurePath(path: string): boolean {
+  const base = path.split('/').pop() ?? '';
+  return INFRA_BASENAMES.has(base) || INFRA_CONFIG_RE.test(path);
+}
+
+/** 新增测试用例（既有 runner 下允许）：test/**、tests/**、**\/*.test.*；目录随文件创建不算基建。 */
+function isTestCasePath(path: string): boolean {
+  return isTestFile(path) || /(^|\/)(test|tests)\//.test(path);
+}
+
+function isAdded(status: string): boolean {
+  return status === '??' || status === 'added' || /^A/.test(status);
+}
+
+/** 新增基建清单（manual 模式任何新增基建都算；command 模式需与基线 source 同文件才放行）。 */
+function addedInfrastructure(diff: { status: string; path: string }[]): string[] {
+  return diff.filter((entry) => isAdded(entry.status) && isInfrastructurePath(entry.path) && !isTestCasePath(entry.path))
+    .map((entry) => entry.path);
+}
+
+/** 验证声明闸（纯函数，不 spawn）：一致性 + 基线 source + 禁自建；ok=true 且 alarms 留痕时由调用方继续执行。
+ *  旧链无声明 → alarm-skip:verification-missing（放行，不改变既有执行闸行为）。 */
+export function evaluateVerificationGate(
+  declaration: VerificationDeclarationV1 | null,
+  metadata: Record<string, unknown>,
+  facts: VerificationGateFacts,
+): { ok: boolean; alarms: string[]; reason?: string } {
+  const alarms: string[] = [];
+  if (!declaration) return { ok: true, alarms: ['alarm-skip:verification-missing'] };
+  const tdd = metadata['tdd'] as { command?: unknown; source?: unknown; skipped?: { reason?: unknown } } | undefined;
+
+  if (declaration.mode === 'manual') {
+    const reason = typeof tdd?.skipped?.reason === 'string' ? tdd.skipped.reason.trim() : '';
+    const declaredReason = (declaration.reason ?? '').trim();
+    if (!reason) return { ok: false, alarms, reason: `manual 验证声明必须带 tdd.skipped{reason}（不执行命令）：期望 reason "${declaredReason}"` };
+    if (reason !== declaredReason) return { ok: false, alarms, reason: `tdd.skipped.reason 必须与验证声明逐字一致：声明 "${declaredReason}"，实际 "${reason}"` };
+    const infra = addedInfrastructure(facts.diff);
+    if (infra.length > 0) return { ok: false, alarms, reason: `manual 声明禁止新增基建：${infra.join(', ')}` };
+    if (!facts.baselineSha) alarms.push('alarm-skip:baseline-unresolved');
+    return { ok: true, alarms };
+  }
+
+  const command = (declaration.command ?? '').trim();
+  const source = (declaration.source ?? '').trim();
+  const gotCommand = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
+  const gotSource = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
+  if (gotCommand !== command) return { ok: false, alarms, reason: `tdd.command 必须与验证声明逐字一致：声明 "${command}"，实际 "${gotCommand}"` };
+  if (gotSource !== source) return { ok: false, alarms, reason: `tdd.source 必须与验证声明逐字一致：声明 "${source}"，实际 "${gotSource}"` };
+  if (!facts.baselineSha) return { ok: false, alarms, reason: '基线不可解析（baselineSha 为空）：command 声明必须有基线提交（baseline-unresolved）' };
+
+  const split = splitVerificationSource(source);
+  if (!split) return { ok: false, alarms, reason: `source 格式非法（期望 '<path>#<anchor>'）：${source}` };
+  if (!facts.baselineFileExists(split.path)) {
+    return { ok: false, alarms, reason: `source 在基线提交 ${facts.baselineSha} 中不存在：${split.path}（新增基建不能充当 source）` };
+  }
+  if (!facts.baselineFileContains(split.path, command) && !facts.baselineFileContains(split.path, split.anchor)) {
+    return { ok: false, alarms, reason: `source 不可证实命令出处：基线 ${split.path} 不含命令 "${command}" 或锚 "${split.anchor}"` };
+  }
+
+  const changed = new Set(facts.diff.map((entry) => entry.path));
+  const missingTests = (declaration.testFiles ?? []).filter((file) => !changed.has(file));
+  if (missingTests.length > 0) {
+    return { ok: false, alarms, reason: `test_files 必须出现在当前 diff/worktree：${missingTests.join(', ')}` };
+  }
+
+  const infra = addedInfrastructure(facts.diff).filter((path) => path !== split.path);
+  if (infra.length > 0) {
+    return { ok: false, alarms, reason: `新增基建不在基线 source 内（禁止自建依赖/scripts/测试配置/构建文件）：${infra.join(', ')}` };
+  }
+  return { ok: true, alarms };
 }
 
 /** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。

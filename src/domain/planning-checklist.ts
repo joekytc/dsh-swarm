@@ -1,8 +1,9 @@
 // src/domain/planning-checklist.ts
 import type { SpecCardSections } from './types.js';
-import { validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
+import { collectManifestPaths, validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
 import { isSafeBranchName } from './gate-policy.js';
+import { validateVerificationDeclaration, type VerificationDeclarationV1 } from './verification.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
 export interface PrdCollectionEntry {
@@ -15,12 +16,14 @@ export interface PrdCollectionEntry {
   degraded?: boolean; // 截图 >5MB 或写入失败 → 降级留痕
 }
 export interface PlaceholderEntry { target: string; value: string; replace: string }
+/** 决策的源码锚：path 必须已被 prefetch 核验过（manifest.files 或 findings.evidence）。 */
+export interface DecisionEvidence { path: string; lines?: string }
 
 export interface PlanningChecklist {
   requirementName?: string; // 可选：/plan: rest 首句（与任务卡 title 同源）；缺省回退 spec.problem 首句
   spec: SpecCardSections;
-  manifest: PrefetchManifest; // 复用 PrefetchManifest schema（repo.files 为预取基线）
-  clarifications: Array<{ q: string; a: string }>;
+  manifest: PrefetchManifest; // 复用 PrefetchManifest schema（repo.files 为预取基线，findings 为源码证据）
+  clarifications: Array<{ q: string; a: string; evidence?: DecisionEvidence[] }>;
   doubts: Array<{ q: string; resolved: boolean; answer?: string }>;
   risks?: Array<{ description: string; source: string; mitigation: string }>; // guidance 第4条风险登记的落库位；description=风险描述，source=来源决定，mitigation=缓解思路
   sources: SourceEntry[]; // 闸1：需求来源必挂；确无来源录 [{type:'其他', url:'', note:'无来源+原因'}]
@@ -30,6 +33,9 @@ export interface PlanningChecklist {
   /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
    *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
   targetBranch?: string;
+  /** 验证声明（声明优先于探测）：由需求澄清产生，/openspec 人工批准后进 SpecCard。
+   *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
+  verification?: VerificationDeclarationV1;
 }
 
 const STR_FIELDS: Array<[string, keyof SpecCardSections]> = [
@@ -40,8 +46,24 @@ const ARR_FIELDS: Array<[string, keyof SpecCardSections]> = [['user_stories', 'u
 /** 闸2 禁词表：澄清答案中指代不明的缩写；宁窄后扩，避免误伤正常表述。 */
 export const FORBIDDEN_SHORTHANDS = ['按推荐', '同上', '见上', '同前', '如前所述', 'same as above', 'ditto', 'see above'];
 
-/** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。 */
-export function validatePlanningChecklist(raw: unknown): string[] {
+/** 短答案阈值：只有整段答案都落在这个长度内才按“缩写”判定。
+ *  长正文里出现「用户回复『都按推荐』确认」是来源说明，不是偷懒（实测误拒 6 条）。 */
+const SHORTHAND_ANSWER_MAX = 24;
+
+function normalizeShorthandText(text: string): string {
+  return text.toLowerCase().replace(/[\s"'“”‘’「」『』（）()【】\[\]{}<>《》.,，。；;：:!！?？、/\\|~`-]/g, '');
+}
+
+/** 整段近似缩写判定：只看短答案，命中禁词即拒。 */
+export function shorthandAnswerHit(answer: string): string | undefined {
+  const compact = normalizeShorthandText(answer);
+  if (!compact || compact.length > SHORTHAND_ANSWER_MAX) return undefined;
+  return FORBIDDEN_SHORTHANDS.find((w) => compact.includes(normalizeShorthandText(w)));
+}
+
+/** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。
+ *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
+export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: Set<string> } = {}): string[] {
   const errors: string[] = [];
   if (typeof raw !== 'object' || raw === null) return ['checklist must be an object'];
   const c = raw as Record<string, unknown>;
@@ -75,6 +97,11 @@ export function validatePlanningChecklist(raw: unknown): string[] {
   }
   // manifest 复用 PrefetchManifest schema
   errors.push(...validatePrefetchManifest(c['manifest']).map((e) => 'checklist.' + e));
+  // 预取已核验路径集合：服务端累计记录优先（防模型手抄 manifest 漏 findings 导致真证据被拒）；
+  // 无记录（进程重启/恢复重建）时回退到提交的 manifest。
+  const verifiedPaths = opts.verifiedPaths && opts.verifiedPaths.size > 0
+    ? opts.verifiedPaths
+    : collectManifestPaths(c['manifest']);
   // 澄清问答/疑问点：数组 + 元素形状硬校验。渲染读 qa.q/qa.a——键名错会静默产出 undefined 页面
   //（2026-09-04 事故：模型传 {question,answer} 过闸，落库 9 条全 undefined），故必须锁确切键名。
   const clar = c['clarifications'];
@@ -97,10 +124,31 @@ export function validatePlanningChecklist(raw: unknown): string[] {
         errors.push(`checklist.clarifications[${i}] must be {"q": string, "a": string} with both non-empty (got keys: ${got}) — use keys "q" and "a", not "question"/"answer"`);
       }
       if (ok) {
-        const answer = (o['a'] as string).toLowerCase();
-        const hit = FORBIDDEN_SHORTHANDS.find((w) => answer.includes(w.toLowerCase()));
+        const hit = shorthandAnswerHit(o['a'] as string);
         if (hit) {
           errors.push(`checklist.clarifications[${i}].a contains forbidden shorthand "${hit}" — 每条问答必须含完整决策正文（字段名/接口路径/枚举值/组件名/位置规则），禁止指代不明缩写，展开写全`);
+        }
+      }
+      // 源码锚（可选）：存在则逐条校验形状 + 反查 manifest。引用未预取过的路径 = 无凭据引用，直接拒收。
+      const ev = o?.['evidence'];
+      if (ev !== undefined) {
+        if (!Array.isArray(ev) || ev.length === 0) {
+          errors.push(`checklist.clarifications[${i}].evidence must be a non-empty array when present — omit it when the decision has no source anchor`);
+        } else {
+          ev.forEach((raw, j) => {
+            const e = raw as Record<string, unknown> | null;
+            const path = typeof e?.['path'] === 'string' ? (e['path'] as string).trim() : '';
+            if (!path) {
+              errors.push(`checklist.clarifications[${i}].evidence[${j}] must be {"path": string, "lines"?: "12-28"} (got: ${JSON.stringify(raw)})`);
+              return;
+            }
+            if (e?.['lines'] !== undefined && (typeof e['lines'] !== 'string' || !/^\d+(-\d+)?$/.test(e['lines'] as string))) {
+              errors.push(`checklist.clarifications[${i}].evidence[${j}].lines must be "12" or "12-28" (got: ${JSON.stringify(e?.['lines'])})`);
+            }
+            if (!verifiedPaths.has(path)) {
+              errors.push(`checklist.clarifications[${i}].evidence[${j}].path "${path}" is not backed by the prefetch manifest — call planning_prefetch for this fact first, then cite a path that appears in manifest.files[].path or manifest.findings[].evidence[].path; never cite a path you did not read`);
+            }
+          });
         }
       }
     });
@@ -219,6 +267,11 @@ export function validatePlanningChecklist(raw: unknown): string[] {
       errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
     }
   }
+  // verification（可选）：旧清单兼容；存在即按两态 XOR 硬校验
+  if (c['verification'] !== undefined && c['verification'] !== null) {
+    const checked = validateVerificationDeclaration(c['verification']);
+    if (!checked.ok) errors.push(...checked.errors.map((e) => 'checklist.verification: ' + e));
+  }
   return errors;
 }
 
@@ -247,6 +300,17 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   if (c.greenfield === true) lines.push('- greenfield: true（全新项目，D 阶段 git init 建仓前置）');
   lines.push('', '### 文件基线', '', '| 路径 | 期望 | 备注 |', '| --- | --- | --- |');
   for (const f of files) lines.push(`| ${f.path} | ${f.expected} | ${f.note ?? '-'} |`);
+  lines.push('', '### 源码证据 (findings)', '');
+  const findings = manifest.findings ?? [];
+  if (findings.length === 0) {
+    lines.push('（本轮未产生 findings）');
+  } else {
+    for (const f of findings) {
+      lines.push(`- **问**: ${f.question}`, `  - 结论: ${f.conclusion}`);
+      if (f.evidence.length === 0) lines.push('  - 依据: （仓库中未找到，见结论）');
+      for (const e of f.evidence) lines.push(`  - 依据: \`${e.path}${e.lines ? ':' + e.lines : ''}\``);
+    }
+  }
   lines.push('## 需求来源', '');
   for (const s of c.sources) {
     lines.push(`- [${s.type}] ${s.url || '(无来源)'}${s.note ? ` — ${s.note}` : ''}`);
@@ -254,7 +318,9 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   lines.push('');
   lines.push('', '## 澄清问答', '');
   clarifications.forEach((qa, i) => {
-    lines.push(`### Q${i + 1}. ${qa.q}`, `- **A**: ${qa.a}`, '');
+    lines.push(`### Q${i + 1}. ${qa.q}`, `- **A**: ${qa.a}`);
+    for (const e of qa.evidence ?? []) lines.push(`- **依据**: \`${e.path}${e.lines ? ':' + e.lines : ''}\``);
+    lines.push('');
   });
   if (clarifications.length === 0) lines.push('（无）', '');
   lines.push('## 风险点', '');
@@ -291,10 +357,21 @@ export function formatChecklistBody(c: PlanningChecklist): string {
     lines.push('| 占位对象 | 占位值 | 替换方式 |', '| --- | --- | --- |');
     for (const p of phs) lines.push(`| ${p.target} | ${p.value} | ${p.replace} |`);
   }
+  // 验证声明（声明优先于探测）：/openspec 人工批准后才进 SpecCard.verification
+  if (c.verification) {
+    lines.push('', '## 验证声明', '');
+    if (c.verification.mode === 'command') {
+      lines.push(`- mode: command`, `- command: \`${c.verification.command ?? ''}\``, `- source: \`${c.verification.source ?? ''}\``);
+      if (c.verification.testFiles?.length) lines.push(`- test_files: ${c.verification.testFiles.join(', ')}`);
+    } else {
+      lines.push(`- mode: manual`, `- reason: ${c.verification.reason ?? ''}`);
+      for (const item of c.verification.manual ?? []) lines.push(`- 人工核对: ${item}`);
+    }
+  }
   // 机读段（2026-09-21 恢复流程矫正）：页正文是人读 markdown（有损），重启恢复若让 LLM 读页重建
   // 再回存 = 有损再创作 + 双重编码风险（销服一体清单 7 轮失败即发生在恢复场景）。页尾内嵌无损
   // JSON 单行段，/openspec: 路由2 直接提取灌内存建链，LLM 零参与；HTML 注释对人读零干扰。
-  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null });
+  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, ...(c.verification ? { verification: c.verification } : {}) });
   lines.push('', `<!-- dsh-swarm:checklist-json ${machine} -->`);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }

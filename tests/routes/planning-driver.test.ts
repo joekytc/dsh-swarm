@@ -42,6 +42,12 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('清单声明 greenfield:true');
   });
 
+  it('guidance 软指引：按域拆预取任务，同一批文件的问题合并', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('按「域」');
+    expect(guidance).toContain('同一批文件');
+  });
+
   it('requires a confirmed target branch and uses the detected default only as a suggestion', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { defaultBranch: 'release/stable' });
     expect(guidance).toContain('用户指定优先');

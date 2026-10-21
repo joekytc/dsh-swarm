@@ -1,11 +1,14 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
+import { ToolRuntime } from '@deepseek-ai/dsh-tools';
+import { createScope } from '@deepseek-ai/dsh-scope';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { load } from 'js-yaml';
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
-import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard } from '../../src/roles/toolsets.js';
+import { installRoleTools, buildPrefetchGuard, isPrefetchChild, restrictPrefetchTools, registerPrefetchChild, registerPrefetchParent, unregisterPrefetchChild, unregisterPrefetchParent, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard, applyRoleToolRestriction, PREFETCH_ALLOWED_TOOLS } from '../../src/roles/toolsets.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE } from '../../src/domain/write-markers.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -205,8 +208,6 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     const guard = buildDTWriteGuard(repo, 'ch_1');
     // 写源码 → 拒绝
     expect(guard({ name: 'write', arguments: { path: repo + '/src/a.ts', content: 'x' } } as never)).toMatch(/write-to-repo-source-denied/);
-    // run_code 子调用写源码（code 含写标记 + repo 路径）→ 拒绝
-    expect(guard({ name: 'run_code', arguments: { code: 'fs.writeFileSync("' + repo + '/src/a.ts", "x")' } } as never)).toMatch(/write-to-repo-source-denied/);
     // git mutation → 拒绝
     expect(guard({ name: 'bash', arguments: { command: 'git -C ' + repo + ' commit -m x' } } as never)).toMatch(/Git 只读护栏/);
     // wiki_write 越出 review namespace → 拒绝
@@ -306,9 +307,6 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
   it('B11: sed -i 原地编辑 openspec/changes 内 plan 文件放行（plan 标记 + 目标校验）', () => {
     expect(guard({ name: 'bash', arguments: { command: 'sed -i "s/a/b/" openspec/changes/x/proposal.md' } } as never)).toBeUndefined();
   });
-  it('B12 regression: run_code python open() 写源码仍拒绝（不改源码硬约束不回归）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: "open('src/foo.ts','w').write('x')" } } as never)).toContain('openspec/changes');
-  });
   it('m1 regression: 写内容含 git 文本但路径合法 plan 路径 → 放行（git 判定仅命令文本，不扫内容）', () => {
     expect(guard({ name: 'write', arguments: { file_path: '/ws/main/openspec/changes/x/tasks.md', content: 'run git commit then push' } } as never)).toBeUndefined();
   });
@@ -362,9 +360,6 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
   it('I1: node -e 写 API .. 穿越拒绝（含 plan 子串仍解析目标）', () => {
     expect(guard({ name: 'bash', arguments: { command: "node -e \"fs.writeFileSync('openspec/changes/../../src/foo.ts','x')\"" } } as never)).toContain('openspec/changes');
   });
-  it('I1: run_code 写 API .. 穿越拒绝（CODE_WRITE_RE 命中）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: "fs.writeFileSync('openspec/changes/../../src/foo.ts','x')" } } as never)).toContain('openspec/changes');
-  });
   it('I1 regression: cat > plan 相对路径放行', () => {
     expect(guard({ name: 'bash', arguments: { command: 'cat > openspec/changes/x/design.md' } } as never)).toBeUndefined();
   });
@@ -390,26 +385,6 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
     expect(guard({ name: 'bash', arguments: { command: "echo x > 'src/foo.ts'" } } as never)).toContain('openspec/changes');
     expect(guard({ name: 'bash', arguments: { command: "echo x > '../src/foo.ts'" } } as never)).toContain('openspec/changes');
   });
-  // ── Task 1（planguard-falsepositive）：run_code 运算符 > 不再误判为重定向写意图 ──
-  it('FP1: run_code 箭头函数 => 的 openspec 裸 edit 放行（无空格 > 是运算符非重定向）', () => {
-    const code = "const names = list.filter(x => x.active).map(x => x.name);\nedit('openspec/changes/x/design.md')";
-    expect(guard({ name: 'run_code', arguments: { code } } as never)).toBeUndefined();
-  });
-  it('FP2: run_code 比较运算符 remaining>0 的 openspec 裸 edit 放行（旧版提取 "0" 当写目标误拒）', () => {
-    const code = "if (remaining>0) retry();\nedit('openspec/changes/x/tasks.md')";
-    expect(guard({ name: 'run_code', arguments: { code } } as never)).toBeUndefined();
-  });
-  it('FP3: run_code 泛比较 a>b 的 openspec 裸 edit 放行', () => {
-    const code = "const max = a>b ? a : b;\nedit('openspec/changes/x/design.md')";
-    expect(guard({ name: 'run_code', arguments: { code } } as never)).toBeUndefined();
-  });
-  it('FP-reg1: run_code writeFileSync/appendFileSync 写源码仍拒绝（CODE_WRITE_RE 不回归）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: "fs.writeFileSync('src/foo.ts','x')" } } as never)).toContain('openspec/changes');
-    expect(guard({ name: 'run_code', arguments: { code: "fs.appendFileSync('src/foo.ts','x')" } } as never)).toContain('openspec/changes');
-  });
-  it('FP-reg2: run_code 内嵌 shell 带空格重定向仍拒绝（echo x > /tmp/f）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: 'require("child_process").exec("echo x > /tmp/f")' } } as never)).toContain('openspec/changes');
-  });
   it('FP-reg3: bash 无空格重定向写仍拒绝（>f 是 bash 合法写，bash 分支不动）', () => {
     expect(guard({ name: 'bash', arguments: { command: 'echo x>f' } } as never)).toContain('openspec/changes');
   });
@@ -421,17 +396,6 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
   });
   it('FP-reg6: openspec 裸 write 放行（allow 标记语义不回归）', () => {
     expect(guard({ name: 'write', arguments: { file_path: '/ws/main/openspec/changes/x/design.md', content: 'x' } } as never)).toBeUndefined();
-  });
-  // ── Fix round 1（planguard-falsepositive 续）：run_code 裸 shell 动词补齐（评审 Important）──
-  it('FP-bypass: run_code child_process exec cp/mv 写 src/ 拒绝（裸 shell 动词不再绕过 P 写护栏）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: 'require("child_process").exec("cp /tmp/x src/foo.ts")' } } as never)).toContain('openspec/changes');
-    expect(guard({ name: 'run_code', arguments: { code: 'require("child_process").exec("mv /tmp/x src/foo.ts")' } } as never)).toContain('openspec/changes');
-  });
-  it('FP-reg7: run_code 带空格 >> 追加重定向仍拒绝（CODE_REDIRECT_WRITE_RE 不回归）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: 'require("child_process").exec("echo x >> src/foo.ts")' } } as never)).toContain('openspec/changes');
-  });
-  it('FP-reg8: run_code 含 git add 仍拒绝（git 文案）', () => {
-    expect(guard({ name: 'run_code', arguments: { code: 'require("child_process").exec("git add -A")' } } as never)).toContain('git');
   });
 });
 
@@ -468,9 +432,6 @@ describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace �
   it('I2: bash 写标记 repo 内目标拒绝（echo x > <repo>/src/foo.ts）', () => {
     expect(wg({ name: 'bash', arguments: { command: 'echo x > /ws/main/src/foo.ts' } } as never)).toMatch(/write-to-repo-source-denied/);
   });
-  it('I2: run_code 写 API 拒绝（无 repo 子串）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "fs.writeFileSync('/tmp/x','x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
   it('I2: 只读命令仍放行（cat / git show）', () => {
     expect(wg({ name: 'bash', arguments: { command: 'cat /tmp/a.ts' } } as never)).toBeUndefined();
     expect(wg({ name: 'bash', arguments: { command: 'git -C /ws/main show HEAD' } } as never)).toBeUndefined();
@@ -488,44 +449,6 @@ describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace �
     expect(AUDIT_TOOLCHAIN_RE.test('go test ./...')).toBe(true);
     expect(AUDIT_TOOLCHAIN_RE.test('go vet ./...')).toBe(false); // 仅 build|test|mod 计入
     expect(AUDIT_TOOLCHAIN_RE.test('xcodebuild -scheme App test')).toBe(true);
-  });
-  // ── Fix round 2/5：F2 DT run_code Python 写 API 全覆盖（fail-closed）──
-  it('F2: run_code Python open() 写模式拒绝（open(path,"w")/open(path,"a")/open(path,"w+")）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "open('src/foo.ts','w').write('x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "open('src/foo.ts','a')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "open('src/foo.ts','w+')" } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
-  it('F2: run_code os 模块写 API 拒绝（remove/unlink/rename/write/rmdir/makedirs）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "import os; os.remove('src/x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "os.unlink('src/x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "os.rename('src/a','src/b')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "os.makedirs('src/sub', exist_ok=True)" } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
-  it('F2: run_code pathlib Path 写 API 拒绝（write_text/write_bytes/unlink/mkdir/rename）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "Path('src/foo.ts').write_text('x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "Path('src/foo.ts').write_bytes(b'x')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "Path('src/x').unlink()" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "Path('src/sub').mkdir(parents=True)" } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
-  it('F2: run_code shutil 写 API 拒绝（copy/move/rmtree）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "shutil.rmtree('src')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "shutil.copy('a.txt','b.txt')" } } as never)).toMatch(/write-to-repo-source-denied/);
-    expect(wg({ name: 'run_code', arguments: { code: "shutil.move('a','b')" } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
-  it('F2: run_code Python 只读操作放行（open r / read_text / listdir）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: "open('x','r').read()" } } as never)).toBeUndefined();
-    expect(wg({ name: 'run_code', arguments: { code: "Path('x').read_text()" } } as never)).toBeUndefined();
-    expect(wg({ name: 'run_code', arguments: { code: "os.listdir('src')" } } as never)).toBeUndefined();
-  });
-  // ── Task 1（planguard-falsepositive）：run_code 无空格 > 运算符误判修复（W/PT/DT 只读护栏同源）──
-  it('FP: run_code JS 运算符 >（=>、比较）不再误判写意图', () => {
-    expect(wg({ name: 'run_code', arguments: { code: 'const f=(x)=>x>1; return list.filter(v=>v.ok);' } } as never)).toBeUndefined();
-  });
-  it('FP-reg: run_code 内嵌 shell 带空格重定向仍拒绝（echo x > /tmp/f）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: 'require("child_process").execSync("echo x > /tmp/f")' } } as never)).toMatch(/write-to-repo-source-denied/);
-  });
-  it('FP-bypass: run_code exec cp 写源码拒绝（裸 shell 动词同源补齐，W/PT/DT 只读护栏）', () => {
-    expect(wg({ name: 'run_code', arguments: { code: 'require("child_process").execSync("cp /tmp/x src/foo.ts")' } } as never)).toMatch(/write-to-repo-source-denied/);
   });
 });
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -545,9 +468,9 @@ function loadComposition(presetId: string): PresetRow[] {
 const rowIds = (rows: PresetRow[]): string[] => rows.map((r) => r.id).filter((x): x is string => Boolean(x));
 
 describe('role preset trimming (D22: per-role minimal capability, no full code preset)', () => {
-  // P 禁用的基座能力（对应设计 §4 裁剪列）；W 自双模式（D8）起保留 skill-filesystem/tool-skill
-  // （local KB 模式经 skill 工具自治查写 llm-wiki）；W 自 2026-09-09 起开放 tool-web
-  // （web_search/web_fetch 联网收集外部事实供 prefetch_external 落盘），其余裁剪与 P 一致。
+  // P 禁用的基座能力（对应设计 §4 裁剪列）；角色会话一律不注入技能目录（P0-2），
+  // 故 W 与 P 同款禁 skill-filesystem/tool-skill；W 自 2026-09-09 起开放 tool-web
+  // （web_search/web_fetch 联网收集外部事实供 prefetch_external 落盘）。
   const P_BANNED = [
     'tool-presentation', // run_code
     'tool-jobs',
@@ -561,7 +484,7 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     'tool-todo',
     'tool-web',
   ];
-  const W_BANNED = P_BANNED.filter((id) => id !== 'skill-filesystem' && id !== 'tool-skill' && id !== 'tool-web');
+  const W_BANNED = P_BANNED.filter((id) => id !== 'tool-web');
   it('kanban-p: keeps persona/instructions/bash/fs/fs-search; no run_code/jobs/skill/goal/plan/compaction/delegation/web/todo/ask-user', () => {
     const list = rowIds(loadComposition('kanban-p'));
     expect(list).toEqual(expect.arrayContaining(['persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search']));
@@ -569,10 +492,11 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     // 明确断言无 delegation 子行（subagent / workflow / ralph）
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
-  it('kanban-w: keeps persona/instructions/bash/fs/fs-search; same trim as P except skill (dual-mode D8) and tool-web (2026-09-09 联网收集)', () => {
+  it('kanban-w: keeps persona/instructions/bash/fs/fs-search/tool-web; no skill/jobs/goal/plan/compaction/delegation/todo/ask-user', () => {
     const list = rowIds(loadComposition('kanban-w'));
-    expect(list).toEqual(expect.arrayContaining(['persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search', 'tool-skill', 'tool-web']));
+    expect(list).toEqual(expect.arrayContaining(['persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search', 'tool-web']));
     for (const banned of W_BANNED) expect(list, 'kanban-w must not contain ' + banned).not.toContain(banned);
+    expect(list).not.toContain('tool-skill');
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
   it('kanban-v (R21 butler·orchestrator): persona/instructions ONLY — zero execution/exploration tools', () => {
@@ -584,25 +508,31 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     }
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
-  it('kanban-d: keeps full dev set + delegation(spawn/fork/control/list-agents); no goal/workflow/ralph/plan-mode/web', () => {
+  it('kanban-d: keeps full dev set + delegation(spawn/fork/control/list-agents); no skill/goal/workflow/ralph/plan-mode/web', () => {
     const list = rowIds(loadComposition('kanban-d'));
     expect(list).toEqual(expect.arrayContaining([
       'persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search',
-      'tool-jobs', 'skill-filesystem', 'tool-skill', 'tool-todo', 'tool-ask-user', 'tool-presentation',
+      'tool-jobs', 'tool-todo', 'tool-ask-user', 'tool-presentation',
       // D delegation inherits permissions and attributes artifacts to its feature branch.
       'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control', 'tool-subagent-list-agents',
     ]));
-    for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph']) {
+    for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph', 'skill-filesystem', 'tool-skill']) {
       expect(list, 'kanban-d must not contain ' + banned).not.toContain(banned);
     }
   });
-  it('kanban-d tool-presentation mode is both (B1: 直接 bash/kanban_* 可调用 + run_code 可用)', () => {
+  it('kanban-d tool-presentation mode is native（直接 bash/kanban_* 可调用）', () => {
     const rows = loadComposition('kanban-d');
     const pres = rows.find((r) => r.id === 'tool-presentation');
     expect(pres).toBeTruthy();
-    // code 模式会令注册表把直接调用 bash/kanban_* 解析为 UNKNOWN_TOOL（仅 run_code 可直呼）；
-    // native 又隐藏 run_code。both = 原生工具 schema + run_code 并存——D 执行者工具面。
-    expect((pres as { config?: { mode?: string } }).config?.mode).toBe('both');
+    // 宿主 0.2.1 起 mode 仅 native|ptc 且互斥：ptc 下直呼 bash/kanban_* 一律 UNKNOWN_TOOL，
+    // native 下无 run_code。D 的组合面是直接调用，故 native（both 已从上游移除）。
+    expect((pres as { config?: { mode?: string } }).config?.mode).toBe('native');
+  });
+  it('kanban-dt tool-presentation mode is native（验证命令走 bash/fs）', () => {
+    const rows = loadComposition('kanban-dt');
+    const pres = rows.find((r) => r.id === 'tool-presentation');
+    expect(pres).toBeTruthy();
+    expect((pres as { config?: { mode?: string } }).config?.mode).toBe('native');
   });
   it('kanban-dt: spawn-only delegation (parallel read-only review); no fork/control/goal/workflow/ralph', () => {
     const list = rowIds(loadComposition('kanban-dt'));
@@ -704,9 +634,6 @@ describe('subagent tree guard (0.1.0 delegation: DT 子代理强制只读，D �
   });
   it('DT subagent: bash write marker targeting repo → denied', () => {
     expect(guard(exec('bash', { command: 'touch /ws/repo/a.txt' }, dtHeader))).toMatch(/write-to-repo-source-denied/);
-  });
-  it('DT subagent: run_code write marker → denied', () => {
-    expect(guard(exec('run_code', { code: 'fs.writeFileSync("/ws/repo/src/a.ts","x")' }, dtHeader))).toMatch(/write-to-repo-source-denied/);
   });
   it('DT subagent: wiki_write resolved via chainId cache (registerDtTaskChain)', () => {
     registerDtTaskChain('t_dtx', 'ch_9');
@@ -905,11 +832,6 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
     expect(g(swarm('write', { file_path: '/ws/repo/a.ts', content: 'x', justification: 'x' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
     // 去参后恢复 git 反选与只读基座判定
     expect(g(swarm('bash', { command: 'rtk git status' }))).toBeUndefined();
-  });
-
-  it('swarm 会话：run_code 内嵌 git push 拦截', () => {
-    const g = buildSwarmSessionGuard();
-    expect(g(swarm('run_code', { code: "require('child_process').execSync('git push origin main')" }))).toContain('swarm-guard');
   });
 
   it('非 swarm 会话（kanban-d / 无 header）恒放行（角色自有护栏兜底）', () => {
@@ -1195,5 +1117,352 @@ describe('checklist persona protocol guards (persona 规范源 + runtime yml 同
     expect(readPersona('w')).toContain('只读不得代勾');
     expect(readRuntime('w')).toContain('never check boxes');
     expect(readRuntime('w')).toContain('ref, text, done');
+  });
+});
+
+
+describe('prefetch global execution guard', () => {
+  const CHILD = 'prefetch-child-1';
+  const PARENT = 'prefetch-parent-1';
+  const childHeader = { id: CHILD, parentSession: PARENT, origin: 'subagent', cwd: '/ws/repo' };
+  const execution = (name: string, args: unknown = {}, header: Record<string, unknown> = childHeader) => ({
+    name, arguments: args, agent: { session: { header } },
+  });
+  beforeEach(() => { registerPrefetchChild(CHILD); });
+  afterEach(() => { unregisterPrefetchChild(CHILD); unregisterPrefetchParent(PARENT); });
+
+  it.each(['read', 'glob', 'grep'])('allows repository inspection tool %s for a registered prefetch child', (name) => {
+    expect(buildPrefetchGuard()(execution(name))).toBeUndefined();
+  });
+  it('allows read-only shell commands', () => {
+    expect(buildPrefetchGuard()(execution('bash', { command: 'git status && rg fact src' }))).toBeUndefined();
+  });
+  it('allows the manifest collection command, including the remote read forms the shared whitelist omits', () => {
+    const collect = 'cd /ws/repo 2>/dev/null && pwd && git status --porcelain=v1 -b 2>&1 | head -20 '
+      + '&& echo "--- remote" && git remote -v 2>&1';
+    expect(buildPrefetchGuard()(execution('bash', { command: collect }))).toBeUndefined();
+    for (const command of ['git remote -v', 'git remote', 'git remote show origin', 'git -C /ws/repo remote get-url origin']) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
+    }
+  });
+  it('still denies mutating remote subcommands for the prefetch child', () => {
+    for (const command of ['git remote add up https://e/x', 'git remote set-url origin https://e/y', 'git remote remove origin', 'git remote prune origin']) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
+    }
+  });
+  it('allows the read-only branch listing forms for the prefetch child', () => {
+    for (const command of [
+      'git branch', 'git branch --show-current', 'git branch -a', 'git branch --all',
+      'git branch -r', 'git branch --remotes', 'git branch -v', 'git branch -vv', 'git branch --verbose',
+      'git branch --list', 'git branch --contains', 'git branch --merged', 'git branch --no-merged',
+      'git branch --points-at', 'git branch --format=%(refname:short)', 'git branch --sort=-committerdate',
+      'git branch --contains=HEAD', 'git branch --show-current 2>/dev/null',
+      'pwd && git rev-parse --show-toplevel && git branch --show-current',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
+    }
+  });
+  it('still denies branch management forms and bare positional args for the prefetch child', () => {
+    for (const command of [
+      'git branch -d feat', 'git branch -D feat', 'git branch --delete feat', 'git branch -m old new',
+      'git branch -M old new', 'git branch --move old new', 'git branch -c old new', 'git branch -C old new',
+      'git branch --copy old new', 'git branch --set-upstream-to=origin/x', 'git branch --unset-upstream',
+      'git branch --track feat origin/feat', 'git branch --no-track feat origin/feat',
+      'git branch --edit-description', 'git branch new-name',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
+    }
+  });
+  it('allows pure reads of git metadata such as cat .git/HEAD', () => {
+    expect(buildPrefetchGuard()(execution('bash', { command: 'cat .git/HEAD' }))).toBeUndefined();
+    expect(buildPrefetchGuard()(execution('bash', { command: 'cat .git/HEAD && git branch --show-current' }))).toBeUndefined();
+  });
+  it('keeps git branch denied for the shared read-only guard (other roles unchanged)', () => {
+    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git branch --show-current' }))).toContain('Git 只读护栏');
+  });
+  it('allows extra read-only git metadata forms for the prefetch child', () => {
+    for (const command of [
+      'git show-ref', 'git show-ref --heads', 'git show-ref --verify refs/heads/master',
+      'git for-each-ref', "git for-each-ref --format='%(refname:short)' refs/heads refs/remotes",
+      'git symbolic-ref refs/remotes/origin/HEAD', 'git symbolic-ref --short HEAD',
+      'git config --get remote.origin.url', 'git config --get-all remote.origin.url',
+      'git config --get-regexp remote', 'git config --list', 'git config -l',
+      'git stash list', 'git stash show', 'git stash show -p',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
+    }
+  });
+  it('still denies the write forms of symbolic-ref / config / stash for the prefetch child', () => {
+    for (const command of [
+      'git symbolic-ref HEAD refs/heads/main', 'git symbolic-ref -d refs/heads/x',
+      'git symbolic-ref --delete refs/heads/x',
+      'git config user.name x', 'git config --unset user.name', 'git config --unset-all user.name',
+      'git config --add user.name x', 'git config --replace-all user.name x', 'git config -e',
+      'git stash push', 'git stash drop', 'git stash pop', 'git stash apply', 'git stash clear',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
+    }
+  });
+  it('does not scan inert echo/printf text for git verbs (false-positive fix)', () => {
+    for (const command of [
+      'echo "=== git branch feat/refresh-btn-case tip ==="',
+      'echo "git show-ref --heads" && git log -1 --format=%H',
+      "printf '%s\\n' 'git branch -a'",
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
+    }
+    // 命令替换里的 git 仍可执行，必须继续拦。
+    expect(buildPrefetchGuard()(execution('bash', { command: 'echo $(git commit -m x)' }))).toBeTruthy();
+    expect(buildPrefetchGuard()(execution('bash', { command: 'echo `git push`' }))).toBeTruthy();
+  });
+  it('does not read comparison operators inside quoted awk programs as redirects', () => {
+    const awk = `cd /ws/repo && sed -n '55,75p' src/a.vue && awk 'NR>=60 && NR<=70 {printf "%d: %s\\n", NR, $0}' src/a.vue`;
+    expect(buildPrefetchGuard()(execution('bash', { command: awk }))).toBeUndefined();
+    // 真正的重定向仍然拒绝
+    expect(buildPrefetchGuard()(execution('bash', { command: 'echo x > /tmp/x' }))).toBeTruthy();
+    expect(buildPrefetchGuard()(execution('bash', { command: 'printf "%s" x >> out.txt' }))).toBeTruthy();
+  });
+  it('allows --list with a single pattern, still denies branch creation', () => {
+    for (const command of [
+      'git branch -a --list "*refresh*"',
+      'git branch --list "feat/*"',
+      'git branch -l "feat/*"',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
+    }
+    for (const command of [
+      'git branch --list foo bar',
+      'git branch new-name',
+      'git branch --list pattern new-name',
+    ]) {
+      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
+    }
+  });
+  it('keeps the extra verbs denied for the shared read-only guard (other roles unchanged)', () => {
+    for (const command of ['git show-ref', 'git for-each-ref', 'git config --get remote.origin.url', 'git stash list']) {
+      expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command })), command).toContain('Git 只读护栏');
+    }
+  });
+  it('leaves a plain unregistered subagent unchanged for git branch', () => {
+    unregisterPrefetchChild(CHILD);
+    expect(buildPrefetchGuard()(execution('bash', { command: 'git branch --show-current' }))).toBeUndefined();
+    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git branch --show-current' }))).toContain('Git 只读护栏');
+  });
+  it('keeps the shared whitelist unchanged for the other read-only guards', () => {
+    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git remote -v' }))).toContain('Git 只读护栏');
+  });
+  it('allows the exact child-scoped structured result sink through the real runtime global guard', async () => {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    new ToolRuntime(root);
+    const agent = { session: { header: { ...childHeader } }, ctx: undefined as Context | undefined };
+    const scope = createScope(root, agent);
+    agent.ctx = scope.ctx;
+    const disposeGuard = root.tools.guard(buildPrefetchGuard());
+    const capture = vi.fn(async () => ({ captured: true }));
+    const disposeTool = scope.ctx.tools.register({
+      name: 'structured_output', description: 'Capture the schema result',
+      parameters: { type: 'object' },
+      output: { schema: { type: 'object' }, render: () => [] },
+      execute: capture,
+    });
+    try {
+      const result = await root.tools.execute({
+        name: 'structured_output', arguments: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
+        agent, callId: 'structured-capture', signal: new AbortController().signal,
+      } as never);
+      expect(result.isError).not.toBe(true);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(buildPrefetchGuard()(execution('structured_output_extra'))).toContain('prefetch-tool-denied');
+    } finally {
+      disposeTool();
+      disposeGuard();
+      await scope.dispose();
+    }
+  });
+  it.each(['write', 'edit', 'rm', 'mkdir', 'run_code', 'wiki_write', 'web_fetch', 'skill', 'spawn_agent', 'fork_agent', 'send_message', 'unknown'])('denies non-read tool %s', (name) => {
+    expect(buildPrefetchGuard()(execution(name))).toContain('prefetch');
+  });
+  it('allows the additional repository/KB read tools and still denies KB writes', () => {
+    for (const name of ['working_directory', 'wiki_read', 'wiki_search']) {
+      expect(buildPrefetchGuard()(execution(name)), name).toBeUndefined();
+    }
+    expect(buildPrefetchGuard()(execution('wiki_write'))).toContain('prefetch-tool-denied');
+  });
+  it('recognizes a prefetch child by the spawning-session window or the registered child id', () => {
+    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(true);
+    unregisterPrefetchChild(CHILD);
+    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(false);
+    registerPrefetchParent(PARENT);
+    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(true);
+    expect(isPrefetchChild({ session: { header: { ...childHeader, origin: 'main' } } })).toBe(false);
+  });
+  it('restricts the prefetch child to the visible tool names once', () => {
+    const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
+    const agent = { ctx: { tools: { restrict } } };
+    restrictPrefetchTools(agent);
+    restrictPrefetchTools(agent);
+    expect(restrict).toHaveBeenCalledTimes(1);
+    const allow = (restrict.mock.calls[0]![0] as { allow: string[] }).allow;
+    expect(allow).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search']);
+    expect(allow).not.toContain('structured_output');
+    expect(allow).not.toContain('wiki_write');
+  });
+  it('restricts through the agent ctx service form when tools is not a direct property', () => {
+    const restrict = vi.fn(() => () => undefined);
+    const agent = { ctx: { get: (name: string) => (name === 'tools' ? { restrict } : undefined) } };
+    restrictPrefetchTools(agent);
+    expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] });
+  });
+  it('falls back to the core tool set when restrict rejects unknown names', () => {
+    const restrict = vi.fn()
+      .mockImplementationOnce(() => { throw new Error('unknown tool: working_directory'); })
+      .mockImplementationOnce(() => () => undefined);
+    const warn = vi.fn();
+    restrictPrefetchTools({ ctx: { tools: { restrict } } }, warn);
+    expect(restrict).toHaveBeenLastCalledWith({ allow: ['bash', 'read', 'grep', 'glob'] });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain('core set');
+  });
+  it('never throws when both restriction attempts fail', () => {
+    const restrict = vi.fn(() => { throw new Error('restrict unavailable'); });
+    const warn = vi.fn();
+    expect(() => restrictPrefetchTools({ ctx: { tools: { restrict } } }, warn)).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toContain('inherited surface');
+  });
+  it.each(['echo x > /tmp/x', 'touch /tmp/x', 'git commit -m x', 'git push', 'git diff --output=/tmp/x', 'node -e "write()"'])('denies shell write marker: %s', (command) => {
+    expect(buildPrefetchGuard()(execution('bash', { command }))).toBeTruthy();
+  });
+  it('keeps the spawning-session anchor while a concurrent prefetch still holds it', () => {
+    unregisterPrefetchChild(CHILD);
+    registerPrefetchParent(PARENT);
+    registerPrefetchParent(PARENT);
+    unregisterPrefetchParent(PARENT);
+    expect(buildPrefetchGuard()(execution('write'))).toContain('prefetch');
+    unregisterPrefetchParent(PARENT);
+    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
+  });
+  it('guards the child on the spawning session alone, covering the window before the child id settles', () => {
+    unregisterPrefetchChild(CHILD);
+    registerPrefetchParent(PARENT);
+    expect(buildPrefetchGuard()(execution('read'))).toBeUndefined();
+    expect(buildPrefetchGuard()(execution('write'))).toContain('prefetch');
+  });
+  it('keeps the boundary independent of the preset the child inherits', () => {
+    for (const agentPreset of ['swarm', 'ptc', 'kanban-d', '']) {
+      expect(buildPrefetchGuard()(execution('write', {}, { ...childHeader, agentPreset }))).toContain('prefetch');
+    }
+  });
+  it('leaves unregistered sessions untouched: no registered ids means no guard', () => {
+    unregisterPrefetchChild(CHILD);
+    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
+    expect(buildPrefetchGuard()(execution('write', {}, { id: CHILD, parentSession: 'other-main', origin: 'subagent' }))).toBeUndefined();
+  });
+  it('leaves the spawning session itself untouched (only origin=subagent is guarded)', () => {
+    registerPrefetchParent(PARENT);
+    expect(buildPrefetchGuard()(execution('write', {}, { id: PARENT, cwd: '/ws/repo' }))).toBeUndefined();
+  });
+  it('releases the boundary once the run settles', () => {
+    unregisterPrefetchChild(CHILD);
+    unregisterPrefetchParent(PARENT);
+    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
+  });
+});
+
+const PROBE_MARK = '__dsh_swarm_restriction_probe__';
+
+/** 宿主 restrict 语义的替身：未知名字整体抛错并列出 known global tools；
+ *  allow/deny 可分别注入失败以验证两级兜底。 */
+function restrictionToolsFor(
+  visible: string[],
+  opts: { allowThrows?: boolean; denyThrows?: boolean } = {},
+): { ctx: { tools: { restrict: (filter: { allow?: string[]; deny?: string[] }) => unknown }; effect: (run: () => () => void) => unknown }; applied: Array<{ allow?: string[]; deny?: string[] }>; effects: Array<() => void> } {
+  const applied: Array<{ allow?: string[]; deny?: string[] }> = [];
+  const effects: Array<() => void> = [];
+  const restrict = (filter: { allow?: string[]; deny?: string[] }): (() => void) => {
+    if (!(filter.deny ?? []).includes(PROBE_MARK) && opts.denyThrows && filter.deny !== undefined) throw new Error('deny restriction failed');
+    if (opts.allowThrows && filter.allow !== undefined) throw new Error('allow restriction failed');
+    const names = [...(filter.allow ?? []), ...(filter.deny ?? [])];
+    const unknown = names.filter((name) => !visible.includes(name));
+    if (unknown.length > 0) {
+      throw new Error('tools.restrict() names unknown global tool ' + unknown.map((n) => '"' + n + '"').join(', ')
+        + '; known global tools: ' + visible.join(', '));
+    }
+    applied.push(filter);
+    return () => undefined;
+  };
+  return {
+    ctx: { tools: { restrict }, effect: (run: () => () => void) => { effects.push(run()); return () => undefined; } },
+    applied,
+    effects,
+  };
+}
+
+const D_VISIBLE = [
+  'read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
+  'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
+  // 自有层工具：即使出现在继承面，也不得写入 allow
+  'wiki_read', 'wiki_search', 'kanban_show', 'spec_card_view',
+  'mcp__tapd__get_stories_or_tasks', 'mcp__tapd__update_story_or_task',
+  'mcp__semble__search_symbols', 'mcp__semble__index_project',
+  'mcp__codegraph__query_callers',
+  'mcp__gitlab__list_issues', 'mcp__yapi__yapi_get_api_desc', 'mcp__connector__read_file',
+];
+
+describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单）', () => {
+  it('D: allow 不含 kanban_*/wiki_*/spec_card_view，但这些自有层工具仍可见', async () => {
+    const harness = restrictionToolsFor(D_VISIBLE);
+    const result = applyRoleToolRestriction(harness.ctx as never, 'd');
+    expect(result.mode).toBe('allow');
+    for (const own of ['kanban_show', 'wiki_read', 'wiki_search', 'spec_card_view']) {
+      expect(result.names, 'own-layer name must not enter allow: ' + own).not.toContain(own);
+    }
+    expect(result.names).toEqual(expect.arrayContaining([
+      'bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write',
+      'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
+    ]));
+    // 自有层由 installRoleTools 注册，实际仍可见（allow ∪ own layer）
+    const ownLayer = await registeredFor('d');
+    expect(ownLayer).toEqual(expect.arrayContaining(['kanban_show', 'wiki_read', 'wiki_search', 'spec_card_view']));
+    const visibleAfter = new Set([...result.names, ...ownLayer]);
+    for (const own of ['kanban_show', 'wiki_read', 'wiki_search', 'spec_card_view']) expect(visibleAfter.has(own)).toBe(true);
+    expect(harness.effects).toHaveLength(1); // disposer 已保存
+  });
+  it('MCP: 仅 tapd/semble/codegraph 的查询类工具进 allow，写操作与非白名单 server 不放', () => {
+    const harness = restrictionToolsFor(D_VISIBLE);
+    const result = applyRoleToolRestriction(harness.ctx as never, 'd');
+    expect(result.names).toEqual(expect.arrayContaining([
+      'mcp__tapd__get_stories_or_tasks', 'mcp__semble__search_symbols', 'mcp__codegraph__query_callers',
+    ]));
+    for (const blocked of [
+      'mcp__tapd__update_story_or_task', 'mcp__semble__index_project',
+      'mcp__gitlab__list_issues', 'mcp__yapi__yapi_get_api_desc', 'mcp__connector__read_file',
+    ]) {
+      expect(result.names, 'must stay closed: ' + blocked).not.toContain(blocked);
+    }
+  });
+  it('allow 抛错时退 deny 大件前缀（gitlab/chrome/yapi/connector，不含白名单 MCP）', () => {
+    const harness = restrictionToolsFor([...D_VISIBLE, 'mcp__chrome__navigate_page'], { allowThrows: true });
+    const result = applyRoleToolRestriction(harness.ctx as never, 'd', { warn: () => undefined });
+    expect(result.mode).toBe('deny');
+    expect(result.names).toEqual(expect.arrayContaining([
+      'mcp__gitlab__list_issues', 'mcp__chrome__navigate_page', 'mcp__yapi__yapi_get_api_desc', 'mcp__connector__read_file',
+    ]));
+    expect(result.names.some((name) => /tapd|semble|codegraph/.test(name))).toBe(false);
+  });
+  it('deny 也失败时不裁剪并告警（mode=none）', () => {
+    const warn = vi.fn();
+    const harness = restrictionToolsFor(D_VISIBLE, { allowThrows: true, denyThrows: true });
+    expect(applyRoleToolRestriction(harness.ctx as never, 'd', { warn })).toEqual({ mode: 'none', names: [] });
+    expect(String(warn.mock.calls.at(-1)?.[0])).toContain('inherited surface');
+  });
+  it('取不到可见集（restrict 缺失/不报错）时退兜底并告警', () => {
+    const warn = vi.fn();
+    expect(applyRoleToolRestriction({ tools: {} } as never, 'd', { warn })).toEqual({ mode: 'none', names: [] });
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+  it('prefetch 7 工具白名单不变', () => {
+    expect(PREFETCH_ALLOWED_TOOLS).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search']);
   });
 });

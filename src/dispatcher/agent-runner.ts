@@ -28,15 +28,26 @@ function isInfraError(err: unknown): boolean {
   return /cannot prepare session|while it is live|timeout|ETIMEDOUT|ECONNREFUSED|ECONNRESET|socket/i.test(String(err));
 }
 
-/** turn 级错误分类（环境中止 ≠ 角色不收敛）：
- *  - 'config'：provider/model/effort 组合性永久错误（重派必撞同一错误）→ 终态 block(model-unavailable) 等人工修配置；
- *  - 'transient'：配额/限流/网络类瞬时错误 → failTask({infra:true})（不计 attempts，靠调度 tick 重派）；
- *  - 'unknown'：未识别错误 → failTask 计入 attempts（有界重试，防未知错误无限重派）。
+/** turn 级错误分类（环境中止 ≠ 角色不收敛）：config（模型/effort/模板变量，重派必撞 → block 等人工修）/
+ *  transient（配额、限流、网络类 → failTask(infra)）/ unknown（计入 attempts 有界重试）。
  *  三种去向都不写 protocol_violation、不烧 PV 护栏预算——环境错误不是角色协议违规。 */
-function classifyTurnError(code: string | null, message: string): 'config' | 'transient' | 'unknown' {
+export function classifyTurnError(code: string | null, message: string): 'config' | 'transient' | 'unknown' {
   if (code === 'UNKNOWN_MODEL' || code === 'UNSUPPORTED_REASONING_EFFORT' || code === 'INVALID_REQUEST') return 'config';
+  if (/UNKNOWN_MODEL|UNSUPPORTED_REASONING_EFFORT|unknown prompt variable|no configured model|model-unavailable|不支持 reasoningEffort|模板变量/i.test(message)) return 'config';
   if ((code ?? '').includes('QUOTA') || /quota|rate.?limit|\b429\b|insufficient balance/i.test(message) || isInfraError(message)) return 'transient';
   return 'unknown';
+}
+
+/** 配置类错误的可执行修法（字段/取值/配置位置），拼进 block reason 供用户直接改配置。 */
+export function describeConfigError(code: string | null, message: string): string {
+  const field = code === 'UNSUPPORTED_REASONING_EFFORT' || /reasoning ?effort|effort/i.test(message)
+    ? 'roles.models.<角色>.reasoningEffort'
+    : /template|prompt variable|\{\{/i.test(message)
+      ? 'personas/<角色>/preset.yml 与 agent.cordis.yml 的模板变量'
+      : 'roles.models.<角色>.provider / model / fallbacks';
+  return '配置字段：' + field
+    + '；修法：按该模型声明的 reasoningEffort 支持集合改值（GUI 配置面板「模型」卡会列出支持集合），或删除该字段改用模型默认；'
+    + '配置位置：config-override.json（GUI 写入）或 dsh-swarm 插件配置 roles.models。<角色>。';
 }
 
 /** 每任务一次性角色 agent：创建/resume、上下文组装、协议违规检测。 */
@@ -139,10 +150,14 @@ export class AgentRunner {
 
       let agent: AgentLike | undefined;
       let context = '';
+      // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
+      let activeEffort: string | undefined = this.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
       // setup 家族（effort waterfall → approval/sandbox 种子 → preset mountOrRecompose → installRoleTools
       // → installCleanFsTools → markRoleComposition → PT/DT 护栏 → P/W 护栏 → git 凭据注入）已整体外迁
       // runner-setup.ts（createTaskSetup 工厂）；V 与 runner 的 setup 差异是刻意行为，不互相吸收。
-      const setup = createTaskSetup({ ctx: this.ctx, kanban: this.kanban, wiki: this.wiki, configProvider: this.configProvider }, { task, taskId, isDExecute, dRepo, sessionCwd });
+      const setup = createTaskSetup({ ctx: this.ctx, kanban: this.kanban, wiki: this.wiki, configProvider: this.configProvider }, {
+        task, taskId, isDExecute, dRepo, sessionCwd, getReasoningEffort: () => activeEffort,
+      });
       try {
         // claim 后任何异常（buildContext/spawn）→ failTask（attempts+1）→ 调度器重派/看门狗熔断；
         // 不留 "running 无 agent" 悬挂。
@@ -215,9 +230,12 @@ export class AgentRunner {
                 candidates,
                 // hasRunHistory → resumeOrReuse 直接返回 AgentLike（内部已解包 .agent）；create 返回 { agent } 需解包。
                 // 统一归一化为 AgentLike，避免二次解包（h.agent=undefined → if(!agent) 误标 failed）。
-                spawn: async (candidate) => hasRunHistory
-                  ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
-                  : (await agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })).agent,
+                spawn: async (candidate) => {
+                  activeEffort = candidate.reasoningEffort;
+                  return hasRunHistory
+                    ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
+                    : (await agents.create({ sessionId: SessionId(`kbn-${taskId}`), meta: { cwd: sessionCwd }, agentOptions: candidate, setup })).agent;
+                },
                 // 切换成功且非首选 → 发可审计 model/fallback 评论（记录证据，不弹用户）
                 onSpawned: async (_spawned, candidateIndex, candidate) => {
                   chainStartIndex = candidateIndex;
@@ -339,7 +357,8 @@ export class AgentRunner {
             logToDispatcherLog(this.configProvider, '[turn-abort] task=' + taskId + ' ' + cls
               + (cls === 'config' ? ' → blocked model-unavailable: ' : ' → failed(infra=' + (cls === 'transient') + '): ') + detail);
             if (cls === 'config') {
-              await this.kanban.blockTask(taskId, 'model-unavailable: turn aborted (' + detail + ')', 'system');
+              await this.kanban.blockTask(taskId, 'model-unavailable: turn aborted (' + detail + ')。'
+                + describeConfigError(turnInfo.code, turnInfo.message ?? ''), 'system');
             } else {
               await this.kanban.failTask(taskId, 'turn-abort: ' + detail, 'system', { infra: cls === 'transient' });
             }

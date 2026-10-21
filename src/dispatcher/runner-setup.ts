@@ -10,7 +10,7 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import { buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools } from '../roles/toolsets.js';
+import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools } from '../roles/toolsets.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
@@ -22,7 +22,11 @@ import { markRoleComposition, type SetupAgent } from './session-identity.js';
  *  guard 注册顺序 = 契约：PT/DT 或 P/W 护栏成功后才标记角色组合，git 凭据最后。 */
 export function createTaskSetup(
   deps: { ctx: Context; kanban: KanbanService; wiki: WikiVaultClient; configProvider: ConfigProvider },
-  scope: { task: Task; taskId: string; isDExecute: boolean; dRepo: string | null | undefined; sessionCwd: string },
+  scope: {
+    task: Task; taskId: string; isDExecute: boolean; dRepo: string | null | undefined; sessionCwd: string;
+    /** 当前候选模型的思考等级（undefined = 模型不接受 effort，请求里不得出现该字段）。 */
+    getReasoningEffort?: () => string | undefined;
+  },
 ): (agentCtx: Context, agent?: SetupAgent) => Promise<void> {
   const { task, taskId, isDExecute, dRepo, sessionCwd } = scope;
   return async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
@@ -30,15 +34,18 @@ export function createTaskSetup(
     // selectionFor 不消费 agentOptions），AgentOptions 也仅有 provider/model/maxTokens——agentOptions
     // 里的 reasoningEffort 不被宿主消费，新建角色会话思考等级会落回宿主默认。改走 DSH agent/request
     // waterfall 逐请求强制（宿主 installModelSelection 同机制），作用域仅本角色会话；
-    // effort 可由 per-role config 覆盖，默认 'high'（与 model-candidates.ts 默认一致）。
-    const effort = deps.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
+    // effort 取当前候选（已按 LLM 目录裁剪）；未注入取值器时回落到 per-role config，默认 'high'。
+    const configuredEffort = deps.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
     const scoped = agentCtx as unknown as {
       on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
     };
     scoped.on('agent/request', async (_payload, next) => {
       // 异常不吞：await next() 失败原样向上抛
       const resolved = await next();
-      return { ...resolved, reasoningEffort: effort };
+      const effort = scope.getReasoningEffort ? scope.getReasoningEffort() : configuredEffort;
+      if (effort !== undefined) return { ...resolved, reasoningEffort: effort };
+      const { reasoningEffort: _stale, ...rest } = resolved;
+      return rest;
     });
     // 角色 agent 等同委派子 agent：固定 approval=never（避免后台会话悬挂等审批）。
     // P/W/D = full access（跨目录读：P 读仓库/外部实证、W 读计划、D 执行）；
@@ -69,6 +76,9 @@ export function createTaskSetup(
       }
     }
     await installRoleTools(agentCtx, task.assignee, { kanban: deps.kanban, wiki: deps.wiki, taskId: task.id, kbMode: deps.configProvider.mode, getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/' });
+    // P0-1：preset 与自有工具就位后、首轮请求前裁剪继承工具面（自有层不受 restrict 影响）。
+    const restriction = applyRoleToolRestriction(agentCtx, task.assignee, { warn: (message) => console.warn('[dsh-swarm] ' + message) });
+    console.error('[dsh-swarm][debug] role tool restriction role=' + task.assignee + ' mode=' + restriction.mode + ' names=' + restriction.names.length);
     // A task-scoped lifecycle guard survives dsh-swarm plugin HMR with the agent scope;
     // the global copy remains necessary for standalone sessions and subagent execution paths.
     const taskTools = (agentCtx as { tools?: { guard?: (guard: (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined) => unknown } }).tools;

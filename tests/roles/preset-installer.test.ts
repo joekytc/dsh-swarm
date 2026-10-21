@@ -1,9 +1,11 @@
 // tests/roles/preset-installer.test.ts
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { installRolePresets, userPresetsRoot, mountOrRecompose } from '../../src/roles/preset-installer.js';
+import { load } from 'js-yaml';
+import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
+import { installRolePresets, userPresetsRoot, mountOrRecompose, packagePresetsDir } from '../../src/roles/preset-installer.js';
 
 describe('installRolePresets (swarm)', () => {
   let home: string;
@@ -78,11 +80,54 @@ describe('installRolePresets (swarm)', () => {
 
     const report = await installRolePresets(ctx as never, { registerWaitMs: 5 });
     expect(report.runtimeMode).toBe('runtime');
-    expect(report.runtimeRegistered.length).toBeGreaterThan(0);
+    expect(report.runtimeRegistered).toContain('swarm');
 
     await disposeLifecycle();
 
     expect(unregistered).toBe(report.runtimeRegistered.length);
+  });
+});
+
+describe('角色 preset 提示词变量', () => {
+  // 宿主 0.2.1 起 agent-loop 只注册 provider/model；引用其它变量会在首次组装时 fail-loud。
+  const HOST_VARIABLES = new Set(['provider', 'model']);
+
+  it('只用宿主已注册的提示词变量（未知变量会让角色会话起不来）', () => {
+    const root = packagePresetsDir();
+    const offenders: string[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = join(root, entry.name, 'agent.cordis.yml');
+      if (!existsSync(file)) continue;
+      for (const match of readFileSync(file, 'utf8').matchAll(/\{\{([^{}]*)\}\}/g)) {
+        if (!HOST_VARIABLES.has(match[1]!)) offenders.push(`${entry.name}: {{${match[1]}}}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe('角色会话关闭技能目录（P0-2：无 available_skills 注入）', () => {
+  const ROLE_PRESETS = ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt'];
+
+  it('角色 preset 不挂技能目录：无 skill-filesystem / tool-skill / available_skills', () => {
+    for (const id of ROLE_PRESETS) {
+      const raw = readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8');
+      expect(raw, id + ' must not mount the skill provider').not.toContain('dsh-skill-filesystem');
+      expect(raw, id + ' must not mount the skill loader').not.toContain('dsh-tool-skill');
+      expect(raw, id + ' must not render a skill catalog').not.toContain('<available_skills>');
+    }
+  });
+
+  it('首 3 条 user 消息静态部分 <20K 字符（persona 前缀，无技能目录）', () => {
+    for (const id of ROLE_PRESETS) {
+      const rows = load(readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8'), {
+        schema: entryListSchema,
+      }) as Array<{ id?: string; config?: { prefix?: string } }>;
+      const prefix = rows.find((row) => row.id === 'persona')?.config?.prefix ?? '';
+      expect(prefix.length, id + ' persona prefix').toBeGreaterThan(0);
+      expect(prefix.length, id + ' persona prefix must stay under 20K chars').toBeLessThan(20_000);
+    }
   });
 });
 

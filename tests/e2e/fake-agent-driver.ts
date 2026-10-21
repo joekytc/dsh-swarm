@@ -17,6 +17,7 @@ const CHECKLIST: PlanningChecklist = {
   manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
   clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+  verification: { version: 1, mode: 'manual', reason: '本驱动为合成链路，无验证设施', manual: ['人工核对链路阶段'] },
 };
 
 /** 0.5.2：/openspec: 新链一律 checklist contract v1（handleOpenspecRoute 硬编码）——

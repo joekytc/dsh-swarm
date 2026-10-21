@@ -95,7 +95,7 @@ describe('ocr_review tool', () => {
     const deps = baseDeps({ runOcrFn: vi.fn(async () => ({ stdout: previewJson, stderr: '' })) });
     delete (deps as { cwd?: () => string }).cwd;
     const t = toolOf(deps);
-    await t.execute({ sub: 'preview', from: 'main' }, { agent: { session: { header: { cwd: '/sess/repo' } } } });
+    await t.execute({ sub: 'preview', from: 'main' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/sess/repo' } } } });
     expect(deps.runOcrFn).toHaveBeenCalledWith(
       ['delegate', 'preview', '--format', 'json', '--from', 'main', '--repo', '/sess/repo'],
       { cwd: '/sess/repo', timeoutMs: 600000 },
@@ -105,7 +105,7 @@ describe('ocr_review tool', () => {
   it('显式 repo 优先于会话工作目录（跨仓库评审，如临时 clone）', async () => {
     const deps = baseDeps({ runOcrFn: vi.fn(async () => ({ stdout: previewJson, stderr: '' })) });
     const t = toolOf(deps);
-    await t.execute({ sub: 'preview', repo: '/other/repo' }, { agent: { session: { header: { cwd: '/sess/repo' } } } });
+    await t.execute({ sub: 'preview', repo: '/other/repo' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/sess/repo' } } } });
     expect(deps.runOcrFn).toHaveBeenCalledWith(
       ['delegate', 'preview', '--format', 'json', '--repo', '/other/repo'],
       { cwd: '/other/repo', timeoutMs: 600000 },
@@ -117,7 +117,8 @@ describe('ocr_review tool', () => {
     delete (deps as { cwd?: () => string }).cwd;
     const t = toolOf(deps);
     await expect(t.execute({ sub: 'preview' })).rejects.toThrow(/repo/);
-    await expect(t.execute({ sub: 'preview' }, { agent: { session: { header: {} } } })).rejects.toThrow(/repo/);
+    // 顶层主会话身份用于放行 caller 解析；缺 cwd 仍须在仓库解析处 fail-loud。
+    await expect(t.execute({ sub: 'preview' }, { agent: { session: { header: { agentPreset: 'swarm' } } } })).rejects.toThrow(/repo/);
     expect(deps.runOcrFn).not.toHaveBeenCalled();
   });
 

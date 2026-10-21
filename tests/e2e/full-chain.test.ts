@@ -119,6 +119,8 @@ describe('full chain e2e (R20 semantics)', () => {
         manifest: { repo: { localPath: repo, dirtyFiles: [] }, files: [] },
         clarifications: [], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+        // e2e 的 D 交接声明 tdd.skipped{'pure docs change'}：manual 声明 reason 必须与之一致
+        verification: { version: 1, mode: 'manual', reason: 'pure docs change', manual: ['人工核对链路产物'] },
       };
       const prevFirstCard = { ...OPENSPEC_FIRST_CARD };
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;

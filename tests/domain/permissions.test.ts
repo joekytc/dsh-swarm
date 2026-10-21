@@ -38,6 +38,17 @@ describe('permission matrix', () => {
     expect(can('wiki-write', 'p', t)).toBe(false);
     expect(can('wiki-write', 'd', t)).toBe(false);
     expect(can('wiki-write', 'pt', t)).toBe(false);
+    expect(can('wiki-write', 'human', t)).toBe(false);
+    expect(can('wiki-write', 'v', t)).toBe(false);
+    expect(can('wiki-write', 'system', t)).toBe(false);
+  });
+  it('wiki-read allows main human and existing reader roles', () => {
+    for (const actor of ['human', 'p', 'w', 'd', 'dt'] as const) {
+      expect(can('wiki-read', actor, t), actor).toBe(true);
+    }
+    for (const actor of ['pt', 'v', 'system'] as const) {
+      expect(can('wiki-read', actor, t), actor).toBe(false);
+    }
   });
   it('wiki-read allows P without granting wiki-write', () => {
     expect(can('wiki-read', 'p', t)).toBe(true);

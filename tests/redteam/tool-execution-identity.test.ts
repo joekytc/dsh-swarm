@@ -10,6 +10,7 @@ import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolRuntime } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
+import { resolveCaller } from '../../src/tools/tool-caller.js';
 
 type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> };
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
@@ -53,21 +54,50 @@ describe('tool execution identity authorization floor', () => {
     await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/checklists/requirements.md', content: 'x' }, p)).rejects.toThrow(/permission denied/);
     expect(writes).toEqual([]);
   });
+  it.each(['swarm', 'ptc'])('main preset %s can read/search KB without wiki write permission', async (preset) => {
+    const main = execution(preset);
+    await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/checklists/requirements.md' }, main)).resolves.toMatchObject({ content: 'x' });
+    await expect(tools.get('wiki_search')!.execute({ q: 'requirements' }, main)).resolves.toEqual([]);
+    await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/checklists/requirements.md', content: 'x' }, main)).rejects.toThrow(/permission denied/);
+    expect(writes).toEqual([]);
+  });
+  it('W retains wiki write permission', async () => {
+    await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/checklists/requirements.md', content: 'x' }, execution('kanban-w'))).resolves.toMatchObject({ path: 'projects/repo/checklists/requirements.md' });
+    expect(writes).toEqual(['projects/repo/checklists/requirements.md']);
+  });
   it('D cannot write through the global DT tool', async () => {
     await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/reviews/topic-2026-10-15/report.md', content: 'x' }, execution('kanban-d'))).rejects.toThrow(/permission denied/);
     expect(writes).toEqual([]);
   });
-  it.each(['', 'swarm', 'ptc'])('main preset %j can execute planning', async (preset) => {
+  it.each(['swarm', 'ptc'])('main preset %j can execute planning', async (preset) => {
     await expect(tools.get('planning_memory_recall')!.execute({}, execution(preset))).resolves.toMatchObject({ reason: 'disabled' });
   });
-  it.each(['custom-main', 'kanban-unknown'])('unknown preset %s is denied even for read-only tools', async (preset) => {
-    for (const name of ['planning_memory_recall', 'kanban_list', 'spec_card_view', 'wiki_read', 'ocr_review']) {
-      await expect(tools.get(name)!.execute({ cardId: 'sc', sub: 'preview', pagePath: 'projects/repo/x' }, execution(preset)), name).rejects.toThrow(/permission denied/);
+  it.each(['', 'custom-main', 'kanban-unknown'])('unresolved or unknown preset %j is denied even for read-only tools', async (preset) => {
+    for (const name of ['planning_memory_recall', 'kanban_list', 'spec_card_view', 'wiki_read', 'wiki_search', 'wiki_write', 'ocr_review']) {
+      await expect(tools.get(name)!.execute({ cardId: 'sc', sub: 'preview', pagePath: 'projects/repo/x', q: 'requirements', content: 'x' }, execution(preset)), name).rejects.toThrow(/permission denied/);
     }
   });
   it('missing agent is rejected rather than inheriting the registration caller', async () => {
     await expect(tools.get('planning_memory_recall')!.execute({}, {})).rejects.toThrow(/permission denied/);
     await expect(tools.get('planning_memory_recall')!.execute({}, { agent: { ctx: {} } })).rejects.toThrow(/permission denied/);
+  });
+  it.each(['swarm', 'ptc'])('empty session preset cannot inherit human authority from defaultId %s', (defaultId) => {
+    const defaults = { get: (name: string) => name === 'agentPresets' ? { defaultId } : undefined };
+    expect(() => resolveCaller(execution(''), undefined, defaults)).toThrow(/permission denied/);
+  });
+  it.each(['swarm', 'ptc'])('inherited %s preset cannot grant main authority to a child session', async (preset) => {
+    for (const header of [{ origin: 'subagent', delegationDepth: 1 }, { origin: 'subagent', delegationDepth: 0 }, { delegationDepth: 1 }]) {
+      const child = execution(preset);
+      Object.assign(child.agent.session.header, header);
+      await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/checklists/requirements.md' }, child)).rejects.toThrow(/permission denied/);
+      await expect(tools.get('wiki_search')!.execute({ q: 'requirements' }, child)).rejects.toThrow(/permission denied/);
+      await expect(tools.get('planning_memory_recall')!.execute({}, child)).rejects.toThrow(/permission denied/);
+    }
+  });
+  it.each(['swarm', 'ptc'])('top-level %s preset with explicit zero depth retains KB read permission', async (preset) => {
+    const root = execution(preset);
+    Object.assign(root.agent.session.header, { delegationDepth: 0 });
+    await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/checklists/requirements.md' }, root)).resolves.toMatchObject({ content: 'x' });
   });
   it('standalone dt retains wiki write in its review namespace', async () => {
     await expect(tools.get('wiki_write')!.execute({ pagePath: 'projects/repo/reviews/topic-2026-10-15/report.md', content: 'x' }, execution('dt'))).resolves.toMatchObject({ path: 'projects/repo/reviews/topic-2026-10-15/report.md' });

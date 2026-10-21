@@ -100,6 +100,43 @@ describe('planning-checklist schema', () => {
     expect(validatePlanningChecklist({ ...base, targetBranch: '--upload-pack=/x' }).join('; ')).toContain('targetBranch');
     expect(validatePlanningChecklist({ ...base, targetBranch: 'main; rm -rf /' }).join('; ')).toContain('targetBranch');
   });
+  it('evidence 引用 manifest.files 路径 → 合法', () => {
+    const c = {
+      ...base,
+      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [{ path: 'src/x.ts', expected: 'exists' }] },
+      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/x.ts 的 STATUS', evidence: [{ path: 'src/x.ts', lines: '12-18' }] }],
+    };
+    expect(validatePlanningChecklist(c)).toEqual([]);
+  });
+  it('evidence 引用 manifest.findings 证据路径 → 合法', () => {
+    const c = {
+      ...base,
+      manifest: {
+        repo: { localPath: '/ws/repo', dirtyFiles: [] },
+        files: [],
+        findings: [{ question: '枚举在哪', conclusion: 'src/types.ts', evidence: [{ path: 'src/types.ts', excerpt: 'export type STATUS' }] }],
+      },
+      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/types.ts 的 STATUS', evidence: [{ path: 'src/types.ts' }] }],
+    };
+    expect(validatePlanningChecklist(c)).toEqual([]);
+  });
+  it('evidence 引用未预取路径 → 拒收并引导先调 planning_prefetch', () => {
+    const c = { ...base, clarifications: [{ q: 'q', a: 'a', evidence: [{ path: 'src/never-read.ts' }] }] };
+    const errs = validatePlanningChecklist(c).join('; ');
+    expect(errs).toContain('src/never-read.ts');
+    expect(errs).toContain('planning_prefetch');
+    expect(errs).toContain('never cite a path you did not read');
+  });
+  it('evidence 空数组 / 缺 path / lines 格式非法 → 拒收', () => {
+    expect(validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: 'a', evidence: [] }] }).join('; ')).toContain('evidence must be a non-empty array');
+    expect(validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: 'a', evidence: [{ path: '  ' }] }] }).join('; ')).toContain('evidence[0]');
+    const badLines = {
+      ...base,
+      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [{ path: 'src/x.ts', expected: 'exists' }] },
+      clarifications: [{ q: 'q', a: 'a', evidence: [{ path: 'src/x.ts', lines: 'L12' }] }],
+    };
+    expect(validatePlanningChecklist(badLines).join('; ')).toContain('lines must be "12" or "12-28"');
+  });
   it('targetBranch 机读段无损往返：formatChecklistBody → extractChecklistJson 保留真源字段', () => {
     // requirementName 必带：机读段 requirementName 为 null 时 validate 拒收（既有语义）→ extract null
     const restored = extractChecklistJson(formatChecklistBody({ ...base, requirementName: '登录优化', targetBranch: 'release/1.0' } as PlanningChecklist));
@@ -132,6 +169,21 @@ describe('validatePlanningChecklist 三道硬闸', () => {
   it('闸2：英文禁词大小写不敏感（Same As Above）', () => {
     const errors = validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: 'Same As Above 即可' }] });
     expect(errors.some((e) => e.includes('same as above'))).toBe(true);
+  });
+  it('闸2：纯缩写组合「按推荐，同上」→ 拒收', () => {
+    const errors = validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: '按推荐，同上' }] });
+    expect(errors.some((e) => e.includes('clarifications[0]'))).toBe(true);
+  });
+  it('闸2：长正文里记录「用户回复都按推荐确认」→ 放行（是来源说明，不是缩写）', () => {
+    const answer = '放在 src/views/configure/salesService/TaskList.vue 的 .task-header 右侧，复用 VanIcon name="replay"，'
+      + '尺寸 px2rem(18)，点击调用 refresh()；不改共用 Card 的 .extra。用户回复「都按推荐」确认。';
+    const errors = validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: answer }] });
+    expect(errors.some((e) => e.includes('clarifications[0]'))).toBe(false);
+  });
+  it('闸2：长正文里出现「同上」用于表达复用关系 → 放行', () => {
+    const answer = '请求失败提示同上一条：统一走 src/utils/axios/utils.js:16-19 的全局 toast，业务层不写 catch，也不传 notNeedErrorToast。';
+    const errors = validatePlanningChecklist({ ...base, clarifications: [{ q: 'q', a: answer }] });
+    expect(errors.some((e) => e.includes('clarifications[0]'))).toBe(false);
   });
   it('闸3：prdCollection 条目 status 非法 → 拒收', () => {
     const errors = validatePlanningChecklist({ ...base, prdCollection: [{ url: 'https://modao.cc/x', status: 'pending', summary: 's' }] });
@@ -206,6 +258,41 @@ describe('formatChecklistBody', () => {
   });
 });
 
+describe('源码证据渲染与往返（findings / evidence）', () => {
+  const withEvidence = {
+    ...richBase,
+    manifest: {
+      ...richBase.manifest,
+      findings: [
+        { question: '枚举在哪定义', conclusion: 'src/x.ts 定义 STATUS', evidence: [{ path: 'src/x.ts', lines: '12-18', excerpt: 'export type STATUS' }] },
+        { question: '是否有现成 hook', conclusion: '仓库中未找到', evidence: [] },
+      ],
+    },
+    clarifications: [{ q: 'q1', a: 'a1', evidence: [{ path: 'src/x.ts', lines: '12-18' }] }],
+  } as PlanningChecklist;
+
+  it('清单合法（findings 与决策 evidence 均引用已核验路径）', () => {
+    expect(validatePlanningChecklist(withEvidence)).toEqual([]);
+  });
+  it('渲染 ### 源码证据 (findings)：问 / 结论 / 依据；空 evidence 标注未找到', () => {
+    const human = formatChecklistBody(withEvidence).split('<!-- dsh-swarm:checklist-json')[0];
+    expect(human).toContain('### 源码证据 (findings)');
+    expect(human).toContain('- **问**: 枚举在哪定义');
+    expect(human).toContain('  - 结论: src/x.ts 定义 STATUS');
+    expect(human).toContain('  - 依据: `src/x.ts:12-18`');
+    expect(human).toContain('  - 依据: （仓库中未找到，见结论）');
+  });
+  it('澄清问答渲染 **依据** 行', () => {
+    const human = formatChecklistBody(withEvidence).split('<!-- dsh-swarm:checklist-json')[0];
+    expect(human).toContain('- **A**: a1');
+    expect(human).toContain('- **依据**: `src/x.ts:12-18`');
+  });
+  it('机读段往返无损保留 findings 与 evidence', () => {
+    const restored = extractChecklistJson(formatChecklistBody(withEvidence));
+    expect(restored).toEqual({ ...withEvidence, risks: [], placeholders: [], greenfield: false, targetBranch: null });
+  });
+});
+
 describe('extractChecklistJson（机读无损恢复，2026-09-21 恢复流程矫正）', () => {
   it('往返无损：formatChecklistBody 落库页 → extract → 深比较等于原清单', () => {
     const body = formatChecklistBody(richBase);
@@ -222,6 +309,37 @@ describe('extractChecklistJson（机读无损恢复，2026-09-21 恢复流程矫
   it('机读段校验不过（spec 字段形状非法）→ null（不灌内存脏数据）', () => {
     const bad = JSON.stringify({ spec: { solution: ['数组'] }, manifest: {}, clarifications: [], doubts: [] });
     expect(extractChecklistJson(`# t\n<!-- dsh-swarm:checklist-json ${bad} -->`)).toBeNull();
+  });
+});
+
+describe('verification 声明（P0-6）', () => {
+  const manual = { version: 1 as const, mode: 'manual' as const, reason: '无验证设施', manual: ['人工核对渲染结果'] };
+  const command = { version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test' };
+
+  it('旧清单（无 verification）仍通过', () => {
+    expect(validatePlanningChecklist(base)).toEqual([]);
+  });
+  it('合法 command / manual 声明通过', () => {
+    expect(validatePlanningChecklist({ ...base, verification: command })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, verification: manual })).toEqual([]);
+  });
+  it('非法声明 → checklist.verification 报错（含具体原因）', () => {
+    const errs = validatePlanningChecklist({ ...base, verification: { version: 1, mode: 'command', command: 'npm test' } }).join('; ');
+    expect(errs).toContain('checklist.verification');
+    expect(errs).toContain('source');
+  });
+  it('机读段往返保留 verification；缺省时不出现在机读段', () => {
+    const named = { ...base, requirementName: '验证声明往返' } as PlanningChecklist;
+    const restored = extractChecklistJson(formatChecklistBody({ ...named, verification: manual }));
+    expect(restored?.verification).toEqual(manual);
+    const legacy = extractChecklistJson(formatChecklistBody(named));
+    expect(legacy).not.toBeNull();
+    expect(legacy?.verification).toBeUndefined();
+  });
+  it('人读段渲染验证声明', () => {
+    const human = formatChecklistBody({ ...base, verification: command } as PlanningChecklist).split('<!-- dsh-swarm:checklist-json')[0];
+    expect(human).toContain('## 验证声明');
+    expect(human).toContain('package.json#scripts.test');
   });
 });
 

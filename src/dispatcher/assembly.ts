@@ -17,7 +17,7 @@ import { mergeDAfterReview, reconcilePendingMerges, redactGitError } from './mer
 import { logToFile } from './dispatcher-log.js';
 import { collectExecutingChains, reconcileOrchestrations } from './reconcile.js';
 import type { AgentModelOptions } from './model-candidates.js';
-import { buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
+import { buildPrefetchGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
@@ -173,6 +173,7 @@ export function registerGlobalRoleGuards(ctx: Context, configProvider: ConfigPro
   const readPreset = (agent: unknown): string => sessionPresetOf(ctx, agent);
   const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
   try {
+    registerGuard(buildPrefetchGuard());
     registerGuard(buildCompletedRoleSessionGuard(kanban, { kbMode: configProvider.mode, pagePrefix: getPagePrefix }));
     registerGuard(buildSubagentTreeGuard({ readPreset, getPagePrefix }));
     registerGuard(buildSwarmSessionGuard({ readPreset }));
