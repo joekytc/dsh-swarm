@@ -165,7 +165,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
   });
 
   it('report 缺待办/遗留 → 对应整节省略；机械关注点并入待办', async () => {
-    const { svc, dir, chain } = await freshChain();
+    const { svc, dir } = await freshChain();
     try {
       // 关注点场景：human 收 D 卡（tdd 跳过 + 缺 git 证据）→ 机械关注点必须仍出现在待办
       const chain2 = await svc.createChain({ title: '【需求】关注链', ownerSessionId: 's' }, 'human');

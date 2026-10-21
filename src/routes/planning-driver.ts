@@ -58,7 +58,6 @@ export async function approveIfReady(
   message: string,
   service: KanbanService,
   cfg: PrefixRoutes,
-  chainId: string,
   specCardId: string,
 ): Promise<{ ok: true; card: SpecCard } | { ok: false; missing: string[]; guidance: string }> {
   const parsed = parsePrefix(message, cfg);

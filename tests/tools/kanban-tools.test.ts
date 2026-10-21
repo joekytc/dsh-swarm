@@ -5,7 +5,7 @@ import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import type { Actor } from '../../src/domain/permissions.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -43,7 +43,7 @@ describe('kanban tools', () => {
   it('PT/DT 卡可通过 kanban_create schema（v2 schema 漂移修复）', async () => {
     // 走真实 buildKanbanTools 参数校验：模拟 dsh-tools 的 schema 校验行为
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-'))));
-    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+    await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     // kanban_create 工具 execute 内部直接调 service.createTask（服务层无 enum 校验），
     // schema 校验由 dsh-tools 参数层完成；此处断言工具 schema 的 enum 值已扩展。
     const tools = buildKanbanTools(svc, () => ({ actor: 'v' as Actor }));

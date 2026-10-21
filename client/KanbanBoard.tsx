@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { BoardState, Handoff, Task } from '../src/domain/types.js';
+import type { Handoff, Task } from '../src/domain/types.js';
 import type { BoardClientSnapshot } from './board-store.js';
 import { deriveWorkflowBoard, type ChainFilter } from './workflow-model.js';
 import { WorkflowRail } from './WorkflowRail.js';

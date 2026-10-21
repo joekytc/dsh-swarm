@@ -44,9 +44,6 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   }>;
 }
 
-/** run_code：写能力载体，需结合派发子调用判定。 */
-const CODE_RUN_TOOLS = new Set(['run_code']);
-
 /** 写标记定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
 
 interface SubDispatch { name: string; arguments: Record<string, unknown> }

@@ -24,7 +24,7 @@ function ocrBanner(ocr: OcrStatus | null, installing: boolean): string | null {
  *  顺序=优先序、上限 2）+「复制本链到全部角色」快捷；官方兜底为全局只读尾行（恒垫链尾，编辑入口在部署配置）。
  *  第三卡「评审引擎（ocr）」：安装单飞（组件持轮询定时器 1.5s）、模式切换、托管提供方/模型级联、应用到 ocr。
  *  无「重置」：各用户模型配置不同，无有意义的公共默认值可回退（历史教训：重置按钮已移除，勿再加回）。 */
-export function ConfigSection({ fetchImpl, close }: { fetchImpl?: typeof fetch; close: () => void }) {
+export function ConfigSection({ fetchImpl }: { fetchImpl?: typeof fetch; close: () => void }) {
   const storeRef = useRef<ReturnType<typeof createConfigStore> | null>(null);
   if (!storeRef.current) storeRef.current = createConfigStore(fetchImpl ?? ((...args: Parameters<typeof fetch>) => fetch(...args)));
   const store = storeRef.current;

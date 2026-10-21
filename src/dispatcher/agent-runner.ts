@@ -3,7 +3,6 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
 import { registerDtTaskChain, unregisterDtTaskChain } from '../roles/toolsets.js';
@@ -126,7 +125,7 @@ export class AgentRunner {
         // 后续 setup、凭据注入与权限提示只使用 realpath 目标，避免 symlink alias 绕过越界授权。
         dRepo = containment.targetPath;
         if (containment.kind === 'outside') {
-          const allowed = await this.requestRepoPermission(task, containment.targetPath, containment.workspacePath);
+          const allowed = await this.requestRepoPermission(containment.targetPath, containment.workspacePath);
           if (!allowed) {
             await this.kanban.comment(taskId, 'D 执行需要访问会话工作空间外的目标仓库 ' + containment.targetPath + '（会话工作空间：' + containment.workspacePath + '）。请在 GUI 解除阻塞以允许（再次调度会重新询问），或中止该链路。', 'system');
             await this.kanban.claimTask(taskId, 'system');
@@ -422,7 +421,7 @@ export class AgentRunner {
 
   /** D(execute) 目标仓库在会话工作空间外时，跑 D 前询问用户是否允许。
    *  经 ctx.userQuestions（GUI 弹窗）单次询问；无询问通道或拒绝 → 返回 false（由调用方 claim+block 等待人工放行）。 */
-  private async requestRepoPermission(task: Task, repo: string, sessionCwd: string): Promise<boolean> {
+  private async requestRepoPermission(repo: string, sessionCwd: string): Promise<boolean> {
     const uq = (this.ctx as unknown as { get?(n: string): unknown }).get?.('userQuestions') as
       | { ask(req: { questions: unknown[] }): Promise<{ answers: Array<{ id: string; selected: string[] }> }> }
       | undefined;

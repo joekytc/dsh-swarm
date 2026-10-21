@@ -11,7 +11,7 @@ export declare function buildPlanningGuidance(routes: PrefixRoutes, opts?: {
 }): string;
 export declare function validateSpecCardForApproval(card: SpecCard): string[];
 export declare function buildPlanningContext(chainId: string, card: SpecCard, attachments: SpecCardAttachment[], routes?: PrefixRoutes): string;
-export declare function approveIfReady(message: string, service: KanbanService, cfg: PrefixRoutes, chainId: string, specCardId: string): Promise<{
+export declare function approveIfReady(message: string, service: KanbanService, cfg: PrefixRoutes, specCardId: string): Promise<{
     ok: true;
     card: SpecCard;
 } | {

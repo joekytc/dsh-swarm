@@ -54,7 +54,7 @@ describe('full chain e2e (R20 semantics)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'e2e2-'));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
-      const { chainId, tasks, wiki } = await runFullChain(svc, { planMsg: '/plan: x / p / a', openspecMsg: '/openspec: go', failWiki: true });
+      const { tasks, wiki } = await runFullChain(svc, { planMsg: '/plan: x / p / a', openspecMsg: '/openspec: go', failWiki: true });
       const state = await svc.snapshot();
       const w2 = tasks.find((t) => t.mode === 'kb');
       expect(state.tasks.get(w2!.id)!.status).toBe('blocked');

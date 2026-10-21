@@ -2,7 +2,6 @@ import { describe, it, expect, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from '../../src/dispatcher/workspace-attach.js';
 
-type Ctx = { get(n: string): unknown };
 function fakeCtx(services: Record<string, unknown>): Context {
   return { get: (n: string) => services[n] } as unknown as Context;
 }

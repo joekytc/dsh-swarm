@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
 import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';

@@ -8,7 +8,7 @@ import { syncKbLinks } from '../../src/wiki/kb-linkage.js';
 import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
-function makeState(chainId: string) {
+function makeState(_chainId: string) {
   const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'kbl-')));
   const svc = new KanbanService(store);
   return { store, svc };

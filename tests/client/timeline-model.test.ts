@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest';
 import type { KanbanEvent } from '../../src/domain/types.js';
 import {
   eventLabelOf, isExceptionEvent, eventSummary, foldTimeline, authorNameOf, timelineStatusOf, timelineEventsFor,
-  type TimelineItem, type TimelineStatus,
+  type TimelineStatus,
 } from '../../client/timeline-model.js';
 
 const base = (over: Partial<KanbanEvent>): KanbanEvent => ({

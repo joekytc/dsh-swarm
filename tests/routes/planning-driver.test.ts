@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { validateSpecCardForApproval, approveIfReady, buildPlanningGuidance } from '../../src/routes/planning-driver.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -71,7 +71,7 @@ describe('planning driver (phase 0)', () => {
     const { svc, dir, chain, c } = await fresh();
     try {
       await svc.addSpecCardAttachment(c.id, { name: 'repo-facts', kind: 'file-prefetch', ref: '/ws/w1pre' }, 'v');
-      const r1 = await approveIfReady('/openspec: 确认执行', svc, DEFAULT_PREFIX_ROUTES, chain.id, c.id);
+      const r1 = await approveIfReady('/openspec: 确认执行', svc, DEFAULT_PREFIX_ROUTES, c.id);
       expect(r1.ok).toBe(true);
       const state = await svc.snapshot();
       expect(state.specCards.get(c.id)!.status).toBe('approved');
@@ -80,9 +80,9 @@ describe('planning driver (phase 0)', () => {
   });
 
   it('returns missing list with guidance when not ready', async () => {
-    const { svc, dir, chain, c } = await fresh();
+    const { svc, dir, c } = await fresh();
     try {
-      const r = await approveIfReady('/openspec: go', svc, DEFAULT_PREFIX_ROUTES, chain.id, c.id);
+      const r = await approveIfReady('/openspec: go', svc, DEFAULT_PREFIX_ROUTES, c.id);
       expect(r.ok).toBe(false);
       if (!r.ok) {
         expect(r.missing).toContain('attachments:file-prefetch');

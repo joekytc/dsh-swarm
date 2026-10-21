@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isSafeBranchName } from '../domain/gate-policy.js';
-import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
+import type { BoardState, Task } from '../domain/types.js';
 import { resolveTargetRepoDir } from './target-repo.js';
 
 /** 合入输入：repoDir=目标仓库；branch=分支名；worktreeDir=可选的 D feature worktree。 */

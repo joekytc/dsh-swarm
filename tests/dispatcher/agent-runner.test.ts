@@ -87,7 +87,7 @@ function turnEndFake(turns: Array<{ type: string; time?: number; data: Record<st
   };
 }
 
-async function setupTask(completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string) {
+async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-'));
   const svc = new KanbanService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
@@ -1795,7 +1795,7 @@ it('DT resume contract repeats every required completion evidence key', async ()
 
 
 it('P resume repeats the v1 checklist output requirement without replaying the plan', async () => {
-  const { svc, dir, t } = await setupChecklistChain('d', 'execute');
+  const { svc, dir } = await setupChecklistChain('d', 'execute');
   try {
     const state = await svc.snapshot();
     const p = [...state.tasks.values()].find(x => x.assignee === 'p')!;

@@ -77,21 +77,19 @@ describe('board store', () => {
   });
 
   it('stops and does not accept late events', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify(baseline(0)), { status: 200 }));
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     store.stop();
     expect(store.getSnapshot().lastSeq).toBe(0);
   });
 
   it('applies optimistic status and rolls back on failure', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
       if (String(url).startsWith('/kanban/board')) return new Response(JSON.stringify(baselineWithRunningTask()), { status: 200 });
       throw new Error('action failed');
     });
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     await expect(store.postAction({ type: 'block', taskId: 't_1' })).rejects.toThrow('action failed');
     expect(store.getSnapshot().board?.tasks.get('t_1')?.status).toBe('running');
@@ -100,12 +98,11 @@ describe('board store', () => {
   });
 
   it('keeps the optimistic status when the action succeeds', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
       if (String(url).startsWith('/kanban/board')) return new Response(JSON.stringify(baselineWithRunningTask()), { status: 200 });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     await store.postAction({ type: 'block', taskId: 't_1' });
     expect(store.getSnapshot().board?.tasks.get('t_1')?.status).toBe('blocked');
