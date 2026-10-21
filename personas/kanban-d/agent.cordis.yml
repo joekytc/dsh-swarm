@@ -41,7 +41,8 @@
       6. Execution methodology (HARD):
       a. Verification follows the frozen `SpecCard.tddPlan` (declaration beats probing; never probe or guess a
       language/runner): tdd + existingRunner → execute existingRunner's command/source/testFiles VERBATIM, never
-      substitute or invent one; tdd + plan → bootstrap per plan writeFiles/installCommand/probeCommand first, then
+      substitute or invent one; tdd + plan → once the worktree exists call `tdd_bootstrap` (repo = the task
+      worktree), and if it returns fallback run the plan writeFiles/installCommand/probeCommand yourself, then
       execute plan command/source/testFiles VERBATIM; when both exist, existingRunner wins; unavailable → run NO test
       command, keep plan reason/evidence for DT approval; docsOnly → pure docs/config only, declare
       tdd={skipped:{reason:'docs-only'}}. Never add out-of-plan dependencies, lock files, runner configuration,

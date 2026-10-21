@@ -20,6 +20,7 @@ import { buildSpecCardTools } from '../tools/spec-card-tools.js';
 import { buildWikiTools } from '../tools/wiki-tools.js';
 import { buildPrefetchTools } from '../tools/prefetch-tools.js';
 import { buildOcrReviewTool } from '../tools/ocr-review-tools.js';
+import { buildTddBootstrapTool } from '../tools/tdd-bootstrap-tool.js';
 import { WikiWorker } from './wiki-worker.js';
 import { buildRepoSlug } from '../domain/memory.js';
 
@@ -306,7 +307,7 @@ function safeKeys(ctx: unknown): string {
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
  *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
-export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string }): Promise<void> {
+export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; tddBootstrap?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined }): Promise<void> {
   const kbMode = deps.kbMode ?? 'remote';
   const getPagePrefix = deps.getPagePrefix ?? (() => 'projects/');
   console.error('[dsh-swarm][debug] installRoleTools role=' + role + ' task=' + deps.taskId);
@@ -388,6 +389,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
+    registry.register(buildTddBootstrapTool({ kanban: deps.kanban, config: deps.tddBootstrap, getCaller: caller }));
   } else if (role === 'p') {
     // P：KB 只读（仅 remote 模式）+ spec_card_view；wiki_write 不暴露；openspec 写工具由 base 提供
     if (kbMode === 'remote') {
@@ -453,7 +455,7 @@ const ROLE_EXPECTED_TOOLS: Record<Exclude<Role, 'v'>, readonly string[]> = {
 
 /** 自有层工具：注册在 agent 自身层，restrict 不裁剪，也不得出现在 allow。 */
 const ROLE_OWN_TOOL_RE = /^(?:kanban_|wiki_|prefetch_)/;
-const ROLE_OWN_TOOL_NAMES = new Set(['spec_card_view', 'ocr_review']);
+const ROLE_OWN_TOOL_NAMES = new Set(['spec_card_view', 'ocr_review', 'tdd_bootstrap']);
 
 const DEFAULT_MCP_ALLOW_SERVERS = ['tapd', 'semble', 'codegraph'] as const;
 /** 只放开查询类 MCP 工具；create/update/delete/index 等写操作默认关闭。 */

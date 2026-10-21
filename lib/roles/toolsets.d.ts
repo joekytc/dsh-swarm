@@ -49,6 +49,10 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     taskId?: string;
     kbMode?: 'remote' | 'local';
     getPagePrefix?: () => string;
+    tddBootstrap?: () => {
+        enabled?: boolean;
+        verifiedStacks?: string[];
+    } | undefined;
 }): Promise<void>;
 /** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
  *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */

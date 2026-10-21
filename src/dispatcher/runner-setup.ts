@@ -75,7 +75,14 @@ export function createTaskSetup(
         console.error('[dsh-swarm][debug] preset mounted ' + presetId + ' role=' + task.assignee + ' task=' + taskId);
       }
     }
-    await installRoleTools(agentCtx, task.assignee, { kanban: deps.kanban, wiki: deps.wiki, taskId: task.id, kbMode: deps.configProvider.mode, getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/' });
+    await installRoleTools(agentCtx, task.assignee, {
+      kanban: deps.kanban,
+      wiki: deps.wiki,
+      taskId: task.id,
+      kbMode: deps.configProvider.mode,
+      getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
+      tddBootstrap: () => deps.configProvider.getEffective().tddBootstrap,
+    });
     // P0-1：preset 与自有工具就位后、首轮请求前裁剪继承工具面（自有层不受 restrict 影响）。
     const restriction = applyRoleToolRestriction(agentCtx, task.assignee, { warn: (message) => console.warn('[dsh-swarm] ' + message) });
     console.error('[dsh-swarm][debug] role tool restriction role=' + task.assignee + ' mode=' + restriction.mode + ' names=' + restriction.names.length);

@@ -12,7 +12,7 @@
 6. 执行方法论（硬性）：
    a. 验证以规格卡人工批准并冻结的 `SpecCard.tddPlan` 为准（声明优先于探测，禁止自行猜测语言/runner）：
       tdd + existingRunner → 逐字执行 existingRunner 的 command/source/testFiles，不得替换或另造命令；
-      tdd + plan → 先按计划的 writeFiles/installCommand/probeCommand 完成 bootstrap，再逐字执行 plan 的 command/source/testFiles；
+      tdd + plan → worktree 就绪后先调 `tdd_bootstrap`（repo=当前 worktree）；返回 fallback 时按计划的 writeFiles/installCommand/probeCommand 手动执行，再逐字执行 plan 的 command/source/testFiles；
       existingRunner 与 plan 并存时以 existingRunner 为准；
       unavailable → 不执行任何测试命令，按计划的 reason/evidence 留证交 DT 审批；
       docsOnly → 仅限纯文档/配置变更，complete 时声明 tdd={skipped:{reason:'docs-only'}}。
