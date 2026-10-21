@@ -4,6 +4,7 @@ import { buildSpawnPrefetch, buildSpawnPrdCollect, planningBySession, registerMa
 import { buildPrefetchGuard, registerPrefetchParent, unregisterPrefetchParent } from '../../src/roles/toolsets.js';
 import { PREFETCH_MANIFEST_SCHEMA } from '../../src/domain/prefetch-manifest.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
+import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
@@ -16,6 +17,14 @@ function fakeCtx(services: Record<string, unknown>): Context {
 }
 
 const MANIFEST = { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] };
+/** 澄清阶段冻结的能力快照（/openspec 只读它，不再探测）。 */
+const CAPABILITIES: CapabilitySnapshot = {
+  openspec: { layout: true, validator: 'local', state: 'available' },
+  skills: { installed: ['llm-wiki-skill'], state: 'available' },
+  presets: { registered: ['kanban-v'], state: 'available' },
+  mcp: { tapd: true, semble: false, codegraph: false },
+  ocr: { available: false, mode: 'degraded', state: 'degraded' },
+};
 type ChildResult = { stopReason: string; output?: Array<{ type: string; text?: string }>; structured?: unknown; diagnostic?: string; error?: string };
 
 /** Public activation consumer and actual legacy consumer fixtures remain distinct. */
@@ -472,7 +481,8 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
     manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
     clarifications: [], doubts: [],
     sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-    verification: { version: 1 as const, mode: 'manual' as const, reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
+    tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
+    capabilities: CAPABILITIES,
   };
   function wmCtx(svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>): Context {
     return {
@@ -533,6 +543,70 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
   });
 });
 
+describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
+  const capCtx = (svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>): Context => ({
+    get(key: string) {
+      if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
+      if (key === 'kanban') return { service: svc };
+      if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+      return undefined;
+    },
+  } as unknown as Context);
+
+  const checklist = (over: Record<string, unknown> = {}) => ({
+    requirementName: '优化登录',
+    spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+    manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
+    clarifications: [], doubts: [],
+    sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+    tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
+    ...over,
+  });
+
+  it('清单缺 capabilities → 拒绝建链（clarification-incomplete），指回澄清重存', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-cap0-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      registerMainSessionTools(capCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      planningBySession.set('session_main', {
+        workspaceDir: '/ws/repo', sessionId: 'session_main',
+        checklist: checklist() as never, checklistRef: 'projects/ws/checklists/session_main.md',
+        checklistSource: 'kb', requirementName: '优化登录',
+      });
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } }) as { approved?: boolean; reason?: string; guidance?: string };
+      expect(res.approved).toBe(false);
+      expect(res.reason).toBe('clarification-incomplete: capabilities');
+      expect(res.guidance).toContain('/plan:');
+      expect((await svc.snapshot()).chains.size).toBe(0);
+    } finally { planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('冻结快照随建链落库到 Chain.capabilities', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-cap1-'));
+    const saved = { ...OPENSPEC_FIRST_CARD };
+    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      registerMainSessionTools(capCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      planningBySession.set('session_main', {
+        workspaceDir: '/ws/repo', sessionId: 'session_main',
+        checklist: checklist({ capabilities: CAPABILITIES }) as never, checklistRef: 'projects/ws/checklists/session_main.md',
+        checklistSource: 'kb', requirementName: '优化登录',
+      });
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } }) as { approved?: boolean; chainId?: string };
+      expect(res.approved).toBe(true);
+      expect((await svc.snapshot()).chains.get(res.chainId!)!.capabilities).toEqual(CAPABILITIES);
+    } finally {
+      Object.assign(OPENSPEC_FIRST_CARD, saved);
+      planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
   function checklistWith(localPath: string) {
     return {
@@ -541,7 +615,8 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
       manifest: { repo: { localPath, dirtyFiles: [] }, files: [] },
       clarifications: [], doubts: [],
       sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-      verification: { version: 1 as const, mode: 'manual' as const, reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
+      tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
+      capabilities: CAPABILITIES,
     };
   }
   function recoveryCtx(
@@ -1096,7 +1171,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         manifest: { repo: { localPath: '/ws', dirtyFiles: [] }, files: [] },
         clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-        verification: { version: 1, mode: 'manual', reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
+        tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
       } }, EXEC);
       // 3) intent:'openspec' + raw words message（无前缀）→ 合成 '/openspec: …' 必须进 handleOpenspecRoute
       //（防线D：无 V 建卡 → 注入短超时快速 pending，不挂测试）

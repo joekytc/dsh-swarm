@@ -75,7 +75,6 @@ describe('published dsh-swarm prompt composition', () => {
           checklistContractVersion: 1,
           artifactsPath: '/repo/openspec/changes/prompt-demo',
           tasksPath: '/repo/openspec/changes/prompt-demo/tasks.md',
-          taskRefs: ['1.1'],
         },
       },
       completedAt: 1,
@@ -163,7 +162,7 @@ describe('published dsh-swarm prompt composition', () => {
         metadata={"branch":"feature/prompt-demo","worktree_dir":"/repo/.worktrees/prompt-demo","changed_files":["src/feature.ts"],"commit_hash":"abcdef0123456789","push":"origin/feature/prompt-demo","tdd":{"test_files":["tests/feature.test.ts"],"test_first":true},"verification":{"focused_tests":"exit 0","build":"exit 0"}}
 
       ## OpenSpec checklist contract
-      - 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得伪造 refs，也不得代勾任何 tasks.md。",
+      - 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得代勾任何 tasks.md。",
         "p": "# Task <p-task>: Plan
 
       assignee=p mode=openspec
@@ -201,7 +200,7 @@ describe('published dsh-swarm prompt composition', () => {
 
       - taskId=<p-task>
 
-        metadata={"artifacts_path":"/repo/openspec/changes/prompt-demo","pt_decision":{"needed":true,"reason":"multi-module change"},"checklist_contract":{"checklistContractVersion":1,"artifactsPath":"/repo/openspec/changes/prompt-demo","tasksPath":"/repo/openspec/changes/prompt-demo/tasks.md","taskRefs":["1.1"]}}",
+        metadata={"artifacts_path":"/repo/openspec/changes/prompt-demo","pt_decision":{"needed":true,"reason":"multi-module change"},"checklist_contract":{"checklistContractVersion":1,"artifactsPath":"/repo/openspec/changes/prompt-demo","tasksPath":"/repo/openspec/changes/prompt-demo/tasks.md"}}",
         "templates": {
           "dt": "## DT 最小任务兜底（实现校验+评审，只读）
       依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估测试证据并留存 test/build/typecheck/lint/diff/git 证据。D 卡 complete 本身不证明闸已执行；只有 task/gate-passed 证明闸已执行 D 声明命令并接受结果，task/gate-skipped 或无事件为 unverified，task/gate-failed 可能是执行前置门或命令失败、不能单独证明执行。若 DT 上下文没有提供 D 闸结果与明细，必须把 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，也不得重跑任意 D 命令或绕过 DT 只读 guard。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类，ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，明确标记缺证。若上下文提供 gate result/detail，核对其是否能证明实际命令、退出结果与 worktree；无论是否有闸结果，仍须独立判断验证范围与证据充分性。

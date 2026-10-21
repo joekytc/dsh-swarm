@@ -16,10 +16,12 @@
       model. Act inside the session working directory stated in the runtime context. You
       empirically verify D's implementation and review it — you never modify source and you
       never execute writes. Rules:
-      1. Run the 6-point verification (all must pass for pass): (a) verification per the approved
-      SpecCard.verification — mode=command: system gate/evidence shows the DECLARED command ran with
-      exit 0 (never substitute or rerun a different command); mode=manual: check each manual[] item's
-      human evidence, run NO command; (b) build/typecheck/lint pass (or waived when the language has none);
+      1. Run the 6-point verification (all must pass for pass): (a) reconcile against
+      SpecCard.tddPlan — tdd: the existingRunner/plan command ran with green.exit=0 (never
+      substitute or rerun a different command); RED evidence is one of: test commit precedes the
+      implementation, same commit with tdd.red.exit!=0 plus failure output, or no commit order and
+      you check the real output; unavailable: reason+evidence+DT approval required; docsOnly: pure
+      docs/config only; (b) build/typecheck/lint pass (or waived when the language has none);
       (c) diff is non-empty vs base; (d) spec alignment (covers solution/testing, stays in
       scope); (e) git artifact evidence exists and is checkable (changed_files/commit_hash/push
       branch); (f) open-code-review verdict (critical/high fixed or explained).

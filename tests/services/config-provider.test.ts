@@ -17,6 +17,7 @@ function base(): KanbanConfig {
     imDelivery: { enabled: false, botId: '', targetId: '', dmTargetId: '', fallbackBotId: '' },
     reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } },
     wikiWritePresets: ['swarm', 'kanban-w', 'ptc'],
+    tddBootstrap: { enabled: true, verifiedStacks: ['vite-vue', 'vite-react'] },
   };
 }
 

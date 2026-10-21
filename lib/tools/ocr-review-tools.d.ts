@@ -3,6 +3,26 @@ import { type GetToolCaller } from './tool-caller.js';
  * 依赖全注入可换 fake（tests），缺省用 ocr-cli 真实现。 */
 import { type ToolDefinition as ToolDef } from '@deepseek-ai/dsh-tools';
 import { managedProviderReady, probeOcr, runOcr } from '../services/ocr-cli.js';
+/** 可注入时钟：并发锁 TTL 与看门狗测试不真实等待。 */
+export interface OcrToolClock {
+    now(): number;
+    setInterval(fn: () => void, ms: number): unknown;
+    clearInterval(handle: unknown): void;
+}
+interface OcrLockEntry {
+    startedAt: number;
+    token: number;
+}
+export interface OcrProgressEvent {
+    type: 'tool/progress';
+    tool: 'ocr_review';
+    sub: string;
+    repo: string;
+    elapsedMs: number;
+    filesRead: number;
+    requests: number;
+    bytes: number;
+}
 /** 构造 ocr_review 工具定义（defineTool 返回形态，与 kanban-tools 一致）。
  *  deps.cwd = 会话工作目录兜底注入（测试/特殊宿主）；生产不注入——目标仓库只来自
  *  repo 参数或 exec.agent.session.header.cwd，绝不隐式用插件进程 cwd（非仓库）。 */
@@ -12,4 +32,13 @@ export declare function buildOcrReviewTool(deps: {
     managedReadyFn?: typeof managedProviderReady;
     cwd?: () => string;
     getCaller?: GetToolCaller;
+    clock?: OcrToolClock;
+    locks?: Map<string, OcrLockEntry>;
+    lockTtlMs?: number;
+    watchdogMs?: number;
+    emitProgress?: (event: OcrProgressEvent) => void;
+    commentTask?: (taskId: string, body: string) => Promise<void>;
+    /** 能力快照的任务期 ocr.mode；undefined = 旧链，按 managed 处理。 */
+    ocrMode?: (taskId?: string) => 'managed' | 'degraded' | undefined | Promise<'managed' | 'degraded' | undefined>;
 }): ToolDef;
+export {};

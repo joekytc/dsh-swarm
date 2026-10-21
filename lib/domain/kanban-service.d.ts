@@ -1,6 +1,8 @@
 import type { EventStore } from './event-store.js';
 import { type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
+import type { CapabilitySnapshot } from './capability.js';
+import { type TddPlanV1 } from './tdd-plan.js';
 export type KanbanListener = (event: KanbanEvent) => void;
 /** 首句：trim 后按首个换行或「。？！ 」截断；超长兜底 40 字（需求标题规范化）。 */
 export declare function firstSentence(text: string): string;
@@ -78,8 +80,14 @@ export declare class KanbanService {
         ownerSessionId: string;
         workspaceDir?: string | null;
         checklistContractVersion?: 1;
+        capabilities?: CapabilitySnapshot | null;
     }, actor: Actor): Promise<Chain>;
-    createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null): Promise<SpecCard>;
+    createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null, tddPlan?: TddPlanV1 | null, baseline?: {
+        ref: string;
+        sha: string;
+    } | null): Promise<SpecCard>;
+    /** 计划入卡前硬校验：非法计划拒绝建卡（旧链缺省 → null）。 */
+    private normalizeTddPlan;
     /** 链规格卡的 targetBranch；无链/无卡/未声明 → null。直读内存 state。 */
     specCardBranchOf(chainId: string): string | null;
     editSpecCard(cardId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard>;
@@ -90,6 +98,8 @@ export declare class KanbanService {
     /** IM 投递失败留痕（仅 system 机械记账）：非状态转换注记事件，仅落盘供取证/GUI 观察。
      *  投递是旁路通知，失败绝不 block 链（评审决议）；留痕满足「禁止静默 skip」红线。 */
     noteImDeliveryFailed(chainId: string, detail: string, actor: Actor): Promise<KanbanEvent>;
+    /** 链缺能力快照留痕（仅 system 机械记账）：旧链/手工建链无 preflight，按 local 继续。 */
+    noteCapabilityMissing(chainId: string): Promise<KanbanEvent>;
     createTask(input: {
         chainId: string;
         title: string;

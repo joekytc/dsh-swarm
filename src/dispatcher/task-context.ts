@@ -9,35 +9,51 @@ import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
 import { requiredDeliveryKeys } from '../domain/delivery-contract.js';
 import { semanticParentDeps } from '../domain/task-parents.js';
 import { slimParentMetadata } from './context-dedup.js';
-import { formatVerificationCompact, formatVerificationFull, formatVerificationSummary, type VerificationDeclarationV1 } from '../domain/verification.js';
+import { formatTddPlanCompact, formatTddPlanFull, formatTddPlanSummary, type TddPlanV1 } from '../domain/tdd-plan.js';
 
-/** 链规格卡上人工批准的验证声明；无卡/旧链 → null（不投影）。 */
-function verificationOf(state: BoardState, task: Task): VerificationDeclarationV1 | null {
+/** 链规格卡上冻结的 TDD 计划；无卡/旧链 → null（不投影）。 */
+function tddPlanOf(state: BoardState, task: Task): TddPlanV1 | null {
   const chain = state.chains.get(task.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  return card?.verification ?? null;
+  return card?.tddPlan ?? null;
 }
 
-/** 声明投影按角色分档：D 紧凑逐字执行 / P·PT·DT 完整 / W3 仅摘要；旧链空投影。 */
-function verificationSection(state: BoardState, task: Task): string | null {
-  const declaration = verificationOf(state, task);
-  if (!declaration) return null;
-  if (task.assignee === 'w') {
-    return task.mode === 'kb' && checklistStageOf(task, state) === 'w3' ? formatVerificationSummary(declaration) : null;
+/** D 交接里的 tdd 运行证据（red/green）；W3 摘要据此补 RED/GREEN，缺失则只给 runner。 */
+function tddRuntimeOf(state: BoardState, task: Task): Record<string, unknown> | undefined {
+  const isD = (candidate: Task | undefined): candidate is Task =>
+    Boolean(candidate && candidate.chainId === task.chainId && candidate.assignee === 'd' && candidate.mode === 'execute');
+  const parents = task.parents.map(id => state.tasks.get(id)).filter(isD);
+  const candidates = parents.length
+    ? parents
+    : [...state.tasks.values()].filter(candidate => isD(candidate)).reverse();
+  for (const candidate of candidates) {
+    const tdd = state.handoffs.get(candidate.id)?.metadata['tdd'];
+    if (typeof tdd === 'object' && tdd !== null) return tdd as Record<string, unknown>;
   }
-  if (task.assignee === 'd' && task.mode === 'execute') return formatVerificationCompact(declaration);
-  const full = formatVerificationFull(declaration);
+  return undefined;
+}
+
+/** 计划投影按角色分档：D 紧凑逐字执行 / P·PT·DT 完整 / W3 仅摘要；旧链空投影。 */
+function tddPlanSection(state: BoardState, task: Task): string | null {
+  const plan = tddPlanOf(state, task);
+  if (!plan) return null;
+  if (task.assignee === 'w') {
+    return task.mode === 'kb' && checklistStageOf(task, state) === 'w3'
+      ? formatTddPlanSummary(plan, tddRuntimeOf(state, task)) : null;
+  }
+  if (task.assignee === 'd' && task.mode === 'execute') return formatTddPlanCompact(plan);
+  const full = formatTddPlanFull(plan);
   if (task.assignee === 'dt') return `${full}\n- capabilities.ocr.mode=${task.capabilities?.ocr?.mode ?? 'managed'}`;
   return full;
 }
 
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
- *  handoff 的 metadata.checklist_contract。首轮 D/DT/W3 保留完整 refs；D 返工只引用卡体里的 issue refs，
- *  通过 tasksPath 按需展开其余清单。legacy 链只注入兼容提示，不伪造 refs。 */
+ *  handoff 的 metadata.checklist_contract。任务清单按 tasksPath 读取，不投影 ref 列表。
+ *  legacy 链只注入兼容提示，不伪造清单。 */
 function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3', linkedRework = false): string {
   const chain = state.chains.get(chainId);
   if (!chain || chain.checklistContractVersion !== 1) {
-    return '## OpenSpec checklist contract\n- 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得伪造 refs，也不得代勾任何 tasks.md。';
+    return '## OpenSpec checklist contract\n- 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得代勾任何 tasks.md。';
   }
   const resolved = resolveChainChecklistContract(state, chainId);
   if (resolved.kind === 'invalid') {
@@ -48,42 +64,25 @@ function checklistContractSection(state: BoardState, chainId: string, stage: 'd'
   }
   const c = resolved.contract;
   const duty = stage === 'd' && linkedRework
-    ? '- 返工纪律：已勾选项保持 [x]，禁止重置或伪造 checkbox 翻转；按关联评审 issues 的 refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；后续 DT 对同组 refs 给 resolved=true。'
+    ? '- 返工纪律：只按本轮未解决 issue refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；已勾选项保持 [x]，禁止重置或伪造翻转。'
     : stage === 'd'
-    ? '- 纪律：开工先把 change 目录（artifactsPath）整体复制到 feature worktree 同相对路径；逐项实施，该项验证通过后才把对应 checkbox 由 [ ] 勾为 [x]，并与该项实施同一提交落库；禁止改任务语义文本与 dsh-task marker；禁止完成前一次性全勾选。'
+    ? '- 纪律：开工先把 change 目录（artifactsPath）整体复制到 feature worktree 同相对路径；逐项实施并在验证通过后勾选，禁止改任务文本与 dsh-task marker。'
     : stage === 'dt'
       ? '- 纪律：只读核对 worktree 中 tasks.md 勾选态，逐项核对任务/实现/测试一致性；返工复审必须对关联 issue refs 给 resolved=true 才能 pass；只读不得代勾。'
-      : '- 纪律：读取 worktree 中 tasks.md 真实勾选态，report.tasks 按 ref/text/done 逐条如实映射（顺序与 tasks.md 一致）；只读不得代勾。';
+      : '- 纪律：读取 worktree 中 tasks.md 真实勾选态；只读不得代勾。';
   return [
     '## OpenSpec checklist contract',
     `- artifactsPath: ${c.artifactsPath}`,
     `- tasksPath: ${c.tasksPath}（P 主工作目录源路径；执行副本 = feature worktree 同相对路径）`,
-    stage === 'd' && linkedRework
-      ? `- taskRefs(${c.taskRefs.length}): 本轮只处理任务体「本轮修复清单」中的未解决 issue refs；其他 refs 保持原状态，完整清单按需从 tasksPath 读取。`
-      : `- taskRefs(${c.taskRefs.length}): ${c.taskRefs.join(', ')}`,
     duty,
   ].join('\n');
 }
 
-/** D 首卡「子代理驱动」要求：v1 链任务项 ≥3 时给出真实合同项数与阈值；legacy/invalid 链只给无阈值的兼容文案；
- *  v1 链任务项 <3 视为单包工作量、不注入。返工卡不走本段（由调用方限定首卡）。 */
-function subagentDrivenSection(state: BoardState, task: Task): string | null {
-  const resolved = resolveChainChecklistContract(state, task.chainId);
-  if (resolved.kind !== 'v1') {
-    return [
-      '- 子代理驱动：开工先做任务包判定：独立可交付、边界清晰的实现单元为 1 包。包数 ≥2，或无法判定为 1 包 → 必须用 subagent/subagent_fork 驱动，一包一子代理，串行执行（一包实现+自检通过再起下一包）；子代理提交必须落在你的 feature 分支。仅单一实现包（单文件/单模块且无独立可交付边界）可亲自实现，并在 complete 摘要写明理由。',
-      '- 委派深度上限 1 层：子代理不得再派子代理（禁止孙子代理）。',
-      '- 纯文档/配置变更（tdd.skipped 类）可自行判定豁免本要求，须在 complete 摘要说明。',
-    ].join('\n');
-  }
-  const count = resolved.contract.taskRefs.length;
-  if (count < 3) return null;
+/** D 首卡「子代理驱动」要求；任务项数不再由合同投影，统一按任务包判定。返工卡不走本段。 */
+function subagentDrivenSection(): string {
   return [
-    `- 子代理驱动：本链 tasks 合同 ${count} 项（N≥3）。开工先做任务包判定：独立可交付、边界清晰的实现单元为 1 包。`,
-    '  包数 ≥2，或无法判定为 1 包 → 必须用 subagent/subagent_fork 驱动，一包一子代理，串行执行（一包实现+自检通过再起下一包）；',
-    '  子代理继承你的权限与沙箱，提交必须落在你的 feature 分支。仅单一实现包（单文件/单模块且无独立可交付边界）可亲自实现，',
-    '  并在 complete 摘要写明包数判定与理由。',
-    '- 委派深度上限 1 层：子代理不得再派子代理（禁止孙子代理）；需要再拆时由你自己继续处置，不得往下透传委派。',
+    '- 子代理驱动：开工先做任务包判定：独立可交付、边界清晰的实现单元为 1 包。包数 ≥2，或无法判定为 1 包 → 必须用 subagent/subagent_fork 驱动，一包一子代理，串行执行（一包实现+自检通过再起下一包）；子代理提交必须落在你的 feature 分支。仅单一实现包（单文件/单模块且无独立可交付边界）可亲自实现，并在 complete 摘要写明理由。',
+    '- 委派深度上限 1 层：子代理不得再派子代理（禁止孙子代理）。',
     '- 纯文档/配置变更（tdd.skipped 类）可自行判定豁免本要求，须在 complete 摘要说明。',
   ].join('\n');
 }
@@ -223,55 +222,33 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
   const lastClaim = state.events.filter(e => e.taskId === task.id && e.kind === 'task/claimed').at(-1)?.seq ?? 0;
   const decisions = state.events.filter(e => e.taskId === task.id && e.seq > lastClaim
     && (e.kind === 'task/unblocked' || (e.kind === 'task/commented' && (e.author === 'human' || e.author === 'system'))));
-  const source = task.reworkOfTaskId ? state.tasks.get(task.reworkOfTaskId) : undefined;
-  const dependencies = semanticParentDeps(state.tasks.values(), task.chainId, task.assignee, task.mode);
-  const semanticParents = [...state.tasks.values()].filter(candidate => candidate.chainId === task.chainId
-    && dependencies.some(dep => dep.assignee === candidate.assignee && dep.mode === candidate.mode));
-  const progress = [...new Set([...task.parents, ...semanticParents.map(parent => parent.id), ...(source ? [source.id] : [])])]
-    .filter(id => ['done', 'archived'].includes(state.tasks.get(id)?.status ?? ''))
-    .map(id => {
-      const handoff = state.handoffs.get(id);
-      if (task.assignee === 'd' && task.reworkReviewTaskId) {
-        if (id === source?.id) return `${id} status=${state.tasks.get(id)!.status}: source summary and implementation facts are in the repair card.`;
-        const refs = ['page_path', 'kb_url', 'artifacts_path', 'branch', 'worktree_dir']
-          .filter(key => typeof handoff?.metadata[key] === 'string')
-          .map(key => `${key}=${handoff!.metadata[key]}`);
-        return `${id} status=${state.tasks.get(id)!.status}: ${refs.join('; ') || 'full handoff available via kanban_show on demand'}`;
-      }
-      const facts = ['commit_hash', 'changed_files', 'branch', 'worktree_dir', 'artifacts_path']
-        .filter(key => handoff?.metadata[key] !== undefined)
-        .map(key => `${key}=${JSON.stringify(handoff!.metadata[key])}`);
-      return `${id} status=${state.tasks.get(id)!.status}: ${handoff?.summary ?? '(no handoff)'}\n${facts.join('\n')}`;
-    });
   const parts = [
     `# Task ${task.id}: ${task.title}`, '## Resume delta',
     `## Prior attempts: ${task.attempts} (resume session)`,
     '## Decisions',
     ...decisions.map(e => `${e.author}: ${e.kind === 'task/commented' ? String(e.payload['body'] ?? '').slice(0, 200) : String(e.payload['reason'] ?? '')}`),
-    '## Progress', ...progress,
     '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(task)}`,
   ];
   if (task.assignee === 'dt') {
     parts.push(reviewEngineSection(configProvider, task, state));
     parts.push(dGateEventSummary(task, state));
   }
-  const verification = verificationSection(state, task);
-  if (verification) parts.push(verification);
+  const tddPlan = tddPlanSection(state, task);
+  if (tddPlan) parts.push(tddPlan);
   const lastFailure = state.events.filter(e => e.taskId === task.id && (e.kind === 'task/failed' || e.kind === 'task/blocked')).at(-1);
   if (lastFailure) parts.push('last failure: ' + String(lastFailure.payload['reason'] ?? ''));
   const stage = checklistStageOf(task, state);
   if (stage) {
     const resolved = resolveChainChecklistContract(state, task.chainId);
-    let copy = resolved.kind === 'v1'
+    const copy = resolved.kind === 'v1'
       ? ['## OpenSpec checklist contract', `artifactsPath=${resolved.contract.artifactsPath}`, `tasksPath=${resolved.contract.tasksPath}`,
-        task.reworkReviewTaskId
-          ? `taskRefs(${resolved.contract.taskRefs.length})=current issue refs in the original repair card; other refs stay unchanged.`
-          : `taskRefs=${resolved.contract.taskRefs.join(',')}`,
         `complete metadata: ${completeKeys(task)}`,
-        stage === 'd' ? task.reworkReviewTaskId ? '返工保留已勾 [x]，禁止伪造翻转；本轮 issue refs 关联新的修复 commit_hash，DT 对同 refs 给 resolved=true。' : '逐项验证后勾选并同提交；保留任务文本与 marker；复制 change 到 feature worktree。' : '只读核对，不得代勾；W3 report.tasks 按 ref/text/done 原序如实映射。'].join('\n')
+        stage === 'd'
+          ? task.reworkReviewTaskId
+            ? '返工按本轮未解决 issue refs 定点修复并绑定新 commit_hash；已勾选项保持 [x]，禁止伪造翻转。'
+            : '逐项验证后勾选；保留任务文本与 marker；复制 change 到 feature worktree。'
+          : '只读核对 tasks.md 勾选态，不得代勾。'].join('\n')
       : checklistContractSection(state, task.chainId, stage);
-    const bytes = Buffer.byteLength(copy, 'utf8');
-    if (bytes > 1000) copy += `\n[contract-copy-overflow] bytes=${bytes} limit=1000; all refs preserved`;
     parts.push(copy);
   }
   return parts.join('\n\n');
@@ -306,14 +283,14 @@ export function buildContext(
     if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会以规范路径执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified，task/gate-failed 可能是执行前置门或命令失败。仓库身份核验不是沙箱，执行策略仍为 danger-full-access，可访问宿主其他文件与进程。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类，ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令、不额外跑 build。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
     else {
       parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 danger-full-access，可访问宿主文件与进程；闸只核验 worktree 与 TARGET_REPO 同属一个 Git 仓库并使用规范路径，这不是沙箱。不要做只读对齐/校验交差。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门或命令失败。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令，不额外跑 build/打包。因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
-      const subagentDriven = subagentDrivenSection(state, task);
+      const subagentDriven = subagentDrivenSection();
       if (subagentDriven) parts.push(subagentDriven);
     }
   }
   if (task.body) parts.push(`## Body
 ${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
-  const verification = verificationSection(state, task);
-  if (verification) parts.push(verification);
+  const tddPlan = tddPlanSection(state, task);
+  if (tddPlan) parts.push(tddPlan);
   if (task.assignee === 'dt') {
     parts.push(reviewEngineSection(configProvider, task, state));
     parts.push(dGateEventSummary(task, state));

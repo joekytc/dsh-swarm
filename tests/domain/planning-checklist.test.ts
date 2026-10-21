@@ -312,34 +312,74 @@ describe('extractChecklistJson（机读无损恢复，2026-09-21 恢复流程矫
   });
 });
 
-describe('verification 声明（P0-6）', () => {
-  const manual = { version: 1 as const, mode: 'manual' as const, reason: '无验证设施', manual: ['人工核对渲染结果'] };
-  const command = { version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test' };
+describe('tddPlan 计划（澄清阶段冻结）', () => {
+  const existing = {
+    version: 1 as const, mode: 'tdd' as const,
+    existingRunner: {
+      runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'],
+      source: 'package.json#devDependencies.vitest', testPattern: ['tests/unit/**/*.spec.ts'],
+      evidence: ['package.json#scripts.test'],
+    },
+  };
+  const unavailable = {
+    version: 1 as const, mode: 'unavailable' as const,
+    unavailable: { reason: '目标仓库无 Node 环境', evidence: ['node --version 失败'] },
+  };
 
-  it('旧清单（无 verification）仍通过', () => {
+  it('旧清单（无 tddPlan）仍通过', () => {
     expect(validatePlanningChecklist(base)).toEqual([]);
   });
-  it('合法 command / manual 声明通过', () => {
-    expect(validatePlanningChecklist({ ...base, verification: command })).toEqual([]);
-    expect(validatePlanningChecklist({ ...base, verification: manual })).toEqual([]);
+  it('合法 tdd / unavailable 计划通过', () => {
+    expect(validatePlanningChecklist({ ...base, tddPlan: existing })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, tddPlan: unavailable })).toEqual([]);
   });
-  it('非法声明 → checklist.verification 报错（含具体原因）', () => {
-    const errs = validatePlanningChecklist({ ...base, verification: { version: 1, mode: 'command', command: 'npm test' } }).join('; ');
-    expect(errs).toContain('checklist.verification');
-    expect(errs).toContain('source');
+  it('非法计划 → checklist.tddPlan 报错（含具体原因）', () => {
+    const errs = validatePlanningChecklist({ ...base, tddPlan: { version: 1, mode: 'tdd' } }).join('; ');
+    expect(errs).toContain('checklist.tddPlan');
+    expect(errs).toContain('existingRunner');
   });
-  it('机读段往返保留 verification；缺省时不出现在机读段', () => {
-    const named = { ...base, requirementName: '验证声明往返' } as PlanningChecklist;
-    const restored = extractChecklistJson(formatChecklistBody({ ...named, verification: manual }));
-    expect(restored?.verification).toEqual(manual);
+  it('机读段往返保留 tddPlan；缺省时不出现在机读段', () => {
+    const named = { ...base, requirementName: '计划往返' } as PlanningChecklist;
+    const restored = extractChecklistJson(formatChecklistBody({ ...named, tddPlan: unavailable }));
+    expect(restored?.tddPlan).toEqual(unavailable);
     const legacy = extractChecklistJson(formatChecklistBody(named));
     expect(legacy).not.toBeNull();
-    expect(legacy?.verification).toBeUndefined();
+    expect(legacy?.tddPlan).toBeUndefined();
   });
-  it('人读段渲染验证声明', () => {
-    const human = formatChecklistBody({ ...base, verification: command } as PlanningChecklist).split('<!-- dsh-swarm:checklist-json')[0];
-    expect(human).toContain('## 验证声明');
-    expect(human).toContain('package.json#scripts.test');
+  it('人读段渲染计划', () => {
+    const human = formatChecklistBody({ ...base, tddPlan: existing } as PlanningChecklist).split('<!-- dsh-swarm:checklist-json')[0];
+    expect(human).toContain('## TddPlan');
+    expect(human).toContain('package.json#devDependencies.vitest');
+  });
+});
+
+describe('capabilities 能力快照（澄清阶段冻结）', () => {
+  const frozen = {
+    openspec: { layout: true, validator: 'local' as const, state: 'available' as const },
+    skills: { installed: ['llm-wiki-skill'], state: 'degraded' as const },
+    presets: { registered: ['kanban-v'], state: 'available' as const },
+    mcp: { tapd: true, semble: false, codegraph: false },
+    ocr: { available: false, mode: 'degraded' as const, state: 'degraded' as const },
+  };
+
+  it('旧清单（无 capabilities）仍通过；合法快照通过', () => {
+    expect(validatePlanningChecklist(base)).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, capabilities: frozen })).toEqual([]);
+  });
+  it('非法快照 → checklist.capabilities 报错', () => {
+    const errs = validatePlanningChecklist({ ...base, capabilities: { openspec: {}, skills: {}, presets: {}, mcp: {}, ocr: {} } }).join('; ');
+    expect(errs).toContain('checklist.capabilities');
+  });
+  it('机读段往返保留 capabilities；缺省时不出现在机读段', () => {
+    const named = { ...base, requirementName: '能力往返' } as PlanningChecklist;
+    expect(extractChecklistJson(formatChecklistBody({ ...named, capabilities: frozen }))?.capabilities).toEqual(frozen);
+    expect(extractChecklistJson(formatChecklistBody(named))?.capabilities).toBeUndefined();
+  });
+  it('人读段渲染 ## 能力快照（降级留痕）', () => {
+    const human = formatChecklistBody({ ...base, capabilities: frozen } as PlanningChecklist).split('<!-- dsh-swarm:checklist-json')[0];
+    expect(human).toContain('## 能力快照');
+    expect(human).toContain('validator=local');
+    expect(human).toContain('semble');
   });
 });
 

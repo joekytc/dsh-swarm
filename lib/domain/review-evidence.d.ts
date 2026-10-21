@@ -9,8 +9,9 @@ import type { Handoff } from './types.js';
  *   ocr/fallback 结论 + issues 处置；test.runner 必须等于 D 卡声明的 tdd.runner（语言无关化，
  *   由调用方经 dRunner 传入；无声明回落 'vitest'，现网兼容）。
  *
+ * @param requireIssueRefs v1 链的 DT 未解决 issue 必须带非空 refs（范围由 tasks.md 生命周期闸核对）。
  * @param dRunner DT 一致性输入通道：D 交卡/返工卡 metadata.tdd.runner（调用方从 DT 卡 parents 解析）；
  *   trim 后非空才作为期望值，否则回落 'vitest'。
  * @returns 缺失清单（空数组 = 证据完整）。
  */
-export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, checklistTaskRefs?: readonly string[], dRunner?: string | null): string[];
+export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, requireIssueRefs?: boolean, dRunner?: string | null): string[];

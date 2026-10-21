@@ -2,7 +2,7 @@
 /** ocr CLI runner（@alibaba-group/open-code-review 命令行）：二进制定位、探活、执行与托管 provider 配置。
  * 踩坑警告：插件进程 PATH 常缺 npm 全局 bin 目录，不能裸依赖 PATH 找 ocr（社区方案踩过）——
  * 故按常见 npm 全局 bin 目录逐个探测并进程内缓存定位结果。 */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -18,7 +18,55 @@ export const INSTALL_GUIDANCE: string = [
   '托管模式下 ocr 的模型 provider 由本插件统一接管配置，无需手工登录。',
 ].join('');
 
-export type OcrCliDeps = { execFileFn?: typeof execFile; env?: NodeJS.ProcessEnv; homedirFn?: () => string };
+/** 可注入计时器，锁/看门狗测试不真实等待。 */
+export interface OcrTimers {
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+  setInterval(fn: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
+}
+
+export type OcrCliDeps = {
+  execFileFn?: typeof execFile;
+  spawnFn?: typeof spawn;
+  killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  timers?: OcrTimers;
+  env?: NodeJS.ProcessEnv;
+  homedirFn?: () => string;
+};
+
+export interface OcrRunResult {
+  stdout: string;
+  stderr: string;
+  error?: string;
+  status?: 'cancelled';
+}
+
+export interface OcrRunProgress {
+  filesRead: number;
+  requests: number;
+  elapsedMs: number;
+  bytes: number;
+}
+
+export interface OcrRunOptions {
+  cwd: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** 每 progressMs 回调一次已读文件数/请求数，供工具层发 tool/progress。 */
+  onProgress?: (progress: OcrRunProgress) => void;
+  progressMs?: number;
+}
+
+const DEFAULT_TIMERS: OcrTimers = {
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+};
+
+const MAX_OUTPUT_CHARS = 64 * 1024 * 1024;
+
 
 const BIN_NAME = 'ocr';
 
@@ -79,32 +127,112 @@ export async function probeOcr(deps: OcrCliDeps = {}): Promise<{ installed: bool
   }
 }
 
+/** 独立进程组执行 ocr：abort 时整组回收（SIGTERM，2s 后 SIGKILL），返回 cancelled 而非抛错。 */
 export async function runOcr(
   args: string[],
-  opts: { cwd: string; timeoutMs?: number },
+  opts: OcrRunOptions,
   deps: OcrCliDeps = {},
-): Promise<{ stdout: string; stderr: string; error?: string }> {
+): Promise<OcrRunResult> {
   const binPath = resolveBin(deps);
   if (!binPath) return { stdout: '', stderr: INSTALL_GUIDANCE, error: 'ocr-not-installed' };
-  const run = promisify(deps.execFileFn ?? execFile);
-  try {
-    const { stdout, stderr } = await run(binPath, args, {
+  if (opts.signal?.aborted) return { stdout: '', stderr: '', status: 'cancelled' };
+  const timers = deps.timers ?? DEFAULT_TIMERS;
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const startedAt = Date.now();
+  return new Promise<OcrRunResult>((resolve) => {
+    const stdoutChunks: string[] = [];
+    const stderrChunks: string[] = [];
+    const files = new Set<string>();
+    let requests = 0;
+    let bytes = 0;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let killTimer: unknown;
+    let progressTimer: unknown;
+    let timeoutTimer: unknown;
+
+    const spawnFn = deps.spawnFn ?? spawn;
+    const child = spawnFn(binPath, args, {
       cwd: opts.cwd,
-      timeout: opts.timeoutMs ?? 600_000,
-      maxBuffer: 64 * 1024 * 1024,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      env: deps.env ?? process.env,
     });
-    return { stdout, stderr };
-  } catch (err) {
-    // 绝不抛出：非零退出/超时/ENOENT 统一转结果对象（promisify 拒因自带 stdout/stderr）
-    const e = err as { message?: string; stdout?: unknown; stderr?: unknown };
-    return {
-      stdout: typeof e.stdout === 'string' ? e.stdout : '',
-      stderr: typeof e.stderr === 'string' ? e.stderr : '',
-      error: e.message ?? String(err),
+
+    const output = (): OcrRunResult => ({ stdout: stdoutChunks.join(''), stderr: stderrChunks.join('') });
+    const finish = (result: OcrRunResult) => {
+      if (settled) return;
+      settled = true;
+      timers.clearTimeout(killTimer);
+      timers.clearTimeout(timeoutTimer);
+      timers.clearInterval(progressTimer);
+      opts.signal?.removeEventListener('abort', onAbort);
+      resolve(result);
     };
-  }
+    const killGroup = (signal: NodeJS.Signals) => {
+      const pid = child.pid;
+      if (!pid) return;
+      try {
+        (deps.killFn ?? process.kill)(-pid, signal);
+      } catch { /* 进程已退出 */ }
+    };
+    const onAbort = () => {
+      killGroup('SIGTERM');
+      if (!child.pid) {
+        finish({ ...output(), status: 'cancelled' });
+        return;
+      }
+      killTimer = timers.setTimeout(() => {
+        killGroup('SIGKILL');
+        finish({ ...output(), status: 'cancelled' });
+      }, 2_000);
+    };
+    const collect = (stream: 'stdout' | 'stderr', text: string) => {
+      bytes += Buffer.byteLength(text);
+      if (stream === 'stdout' && stdoutBytes < MAX_OUTPUT_CHARS) {
+        stdoutChunks.push(text);
+        stdoutBytes += text.length;
+      } else if (stream === 'stderr' && stderrBytes < MAX_OUTPUT_CHARS) {
+        stderrChunks.push(text);
+        stderrBytes += text.length;
+      }
+      for (const m of text.matchAll(/request_no["']?\s*[:=]\s*(\d+)/gi)) requests = Math.max(requests, Number(m[1]));
+      for (const m of text.matchAll(/file_read[^\n]*?([\w@./-]+\.[A-Za-z0-9]+)/g)) files.add(m[1]!);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer | string) => collect('stdout', String(chunk)));
+    child.stderr?.on('data', (chunk: Buffer | string) => collect('stderr', String(chunk)));
+    child.on('error', (err) => finish({ ...output(), error: err.message }));
+    child.on('close', (code, signal) => {
+      if (opts.signal?.aborted) {
+        finish({ ...output(), status: 'cancelled' });
+        return;
+      }
+      if (code === 0) {
+        finish(output());
+        return;
+      }
+      finish({
+        ...output(),
+        error: code === null ? `ocr terminated by ${signal ?? 'signal'}` : `ocr exited with code ${code}`,
+      });
+    });
+    if (opts.onProgress) {
+      const report = opts.onProgress;
+      progressTimer = timers.setInterval(() => {
+        report({ filesRead: files.size, requests, elapsedMs: Date.now() - startedAt, bytes });
+      }, opts.progressMs ?? 30_000);
+    }
+    timeoutTimer = timers.setTimeout(() => {
+      killGroup('SIGKILL');
+      finish({ ...output(), error: `ocr timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
+
 
 /** 托管就绪探测：provider 为 dsh-managed 且模型非空。
  * 踩坑：`ocr config set model <m>` 的落盘位置随当前 provider 类型分流——内置 provider 写顶层

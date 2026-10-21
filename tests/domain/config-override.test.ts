@@ -18,6 +18,7 @@ function base(): KanbanConfig {
     imDelivery: { enabled: false, botId: '', targetId: '', dmTargetId: '', fallbackBotId: '' },
     reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } },
     wikiWritePresets: ['swarm', 'kanban-w', 'ptc'],
+    tddBootstrap: { enabled: true, verifiedStacks: ['vite-vue', 'vite-react'] },
   };
 }
 
@@ -147,6 +148,7 @@ describe('imDelivery config pass-through', () => {
       imDelivery: { enabled: true, botId: 'b', targetId: 't', dmTargetId: '', fallbackBotId: '' },
       reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } },
       wikiWritePresets: ['swarm', 'kanban-w', 'ptc'],
+      tddBootstrap: { enabled: true, verifiedStacks: ['vite-vue', 'vite-react'] },
     } as KanbanConfig;
     const merged = mergeConfig(baseline, {});
     expect(merged.imDelivery).toEqual({ enabled: true, botId: 'b', targetId: 't', dmTargetId: '', fallbackBotId: '' });

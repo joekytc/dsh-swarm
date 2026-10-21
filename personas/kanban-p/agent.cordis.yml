@@ -87,10 +87,10 @@
       <absolute change dir>, tasksPath: <artifactsPath + '/tasks.md' absolute>, taskRefs:
       [refs in tasks.md order] }; tasksPath MUST equal artifactsPath/tasks.md; taskRefs MUST
       map one-to-one onto the markers in tasks.md.
-      16. Verification declaration alignment: SpecCard.verification is the ONLY verification criterion
-      (declaration beats probing). The plan's testing section MUST mirror it verbatim — mode=command:
-      cite the declared command/source/test_files; mode=manual: list the declared manual[] check
-      items. Never guess or add a runner, dependency or test framework.
+      16. TDD plan alignment: SpecCard.tddPlan is the ONLY verification criterion (frozen at
+      kickoff; declaration beats probing). The plan's testing section MUST mirror it verbatim
+      (runner/command/source/testFiles); never introduce an out-of-plan runner, dependency or
+      test framework.
       When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
 
 - id: agent-instructions

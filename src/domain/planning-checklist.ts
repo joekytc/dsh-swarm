@@ -3,7 +3,8 @@ import type { SpecCardSections } from './types.js';
 import { collectManifestPaths, validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
 import { isSafeBranchName } from './gate-policy.js';
-import { validateVerificationDeclaration, type VerificationDeclarationV1 } from './verification.js';
+import { formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
+import { formatCapabilitySnapshot, validateCapabilitySnapshot, type CapabilitySnapshot } from './capability.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
 export interface PrdCollectionEntry {
@@ -33,9 +34,12 @@ export interface PlanningChecklist {
   /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
    *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
   targetBranch?: string;
-  /** 验证声明（声明优先于探测）：由需求澄清产生，/openspec 人工批准后进 SpecCard。
+  /** TDD 计划（单一决策窗口冻结）：澄清阶段产出，/openspec 人工批准后进 SpecCard。
    *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
-  verification?: VerificationDeclarationV1;
+  tddPlan?: TddPlanV1;
+  /** 能力快照（单一决策窗口冻结）：澄清阶段探测，/openspec 只读不探测。
+   *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
+  capabilities?: CapabilitySnapshot;
 }
 
 const STR_FIELDS: Array<[string, keyof SpecCardSections]> = [
@@ -267,10 +271,14 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
       errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
     }
   }
-  // verification（可选）：旧清单兼容；存在即按两态 XOR 硬校验
-  if (c['verification'] !== undefined && c['verification'] !== null) {
-    const checked = validateVerificationDeclaration(c['verification']);
-    if (!checked.ok) errors.push(...checked.errors.map((e) => 'checklist.verification: ' + e));
+  // tddPlan（可选）：旧清单兼容；存在即按三态硬校验
+  if (c['tddPlan'] !== undefined && c['tddPlan'] !== null) {
+    const checked = validateTddPlan(c['tddPlan']);
+    if (!checked.ok) errors.push(...checked.errors.map((e) => 'checklist.tddPlan: ' + e));
+  }
+  // capabilities（可选）：旧清单兼容；存在即校验结构（澄清阶段冻结的三态快照）
+  if (c['capabilities'] !== undefined && c['capabilities'] !== null) {
+    errors.push(...validateCapabilitySnapshot(c['capabilities']).map((e) => 'checklist.' + e));
   }
   return errors;
 }
@@ -357,21 +365,18 @@ export function formatChecklistBody(c: PlanningChecklist): string {
     lines.push('| 占位对象 | 占位值 | 替换方式 |', '| --- | --- | --- |');
     for (const p of phs) lines.push(`| ${p.target} | ${p.value} | ${p.replace} |`);
   }
-  // 验证声明（声明优先于探测）：/openspec 人工批准后才进 SpecCard.verification
-  if (c.verification) {
-    lines.push('', '## 验证声明', '');
-    if (c.verification.mode === 'command') {
-      lines.push(`- mode: command`, `- command: \`${c.verification.command ?? ''}\``, `- source: \`${c.verification.source ?? ''}\``);
-      if (c.verification.testFiles?.length) lines.push(`- test_files: ${c.verification.testFiles.join(', ')}`);
-    } else {
-      lines.push(`- mode: manual`, `- reason: ${c.verification.reason ?? ''}`);
-      for (const item of c.verification.manual ?? []) lines.push(`- 人工核对: ${item}`);
-    }
+  // 能力快照：澄清阶段冻结，降级/缺口随清单留痕
+  if (c.capabilities) {
+    lines.push('', formatCapabilitySnapshot(c.capabilities));
+  }
+  // TDD 计划：/openspec 人工批准后才进 SpecCard.tddPlan
+  if (c.tddPlan) {
+    lines.push('', formatTddPlanFull(c.tddPlan));
   }
   // 机读段（2026-09-21 恢复流程矫正）：页正文是人读 markdown（有损），重启恢复若让 LLM 读页重建
   // 再回存 = 有损再创作 + 双重编码风险（销服一体清单 7 轮失败即发生在恢复场景）。页尾内嵌无损
   // JSON 单行段，/openspec: 路由2 直接提取灌内存建链，LLM 零参与；HTML 注释对人读零干扰。
-  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, ...(c.verification ? { verification: c.verification } : {}) });
+  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, ...(c.tddPlan ? { tddPlan: c.tddPlan } : {}), ...(c.capabilities ? { capabilities: c.capabilities } : {}) });
   lines.push('', `<!-- dsh-swarm:checklist-json ${machine} -->`);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }

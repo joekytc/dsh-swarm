@@ -61,6 +61,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'task/gate-passed': 'success', // P1 实测闸
   'task/gate-failed': 'exception',
   'task/gate-skipped': 'exception', // PR1 互证警报：闸本该跑却没跑
+  'task/checklist-validated': 'neutral', // tasks.md 校验来源留痕（local/cli）
   'task/renamed': 'neutral',
   'review/passed': 'success',
   'review/failed': 'exception',
@@ -103,6 +104,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'task/gate-passed': '实测闸通过', // P1 实测闸
   'task/gate-failed': '实测闸失败',
   'task/gate-skipped': '实测闸跳过（声明）',
+  'task/checklist-validated': 'tasks.md 校验通过',
   'task/renamed': '任务改名',
   'review/passed': '评审通过',
   'review/failed': '评审驳回',

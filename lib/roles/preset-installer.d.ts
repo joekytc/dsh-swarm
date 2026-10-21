@@ -2,6 +2,11 @@
 export declare function packagePresetsDir(): string;
 /** $DSH_HOME/.agent-presets（0.1.7-rc.x 宿主用户预设根；DSH_HOME 缺省 ~/.dsh）。 */
 export declare function userPresetsRoot(): string;
+/** 上报已安装 preset id（用户目录与包内目录取并集，只读，不改安装语义）。 */
+export declare function listInstalledPresets(opts?: {
+    dstRoot?: string;
+    pkgDir?: string;
+}): string[];
 /** 单条 preset 组合行（官方 PresetDefinition.plugins 行的结构面：cordis entry list）。 */
 export interface PresetPluginRow {
     readonly id?: string;

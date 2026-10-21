@@ -11,6 +11,7 @@ import type { Handoff, ReviewEvidence } from './types.js';
  *   ocr/fallback 结论 + issues 处置；test.runner 必须等于 D 卡声明的 tdd.runner（语言无关化，
  *   由调用方经 dRunner 传入；无声明回落 'vitest'，现网兼容）。
  *
+ * @param requireIssueRefs v1 链的 DT 未解决 issue 必须带非空 refs（范围由 tasks.md 生命周期闸核对）。
  * @param dRunner DT 一致性输入通道：D 交卡/返工卡 metadata.tdd.runner（调用方从 DT 卡 parents 解析）；
  *   trim 后非空才作为期望值，否则回落 'vitest'。
  * @returns 缺失清单（空数组 = 证据完整）。
@@ -18,7 +19,7 @@ import type { Handoff, ReviewEvidence } from './types.js';
 export function validateReviewEvidence(
   role: 'pt' | 'dt',
   handoff: Handoff | undefined,
-  checklistTaskRefs?: readonly string[],
+  requireIssueRefs = false,
   dRunner?: string | null,
 ): string[] {
   const missing: string[] = [];
@@ -27,7 +28,7 @@ export function validateReviewEvidence(
   if (!ev || typeof ev !== 'object') return ['review_evidence missing'];
   if (ev.verdict !== 'pass' && ev.verdict !== 'fail') missing.push('review_evidence.verdict');
   if (!Array.isArray(ev.issues)) missing.push('review_evidence.issues');
-  if (role === 'dt' && checklistTaskRefs && Array.isArray(ev.issues)) {
+  if (role === 'dt' && requireIssueRefs && Array.isArray(ev.issues)) {
     ev.issues.forEach((rawIssue, index) => {
       if (typeof rawIssue !== 'object' || rawIssue === null || Array.isArray(rawIssue)) {
         missing.push(`review_evidence.issues[${index}] must be an object`);
@@ -39,14 +40,10 @@ export function validateReviewEvidence(
         return;
       }
       if (issue.resolved) return;
+      // 引用范围由 tasks.md 生命周期闸核对，这里只要求非空。
       if (!Array.isArray(issue.refs) || issue.refs.length === 0
         || issue.refs.some((ref) => typeof ref !== 'string' || !ref.trim())) {
-        missing.push(`review_evidence.issues[${index}].refs must be a non-empty array of checklist taskRefs`);
-        return;
-      }
-      const outOfContract = issue.refs.filter((ref): ref is string => typeof ref === 'string' && !checklistTaskRefs.includes(ref));
-      if (outOfContract.length > 0) {
-        missing.push(`review_evidence.issues[${index}].refs outside checklist contract: ${outOfContract.join(', ')}`);
+        missing.push(`review_evidence.issues[${index}].refs must be a non-empty array of checklist refs`);
       }
     });
   }

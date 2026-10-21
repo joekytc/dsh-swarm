@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { BoardState } from '../domain/types.js';
+import type { BoardState, ReviewEvidence } from '../domain/types.js';
 import { handleReviewCompletion } from './review-convergence.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { resolveTaskParents } from '../domain/task-parents.js';
@@ -10,7 +10,7 @@ import { missingParentDelivery } from '../domain/delivery-contract.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { toolArgs, toolName, replayModel, turnEndOf } from './session-events.js';
 import { classifyTurnError, describeConfigError } from './agent-runner.js';
-import { formatVerificationFull } from '../domain/verification.js';
+import { formatTddPlanFull } from '../domain/tdd-plan.js';
 import type { AgentModelOptions } from './model-candidates.js';
 import { getVAgent, sessionEventsOf, type AgentLike } from './v-session.js';
 import {
@@ -34,6 +34,18 @@ function lastTurnErrorOf(agent: AgentLike): { code: string | null; message: stri
     return info.kind === 'error' ? { code: info.code, message: info.message ?? '' } : null;
   }
   return null;
+}
+
+const SEVERITY_RANK: Record<ReviewEvidence['issues'][number]['severity'], number> = { low: 0, medium: 1, high: 2, critical: 3 };
+const EXCLUSIVE_CONSTRAINTS = ['不加轮询', '定时器', '构建受限时用项目既有静态检查'];
+
+/** 非阻塞建议只留 severity >= medium；两条独有约束无论级别保留。 */
+function filterNonBlockingSuggestions(issues: ReviewEvidence['issues']): ReviewEvidence['issues'] {
+  return issues.filter((issue) => {
+    const text = [issue.title, issue.problem, issue.detail, issue.suggestion, issue.fix, issue.basis].filter(Boolean).join(' ');
+    if (EXCLUSIVE_CONSTRAINTS.some((needle) => text.includes(needle))) return true;
+    return SEVERITY_RANK[issue.severity] >= SEVERITY_RANK['medium'];
+  });
 }
 
 export class VOrchestrator {
@@ -304,7 +316,9 @@ export class VOrchestrator {
       const ptReason = orch.phase === 'pt' ? extractPtReason(state, chainId) : '';
 
       // 2026-09-03 P/PT 定位决议：D 卡创建上下文注入 PT pass 留档的非阻塞建议（评审遗留建议随卡传递）。
-      const ptSuggestions = orch.phase === 'd' ? extractPtPassSuggestions(state, chainId) : [];
+      const ptSuggestions = orch.phase === 'd'
+        ? filterNonBlockingSuggestions(extractPtPassSuggestions(state, chainId))
+        : [];
 
       // KB 页路径规则（W2/W3 wiki_write pagePath 确定性下发）——repoSlug 由链 workspaceDir 派生，
       // V 不需计算，直接把路径模板写入建卡 context；链无 workspaceDir 时注入空串（不拦截建卡）。
@@ -319,11 +333,11 @@ export class VOrchestrator {
         // D 阶段额外注入 testing 段（执行指令依赖 solution/testing）；附件 ref 供 V 取真实仓库路径写 TARGET_REPO；
         // target_branch 值随卡下发（D 卡 body 的 TARGET_BRANCH 必须逐字回显，与 TARGET_REPO 同款载体闭环）
         specCard ? `## 规格卡\n${specCard.sections.problem}\n${specCard.sections.solution}${orch.phase === 'd' ? '\n' + specCard.sections.testing : ''}\n附件：${specCard.attachments.map((a) => `${a.kind}:${a.ref}`).join(' | ') || '(无)'}${orch.phase === 'd' && specCard.targetBranch ? `\n目标分支 target_branch：${specCard.targetBranch}（D 卡 body 的 TARGET_BRANCH 必须逐字回显此值，禁止改写/猜测）` : ''}` : '',
-        // 验证声明：V 只转写，不改写；D 卡 body 携带机械键值供 D 逐字执行与闸核对
-        (orch.phase === 'd' && specCard?.verification
+        // TDD 计划：V 只转写，不改写；D 卡 body 携带机械键值供 D 逐字执行与闸核对
+        (orch.phase === 'd' && specCard?.tddPlan
           ? [
-            formatVerificationFull(specCard.verification),
-            'D 卡 body 必须逐字写：VERIFICATION_MODE=<mode>；command 模式再写 VERIFICATION_COMMAND / VERIFICATION_SOURCE / VERIFICATION_TEST_FILES；manual 模式再写 VERIFICATION_REASON / VERIFICATION_MANUAL。禁止改写、补全或猜测验证命令。',
+            formatTddPlanFull(specCard.tddPlan),
+            'D 卡 body 必须逐字写：TDD_MODE=<mode>；docsOnly 再写 TDD_DOCS_ONLY=true；existingRunner 再写 TDD_RUNNER / TDD_COMMAND / TDD_SOURCE / TDD_TEST_PATTERN；plan 模式再写 TDD_RUNNER / TDD_COMMAND / TDD_SOURCE / TDD_TEST_FILES / TDD_BOOTSTRAP；unavailable 再写 TDD_REASON / TDD_EVIDENCE。禁止改写、补全或猜测命令。',
           ].join('\n')
           : ''),
         '## 当前任务\n' + [...state.tasks.values()].filter((t) => t.chainId === chainId)

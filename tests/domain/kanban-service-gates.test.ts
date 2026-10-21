@@ -116,7 +116,7 @@ describe('completeTask concurrency', () => {
     svc.setChecklistLifecycleHook(async () => {
       calls.checklist += 1;
       if (stage === 'checklist' && calls.checklist === 1) { entered.resolve(); await release.promise; }
-      return { ok: true };
+      return { ok: true, validator: 'local' };
     });
     const first = svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId });
     try {
@@ -356,7 +356,7 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
         metadata: {
           artifacts_path: artifactsPath,
           pt_decision: { needed: false },
-          checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath: artifactsPath + '/tasks.md', taskRefs: ['1.1'] },
+          checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath: artifactsPath + '/tasks.md' },
         },
         completedAt: Date.now(),
       }, 'p', { boundTaskId: p.id });
@@ -365,7 +365,7 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
       const order: string[] = [];
       svc.setGateHook(async () => { order.push('gate'); return null; });
       svc.setEvidenceCheckHook(async () => { order.push('evidence'); return { results: [] }; });
-      svc.setChecklistLifecycleHook(async () => { order.push('checklist'); return { ok: true }; });
+      svc.setChecklistLifecycleHook(async () => { order.push('checklist'); return { ok: true, validator: 'local' }; });
       const done = await svc.completeTask(dt.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt.id });
       expect(done.status).toBe('done');
       expect(order).toEqual(['gate', 'evidence', 'checklist']);

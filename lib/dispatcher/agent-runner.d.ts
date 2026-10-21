@@ -4,6 +4,12 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
 import { type AgentModelOptions } from './model-candidates.js';
+/** turn 级错误分类（环境中止 ≠ 角色不收敛）：config（模型/effort/模板变量，重派必撞 → block 等人工修）/
+ *  transient（配额、限流、网络类 → failTask(infra)）/ unknown（计入 attempts 有界重试）。
+ *  三种去向都不写 protocol_violation、不烧 PV 护栏预算——环境错误不是角色协议违规。 */
+export declare function classifyTurnError(code: string | null, message: string): 'config' | 'transient' | 'unknown';
+/** 配置类错误的可执行修法（字段/取值/配置位置），拼进 block reason 供用户直接改配置。 */
+export declare function describeConfigError(code: string | null, message: string): string;
 /** 每任务一次性角色 agent：创建/resume、上下文组装、协议违规检测。 */
 export declare class AgentRunner {
     private readonly ctx;

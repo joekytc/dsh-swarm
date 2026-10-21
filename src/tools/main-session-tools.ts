@@ -49,8 +49,10 @@ export const KANBAN_HANDOFF_RULE = (routes: PrefixRoutes, opts?: { swarm?: boole
 - 确认闸：清单落库后向用户征求确认；仅当用户回复包含明确肯定语义（确认/开干/开跑/开始/go 等）才调 kanban_route{intent:'openspec'} 建链；模糊、岔开话题、只提修改意见 = 未确认，继续澄清。禁止未确认建链。`
     : `- 澄清期：用户给了 PRD/需求文档链接 → 先 planning_prd_collect 逐条采集（blocked 即停，按返回 guidance 转告用户解决后重采，禁猜禁跳）→ planning_prefetch（只读子代理）采集仓库事实 → （绿地：目标目录无 .git → 清单声明 greenfield:true）→ 逐问用户收敛 → 调 planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）→ 提醒用户 ${routes.openspec} 确认。`;
   const nextLine = opts?.swarm
-    ? `- 用户确认后你调 kanban_route{intent:'openspec'}；链路进入 executing，V 自动串行建卡 p→(pt)→w2→d→dt→w3；你不要自己执行。`
-    : `- ${routes.openspec} 后链路进入 executing，V 自动串行建卡 p→(pt)→w2→d→dt→w3；你不要自己执行。`;
+    ? `- 能力确认：planning_checklist_save 会冻结能力快照并返回安装/降级动作——逐项展示给用户，安装必须显式同意（planning_capability_install confirm=true），降级需说明；开干后不再探测/安装/提问。
+- 用户确认后你调 kanban_route{intent:'openspec'}；链路进入 executing，V 自动串行建卡 p→(pt)→w2→d→dt→w3；你不要自己执行。`
+    : `- 能力确认：planning_checklist_save 会冻结能力快照并返回安装/降级动作——逐项展示给用户，安装必须显式同意（planning_capability_install confirm=true），降级需说明；${routes.openspec} 后不再探测/安装/提问。
+- ${routes.openspec} 后链路进入 executing，V 自动串行建卡 p→(pt)→w2→d→dt→w3；你不要自己执行。`;
   return `
 ## 主 agent 铁律（看板工作流 v2）
 - 你是计划者：只做需求澄清（grill-me）与最终收尾汇报；绝不执行任务本身。

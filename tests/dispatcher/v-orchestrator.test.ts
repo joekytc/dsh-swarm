@@ -203,17 +203,23 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('D phase context carries the approved verification declaration for the D card body', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'vorch-verif-'));
+  it('D phase context carries the frozen tdd plan for the D card body', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vorch-tdd-'));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'verif', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
-      const verification = { version: 1 as const, mode: 'manual' as const, reason: '仓库无验证设施', manual: ['人工核对列表页计数'] };
+      const chain = await svc.createChain({ title: 'tdd', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+      const plan = {
+        version: 1 as const, mode: 'tdd' as const,
+        existingRunner: {
+          runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#devDependencies.vitest',
+          testPattern: ['tests/**/*.spec.ts'], evidence: ['package.json#scripts.test'],
+        },
+      };
       const card = await svc.createSpecCard(chain.id, {
         problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o',
-      }, 'human', null, verification);
+      }, 'human', null, plan);
       await svc.approveSpecCard(card.id, 'human');
-      expect((await svc.snapshot()).specCards.get(card.id)!.verification).toEqual(verification);
+      expect((await svc.snapshot()).specCards.get(card.id)!.tddPlan).toEqual(plan);
       const agents = fakeV(svc, chain.id, 'none');
       const orchMap = new Map();
       const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
@@ -223,10 +229,10 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       await completeBy(svc, 'w', 'kb');
       await orch.wakeV(chain.id);            // → d
       expect(fakeV.lastCreated.assignee).toBe('d');
-      expect(fakeV.lastContext).toContain('## Verification declaration（人工批准，逐字执行）');
-      expect(fakeV.lastContext).toContain('mode=manual');
-      expect(fakeV.lastContext).toContain('人工核对列表页计数');
-      expect(fakeV.lastContext).toContain('VERIFICATION_MODE=');
+      expect(fakeV.lastContext).toContain('## TddPlan（人工批准，逐字执行）');
+      expect(fakeV.lastContext).toContain('mode=tdd');
+      expect(fakeV.lastContext).toContain('npx vitest run');
+      expect(fakeV.lastContext).toContain('TDD_MODE=');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -992,7 +998,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       const pt2 = [...(await svc.snapshot()).tasks.values()].find((t) => t.assignee === 'pt' && t.mode === 'review-plan' && t.status !== 'done')!;
       await svc.claimTask(pt2.id, 'system');
       await svc.completeTask(pt2.id, {
-        summary: 'rev', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'pass', issues: [{ severity: 'low', title: '建议补 timeout 用例', detail: '执行时补充边界覆盖', location: 'tasks.md', resolved: false }] } }, completedAt: Date.now(),
+        summary: 'rev', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'pass', issues: [{ severity: 'medium', title: '建议补 timeout 用例', detail: '执行时补充边界覆盖', location: 'tasks.md', resolved: false }] } }, completedAt: Date.now(),
       }, 'pt', { boundTaskId: pt2.id });
       await orch.wakeV(chain.id);            // → w2
       await completeBy(svc, 'w', 'kb');
@@ -1000,6 +1006,46 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       expect(fakeV.lastContext).toContain('评审遗留建议');
       expect(fakeV.lastContext).toContain('建议补 timeout 用例');
       expect(fakeV.lastContext).toContain('原文完整复制');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('non-blocking suggestions: low filtered, severity >= medium kept, exclusive constraints kept regardless', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const agents = fakeV(svc, chain.id, 'none');
+      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map<string, ChainOrchestration>(), {} as unknown as WikiVaultClient);
+      await orch.wakeV(chain.id);
+      await completePWithPtDecision(svc, true, '复杂度高');
+      await orch.wakeV(chain.id);
+      const pt1 = [...(await svc.snapshot()).tasks.values()].find((t) => t.assignee === 'pt' && t.mode === 'review-plan')!;
+      await svc.claimTask(pt1.id, 'system');
+      await svc.completeTask(pt1.id, {
+        summary: 'rev', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', resolved: false }] } }, completedAt: Date.now(),
+      }, 'pt', { boundTaskId: pt1.id });
+      await orch.wakeV(chain.id);
+      await completeBy(svc, 'p', 'openspec');
+      await orch.wakeV(chain.id);
+      const pt2 = [...(await svc.snapshot()).tasks.values()].find((t) => t.assignee === 'pt' && t.mode === 'review-plan' && t.status !== 'done')!;
+      await svc.claimTask(pt2.id, 'system');
+      await svc.completeTask(pt2.id, {
+        summary: 'rev', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'pass', issues: [
+          { severity: 'low', title: 'LOW_FILTERED', detail: '不注入', resolved: false },
+          { severity: 'medium', title: 'MEDIUM_KEPT', detail: '注入', resolved: false },
+          { severity: 'critical', title: 'CRITICAL_KEPT', detail: '注入', resolved: false },
+          { severity: 'low', title: '不加轮询/定时器', detail: '保持事件驱动', resolved: false },
+          { severity: 'low', title: '构建受限时用项目既有静态检查', detail: '不新增依赖', resolved: false },
+        ] } }, completedAt: Date.now(),
+      }, 'pt', { boundTaskId: pt2.id });
+      await orch.wakeV(chain.id);
+      await completeBy(svc, 'w', 'kb');
+      await orch.wakeV(chain.id);
+      expect(fakeV.lastContext).toContain('## 评审遗留建议');
+      expect(fakeV.lastContext).toContain('MEDIUM_KEPT');
+      expect(fakeV.lastContext).toContain('CRITICAL_KEPT');
+      expect(fakeV.lastContext).not.toContain('LOW_FILTERED');
+      expect(fakeV.lastContext).toContain('不加轮询');
+      expect(fakeV.lastContext).toContain('构建受限时用项目既有静态检查');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -3,6 +3,7 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
 import { type PrefetchManifest } from '../domain/prefetch-manifest.js';
+import { type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
@@ -43,6 +44,16 @@ export interface PlanningToolDeps {
     /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
      *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
     flowMode?: () => 'swarm' | 'prefix' | null;
+    /** 能力探测（澄清阶段）；缺省用真实探测，测试注入 stub。 */
+    probe?: CapabilityProbe;
+    /** 外部 CLI 项目本地安装；只由澄清阶段动作在人类显式同意后调用。 */
+    installer?: CapabilityInstaller;
+    requiredPresets?: string[];
+    requiredMcp?: string[];
+    ocrPackage?: {
+        packageName: string;
+        version: string;
+    } | null;
 }
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
 export declare function buildPlanningTools(deps: PlanningToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];

@@ -27,6 +27,8 @@ export declare class VOrchestrator {
     /** stall 再唤醒基础延迟（按 stallCount 倍增：5s/10s/15s），给瞬时故障/采样波动恢复窗口。 */
     private static readonly STALL_REWAKE_DELAY_MS;
     private rewakeTimers;
+    /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
+    private capabilityAlarmed;
     /** 同链 wakeV 并发防护：在途时后续唤醒合并为 pending，完成后补跑一次（事件不丢）。 */
     private waking;
     private pendingWake;

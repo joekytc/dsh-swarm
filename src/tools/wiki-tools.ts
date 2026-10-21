@@ -14,14 +14,18 @@ export function buildWikiTools(wiki: WikiVaultClient, getCaller: GetToolCaller, 
   return [
     defineTool({
       name: 'wiki_search',
-      description: 'Search the wiki-vault knowledge base.',
-      parameters: { q: { type: 'string', required: true } },
+      description: 'Search the wiki-vault knowledge base. Returns at most 20 hits by default.',
+      parameters: {
+        q: { type: 'string', required: true },
+        limit: { type: 'integer', description: 'Max hits to return (default 20)' },
+      },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { q: string }, exec?: ToolExecContext) {
+      async execute(args: { q: string; limit?: number }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         guard('wiki-read', caller);
         const results = await wiki.search(args.q);
-        return results as unknown as JsonValue;
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 20;
+        return results.slice(0, limit) as unknown as JsonValue;
       },
     }),
     defineTool({

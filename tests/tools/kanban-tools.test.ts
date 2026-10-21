@@ -176,6 +176,42 @@ describe('kanban tools', () => {
     expect(validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { changed_files: ['a.ts'] } }, '')).toEqual([]);
   });
 
+  it('kanban_list summary by default with limit/page and full=true for whole tasks', async () => {
+    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-list-'))));
+    const chain = await service.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+    const created: string[] = [];
+    for (let i = 0; i < 23; i++) {
+      const task = await service.createTask({ chainId: chain.id, title: `t${i}`, assignee: 'd', mode: 'execute' }, 'v');
+      created.push(task.id);
+    }
+    const tools = buildKanbanTools(service, () => ({ actor: 'human' as Actor }));
+    const list = tools.find((t) => (t as { name?: string }).name === 'kanban_list') as unknown as {
+      execute(args: Record<string, unknown>): Promise<{
+        total: number; page: number; limit: number; hasMore: boolean; tasks: Array<Record<string, unknown>>;
+      }>;
+    };
+
+    const first = await list.execute({});
+    expect(first.total).toBe(23);
+    expect(first.limit).toBe(20);
+    expect(first.page).toBe(1);
+    expect(first.hasMore).toBe(true);
+    expect(first.tasks).toHaveLength(20);
+    expect(Object.keys(first.tasks[0]!).sort()).toEqual(['assignee', 'id', 'status', 'title', 'updated']);
+    expect(first.tasks[0]!.id).toBe(created[0]);
+    expect(first.tasks[0]!.updated).toEqual(expect.any(Number));
+
+    const second = await list.execute({ page: 2 });
+    expect(second.tasks).toHaveLength(3);
+    expect(second.tasks[0]!.id).toBe(created[20]);
+    expect(second.hasMore).toBe(false);
+
+    const full = await list.execute({ full: true, limit: 2 });
+    expect(full.tasks).toHaveLength(2);
+    expect(full.tasks[0]!.id).toBe(created[0]);
+    expect(full.tasks[0]).toHaveProperty('body');
+  });
+
   it('kanban_complete returns actionable D v1 worktree_dir guidance without blocking on a missing field', async () => {
     const service = svc();
     const chain = await service.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');

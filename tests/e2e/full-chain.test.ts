@@ -119,8 +119,15 @@ describe('full chain e2e (R20 semantics)', () => {
         manifest: { repo: { localPath: repo, dirtyFiles: [] }, files: [] },
         clarifications: [], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-        // e2e 的 D 交接声明 tdd.skipped{'pure docs change'}：manual 声明 reason 必须与之一致
-        verification: { version: 1, mode: 'manual', reason: 'pure docs change', manual: ['人工核对链路产物'] },
+        // e2e 只勾选 tasks.md（纯文档/配置）：docsOnly 计划 + tdd.skipped{reason:'docs-only'}
+        tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
+        capabilities: {
+          openspec: { layout: true, validator: 'local', state: 'available' },
+          skills: { installed: [], state: 'degraded' },
+          presets: { registered: ['kanban-v'], state: 'available' },
+          mcp: { tapd: false, semble: false, codegraph: false },
+          ocr: { available: false, mode: 'degraded', state: 'degraded' },
+        },
       };
       const prevFirstCard = { ...OPENSPEC_FIRST_CARD };
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
@@ -142,7 +149,6 @@ describe('full chain e2e (R20 semantics)', () => {
         checklistContractVersion: 1,
         artifactsPath: join(repo, 'openspec', 'changes', 'add-tab'),
         tasksPath: join(repo, TASKS_REL),
-        taskRefs: ['1.1', '1.2'],
       };
       // ── P 交付合同（v1 硬闸）→ W2 KB 中转 → D ──
       const p = await svc.createTask({ chainId, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
@@ -157,7 +163,7 @@ describe('full chain e2e (R20 semantics)', () => {
 
       const dHandoff = (commitHash: string): Handoff => ({
         summary: 'impl',
-        metadata: { worktree_dir: wt, commit_hash: commitHash, branch: 'feat', changed_files: [TASKS_REL], push: true, tdd: { skipped: { reason: 'pure docs change' } } },
+        metadata: { worktree_dir: wt, commit_hash: commitHash, branch: 'feat', changed_files: [TASKS_REL], push: true, tdd: { skipped: { reason: 'docs-only' } } },
         completedAt: Date.now(),
       });
 

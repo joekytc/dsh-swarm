@@ -1486,7 +1486,6 @@ async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' |
     checklistContractVersion: 1 as const,
     artifactsPath: '/ws/main/openspec/changes/add-tab',
     tasksPath: '/ws/main/openspec/changes/add-tab/tasks.md',
-    taskRefs: opts.refs ?? ['1.1', '1.2'],
   };
   const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
   await svc.claimTask(p.id, 'system');
@@ -1508,9 +1507,8 @@ async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' |
 }
 
 describe('AgentRunner checklist contract injection', () => {
-  it('D v1：上下文含 tasksPath/taskRefs/逐项验证纪律；>20 refs 不经 slim 截断', async () => {
-    const refs = Array.from({ length: 25 }, (_, i) => `task-${String(i + 1).padStart(3, '0')}`);
-    const { svc, dir, t, contract } = await setupChecklistChain('d', 'execute', { v1: true, refs });
+  it('D v1：上下文含 tasksPath 与逐项验证纪律，不再投影 ref 列表', async () => {
+    const { svc, dir, t, contract } = await setupChecklistChain('d', 'execute', { v1: true });
     try {
       const captured: string[] = [];
       const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
@@ -1519,7 +1517,7 @@ describe('AgentRunner checklist contract injection', () => {
       expect(text).toContain('## OpenSpec checklist contract');
       expect(text).toContain(contract.tasksPath);
       expect(text).toContain('逐项实施');
-      for (const ref of refs) expect(text, 'ref 必须逐条出现（>20 不得截断）').toContain(ref);
+      expect(text).not.toContain('taskRefs');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1545,7 +1543,7 @@ describe('AgentRunner checklist contract injection', () => {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', checklistContractVersion: 1 }, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/main/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/main/openspec/changes/a', tasksPath: '/ws/main/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/main/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/main/openspec/changes/a', tasksPath: '/ws/main/openspec/changes/a/tasks.md' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       const captured: string[] = [];
       const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: w2.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
@@ -1570,21 +1568,23 @@ describe('AgentRunner checklist contract injection', () => {
 
 
 describe('D 首卡子代理驱动注入', () => {
-  it('v1 链且合同任务项 ≥3：注入真实项数与委派深度上限', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2', '1.3'] });
+  it('v1 链：注入任务包判定与委派深度上限，不投影任务项数', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true });
     try {
       const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).toContain('- 子代理驱动：本链 tasks 合同 3 项（N≥3）');
+      expect(text).toContain('子代理驱动');
       expect(text).toContain('纯文档/配置变更');
       expect(text).toContain('委派深度上限 1 层');
+      expect(text).not.toContain('N≥3');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('v1 链但合同任务项 <3：不注入子代理驱动', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2'] });
+  it('v1 链同样不按任务项数阈值裁剪（无 count 来源）', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true });
     try {
       const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).not.toContain('子代理驱动');
+      expect(text).toContain('子代理驱动');
+      expect(text).not.toContain('本链 tasks 合同');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1654,9 +1654,8 @@ describe('D 执行者职责注入（条件执行与证据边界）', () => {
 
 
 describe('resume delta input', () => {
-  it('keeps decisions, terminal progress and all refs while omitting the original body and spec', async () => {
-    const refs = Array.from({ length: 25 }, (_, i) => `task-${i + 1}`);
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs });
+  it('keeps decisions and tasksPath while omitting progress, the original body and spec', async () => {
+    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true });
     try {
       await svc.claimTask(t.id, 'system');
       await svc.blockTask(t.id, 'needs a decision', 'system');
@@ -1668,29 +1667,29 @@ describe('resume delta input', () => {
       const text = buildContext(stubConfigProvider(), task, state, true);
       expect(text).toContain('## Resume delta');
       expect(text).toContain('approved specific retry');
-      expect(text).toContain('## Progress');
-      expect(text).toContain('status=done');
-      expect(text).toContain('plan');
+      expect(text).toContain('last failure: needs a decision');
+      expect(text).not.toContain('## Progress');
+      expect(text).not.toContain('status=done');
       expect(text).toContain('## Next step');
       expect(text).not.toContain('ORIGINAL_FULL_WORKFLOW');
       expect(text).not.toContain('model evidence must not return');
       expect(text).toContain('H'.repeat(200));
       expect(text).not.toContain('H'.repeat(201));
       const contract = text.split('## OpenSpec checklist contract')[1]!;
-      for (const ref of refs) expect(contract).toContain(ref);
-      expect(Buffer.byteLength('## OpenSpec checklist contract' + contract)).toBeLessThanOrEqual(1000);
+      expect(contract).toContain('/ws/main/openspec/changes/add-tab/tasks.md');
+      expect(contract).not.toContain('taskRefs');
       expect(contract).toContain('changed_files');
       expect(contract).toContain('tdd');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('preserves oversized refs and reports their UTF-8 contract size', async () => {
+  it('does not project checklist refs into the resume delta', async () => {
     const refs = ['ref-' + 'x'.repeat(1100)];
     const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs });
     try {
       const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
-      expect(text).toContain(refs[0]);
-      expect(text).toContain('contract-copy-overflow');
+      expect(text).not.toContain(refs[0]);
+      expect(text).not.toContain('contract-copy-overflow');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,20 +7,40 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 
-describe('verification declaration projection', () => {
-  const command = {
-    version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test',
-    testFiles: ['tests/a.test.ts'], baselineRef: 'main', baselineSha: 'abc123',
+describe('tdd plan projection', () => {
+  const existing = {
+    version: 1 as const, mode: 'tdd' as const,
+    existingRunner: {
+      runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#devDependencies.vitest',
+      testPattern: ['tests/**/*.spec.ts'], evidence: ['package.json#scripts.test'],
+    },
   };
-  const manual = { version: 1 as const, mode: 'manual' as const, reason: '仓库无验证设施', manual: ['人工核对页面计数'] };
+  const unavailable = {
+    version: 1 as const, mode: 'unavailable' as const,
+    unavailable: { reason: '仓库无 Node 环境', evidence: ['node --version 失败'] },
+  };
+  const bootstrapContent = 'export default { test: { environment: "node" } };\n';
+  const bootstrapPlan = {
+    runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'vitest.config.ts#test',
+    devDependencies: { vitest: '^3' },
+    writeFiles: [{
+      path: 'vitest.config.ts', content: bootstrapContent,
+      sha256: createHash('sha256').update(bootstrapContent, 'utf8').digest('hex'),
+    }],
+    testFiles: ['tests/unit/a.spec.ts'], testSkeleton: 'tests/unit/a.spec.ts',
+    installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'],
+    probeCommand: ['npx', 'vitest', '--version'],
+  };
+  const planOnly = { version: 1 as const, mode: 'tdd' as const, plan: bootstrapPlan };
+  const both = { ...existing, plan: { ...bootstrapPlan, runner: 'mocha' } };
 
-  async function chainWith(verification: unknown, capabilities: unknown = null) {
-    const dir = mkdtempSync(join(tmpdir(), 'task-context-verif-'));
+  async function chainWith(tddPlan: unknown, capabilities: unknown = null) {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-tdd-'));
     const service = new KanbanService(new FileEventStore(dir));
-    const chain = await service.createChain({ title: 'verif', ownerSessionId: 's', workspaceDir: '/repo', capabilities: capabilities as never }, 'human');
+    const chain = await service.createChain({ title: 'tdd', ownerSessionId: 's', workspaceDir: '/repo', capabilities: capabilities as never }, 'human');
     const card = await service.createSpecCard(chain.id, {
       problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
-    }, 'human', null, verification as never);
+    }, 'human', null, tddPlan as never);
     await service.approveSpecCard(card.id, 'human');
     return { dir, service, chain };
   }
@@ -27,44 +48,104 @@ describe('verification declaration projection', () => {
   const configProvider = () => ({ mode: 'remote', getEffective: () => ({}) }) as never;
 
   it('D gets the compact verbatim block with both constraints', async () => {
-    const { dir, service, chain } = await chainWith(command);
+    const { dir, service, chain } = await chainWith(existing);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).toContain('## Verification declaration (must execute verbatim)');
-      expect(context).toContain('mode=command command="npm test" source=package.json#scripts.test test_files=tests/a.test.ts');
-      expect(context).toContain('kanban_block(reason=verification-unavailable)');
-      expect(context).toContain('禁止新增依赖/scripts/测试配置/构建文件');
-      expect(context).not.toContain('## Verification declaration（人工批准，逐字执行）');
+      expect(context).toContain('## TddPlan (must execute verbatim)');
+      expect(context).toContain('mode=tdd runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
+      expect(context).toContain('逐字执行本计划的 runner/command/source/test_files');
+      expect(context).toContain('kanban_block(reason=tdd-plan-unavailable)');
+      expect(context).toContain('禁止新增计划外依赖/scripts/测试配置/构建文件');
+      expect(context).not.toContain('## TddPlan（人工批准，逐字执行）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('D compact block renders the manual form', async () => {
-    const { dir, service, chain } = await chainWith(manual);
+  it('D compact block carries testFiles and bootstrap for a plan-only card', async () => {
+    const { dir, service, chain } = await chainWith(planOnly);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).toContain('mode=manual reason=仓库无验证设施 manual=人工核对页面计数');
+      expect(context).toContain('runner=vitest command="npx vitest run" source=vitest.config.ts#test');
+      expect(context).toContain('test_files=tests/unit/a.spec.ts');
+      expect(context).toContain('bootstrap=writeFiles(1)');
+      expect(context).toContain('install=npm install --save-dev vitest@^3');
+      expect(context).toContain('probe=npx vitest --version');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('D compact block prefers existingRunner when both runner and plan exist', async () => {
+    const { dir, service, chain } = await chainWith(both);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
+      expect(context).not.toContain('runner=mocha');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('D compact block renders the unavailable form', async () => {
+    const { dir, service, chain } = await chainWith(unavailable);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('mode=unavailable reason=仓库无 Node 环境');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it.each([['p', 'openspec'], ['pt', 'review-plan'], ['dt', 'review-impl']] as const)(
-    '%s gets the full declaration',
+    '%s gets the full plan',
     async (assignee, mode) => {
-      const { dir, service, chain } = await chainWith(manual);
+      const { dir, service, chain } = await chainWith(unavailable);
       try {
         const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
         const context = buildContext(configProvider(), task, await service.snapshot(), false);
-        expect(context).toContain('## Verification declaration（人工批准，逐字执行）');
-        expect(context).toContain('- mode=manual');
-        expect(context).toContain('- reason=仓库无验证设施');
-        expect(context).toContain('- manual=人工核对页面计数');
+        expect(context).toContain('## TddPlan（人工批准，逐字执行）');
+        expect(context).toContain('- mode=unavailable');
+        expect(context).toContain('- reason=仓库无 Node 环境');
+        expect(context).toContain('- evidence=node --version 失败');
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
   );
 
-  it('W3 gets mode + manual summary only', async () => {
-    const { dir, service, chain } = await chainWith(manual);
+  it('P lists both existingRunner and plan so the plan can be reconciled', async () => {
+    const { dir, service, chain } = await chainWith(both);
+    try {
+      const p = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+      const context = buildContext(configProvider(), p, await service.snapshot(), false);
+      expect(context).toContain('## TddPlan（人工批准，逐字执行）');
+      expect(context).toContain('- runner=vitest');
+      expect(context).toContain('- runner=mocha');
+      expect(context).toContain('- source=package.json#devDependencies.vitest');
+      expect(context).toContain('- source=vitest.config.ts#test');
+      expect(context).toContain('- bootstrap_files=vitest.config.ts');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('W3 gets runner plus RED/GREEN evidence from the D handoff', async () => {
+    const { dir, service, chain } = await chainWith(existing);
+    try {
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      await service.claimTask(d.id, 'system');
+      await service.completeTask(d.id, {
+        summary: 'impl', completedAt: Date.now(),
+        metadata: {
+          changed_files: ['a.ts'], commit_hash: 'abc', branch: 'feat', worktree_dir: '/repo/wt',
+          tdd: {
+            runner: 'vitest', command: 'npx vitest run', source: 'package.json#devDependencies.vitest',
+            test_files: ['a.test.ts'], red: { exit: 1, commit: 'aaa1111' }, green: { exit: 0, commit: 'bbb2222' },
+          },
+        },
+      }, 'd', { boundTaskId: d.id });
+      const w3 = await service.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+      const context = buildContext(configProvider(), w3, await service.snapshot(), false);
+      expect(context).toContain('## TddPlan\n- runner=vitest\n- red: exit=1 commit=aaa1111\n- green: exit=0 commit=bbb2222');
+      expect(context).not.toContain('## TddPlan（人工批准，逐字执行）');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('W3 falls back to the runner alone when RED/GREEN are absent', async () => {
+    const { dir, service, chain } = await chainWith(existing);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       await service.claimTask(d.id, 'system');
@@ -74,17 +155,18 @@ describe('verification declaration projection', () => {
       }, 'd', { boundTaskId: d.id });
       const w3 = await service.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
       const context = buildContext(configProvider(), w3, await service.snapshot(), false);
-      expect(context).toContain('## Verification declaration\n- mode=manual\n- manual: 人工核对页面计数');
-      expect(context).not.toContain('## Verification declaration（人工批准，逐字执行）');
+      expect(context).toContain('## TddPlan\n- runner=vitest');
+      expect(context).not.toContain('- red:');
+      expect(context).not.toContain('- green:');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('legacy chain without verification projects nothing', async () => {
+  it('legacy chain without tddPlan projects nothing', async () => {
     const { dir, service, chain } = await chainWith(null);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).not.toContain('## Verification declaration');
+      expect(context).not.toContain('## TddPlan');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -96,14 +178,14 @@ describe('verification declaration projection', () => {
       mcp: { tapd: false, semble: false, codegraph: false },
       ocr: { available: false, mode: 'degraded', state: 'degraded' },
     };
-    const withCaps = await chainWith(command, snapshot);
+    const withCaps = await chainWith(existing, snapshot);
     try {
       const dt = await withCaps.service.createTask({ chainId: withCaps.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
       const context = buildContext(configProvider(), dt, await withCaps.service.snapshot(), false);
       expect(context).toContain('- capabilities.ocr.mode=degraded');
     } finally { rmSync(withCaps.dir, { recursive: true, force: true }); }
 
-    const legacy = await chainWith(command);
+    const legacy = await chainWith(existing);
     try {
       const dt = await legacy.service.createTask({ chainId: legacy.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
       const context = buildContext(configProvider(), dt, await legacy.service.snapshot(), false);
@@ -146,12 +228,11 @@ describe('task context', () => {
 
       const artifactsPath = '/repo/openspec/changes/feature';
       const tasksPath = `${artifactsPath}/tasks.md`;
-      const refs = Array.from({ length: 25 }, (_, i) => `task-${String(i + 1).padStart(3, '0')}`);
       const plan = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
       await service.claimTask(plan.id, 'system');
       await service.completeTask(plan.id, {
         summary: 'plan complete',
-        metadata: { artifacts_path: artifactsPath, pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath, taskRefs: refs } },
+        metadata: { artifacts_path: artifactsPath, pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath } },
         completedAt: Date.now(),
       }, 'p', { boundTaskId: plan.id });
 
@@ -182,7 +263,8 @@ describe('task context', () => {
       expect(firstRun).toContain('page_path=projects/repo/feature.md');
       expect(firstRun).toContain('kb_url=https://kb.test/feature');
       expect(firstRun).toContain(parent.id);
-      expect(firstRun).toContain('task-025'); // First-pass D still receives the full checklist contract.
+      expect(firstRun).toContain('逐项实施并在验证通过后勾选');
+      expect(firstRun).not.toContain('taskRefs'); // 合同不再投影 ref 列表。
 
       const rework = {
         ...source,
@@ -196,7 +278,7 @@ describe('task context', () => {
       const repairContext = buildContext(configProvider, rework as never, state, false);
       expect(repairContext).toContain('CURRENT_REPAIR_DELTA');
       expect(repairContext).toContain(tasksPath);
-      expect(repairContext).toContain('taskRefs(25)');
+      expect(repairContext).not.toContain('taskRefs');
       expect(repairContext).toContain('task-001'); // The current issue ref remains in the card body.
       expect(repairContext).toContain('不重读源卡、KB 项目页或完整 OpenSpec 文档');
       expect(repairContext).not.toContain('task-025'); // Unrelated refs are deferred to tasks.md.
@@ -208,11 +290,34 @@ describe('task context', () => {
 
       const resumedRepair = buildContext(configProvider, rework as never, state, true);
       expect(resumedRepair).toContain(tasksPath);
-      expect(resumedRepair).toContain('taskRefs(25)=current issue refs in the original repair card');
+      expect(resumedRepair).not.toContain('taskRefs');
       expect(resumedRepair).not.toContain('task-025');
       expect(resumedRepair).not.toContain('PARENT_LONG_SUMMARY_SHOULD_STAY_LAZY');
-      expect(resumedRepair).toContain('page_path=projects/repo/feature.md');
-      expect(resumedRepair).toContain('kb_url=https://kb.test/feature');
+      expect(resumedRepair).not.toContain('## Progress');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('resume delta omits the Progress section but keeps decisions, last failure and gate evidence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-resume-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'resume', ownerSessionId: 's' }, 'human');
+      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
+      await service.claimTask(dt.id, 'system');
+      await service.comment(dt.id, 'HUMAN_DIRECTION', 'human');
+      await service.blockTask(dt.id, 'BLOCKED_REASON', 'system');
+      const state = await service.snapshot();
+      state.events.push({ seq: 900, chainId: chain.id, taskId: d.id, kind: 'task/gate-passed', payload: {}, author: 'system', at: 1 });
+
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, dt, state, true);
+      expect(context).not.toContain('## Progress');
+      expect(context).toContain('## Decisions');
+      expect(context).toContain('HUMAN_DIRECTION');
+      expect(context).toContain('last failure: BLOCKED_REASON');
+      expect(context).toContain('## Next step');
+      expect(context).toContain('## D gate event summary');
+      expect(context).toContain('status=verified');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -224,7 +329,6 @@ describe('task context', () => {
       const p = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
       const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id], body: 'PT_TASK_DELTA' }, 'v');
       const state = await service.snapshot();
-      const taskRefs = Array.from({ length: 34 }, (_, i) => `1.${i + 1}`);
       state.handoffs.set(p.id, {
         summary: 'DUPLICATED_PLAN_SUMMARY '.repeat(40),
         metadata: {
@@ -232,7 +336,7 @@ describe('task context', () => {
           pt_decision: { needed: true, reason: 'many tasks' },
           checklist_contract: {
             checklistContractVersion: 1, artifactsPath: '/repo/openspec/changes/set-state',
-            tasksPath: '/repo/openspec/changes/set-state/tasks.md', taskRefs,
+            tasksPath: '/repo/openspec/changes/set-state/tasks.md',
           },
           irrelevant_parent_blob: 'IRRELEVANT_PARENT_METADATA '.repeat(30),
         },
@@ -243,8 +347,8 @@ describe('task context', () => {
       expect(context).toContain('PT_TASK_DELTA');
       expect(context).toContain('/repo/openspec/changes/set-state');
       expect(context).toContain('"needed":true');
-      expect(context).toContain('"taskRefs":["1.1"');
-      expect(context).toContain('"1.34"]');
+      expect(context).not.toContain('taskRefs');
+      expect(context).not.toContain('"1.34"');
       expect(context).not.toContain('DUPLICATED_PLAN_SUMMARY');
       expect(context).not.toContain('IRRELEVANT_PARENT_METADATA');
     } finally { rmSync(dir, { recursive: true, force: true }); }

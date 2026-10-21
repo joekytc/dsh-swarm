@@ -4,6 +4,7 @@ import { handlePlanRoute, handleOpenspecRoute, OPENSPEC_FIRST_CARD } from '../..
 import { validatePlanningChecklist, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import type { Task } from '../../src/domain/types.js';
+import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 
 // v2 阶段序：p → (pt, 按需) → w2 → d → dt → w3（旧 W1 预取/补充阶段已断代）。
 const STEPS: Array<{ assignee: Task['assignee']; mode: Task['mode'] }> = [
@@ -12,12 +13,21 @@ const STEPS: Array<{ assignee: Task['assignee']; mode: Task['mode'] }> = [
   { assignee: 'dt', mode: 'review-impl' }, { assignee: 'w', mode: 'kb' },
 ];
 
+const CAPABILITIES: CapabilitySnapshot = {
+  openspec: { layout: true, validator: 'local', state: 'available' },
+  skills: { installed: [], state: 'degraded' },
+  presets: { registered: ['kanban-v'], state: 'available' },
+  mcp: { tapd: false, semble: false, codegraph: false },
+  ocr: { available: false, mode: 'degraded', state: 'degraded' },
+};
+
 const CHECKLIST: PlanningChecklist = {
   spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
   manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
   clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-  verification: { version: 1, mode: 'manual', reason: '本驱动为合成链路，无验证设施', manual: ['人工核对链路阶段'] },
+  tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
+  capabilities: CAPABILITIES,
 };
 
 /** 0.5.2：/openspec: 新链一律 checklist contract v1（handleOpenspecRoute 硬编码）——
@@ -27,7 +37,6 @@ const E2E_CONTRACT = {
   checklistContractVersion: 1 as const,
   artifactsPath: '/ws/openspec/changes/e2e-change',
   tasksPath: '/ws/openspec/changes/e2e-change/tasks.md',
-  taskRefs: ['1'],
 };
 
 /** 模拟：主会话触发规划/批准 + 领域层按 v2 逐阶段创建与执行。

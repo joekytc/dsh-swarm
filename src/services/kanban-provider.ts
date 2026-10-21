@@ -2,12 +2,13 @@ import { Service, type Context } from '@deepseek-ai/cordis';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
 import { FileEventStore } from '../domain/event-store.js';
-import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, evaluateVerificationGate, type ExecutePlan, type GateSourceCheck, type VerificationGateFacts } from '../domain/gate-policy.js';
-import { splitVerificationSource, type VerificationDeclarationV1 } from '../domain/verification.js';
+import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, evaluateTddGate, type ExecutePlan, type GateSourceCheck, type TddGateFacts } from '../domain/gate-policy.js';
+import { splitTddSource, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { checkCommandSource, matchSessionRun } from '../domain/tdd-command.js';
 import { runTddCommand, shellExecFrom, type ShellRunExec, type ShellRunOutcome } from './shell-runner.js';
 import { writeGateLog } from './gate-evidence.js';
@@ -100,29 +101,19 @@ export class KanbanProvider extends Service {
           diffFiles = diff.files;
         }
         // 核验事实（两段式：装配层取事实，纯函数只裁决）
-        const declaration = specCardVerificationOf(state, task.chainId);
-        if (declaration) {
-          const entries = wt.trim() ? await gitChangeEntries(wt, declaration.baselineSha ?? null) : [];
-          const split = declaration.source ? splitVerificationSource(declaration.source) : null;
-          const baseline = declaration.baselineSha && split && wt.trim()
-            ? await readBaselineSource(wt, declaration.baselineSha, split.path)
-            : { exists: false, text: null };
-          const facts: VerificationGateFacts = {
-            baselineSha: declaration.baselineSha ?? null,
-            baselineFileExists: (path) => split?.path === path && baseline.exists,
-            baselineFileContains: (path, needle) => split?.path === path
-              && typeof baseline.text === 'string' && baseline.text.includes(needle),
-            diff: entries,
-          };
-          const verdict = evaluateVerificationGate(declaration, metadata, facts);
-          if (!verdict.ok) return { ok: false, detail: traced('验证声明闸未通过：' + (verdict.reason ?? 'unknown')) };
+        const frozen = specCardTddPlanOf(state, task.chainId);
+        if (frozen) {
+          const entries = wt.trim() ? await gitChangeEntries(wt, frozen.baselineSha) : [];
+          const facts = await buildTddGateFacts(wt, frozen, metadata, entries);
+          const verdict = evaluateTddGate(frozen.plan, metadata, facts);
+          if (!verdict.ok) return { ok: false, detail: traced('TDD 计划闸未通过：' + (verdict.reason ?? 'unknown')) };
           if (verdict.alarms.length > 0) sessionTrace += '｜' + verdict.alarms.join(',');
-          // manual：不执行命令，由 DT 按 manual[] 核对人证（闸留痕但不阻断）
-          if (declaration.mode === 'manual') {
-            return { skipped: true, reason: traced('manual 验证声明：不执行命令，DT 按 manual[] 核对人证') };
+          // unavailable / docsOnly：不执行命令，由 DT 按计划核对留证
+          if (frozen.plan.mode === 'unavailable' || frozen.plan.docsOnly === true) {
+            return { skipped: true, reason: traced('TDD 例外计划：不执行命令，DT 按计划复核') };
           }
         } else {
-          sessionTrace += '｜alarm-skip:verification-missing';
+          sessionTrace += '｜alarm-skip:tdd-plan-missing';
         }
         let sourceCheck: GateSourceCheck | null = null;
         if (wt.trim() && command && source) {
@@ -201,6 +192,11 @@ export class KanbanProvider extends Service {
             () => null,
           ),
           readCommitDiff: (commitHash, relativeTasksPath, cwd) => gitShowFileDiff(cwd, commitHash, relativeTasksPath),
+          tddPlanOf: (t) => {
+            const chain = state.chains.get(t.chainId);
+            const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+            return card?.tddPlan ?? null;
+          },
         });
       } catch (error) {
         console.error('[dsh-swarm] checklist lifecycle hook failed (fail-closed): ' + String(error));
@@ -532,11 +528,12 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
   };
 }
 
-/** 链规格卡上人工批准的验证声明（只读；旧链 → null）。 */
-function specCardVerificationOf(state: BoardState, chainId: string): VerificationDeclarationV1 | null {
+/** 链规格卡上冻结的 TDD 计划与基线（只读；旧链 → null）。 */
+function specCardTddPlanOf(state: BoardState, chainId: string): { plan: TddPlanV1; baselineSha: string | null } | null {
   const chain = state.chains.get(chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  return card?.verification ?? null;
+  if (!card?.tddPlan) return null;
+  return { plan: card.tddPlan, baselineSha: card.baselineSha ?? null };
 }
 
 /** 当前变更集合（基线段 `diff --name-status` + 工作区/未跟踪状态），供 test_files 与禁自建判定。 */
@@ -563,17 +560,63 @@ async function gitChangeEntries(wt: string, base: string | null): Promise<{ stat
   return entries;
 }
 
-/** 基线提交中的文件事实（存在性 + 内容）；只读 git，不执行声明命令。 */
-async function readBaselineSource(wt: string, sha: string, path: string): Promise<{ exists: boolean; text: string | null }> {
-  const exists = (await probeGit(wt, ['cat-file', '-e', `${sha}:${path}`])).code === 0;
-  if (!exists) return { exists: false, text: null };
-  const shown = await probeGit(wt, ['show', `${sha}:${path}`]);
-  return { exists: true, text: shown.code === 0 ? shown.stdout : null };
+/** 闸事实采集（只读 git/文件；闸本身不 spawn）：基线/当前内容按需读取，提交顺序用 git 判定。 */
+async function buildTddGateFacts(
+  wt: string,
+  frozen: { plan: TddPlanV1; baselineSha: string | null },
+  metadata: Record<string, unknown>,
+  diff: { status: string; path: string }[],
+): Promise<TddGateFacts> {
+  const active = frozen.plan.existingRunner ?? frozen.plan.plan;
+  const split = active ? splitTddSource(active.source) : null;
+  const paths = new Set<string>(['package.json']);
+  if (split) paths.add(split.path);
+  const baseline = new Map<string, string | null>();
+  const current = new Map<string, string | null>();
+  for (const path of paths) {
+    baseline.set(path, frozen.baselineSha && wt.trim() ? await readBaselineText(wt, frozen.baselineSha, path) : null);
+    current.set(path, wt.trim() ? await readWorktreeText(wt, path) : null);
+  }
+  const tdd = metadata['tdd'] as { red?: { commit?: unknown } } | undefined;
+  const redCommit = typeof tdd?.red?.commit === 'string' ? tdd.red.commit.trim() : '';
+  const implCommit = typeof metadata['commit_hash'] === 'string' ? metadata['commit_hash'].trim() : '';
+  const order = redCommit && implCommit && wt.trim() ? await gitIsAncestor(wt, redCommit, implCommit) : null;
+  return {
+    baselineSha: frozen.baselineSha,
+    baselineFileExists: (path) => baseline.get(path) != null,
+    baselineFileContains: (path, needle) => {
+      const text = baseline.get(path);
+      return typeof text === 'string' && text.includes(needle);
+    },
+    diff,
+    baselineFileContent: (path) => baseline.get(path) ?? null,
+    currentFileContent: (path) => current.get(path) ?? null,
+    isAncestor: (a, b) => (a === redCommit && b === implCommit ? order : null),
+  };
 }
 
-/** 只读解析验证声明的基线提交（/openspec 建卡前填充 baselineRef/baselineSha）：
+/** 基线提交中的文件内容；不存在/不可读 → null（只读 git，不执行声明命令）。 */
+async function readBaselineText(wt: string, sha: string, path: string): Promise<string | null> {
+  const shown = await probeGit(wt, ['show', `${sha}:${path}`]);
+  return shown.code === 0 ? shown.stdout : null;
+}
+
+async function readWorktreeText(wt: string, path: string): Promise<string | null> {
+  try { return await readFile(join(wt, path), 'utf8'); } catch { return null; }
+}
+
+/** 提交顺序（git merge-base --is-ancestor）；非法 rev 或 git 故障 → null。 */
+async function gitIsAncestor(wt: string, commit: string, of: string): Promise<boolean | null> {
+  if (!/^[0-9a-f]{4,64}$/i.test(commit) || !/^[0-9a-f]{4,64}$/i.test(of)) return null;
+  const result = await probeGit(wt, ['merge-base', '--is-ancestor', commit, of]);
+  if (result.code === 0) return true;
+  if (result.code === 1) return false;
+  return null;
+}
+
+/** 只读解析 TDD 计划的基线提交（/openspec 建卡前填充 baselineRef/baselineSha）：
  *  目标分支（或 origin/HEAD / HEAD）的 commit。失败返回 null——domain 不 spawn，调用方决定放行或拒绝。 */
-export async function resolveVerificationBaseline(
+export async function resolveTddBaseline(
   repoDir: string,
   ref: string | null,
 ): Promise<{ ref: string; sha: string } | null> {

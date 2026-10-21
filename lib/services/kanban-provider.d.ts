@@ -42,3 +42,9 @@ export interface EvidenceCheckHookDeps {
  *  函数体逐字搬移自 KanbanProvider 构造期闭包：只把 this.service.snapshot()/configProvider 换成 deps 注入。
  *  行为不变（非阻塞）：无新 throw；意外异常记日志返回 null；issues 为空且无 delegation 条目 → null。 */
 export declare function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>;
+/** 只读解析 TDD 计划的基线提交（/openspec 建卡前填充 baselineRef/baselineSha）：
+ *  目标分支（或 origin/HEAD / HEAD）的 commit。失败返回 null——domain 不 spawn，调用方决定放行或拒绝。 */
+export declare function resolveTddBaseline(repoDir: string, ref: string | null): Promise<{
+    ref: string;
+    sha: string;
+} | null>;

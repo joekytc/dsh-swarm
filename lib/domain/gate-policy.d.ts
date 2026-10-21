@@ -1,3 +1,4 @@
+import { type TddPlanV1 } from './tdd-plan.js';
 /** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
 export interface ExecutePlan {
     command: string;
@@ -78,6 +79,28 @@ export declare function deriveGatePlan(input: {
     /** source 锚核验事实（装配层读 worktree 文件）；null/缺省=未核验。 */
     sourceCheck?: GateSourceCheck | null;
 }): GateOutcome;
+/** TDD 计划闸事实（装配层采集：基线/当前文件内容、diff、提交顺序；闸本身不 spawn）。 */
+export interface TddGateFacts {
+    baselineSha: string | null;
+    baselineFileExists(path: string): boolean;
+    baselineFileContains(path: string, needle: string): boolean;
+    diff: {
+        status: string;
+        path: string;
+    }[];
+    /** 基线/当前文件内容（可选）；缺失时跳过依赖与 scripts 超集复核。 */
+    baselineFileContent?(path: string): string | null;
+    currentFileContent?(path: string): string | null;
+    /** a 是否不晚于 b；null/缺省表示提交顺序不可判定。 */
+    isAncestor?(commit: string, of: string): boolean | null;
+}
+/** TDD 计划闸（纯函数，不 spawn）：计划 ↔ 声明一致性 + source 归属/基线 + bootstrap 超集 + RED/GREEN 证据。
+ *  旧链无计划 → alarm-skip:tdd-plan-missing（放行，不改变既有执行闸行为）。 */
+export declare function evaluateTddGate(plan: TddPlanV1 | null, metadata: Record<string, unknown>, facts: TddGateFacts): {
+    ok: boolean;
+    alarms: string[];
+    reason?: string;
+};
 /** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。
  *  - run === null（执行器不可用/未执行）→ skipped：留痕放行，不阻断链；
  *  - env（环境类：超时/命令不存在/沙箱不可用…）→ skipped：**不计 D 的账**（不消耗 MAX_GATE_BOUNCES 预算）；

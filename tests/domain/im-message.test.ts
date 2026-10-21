@@ -132,11 +132,6 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       requirement: '完课点评机器人新增「章节知识卡片」配置',
       status: '代码已交付到分支并通过实现评审，尚未合入默认分支',
       branch: 'feat/1088739（基于 origin/master，已推送）',
-      tasks: [
-        { text: '白名单收敛为 745/1162/1163/1136/1125', done: true },
-        { text: '常规章节点评新增 chapter_knowledge_card', done: true },
-        { text: '白名单按环境区分', done: false },
-      ],
       acceptance: '字段默认关闭；周一至周日分别勾选、保存 1/0、回显',
       verification: 'Vitest 40 passed；lint 零告警；build:test 通过；实现评审 pass',
       leftovers: ['白名单不再区分环境', '部分回归用例断言手写副本'],
@@ -145,7 +140,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
     },
   });
 
-  it('合法 report → 交付汇报骨架（标题带链 id、✅❌ 功能清单、遗留/待办/KB）', async () => {
+  it('合法 report → 交付汇报骨架（标题带链 id、遗留/待办/KB）', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
       await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta() }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
@@ -155,8 +150,6 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       expect(msg).toContain('需求：完课点评机器人新增「章节知识卡片」配置');
       expect(msg).toContain('状态：代码已交付到分支并通过实现评审，尚未合入默认分支');
       expect(msg).toContain('分支：feat/1088739（基于 origin/master，已推送）');
-      expect(msg).toContain('- ✅ 白名单收敛为 745/1162/1163/1136/1125');
-      expect(msg).toContain('- ❌ 白名单按环境区分');
       expect(msg).toContain('验收：字段默认关闭；周一至周日分别勾选、保存 1/0、回显');
       expect(msg).toContain('验证：Vitest 40 passed；lint 零告警；build:test 通过；实现评审 pass');
       expect(msg).toContain('遗留（非阻塞）：');
@@ -167,6 +160,7 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
       expect(msg).toContain('KB：http://kb/2');
       expect(msg).not.toContain('【DSH 需求完成】');
       expect(msg).not.toContain('人工关注点');
+      expect(msg).not.toContain('功能清单');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -199,27 +193,12 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('report 形状不合法（缺 status / tasks 空）→ 回退机械格式（旧链兼容）', async () => {
+  it('report 形状不合法（缺 status）→ 回退机械格式（旧链兼容）', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
       await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ status: '' }) }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       const state: BoardState = await svc.snapshot();
       expect(buildCompletionMessage(state, chain.id, w3.id, Date.now())).toContain('【DSH 需求完成】');
-      const dir2 = mkdtempSync(join(tmpdir(), 'im-msg-r2-'));
-      try {
-        const svc2 = new KanbanService(new FileEventStore(dir2));
-        const c2 = await svc2.createChain({ title: '【需求】测试链2', ownerSessionId: 's' }, 'human');
-        const card2 = await svc2.createSpecCard(c2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-        await svc2.approveSpecCard(card2.id, 'human');
-        const d2 = await svc2.createTask({ chainId: c2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
-        await svc2.claimTask(d2.id, 'system');
-        await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
-        const w3c = await svc2.createTask({ chainId: c2.id, title: 'w3c', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
-        await svc2.claimTask(w3c.id, 'system');
-        await svc2.completeTask(w3c.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ tasks: [] }) }, completedAt: Date.now() }, 'w', { boundTaskId: w3c.id });
-        const st2: BoardState = await svc2.snapshot();
-        expect(buildCompletionMessage(st2, c2.id, w3c.id, Date.now())).toContain('【DSH 需求完成】');
-      } finally { rmSync(dir2, { recursive: true, force: true }); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -228,43 +207,41 @@ describe('parseChainReport', () => {
   it('合法 → 归一（trim 字符串、缺 leftovers/todos 补空数组）', () => {
     const r = parseChainReport({
       requirement: ' 需求 ', status: '状态', branch: '分支',
-      tasks: [{ text: ' t1 ', done: true }], acceptance: '验收', verification: '验证',
+      acceptance: '验收', verification: '验证',
     });
     expect(r).toEqual({
       requirement: '需求', status: '状态', branch: '分支',
-      tasks: [{ text: 't1', done: true }], acceptance: '验收', verification: '验证', leftovers: [], todos: [],
+      acceptance: '验收', verification: '验证', leftovers: [], todos: [],
     });
   });
-  it('形状不符 → null（缺必需串 / tasks 空 / 条目缺 done / 非 string 项）', () => {
-    const base = { requirement: 'a', status: 'b', branch: 'c', tasks: [{ text: 't', done: true }], acceptance: 'd', verification: 'e' };
+  it('形状不符 → null（缺必需串 / 非 string 项）', () => {
+    const base = { requirement: 'a', status: 'b', branch: 'c', acceptance: 'd', verification: 'e' };
     expect(parseChainReport(null)).toBeNull();
     expect(parseChainReport({ ...base, status: '  ' })).toBeNull();
-    expect(parseChainReport({ ...base, tasks: [] })).toBeNull();
-    expect(parseChainReport({ ...base, tasks: [{ text: 't' }] })).toBeNull();
     expect(parseChainReport({ ...base, todos: ['ok', '   '] })).toEqual(
       { ...base, leftovers: [], todos: ['ok'] },
     );
   });
 });
 
-describe('parseChainReportForChain（v1/legacy 分版）', () => {
-  it('v1 链要求 tasks 条目带 ref（缺 ref → null 不回退 legacy）；legacy 链接受 {text,done}', async () => {
+describe('parseChainReportForChain（report 形状与链版本无关）', () => {
+  it('v1/legacy 接受同一形状；tasks 字段不再参与判定', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-'));
     const svc = new KanbanService(new FileEventStore(dir));
     try {
       const v1 = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
       const legacy = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
       const state = await svc.snapshot();
-      const withRefs = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v', tasks: [{ ref: '1.1', text: 't1', done: true }] };
-      const noRefs = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v', tasks: [{ text: 't1', done: true }] };
-      expect(parseChainReportForChain(state, v1.id, withRefs)).not.toBeNull();
-      expect(parseChainReportForChain(state, v1.id, noRefs)).toBeNull();
-      expect(parseChainReportForChain(state, legacy.id, noRefs)).not.toBeNull();
-      expect(parseChainReportForChain(state, legacy.id, withRefs)).not.toBeNull(); // legacy 兼容多出的 ref 字段
+      const report = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v' };
+      const legacyReport = { ...report, tasks: [{ text: 't1', done: true }] };
+      expect(parseChainReportForChain(state, v1.id, report)).not.toBeNull();
+      expect(parseChainReportForChain(state, v1.id, legacyReport)).not.toBeNull();
+      expect(parseChainReportForChain(state, legacy.id, report)).not.toBeNull();
+      expect(parseChainReportForChain(state, legacy.id, legacyReport)).not.toBeNull();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('v1 链 W3 report 带 ref → 交付汇报骨架渲染不变（文案格式不改）', async () => {
+  it('v1 链 W3 report → 交付汇报骨架渲染（不再渲染功能清单）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-render-'));
     const svc = new KanbanService(new FileEventStore(dir));
     try {
@@ -273,7 +250,7 @@ describe('parseChainReportForChain（v1/legacy 分版）', () => {
       await svc.approveSpecCard(card.id, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md', taskRefs: ['1.1'] } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
       const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
       await svc.claimTask(d.id, 'system');
       await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
@@ -283,14 +260,13 @@ describe('parseChainReportForChain（v1/legacy 分版）', () => {
         summary: 's',
         metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', report: {
           requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v',
-          tasks: [{ ref: '1.1', text: '功能一', done: true }],
         } },
         completedAt: Date.now(),
       }, 'w', { boundTaskId: w3.id });
       const state = await svc.snapshot();
       const msg = buildCompletionMessage(state, chain.id, w3.id, Date.now());
       expect(msg).toContain('【交付汇报】');
-      expect(msg).toContain('- ✅ 功能一');
+      expect(msg).not.toContain('功能清单');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

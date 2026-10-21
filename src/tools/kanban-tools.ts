@@ -181,17 +181,31 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
     }),
     defineTool({
       name: 'kanban_list',
-      description: 'List tasks filtered by assignee/status.',
+      description: 'List tasks filtered by assignee/status. Returns a compact summary (id/title/assignee/status/updated) by default; pass full=true for whole task objects.',
       parameters: {
         assignee: { type: 'string', enum: ['v', 'p', 'w', 'd', 'pt', 'dt'] },
         status: { type: 'string' },
+        limit: { type: 'integer', description: 'Page size (default 20)' },
+        page: { type: 'integer', description: '1-based page number (default 1)' },
+        full: { type: 'boolean', description: 'true returns whole task objects instead of the summary' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { assignee?: Role; status?: string }, exec?: ToolExecContext) {
+      async execute(args: { assignee?: Role; status?: string; limit?: number; page?: number; full?: boolean }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         guard('view', caller);
-        const list = await service.listTasks(args as never);
-        return list as unknown as JsonValue;
+        const state = await service.snapshot();
+        const all = await service.listTasks({ assignee: args.assignee, status: args.status as Task['status'] });
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : 20;
+        const page = typeof args.page === 'number' && args.page > 0 ? Math.floor(args.page) : 1;
+        const start = (page - 1) * limit;
+        const updated = new Map<string, number>();
+        for (const event of state.events) {
+          if (event.taskId) updated.set(event.taskId, Math.max(updated.get(event.taskId) ?? 0, event.at));
+        }
+        const rows = all.slice(start, start + limit).map((task) => args.full
+          ? task
+          : { id: task.id, title: task.title, assignee: task.assignee, status: task.status, updated: updated.get(task.id) ?? 0 });
+        return { total: all.length, page, limit, hasMore: start + limit < all.length, tasks: rows } as unknown as JsonValue;
       },
     }),
     defineTool({

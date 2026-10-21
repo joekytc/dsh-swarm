@@ -66,4 +66,14 @@ describe('capability probe', () => {
     const input = await createCapabilityProbe(baseDeps({ execFileFn: fn })).probe(REPO);
     expect(input.workspaceDir).toBeNull();
   });
+
+  it('未配置硬依赖 → requiredPresets/requiredMcp 为空（可选能力只降级）', async () => {
+    const { fn } = fakeExec(() => ({ err: new Error('ENOENT') }));
+    const input = await createCapabilityProbe({
+      execFileFn: fn, exists: () => false, installedSkills: () => [], installedPresets: () => [],
+      mcpServers: () => [], ocrCliPresent: () => false,
+    }).probe(REPO, { workspaceDir: '/ws' });
+    expect(input.requiredPresets).toEqual([]);
+    expect(input.requiredMcp).toEqual([]);
+  });
 });

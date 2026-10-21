@@ -55,6 +55,21 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
     await expect(def.execute({ pagePath: 'projects/repo/ch_1/review/r1.md', content: '# x' })).resolves.toMatchObject({ path: 'projects/repo/ch_1/review/r1.md' });
     await expect(def.execute({ pagePath: 'projects/repo/checklists/req.md', content: '# x' })).resolves.toMatchObject({ path: 'projects/repo/checklists/req.md' });
   });
+  it('wiki_search applies the default limit of 20 and honors an explicit limit', async () => {
+    const results = Array.from({ length: 30 }, (_, i) => ({ path: `projects/repo/p${i}.md`, title: `t${i}`, score: 100 - i, mtime: i }));
+    const wiki = { baseUrl: 'http://kb.test', search: vi.fn(async () => results) } as unknown as WikiVaultClient;
+    const tools = buildWikiTools(wiki, () => ({ actor: 'w' as const }));
+    const search = tools.find((t) => (t as { name?: string }).name === 'wiki_search') as unknown as {
+      execute(args: Record<string, unknown>): Promise<Array<{ path: string }>>;
+    };
+
+    const byDefault = await search.execute({ q: 'x' });
+    expect(byDefault.map((r) => r.path)).toEqual(results.slice(0, 20).map((r) => r.path));
+
+    const limited = await search.execute({ q: 'x', limit: 3 });
+    expect(limited.map((r) => r.path)).toEqual(results.slice(0, 3).map((r) => r.path));
+  });
+
   it('custom pagePrefix is honored by the write allowlist', async () => {
     const wiki = { baseUrl: 'http://kb.test', write: vi.fn(async (path: string) => ({ path })) } as unknown as WikiVaultClient;
     const tool = buildWikiTools(wiki, () => ({ actor: 'w' }), () => 'archive/projects/').find((item) => item.name === 'wiki_write')!;

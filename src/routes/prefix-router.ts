@@ -1,9 +1,8 @@
 import { KanbanService, buildChainTitle } from '../domain/kanban-service.js';
 import { buildLearningBrief, resolveLearningChainId } from '../domain/memory.js';
-import { resolveCapabilities, type CapabilityGateResult, type CapabilityProbe } from '../domain/capability.js';
-import { createCapabilityProbe } from '../services/capability-probe.js';
-import { resolveVerificationBaseline } from '../services/kanban-provider.js';
-import { validateVerificationDeclaration, type VerificationDeclarationV1 } from '../domain/verification.js';
+import { isCapabilitySnapshotBlocked, capabilityGaps, MCP_SERVERS, type CapabilitySnapshot } from '../domain/capability.js';
+import { resolveTddBaseline } from '../services/kanban-provider.js';
+import { validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import type { PlanningChecklist } from '../domain/planning-checklist.js';
 import type { PrefixRoutes } from '../config.js';
 
@@ -24,8 +23,8 @@ export interface PrefixRouteResult {
   reason?: string;
   /** 防线D：建链后同步等待的首卡结果。{taskId,status}=V 已建卡；{pending:true}=等待超时（fail-open，看门狗接管）。 */
   firstCard?: { taskId: string; status: string } | { pending: true };
-  /** 建链 preflight 结果（快照 + 可供 GUI/IM 渲染的动作）。 */
-  capability?: CapabilityGateResult;
+  /** 本次建链使用的冻结能力快照（与 Chain.capabilities 同源）。 */
+  capability?: CapabilitySnapshot;
 }
 
 export function parsePrefix(message: string, cfg: PrefixRoutes): PrefixRouteResult {
@@ -55,81 +54,75 @@ export interface OpenspecPlanningInput {
   requirementName?: string | null;
 }
 
-/** 建链 preflight 依赖（可注入，测试不真探测）：缺省用真实探测，OCR 安装包未配置则不提供安装。 */
+/** 建链依赖（可注入，测试不真探测）。能力快照只从清单读取，/openspec 不探测。 */
 export interface OpenspecRouteDeps {
-  probe?: CapabilityProbe;
-  requiredPresets?: string[];
-  requiredMcp?: string[];
-  ocrPackage?: { packageName: string; version: string } | null;
-  /** 验证声明基线解析（只读 git）；缺省用 kanban-provider 的实现，测试可注入。 */
+  /** TDD 计划基线解析（只读 git）；缺省用 kanban-provider 的实现，测试可注入。 */
   resolveBaseline?: (repoDir: string, ref: string | null) => Promise<{ ref: string; sha: string } | null>;
 }
 
-/** 新链验证声明闸：缺失/非法 → 拒绝建链（文案指回需求澄清）；基线解析失败仅 command 拒绝。 */
-async function resolveVerification(
+/** 新链计划闸：缺项/非法 → 拒绝建链（文案指回需求澄清清单）；existingRunner 基线不可解析 → 拒绝建卡。 */
+async function resolveTddPlan(
   planning: OpenspecPlanningInput,
   cfg: PrefixRoutes,
   resolveBaseline: NonNullable<OpenspecRouteDeps['resolveBaseline']>,
-): Promise<{ ok: true; value: VerificationDeclarationV1 } | { ok: false; reason: string; guidance: string }> {
-  const declared = planning.checklist.verification;
+): Promise<
+  | { ok: true; value: { plan: TddPlanV1; baseline: { ref: string; sha: string } | null } }
+  | { ok: false; reason: string; guidance: string }
+> {
+  const declared = planning.checklist.tddPlan;
   if (!declared) {
     return {
-      ok: false, reason: 'verification-missing',
+      ok: false, reason: 'clarification-incomplete: tdd-plan',
       guidance: [
-        '## 建链被拦截：缺少验证声明（verification-missing）',
-        '新链必须在需求澄清清单中声明验证方式（command 或 manual），人工批准后才可建链。',
-        `处理步骤：回到需求澄清，补 verification 段后重发 ${cfg.plan} <需求描述>，再发 ${cfg.openspec} 确认。`,
-        '禁止：跳过声明直接建链；禁止插件自行探测语言/runner 猜测验证命令。',
+        '## 建链被拦截：缺少 TDD 计划（clarification-incomplete: tdd-plan）',
+        '新链必须在需求澄清清单中冻结 TDD 计划（existingRunner / plan / unavailable 三态之一），人工批准后才可建链。',
+        `处理步骤：回到需求澄清清单，补齐 tddPlan 段后重发 ${cfg.plan} <需求描述>，再发 ${cfg.openspec} 确认。`,
+        '禁止：跳过计划直接建链；禁止插件自行猜测语言/runner 或验证命令。',
       ].join('\n'),
     };
   }
-  const checked = validateVerificationDeclaration(declared);
+  const checked = validateTddPlan(declared);
   if (!checked.ok) {
     return {
-      ok: false, reason: 'verification-invalid',
+      ok: false, reason: 'tdd-plan-invalid',
       guidance: [
-        '## 建链被拦截：验证声明非法（verification-invalid）',
+        '## 建链被拦截：TDD 计划非法（tdd-plan-invalid）',
         ...checked.errors.map((error) => '- ' + error),
-        `处理步骤：修正需求澄清清单的 verification 段后重发 ${cfg.openspec} 确认。`,
+        `处理步骤：修正需求澄清清单的 tddPlan 段后重发 ${cfg.openspec} 确认。`,
       ].join('\n'),
     };
   }
-  const value = checked.value;
-  if (value.mode === 'command' || value.baselineSha === undefined) {
-    const repoDir = planning.checklist.manifest.repo.localPath || planning.workspaceDir || '';
-    const baseline = await resolveBaseline(repoDir, planning.checklist.targetBranch ?? null);
-    if (baseline) return { ok: true, value: { ...value, baselineRef: baseline.ref, baselineSha: baseline.sha } };
-    if (value.mode === 'command') {
-      const branch = planning.checklist.targetBranch ?? '(未声明)';
-      return {
-        ok: false, reason: 'baseline-unresolved',
-        guidance: [
-          '## 建链被拦截：无法解析验证基线（baseline-unresolved）',
-          `目标分支：${branch}；仓库：${repoDir || '(未知)'}`,
-          'command 声明的 source 必须能在基线提交中核对，因此基线不可解析时拒绝建链。',
-          '处理步骤：确认目标分支已推送到远端或本地存在，或改用 manual 声明后重试。',
-        ].join('\n'),
-      };
-    }
+  const plan = checked.value;
+  if (plan.mode === 'unavailable' || plan.docsOnly === true) return { ok: true, value: { plan, baseline: null } };
+  const repoDir = planning.checklist.manifest.repo.localPath || planning.workspaceDir || '';
+  const baseline = await resolveBaseline(repoDir, planning.checklist.targetBranch ?? null);
+  if (plan.existingRunner && !baseline) {
+    const branch = planning.checklist.targetBranch ?? '(未声明)';
+    return {
+      ok: false, reason: 'baseline-unresolved',
+      guidance: [
+        '## 建链被拦截：无法解析 TDD 基线（baseline-unresolved）',
+        `目标分支：${branch}；仓库：${repoDir || '(未知)'}`,
+        'existingRunner 的 source 必须能在基线提交中核对，因此基线不可解析时拒绝建卡。',
+        '处理步骤：确认目标分支已推送到远端或本地存在；无基线时改用 plan 形态（由 bootstrap 创建 source）。',
+      ].join('\n'),
+    };
   }
-  return { ok: true, value };
+  return { ok: true, value: { plan, baseline } };
 }
 
-function capabilityGuidance(
-  capability: CapabilityGateResult,
-  required: { presets: string[]; mcp: string[] },
-  cfg: PrefixRoutes,
-): string {
-  const lines = ['## 建链被拦截：能力缺失（capability-required）'];
-  if (capability.snapshot.openspec.state === 'blocked') {
-    lines.push('- OpenSpec：工作区不可用，先发送 ' + cfg.plan + ' <需求描述> 捕获工作区');
+/** 冻结快照缺项时的修法：全部回到澄清阶段处理，链内不补装。 */
+function capabilityGuidance(snapshot: CapabilitySnapshot | null, cfg: PrefixRoutes): string {
+  const lines = [`## 建链被拦截：${snapshot ? '能力快照不可用（capability-required）' : '缺少能力快照（clarification-incomplete: capabilities）'}`];
+  if (snapshot) {
+    for (const gap of capabilityGaps(snapshot)) lines.push('- ' + gap);
+    const missingMcp = MCP_SERVERS.filter((name) => !snapshot.mcp[name]);
+    if (missingMcp.length > 0) lines.push('- 未注册 MCP：' + missingMcp.join(', ') + '（插件不代装，先确认是否为本任务硬依赖并在宿主配置）');
+  } else {
+    lines.push('新链必须携带澄清阶段冻结的能力快照（三态：available / degraded / blocked），建链阶段不再探测。');
   }
-  if (capability.snapshot.presets.state === 'blocked') {
-    lines.push('- 必需 preset 缺失：' + required.presets.join(', ') + '（检查插件启动期 preset 安装/注册）');
-  }
-  const missingMcp = required.mcp.filter((name) => !capability.snapshot.mcp[name as 'tapd' | 'semble' | 'codegraph']);
-  if (missingMcp.length > 0) lines.push('- 必需 MCP 未注册：' + missingMcp.join(', ') + '（插件不代装，请先在宿主配置）');
-  lines.push('可选动作：安装 / 仅本地继续 / 取消。');
+  lines.push(`处理步骤：回到需求澄清清单（${cfg.plan} <需求描述> → planning_checklist_save）完成能力探测与安装/降级确认，再发 ${cfg.openspec} 建链。`);
+  lines.push('禁止：跳过澄清直接建链；禁止在建链后补装能力或再提问（链内零提问）。');
   return lines.join('\n');
 }
 
@@ -161,37 +154,36 @@ export async function handleOpenspecRoute(
       ].join('\n'),
     };
   }
-  const probe = deps.probe ?? createCapabilityProbe({ requiredPresets: deps.requiredPresets, requiredMcp: deps.requiredMcp });
-  const probed = await probe.probe(planning.checklist.manifest.repo.localPath || planning.workspaceDir, { workspaceDir: planning.workspaceDir });
-  const capability = resolveCapabilities({
-    ...probed,
-    workspaceDir: planning.workspaceDir,
-    requiredPresets: deps.requiredPresets ?? probed.requiredPresets,
-    requiredMcp: deps.requiredMcp ?? probed.requiredMcp,
-    ocrPackage: deps.ocrPackage ?? probed.ocrPackage ?? null,
-  });
-  if (capability.blocked) {
+  // 能力快照：澄清阶段已冻结，这里只校验与透传（不探测、不安装、不提问）
+  const capability = planning.checklist.capabilities;
+  if (!capability) {
     return {
-      kind: 'openspec', approved: false, reason: 'capability-required', rest: parsed.rest, capability,
-      guidance: capabilityGuidance(capability, {
-        presets: deps.requiredPresets ?? probed.requiredPresets,
-        mcp: deps.requiredMcp ?? probed.requiredMcp,
-      }, cfg),
+      kind: 'openspec', approved: false, reason: 'clarification-incomplete: capabilities', rest: parsed.rest,
+      guidance: capabilityGuidance(null, cfg),
     };
   }
-  // 验证声明：新链批准前必须已声明（旧清单缺失 → 拒绝建链，指回需求澄清）；基线只读解析在此完成
-  const verification = await resolveVerification(planning, cfg, deps.resolveBaseline ?? resolveVerificationBaseline);
-  if (!verification.ok) {
-    return { kind: 'openspec', approved: false, reason: verification.reason, rest: parsed.rest, guidance: verification.guidance, capability };
+  if (isCapabilitySnapshotBlocked(capability)) {
+    return {
+      kind: 'openspec', approved: false, reason: 'capability-required', rest: parsed.rest, capability,
+      guidance: capabilityGuidance(capability, cfg),
+    };
+  }
+  // TDD 计划：新链建卡前必须已冻结（旧清单缺失 → 拒绝建链，指回需求澄清）；基线只读解析在此完成
+  const tdd = await resolveTddPlan(planning, cfg, deps.resolveBaseline ?? resolveTddBaseline);
+  if (!tdd.ok) {
+    return { kind: 'openspec', approved: false, reason: tdd.reason, rest: parsed.rest, guidance: tdd.guidance, capability };
   }
   const chain = await service.createChain({
     title: buildChainTitle(planning.checklist.requirementName ?? planning.requirementName ?? null, parsed.rest, planning.checklist.spec.problem),
     ownerSessionId, workspaceDir: planning.workspaceDir,
     checklistContractVersion: 1, // 0.5.2：所有新 /openspec 链启用 checklist contract v1
-    capabilities: capability.snapshot,
+    capabilities: capability,
   }, 'human');
   // targetBranch：清单声明（P 产出/human 确认）→ 规格卡字段；缺省 null（闸门回落 body 文本）
-  const card = await service.createSpecCard(chain.id, planning.checklist.spec, 'human', planning.checklist.targetBranch ?? null, verification.value);
+  const card = await service.createSpecCard(
+    chain.id, planning.checklist.spec, 'human', planning.checklist.targetBranch ?? null,
+    tdd.value.plan, tdd.value.baseline,
+  );
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(仓库事实)', kind: 'file-prefetch', ref: planning.checklist.manifest.repo.localPath }, 'v');
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: planning.checklistRef }, 'v');
   await service.approveSpecCard(card.id, 'human');

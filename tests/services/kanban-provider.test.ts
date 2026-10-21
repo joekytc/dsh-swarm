@@ -111,7 +111,6 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
       checklistContractVersion: 1,
       artifactsPath: join(repo, 'openspec', 'changes', 'add-tab'),
       tasksPath: join(repo, TASKS_REL),
-      taskRefs: ['1.1', '1.2'],
     };
     return { root, repo, wt, provider, chainId: '', pTaskId: '', dTaskId: '', contract };
   }
@@ -171,15 +170,14 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
-  it('文件已勾但绑定提交未含转移 diff → checklist-commit-mismatch', async () => {
+  it('worktree 已勾且进度差 >0：绑定提交无 tasks.md 翻转也通过（复选框进度是唯一基线）', async () => {
     const env = setup();
     try {
       await buildCards(env);
-      // worktree 副本原地翻成全勾（不提交）；绑定提交=主仓 plan 提交（只新增 [ ] 源文件，无转移 diff）
       writeTasks(env.wt, TASKS_DONE);
-      // 绑定提交=主仓 plan 提交（只新增 [ ] 源文件）；worktree 副本虽已全勾，但绑定提交无 [ ]→[x] 转移
-      await expect(env.provider.service.completeTask(env.dTaskId, dHandoff(env, git(env.repo, 'rev-parse', 'HEAD').trim()), 'd', { boundTaskId: env.dTaskId }))
-        .rejects.toThrow(/checklist-commit-mismatch: 1\.1, 1\.2/);
+      // 绑定提交=主仓 plan 提交（只新增 [ ] 源文件，无转移 diff）；进度差由 worktree 真实勾选态承担。
+      const done = await env.provider.service.completeTask(env.dTaskId, dHandoff(env, git(env.repo, 'rev-parse', 'HEAD').trim()), 'd', { boundTaskId: env.dTaskId });
+      expect(done.status).toBe('done');
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
@@ -324,7 +322,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
   /** 建仓（main + 初始提交）+ legacy 链 + P/D 卡（D 已 running）；plainDir=true 时 D 执行目录为非 git 目录。
    *  shell=null 表示**不挂载**宿主执行器（模拟 `ctx.get('shell')` 不可用）；缺省挂载假执行器并计数。
    *  活会话注册表以空数组注入（测试按键入内容断言日志闸留痕）。 */
-  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean; markerRepo?: string; baselineFiles?: Record<string, string>; verification?: unknown | ((repo: string) => unknown) } = {}): Promise<Env> {
+  async function setup(dBody: string, plainDir: boolean, opts: { shell?: ShellImpl | null; targetRepo?: boolean; markerRepo?: string; baselineFiles?: Record<string, string>; tddPlan?: unknown | ((repo: string) => unknown) } = {}): Promise<Env> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-gate-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'wt-feat');
@@ -369,8 +367,15 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     const provider = new KanbanProvider(ctx, cfg, configProvider);
     const svc = provider.service;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
-    const verification = typeof opts.verification === 'function' ? (opts.verification as (repo: string) => unknown)(repo) : opts.verification;
-    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, verification as never);
+    const frozen = typeof opts.tddPlan === 'function' ? (opts.tddPlan as (repo: string) => unknown)(repo) : opts.tddPlan;
+    const frozenPlan = (frozen as { plan?: unknown } | undefined)?.plan;
+    const frozenBaseline = (frozen as { baselineSha?: string | null } | undefined)?.baselineSha;
+    const card = await svc.createSpecCard(
+      chain.id,
+      { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+      'human', null, frozenPlan as never,
+      frozenBaseline ? { ref: 'main', sha: frozenBaseline } : null,
+    );
     await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
     await svc.approveSpecCard(card.id, 'human');
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
@@ -424,17 +429,31 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     metadata: {
       worktree_dir: env.wt, commit_hash: commitHash, branch: 'feat',
       changed_files: ['Makefile'], push: 'origin/feat',
-      tdd: { runner: 'unit', command, source: 'Makefile#test', test_files: ['tests/a.test.js'], test_first: true },
+      tdd: {
+        runner: 'unit', command, source: 'Makefile#test', test_files: ['tests/a.test.ts'], test_first: true,
+        red: { commit: commitHash, exit: 1, output: 'FAIL tests/a.test.ts' },
+        green: { commit: commitHash, exit: 0 },
+      },
     },
     completedAt: Date.now(),
   });
 
-  describe('verification declaration gate', () => {
+  describe('tdd plan gate', () => {
     const BASELINE_MAKEFILE = 'build:\n\tgo build ./...\ntest:\n\tgo test ./...\n';
-    const commandDeclaration = (baselineSha: string, testFiles: string[] = []) => ({
-      version: 1, mode: 'command', command: 'go test ./...', source: 'Makefile#test',
-      baselineRef: 'main', baselineSha, ...(testFiles.length ? { testFiles } : {}),
+    const commandPlan = (baselineSha: string) => ({
+      plan: {
+        version: 1, mode: 'tdd',
+        existingRunner: {
+          runner: 'go-unit', command: ['go', 'test', './...'], source: 'Makefile#test',
+          testPattern: ['tests/**/*.test.ts'], evidence: ['Makefile#test'],
+        },
+      },
+      baselineSha,
     });
+    const docsOnlyPlan = {
+      plan: { version: 1, mode: 'tdd', docsOnly: true },
+      baselineSha: null,
+    };
     const commitFile = (env: Env, path: string, content: string): string => {
       mkdirSync(join(env.wt, path, '..'), { recursive: true });
       writeFileSync(join(env.wt, path), content);
@@ -446,7 +465,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     it('executes the declared command when tdd matches verbatim and the baseline source exists', async () => {
       const env = await setup('', false, {
         baselineFiles: { Makefile: BASELINE_MAKEFILE },
-        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
         const command = 'go test ./...';
@@ -459,15 +478,15 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       } finally { rmSync(env.root, { recursive: true, force: true }); }
     });
 
-    it('bounces when tdd.command differs from the declaration', async () => {
+    it('bounces when tdd.command differs from the frozen plan', async () => {
       const env = await setup('', false, {
         baselineFiles: { Makefile: BASELINE_MAKEFILE },
-        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
         const hash = commitFile(env, 'src/a.ts', 'export const a = 1;\n');
         await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'npm test', hash), 'd', { boundTaskId: env.dTaskId }))
-          .rejects.toThrow(/验证声明/);
+          .rejects.toThrow(/TDD 计划/);
         expect(env.shellCalls).toEqual([]);
         expect(await kinds(env)).toContain('task/gate-failed');
       } finally { rmSync(env.root, { recursive: true, force: true }); }
@@ -475,7 +494,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
 
     it('bounces when the declared source does not exist in the baseline', async () => {
       const env = await setup('', false, {
-        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
         const hash = commitMakefile(env, 'go test ./...');
@@ -488,13 +507,16 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     it('allows a new test file under an existing runner (absent from baseline)', async () => {
       const env = await setup('', false, {
         baselineFiles: { Makefile: BASELINE_MAKEFILE },
-        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim(), ['tests/new.test.ts']),
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
         const hash = commitFile(env, 'tests/new.test.ts', 'it("x", () => {});\n');
         const handoff = tddHandoff(env, 'go test ./...', hash);
         handoff.metadata.changed_files = ['tests/new.test.ts'];
-        handoff.metadata.tdd = { runner: 'unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/new.test.ts'], test_first: true };
+        handoff.metadata.tdd = {
+          runner: 'unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/new.test.ts'], test_first: true,
+          red: { commit: hash, exit: 1, output: 'FAIL tests/new.test.ts' }, green: { exit: 0 },
+        };
         const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
         expect(done.status).toBe('done');
       } finally { rmSync(env.root, { recursive: true, force: true }); }
@@ -503,23 +525,49 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     it('bounces when new infrastructure (dependency manifest) is added', async () => {
       const env = await setup('', false, {
         baselineFiles: { Makefile: BASELINE_MAKEFILE },
-        verification: (repo: string) => commandDeclaration(git(repo, 'rev-parse', 'HEAD').trim()),
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
         const hash = commitFile(env, 'package.json', '{"scripts":{"test":"go test ./..."}}\n');
         await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'go test ./...', hash), 'd', { boundTaskId: env.dTaskId }))
-          .rejects.toThrow(/基建/);
+          .rejects.toThrow(/基建|计划外/);
         expect(env.shellCalls).toEqual([]);
       } finally { rmSync(env.root, { recursive: true, force: true }); }
     });
 
-    it('manual declaration skips execution and requires the declared skipped reason', async () => {
+    it('bounces when package.json gains a dependency outside the frozen plan', async () => {
       const env = await setup('', false, {
-        verification: { version: 1, mode: 'manual', reason: '仓库无验证设施', manual: ['人工核对页面计数'] },
+        baselineFiles: { Makefile: BASELINE_MAKEFILE, 'package.json': '{"name":"x","scripts":{"test":"go test ./..."}}\n' },
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
       });
       try {
+        const hash = commitFile(env, 'package.json', '{"name":"x","scripts":{"test":"go test ./..."},"devDependencies":{"jest":"^29"}}\n');
+        await expect(env.provider.service.completeTask(env.dTaskId, tddHandoff(env, 'go test ./...', hash), 'd', { boundTaskId: env.dTaskId }))
+          .rejects.toThrow(/jest/);
+        expect(env.shellCalls).toEqual([]);
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('accepts RED evidence whose test commit predates the implementation commit', async () => {
+      const env = await setup('', false, {
+        baselineFiles: { Makefile: BASELINE_MAKEFILE },
+        tddPlan: (repo: string) => commandPlan(git(repo, 'rev-parse', 'HEAD').trim()),
+      });
+      try {
+        const redCommit = commitFile(env, 'tests/a.test.ts', 'it("x", () => {});\n');
+        const implCommit = commitFile(env, 'src/a.ts', 'export const a = 1;\n');
+        const handoff = tddHandoff(env, 'go test ./...', implCommit);
+        handoff.metadata.tdd = { ...(handoff.metadata.tdd as object), red: { commit: redCommit, exit: 1, output: 'FAIL tests/a.test.ts' } };
+        const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
+        expect(done.status).toBe('done');
+      } finally { rmSync(env.root, { recursive: true, force: true }); }
+    });
+
+    it('docs-only plan skips execution and requires the docs-only skipped reason', async () => {
+      const env = await setup('', false, { tddPlan: docsOnlyPlan });
+      try {
         const handoff = dHandoff(env);
-        handoff.metadata.tdd = { skipped: { reason: '仓库无验证设施' } };
+        handoff.metadata.tdd = { skipped: { reason: 'docs-only' } };
         const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
         expect(done.status).toBe('done');
         expect(env.shellCalls).toEqual([]);
@@ -527,10 +575,8 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       } finally { rmSync(env.root, { recursive: true, force: true }); }
     });
 
-    it('manual declaration bounces a missing or mismatched skipped reason', async () => {
-      const env = await setup('', false, {
-        verification: { version: 1, mode: 'manual', reason: '仓库无验证设施', manual: ['人工核对页面计数'] },
-      });
+    it('docs-only plan bounces a missing or mismatched skipped reason', async () => {
+      const env = await setup('', false, { tddPlan: docsOnlyPlan });
       try {
         const handoff = dHandoff(env);
         handoff.metadata.tdd = { skipped: { reason: '别的原因' } };

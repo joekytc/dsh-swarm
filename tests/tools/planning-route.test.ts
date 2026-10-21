@@ -15,7 +15,7 @@ const baseChecklist = {
   manifest: { repo: { localPath: '/ws', dirtyFiles: [] }, files: [] },
   clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-  verification: { version: 1, mode: 'manual', reason: '本用例无验证设施', manual: ['人工核对建链结果'] },
+  tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
 };
 
 describe('main-session planning route (v2)', () => {

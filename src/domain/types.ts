@@ -1,6 +1,6 @@
 // src/domain/types.ts
 import type { CapabilitySnapshot } from './capability.js';
-import type { VerificationDeclarationV1 } from './verification.js';
+import type { TddPlanV1 } from './tdd-plan.js';
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 // 'execute'：D 阶段=执行者（实际写代码/git 提交推送）；'align' 保留兼容旧链路（只读对齐/校验语义已废弃）。
 // 'review-plan'：PT 计划评审卡；'review-impl'：DT 实现评审卡。
@@ -75,6 +75,7 @@ export type EventKind =
   | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived'
   | 'task/gate-passed' | 'task/gate-failed' // 实测闸：completeTask 实测执行结果（gateHook 装配层注入，human 无豁免）
   | 'task/gate-skipped' // 实测闸"本该跑却没跑"警报（PR1 互证：④声明跳过-纯文档放行留痕）
+  | 'task/checklist-validated' // OpenSpec tasks.md 校验来源（local 本地解析 / cli 严格校验）
   | 'task/failed'
   | 'task/renamed' // 任务标题改名（GUI human only）
   | 'review/passed' | 'review/failed' | 'review/gave-up'
@@ -93,8 +94,9 @@ export interface SpecCardSections {
 
 /** OpenSpec checklist 生命周期闸裁决（checklistLifecycleHook，独立于 gateHook 单槽）：
  *  ok=false → task/blocked + 拒绝 complete；legacy → 兼容放行（链级 warning 去重留痕）；null=阶段不适用。 */
+export type ChecklistValidator = 'local' | 'cli';
 export type ChecklistLifecycleVerdict =
-  | { ok: true }
+  | { ok: true; validator: ChecklistValidator }
   | { ok: false; reason: string }
   | { legacy: true; warning: string }
   | null;
@@ -128,8 +130,11 @@ export interface SpecCard {
   attachments: SpecCardAttachment[];
   /** diff 反证基准与合入目标分支；null=未声明（闸门回落 body 的 TARGET_BRANCH 解析）。 */
   targetBranch: string | null;
-  /** 人工批准的验证声明；null=旧链（闸留痕 alarm-skip:verification-missing）。 */
-  verification?: VerificationDeclarationV1 | null;
+  /** 澄清阶段冻结的 TDD 计划；null=旧链（闸留痕 alarm-skip:tdd-plan-missing）。 */
+  tddPlan?: TddPlanV1 | null;
+  /** existingRunner 的 source 核对基线；null=未解析/plan 形态。 */
+  baselineRef?: string | null;
+  baselineSha?: string | null;
   rawDialogueRef: string | null;
   approvedAt: number | null;
   approvedBy: string | null;

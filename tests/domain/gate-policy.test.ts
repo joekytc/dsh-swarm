@@ -2,9 +2,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifySkippedDeclaration, classifyTestFilesDeclaration, deriveGatePlan, resolveDiffBase, branchMatches,
-  resolveGateVerdict, evaluateVerificationGate, type ExecutePlan, type GateRunFact, type VerificationGateFacts,
+  resolveGateVerdict, evaluateTddGate, type ExecutePlan, type GateRunFact, type TddGateFacts,
 } from '../../src/domain/gate-policy.js';
-import type { VerificationDeclarationV1 } from '../../src/domain/verification.js';
+import type { TddPlanV1 } from '../../src/domain/tdd-plan.js';
 
 const base = { assignee: 'd', mode: 'execute', config: { enabled: true } };
 const wt = { worktree_dir: '/wt/x' };
@@ -135,114 +135,262 @@ describe('deriveGatePlan（执行语义：前置门 → execute）', () => {
   });
 });
 
-describe('evaluateVerificationGate（验证声明闸：一致性 + 基线 source + 禁自建）', () => {
-  const declaration: VerificationDeclarationV1 = {
-    version: 1, mode: 'command', command: 'go test ./...', source: 'Makefile#test',
-    testFiles: ['tests/a.test.ts'], baselineRef: 'main', baselineSha: 'abc123',
+describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自建）', () => {
+  const plan: TddPlanV1 = {
+    version: 1,
+    mode: 'tdd',
+    existingRunner: {
+      runner: 'go-unit', command: ['go', 'test', './...'], source: 'Makefile#test',
+      testPattern: ['tests/**/*.test.ts'], evidence: ['Makefile#test'],
+    },
   };
-  const meta = (tdd: unknown) => ({ tdd }) as Record<string, unknown>;
-  const aligned = { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/a.test.ts'] };
-  const facts = (over: Partial<VerificationGateFacts> = {}): VerificationGateFacts => ({
+  const meta = (tdd: unknown) => ({ commit_hash: 'commit-impl', tdd }) as Record<string, unknown>;
+  const aligned = {
+    runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['tests/a.test.ts'],
+    red: { commit: 'commit-impl', exit: 1, output: 'FAIL tests/a.test.ts' },
+    green: { exit: 0 },
+  };
+  const facts = (over: Partial<TddGateFacts> = {}): TddGateFacts => ({
     baselineSha: 'abc123',
     baselineFileExists: (p) => p === 'Makefile',
     baselineFileContains: (p, needle) => p === 'Makefile' && needle === 'go test ./...',
     diff: [{ status: 'M', path: 'src/a.ts' }, { status: 'A', path: 'tests/a.test.ts' }],
+    baselineFileContent: (p) => (p === 'package.json' ? '{"name":"x"}' : null),
+    currentFileContent: (p) => (p === 'package.json' ? '{"name":"x"}' : null),
+    isAncestor: (a, b) => a === b || (a === 'commit-red' && b === 'commit-impl'),
     ...over,
   });
 
-  it('旧链无声明 → ok + alarm-skip:verification-missing（不阻断）', () => {
-    expect(evaluateVerificationGate(null, meta(aligned), facts())).toEqual({ ok: true, alarms: ['alarm-skip:verification-missing'] });
+  it('旧链无计划 → ok + alarm-skip:tdd-plan-missing（不阻断）', () => {
+    expect(evaluateTddGate(null, meta(aligned), facts())).toEqual({ ok: true, alarms: ['alarm-skip:tdd-plan-missing'] });
   });
 
-  it('command 声明与 tdd 逐字一致 + 基线 source 成立 → ok', () => {
-    expect(evaluateVerificationGate(declaration, meta(aligned), facts())).toEqual({ ok: true, alarms: [] });
+  it('计划与 tdd 逐字一致 + 基线 source 成立 → ok', () => {
+    expect(evaluateTddGate(plan, meta(aligned), facts())).toEqual({ ok: true, alarms: [] });
   });
 
   it('命令不一致 → bounce（带期望与实际）', () => {
-    const r = evaluateVerificationGate(declaration, meta({ ...aligned, command: 'npm test' }), facts());
+    const r = evaluateTddGate(plan, meta({ ...aligned, command: 'npm test' }), facts());
     expect(r.ok).toBe(false);
     expect(r.reason).toContain('go test ./...');
     expect(r.reason).toContain('npm test');
   });
 
   it('source 不一致 → bounce', () => {
-    expect(evaluateVerificationGate(declaration, meta({ ...aligned, source: 'package.json#scripts.test' }), facts()).ok).toBe(false);
+    expect(evaluateTddGate(plan, meta({ ...aligned, source: 'package.json#scripts.test' }), facts()).ok).toBe(false);
   });
 
-  it('baselineSha 为空 → bounce（command 必须有基线）', () => {
-    expect(evaluateVerificationGate(declaration, meta(aligned), facts({ baselineSha: null })).ok).toBe(false);
+  it('existingRunner 无基线 → bounce', () => {
+    expect(evaluateTddGate(plan, meta(aligned), facts({ baselineSha: null })).ok).toBe(false);
   });
 
   it('source 文件在基线不存在 → bounce', () => {
-    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ baselineFileExists: () => false }));
+    const r = evaluateTddGate(plan, meta(aligned), facts({ baselineFileExists: () => false }));
     expect(r.ok).toBe(false);
     expect(r.reason).toContain('Makefile');
   });
 
   it('基线内容不含命令/脚本名 → bounce', () => {
-    expect(evaluateVerificationGate(declaration, meta(aligned), facts({ baselineFileContains: () => false })).ok).toBe(false);
+    expect(evaluateTddGate(plan, meta(aligned), facts({ baselineFileContains: () => false })).ok).toBe(false);
   });
 
-  it('test_files 未出现在当前 diff/worktree → bounce', () => {
-    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'M', path: 'src/a.ts' }] }));
+  it('计划声明的 test_files 未出现在当前 diff/worktree → bounce', () => {
+    const planned: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      plan: {
+        runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'],
+        source: 'package.json#devDependencies.vitest', devDependencies: { vitest: '^3' }, writeFiles: [],
+        testFiles: ['tests/a.test.ts'], testSkeleton: 'tests/a.test.ts',
+        installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'], probeCommand: ['npx', 'vitest', '--version'],
+      },
+    };
+    const alignedPlan = {
+      command: 'npx vitest run {testFile}', source: 'package.json#devDependencies.vitest', test_files: ['tests/a.test.ts'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' }, green: { exit: 0 },
+    };
+    const r = evaluateTddGate(planned, meta(alignedPlan), facts({ baselineSha: null, diff: [{ status: 'M', path: 'src/a.ts' }] }));
     expect(r.ok).toBe(false);
     expect(r.reason).toContain('tests/a.test.ts');
   });
 
   it('既有 runner 下新增测试文件（基线不存在）→ 通过', () => {
-    const decl = { ...declaration, testFiles: ['tests/new.test.ts'] };
-    const r = evaluateVerificationGate(decl, meta({ ...aligned, test_files: ['tests/new.test.ts'] }),
+    const r = evaluateTddGate(plan, meta({ ...aligned, test_files: ['tests/new.test.ts'] }),
       facts({ diff: [{ status: 'A', path: 'tests/new.test.ts' }] }));
     expect(r).toEqual({ ok: true, alarms: [] });
   });
 
   it('新增依赖锁文件 / runner 配置 → bounce', () => {
     for (const path of ['package-lock.json', 'vitest.config.ts', 'pnpm-lock.yaml']) {
-      const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'A', path }, { status: 'A', path: 'tests/a.test.ts' }] }));
+      const r = evaluateTddGate(plan, meta(aligned), facts({ diff: [{ status: 'A', path }, { status: 'A', path: 'tests/a.test.ts' }] }));
       expect(r.ok, path).toBe(false);
     }
   });
 
   it('新增 Makefile 且基线无对应 source → bounce', () => {
-    const r = evaluateVerificationGate(declaration, meta(aligned), facts({
+    const r = evaluateTddGate(plan, meta(aligned), facts({
       baselineFileExists: () => false, diff: [{ status: 'A', path: 'Makefile' }],
     }));
     expect(r.ok).toBe(false);
   });
 
   it('修改既有 package.json 但不引入新依赖/脚本 → 允许', () => {
-    const r = evaluateVerificationGate(declaration, meta(aligned), facts({ diff: [{ status: 'M', path: 'package.json' }, { status: 'A', path: 'tests/a.test.ts' }] }));
+    const r = evaluateTddGate(plan, meta(aligned), facts({ diff: [{ status: 'M', path: 'package.json' }, { status: 'A', path: 'tests/a.test.ts' }] }));
     expect(r.ok).toBe(true);
   });
 
-  it('manual 声明：reason 匹配 + skipped → ok；无 skipped 或 reason 不等 → bounce', () => {
-    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
-    expect(evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ baselineSha: 'abc123' })))
+  it('docsOnly：reason=docs-only + 纯文档 → ok；缺失/不等 → bounce；新增基建 → bounce', () => {
+    const docsPlan: TddPlanV1 = { version: 1, mode: 'tdd', docsOnly: true };
+    expect(evaluateTddGate(docsPlan, meta({ skipped: { reason: 'docs-only' } }), facts({ diff: [{ status: 'M', path: 'README.md' }] })))
       .toEqual({ ok: true, alarms: [] });
-    expect(evaluateVerificationGate(manual, meta({}), facts()).ok).toBe(false);
-    const mismatch = evaluateVerificationGate(manual, meta({ skipped: { reason: '其他原因' } }), facts());
-    expect(mismatch.ok).toBe(false);
-    expect(mismatch.reason).toContain('无验证设施');
+    expect(evaluateTddGate(docsPlan, meta({}), facts()).ok).toBe(false);
+    expect(evaluateTddGate(docsPlan, meta({ skipped: { reason: 'other' } }), facts()).ok).toBe(false);
+    expect(evaluateTddGate(docsPlan, meta({ skipped: { reason: 'docs-only' } }), facts({ diff: [{ status: 'A', path: 'package.json' }] })).ok).toBe(false);
   });
 
-  it('manual 基线不可解析 → ok + alarm-skip:baseline-unresolved', () => {
-    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
-    expect(evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ baselineSha: null })))
-      .toEqual({ ok: true, alarms: ['alarm-skip:baseline-unresolved'] });
+  it('unavailable：reason + evidence + DT 审批标记齐备才放行', () => {
+    const unavailable: TddPlanV1 = { version: 1, mode: 'unavailable', unavailable: { reason: '无 Node 环境', evidence: ['node --version 失败'] } };
+    const r = evaluateTddGate(unavailable, meta({}), facts());
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('unavailableApproved');
+    expect(evaluateTddGate(unavailable, meta({ unavailableApproved: true }), facts()))
+      .toEqual({ ok: true, alarms: ['alarm-skip:tdd-unavailable'] });
+    const bare: TddPlanV1 = { version: 1, mode: 'unavailable', unavailable: { reason: '', evidence: [] } };
+    expect(evaluateTddGate(bare, meta({ unavailableApproved: true }), facts()).ok).toBe(false);
   });
 
-  it('manual 新增基建 → bounce', () => {
-    const manual: VerificationDeclarationV1 = { version: 1, mode: 'manual', reason: '无验证设施', manual: ['人工核对'] };
-    for (const path of ['package.json', 'Makefile', 'tests/harness/verify.py']) {
-      const r = evaluateVerificationGate(manual, meta({ skipped: { reason: '无验证设施' } }), facts({ diff: [{ status: 'A', path }] }));
-      if (path === 'tests/harness/verify.py') expect(r.ok, path).toBe(true);
-      else expect(r.ok, path).toBe(false);
-    }
+  it('代码变更声明 tdd.skipped → bounce', () => {
+    expect(evaluateTddGate(plan, meta({ ...aligned, skipped: { reason: 'docs-only' } }), facts()).ok).toBe(false);
+  });
+
+  it('plan 形态：source 由 bootstrap 创建，无基线也通过；新增基建超出 writeFiles → bounce', () => {
+    const bootstrap: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      plan: {
+        runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'],
+        source: 'package.json#devDependencies.vitest', devDependencies: { vitest: '^3' },
+        writeFiles: [{ path: 'vitest.config.ts', content: 'export default {};', sha256: 'a'.repeat(64) }],
+        testFiles: ['tests/a.spec.ts'], testSkeleton: 'tests/a.spec.ts',
+        installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'], probeCommand: ['npx', 'vitest', '--version'],
+      },
+    };
+    const bootstrapMeta = {
+      command: 'npx vitest run {testFile}', source: 'package.json#devDependencies.vitest', test_files: ['tests/a.spec.ts'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' }, green: { exit: 0 },
+    };
+    const ok = evaluateTddGate(bootstrap, meta(bootstrapMeta), facts({
+      baselineSha: null,
+      diff: [{ status: 'A', path: 'vitest.config.ts' }, { status: 'A', path: 'tests/a.spec.ts' }],
+    }));
+    expect(ok).toEqual({ ok: true, alarms: [] });
+    const superset = evaluateTddGate(bootstrap, meta(bootstrapMeta), facts({
+      baselineSha: null,
+      diff: [{ status: 'A', path: 'vitest.config.ts' }, { status: 'A', path: 'jest.config.ts' }, { status: 'A', path: 'tests/a.spec.ts' }],
+    }));
+    expect(superset.ok).toBe(false);
   });
 
   it('闸不执行命令：纯函数只消费事实（无 spawn 依赖）', () => {
-    const r = evaluateVerificationGate(declaration, meta(aligned), facts());
+    const r = evaluateTddGate(plan, meta(aligned), facts());
     expect(Object.keys(r).sort()).toEqual(['alarms', 'ok']);
+  });
+
+  const bootstrapPlan = (source: string): TddPlanV1 => ({
+    version: 1, mode: 'tdd',
+    plan: {
+      runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'], source,
+      devDependencies: { vitest: '^3' },
+      writeFiles: [{ path: 'vitest.config.ts', content: 'export default {};', sha256: 'a'.repeat(64) }],
+      testFiles: ['tests/a.spec.ts'], testSkeleton: 'tests/a.spec.ts',
+      installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'], probeCommand: ['npx', 'vitest', '--version'],
+    },
+  });
+  const bootstrapDiff = [{ status: 'A', path: 'vitest.config.ts' }, { status: 'A', path: 'tests/a.spec.ts' }];
+  const bootstrapDecl = (source: string) => ({
+    command: 'npx vitest run {testFile}', source, test_files: ['tests/a.spec.ts'],
+    red: { commit: 'commit-impl', exit: 1, output: 'FAIL' }, green: { exit: 0 },
+  });
+
+  it('plan.source 必须属于 writeFiles 或 devDependencies', () => {
+    const r = evaluateTddGate(bootstrapPlan('scripts/run.sh#test'), meta(bootstrapDecl('scripts/run.sh#test')),
+      facts({ baselineSha: null, diff: bootstrapDiff }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('writeFiles');
+    expect(evaluateTddGate(bootstrapPlan('package.json#devDependencies.vitest'), meta(bootstrapDecl('package.json#devDependencies.vitest')),
+      facts({ baselineSha: null, diff: bootstrapDiff }))).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('bootstrap 依赖超集 / 计划外 scripts → bounce（计划内依赖放行）', () => {
+    const declared = bootstrapDecl('package.json#devDependencies.vitest');
+    const withContent = (current: string) => facts({
+      baselineSha: null, diff: bootstrapDiff,
+      baselineFileContent: () => '{"name":"x"}', currentFileContent: () => current,
+    });
+    expect(evaluateTddGate(bootstrapPlan('package.json#devDependencies.vitest'), meta(declared),
+      withContent('{"name":"x","devDependencies":{"vitest":"^3"}}'))).toEqual({ ok: true, alarms: [] });
+    const extraDep = evaluateTddGate(bootstrapPlan('package.json#devDependencies.vitest'), meta(declared),
+      withContent('{"name":"x","devDependencies":{"vitest":"^3","jest":"^29"}}'));
+    expect(extraDep.ok).toBe(false);
+    expect(extraDep.reason).toContain('jest');
+    const extraScript = evaluateTddGate(bootstrapPlan('package.json#devDependencies.vitest'), meta(declared),
+      withContent('{"name":"x","devDependencies":{"vitest":"^3"},"scripts":{"test":"vitest"}}'));
+    expect(extraScript.ok).toBe(false);
+    expect(extraScript.reason).toContain('scripts');
+  });
+
+  it('existingRunner 声明的 test_files 不匹配 testPattern → bounce', () => {
+    const r = evaluateTddGate(plan, meta({ ...aligned, test_files: ['src/a.ts'] }), facts());
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('testPattern');
+  });
+
+  it('RED ①：测试提交早于实现提交 → 通过', () => {
+    expect(evaluateTddGate(plan, meta({ ...aligned, red: { commit: 'commit-red', exit: 0 } }), facts()))
+      .toEqual({ ok: true, alarms: [] });
+  });
+
+  it('RED ②：同提交 + exit 非 0 + 失败输出 → 通过', () => {
+    expect(evaluateTddGate(plan, meta(aligned), facts())).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('RED ③：无提交顺序可判定 → alarm-verify:tdd-red-dt 留痕放行', () => {
+    const r = evaluateTddGate(plan, meta({ ...aligned, red: { commit: 'unknown', exit: 1, output: 'FAIL' } }),
+      facts({ isAncestor: undefined }));
+    expect(r.ok).toBe(true);
+    expect(r.alarms).toContain('alarm-verify:tdd-red-dt');
+  });
+
+  it('RED 三种形态都不成立 → bounce 且 reason 列出合法形态', () => {
+    const { red: _red, ...withoutRed } = aligned;
+    const r = evaluateTddGate(plan, meta(withoutRed), facts());
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('测试提交早于实现提交');
+    expect(r.reason).toContain('red.exit');
+    expect(r.reason).toContain('DT');
+    const noOutput = evaluateTddGate(plan, meta({ ...aligned, red: { commit: 'commit-impl', exit: 1, output: '  ' } }), facts());
+    expect(noOutput.ok).toBe(false);
+    const later = evaluateTddGate(plan, meta({ ...aligned, red: { commit: 'commit-later', exit: 1, output: 'FAIL' } }), facts());
+    expect(later.ok).toBe(false);
+  });
+
+  it('GREEN 缺失或 exit 非 0 → bounce', () => {
+    const { green: _green, ...withoutGreen } = aligned;
+    expect(evaluateTddGate(plan, meta(withoutGreen), facts()).ok).toBe(false);
+    const failed = evaluateTddGate(plan, meta({ ...aligned, green: { exit: 1 } }), facts());
+    expect(failed.ok).toBe(false);
+    expect(failed.reason).toContain('GREEN');
+  });
+
+  it('docsOnly 只允许纯文档/配置；代码文件或 package.json scripts 变更 → bounce', () => {
+    const docsPlan: TddPlanV1 = { version: 1, mode: 'tdd', docsOnly: true };
+    const docsMeta = { skipped: { reason: 'docs-only' } };
+    expect(evaluateTddGate(docsPlan, meta(docsMeta), facts({ diff: [{ status: 'M', path: 'src/a.ts' }] })).ok).toBe(false);
+    expect(evaluateTddGate(docsPlan, meta(docsMeta),
+      facts({ diff: [{ status: 'M', path: 'docs/a.md' }, { status: 'M', path: 'config.yml' }] })).ok).toBe(true);
+    expect(evaluateTddGate(docsPlan, meta(docsMeta), facts({
+      diff: [{ status: 'M', path: 'package.json' }],
+      baselineFileContent: () => '{"name":"x"}',
+      currentFileContent: () => '{"name":"x","scripts":{"test":"vitest"}}',
+    })).ok).toBe(false);
   });
 });
 

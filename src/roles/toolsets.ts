@@ -417,8 +417,19 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     }
     // ocr_review：ocr CLI 三子命令（preview/rule/managed）；未安装/托管未配置在 execute 内降级引导，注册无条件。
     // 目标仓库由 execute 内解析（repo 参数 → exec.agent.session.header.cwd）——不注入 cwd，
-    // 避免回退到插件进程目录（非仓库，ocr 必报 not a git repository）。
-    registry.register(buildOcrReviewTool({ getCaller: caller }));
+    // 避免回退到插件进程目录（非仓库，ocr 必报 not a git repository）。能力快照取任务期冻结值，缺少时按 managed。
+    registry.register(buildOcrReviewTool({
+      getCaller: caller,
+      ocrMode: async (taskId) => {
+        if (!taskId) return undefined;
+        const state = await deps.kanban.snapshot();
+        return state.tasks.get(taskId)?.capabilities?.ocr?.mode;
+      },
+      commentTask: async (taskId, body) => { await deps.kanban.comment(taskId, body, 'system'); },
+      emitProgress: (event) => {
+        (agentCtx as unknown as { emit?: (name: string, payload: unknown) => void }).emit?.('tool/progress', event);
+      },
+    }));
   } else if (role === 'v') {
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
@@ -1073,7 +1084,12 @@ export function registerStandaloneReviewerTools(ctx: Context, configProvider: Co
   const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
     ? { actor: 'dt' } // Bare direct-call compatibility for tests.
     : resolveCaller(exec, undefined, ctx);
-  registry.register(guardToolDefinition(buildOcrReviewTool({ getCaller: caller }))); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
+  registry.register(guardToolDefinition(buildOcrReviewTool({
+    getCaller: caller,
+    emitProgress: (event) => {
+      (ctx as unknown as { emit?: (name: string, payload: unknown) => void }).emit?.('tool/progress', event);
+    },
+  }))); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
   const kbMode = configProvider.mode;
   const wiki = (kbMode === 'local'
     ? new LocalWikiClient(ensureLocalKbRoot())

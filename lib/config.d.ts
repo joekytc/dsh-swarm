@@ -99,5 +99,10 @@ export interface KanbanConfig {
      *  宿主 preset 体系演化/部署自定义模式 id 时改配置即可，无需改代码。
      *  写面仍由 wiki_write 工具内 assertAllowedWikiPagePath 六类命名空间白名单硬约束。 */
     wikiWritePresets: string[];
+    /** TDD bootstrap 只对 spike 验证过的栈自动执行；其余栈只回填计划，由 D 手动执行。 */
+    tddBootstrap: {
+        enabled: boolean;
+        verifiedStacks: string[];
+    };
 }
 export declare const Config: Schema<KanbanConfig>;

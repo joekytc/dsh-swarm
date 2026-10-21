@@ -18,7 +18,6 @@ async function createV1DtReview(svc: KanbanService) {
     checklistContractVersion: 1 as const,
     artifactsPath: '/repo/openspec/changes/a',
     tasksPath: '/repo/openspec/changes/a/tasks.md',
-    taskRefs: ['1.1', '1.2'],
   };
   await svc.claimTask(p.id, 'system');
   await svc.completeTask(p.id, {
@@ -237,21 +236,12 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('v1 DT rejects issue refs outside the checklist contract before completing the review task', async () => {
+  it('v1 DT leaves issue-ref scope to the tasks.md lifecycle gate', async () => {
     const { svc, dir } = await fresh();
     try {
       const { review } = await createV1DtReview(svc);
-      const before = await svc.snapshot();
-      const handoff = dtFailHandoff({ severity: 'high', title: 'wrong ref', detail: 'not in contract', refs: ['9.9'], resolved: false });
-
-      await expect(svc.completeTask(review.id, handoff, 'dt', { boundTaskId: review.id }))
-        .rejects.toThrow(/outside checklist contract/);
-      const after = await svc.snapshot();
-      const appended = after.events.slice(before.events.length);
-      expect(after.events).toEqual(before.events);
-      expect(after.tasks.get(review.id)?.status).toBe('running');
-      expect(appended.some((event) => event.kind === 'review/failed' || event.kind === 'task/completed')).toBe(false);
-      expect([...after.tasks.values()].some((task) => task.reworkReviewTaskId === review.id)).toBe(false);
+      const done = await svc.completeTask(review.id, dtFailHandoff({ severity: 'high', title: 'unknown ref', detail: 'checked against tasks.md by the lifecycle gate', refs: ['9.9'], resolved: false }), 'dt', { boundTaskId: review.id });
+      expect(done.status).toBe('done');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1349,62 +1339,75 @@ describe('SpecCard targetBranch（diff 基准真源）', () => {
 });
 
 
-describe('SpecCard verification（验证声明合同）', () => {
+describe('SpecCard tddPlan（TDD 计划合同）', () => {
   const SECTIONS = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
-  const command = { version: 1 as const, mode: 'command' as const, command: 'npm test', source: 'package.json#scripts.test' };
-  const manual = { version: 1 as const, mode: 'manual' as const, reason: '无验证设施', manual: ['人工核对结果'] };
+  const plan = {
+    version: 1 as const, mode: 'tdd' as const,
+    existingRunner: {
+      runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'],
+      source: 'package.json#devDependencies.vitest', testPattern: ['tests/**/*.spec.ts'],
+      evidence: ['package.json#scripts.test'],
+    },
+  };
+  const unavailable = {
+    version: 1 as const, mode: 'unavailable' as const,
+    unavailable: { reason: '目标仓库无 Node 环境', evidence: ['node --version 失败'] },
+  };
 
-  it('创建时带声明 → 落库并回放保留', async () => {
+  it('创建时带计划 → 落库并回放保留（含基线）', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, command);
-      expect(card.verification).toEqual(command);
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, plan, { ref: 'main', sha: 'abc123' });
+      expect(card.tddPlan).toEqual(plan);
+      expect(card.baselineSha).toBe('abc123');
       const state = await svc.snapshot();
-      expect(state.specCards.get(card.id)!.verification).toEqual(command);
+      expect(state.specCards.get(card.id)!.tddPlan).toEqual(plan);
+      expect(state.specCards.get(card.id)!.baselineRef).toBe('main');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('非法声明 → 拒绝建卡（error 指向具体字段）', async () => {
+  it('非法计划 → 拒绝建卡（error 指向具体字段）', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', null, { version: 1, mode: 'command', command: 'npm test' } as never))
-        .rejects.toThrow(/source/);
+      await expect(svc.createSpecCard(chain.id, SECTIONS, 'human', null, { version: 1, mode: 'tdd' } as never))
+        .rejects.toThrow(/existingRunner/);
       expect((await svc.snapshot()).specCards.size).toBe(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('旧链无声明 → 允许创建与批准（兼容）', async () => {
+  it('旧链无计划 → 允许创建与批准（兼容）', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, SECTIONS, 'human');
-      expect(card.verification).toBeNull();
+      expect(card.tddPlan).toBeNull();
       await expect(svc.approveSpecCard(card.id, 'human')).resolves.toMatchObject({ status: 'approved' });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('旧事件回放（payload 无 verification）投影为 null', async () => {
+  it('旧事件回放（payload 无 tddPlan）投影为 null', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kanban-svc-'));
     try {
       const store = new FileEventStore(dir);
       await store.append({ chainId: 'ch_legacy', taskId: null, kind: 'chain/created', author: 'human', at: 1, payload: { id: 'ch_legacy', title: 'legacy', status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: null, checklistContractVersion: null, createdAt: 1 } });
       await store.append({ chainId: 'ch_legacy', taskId: null, kind: 'spec-card/created', author: 'human', at: 2, payload: { id: 'sc_legacy', chainId: 'ch_legacy', status: 'draft', sections: SECTIONS, attachments: [], targetBranch: null, rawDialogueRef: null, approvedAt: null, approvedBy: null } });
       const state = await new KanbanService(store).snapshot();
-      expect(state.specCards.get('sc_legacy')!.verification).toBeNull();
+      expect(state.specCards.get('sc_legacy')!.tddPlan).toBeNull();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  it('manual 声明批准通过；损坏的已存声明（回放旧事件）批准前置校验拒绝', async () => {
+
+  it('unavailable 计划批准通过；缺 reason/evidence 的已存计划批准前置校验拒绝', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const ok = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, manual);
+      const ok = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, unavailable);
       await expect(svc.approveSpecCard(ok.id, 'human')).resolves.toMatchObject({ status: 'approved' });
       const broken = await svc.createSpecCard(chain.id, SECTIONS, 'human');
       const state = await svc.snapshot();
-      state.specCards.set(broken.id, { ...state.specCards.get(broken.id)!, verification: { version: 1, mode: 'manual', manual: ['x'] } as never });
-      await expect(svc.approveSpecCard(broken.id, 'human')).rejects.toThrow(/reason/);
+      state.specCards.set(broken.id, { ...state.specCards.get(broken.id)!, tddPlan: { version: 1, mode: 'unavailable' } as never });
+      await expect(svc.approveSpecCard(broken.id, 'human')).rejects.toThrow(/unavailable/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

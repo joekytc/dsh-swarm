@@ -3,6 +3,8 @@ import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { buildPlanningTools } from '../../src/tools/planning-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { extractChecklistJson } from '../../src/domain/planning-checklist.js';
+import type { CapabilityInput, CapabilityInstaller, CapabilityProbe } from '../../src/domain/capability.js';
 import { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -18,13 +20,28 @@ const baseChecklist = {
   prdCollection: [] as Array<{ url: string; status: 'collected' | 'blocked'; summary: string }>,
 };
 
+const capabilityInput = (over: Partial<CapabilityInput> = {}): CapabilityInput => ({
+  workspaceDir: '/ws/repo',
+  hasNodeToolchain: true,
+  openspec: { cli: { present: false }, layout: true },
+  installedSkills: ['llm-wiki-skill'],
+  registeredPresets: ['kanban-v'],
+  mcpServers: ['tapd'],
+  requiredPresets: [],
+  requiredMcp: [],
+  ocr: { cliPresent: true },
+  ...over,
+});
+
+const fakeProbe = (over: Partial<CapabilityInput> = {}): CapabilityProbe => ({ probe: async () => capabilityInput(over) });
+
 function deps(over: Partial<Parameters<typeof buildPlanningTools>[0]> = {}) {
   const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pt-'))));
   const wiki = { write: vi.fn(async () => ({ path: 'projects/repo/checklists/s.md' })) } as unknown as WikiVaultClient;
   return {
     service: svc, wiki, getCaller: () => ({ actor: 'human' as const }),
     tempDir: () => '/tmp/checklists', prefixRoutes: DEFAULT_PREFIX_ROUTES,
-    resolveWorkspaceDir: () => '/ws/repo', ...over,
+    resolveWorkspaceDir: () => '/ws/repo', probe: fakeProbe(), ...over,
   };
 }
 
@@ -766,5 +783,87 @@ describe('planning_checklist_save: 官方参数 schema 防线（runtime ToolArgs
       risks: [{ description: 'd', source: 'Q1', mitigation: 'm' }],
     } };
     expect(violationsOf(good)).toEqual([]);
+  });
+});
+
+describe('澄清阶段能力探测（planning_checklist_save 冻结快照）', () => {
+  const saveTool = (d: ReturnType<typeof deps>) =>
+    buildPlanningTools(d).find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
+
+  it('落库时探测能力：快照写入清单人读段与机读段，安装/降级动作随返回体展示', async () => {
+    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+    const res = await saveTool(deps({ wiki })).execute({ checklist: { ...baseChecklist, requirementName: '能力冻结' } });
+    expect(res['ok']).toBe(true);
+    const body = String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] ?? '');
+    expect(body).toContain('## 能力快照');
+    const frozen = extractChecklistJson(body)!;
+    expect(frozen.capabilities?.openspec.validator).toBe('local');
+    expect(frozen.capabilities?.ocr.state).toBe('available');
+    const capability = res['capabilities'] as { snapshot: { openspec: { state: string } }; actions: Array<{ kind: string; target?: string }> };
+    expect(capability.snapshot).toEqual(frozen.capabilities);
+    expect(capability.actions).toContainEqual({ kind: 'continue-local', target: 'openspec' });
+    expect(capability.actions).toContainEqual(expect.objectContaining({ kind: 'install', target: 'openspec' }));
+    // 安装动作只用于澄清阶段展示，不进入清单/链
+    expect(JSON.stringify(frozen)).not.toContain('"actions"');
+    expect(String(res['capabilityNotice'])).toContain('显式同意');
+  });
+
+  it('hard 依赖缺失 → 澄清阶段拒绝开干（可操作修法），不写 KB', async () => {
+    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+    const d = deps({ wiki, probe: fakeProbe({ registeredPresets: [], requiredPresets: ['kanban-d'] }) });
+    await expect(saveTool(d).execute({ checklist: baseChecklist })).rejects.toThrow(/capability-required/);
+    await expect(saveTool(d).execute({ checklist: baseChecklist })).rejects.toThrow(/kanban-d/);
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('optional 缺失 → degraded 留痕（清单字段 + 缺口段落），照常落库', async () => {
+    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+    const d = deps({ wiki, probe: fakeProbe({ installedSkills: [], ocr: { cliPresent: false }, mcpServers: [] }) });
+    const res = await saveTool(d).execute({ checklist: { ...baseChecklist, requirementName: '降级留痕' } });
+    expect(res['ok']).toBe(true);
+    const body = String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] ?? '');
+    const frozen = extractChecklistJson(body)!;
+    expect(frozen.capabilities?.skills.state).toBe('degraded');
+    expect(frozen.capabilities?.ocr).toEqual({ available: false, mode: 'degraded', state: 'degraded' });
+    expect(body).toContain('缺口');
+  });
+});
+
+describe('planning_capability_install（仅澄清阶段、需人类显式同意）', () => {
+  const installAction = { kind: 'install' as const, target: 'openspec' as const, packageName: '@fission-ai/openspec', version: '1.8.0', scope: 'project' as const };
+  const installTool = (d: ReturnType<typeof deps>) =>
+    buildPlanningTools(d).find((x) => x.name === 'planning_capability_install')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
+
+  it('未显式同意 → 拒绝且不调用安装器', async () => {
+    const install = vi.fn(async () => ({ ok: true, version: '1.8.0' }));
+    const d = deps({ installer: { install } as unknown as CapabilityInstaller });
+    await expect(installTool(d).execute({ target: 'openspec', confirm: false })).rejects.toThrow(/consent/);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it('同意后按固定版本装到项目本地，并返回重新探测的快照', async () => {
+    let installedNow = false;
+    const install = vi.fn(async () => { installedNow = true; return { ok: true, version: '1.8.0' }; });
+    const probe: CapabilityProbe = {
+      probe: async () => capabilityInput(installedNow
+        ? { openspec: { cli: { present: true, version: '1.8.0' }, layout: true } }
+        : {}),
+    };
+    const d = deps({ installer: { install } as unknown as CapabilityInstaller, probe });
+    const res = await installTool(d).execute({ target: 'openspec', confirm: true });
+    expect(res['ok']).toBe(true);
+    expect(install).toHaveBeenCalledWith(installAction, '/ws/repo');
+    const capability = res['capabilities'] as { snapshot: { openspec: { validator: string } } };
+    expect(capability.snapshot.openspec.validator).toBe('cli');
+    expect(String(res['nextStep'])).toContain('planning_checklist_save');
+  });
+
+  it('当前无安装动作（已可用/无 Node）→ 返回 no-install-action，不调用安装器', async () => {
+    const install = vi.fn(async () => ({ ok: true }));
+    const d = deps({ installer: { install } as unknown as CapabilityInstaller, probe: fakeProbe({ hasNodeToolchain: false }) });
+    const res = await installTool(d).execute({ target: 'openspec', confirm: true });
+    expect(res['ok']).toBe(false);
+    expect(res['reason']).toBe('no-install-action');
+    expect(install).not.toHaveBeenCalled();
   });
 });

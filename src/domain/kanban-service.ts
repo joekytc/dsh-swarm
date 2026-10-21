@@ -14,7 +14,7 @@ import { resolveChainChecklistContract } from './openspec-checklist.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
 import { resolveReviewTarget } from './review-target.js';
 import { isSafeBranchName } from './gate-policy.js';
-import { validateVerificationDeclaration, type VerificationDeclarationV1 } from './verification.js';
+import { validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
 
@@ -296,7 +296,14 @@ export class KanbanService {
     return chain;
   }
 
-  async createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null, verification?: VerificationDeclarationV1 | null): Promise<SpecCard> {
+  async createSpecCard(
+    chainId: string,
+    sections: SpecCardSections,
+    actor: Actor,
+    targetBranch?: string | null,
+    tddPlan?: TddPlanV1 | null,
+    baseline?: { ref: string; sha: string } | null,
+  ): Promise<SpecCard> {
     if (!can('spec-edit', actor, null)) throw new Error('permission denied');
     // targetBranch 服务端白名单校验（与 gate-policy resolveDiffBase 同款，拒 git 旗标注入）：
     // 缺省/空串 → null（存量链兼容，闸门回落 D 卡 body 文本解析）；非法值 → 拒绝建卡（失败要响亮）。
@@ -309,17 +316,23 @@ export class KanbanService {
         branch = t;
       }
     }
-    const declared = this.normalizeVerification(verification);
-    const card: SpecCard = { id: nid('sc'), chainId, status: 'draft', sections, attachments: [], targetBranch: branch, verification: declared, rawDialogueRef: null, approvedAt: null, approvedBy: null };
+    const declaredPlan = this.normalizeTddPlan(tddPlan);
+    const card: SpecCard = {
+      id: nid('sc'), chainId, status: 'draft', sections, attachments: [], targetBranch: branch,
+      tddPlan: declaredPlan,
+      baselineRef: baseline?.ref ?? null,
+      baselineSha: baseline?.sha ?? null,
+      rawDialogueRef: null, approvedAt: null, approvedBy: null,
+    };
     await this.emit({ chainId, taskId: null, kind: 'spec-card/created', payload: { ...card }, author: actor, at: Date.now() });
     return card;
   }
 
-  /** 验证声明入卡前硬校验：非法声明拒绝建卡（旧链缺省 → null）。 */
-  private normalizeVerification(v: VerificationDeclarationV1 | null | undefined): VerificationDeclarationV1 | null {
+  /** 计划入卡前硬校验：非法计划拒绝建卡（旧链缺省 → null）。 */
+  private normalizeTddPlan(v: TddPlanV1 | null | undefined): TddPlanV1 | null {
     if (v === undefined || v === null) return null;
-    const checked = validateVerificationDeclaration(v);
-    if (!checked.ok) throw new Error('invalid verification declaration: ' + checked.errors.join('; '));
+    const checked = validateTddPlan(v);
+    if (!checked.ok) throw new Error('invalid tdd plan: ' + checked.errors.join('; '));
     return checked.value;
   }
 
@@ -343,11 +356,11 @@ export class KanbanService {
     if (!can('spec-approve', actor, null)) throw new Error('permission denied');
     const card = this.state.specCards.get(cardId);
     if (!card) throw new Error('unknown spec card: ' + cardId);
-    // 批准前置校验：已存声明必须完整（command 需 command+source；manual 需 reason+manual）。
-    // 缺省（旧链/回放旧事件）允许批准，闸按 alarm-skip:verification-missing 留痕。
-    if (card.verification !== undefined && card.verification !== null) {
-      const checked = validateVerificationDeclaration(card.verification);
-      if (!checked.ok) throw new Error('invalid verification declaration: ' + checked.errors.join('; '));
+    // 批准前置校验：已存计划必须完整（tdd 需可用 runner；unavailable 需 reason+evidence）。
+    // 缺省（旧链/回放旧事件）允许批准，闸按 alarm-skip:tdd-plan-missing 留痕。
+    if (card.tddPlan !== undefined && card.tddPlan !== null) {
+      const checked = validateTddPlan(card.tddPlan);
+      if (!checked.ok) throw new Error('invalid tdd plan: ' + checked.errors.join('; '));
     }
     await this.emit({ chainId: card.chainId, taskId: null, kind: 'spec-card/approved', payload: { id: cardId }, author: actor, at: Date.now() });
     const updated = this.state.specCards.get(cardId)!;
@@ -469,23 +482,22 @@ export class KanbanService {
     // 评审证据闸：PT/DT 完成必须带机械校验合法的 review_evidence（缺证据拒绝 pass）。
     // human 为信任锚（GUI 强制收尾）可豁免。
     if ((t.assignee === 'pt' || t.assignee === 'dt') && actor !== 'human') {
-      let checklistTaskRefs: readonly string[] | undefined;
-      if (t.assignee === 'dt' && t.mode === 'review-impl') {
-        const chain = this.state.chains.get(t.chainId);
-        if (chain?.checklistContractVersion === 1) {
-          const resolved = resolveChainChecklistContract(this.state, t.chainId);
-          if (resolved.kind === 'invalid') {
-            const reason = 'checklist contract invalid: ' + resolved.errors.join('; ');
-            await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
-            throw new Error(reason);
-          }
-          if (resolved.kind === 'v1') checklistTaskRefs = resolved.contract.taskRefs;
-          // A legacy result means no completed P contract exists; match the checklist lifecycle gate's compatibility policy.
+      if (t.assignee === 'dt' && t.mode === 'review-impl' && this.state.chains.get(t.chainId)?.checklistContractVersion === 1) {
+        const resolved = resolveChainChecklistContract(this.state, t.chainId);
+        if (resolved.kind === 'invalid') {
+          const reason = 'checklist contract invalid: ' + resolved.errors.join('; ');
+          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          throw new Error(reason);
         }
       }
       // DT 一致性输入通道（C7）：从 DT 卡 parents（D 交卡/返工卡，返工缺声明时沿 reworkOfTaskId 回溯原 D 卡）解析 D 声明的 tdd.runner。
       const dRunner = t.assignee === 'dt' ? resolveDeclaredRunner(t.parents, this.state.handoffs, this.state.tasks) : null;
-      const missing = validateReviewEvidence(t.assignee === 'pt' ? 'pt' : 'dt', handoff, checklistTaskRefs, dRunner);
+      const missing = validateReviewEvidence(
+        t.assignee === 'pt' ? 'pt' : 'dt',
+        handoff,
+        t.assignee === 'dt' && this.state.chains.get(t.chainId)?.checklistContractVersion === 1,
+        dRunner,
+      );
       if (missing.length > 0) {
         throw new Error('review evidence required: ' + missing.join(', '));
       }
@@ -576,6 +588,8 @@ export class KanbanService {
         } else if (!verdict.ok) {
           await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: verdict.reason }, author: 'system', at: Date.now() });
           throw new Error(verdict.reason);
+        } else if (verdict.validator) {
+          await this.emit({ chainId: t.chainId, taskId, kind: 'task/checklist-validated', payload: { validator: verdict.validator }, author: 'system', at: Date.now() });
         }
       }
     }

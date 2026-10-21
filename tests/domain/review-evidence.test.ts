@@ -31,7 +31,7 @@ describe('validateReviewEvidence', () => {
     expect(dtBadTest).toContain('review_evidence.test.exit 必须为数字 0（键名 exit，非 exit_code；pass 门槛）');
     // fail 评审：test 字段存在即可（不必 exit 0）
     const dtFailOk = validateReviewEvidence('dt', handoff({
-      review_evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', resolved: false }], test: { exit: 1, runner: 'vitest' }, build: { exit: 1 }, lint: { exit: 1 }, diff: { files: ['a'] }, git: { branch: 'x' }, openCodeReview: { conclusion: 'fail' }, tdd: { test_files: ['a.test.ts'], test_first: false } },
+      review_evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false }], test: { exit: 1, runner: 'vitest' }, build: { exit: 1 }, lint: { exit: 1 }, diff: { files: ['a'] }, git: { branch: 'x' }, openCodeReview: { conclusion: 'fail' }, tdd: { test_files: ['a.test.ts'], test_first: false } },
     }));
     expect(dtFailOk).toEqual([]);
   });

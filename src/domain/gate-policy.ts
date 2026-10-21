@@ -10,7 +10,7 @@
 import { isAbsolute } from 'node:path';
 import { isTestFile } from './tdd-classify.js';
 import { parseArgvCommand } from './tdd-command.js';
-import { splitVerificationSource, type VerificationDeclarationV1 } from './verification.js';
+import { activeTddCommand, splitTddSource, type TddPlanV1 } from './tdd-plan.js';
 
 /** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
 export interface ExecutePlan {
@@ -104,7 +104,10 @@ export function branchMatches(current: string | null, declared: unknown): boolea
   return typeof declared === 'string' && declared.trim().length > 0 && current === declared;
 }
 
-interface TddDecl { command?: unknown; source?: unknown; runner?: unknown; test_files?: unknown; skipped?: unknown }
+interface TddDecl {
+  command?: unknown; source?: unknown; runner?: unknown; test_files?: unknown; skipped?: unknown;
+  red?: unknown; green?: unknown; unavailableApproved?: unknown;
+}
 
 /** 相对路径 + 不得含 .. 段（含 a/../b 形式，一并拒绝，从简从严）。
  * 另限字符 allowlist [A-Za-z0-9._/-]：命令由宿主 ShellExecutor 以 `bash -c` 形态执行（A2），
@@ -162,12 +165,17 @@ export function deriveGatePlan(input: {
   };
 }
 
-/** 验证声明闸事实（装配层采集：基线文件存在/内容、当前 diff 状态；闸本身不 spawn）。 */
-export interface VerificationGateFacts {
+/** TDD 计划闸事实（装配层采集：基线/当前文件内容、diff、提交顺序；闸本身不 spawn）。 */
+export interface TddGateFacts {
   baselineSha: string | null;
   baselineFileExists(path: string): boolean;
   baselineFileContains(path: string, needle: string): boolean;
   diff: { status: string; path: string }[];
+  /** 基线/当前文件内容（可选）；缺失时跳过依赖与 scripts 超集复核。 */
+  baselineFileContent?(path: string): string | null;
+  currentFileContent?(path: string): string | null;
+  /** a 是否不晚于 b；null/缺省表示提交顺序不可判定。 */
+  isAncestor?(commit: string, of: string): boolean | null;
 }
 
 /** 基建路径：依赖/锁文件、runner 配置、构建文件（新增即需基线 source 证明，否则 bounce）。 */
@@ -195,60 +203,226 @@ function isAdded(status: string): boolean {
   return status === '??' || status === 'added' || /^A/.test(status);
 }
 
+/** 测试文件 glob：只支持 `**`、`*`、`?`（覆盖 tests/**、**\/*.test.*、*.spec.* 等常见形态）。 */
+function globToRegExp(pattern: string): RegExp {
+  let out = '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') { out += '(?:[^/]+/)*'; i += 2; }
+        else { out += '.*'; i += 1; }
+      } else out += '[^/]*';
+    } else if (ch === '?') out += '[^/]';
+    else out += /[\\^$.*+?()[\]{}|]/.test(ch) ? '\\' + ch : ch;
+  }
+  return new RegExp(out + '$');
+}
+
+function matchesAny(path: string, patterns: string[]): boolean {
+  return patterns.some((pattern) => globToRegExp(pattern).test(path));
+}
+
+interface ManifestLike { dependencies?: unknown; devDependencies?: unknown; scripts?: unknown }
+
+function parseManifest(raw: string | null): ManifestLike | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as ManifestLike) : null;
+  } catch { return null; }
+}
+
+function sectionOf(manifest: ManifestLike | null, key: 'dependencies' | 'devDependencies' | 'scripts'): Record<string, unknown> {
+  const value = manifest?.[key];
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+}
+
+/** package.json 依赖/scripts 相对基线的变更（不可读时返回 null，由调用方跳过）。 */
+function packageDelta(facts: TddGateFacts): { deps: string[]; scripts: string[] } | null {
+  const readBaseline = facts.baselineFileContent;
+  const readCurrent = facts.currentFileContent;
+  if (!readBaseline || !readCurrent) return null;
+  const before = parseManifest(readBaseline('package.json'));
+  const after = parseManifest(readCurrent('package.json'));
+  if (!after) return { deps: [], scripts: [] };
+  const deps = new Set<string>();
+  for (const key of ['dependencies', 'devDependencies'] as const) {
+    const prev = sectionOf(before, key);
+    const next = sectionOf(after, key);
+    for (const [name, version] of Object.entries(next)) {
+      if (prev[name] !== version) deps.add(name);
+    }
+  }
+  const prevScripts = sectionOf(before, 'scripts');
+  const nextScripts = sectionOf(after, 'scripts');
+  const scripts = Object.keys(nextScripts).filter((name) => prevScripts[name] !== nextScripts[name]);
+  return { deps: [...deps].sort(), scripts: scripts.sort() };
+}
+
+/** 纯文档/配置路径：docs/**、*.md、*.json|*.yml|*.yaml|*.toml（package.json 依赖/scripts 另行复核）。 */
+function isDocsOnlyPath(path: string): boolean {
+  return path.startsWith('docs/') || DOC_CONFIG_EXT.has(extOf(path));
+}
+
+const RED_FORMS = '合法形态：①测试提交早于实现提交 ②同提交且 red.exit 非 0 且有失败输出 ③无提交顺序时由 DT 核对 RED 输出';
+
+function redVerdict(
+  metadata: Record<string, unknown>,
+  tdd: TddDecl | undefined,
+  facts: TddGateFacts,
+): { ok: boolean; alarms: string[]; reason?: string } {
+  const raw = tdd?.red;
+  if (typeof raw !== 'object' || raw === null) return { ok: false, alarms: [], reason: '缺少 RED 证据；' + RED_FORMS };
+  const red = raw as Record<string, unknown>;
+  const redCommit = typeof red['commit'] === 'string' ? red['commit'].trim() : '';
+  const implCommit = typeof metadata['commit_hash'] === 'string' ? metadata['commit_hash'].trim() : '';
+  const failedRun = typeof red['exit'] === 'number' && red['exit'] !== 0
+    && typeof red['output'] === 'string' && red['output'].trim().length > 0;
+  const sameCommit = redCommit !== '' && redCommit === implCommit;
+  if (sameCommit && failedRun) return { ok: true, alarms: [] };
+  const earlier = redCommit && implCommit && facts.isAncestor ? facts.isAncestor(redCommit, implCommit) : null;
+  if (earlier === true) {
+    if (!sameCommit) return { ok: true, alarms: [] };
+    return { ok: false, alarms: [], reason: 'RED 与实现同提交时必须记录 red.exit 非 0 与失败输出' };
+  }
+  if (earlier === false && !sameCommit) {
+    return { ok: false, alarms: [], reason: `RED 提交 ${redCommit} 不早于实现提交 ${implCommit}，且不满足同提交失败证据` };
+  }
+  return { ok: true, alarms: ['alarm-verify:tdd-red-dt'] };
+}
+
 /** 新增基建清单（manual 模式任何新增基建都算；command 模式需与基线 source 同文件才放行）。 */
 function addedInfrastructure(diff: { status: string; path: string }[]): string[] {
   return diff.filter((entry) => isAdded(entry.status) && isInfrastructurePath(entry.path) && !isTestCasePath(entry.path))
     .map((entry) => entry.path);
 }
 
-/** 验证声明闸（纯函数，不 spawn）：一致性 + 基线 source + 禁自建；ok=true 且 alarms 留痕时由调用方继续执行。
- *  旧链无声明 → alarm-skip:verification-missing（放行，不改变既有执行闸行为）。 */
-export function evaluateVerificationGate(
-  declaration: VerificationDeclarationV1 | null,
+/** TDD 计划闸（纯函数，不 spawn）：计划 ↔ 声明一致性 + source 归属/基线 + bootstrap 超集 + RED/GREEN 证据。
+ *  旧链无计划 → alarm-skip:tdd-plan-missing（放行，不改变既有执行闸行为）。 */
+export function evaluateTddGate(
+  plan: TddPlanV1 | null,
   metadata: Record<string, unknown>,
-  facts: VerificationGateFacts,
+  facts: TddGateFacts,
 ): { ok: boolean; alarms: string[]; reason?: string } {
   const alarms: string[] = [];
-  if (!declaration) return { ok: true, alarms: ['alarm-skip:verification-missing'] };
-  const tdd = metadata['tdd'] as { command?: unknown; source?: unknown; skipped?: { reason?: unknown } } | undefined;
+  if (!plan) return { ok: true, alarms: ['alarm-skip:tdd-plan-missing'] };
+  const tdd = metadata['tdd'] as TddDecl | undefined;
+  const delta = packageDelta(facts);
 
-  if (declaration.mode === 'manual') {
-    const reason = typeof tdd?.skipped?.reason === 'string' ? tdd.skipped.reason.trim() : '';
-    const declaredReason = (declaration.reason ?? '').trim();
-    if (!reason) return { ok: false, alarms, reason: `manual 验证声明必须带 tdd.skipped{reason}（不执行命令）：期望 reason "${declaredReason}"` };
-    if (reason !== declaredReason) return { ok: false, alarms, reason: `tdd.skipped.reason 必须与验证声明逐字一致：声明 "${declaredReason}"，实际 "${reason}"` };
+  if (plan.mode === 'unavailable') {
+    if (!plan.unavailable || !plan.unavailable.reason || plan.unavailable.evidence.length === 0) {
+      return { ok: false, alarms, reason: 'unavailable 计划必须带 reason 与非空 evidence' };
+    }
+    if (tdd?.unavailableApproved !== true) {
+      return { ok: false, alarms, reason: 'unavailable 计划必须经 DT 审批（tdd.unavailableApproved=true）' };
+    }
+    return { ok: true, alarms: ['alarm-skip:tdd-unavailable'] };
+  }
+
+  if (plan.docsOnly) {
+    const skipped = typeof tdd?.skipped === 'object' && tdd.skipped !== null ? tdd.skipped as Record<string, unknown> : null;
+    const reason = typeof skipped?.['reason'] === 'string' ? skipped['reason'].trim() : '';
+    if (reason !== 'docs-only') {
+      return { ok: false, alarms, reason: `docs-only 计划必须声明 tdd.skipped{reason:"docs-only"}（实际 reason: ${JSON.stringify(reason)}）` };
+    }
     const infra = addedInfrastructure(facts.diff);
-    if (infra.length > 0) return { ok: false, alarms, reason: `manual 声明禁止新增基建：${infra.join(', ')}` };
-    if (!facts.baselineSha) alarms.push('alarm-skip:baseline-unresolved');
+    if (infra.length > 0) return { ok: false, alarms, reason: `docs-only 计划禁止新增基建：${infra.join(', ')}` };
+    const code = facts.diff.filter((entry) => !isDocsOnlyPath(entry.path)).map((entry) => entry.path);
+    if (code.length > 0) return { ok: false, alarms, reason: `docs-only 计划禁止代码变更：${code.join(', ')}` };
+    if (delta && (delta.deps.length > 0 || delta.scripts.length > 0)) {
+      return { ok: false, alarms, reason: `docs-only 计划禁止依赖/scripts 变更：${[...delta.deps, ...delta.scripts].join(', ')}` };
+    }
     return { ok: true, alarms };
   }
 
-  const command = (declaration.command ?? '').trim();
-  const source = (declaration.source ?? '').trim();
+  if (tdd?.skipped) return { ok: false, alarms, reason: '代码变更不得声明 tdd.skipped（纯文档/配置请把计划标为 docsOnly）' };
+  const active = activeTddCommand(plan);
+  if (!active) return { ok: false, alarms, reason: 'tdd 计划缺 existingRunner/plan（无可执行 runner）' };
+
+  const command = active.command.join(' ');
+  const source = active.source;
   const gotCommand = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
   const gotSource = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
-  if (gotCommand !== command) return { ok: false, alarms, reason: `tdd.command 必须与验证声明逐字一致：声明 "${command}"，实际 "${gotCommand}"` };
-  if (gotSource !== source) return { ok: false, alarms, reason: `tdd.source 必须与验证声明逐字一致：声明 "${source}"，实际 "${gotSource}"` };
-  if (!facts.baselineSha) return { ok: false, alarms, reason: '基线不可解析（baselineSha 为空）：command 声明必须有基线提交（baseline-unresolved）' };
-
-  const split = splitVerificationSource(source);
-  if (!split) return { ok: false, alarms, reason: `source 格式非法（期望 '<path>#<anchor>'）：${source}` };
-  if (!facts.baselineFileExists(split.path)) {
-    return { ok: false, alarms, reason: `source 在基线提交 ${facts.baselineSha} 中不存在：${split.path}（新增基建不能充当 source）` };
+  if (gotCommand !== command) {
+    return { ok: false, alarms, reason: `tdd.command 必须与冻结计划逐字一致：计划 "${command}"，实际 "${gotCommand}"` };
   }
-  if (!facts.baselineFileContains(split.path, command) && !facts.baselineFileContains(split.path, split.anchor)) {
-    return { ok: false, alarms, reason: `source 不可证实命令出处：基线 ${split.path} 不含命令 "${command}" 或锚 "${split.anchor}"` };
+  if (gotSource !== source) {
+    return { ok: false, alarms, reason: `tdd.source 必须与冻结计划逐字一致：计划 "${source}"，实际 "${gotSource}"` };
+  }
+
+  const split = splitTddSource(source);
+  if (!split) return { ok: false, alarms, reason: `source 格式非法（期望 '<path>#<anchor>'）：${source}` };
+  const runner = plan.existingRunner;
+  if (runner) {
+    if (!facts.baselineSha) return { ok: false, alarms, reason: '基线不可解析（baselineSha 为空）：existingRunner 的 source 必须有基线提交' };
+    if (!facts.baselineFileExists(split.path)) {
+      return { ok: false, alarms, reason: `source 在基线提交 ${facts.baselineSha} 中不存在：${split.path}（新增基建不能充当 source）` };
+    }
+    if (!facts.baselineFileContains(split.path, command) && !facts.baselineFileContains(split.path, split.anchor)) {
+      return { ok: false, alarms, reason: `source 不可证实命令出处：基线 ${split.path} 不含命令 "${command}" 或锚 "${split.anchor}"` };
+    }
+  } else if (plan.plan) {
+    const writePaths = new Set(plan.plan.writeFiles.map((file) => file.path));
+    const depKey = split.path === 'package.json' && split.anchor.startsWith('devDependencies.')
+      ? split.anchor.slice('devDependencies.'.length)
+      : '';
+    const inDeps = depKey !== '' && Object.hasOwn(plan.plan.devDependencies, depKey);
+    if (!writePaths.has(split.path) && !inDeps) {
+      return { ok: false, alarms, reason: `plan.source 必须属于 writeFiles 或 devDependencies：${source}` };
+    }
   }
 
   const changed = new Set(facts.diff.map((entry) => entry.path));
-  const missingTests = (declaration.testFiles ?? []).filter((file) => !changed.has(file));
-  if (missingTests.length > 0) {
-    return { ok: false, alarms, reason: `test_files 必须出现在当前 diff/worktree：${missingTests.join(', ')}` };
+  if (plan.plan) {
+    const missingTests = plan.plan.testFiles.filter((file) => !changed.has(file));
+    if (missingTests.length > 0) {
+      return { ok: false, alarms, reason: `test_files 必须出现在当前 diff/worktree：${missingTests.join(', ')}` };
+    }
+    const allowedAdded = new Set([...plan.plan.writeFiles.map((file) => file.path), ...plan.plan.testFiles]);
+    const outside = facts.diff.filter((entry) => isAdded(entry.status) && !allowedAdded.has(entry.path))
+      .map((entry) => entry.path);
+    if (outside.length > 0) {
+      return { ok: false, alarms, reason: `bootstrap 新增文件超出冻结计划：${outside.join(', ')}` };
+    }
+  } else if (runner) {
+    const declared = Array.isArray(tdd?.test_files)
+      ? tdd.test_files.filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
+      : [];
+    const unmatched = declared.filter((file) => !matchesAny(file, runner.testPattern));
+    if (unmatched.length > 0) {
+      return { ok: false, alarms, reason: `test_files 不匹配 testPattern（${runner.testPattern.join(', ')}）：${unmatched.join(', ')}` };
+    }
   }
 
-  const infra = addedInfrastructure(facts.diff).filter((path) => path !== split.path);
+  if (delta) {
+    const planned = plan.plan?.devDependencies ?? {};
+    const outsideDeps = delta.deps.filter((name) => !Object.hasOwn(planned, name));
+    if (outsideDeps.length > 0) {
+      return { ok: false, alarms, reason: `依赖超出冻结计划（禁止计划外依赖）：${outsideDeps.join(', ')}` };
+    }
+    if (delta.scripts.length > 0) {
+      return { ok: false, alarms, reason: `存在计划外 scripts 变更：${delta.scripts.join(', ')}` };
+    }
+  }
+
+  const red = redVerdict(metadata, tdd, facts);
+  if (!red.ok) return { ok: false, alarms, reason: red.reason ?? 'RED 证据不足' };
+  alarms.push(...red.alarms);
+  const green = typeof tdd?.green === 'object' && tdd.green !== null ? tdd.green as Record<string, unknown> : null;
+  if (!green || typeof green['exit'] !== 'number') {
+    return { ok: false, alarms, reason: '缺少 GREEN 证据：需记录 tdd.green.exit=0' };
+  }
+  if (green['exit'] !== 0) {
+    return { ok: false, alarms, reason: `GREEN 必须退出码 0（实际 ${green['exit']}）` };
+  }
+
+  const allowed = runner
+    ? new Set([split.path])
+    : new Set((plan.plan?.writeFiles ?? []).map((file) => file.path));
+  const infra = addedInfrastructure(facts.diff).filter((path) => !allowed.has(path));
   if (infra.length > 0) {
-    return { ok: false, alarms, reason: `新增基建不在基线 source 内（禁止自建依赖/scripts/测试配置/构建文件）：${infra.join(', ')}` };
+    return { ok: false, alarms, reason: `新增基建不在冻结计划内（禁止自建依赖/scripts/测试配置/构建文件）：${infra.join(', ')}` };
   }
   return { ok: true, alarms };
 }

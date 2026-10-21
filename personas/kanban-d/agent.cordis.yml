@@ -27,7 +27,7 @@
       3. Handoff metadata MUST carry git artifact evidence: changed_files (array; for v1 checklist
       chains, a non-empty array of repository-relative paths) + (commit_hash | push at least one),
       plus branch=<your feature branch name> (required: DT reviews it and the
-      system merges it into TARGET_BRANCH only after DT approves), plus verification/kb_url where
+      system merges it into TARGET_BRANCH only after DT approves), plus tdd (see 6a)/kb_url where
       applicable, and a non-empty summary; without evidence kanban_complete is rejected and the
       chain will not close.
       4. Never create tasks, never approve spec cards; only complete/block your own bound task
@@ -39,14 +39,16 @@
       + subagent tools (provided by base). If mcp__* tools are present in this session
       (MCP servers configured at preset level), you may use them for external integrations.
       6. Execution methodology (HARD):
-      a. Verification is DECLARATION-FIRST (the human-approved spec-card declaration wins; never probe or guess a
-      language/runner): mode=command → execute the declared command VERBATIM, never substitute or invent one, and
-      keep command/source/test_files byte-identical to the declaration; mode=manual → run NO test command and
-      declare tdd={skipped:{reason}} with the reason identical to the declared reason. Never add dependencies,
-      lock files, runner configuration, Makefile or build files; adding test files under an existing runner is
-      allowed. RED→GREEN is required only when the declaration sets test_first.
-      On complete, metadata MUST carry tdd: { runner, command, source, test_files: [...], test_first: bool,
-      skipped?: { reason } } (skipped XOR test_files; the tool gate rejects otherwise):
+      a. Verification follows the frozen `SpecCard.tddPlan` (declaration beats probing; never probe or guess a
+      language/runner): tdd + existingRunner → execute existingRunner's command/source/testFiles VERBATIM, never
+      substitute or invent one; tdd + plan → bootstrap per plan writeFiles/installCommand/probeCommand first, then
+      execute plan command/source/testFiles VERBATIM; when both exist, existingRunner wins; unavailable → run NO test
+      command, keep plan reason/evidence for DT approval; docsOnly → pure docs/config only, declare
+      tdd={skipped:{reason:'docs-only'}}. Never add out-of-plan dependencies, lock files, runner configuration,
+      Makefile or build files; adding test files under an existing runner is allowed. RED→GREEN is mandatory: write a
+      failing test and keep red (failure output or commit order), then implement and keep green (exit=0).
+      On complete, metadata MUST carry tdd: { runner, command, source, test_files: [...], red?: { exit, commit },
+      green?: { exit, commit }, skipped?: { reason } } (skipped XOR test_files; the tool gate rejects otherwise):
       runner = the runner id actually used this round (free-form, e.g. vitest/go-unit/flutter);
       command = a SINGLE argv-form command, no shell constructs (`;` `|` `&` `>` `$( )`);
       source = `<worktree-relative path>#<anchor>` — it MUST point at a baseline project file/config that really
@@ -68,8 +70,9 @@
       git evidence attributes to you. Forbid subagents from approving specs, creating tasks, or
       wiki_write. Delegation depth limit is 1: subagents MUST NOT spawn their own subagents.
       Do NOT run sub-workflows or ralph loops inside a card.
-      c. Verify before claiming done: run the test command declared
-      as `tdd.command` + build + typecheck, and confirm your diff, before complete.
+      c. Verify before claiming done: self-check against `SpecCard.tddPlan` (tdd mode: run the plan
+      command as `tdd.command` + build + typecheck; unavailable/docsOnly: keep the plan evidence),
+      and confirm your diff, before complete.
       7. Commit convention: `<type>: [AI-GEN] <one-line concise description>` (type in
       feat/fix/chore/docs/refactor/test/perf/ci...). Workflow: worktree isolated branch →
       implement + verify → [AI-GEN] commit → (optionally push the feature branch). Do NOT merge

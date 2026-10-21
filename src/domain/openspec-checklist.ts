@@ -1,13 +1,14 @@
 // src/domain/openspec-checklist.ts
 import type { BoardState, Handoff, Task } from './types.js';
 
+/** OpenSpec change 目录合同；任务清单唯一事实源是 tasksPath 指向的 tasks.md。 */
 export interface OpenSpecChecklistContractV1 {
   checklistContractVersion: 1;
   artifactsPath: string;
   tasksPath: string;
-  taskRefs: string[];
 }
 export interface ChecklistItem { ref: string; text: string; done: boolean; line: number }
+export interface ChecklistProgress { done: number; total: number; unfinished: string[] }
 export type Validation<T> = { ok: true; value: T } | { ok: false; errors: string[] };
 export type ChecklistContract = OpenSpecChecklistContractV1;
 export type ChecklistValidation<T> = Validation<T>;
@@ -40,18 +41,8 @@ export function validateOpenSpecChecklistContractV1(raw: unknown): Validation<Op
   if (isSafeChecklistPath(raw.artifactsPath) && isSafeChecklistPath(raw.tasksPath) && normalizePath(raw.tasksPath) !== normalizePath(raw.artifactsPath) + '/tasks.md') {
     errors.push('tasksPath must equal artifactsPath/tasks.md');
   }
-  if (!Array.isArray(raw.taskRefs) || raw.taskRefs.length === 0) {
-    errors.push('taskRefs must be a non-empty array');
-  } else {
-    const seen = new Set<string>();
-    raw.taskRefs.forEach((value, index) => {
-      if (!validRef(value)) errors.push('taskRefs[' + index + '] is empty or invalid');
-      else if (seen.has(value)) errors.push('duplicate taskRef ' + value);
-      else seen.add(value);
-    });
-  }
   if (errors.length) return { ok: false, errors: errors.map(error) };
-  return success({ checklistContractVersion: 1, artifactsPath: raw.artifactsPath as string, tasksPath: raw.tasksPath as string, taskRefs: [...raw.taskRefs as string[]] });
+  return success({ checklistContractVersion: 1, artifactsPath: raw.artifactsPath as string, tasksPath: raw.tasksPath as string });
 }
 
 export function parseOpenSpecChecklist(markdown: string): Validation<ChecklistItem[]> {
@@ -85,40 +76,35 @@ export function validateChecklistSnapshot(first: OpenSpecChecklistContractV1 | s
   const markdown = typeof first === 'string' ? first : second as string;
   const contractResult = validateOpenSpecChecklistContractV1(contract);
   if (!contractResult.ok) return contractResult;
-  const parsed = parseOpenSpecChecklist(markdown);
-  if (!parsed.ok) return parsed;
-  const expected = contractResult.value.taskRefs;
-  const actual = parsed.value;
-  const errors: string[] = [];
-  if (actual.length !== expected.length) errors.push(error('taskRefs and markdown task count differ'));
-  expected.forEach((ref, index) => { if (actual[index]?.ref !== ref) errors.push(error('task ref order mismatch at index ' + index)); });
-  actual.forEach((item) => { if (!expected.includes(item.ref)) errors.push(error('unexpected markdown task ref: ' + item.ref)); });
-  return errors.length ? { ok: false, errors } : parsed;
+  return parseOpenSpecChecklist(markdown);
 }
 
-type ReportMode = 'v1' | 'legacy';
-export function validateChecklistReport(items: ChecklistItem[], rawReport: unknown, mode?: ReportMode): Validation<ChecklistItem[]>;
-export function validateChecklistReport(rawReport: unknown, items: ChecklistItem[], mode?: ReportMode): Validation<ChecklistItem[]>;
-export function validateChecklistReport(first: ChecklistItem[] | unknown, second: unknown, mode: ReportMode = 'v1'): Validation<ChecklistItem[]> {
-  const items = Array.isArray(first) ? first as ChecklistItem[] : Array.isArray(second) ? second as ChecklistItem[] : [];
-  const report = Array.isArray(first) ? second : first;
-  if (!isObject(report) || !Array.isArray(report.tasks)) return failure('report.tasks must be an array');
-  if (report.tasks.length !== items.length) return failure(`report.tasks 数量不符：合同期望 ${items.length} 项，你提交 ${report.tasks.length} 项`);
-  const errors: string[] = [];
-  report.tasks.forEach((raw, index) => {
-    if (!isObject(raw)) { errors.push(error('report.tasks[' + index + '] must be an object')); return; }
-    if (typeof raw.text !== 'string' || raw.text.trim().length === 0) {
-      errors.push(error(`report.tasks[${index}].text must be non-empty：合同「${items[index].text}」/你提交「${String(raw.text)}」——请从 tasks.md 逐字复制`));
-    } else if (raw.text !== items[index].text) {
-      errors.push(error(`mismatch 第 ${index + 1} 项：合同「${items[index].text}」/你提交「${raw.text}」——请从 tasks.md 逐字复制`));
-    }
-    if (typeof raw.done !== 'boolean') errors.push(error('report.tasks[' + index + '].done must be boolean'));
-    else if (raw.done !== items[index].done) errors.push(error('report.tasks[' + index + '].done mismatch'));
-    if (mode === 'v1') {
-      if (!validRef(raw.ref) || raw.ref !== items[index].ref) errors.push(error('report.tasks[' + index + '].ref mismatch'));
-    }
-  });
-  return errors.length ? { ok: false, errors } : success(items);
+export function checklistProgress(items: readonly ChecklistItem[]): ChecklistProgress {
+  return {
+    done: items.filter((item) => item.done).length,
+    total: items.length,
+    unfinished: items.filter((item) => !item.done).map((item) => item.ref),
+  };
+}
+
+const DIFF_MARKER = /<!--\s*dsh-task:([^>]*)-->/i;
+const DIFF_UNCHECKED = /^-\s*(?:[-*+]\s*)?\[ \]/;
+const DIFF_CHECKED = /^\+\s*(?:[-*+]\s*)?\[[xX]\]/;
+
+/** 绑定提交 diff 中从 [ ] 变为 [x] 的 ref 集合（CRLF 已归一，ref 边界精确匹配）。 */
+export function flippedChecklistRefs(diff: string): string[] {
+  const removed = new Set<string>();
+  const added = new Set<string>();
+  for (const line of diff.replaceAll('\r\n', '\n').split('\n')) {
+    if (line.startsWith('---') || line.startsWith('+++')) continue;
+    const marker = line.match(DIFF_MARKER);
+    if (!marker) continue;
+    const ref = marker[1].trim();
+    if (!validRef(ref)) continue;
+    if (DIFF_UNCHECKED.test(line)) removed.add(ref);
+    else if (DIFF_CHECKED.test(line)) added.add(ref);
+  }
+  return [...added].filter((ref) => removed.has(ref));
 }
 
 const invalid = (messages: string[]): ResolvedChecklistContract => ({ kind: 'invalid', errors: messages.map((message) => message.startsWith(PREFIX) ? message : error(message)) });

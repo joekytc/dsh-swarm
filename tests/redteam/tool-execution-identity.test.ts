@@ -15,7 +15,7 @@ import { resolveCaller } from '../../src/tools/tool-caller.js';
 type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> };
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
 const execution = (preset = 'swarm') => ({ agent: { session: { header: { agentPreset: preset, cwd: '/repo' } } } });
-const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain'];
+const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain'];
 
 describe('tool execution identity authorization floor', () => {
   let dir: string;
@@ -41,7 +41,7 @@ describe('tool execution identity authorization floor', () => {
 
   it.each(roles)('%s cannot execute any main-session-only tool inherited from the global registry', async (role) => {
     for (const name of mainOnly) {
-      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [] } }, execution('kanban-' + role)), name).rejects.toThrow(/permission denied/);
+      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, target: 'openspec', confirm: true, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [] } }, execution('kanban-' + role)), name).rejects.toThrow(/permission denied/);
     }
   });
   it.each(['kanban-pt', 'kanban-v'])('%s cannot read through standalone reviewer global wiki tools', async (preset) => {

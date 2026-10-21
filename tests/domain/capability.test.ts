@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { resolveCapabilities, type CapabilityInput } from '../../src/domain/capability.js';
+import {
+  resolveCapabilities, validateCapabilitySnapshot, isCapabilitySnapshotBlocked, capabilityGaps, formatCapabilitySnapshot,
+  type CapabilityInput, type CapabilitySnapshot,
+} from '../../src/domain/capability.js';
 
 const baseInput = (over: Partial<CapabilityInput> = {}): CapabilityInput => ({
   workspaceDir: '/ws/repo',
@@ -112,5 +115,68 @@ describe('resolveCapabilities · 安装动作', () => {
     expect(r.actions).toContainEqual({
       kind: 'install', target: 'ocr', packageName: '@alibaba-group/open-code-review', version: '1.0.0', scope: 'project',
     });
+  });
+});
+
+const snapshot = (over: Partial<CapabilitySnapshot> = {}): CapabilitySnapshot => ({
+  openspec: { layout: true, validator: 'local', state: 'available' },
+  skills: { installed: ['llm-wiki-skill'], state: 'available' },
+  presets: { registered: ['kanban-v'], state: 'available' },
+  mcp: { tapd: true, semble: true, codegraph: true },
+  ocr: { available: true, mode: 'managed', state: 'available' },
+  ...over,
+});
+
+describe('capability snapshot · 冻结与校验', () => {
+  it('合法快照 JSON 往返后通过校验（清单机读段无损）', () => {
+    const frozen = JSON.parse(JSON.stringify(snapshot({ openspec: { layout: false, validator: 'local', state: 'degraded' } })));
+    expect(validateCapabilitySnapshot(frozen)).toEqual([]);
+    expect(frozen).toEqual(snapshot({ openspec: { layout: false, validator: 'local', state: 'degraded' } }));
+  });
+
+  it('缺段/状态非法/validator 非法 → 逐条报错', () => {
+    expect(validateCapabilitySnapshot(null).join('; ')).toContain('capabilities must be an object');
+    const errors = validateCapabilitySnapshot({
+      openspec: { layout: 'yes', validator: 'remote', state: 'ok' },
+      skills: { installed: 'x', state: 'available' },
+      presets: { registered: [], state: 'available' },
+      mcp: { tapd: true },
+      ocr: null,
+    }).join('; ');
+    expect(errors).toContain('capabilities.openspec.layout');
+    expect(errors).toContain('capabilities.openspec.validator');
+    expect(errors).toContain('capabilities.openspec.state');
+    expect(errors).toContain('capabilities.skills.installed');
+    expect(errors).toContain('capabilities.mcp.semble');
+    expect(errors).toContain('capabilities.ocr');
+  });
+
+  it('只有 hard 依赖缺失才算 blocked（degraded 不阻断）', () => {
+    expect(isCapabilitySnapshotBlocked(snapshot())).toBe(false);
+    expect(isCapabilitySnapshotBlocked(snapshot({ openspec: { layout: true, validator: 'local', state: 'blocked' } }))).toBe(true);
+    expect(isCapabilitySnapshotBlocked(snapshot({ presets: { registered: [], state: 'blocked' } }))).toBe(true);
+    expect(isCapabilitySnapshotBlocked(snapshot({ ocr: { available: false, mode: 'degraded', state: 'degraded' } }))).toBe(false);
+  });
+
+  it('缺口摘要逐项留痕（降级不静默），全可用时为空', () => {
+    expect(capabilityGaps(snapshot())).toEqual([]);
+    const gaps = capabilityGaps(snapshot({
+      openspec: { layout: false, validator: 'local', state: 'degraded' },
+      skills: { installed: [], state: 'degraded' },
+      mcp: { tapd: true, semble: false, codegraph: false },
+      ocr: { available: false, mode: 'degraded', state: 'degraded' },
+    }));
+    expect(gaps.length).toBeGreaterThanOrEqual(4);
+    expect(gaps.join('\n')).toContain('OpenSpec');
+    expect(gaps.join('\n')).toContain('semble');
+    expect(gaps.join('\n')).toContain('OCR');
+  });
+
+  it('人读段含 ## 能力快照 与各能力状态/缺口', () => {
+    const text = formatCapabilitySnapshot(snapshot({ mcp: { tapd: true, semble: false, codegraph: true } }));
+    expect(text.startsWith('## 能力快照')).toBe(true);
+    expect(text).toContain('validator=local');
+    expect(text).toContain('semble');
+    expect(text).toContain('缺口');
   });
 });

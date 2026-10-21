@@ -145,8 +145,14 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     case 'spec-card/created':
     case 'spec-card/edited': {
       const p = ev.payload as unknown as SpecCard;
-      // targetBranch 归一化：旧事件 payload 无该字段（或空/非串）→ null，存量事件日志可回放不炸
-      const card: SpecCard = { ...p, targetBranch: typeof p.targetBranch === 'string' && p.targetBranch ? p.targetBranch : null, verification: p.verification ?? null };
+      // targetBranch/tddPlan 归一化：旧事件 payload 无该字段（或空/非串）→ null，存量事件日志可回放不炸
+      const card: SpecCard = {
+        ...p,
+        targetBranch: typeof p.targetBranch === 'string' && p.targetBranch ? p.targetBranch : null,
+        tddPlan: p.tddPlan ?? null,
+        baselineRef: typeof p.baselineRef === 'string' && p.baselineRef ? p.baselineRef : null,
+        baselineSha: typeof p.baselineSha === 'string' && p.baselineSha ? p.baselineSha : null,
+      };
       next.specCards = new Map(state.specCards).set(p.id, card);
       // 规格卡创建时把链路的 specCardId 一并接线（事件溯源派生，无需额外事件）
       if (ev.kind === 'spec-card/created') {
