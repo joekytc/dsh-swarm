@@ -289,7 +289,7 @@ describe('源码证据渲染与往返（findings / evidence）', () => {
   });
   it('机读段往返无损保留 findings 与 evidence', () => {
     const restored = extractChecklistJson(formatChecklistBody(withEvidence));
-    expect(restored).toEqual({ ...withEvidence, risks: [], placeholders: [], greenfield: false, targetBranch: null });
+    expect(restored).toEqual({ ...withEvidence, risks: [], placeholders: [], greenfield: false, targetBranch: null, hardMcpDependencies: [] });
   });
 });
 
@@ -298,7 +298,7 @@ describe('extractChecklistJson（机读无损恢复，2026-09-21 恢复流程矫
     const body = formatChecklistBody(richBase);
     const restored = extractChecklistJson(body);
     expect(restored).not.toBeNull();
-    expect(restored).toEqual({ ...richBase, risks: [], placeholders: [], greenfield: false, targetBranch: null });
+    expect(restored).toEqual({ ...richBase, risks: [], placeholders: [], greenfield: false, targetBranch: null, hardMcpDependencies: [] });
   });
   it('legacy 页（无机读段）→ null（回退 LLM 重建流程）', () => {
     expect(extractChecklistJson('# 【需求】X\n## Spec\n正文（旧版无机读段）')).toBeNull();
@@ -380,6 +380,56 @@ describe('capabilities 能力快照（澄清阶段冻结）', () => {
     expect(human).toContain('## 能力快照');
     expect(human).toContain('validator=local');
     expect(human).toContain('semble');
+  });
+});
+
+describe('hardMcpDependencies checklist contract', () => {
+  it('accepts omission and [] but rejects unsupported or duplicate canonical servers', () => {
+    expect(validatePlanningChecklist(base)).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, hardMcpDependencies: [] })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, hardMcpDependencies: ['tapd', 'codegraph'] })).toEqual([]);
+    expect(validatePlanningChecklist({ ...base, hardMcpDependencies: ['chrome'] }).join('; ')).toContain('checklist.hardMcpDependencies[0]');
+    expect(validatePlanningChecklist({ ...base, hardMcpDependencies: ['tapd', 'tapd'] }).join('; ')).toContain('duplicate');
+  });
+  it('writes only canonical hard dependency data', () => {
+    const body = formatChecklistBody({ ...base, hardMcpDependencies: ['tapd'] } as PlanningChecklist);
+    expect(body).toContain('## Hard MCP Dependencies');
+    expect(body).toContain('"hardMcpDependencies":["tapd"]');
+    expect(body).not.toContain('"requiredMcp"');
+    expect(extractChecklistJson(body)?.hardMcpDependencies).toEqual(['tapd']);
+  });
+  it('reads legacy machine records without dropping hard requirements or requiring a TDD plan', () => {
+    const raw = { ...base, requiredMcp: ['tapd'] };
+    const restored = extractChecklistJson('<!-- dsh-swarm:checklist-json ' + JSON.stringify(raw) + ' -->');
+    expect(restored?.hardMcpDependencies).toEqual(['tapd']);
+    expect(restored).not.toHaveProperty('requiredMcp');
+    expect(restored?.tddPlan).toBeUndefined();
+  });
+  it('restores equal canonical and legacy member sets regardless of list order', () => {
+    const raw = { ...base, requiredMcp: ['tapd', 'semble'], hardMcpDependencies: ['semble', 'tapd'] };
+    expect(validatePlanningChecklist(raw)).toEqual([]);
+    const restored = extractChecklistJson('<!-- dsh-swarm:checklist-json ' + JSON.stringify(raw) + ' -->');
+    expect(restored?.hardMcpDependencies).toEqual(['semble', 'tapd']);
+    expect(restored).not.toHaveProperty('requiredMcp');
+  });
+  it('rejects divergent member sets even when both lists have the same length', () => {
+    const raw = { ...base, requiredMcp: ['tapd', 'semble'], hardMcpDependencies: ['tapd', 'codegraph'] };
+    expect(validatePlanningChecklist(raw).join('; ')).toContain('conflicts');
+    expect(extractChecklistJson('<!-- dsh-swarm:checklist-json ' + JSON.stringify(raw) + ' -->')).toBeNull();
+  });
+  it.each([
+    { requiredMcp: ['tapd', 'tapd'], hardMcpDependencies: ['tapd'], error: 'duplicate' },
+    { requiredMcp: ['tapd'], hardMcpDependencies: ['tapd', 'tapd'], error: 'duplicate' },
+    { requiredMcp: ['chrome'], hardMcpDependencies: ['tapd'], error: 'must be one of' },
+    { requiredMcp: ['tapd'], hardMcpDependencies: ['chrome'], error: 'must be one of' },
+  ])('still rejects malformed aliases during member comparison: %j', ({ error, ...aliases }) => {
+    const raw = { ...base, ...aliases };
+    expect(validatePlanningChecklist(raw).join('; ')).toContain(error);
+    expect(extractChecklistJson('<!-- dsh-swarm:checklist-json ' + JSON.stringify(raw) + ' -->')).toBeNull();
+  });
+  it('rejects conflicting canonical and legacy requirements rather than silently dropping one', () => {
+    const raw = { ...base, requiredMcp: ['tapd'], hardMcpDependencies: [] };
+    expect(extractChecklistJson('<!-- dsh-swarm:checklist-json ' + JSON.stringify(raw) + ' -->')).toBeNull();
   });
 });
 

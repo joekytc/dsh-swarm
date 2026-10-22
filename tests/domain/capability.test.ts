@@ -12,7 +12,7 @@ const baseInput = (over: Partial<CapabilityInput> = {}): CapabilityInput => ({
   registeredPresets: ['kanban-v'],
   mcpServers: ['tapd'],
   requiredPresets: [],
-  requiredMcp: [],
+  hardMcpDependencies: [],
   ocr: { cliPresent: true },
   ...over,
 });
@@ -68,12 +68,12 @@ describe('resolveCapabilities · presets / skills / mcp', () => {
     expect(r.blocked).toBe(false);
   });
 
-  it('requiredMcp 缺失 → blocked + configure；非必需缺失只记录', () => {
-    const blocked = resolveCapabilities(baseInput({ mcpServers: ['tapd'], requiredMcp: ['semble'] }));
+  it('hardMcpDependencies 缺失 → blocked + configure；非必需缺失只记录', () => {
+    const blocked = resolveCapabilities(baseInput({ mcpServers: ['tapd'], hardMcpDependencies: ['semble'] }));
     expect(blocked.snapshot.mcp).toEqual({ tapd: true, semble: false, codegraph: false });
     expect(blocked.blocked).toBe(true);
     expect(blocked.actions).toContainEqual({ kind: 'configure', target: 'mcp', servers: ['semble'] });
-    const optional = resolveCapabilities(baseInput({ mcpServers: ['tapd'], requiredMcp: [] }));
+    const optional = resolveCapabilities(baseInput({ mcpServers: ['tapd'], hardMcpDependencies: [] }));
     expect(optional.blocked).toBe(false);
     expect(optional.snapshot.mcp.semble).toBe(false);
   });

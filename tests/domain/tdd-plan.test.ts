@@ -24,6 +24,7 @@ const planPayload: TddPlanPayload = {
   devDependencies: { vitest: '^3', jsdom: '^26' },
   writeFiles: [{ path: 'vitest.config.ts', content: configContent, sha256: sha(configContent) }],
   testFiles: ['tests/unit/list.spec.ts'],
+  implementationFiles: ['src/new-feature.ts'],
   testSkeleton: 'tests/unit/list.spec.ts',
   installCommand: ['npm', 'install', '--save-dev', 'vitest@^3', 'jsdom@^26'],
   probeCommand: ['npx', 'vitest', '--version'],
@@ -135,6 +136,20 @@ describe('validateTddPlan（plan 形状）', () => {
     expect(validateTddPlan({ version: 1, mode: 'tdd', plan: empty }).ok).toBe(false);
   });
 
+  it('accepts implementationFiles=[] when bootstrap adds no business source and preserves it', () => {
+    const result = validateTddPlan({ version: 1, mode: 'tdd', plan: { ...planPayload, implementationFiles: [] } });
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.value.plan?.implementationFiles).toEqual([]);
+  });
+
+  it('implementationFiles 单独声明新业务源码；路径安全且不与 setup/test 文件重叠', () => {
+    expect(validateTddPlan({ version: 1, mode: 'tdd', plan: planPayload }).ok).toBe(true);
+    const unsafe = { ...planPayload, implementationFiles: ['../escape.ts'] };
+    expect(validateTddPlan({ version: 1, mode: 'tdd', plan: unsafe }).ok).toBe(false);
+    const overlap = { ...planPayload, implementationFiles: ['tests/unit/list.spec.ts'] };
+    expect(validateTddPlan({ version: 1, mode: 'tdd', plan: overlap }).ok).toBe(false);
+  });
+
   it('installCommand 依赖集合必须与 devDependencies 键一致', () => {
     const missing = { ...planPayload, installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'] };
     expect(all(validateTddPlan({ version: 1, mode: 'tdd', plan: missing }))).toContain('devDependencies');
@@ -183,12 +198,14 @@ describe('TddPlan 投影文案', () => {
     expect(text).toContain('## TddPlan (must execute verbatim)');
     expect(text).toContain('mode=tdd runner=vitest command="npx vitest run {testFile}" source=package.json#devDependencies.vitest');
     expect(text).toContain('kanban_block(reason=tdd-plan-unavailable)');
-    expect(text).toContain('禁止新增计划外依赖/scripts/测试配置/构建文件');
+    expect(text).toContain('新增业务源码必须在 implementation_files');
+    expect(text).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
   });
 
   it('D 紧凑块 plan 形态带 bootstrap 摘要', () => {
     const text = formatTddPlanCompact(bootstrapPlan);
     expect(text).toContain('bootstrap=writeFiles(1)');
+    expect(text).toContain('implementation_files=src/new-feature.ts');
     expect(text).toContain('install=npm install --save-dev vitest@^3 jsdom@^26');
   });
 
@@ -197,6 +214,7 @@ describe('TddPlan 投影文案', () => {
     expect(text).toContain('command=npx vitest run {testFile}');
     expect(text).toContain('source=package.json#devDependencies.vitest');
     expect(formatTddPlanFull(unavailablePlan)).toContain('无 Node 环境');
+    expect(formatTddPlanFull(bootstrapPlan)).toContain('implementation_files=src/new-feature.ts');
   });
 
   it('W3 摘要给 runner + RED/GREEN，缺证据时只给 runner', () => {

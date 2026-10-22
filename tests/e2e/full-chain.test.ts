@@ -185,7 +185,7 @@ describe('full chain e2e (R20 semantics)', () => {
       // 主工作目录源文件未被 D 改写
       expect(readFileSync(join(repo, TASKS_REL), 'utf8')).toBe(PENDING);
 
-      // ── DT 只读复核 → W3 报告逐条对账 → 等待人工确认合入 ──
+      // ── DT 只读复核 → W3 汇总交付 → 等待人工确认合入 ──
       const dt = await svc.createTask({ chainId, title: 'dt', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
       await svc.claimTask(dt.id, 'system');
       await svc.completeTask(dt.id, { summary: 'reviewed', metadata: { review_evidence: { verdict: 'pass', issues: [], test: { exit: 0, runner: 'vitest' }, build: { exit: 0 }, lint: { exit: 0 }, diff: { files: [TASKS_REL] }, git: { branch: 'feat' }, openCodeReview: { conclusion: 'pass' }, tdd: { test_files: ['a.test.ts'], test_first: true } } }, completedAt: Date.now() }, 'dt', { boundTaskId: dt.id });
@@ -195,7 +195,6 @@ describe('full chain e2e (R20 semantics)', () => {
         summary: 'synced',
         metadata: { kb_url: 'http://mock/#/page/projects/x2', page_path: 'projects/repo/ch_1/t_w3.md', report: {
           requirement: 'tab', status: 'delivered', branch: 'feat', acceptance: 'ok', verification: 'vitest 2 passed',
-          tasks: [{ ref: '1.1', text: 'Add model', done: true }, { ref: '1.2', text: 'Add tests', done: true }],
         } },
         completedAt: Date.now(),
       }, 'w', { boundTaskId: w3.id });

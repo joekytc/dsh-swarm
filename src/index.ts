@@ -10,6 +10,7 @@ import { installRolePresetsAfterGuards, startDispatcher, startDispatcherAfterRol
 import { installModelChainHooks } from './dispatcher/model-chain.js';
 import { logToDispatcherLog } from './dispatcher/dispatcher-log.js';
 import { ConfigProvider } from './services/config-provider.js';
+import { probeStartupCapabilities } from './services/capability-probe.js';
 import { wireImDelivery } from './services/im-delivery.js';
 import type { LlmRuntimeLike } from './services/llm-catalog.js';
 
@@ -82,6 +83,19 @@ export function apply(ctx: Context, config: KanbanConfig) {
       rolePresetsInstallation = Promise.resolve(
         installRolePresetsAfterGuards(ctx, configProvider, provider.service, () => installRolePresets(ctx, { signal: roleSetupAbort.signal })),
       );
+      void rolePresetsInstallation.then(async () => {
+        if (roleSetupAbort.signal.aborted) return;
+        try {
+          const snapshot = await probeStartupCapabilities(ctx);
+          const line = '[capabilities:startup] ' + JSON.stringify(snapshot);
+          console.info(line);
+          logToDispatcherLog(configProvider, line);
+        } catch (err) {
+          const message = '[capabilities:startup] probe failed: ' + String(err);
+          console.warn(message);
+          logToDispatcherLog(configProvider, message);
+        }
+      }).catch(() => { /* role installation failure is logged by the existing handler below */ });
       void rolePresetsInstallation.catch((err: unknown) => {
         const message = '[dsh-swarm] role preset install error: ' + String(err);
         console.warn(message);

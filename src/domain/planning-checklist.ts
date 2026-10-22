@@ -4,7 +4,7 @@ import { collectManifestPaths, validatePrefetchManifest, type PrefetchManifest }
 import { buildChainTitle } from './kanban-service.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
-import { formatCapabilitySnapshot, validateCapabilitySnapshot, type CapabilitySnapshot } from './capability.js';
+import { formatCapabilitySnapshot, MCP_SERVERS, validateCapabilitySnapshot, type CapabilitySnapshot, type McpServer } from './capability.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
 export interface PrdCollectionEntry {
@@ -21,7 +21,7 @@ export interface PlaceholderEntry { target: string; value: string; replace: stri
 export interface DecisionEvidence { path: string; lines?: string }
 
 export interface PlanningChecklist {
-  requirementName?: string; // 可选：/plan: rest 首句（与任务卡 title 同源）；缺省回退 spec.problem 首句
+  requirementName?: string | null; // 可选：机读恢复使用 null；/plan: rest 首句与任务卡 title 同源
   spec: SpecCardSections;
   manifest: PrefetchManifest; // 复用 PrefetchManifest schema（repo.files 为预取基线，findings 为源码证据）
   clarifications: Array<{ q: string; a: string; evidence?: DecisionEvidence[] }>;
@@ -35,11 +35,13 @@ export interface PlanningChecklist {
    *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
   targetBranch?: string;
   /** TDD 计划（单一决策窗口冻结）：澄清阶段产出，/openspec 人工批准后进 SpecCard。
-   *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
+   *  可选仅为旧记录读取兼容；新澄清保存必须提交有效计划。 */
   tddPlan?: TddPlanV1;
   /** 能力快照（单一决策窗口冻结）：澄清阶段探测，/openspec 只读不探测。
    *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
   capabilities?: CapabilitySnapshot;
+  /** 本需求明确依赖的硬 MCP；缺省或 [] 均无硬依赖，只有列出的缺失项才阻断。 */
+  hardMcpDependencies?: McpServer[];
 }
 
 const STR_FIELDS: Array<[string, keyof SpecCardSections]> = [
@@ -67,12 +69,13 @@ export function shorthandAnswerHit(answer: string): string | undefined {
 
 /** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。
  *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
-export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: Set<string> } = {}): string[] {
+export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: Set<string>; newSave?: boolean } = {}): string[] {
   const errors: string[] = [];
   if (typeof raw !== 'object' || raw === null) return ['checklist must be an object'];
   const c = raw as Record<string, unknown>;
   // requirementName（可选）：存在则须为非空 string
-  if ('requirementName' in c && (typeof c['requirementName'] !== 'string' || !(c['requirementName'] as string).trim())) {
+  if ('requirementName' in c && c['requirementName'] !== null
+    && (typeof c['requirementName'] !== 'string' || !(c['requirementName'] as string).trim())) {
     errors.push('checklist.requirementName must be a non-empty string when present');
   }
   // spec 六段
@@ -271,10 +274,44 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
       errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
     }
   }
-  // tddPlan（可选）：旧清单兼容；存在即按三态硬校验
-  if (c['tddPlan'] !== undefined && c['tddPlan'] !== null) {
+  // Legacy names are accepted only while reading saved records; new payloads must use the canonical field.
+  if (opts.newSave && c['requiredMcp'] !== undefined) {
+    errors.push('checklist.requiredMcp is a legacy field; rename it to checklist.hardMcpDependencies (omit or [] when none)');
+  }
+  for (const field of ['hardMcpDependencies', 'requiredMcp'] as const) {
+    const servers = c[field];
+    if (servers === undefined) continue;
+    if (!Array.isArray(servers)) {
+      errors.push(`checklist.${field} must be an array of supported MCP server names; omit or [] when none`);
+      continue;
+    }
+    const seen = new Set<string>();
+    servers.forEach((raw, index) => {
+      if (typeof raw !== 'string' || !(MCP_SERVERS as readonly string[]).includes(raw)) {
+        errors.push(`checklist.${field}[${index}] must be one of ${MCP_SERVERS.join('|')}; remove optional servers`);
+      } else if (seen.has(raw)) {
+        errors.push(`checklist.${field}[${index}] has duplicate server: ${raw}; list each hard dependency once`);
+      } else {
+        seen.add(raw);
+      }
+    });
+  }
+  const legacyMcp = c['requiredMcp'];
+  const canonicalMcp = c['hardMcpDependencies'];
+  if (Array.isArray(legacyMcp) && Array.isArray(canonicalMcp)
+    && MCP_SERVERS.some((server) => legacyMcp.includes(server) !== canonicalMcp.includes(server))) {
+    errors.push('checklist.hardMcpDependencies conflicts with legacy checklist.requiredMcp; reconcile the hard dependencies and retain only hardMcpDependencies');
+  }
+  // Missing plans remain readable for legacy records; new clarification saves require a valid disposition.
+  if (c['tddPlan'] === undefined || c['tddPlan'] === null) {
+    if (opts.newSave) errors.push('checklist.tddPlan is required: set version=1 and mode="tdd" with existingRunner/plan or docsOnly=true; use mode="unavailable" only with concrete reason and evidence');
+  } else {
     const checked = validateTddPlan(c['tddPlan']);
-    if (!checked.ok) errors.push(...checked.errors.map((e) => 'checklist.tddPlan: ' + e));
+    if (!checked.ok) errors.push(...checked.errors.map((e) => {
+      const unknown = /^unknown field '([^']+)' in (\S+)/.exec(e);
+      if (unknown) return `checklist.tddPlan.${unknown[2] === 'tddPlan' ? '' : unknown[2] + '.'}${unknown[1]}: ${e}; remove this field`;
+      return (e.startsWith('tddPlan ') ? 'checklist.' + e : 'checklist.tddPlan.' + e);
+    }));
   }
   // capabilities（可选）：旧清单兼容；存在即校验结构（澄清阶段冻结的三态快照）
   if (c['capabilities'] !== undefined && c['capabilities'] !== null) {
@@ -365,6 +402,8 @@ export function formatChecklistBody(c: PlanningChecklist): string {
     lines.push('| 占位对象 | 占位值 | 替换方式 |', '| --- | --- | --- |');
     for (const p of phs) lines.push(`| ${p.target} | ${p.value} | ${p.replace} |`);
   }
+  const hardMcpDependencies = c.hardMcpDependencies ?? [];
+  lines.push('', '## Hard MCP Dependencies', hardMcpDependencies.length ? hardMcpDependencies.join(', ') : '（无硬 MCP 依赖）');
   // 能力快照：澄清阶段冻结，降级/缺口随清单留痕
   if (c.capabilities) {
     lines.push('', formatCapabilitySnapshot(c.capabilities));
@@ -376,7 +415,7 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   // 机读段（2026-09-21 恢复流程矫正）：页正文是人读 markdown（有损），重启恢复若让 LLM 读页重建
   // 再回存 = 有损再创作 + 双重编码风险（销服一体清单 7 轮失败即发生在恢复场景）。页尾内嵌无损
   // JSON 单行段，/openspec: 路由2 直接提取灌内存建链，LLM 零参与；HTML 注释对人读零干扰。
-  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, ...(c.tddPlan ? { tddPlan: c.tddPlan } : {}), ...(c.capabilities ? { capabilities: c.capabilities } : {}) });
+  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, hardMcpDependencies, ...(c.tddPlan ? { tddPlan: c.tddPlan } : {}), ...(c.capabilities ? { capabilities: c.capabilities } : {}) });
   lines.push('', `<!-- dsh-swarm:checklist-json ${machine} -->`);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }
@@ -398,7 +437,9 @@ export function extractChecklistJson(pageMd: string): PlanningChecklist | null {
     return null;
   }
   if (validatePlanningChecklist(raw).length > 0) return null;
-  return raw as PlanningChecklist;
+  const { requiredMcp, ...canonical } = raw as Record<string, unknown>;
+  return { ...canonical, ...(canonical['hardMcpDependencies'] !== undefined || requiredMcp !== undefined
+    ? { hardMcpDependencies: canonical['hardMcpDependencies'] ?? requiredMcp } : {}) } as unknown as PlanningChecklist;
 }
 
 /** PRD 链接域名路由：已知平台直接判定，其余返回 null 交 LLM 自判。 */

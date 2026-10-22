@@ -380,11 +380,15 @@ export function evaluateTddGate(
     if (missingTests.length > 0) {
       return { ok: false, alarms, reason: `test_files 必须出现在当前 diff/worktree：${missingTests.join(', ')}` };
     }
-    const allowedAdded = new Set([...plan.plan.writeFiles.map((file) => file.path), ...plan.plan.testFiles]);
+    const allowedAdded = new Set([
+      ...plan.plan.writeFiles.map((file) => file.path),
+      ...plan.plan.testFiles,
+      ...(plan.plan.implementationFiles ?? []),
+    ]);
     const outside = facts.diff.filter((entry) => isAdded(entry.status) && !allowedAdded.has(entry.path))
       .map((entry) => entry.path);
     if (outside.length > 0) {
-      return { ok: false, alarms, reason: `bootstrap 新增文件超出冻结计划：${outside.join(', ')}` };
+      return { ok: false, alarms, reason: `新增文件超出冻结计划（bootstrap/test/implementation）：${outside.join(', ')}` };
     }
   } else if (runner) {
     const declared = Array.isArray(tdd?.test_files)

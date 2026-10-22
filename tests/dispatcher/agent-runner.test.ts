@@ -1435,7 +1435,7 @@ describe('AgentRunner', () => {
       expect(state.tasks.get(t.id)!.status).toBe('blocked'); // 终态等待人工安装，不是 failed 重派
       const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
       expect(String(blockEv!.payload['reason'])).toContain('review-tool-unavailable');
-      expect(String(blockEv!.payload['reason'])).toContain('npm install -g @alibaba-group/open-code-review');
+      expect(String(blockEv!.payload['reason'])).toContain('@alibaba-group/open-code-review@1.13.1');
       expect(blockEv!.author).toBe('system');
       expect(createSpy).not.toHaveBeenCalled(); // 不建会话
       expect(resumeSpy).not.toHaveBeenCalled();

@@ -286,6 +286,30 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
       diff: [{ status: 'A', path: 'vitest.config.ts' }, { status: 'A', path: 'jest.config.ts' }, { status: 'A', path: 'tests/a.spec.ts' }],
     }));
     expect(superset.ok).toBe(false);
+
+    const withImplementation = {
+      ...bootstrap,
+      plan: { ...bootstrap.plan!, implementationFiles: ['src/new-feature.ts'] },
+    } as TddPlanV1;
+    const plannedSource = evaluateTddGate(withImplementation, meta(bootstrapMeta), facts({
+      baselineSha: null,
+      diff: [
+        { status: 'A', path: 'vitest.config.ts' },
+        { status: 'A', path: 'tests/a.spec.ts' },
+        { status: 'A', path: 'src/new-feature.ts' },
+      ],
+    }));
+    expect(plannedSource).toEqual({ ok: true, alarms: [] });
+
+    const unplannedSource = evaluateTddGate(withImplementation, meta(bootstrapMeta), facts({
+      baselineSha: null,
+      diff: [
+        { status: 'A', path: 'vitest.config.ts' },
+        { status: 'A', path: 'tests/a.spec.ts' },
+        { status: 'A', path: 'src/extra.ts' },
+      ],
+    }));
+    expect(unplannedSource.ok).toBe(false);
   });
 
   it('闸不执行命令：纯函数只消费事实（无 spawn 依赖）', () => {

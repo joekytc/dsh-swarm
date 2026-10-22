@@ -17,6 +17,8 @@ export interface TddPlanPayload {
         sha256: string;
     }>;
     testFiles: string[];
+    /** 新增业务源码路径；bootstrap 不写入这些文件，闸只允许本清单声明的新文件。 */
+    implementationFiles?: string[];
     testSkeleton: string;
     installCommand: string[];
     probeCommand: string[];

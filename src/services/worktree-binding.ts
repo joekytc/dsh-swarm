@@ -12,6 +12,11 @@ export type WorktreeBindingResult =
   | { kind: 'bounce'; reason: string }
   | { kind: 'alarm-skip'; reason: string };
 
+export type RegisteredWorktreeResult =
+  | { kind: 'registered'; workdir: string; branch: string }
+  | { kind: 'bounce'; reason: string }
+  | { kind: 'alarm-skip'; reason: string };
+
 /** Bind an execution directory to the declared repository, including linked worktrees. */
 export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise<WorktreeBindingResult> {
   if (!input.targetRepoDir || !isAbsolute(input.targetRepoDir))
@@ -33,6 +38,78 @@ export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise
   if (targetCommon !== worktreeCommon)
     return { kind: 'bounce', reason: `repository mismatch: target ${input.targetRepoDir}, worktree ${workdir}; command not executed` };
   return { kind: 'bound', workdir, commonDir: targetCommon };
+}
+
+/** Require a registered linked worktree of the approved repository, never its root or another branch root. */
+export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
+  targetBranch?: string | null;
+  signal?: AbortSignal;
+}): Promise<RegisteredWorktreeResult> {
+  const binding = await checkWorktreeBinding(input);
+  if (binding.kind !== 'bound') return binding;
+
+  let targetRoot: string;
+  try { targetRoot = await realpath(input.targetRepoDir); }
+  catch { return { kind: 'alarm-skip', reason: 'approved target repository unavailable; bootstrap not run' }; }
+  if (binding.workdir === targetRoot) {
+    return { kind: 'bounce', reason: 'repository root is not the task worktree; bootstrap not run' };
+  }
+
+  const listing = await readWorktreeList(input.targetRepoDir, input.signal);
+  if (listing.error) return { kind: 'alarm-skip', reason: 'Git worktree list unavailable; bootstrap not run: ' + listing.error };
+  const entry = await findWorktree(listing.stdout, binding.workdir);
+  if (!entry) return { kind: 'bounce', reason: 'path is not a registered worktree of the approved target repository; bootstrap not run' };
+  if (!entry.branch) return { kind: 'bounce', reason: 'detached worktree cannot be used for task bootstrap; bootstrap not run' };
+  const targetBranch = input.targetBranch?.trim();
+  const targetBranchRef = targetBranch
+    ? targetBranch.startsWith('refs/heads/') ? targetBranch : `refs/heads/${targetBranch}`
+    : '';
+  if (targetBranchRef && entry.branch === targetBranchRef) {
+    return { kind: 'bounce', reason: 'target branch worktree cannot be used for task bootstrap; bootstrap not run' };
+  }
+  return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length) };
+}
+
+function readWorktreeList(
+  repoDir: string,
+  signal?: AbortSignal,
+): Promise<{ stdout: string; error?: string }> {
+  return new Promise((resolve) => {
+    let attempt = 0;
+    const run = (): void => {
+      attempt++;
+      const options = {
+        encoding: 'utf8' as const,
+        timeout: 5_000,
+        maxBuffer: 1024 * 1024,
+        killSignal: 'SIGKILL' as const,
+        ...(signal ? { signal } : {}),
+      };
+      try {
+        execFile('git', ['-C', repoDir, 'worktree', 'list', '--porcelain'], options, (error, stdout) => {
+          if (error && attempt < 2 && !signal?.aborted) { run(); return; }
+          if (error) { resolve({ stdout: '', error: error.message }); return; }
+          resolve({ stdout: String(stdout) });
+        });
+      } catch (error) {
+        if (attempt < 2 && !signal?.aborted) { run(); return; }
+        resolve({ stdout: '', error: error instanceof Error ? error.message : String(error) });
+      }
+    };
+    run();
+  });
+}
+
+async function findWorktree(stdout: string, requestedPath: string): Promise<{ branch: string } | undefined> {
+  for (const block of stdout.split(/\r?\n\r?\n/)) {
+    const path = block.split(/\r?\n/).find((line) => line.startsWith('worktree '))?.slice('worktree '.length);
+    const branch = block.split(/\r?\n/).find((line) => line.startsWith('branch '))?.slice('branch '.length);
+    if (!path || !branch) continue;
+    try {
+      if (await realpath(path) === requestedPath) return { branch };
+    } catch { /* stale worktree entries are ignored */ }
+  }
+  return undefined;
 }
 
 /** Bound both runtime and output; any probe or canonicalization failure means unknown identity. */

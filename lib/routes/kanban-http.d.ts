@@ -4,7 +4,7 @@ import type { KanbanProvider } from '../services/kanban-provider.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { LlmRuntimeLike } from '../services/llm-catalog.js';
 import { managedProviderReady, probeOcr } from '../services/ocr-cli.js';
-/** ocr 全局安装器：回调式 npm install -g，onSpawn 转交子进程句柄供取消。 */
+/** ocr 固定版本全局兼容安装器：回调式 npm install -g，onSpawn 转交子进程句柄供取消。 */
 export type OcrInstaller = (onSpawn?: (child: {
     kill(sig?: string): boolean;
 }) => void) => Promise<{

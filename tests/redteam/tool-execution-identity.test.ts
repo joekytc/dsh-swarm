@@ -40,9 +40,32 @@ describe('tool execution identity authorization floor', () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   it.each(roles)('%s cannot execute any main-session-only tool inherited from the global registry', async (role) => {
+    const runtimeReads: string[] = [];
+    const exec = { agent: { ...execution('kanban-' + role).agent, ctx: { get(name: string) {
+      runtimeReads.push(name);
+      throw new Error('runtime capability probe must not run');
+    } } } };
     for (const name of mainOnly) {
-      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, target: 'openspec', confirm: true, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [] } }, execution('kanban-' + role)), name).rejects.toThrow(/permission denied/);
+      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, target: 'openspec', confirm: true, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true } } }, exec), name).rejects.toThrow(/permission denied/);
     }
+    expect(runtimeReads).toEqual([]);
+    expect(writes).toEqual([]);
+  });
+  it.each(['swarm', 'ptc'])('%s missing TddPlan fails in host schema before runtime probing or writing', async (preset) => {
+    const runtimeReads: string[] = [];
+    const exec = { agent: { ...execution(preset).agent, ctx: { get(name: string) {
+      runtimeReads.push(name);
+      throw new Error('runtime capability probe must not run');
+    } } } };
+    const checklist = {
+      spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+      manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] },
+      clarifications: [], doubts: [], sources: [], prdCollection: [],
+    };
+    await expect(tools.get('planning_checklist_save')!.execute({ checklist }, exec))
+      .rejects.toThrow(/invalid arguments: missing required property "checklist\.tddPlan"/);
+    expect(runtimeReads).toEqual([]);
+    expect(writes).toEqual([]);
   });
   it.each(['kanban-pt', 'kanban-v'])('%s cannot read through standalone reviewer global wiki tools', async (preset) => {
     await expect(tools.get('wiki_read')!.execute({ pagePath: 'projects/repo/reviews/topic-2026-10-15/report.md' }, execution(preset))).rejects.toThrow(/permission denied/);

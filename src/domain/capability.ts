@@ -18,7 +18,7 @@ export interface CapabilityInput {
   registeredPresets: string[];
   mcpServers: string[];
   requiredPresets: string[];
-  requiredMcp: string[];
+  hardMcpDependencies?: string[];
   ocr: { cliPresent: boolean };
   /** OCR 安装包（配置提供）；缺省=不返回 install 动作，只降级。 */
   ocrPackage?: { packageName: string; version: string } | null;
@@ -37,8 +37,17 @@ export interface CapabilityGateResult {
   blocked: boolean;
 }
 
+export interface CapabilityProbeOptions {
+  workspaceDir?: string | null;
+  mcpServers?: string[];
+  registeredPresets?: string[];
+  requiredPresets?: string[];
+  hardMcpDependencies?: string[];
+  ocrPackage?: { packageName: string; version: string } | null;
+}
+
 export interface CapabilityProbe {
-  probe(repo: string, opts?: { workspaceDir?: string | null }): Promise<CapabilityInput>;
+  probe(repo: string, opts?: CapabilityProbeOptions): Promise<CapabilityInput>;
 }
 
 export interface CapabilityInstaller {
@@ -48,6 +57,7 @@ export interface CapabilityInstaller {
 export const OPENSPEC_PACKAGE = '@fission-ai/openspec';
 export const OPENSPEC_VERSION = '1.8.0';
 export const MCP_SERVERS = ['tapd', 'semble', 'codegraph'] as const;
+export type McpServer = typeof MCP_SERVERS[number];
 
 const hasValue = (v: string | null | undefined): v is string => typeof v === 'string' && v.trim().length > 0;
 const unique = (xs: readonly string[]): string[] => [...new Set(xs)];
@@ -89,8 +99,8 @@ export function resolveCapabilities(input: CapabilityInput): CapabilityGateResul
     semble: input.mcpServers.includes('semble'),
     codegraph: input.mcpServers.includes('codegraph'),
   };
-  const requiredMcp = unique(input.requiredMcp).filter((name) => (MCP_SERVERS as readonly string[]).includes(name));
-  const missingMcp = requiredMcp.filter((name) => !mcp[name as keyof typeof mcp]);
+  const hardMcpDependencies = unique(input.hardMcpDependencies ?? []).filter((name) => (MCP_SERVERS as readonly string[]).includes(name));
+  const missingMcp = hardMcpDependencies.filter((name) => !mcp[name as keyof typeof mcp]);
   if (missingMcp.length > 0) actions.push({ kind: 'configure', target: 'mcp', servers: missingMcp });
 
   const ocrAvailable = input.ocr.cliPresent;

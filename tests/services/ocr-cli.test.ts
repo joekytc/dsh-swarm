@@ -3,7 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { execFile, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -111,6 +111,30 @@ describe('probeOcr', () => {
     expect(r).toEqual({ installed: false, version: '', binPath: null });
   });
 
+  it('目标仓库 node_modules/.bin/ocr 优先于全局安装', async () => {
+    const root = tmpHome('ocr-project-local-');
+    const repo = join(root, 'repo');
+    const bin = join(repo, 'node_modules', '.bin', 'ocr');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(bin, '');
+    const calls: string[][] = [];
+    try {
+      const r = await probeOcr({
+        cwd: repo,
+        env: { PATH: '' },
+        homedirFn: () => join(root, 'no-global-install'),
+        execFileFn: fakeExec((b, args, _o, cb) => {
+          calls.push([b, ...args]);
+          cb(null, { stdout: 'ocr 1.13.1\n', stderr: '' });
+        }),
+      } as never);
+      expect(r).toEqual({ installed: true, version: 'ocr 1.13.1', binPath: bin });
+      expect(calls).toEqual([[bin, '--version']]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('--version 探活抛错（含 ENOENT）→ installed=false 且保留 binPath', async () => {
     const bin = join(tmpHome('ocr-cli-enoent-'), 'ocr');
     const r = await probeOcr({
@@ -169,6 +193,36 @@ describe('probeOcr', () => {
 });
 
 describe('runOcr', () => {
+  it('uses the target repository local CLI when launching ocr', async () => {
+    const root = tmpHome('ocr-run-project-local-');
+    const repo = join(root, 'repo');
+    const bin = join(repo, 'node_modules', '.bin', 'ocr');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(bin, '');
+    const child = fakeChild();
+    const calls: string[][] = [];
+    try {
+      const resultPromise = runOcr(['--version'], { cwd: repo }, {
+        env: { PATH: '' },
+        homedirFn: () => join(root, 'no-global-install'),
+        spawnFn: fakeSpawn((command, args) => {
+          calls.push([command, ...args]);
+          queueMicrotask(() => {
+            child.stdout.end('ocr 1.13.1');
+            child.stderr.end();
+            child.emit('close', 0, null);
+          });
+          return child;
+        }),
+      });
+      const result = await resultPromise;
+      expect(calls).toEqual([[bin, '--version']]);
+      expect(result).toEqual({ stdout: 'ocr 1.13.1', stderr: '' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('独立进程组启动，透传 args 并返回 stdout/stderr，默认超时 120s', async () => {
     const bin = join(tmpHome('ocr-run-bin-'), 'ocr');
     const seen: { bin: string; args: readonly string[]; opts: Record<string, unknown> }[] = [];
@@ -215,7 +269,10 @@ describe('runOcr', () => {
     const home = tmpHome('ocr-run-none-');
     const r = await runOcr(['x'], { cwd: home }, { env: {}, homedirFn: () => home });
     expect(r).toEqual({ stdout: '', stderr: INSTALL_GUIDANCE, error: 'ocr-not-installed' });
-    expect(INSTALL_GUIDANCE).toContain('npm install -g');
+    expect(INSTALL_GUIDANCE).toContain(`npm install --save-dev ${OCR_PACKAGE}@1.13.1`);
+    expect(INSTALL_GUIDANCE).toContain('推荐在目标仓库经用户同意后项目本地安装');
+    expect(INSTALL_GUIDANCE).toContain('GUI 配置面板「安装 ocr」');
+    expect(INSTALL_GUIDANCE).toContain('固定版本全局 CLI 作为兼容回退');
     expect(INSTALL_GUIDANCE).toContain(OCR_PACKAGE);
     expect(INSTALL_GUIDANCE).toContain('ocr --version');
   });

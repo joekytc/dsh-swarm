@@ -12,7 +12,7 @@ import type { LlmRuntimeLike } from '../services/llm-catalog.js';
 import { buildLlmCatalog, filterCandidatesByCatalog, type ModelCandidateLike } from '../services/llm-catalog.js';
 import type { EditableSnapshot } from '../domain/config-override.js';
 import { ROLES } from '../domain/config-override.js';
-import { INSTALL_GUIDANCE, OCR_PACKAGE, managedProviderReady, probeOcr, wireManagedProvider } from '../services/ocr-cli.js';
+import { INSTALL_GUIDANCE, OCR_PACKAGE, OCR_PACKAGE_VERSION, managedProviderReady, probeOcr, wireManagedProvider } from '../services/ocr-cli.js';
 import { serveKanbanEvents } from './kanban-sse.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
 
@@ -41,7 +41,7 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-/** ocr 全局安装器：回调式 npm install -g，onSpawn 转交子进程句柄供取消。 */
+/** ocr 固定版本全局兼容安装器：回调式 npm install -g，onSpawn 转交子进程句柄供取消。 */
 export type OcrInstaller = (onSpawn?: (child: { kill(sig?: string): boolean }) => void) => Promise<{ ok: boolean; version?: string; log: string }>;
 
 /** ocr HTTP 分支可注入依赖（测试用）；缺省走真实现。 */
@@ -54,7 +54,7 @@ export interface KanbanOcrDeps {
 
 const defaultOcrInstaller: OcrInstaller = (onSpawn) =>
   new Promise((resolve) => {
-    const child = execFile('npm', ['install', '-g', OCR_PACKAGE], { timeout: 600_000 }, (err, stdout, stderr) => {
+    const child = execFile('npm', ['install', '-g', `${OCR_PACKAGE}@${OCR_PACKAGE_VERSION}`], { timeout: 600_000 }, (err, stdout, stderr) => {
       if (err) resolve({ ok: false, log: `${err.message}\n${String(stderr ?? '')}`.trim() });
       else resolve({ ok: true, log: String(stdout ?? '') });
     });

@@ -9,11 +9,13 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
 export const OCR_PACKAGE = '@alibaba-group/open-code-review';
+export const OCR_PACKAGE_VERSION = '1.13.1';
 export const OCR_MANAGED_PROVIDER_NAME = 'dsh-managed';
 
 export const INSTALL_GUIDANCE: string = [
-  `未检测到 ocr CLI（${OCR_PACKAGE}）。`,
-  `请二选一安装：在 GUI 配置面板点击「安装 ocr」按钮；或在终端执行 \`npm install -g ${OCR_PACKAGE}\`。`,
+  `未检测到 ocr CLI（${OCR_PACKAGE}@${OCR_PACKAGE_VERSION}）。`,
+  `推荐在目标仓库经用户同意后项目本地安装：\`npm install --save-dev ${OCR_PACKAGE}@${OCR_PACKAGE_VERSION}\`。`,
+  `也可点击 GUI 配置面板「安装 ocr」按钮，安装固定版本全局 CLI 作为兼容回退。`,
   '安装后执行 `ocr --version` 验证。',
   '托管模式下 ocr 的模型 provider 由本插件统一接管配置，无需手工登录。',
 ].join('');
@@ -33,6 +35,8 @@ export type OcrCliDeps = {
   timers?: OcrTimers;
   env?: NodeJS.ProcessEnv;
   homedirFn?: () => string;
+  cwd?: string;
+  versionTimeoutMs?: number;
 };
 
 export interface OcrRunResult {
@@ -97,10 +101,13 @@ const scanBinDirs = (home: string, env: NodeJS.ProcessEnv): string[] => {
 /** 进程内缓存按 homedir 隔离，避免注入不同 home 时串路径；命中后仍需 existsSync 复核（文件可能已被删）。 */
 let cached: { homedir: string; binPath: string } | null = null;
 
-function resolveBin(deps: OcrCliDeps = {}): string | null {
+function resolveBin(deps: OcrCliDeps = {}, cwd = deps.cwd): string | null {
   const env = deps.env ?? process.env;
   const fromEnv = env.OCR_OCR_BIN;
   if (fromEnv) return fromEnv; // 显式指定优先，不进缓存
+  // A repo-local install belongs to this task's target project and must win over a cached global CLI.
+  const localBin = cwd ? join(cwd, 'node_modules', '.bin', BIN_NAME) : null;
+  if (localBin && existsSync(localBin)) return localBin;
   const home = deps.homedirFn ? deps.homedirFn() : homedir();
   if (cached && cached.homedir === home && existsSync(cached.binPath)) return cached.binPath;
   for (const dir of scanBinDirs(home, env)) {
@@ -114,12 +121,12 @@ function resolveBin(deps: OcrCliDeps = {}): string | null {
 }
 
 export async function probeOcr(deps: OcrCliDeps = {}): Promise<{ installed: boolean; version: string; binPath: string | null }> {
-  const binPath = resolveBin(deps);
+  const binPath = resolveBin(deps, deps.cwd);
   if (!binPath) return { installed: false, version: '', binPath: null };
   try {
     const run = promisify(deps.execFileFn ?? execFile);
     // 始终传 options 对象：保持 (bin, args, opts, cb) 四参调用形态，promisify 包装的回调式 fake/真实现均兼容
-    const { stdout } = await run(binPath, ['--version'], {});
+    const { stdout } = await run(binPath, ['--version'], { timeout: deps.versionTimeoutMs ?? 5_000 });
     return { installed: true, version: stdout.split('\n')[0]!.trim(), binPath };
   } catch {
     // 探活失败（含 ENOENT）：定位结果仍保留，供上层展示/诊断
@@ -133,7 +140,7 @@ export async function runOcr(
   opts: OcrRunOptions,
   deps: OcrCliDeps = {},
 ): Promise<OcrRunResult> {
-  const binPath = resolveBin(deps);
+  const binPath = resolveBin(deps, opts.cwd);
   if (!binPath) return { stdout: '', stderr: INSTALL_GUIDANCE, error: 'ocr-not-installed' };
   if (opts.signal?.aborted) return { stdout: '', stderr: '', status: 'cancelled' };
   const timers = deps.timers ?? DEFAULT_TIMERS;

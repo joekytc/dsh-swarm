@@ -86,7 +86,8 @@ describe('ocr_review tool', () => {
       expect(parsed.status).toBe('degraded');
       expect(parsed.reason).toBe('ocr-not-installed');
       expect(parsed.next).toEqual(['preview', 'rule', 'diff']);
-      expect(parsed.guidance).toContain('npm install -g');
+      expect(parsed.guidance).toContain('@alibaba-group/open-code-review@1.13.1');
+      expect(parsed.guidance).toContain('目标仓库');
       expect(deps.runOcrFn).not.toHaveBeenCalled();
     }
   });

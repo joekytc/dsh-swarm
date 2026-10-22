@@ -156,7 +156,9 @@ export function buildOcrReviewTool(deps: {
       const mode = await deps.ocrMode?.(caller.boundTaskId);
       // 快照降级只关托管评审；preview/rule 仍走本地 git 能力，支撑 preview → rule → diff。
       if (args.sub === 'managed' && mode === 'degraded') return degradedResult('capability-degraded', DEGRADED_TEXT);
-      const probe = await probeFn();
+      // 显式目标仓库优先；探测和执行必须使用同一仓库的本地 CLI。
+      const repo = args.repo?.trim() || sessionCwdOf(exec?.agent) || deps.cwd?.()?.trim() || '';
+      const probe = await probeFn(repo ? { cwd: repo } : {});
       if (!probe.installed) return degradedResult('ocr-not-installed', INSTALL_GUIDANCE + DEGRADED_TEXT);
       if (args.sub === 'managed' && !managedReadyFn()) {
         return degradedResult('managed-not-configured', MANAGED_FALLBACK_TEXT + DEGRADED_TEXT);
@@ -166,7 +168,6 @@ export function buildOcrReviewTool(deps: {
       if (args.sub === 'managed' && !args.commit && !args.from) throw new Error("ocr_review: sub='managed' requires commit or from (base ref)");
       // 目标仓库：显式 repo（跨仓库评审，如临时 clone）优先，其次当前会话工作目录
       // （exec.agent.session.header.cwd）；两处都没有则 fail-loud——绝不隐式兜底进程 cwd。
-      const repo = args.repo?.trim() || sessionCwdOf(exec?.agent) || deps.cwd?.()?.trim() || '';
       if (!repo) throw new Error('ocr_review: 无法确定目标仓库——请显式传 repo=<仓库绝对路径>（当前会话未记录工作目录）');
 
       const key = lockKey(repo, args.from, args.to, args.sub);

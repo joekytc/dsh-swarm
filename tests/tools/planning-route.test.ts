@@ -18,6 +18,14 @@ const baseChecklist = {
   tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
 };
 
+function mainExecution() {
+  const services: Record<string, unknown> = {
+    tools: { schemas: () => [] },
+    agentPresets: { list: async () => ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm'].map((id) => ({ id })) },
+  };
+  return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
+}
+
 describe('main-session planning route (v2)', () => {
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
 
@@ -42,7 +50,7 @@ describe('main-session planning route (v2)', () => {
       expect(state.chains.size).toBe(0);
       // 保存清单
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      await save.execute({ checklist: baseChecklist }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } });
+      await save.execute({ checklist: baseChecklist }, mainExecution());
       // /openspec: 建链（防线D：建链成功后同步等首卡，本用例无 V 建卡 → 注入短超时走 {pending:true}）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
       const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; chainId?: string };
@@ -221,7 +229,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const EXEC = { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
+      const EXEC = mainExecution();
       // 1. 意图触发规划（零副作用）
       const plan = await route.execute({ message: '优化登录性能', intent: 'plan' }, EXEC) as { kind: string; guidance: string };
       expect(plan.kind).toBe('plan');

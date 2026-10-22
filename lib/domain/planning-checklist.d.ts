@@ -1,7 +1,7 @@
 import type { SpecCardSections } from './types.js';
 import { type PrefetchManifest } from './prefetch-manifest.js';
 import { type TddPlanV1 } from './tdd-plan.js';
-import { type CapabilitySnapshot } from './capability.js';
+import { type CapabilitySnapshot, type McpServer } from './capability.js';
 export interface SourceEntry {
     type: 'TAPD' | 'Jira' | '其他';
     url: string;
@@ -27,7 +27,7 @@ export interface DecisionEvidence {
     lines?: string;
 }
 export interface PlanningChecklist {
-    requirementName?: string;
+    requirementName?: string | null;
     spec: SpecCardSections;
     manifest: PrefetchManifest;
     clarifications: Array<{
@@ -53,11 +53,13 @@ export interface PlanningChecklist {
      *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
     targetBranch?: string;
     /** TDD 计划（单一决策窗口冻结）：澄清阶段产出，/openspec 人工批准后进 SpecCard。
-     *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
+     *  可选仅为旧记录读取兼容；新澄清保存必须提交有效计划。 */
     tddPlan?: TddPlanV1;
     /** 能力快照（单一决策窗口冻结）：澄清阶段探测，/openspec 只读不探测。
      *  可选：旧清单无此段（新链在 /openspec 强制要求）。 */
     capabilities?: CapabilitySnapshot;
+    /** 本需求明确依赖的硬 MCP；缺省或 [] 均无硬依赖，只有列出的缺失项才阻断。 */
+    hardMcpDependencies?: McpServer[];
 }
 /** 闸2 禁词表：澄清答案中指代不明的缩写；宁窄后扩，避免误伤正常表述。 */
 export declare const FORBIDDEN_SHORTHANDS: string[];
@@ -67,6 +69,7 @@ export declare function shorthandAnswerHit(answer: string): string | undefined;
  *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
 export declare function validatePlanningChecklist(raw: unknown, opts?: {
     verifiedPaths?: Set<string>;
+    newSave?: boolean;
 }): string[];
 /** 需求澄清清单页标题：与任务卡 title 同源同逻辑（buildChainTitle），保证 KB 可检索。 */
 export declare function buildChecklistTitle(c: PlanningChecklist): string;

@@ -168,9 +168,14 @@ export class AgentRunner {
         // 分叉之前：resume 路径（有运行历史的复用/resume）同样先过预检。
         // probeOcr 内部已吞掉一切异常（网络/权限等一律降级为 installed=false，永不 throw），此处天然 fail-closed。
         if (task.assignee === 'dt') {
-          const probe = await this.probeOcrFn();
+          const dParent = (task.parents ?? [])
+            .map((parentId) => state.tasks.get(parentId))
+            .find((parent) => parent?.assignee === 'd' && parent.mode === 'execute');
+          const parentTarget = dParent ? resolveTargetRepoDir(dParent, state) : null;
+          const ocrCwd = parentTarget?.kind === 'resolved' ? parentTarget.repoDir : sessionCwd;
+          const probe = await this.probeOcrFn({ cwd: ocrCwd ?? undefined });
           if (!probe.installed) {
-            await this.kanban.blockTask(taskId, 'review-tool-unavailable: ocr 未安装——GUI 配置面板「评审引擎（ocr）」卡可一键安装，或终端执行 npm install -g @alibaba-group/open-code-review', 'system');
+            await this.kanban.blockTask(taskId, 'review-tool-unavailable: ocr 未安装——需求澄清阶段经用户同意后项目本地安装固定版本 @alibaba-group/open-code-review@1.13.1；也可使用 GUI 配置面板安装固定版本全局兼容 CLI', 'system');
             logToDispatcherLog(this.configProvider, '[ocr-precheck] dt task=' + taskId + ' blocked: ocr not installed');
             return;
           }

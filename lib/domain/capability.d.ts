@@ -40,7 +40,7 @@ export interface CapabilityInput {
     registeredPresets: string[];
     mcpServers: string[];
     requiredPresets: string[];
-    requiredMcp: string[];
+    hardMcpDependencies?: string[];
     ocr: {
         cliPresent: boolean;
     };
@@ -75,10 +75,19 @@ export interface CapabilityGateResult {
     actions: CapabilityAction[];
     blocked: boolean;
 }
+export interface CapabilityProbeOptions {
+    workspaceDir?: string | null;
+    mcpServers?: string[];
+    registeredPresets?: string[];
+    requiredPresets?: string[];
+    hardMcpDependencies?: string[];
+    ocrPackage?: {
+        packageName: string;
+        version: string;
+    } | null;
+}
 export interface CapabilityProbe {
-    probe(repo: string, opts?: {
-        workspaceDir?: string | null;
-    }): Promise<CapabilityInput>;
+    probe(repo: string, opts?: CapabilityProbeOptions): Promise<CapabilityInput>;
 }
 export interface CapabilityInstaller {
     install(action: Extract<CapabilityAction, {
@@ -92,6 +101,7 @@ export interface CapabilityInstaller {
 export declare const OPENSPEC_PACKAGE = "@fission-ai/openspec";
 export declare const OPENSPEC_VERSION = "1.8.0";
 export declare const MCP_SERVERS: readonly ["tapd", "semble", "codegraph"];
+export type McpServer = typeof MCP_SERVERS[number];
 /** 纯合并：由探测输入决定三态与可选动作，不执行任何安装或探测。 */
 export declare function resolveCapabilities(input: CapabilityInput): CapabilityGateResult;
 /** 冻结快照是否阻断建链：只有 hard 依赖缺失才 blocked，degraded 一律放行。 */

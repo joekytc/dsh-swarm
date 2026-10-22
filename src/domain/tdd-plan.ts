@@ -21,6 +21,8 @@ export interface TddPlanPayload {
   devDependencies: Record<string, string>;
   writeFiles: Array<{ path: string; content: string; sha256: string }>;
   testFiles: string[];
+  /** 新增业务源码路径；bootstrap 不写入这些文件，闸只允许本清单声明的新文件。 */
+  implementationFiles?: string[];
   testSkeleton: string;
   installCommand: string[];
   probeCommand: string[];
@@ -38,7 +40,7 @@ export interface TddPlanV1 {
 const TOP_KEYS: ReadonlySet<string> = new Set(['version', 'mode', 'existingRunner', 'plan', 'docsOnly', 'unavailable']);
 const RUNNER_KEYS: ReadonlySet<string> = new Set(['runner', 'command', 'source', 'testPattern', 'evidence']);
 const PLAN_KEYS: ReadonlySet<string> = new Set([
-  'runner', 'command', 'source', 'devDependencies', 'writeFiles', 'testFiles', 'testSkeleton', 'installCommand', 'probeCommand',
+  'runner', 'command', 'source', 'devDependencies', 'writeFiles', 'testFiles', 'implementationFiles', 'testSkeleton', 'installCommand', 'probeCommand',
 ]);
 const WRITE_FILE_KEYS: ReadonlySet<string> = new Set(['path', 'content', 'sha256']);
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -253,6 +255,11 @@ function checkPlanPayload(v: unknown, errors: string[]): TddPlanPayload | undefi
   const devDependencies = checkDevDependencies(v['devDependencies'], errors);
   const writeFiles = checkWriteFiles(v['writeFiles'], errors);
   const testFiles = checkSafePaths(v['testFiles'], 'plan.testFiles', errors, false);
+  const implementationFiles = v['implementationFiles'] === undefined
+    ? undefined
+    : Array.isArray(v['implementationFiles']) && v['implementationFiles'].length === 0
+      ? []
+      : checkSafePaths(v['implementationFiles'], 'plan.implementationFiles', errors, false);
   const testSkeleton = nonEmptyString(v['testSkeleton']) && isSafeRelativePath(v['testSkeleton'].trim())
     ? v['testSkeleton'].trim()
     : '';
@@ -268,6 +275,16 @@ function checkPlanPayload(v: unknown, errors: string[]): TddPlanPayload | undefi
   const probeCommand = checkArgv(v['probeCommand'], 'plan.probeCommand', errors);
   if (!runner || !command || !split || !devDependencies || !writeFiles || !testFiles || !testSkeleton || !installCommand || !probeCommand) {
     return undefined;
+  }
+  if (v['implementationFiles'] !== undefined && !implementationFiles) return undefined;
+  if (implementationFiles) {
+    const setupAndTestFiles = new Set([...writeFiles.map((file) => file.path), ...testFiles]);
+    const seenImplementationFiles = new Set<string>();
+    for (const path of implementationFiles) {
+      if (seenImplementationFiles.has(path)) errors.push(`plan.implementationFiles has duplicate path: ${path}`);
+      if (setupAndTestFiles.has(path)) errors.push(`plan.implementationFiles overlaps bootstrap/test path: ${path}`);
+      seenImplementationFiles.add(path);
+    }
   }
   if (installCommand) {
     const declared = installDependencyNames(installCommand);
@@ -286,7 +303,11 @@ function checkPlanPayload(v: unknown, errors: string[]): TddPlanPayload | undefi
     errors.push(`plan.source must belong to plan.writeFiles or plan.devDependencies (got: ${source})`);
   }
   if (errors.length > before) return undefined;
-  return { runner, command, source, devDependencies, writeFiles, testFiles, testSkeleton, installCommand, probeCommand };
+  return {
+    runner, command, source, devDependencies, writeFiles, testFiles,
+    ...(implementationFiles ? { implementationFiles } : {}),
+    testSkeleton, installCommand, probeCommand,
+  };
 }
 
 /** 计划校验：三态、未知字段拒绝、source/hash/argv/依赖一致性。返回值可直接落 SpecCard.tddPlan。 */
@@ -364,12 +385,12 @@ export function formatTddPlanCompact(plan: TddPlanV1): string {
   const runner = plan.existingRunner;
   const head = runner
     ? `mode=tdd runner=${runner.runner} command="${runner.command.join(' ')}" source=${runner.source} test_pattern=${runner.testPattern.join(',')}`
-    : `mode=tdd runner=${plan.plan?.runner ?? ''} command="${(plan.plan?.command ?? []).join(' ')}" source=${plan.plan?.source ?? ''} test_files=${(plan.plan?.testFiles ?? []).join(',')} bootstrap=writeFiles(${plan.plan?.writeFiles.length ?? 0}) install=${(plan.plan?.installCommand ?? []).join(' ')} probe=${(plan.plan?.probeCommand ?? []).join(' ')}`;
+    : `mode=tdd runner=${plan.plan?.runner ?? ''} command="${(plan.plan?.command ?? []).join(' ')}" source=${plan.plan?.source ?? ''} test_files=${(plan.plan?.testFiles ?? []).join(',')} implementation_files=${(plan.plan?.implementationFiles ?? []).join(',')} bootstrap=writeFiles(${plan.plan?.writeFiles.length ?? 0}) install=${(plan.plan?.installCommand ?? []).join(' ')} probe=${(plan.plan?.probeCommand ?? []).join(' ')}`;
   return [
     '## TddPlan (must execute verbatim)',
     head,
     '- 逐字执行本计划的 runner/command/source/test_files；不可执行时 kanban_block(reason=tdd-plan-unavailable)。',
-    '- 禁止新增计划外依赖/scripts/测试配置/构建文件；仅允许在既有 runner 下新增用例文件。',
+    '- plan 模式新增业务源码必须在 implementation_files；bootstrap 只写 writeFiles，测试路径按 test_files；计划外依赖/scripts/测试配置/构建文件会被拒绝。',
   ].join('\n');
 }
 
@@ -385,6 +406,7 @@ export function formatTddPlanFull(plan: TddPlanV1): string {
     const p = plan.plan;
     lines.push(`- runner=${p.runner}`, `- command=${p.command.join(' ')}`, `- source=${p.source}`);
     lines.push(`- test_files=${p.testFiles.join(', ')}`, `- test_skeleton=${p.testSkeleton}`);
+    lines.push(`- implementation_files=${(p.implementationFiles ?? []).join(', ') || '(none)'}`);
     lines.push(`- dev_dependencies=${Object.entries(p.devDependencies).map(([k, v]) => `${k}@${v}`).join(', ') || '(none)'}`);
     lines.push(`- bootstrap_files=${p.writeFiles.map((f) => f.path).join(', ') || '(none)'}`);
     lines.push(`- install=${p.installCommand.join(' ')}`, `- probe=${p.probeCommand.join(' ')}`);

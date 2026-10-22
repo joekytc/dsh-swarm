@@ -82,11 +82,10 @@ export async function runFullChain(
         tasks.push(t);
         return { chainId, tasks, wiki };
       }
-      // 首个 w:kb = W2（KB 中转）；第二个 = W3（收尾，report.tasks 带 ref——v1 链渲染层要求）
+      // 首个 w:kb = W2（KB 中转）；第二个 = W3（收尾）
       const isW3 = tasks.filter((x) => x.assignee === 'w' && x.mode === 'kb').length > 0;
       const report = isW3 ? { report: {
         requirement: 'e2e', status: 'delivered', branch: 'feat/x', acceptance: 'ok', verification: 'vitest 1 passed',
-        tasks: [{ ref: '1', text: 'e2e item', done: true }],
       } } : {};
       await svc.completeTask(t.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: 'projects/x', ...report }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
     } else if (step.assignee === 'p') {

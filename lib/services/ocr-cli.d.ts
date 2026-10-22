@@ -3,6 +3,7 @@
  * 故按常见 npm 全局 bin 目录逐个探测并进程内缓存定位结果。 */
 import { execFile, spawn } from 'node:child_process';
 export declare const OCR_PACKAGE = "@alibaba-group/open-code-review";
+export declare const OCR_PACKAGE_VERSION = "1.13.1";
 export declare const OCR_MANAGED_PROVIDER_NAME = "dsh-managed";
 export declare const INSTALL_GUIDANCE: string;
 /** 可注入计时器，锁/看门狗测试不真实等待。 */
@@ -19,6 +20,8 @@ export type OcrCliDeps = {
     timers?: OcrTimers;
     env?: NodeJS.ProcessEnv;
     homedirFn?: () => string;
+    cwd?: string;
+    versionTimeoutMs?: number;
 };
 export interface OcrRunResult {
     stdout: string;

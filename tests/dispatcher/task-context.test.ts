@@ -56,7 +56,7 @@ describe('tdd plan projection', () => {
       expect(context).toContain('mode=tdd runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
       expect(context).toContain('逐字执行本计划的 runner/command/source/test_files');
       expect(context).toContain('kanban_block(reason=tdd-plan-unavailable)');
-      expect(context).toContain('禁止新增计划外依赖/scripts/测试配置/构建文件');
+      expect(context).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
       expect(context).not.toContain('## TddPlan（人工批准，逐字执行）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
