@@ -1113,10 +1113,11 @@ describe('checklist persona protocol guards (persona 规范源 + runtime yml 同
     expect(readRuntime('dt')).toContain('task/implementation/test');
   });
 
-  it('W：只读不得代勾；report.tasks 如实映射真实勾选态', () => {
-    expect(readPersona('w')).toContain('只读不得代勾');
-    expect(readRuntime('w')).toContain('never check boxes');
-    expect(readRuntime('w')).toContain('ref, text, done');
+  it('W：报告不重复 checklist；tasks.md 保持唯一事实源', () => {
+    expect(readPersona('w')).toContain('tasks.md');
+    expect(readRuntime('w')).toContain('tasks.md');
+    expect(readRuntime('w')).not.toContain('report.tasks');
+    expect(readRuntime('w')).not.toContain('ref, text, done');
   });
 });
 
@@ -1283,11 +1284,21 @@ describe('prefetch global execution guard', () => {
   it.each(['write', 'edit', 'rm', 'mkdir', 'run_code', 'wiki_write', 'web_fetch', 'skill', 'spawn_agent', 'fork_agent', 'send_message', 'unknown'])('denies non-read tool %s', (name) => {
     expect(buildPrefetchGuard()(execution(name))).toContain('prefetch');
   });
-  it('allows the additional repository/KB read tools and still denies KB writes', () => {
-    for (const name of ['working_directory', 'wiki_read', 'wiki_search']) {
-      expect(buildPrefetchGuard()(execution(name)), name).toBeUndefined();
+  it('allows repository working-directory inspection but denies unscoped child KB tools', () => {
+    expect(buildPrefetchGuard()(execution('working_directory'))).toBeUndefined();
+    for (const name of ['wiki_read', 'wiki_search']) {
+      const denial = buildPrefetchGuard()(execution(name));
+      expect(denial, name).toBeTruthy();
+      expect(denial).toContain('prefetch-tool-denied');
+      expect(denial).toContain('planning_memory_recall');
     }
     expect(buildPrefetchGuard()(execution('wiki_write'))).toContain('prefetch-tool-denied');
+  });
+  it('leaves KB tools available to sessions outside the registered prefetch child', () => {
+    const regularSession = { id: 'regular-child', parentSession: 'other-main', origin: 'subagent', cwd: '/ws/repo' };
+    for (const name of ['wiki_read', 'wiki_search']) {
+      expect(buildPrefetchGuard()(execution(name, {}, regularSession)), name).toBeUndefined();
+    }
   });
   it('recognizes a prefetch child by the spawning-session window or the registered child id', () => {
     expect(isPrefetchChild({ session: { header: childHeader } })).toBe(true);
@@ -1304,15 +1315,17 @@ describe('prefetch global execution guard', () => {
     restrictPrefetchTools(agent);
     expect(restrict).toHaveBeenCalledTimes(1);
     const allow = (restrict.mock.calls[0]![0] as { allow: string[] }).allow;
-    expect(allow).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search']);
+    expect(allow).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory']);
     expect(allow).not.toContain('structured_output');
+    expect(allow).not.toContain('wiki_read');
+    expect(allow).not.toContain('wiki_search');
     expect(allow).not.toContain('wiki_write');
   });
   it('restricts through the agent ctx service form when tools is not a direct property', () => {
     const restrict = vi.fn(() => () => undefined);
     const agent = { ctx: { get: (name: string) => (name === 'tools' ? { restrict } : undefined) } };
     restrictPrefetchTools(agent);
-    expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] });
+    expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory'] });
   });
   it('falls back to the core tool set when restrict rejects unknown names', () => {
     const restrict = vi.fn()
@@ -1462,7 +1475,7 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     expect(applyRoleToolRestriction({ tools: {} } as never, 'd', { warn })).toEqual({ mode: 'none', names: [] });
     expect(warn).toHaveBeenCalledTimes(1);
   });
-  it('prefetch 7 工具白名单不变', () => {
-    expect(PREFETCH_ALLOWED_TOOLS).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search']);
+  it('prefetch 5 工具白名单不含全局 KB 工具', () => {
+    expect(PREFETCH_ALLOWED_TOOLS).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory']);
   });
 });

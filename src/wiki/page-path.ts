@@ -35,6 +35,15 @@ export function isAllowedWikiPagePath(pagePath: string, pagePrefix = 'projects/'
   return KB_PAGE_PATH_RE.test(normalized) || isStandaloneReviewNamespacePath(normalized);
 }
 
+/** Remote evidence paths must use an allowed namespace under the captured repository. */
+export function isAllowedRepoEvidencePagePath(pagePath: string, repoSlug: string, pagePrefix = 'projects/'): boolean {
+  if (!/^[a-z0-9-]+$/.test(repoSlug)) return false;
+  if (pagePath.startsWith('projects/global/memories/')) return false;
+  if (!pagePath.startsWith(`${pagePrefix}${repoSlug}/`) || !isAllowedWikiPagePath(pagePath, pagePrefix)) return false;
+  const normalized = 'projects/' + pagePath.slice(pagePrefix.length);
+  return !normalized.startsWith('projects/global/memories/');
+}
+
 /** learnings 路径谓词：项目级 / 需求级（均在 repoSlug 下）。 */
 export function isLearningsPath(pagePath: string): boolean {
   return /^projects\/[a-z0-9-]+\/(?:learnings\/|ch_[0-9a-z_]+\/learnings\/)/.test(pagePath);

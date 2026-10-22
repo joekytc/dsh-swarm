@@ -75,12 +75,13 @@ export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, op
 }) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
-/** 预取子代理允许的工具面：仓库检视 + 工作目录 + 知识库只读。
+/** 预取子代理允许的工具面：仓库检视 + 工作目录。
+ *  KB 证据只由父 planning session 通过 scoped planning_memory_recall 获取。
  *  structured_output 由委托运行时注册在子代理自有层，不受 scope 层 restrict 过滤，故不列入。 */
-export declare const PREFETCH_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "wiki_read", "wiki_search"];
+export declare const PREFETCH_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory"];
 /** restrict 的 allow 可见面：只表达可裁剪的工具名，不含委托自带的 structured_output。 */
-export declare const PREFETCH_VISIBLE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "wiki_read", "wiki_search"];
-/** 兜底核心集：working_directory / wiki_* 来自宿主独立包，版本不齐时不存在；
+export declare const PREFETCH_VISIBLE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory"];
+/** 兜底核心集：working_directory 来自宿主独立包，版本不齐时不存在；
  *  restrict 对任一未知名字整体抛错，故退到核心四件保住裁剪。 */
 export declare const PREFETCH_CORE_TOOLS: readonly ["bash", "read", "grep", "glob"];
 export declare function registerPrefetchParent(sessionId: string): void;

@@ -8,7 +8,7 @@ import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -64,6 +64,14 @@ describe('buildSpawnPrefetch (public consumer seam)', () => {
     expect(seam.startActivation).not.toHaveBeenCalled();
   });
 
+  it('rejects a missing workspace at the child boundary instead of falling back to process.cwd()', async () => {
+    const seam = seamStub();
+    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '', PARENT))
+      .rejects.toThrow(/\[workspace-missing\]/);
+    expect(seam.startActivation).not.toHaveBeenCalled();
+    expect(seam.start).not.toHaveBeenCalled();
+  });
+
   it('starts caller delivery with the exact parent, signal, cwd, schema and the read-only preset; attaches childId and disposes', async () => {
     const seam = seamStub();
     const attachSession = vi.fn(async (_sessionId: unknown) => undefined);
@@ -113,6 +121,12 @@ describe('buildSpawnPrefetch (public consumer seam)', () => {
     expect(PREFETCH_PERSONA).toContain('Never start with a repo-wide grep -rn');
     expect(PREFETCH_PERSONA).toContain('dist/, .history/, node_modules/');
     expect(PREFETCH_PERSONA).toContain('one concern per command');
+  });
+
+  it('routes KB evidence needs to the parent scoped recall path', () => {
+    expect(PREFETCH_PERSONA).toContain('repository documents only');
+    expect(PREFETCH_PERSONA).toContain('scoped planning_memory_recall');
+    expect(PREFETCH_PERSONA).toContain('Do not use unscoped KB search or read tools');
   });
 
   it('persona 不重复 JSON 骨架（结构由 outputSchema 强制）', () => {
@@ -267,7 +281,7 @@ describe('registerPrefetchToolScope', () => {
       };
       expect(listeners['agent/created']!({ agent })).toBeUndefined();
       expect(restrict).toHaveBeenCalledTimes(1);
-      expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] });
+      expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory'] });
     } finally {
       unregisterPrefetchParent('session-x');
     }
@@ -284,6 +298,29 @@ describe('registerPrefetchToolScope', () => {
       agent: { session: { header: { id: 'main-1', origin: 'main', cwd: '/ws/repo' } }, ctx: { tools: { restrict } } },
     });
     expect(restrict).not.toHaveBeenCalled();
+  });
+
+  it('leaves the parent planning session KB tools available during a prefetch run', () => {
+    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
+    const ctx = {
+      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
+    } as unknown as Context;
+    registerPrefetchToolScope(ctx);
+    registerPrefetchParent('session-x');
+    try {
+      const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
+      const agent = {
+        session: { header: { id: 'session-x', origin: 'main', cwd: '/ws/repo' } },
+        ctx: { tools: { restrict } },
+      };
+      expect(listeners['agent/created']!({ agent })).toBeUndefined();
+      expect(restrict).not.toHaveBeenCalled();
+      for (const name of ['wiki_read', 'wiki_search']) {
+        expect(buildPrefetchGuard()({ name, agent }), name).toBeUndefined();
+      }
+    } finally {
+      unregisterPrefetchParent('session-x');
+    }
   });
 });
 
@@ -497,26 +534,61 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
 
   it('/openspec:: localPath 与 workspaceDir 不一致 → 不建链，返回 workspace-mismatch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-wm1-'));
+    const manifestPath = realpathSync(mkdtempSync(join(dir, 'manifest-')));
+    const workspacePath = realpathSync(mkdtempSync(join(dir, 'workspace-')));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(wmCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.set('session_main', {
-        workspaceDir: '/ws/other-repo', sessionId: 'session_main',
-        checklist: validChecklist, checklistRef: 'projects/ws/checklists/session_main.md',
+        workspaceDir: workspacePath, sessionId: 'session_main',
+        checklist: { ...validChecklist, manifest: { ...validChecklist.manifest, repo: { localPath: manifestPath, dirtyFiles: [] } } },
+        checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
       const before = (await svc.snapshot()).chains.size;
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; approved?: boolean; reason?: string; error?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspacePath } } } }) as { kind: string; approved?: boolean; reason?: string; error?: string };
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(false);
       expect(res.reason).toBe('workspace-mismatch');
       expect(res.error).toContain('[workspace-mismatch]');
-      expect(res.error).toContain('/ws/repo');
-      expect(res.error).toContain('/ws/other-repo');
+      expect(res.error).toContain(manifestPath);
+      expect(res.error).toContain(workspacePath);
       expect((await svc.snapshot()).chains.size).toBe(before); // 硬闸：未建链
     } finally { planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('/openspec accepts a manifest path that is a symlink spelling of the captured target', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mst-wm-symlink-'));
+    const realWorkspace = realpathSync(mkdtempSync(join(dir, 'repo-')));
+    const workspaceAlias = join(dir, 'repo-alias');
+    symlinkSync(realWorkspace, workspaceAlias, 'dir');
+    const previousTimeout = OPENSPEC_FIRST_CARD.timeoutMs;
+    const previousPoll = OPENSPEC_FIRST_CARD.pollIntervalMs;
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      registerMainSessionTools(wmCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      planningBySession.set('session_main', {
+        workspaceDir: workspaceAlias, sessionId: 'session_main',
+        checklist: { ...validChecklist, manifest: { ...validChecklist.manifest, repo: { localPath: realWorkspace, dirtyFiles: [] } } },
+        checklistRef: 'projects/repo/checklists/session_main.md', checklistSource: 'kb', requirementName: '优化登录',
+      });
+      OPENSPEC_FIRST_CARD.timeoutMs = 20;
+      OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+      const result = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceAlias } } } }) as { approved?: boolean; reason?: string };
+      expect(result.reason).not.toBe('workspace-mismatch');
+      expect(result.approved).toBe(true);
+      const chain = [...(await svc.snapshot()).chains.values()][0];
+      expect(chain?.workspaceDir).toBe(realWorkspace);
+    } finally {
+      planningBySession.delete('session_main');
+      OPENSPEC_FIRST_CARD.timeoutMs = previousTimeout;
+      OPENSPEC_FIRST_CARD.pollIntervalMs = previousPoll;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('/openspec:: workspaceDir 为 null 且 exec 无 headerCwd → 补捕解析 null，仍 fail-fast workspace-unknown', async () => {
@@ -565,17 +637,19 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
 
   it('清单缺 capabilities → 拒绝建链（clarification-incomplete），指回澄清重存', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-cap0-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(dir, 'workspace-')));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       registerMainSessionTools(capCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.set('session_main', {
-        workspaceDir: '/ws/repo', sessionId: 'session_main',
-        checklist: checklist() as never, checklistRef: 'projects/ws/checklists/session_main.md',
+        workspaceDir, sessionId: 'session_main',
+        checklist: checklist({ manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] } }) as never,
+        checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } }) as { approved?: boolean; reason?: string; guidance?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; reason?: string; guidance?: string };
       expect(res.approved).toBe(false);
       expect(res.reason).toBe('clarification-incomplete: capabilities');
       expect(res.guidance).toContain('/plan:');
@@ -585,6 +659,7 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
 
   it('冻结快照随建链落库到 Chain.capabilities', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-cap1-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(dir, 'workspace-')));
     const saved = { ...OPENSPEC_FIRST_CARD };
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
     try {
@@ -593,11 +668,14 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
       registerMainSessionTools(capCtx(svc, registry), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.set('session_main', {
-        workspaceDir: '/ws/repo', sessionId: 'session_main',
-        checklist: checklist({ capabilities: CAPABILITIES }) as never, checklistRef: 'projects/ws/checklists/session_main.md',
+        workspaceDir, sessionId: 'session_main',
+        checklist: checklist({
+          capabilities: CAPABILITIES,
+          manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
+        }) as never, checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } }) as { approved?: boolean; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; chainId?: string };
       expect(res.approved).toBe(true);
       expect((await svc.snapshot()).chains.get(res.chainId!)!.capabilities).toEqual(CAPABILITIES);
     } finally {
@@ -638,25 +716,26 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
 
   it('路由1 补捕：内存有清单 workspaceDir=null + exec 带 headerCwd → 捡回工作区，建链收到补捕后的 workspaceDir', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-rc1-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(dir, 'workspace-')));
     const saved = { timeoutMs: OPENSPEC_FIRST_CARD.timeoutMs, pollIntervalMs: OPENSPEC_FIRST_CARD.pollIntervalMs };
     OPENSPEC_FIRST_CARD.timeoutMs = 60; // 防线D fail-open 短值：无 V 建卡时快速返回 pending，不挂测试
     OPENSPEC_FIRST_CARD.pollIntervalMs = 10;
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
-      registerMainSessionTools(recoveryCtx(svc, registry, { wsResolve: (p) => (p === '/ws/x' ? { id: 'ws-x', attachSession: async () => undefined } : undefined) }), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
+      registerMainSessionTools(recoveryCtx(svc, registry, { wsResolve: (p) => (p === workspaceDir ? { id: 'ws-x', attachSession: async () => undefined } : undefined) }), { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       planningBySession.set('session_main', {
         workspaceDir: null, sessionId: 'session_main',
-        checklist: checklistWith('/ws/x'), checklistRef: 'projects/ws/checklists/session_main.md',
+        checklist: checklistWith(workspaceDir), checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/x' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
-      expect(planningBySession.get('session_main')?.workspaceDir).toBe('/ws/x'); // 补捕①回写 planningBySession
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
+      expect(planningBySession.get('session_main')?.workspaceDir).toBe(workspaceDir); // 补捕①回写 planningBySession
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(true); // 不再 workspace-unknown
       const chain = (await svc.snapshot()).chains.get(res.chainId!);
-      expect(chain?.workspaceDir).toBe('/ws/x'); // handleOpenspecRoute 收到 workspaceDir='/ws/x'
+      expect(chain?.workspaceDir).toBe(workspaceDir); // handleOpenspecRoute 收到捕获工作区
     } finally {
       OPENSPEC_FIRST_CARD.timeoutMs = saved.timeoutMs;
       OPENSPEC_FIRST_CARD.pollIntervalMs = saved.pollIntervalMs;
@@ -1092,7 +1171,19 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
     return { svc, registry };
   }
-  const EXEC = { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
+  const EXEC = { agent: {
+    session: { header: { agentPreset: 'swarm', cwd: '/ws' } },
+    ctx: {
+      get(name: string) {
+        if (name === 'tools') return { schemas: () => [] };
+        if (name === 'agentPresets') return { list: async () => [
+          { id: 'kanban-v' }, { id: 'kanban-p' }, { id: 'kanban-w' }, { id: 'kanban-d' },
+          { id: 'kanban-pt' }, { id: 'kanban-dt' }, { id: 'swarm' },
+        ] };
+        return undefined;
+      },
+    },
+  } };
 
   it("intent:'plan' 无前缀 message → 走 plan 分支（等价于 /plan:）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent1-'));
@@ -1157,26 +1248,28 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
 
   it("intent:'openspec' 全链路：plan → checklist_save → 建链 executing（合成消息必达 handleOpenspecRoute）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent6-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'intent6-workspace-')));
     try {
       const { svc, registry } = setup(dir);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      // 1) intent:'plan' 捕获规划上下文（workspaceDir='/ws'）
-      const plan = await route.execute({ message: '帮我做个登录页', intent: 'plan' }, EXEC) as { kind: string };
+      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, cwd: workspaceDir } } } };
+      // 1) intent:'plan' 捕获规划上下文（workspaceDir 指向现存测试目录）
+      const plan = await route.execute({ message: '帮我做个登录页', intent: 'plan' }, exec) as { kind: string };
       expect(plan.kind).toBe('plan');
       // 2) 保存清单（localPath 与捕获工作区一致）
       await save.execute({ checklist: {
         requirementName: '优化登录',
         spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-        manifest: { repo: { localPath: '/ws', dirtyFiles: [] }, files: [] },
+        manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
         clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
         tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
-      } }, EXEC);
+      } }, exec);
       // 3) intent:'openspec' + raw words message（无前缀）→ 合成 '/openspec: …' 必须进 handleOpenspecRoute
       //（防线D：无 V 建卡 → 注入短超时快速 pending，不挂测试）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const res = await route.execute({ message: '确认开工', intent: 'openspec' }, EXEC) as { kind: string; approved?: boolean; chainId?: string; reason?: string; guidance?: string };
+      const res = await route.execute({ message: '确认开工', intent: 'openspec' }, exec) as { kind: string; approved?: boolean; chainId?: string; reason?: string; guidance?: string };
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(true);
       expect(res.guidance).not.toContain('提醒用户'); // swarm 会话建链 guidance 走确认闸形态，不教旧命令
@@ -1185,6 +1278,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(state.chains.get(res.chainId!)!.status).toBe('executing');
     } finally {
       planningBySession.delete('session_main');
+      rmSync(workspaceDir, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });

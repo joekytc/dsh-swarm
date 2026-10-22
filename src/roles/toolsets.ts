@@ -643,14 +643,15 @@ function extractSessionHeader(agent: unknown): { id?: string; cwd?: string; pare
   return h && typeof h === 'object' ? (h as { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string }) : undefined;
 }
 
-/** 预取子代理允许的工具面：仓库检视 + 工作目录 + 知识库只读。
+/** 预取子代理允许的工具面：仓库检视 + 工作目录。
+ *  KB 证据只由父 planning session 通过 scoped planning_memory_recall 获取。
  *  structured_output 由委托运行时注册在子代理自有层，不受 scope 层 restrict 过滤，故不列入。 */
-export const PREFETCH_ALLOWED_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory', 'wiki_read', 'wiki_search'] as const;
+export const PREFETCH_ALLOWED_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory'] as const;
 
 /** restrict 的 allow 可见面：只表达可裁剪的工具名，不含委托自带的 structured_output。 */
 export const PREFETCH_VISIBLE_TOOLS = PREFETCH_ALLOWED_TOOLS;
 
-/** 兜底核心集：working_directory / wiki_* 来自宿主独立包，版本不齐时不存在；
+/** 兜底核心集：working_directory 来自宿主独立包，版本不齐时不存在；
  *  restrict 对任一未知名字整体抛错，故退到核心四件保住裁剪。 */
 export const PREFETCH_CORE_TOOLS = ['bash', 'read', 'grep', 'glob'] as const;
 
@@ -781,7 +782,7 @@ export function buildPrefetchGuard(): (execution: { name?: string; arguments?: u
     if (!isPrefetchChild(execution?.agent)) return undefined;
     // DSH registers this child-scoped sink to satisfy the requested outputSchema.
     if (execution.name === 'structured_output') return undefined;
-    if (!allowed.has(execution.name ?? '')) return 'prefetch-tool-denied: repository inspection tools only (bash/read/grep/glob/working_directory/wiki_read/wiki_search) — report the limitation instead of retrying';
+    if (!allowed.has(execution.name ?? '')) return 'prefetch-tool-denied: repository inspection tools only (bash/read/grep/glob/working_directory); report KB needs to the parent through scoped planning_memory_recall';
     return readOnly(execution);
   };
 }

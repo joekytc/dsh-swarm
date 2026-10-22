@@ -6,11 +6,14 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
 import { validatePlanningChecklist, formatChecklistBody, routePrdPlatform, slicePrdMarkdown, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { validatePrefetchManifest, normalizePrefetchManifest, collectManifestPaths, type PrefetchEvidence, type PrefetchFinding, type PrefetchManifest } from '../domain/prefetch-manifest.js';
-import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_SOURCE_DOCS_PREFIX, LOCAL_LEARNING_BASE, assertAllowedWikiPagePath, assertLocalKbPagePath } from '../wiki/page-path.js';
+import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_SOURCE_DOCS_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
-import { resolveCapabilities, capabilityGaps, type CapabilityAction, type CapabilityGateResult, type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
-import { createCapabilityProbe } from '../services/capability-probe.js';
+import { resolveCapabilities, capabilityGaps, MCP_SERVERS, type CapabilityAction, type CapabilityGateResult, type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
+import { createCapabilityProbe, readRuntimeCapabilityFacts, type RuntimeCapabilityFacts } from '../services/capability-probe.js';
 import { createCapabilityInstaller } from '../services/capability-installer.js';
+import { OCR_PACKAGE, OCR_PACKAGE_VERSION } from '../services/ocr-cli.js';
+import { PRESET_IDS } from '../roles/preset-installer.js';
+import { resolvePlanningRepoTarget, type PlanningRepoTarget } from '../domain/planning-repo-target.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
@@ -29,6 +32,34 @@ interface PrefetchTaskSpec {
   facts: string[];
   repoPath: string;
   category: 'code' | 'doc';
+}
+
+type RejectedRepoTarget = Extract<PlanningRepoTarget, { kind: 'rejected' }>;
+
+class PrefetchRepoTargetError extends Error {
+  readonly target: RejectedRepoTarget;
+
+  constructor(target: RejectedRepoTarget) {
+    super(target.reason);
+    this.name = 'PrefetchRepoTargetError';
+    this.target = target;
+  }
+}
+
+function prefetchTargetFailure(target: RejectedRepoTarget, planRoute: string): JsonValue {
+  const nextAction = target.expectedPath
+    ? `Retry planning_prefetch now with repoPath "${target.expectedPath}" for every task. Keep this captured target; do not ask a child to choose a repository.`
+    : `Run ${planRoute} to capture the target workspace, then retry planning_prefetch. Do not treat this result as repository evidence.`;
+  return {
+    ok: false,
+    retriable: true,
+    code: target.code,
+    error: `[${target.code}] ${target.reason}`,
+    ...(target.expectedPath ? { expectedPath: target.expectedPath } : {}),
+    ...(target.actualPath ? { actualPath: target.actualPath } : {}),
+    nextAction,
+    ...(target.expectedPath ? { example: { scope: '<fact area>', repoPath: target.expectedPath } } : {}),
+  } as unknown as JsonValue;
 }
 
 export interface PlanningToolDeps {
@@ -63,8 +94,10 @@ export interface PlanningToolDeps {
   /** 外部 CLI 项目本地安装；只由澄清阶段动作在人类显式同意后调用。 */
   installer?: CapabilityInstaller;
   requiredPresets?: string[];
-  requiredMcp?: string[];
+  hardMcpDependencies?: string[];
   ocrPackage?: { packageName: string; version: string } | null;
+  /** Runtime seam for tests; production reads the executing agent's public tool and preset registries. */
+  runtimeCapabilities?: (agent: Agent) => Promise<RuntimeCapabilityFacts>;
 }
 
 const isWikiError = (e: unknown): e is WikiError =>
@@ -107,8 +140,8 @@ const PREFETCH_EXCERPT_MAX = 300;
 const PREFETCH_EXCERPT_CAPS = [PREFETCH_EXCERPT_MAX, 200, 120] as const;
 /** compact 级每个 finding 保留的原文摘录条数：留一条可复核的关键证据，其余退为 path:lines 锚点。 */
 const PREFETCH_EXCERPTS_PER_FINDING = 1;
-const PREFETCH_NOTICE_COMPACT = 'Evidence excerpts were reduced to one per finding; remaining evidence keeps path:lines only. Full verbatim excerpts are on the KB page at pagePath — read it with wiki_read before relying on a conclusion the anchors cannot verify.';
-const PREFETCH_NOTICE_ANCHORS = 'All evidence excerpts were omitted for size; only path:lines anchors are returned. Full verbatim excerpts are on the KB page at pagePath — read it with wiki_read before relying on a conclusion the anchors cannot verify.';
+const PREFETCH_NOTICE_COMPACT = 'Evidence excerpts were reduced to one per finding; remaining evidence keeps path:lines only. Full verbatim excerpts are on the KB page at pagePath. Use the returned pagePath exactly with wiki_read; do not reconstruct its slug. Read it before relying on a conclusion the anchors cannot verify.';
+const PREFETCH_NOTICE_ANCHORS = 'All evidence excerpts were omitted for size; only path:lines anchors are returned. Full verbatim excerpts are on the KB page at pagePath. Use the returned pagePath exactly with wiki_read; do not reconstruct its slug. Read it before relying on a conclusion the anchors cannot verify.';
 
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
 export function buildPlanningTools(deps: PlanningToolDeps) {
@@ -120,6 +153,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   const session = deps.ownerSessionId ?? 'session_main';
   // 服务端“已预取路径”累计集：evidence 反查的事实源，避免依赖模型手抄 manifest（实测漏 findings 导致真证据被拒）。
   const prefetchedPaths = new Map<string, Set<string>>();
+  const hardMcpDependenciesBySession = new Map<string, string[]>();
   const PREFETCH_PATH_CAP = 5000;
   const recordPrefetchPaths = (paths: Set<string>) => {
     const set = prefetchedPaths.get(session) ?? new Set<string>();
@@ -132,27 +166,42 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   const SWARM_NEXT_STEP = '向用户征求确认；仅当用户回复含明确肯定语义（确认/开干/开跑/开始/go 等）才调 kanban_route{intent:\'openspec\'} 建链；模糊、岔开话题、只提修改意见 = 未确认，继续澄清。禁止未确认建链。';
   const swarmNext = () => (deps.flowMode?.() === 'swarm' ? { nextStep: SWARM_NEXT_STEP } : {});
   // 能力探测只发生在澄清阶段；/openspec 与角色会话只读清单里冻结的快照。
-  const probe = deps.probe ?? createCapabilityProbe({ requiredPresets: deps.requiredPresets, requiredMcp: deps.requiredMcp });
+  const ocrPackage = deps.ocrPackage ?? { packageName: OCR_PACKAGE, version: OCR_PACKAGE_VERSION };
+  const requiredPresets = deps.requiredPresets ?? [...PRESET_IDS];
+  const probe = deps.probe ?? createCapabilityProbe({ requiredPresets, hardMcpDependencies: deps.hardMcpDependencies, ocrPackage });
   const installer = deps.installer ?? createCapabilityInstaller();
-  interface ProbedCapabilities { gate: CapabilityGateResult; requiredPresets: string[]; requiredMcp: string[] }
-  const probeCapabilities = async (repo: string, workspaceDir: string | null): Promise<ProbedCapabilities> => {
-    const probed = await probe.probe(repo, { workspaceDir });
-    const requiredPresets = deps.requiredPresets ?? probed.requiredPresets;
-    const requiredMcp = deps.requiredMcp ?? probed.requiredMcp;
+  interface ProbedCapabilities { gate: CapabilityGateResult; requiredPresets: string[]; hardMcpDependencies: string[] }
+  const probeCapabilities = async (
+    repo: string,
+    workspaceDir: string | null,
+    hardMcpDependencies: string[],
+    exec?: PrefetchExecContext,
+  ): Promise<ProbedCapabilities> => {
+    const runtime = exec?.agent
+      ? await (deps.runtimeCapabilities ?? readRuntimeCapabilityFacts)(exec.agent)
+      : undefined;
+    const probed = await probe.probe(repo, {
+      workspaceDir,
+      ...(runtime ? { mcpServers: runtime.mcpServers, registeredPresets: runtime.registeredPresets } : {}),
+      requiredPresets,
+      hardMcpDependencies,
+      ocrPackage,
+    });
+    const finalRequiredPresets = deps.requiredPresets ?? probed.requiredPresets;
     const gate = resolveCapabilities({
       ...probed,
       workspaceDir,
-      requiredPresets,
-      requiredMcp,
-      ocrPackage: deps.ocrPackage ?? probed.ocrPackage ?? null,
+      requiredPresets: finalRequiredPresets,
+      hardMcpDependencies,
+      ocrPackage: deps.ocrPackage ?? probed.ocrPackage ?? ocrPackage,
     });
-    return { gate, requiredPresets, requiredMcp };
+    return { gate, requiredPresets: finalRequiredPresets, hardMcpDependencies };
   };
-  const blockedCapabilityError = (gate: CapabilityGateResult, requiredPresets: string[], requiredMcp: string[]): string => {
+  const blockedCapabilityError = (gate: CapabilityGateResult, requiredPresets: string[], hardMcpDependencies: string[]): string => {
     const reasons = [
       ...capabilityGaps(gate.snapshot),
       ...requiredPresets.filter((id) => !gate.snapshot.presets.registered.includes(id)).map((id) => '必需 preset 未注册：' + id),
-      ...requiredMcp.filter((name) => !gate.snapshot.mcp[name as 'tapd' | 'semble' | 'codegraph']).map((name) => '必需 MCP 未注册：' + name),
+      ...hardMcpDependencies.filter((name) => !gate.snapshot.mcp[name as 'tapd' | 'semble' | 'codegraph']).map((name) => '必需 MCP 未注册：' + name),
     ];
     return '[capability-required] 硬依赖缺失，禁止开干：' + [...new Set(reasons)].join('；')
       + '。处理：1) 先 ' + deps.prefixRoutes.plan + ' <需求描述> 捕获工作区；2) 必需 preset 由插件启动期安装/注册，重载插件后重试；'
@@ -162,7 +211,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     defineTool({
       name: 'planning_checklist_save',
-      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Returns ref/path + authoritative repo path. When the KB write fails after one retry, the temp result carries kbWriteFailed:true + kbError{message,status} + attempts — relay that instead of claiming KB success. restoreRef (optional) = existing KB page path to overwrite in place (recovery path when in-memory context was lost); omit for first-time save (creates a new timestamped page).',
+      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Returns ref/path + authoritative repo path. When the KB write fails after one retry, the temp result carries kbWriteFailed:true + kbError{message,status} + attempts — relay that instead of claiming KB success. restoreRef (optional) = existing KB page path to overwrite in place (recovery path when in-memory context was lost); omit for first-time save (creates a new timestamped page). On schema/domain errors, correct every reported field path before calling again; never retry an unchanged payload. If correction still fails, summarize remaining errors and regenerate or ask the user for help.',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
@@ -173,6 +222,66 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           description: 'Structured PlanningChecklist. Shape is runtime-enforced by this schema; semantics not expressible in schema live in the description below.',
           properties: {
             requirementName: { type: 'string', description: 'Optional; page title 【需求】 source, same as task-card title' },
+            hardMcpDependencies: {
+              type: 'array',
+              description: 'Optional hard MCP dependencies for this task; omission and [] both mean none. Only a missing listed server blocks saving; optional MCPs are omitted.',
+              items: { type: 'string', enum: [...MCP_SERVERS] },
+            },
+            tddPlan: {
+              type: 'object', required: true, additionalProperties: false,
+              description: 'Required for every new save: TddPlan v1 disposition. mode=tdd needs existingRunner or plan (existingRunner wins when both exist), or docsOnly=true without either. mode=unavailable forbids runners/plan/docsOnly=true and requires concrete reason+evidence. Omit inactive branches, never null. No runner or multiple languages alone does not justify unavailable.',
+              properties: {
+                version: { type: 'number', required: true, enum: [1], description: 'TddPlan contract version: exactly 1.' },
+                mode: { type: 'string', required: true, enum: ['tdd', 'unavailable'], description: 'Use tdd for existing runner, bootstrap plan, or docsOnly; unavailable only when evidence proves no safe runnable path.' },
+                existingRunner: {
+                  type: 'object', additionalProperties: false,
+                  description: 'Reuse an evidenced existing runner without migrating it. All fields are required when this branch is present.',
+                  properties: {
+                    runner: { type: 'string', required: true, description: 'Existing runner name.' },
+                    command: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty single-command argv; placeholders such as {testFile} allowed, no shell operators.' },
+                    source: { type: 'string', required: true, description: 'Existing safe repo-relative path#anchor, e.g. package.json#scripts.test; must exist in baseline.' },
+                    testPattern: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty safe repo-relative test glob patterns.' },
+                    evidence: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty evidence anchors from planning_prefetch: manifests, scripts/config/test paths and CI commands.' },
+                  },
+                },
+                plan: {
+                  type: 'object', additionalProperties: false,
+                  description: 'No evidenced runner: propose the least-change runnable bootstrap for the evidenced stack, show dependencies and bootstrap impact for human approval. Vite family defaults to Vitest. Every field below is required for new saves.',
+                  properties: {
+                    runner: { type: 'string', required: true, description: 'Proposed runner justified by repository evidence.' },
+                    command: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty single-command argv to run the tests; no shell operators.' },
+                    source: { type: 'string', required: true, description: 'Safe relative path#anchor owned by writeFiles or devDependencies, e.g. package.json#devDependencies.vitest.' },
+                    devDependencies: { type: 'object', required: true, additionalProperties: true, description: 'Dependency-name to non-empty version-string map; {} if no new dependency. Keys must match installCommand dependency set.' },
+                    writeFiles: {
+                      type: 'array', required: true,
+                      description: 'Bootstrap file whitelist; [] when none. Full content and matching lowercase SHA-256 are required per file.',
+                      items: {
+                        type: 'object', additionalProperties: false,
+                        properties: {
+                          path: { type: 'string', required: true, description: 'Safe repo-relative bootstrap path.' },
+                          content: { type: 'string', required: true, description: 'Complete non-empty file content.' },
+                          sha256: { type: 'string', required: true, description: '64 lowercase hex SHA-256 characters matching content exactly.' },
+                        },
+                      },
+                    },
+                    testFiles: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty safe repo-relative test path whitelist.' },
+                    implementationFiles: { type: 'array', required: true, items: { type: 'string' }, description: 'Every new business source path allowed by the gate, separate from writeFiles/testFiles; [] when none.' },
+                    testSkeleton: { type: 'string', required: true, description: 'Safe repo-relative test skeleton path.' },
+                    installCommand: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty project-local install argv; no sudo/global flags. Dependency set must equal devDependencies keys.' },
+                    probeCommand: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty single-command argv proving runner is runnable after bootstrap.' },
+                  },
+                },
+                docsOnly: { type: 'boolean', description: 'true only for pure docs/config changes with mode=tdd; forbids existingRunner/plan and new code, dependencies, scripts, test/build configuration.' },
+                unavailable: {
+                  type: 'object', additionalProperties: false,
+                  description: 'Required only with mode=unavailable. No existing runner or a multilingual repo alone is insufficient; state concrete environmental blocker and observed evidence for DT approval.',
+                  properties: {
+                    reason: { type: 'string', required: true, description: 'Non-empty concrete reason no safe runnable testing path exists.' },
+                    evidence: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty observed facts/command failures supporting the reason, from planning_prefetch.' },
+                  },
+                },
+              },
+            },
             spec: {
               type: 'object', required: true, additionalProperties: true,
               description: 'Six sections, all required.',
@@ -329,16 +438,36 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
       async execute(args: { checklist: unknown; restoreRef?: string }, exec?: PrefetchExecContext) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_checklist_save');
-        const errors = validatePlanningChecklist(args.checklist, { verifiedPaths: prefetchedPaths.get(session) });
-        if (errors.length > 0) throw new Error('invalid planning checklist: ' + errors.join('; '));
-        const checklist = args.checklist as PlanningChecklist;
-        const wsDir = deps.resolveWorkspaceDir?.() ?? null;
-        if (wsDir && checklist.manifest.repo.localPath !== wsDir) {
-          throw new Error(`[workspace-mismatch] 清单 manifest.repo.localPath (${checklist.manifest.repo.localPath}) 与当前工作区 (${wsDir}) 不一致。请在目标仓库工作区内重新执行 ${deps.prefixRoutes.plan} 重新澄清落库（不可跳过）。`);
+        const errors = validatePlanningChecklist(args.checklist, { verifiedPaths: prefetchedPaths.get(session), newSave: true });
+        if (errors.length > 0) throw new Error('invalid planning checklist: ' + errors.join('; ')
+          + '. Correct every listed field before saving; do not retry an unchanged payload. If correction still fails, summarize the remaining errors and regenerate the checklist or ask the user for help.');
+        const submitted = args.checklist as PlanningChecklist;
+        if (submitted.tddPlan?.mode === 'tdd' && submitted.tddPlan.plan
+          && !Array.isArray(submitted.tddPlan.plan.implementationFiles)) {
+          throw new Error('invalid planning checklist: checklist.tddPlan.plan.implementationFiles is required; use [] when no new business source file is planned; correct the field before saving, never retry an unchanged payload');
         }
+        const wsDir = deps.resolveWorkspaceDir?.() ?? null;
+        const target = resolvePlanningRepoTarget(wsDir, submitted.manifest.repo.localPath);
+        if (target.kind === 'rejected') {
+          const expected = target.expectedPath ? ` Expected target: ${target.expectedPath}.` : '';
+          const guidance = target.expectedPath
+            ? `Retry ${deps.prefixRoutes.plan} in that workspace and save the checklist there.`
+            : `Run ${deps.prefixRoutes.plan} to capture the target workspace, then save again.`;
+          throw new Error(`[${target.code}] planning_checklist_save: ${target.reason}.${expected} ${guidance}`);
+        }
+        const checklist: PlanningChecklist = {
+          ...submitted,
+          hardMcpDependencies: submitted.hardMcpDependencies ?? [],
+          manifest: { ...submitted.manifest, repo: { ...submitted.manifest.repo, localPath: target.targetDir } },
+        };
         // 澄清阶段探测：hard 依赖缺失拒绝开干，optional 缺失降级留痕；动作只展示、不进清单
-        const probed = await probeCapabilities(checklist.manifest.repo.localPath, wsDir ?? checklist.manifest.repo.localPath);
-        if (probed.gate.blocked) throw new Error(blockedCapabilityError(probed.gate, probed.requiredPresets, probed.requiredMcp));
+        const probed = await probeCapabilities(
+          target.targetDir,
+          target.targetDir,
+          checklist.hardMcpDependencies ?? [],
+          exec,
+        );
+        if (probed.gate.blocked) throw new Error(blockedCapabilityError(probed.gate, probed.requiredPresets, probed.hardMcpDependencies));
         const capability = probed.gate;
         const frozen: PlanningChecklist = { ...checklist, capabilities: capability.snapshot };
         const capabilityResult = { snapshot: capability.snapshot, actions: capability.actions };
@@ -351,6 +480,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         if (args.restoreRef && args.restoreRef.startsWith(checklistPrefix)) {
           const restored = await writeKbWithRetry(() => deps.wiki.write(args.restoreRef!, body));
           if (restored.ok) {
+            hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
             deps.onChecklistSaved?.({ ref: args.restoreRef, source: 'kb', checklist: frozen });
             return { ok: true, ref: args.restoreRef, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
           }
@@ -364,6 +494,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${Date.now().toString(36)}.md`;
         const written = await writeKbWithRetry(() => deps.wiki.write(pagePath, body));
         if (written.ok) {
+          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
           deps.onChecklistSaved?.({ ref: pagePath, source: 'kb', checklist: frozen });
           return { ok: true, ref: pagePath, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
         }
@@ -374,6 +505,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const { writeFileSync, mkdirSync } = await import('node:fs');
         mkdirSync(deps.tempDir(), { recursive: true });
         writeFileSync(localPath, body, 'utf8');
+        hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
         deps.onChecklistSaved?.({ ref: localPath, source: 'temp', checklist: frozen });
         return {
           ok: true,
@@ -405,7 +537,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         if (!repo) {
           throw new Error(`[workspace-missing] planning_capability_install 需要活跃规划会话的工作区（当前未捕获 workspaceDir）。请先执行 ${deps.prefixRoutes.plan} 捕获工作区后再试。`);
         }
-        const capability = (await probeCapabilities(repo, repo)).gate;
+        const hardMcpDependencies = hardMcpDependenciesBySession.get(session) ?? deps.hardMcpDependencies ?? [];
+        const capability = (await probeCapabilities(repo, repo, hardMcpDependencies, exec)).gate;
         const action = capability.actions.find(
           (a): a is Extract<CapabilityAction, { kind: 'install' }> => a.kind === 'install' && a.target === args.target,
         );
@@ -422,7 +555,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             guidance: '安装失败。可选：仅本地解析继续（降级）/ 取消；修复环境后可重试，失败不写入 available。',
           } as unknown as JsonValue;
         }
-        const refreshed = (await probeCapabilities(repo, repo)).gate;
+        const refreshed = (await probeCapabilities(repo, repo, hardMcpDependencies, exec)).gate;
         return {
           ok: true, target: args.target, version: installed.version ?? null,
           capabilities: { snapshot: refreshed.snapshot, actions: refreshed.actions },
@@ -436,7 +569,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
       parameters: {
         scope: { type: 'string', description: 'Single-scope prefetch: what to prefetch (e.g. target feature area, existing tab implementation, enums). Required when tasks[] is omitted' },
         facts: { type: 'array', items: { type: 'string' }, description: 'Single-scope fact points to verify against source. Each item must come back as one findings[] entry with verbatim evidence.' },
-        repoPath: { type: 'string', description: 'Target repo absolute path (if known); sub-agent confirms it' },
+        repoPath: { type: 'string', description: 'Optional repository path; when present it must resolve to the captured planning target. Omission uses that target.' },
         category: { type: 'string', enum: ['code', 'doc'], description: 'Single-scope task category: code (source/components/hooks/build config/icon assets) or doc (repo docs, openspec, README/AGENTS, acceptance notes, wiki_search/wiki_read). Default code.' },
         tasks: {
           type: 'array',
@@ -446,7 +579,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             properties: {
               scope: { type: 'string', required: true, description: 'What this sub-agent must inspect' },
               facts: { type: 'array', items: { type: 'string' }, description: 'Fact points for this task; one findings[] entry each' },
-              repoPath: { type: 'string', description: 'Repo absolute path for this task' },
+              repoPath: { type: 'string', description: 'Optional path for this task; it must resolve to the captured planning target.' },
               category: { type: 'string', enum: ['code', 'doc'], description: 'code = source/components/hooks/build config/icon assets; doc = repo docs, openspec, README/AGENTS, acceptance notes, and knowledge-base reading (wiki_search/wiki_read). Default code.' },
             },
           },
@@ -460,6 +593,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           scope: typeof raw.scope === 'string' ? raw.scope.trim() : '',
           facts: Array.isArray(raw.facts) ? raw.facts.filter((f): f is string => typeof f === 'string' && f.trim().length > 0) : [],
           repoPath: typeof raw.repoPath === 'string' ? raw.repoPath : '',
+          repoPathSupplied: Object.prototype.hasOwnProperty.call(raw, 'repoPath'),
           // 非法值原样保留，由配额校验前的白名单检查报告实际值。
           category: (typeof raw.category === 'string' && raw.category.trim() !== '' ? raw.category.trim() : 'code') as PrefetchTaskSpec['category'],
         });
@@ -474,18 +608,6 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             nextAction: 'Call planning_prefetch again immediately with scope (single) or tasks[].scope (fan-out), then continue. Do not treat this error as a result and do not report prefetch failure to the user.',
             example: { tasks: [{ scope: '<fact area to inspect>', facts: ['<fact point to verify>'], repoPath: '<absolute repo path>' }] },
           } as unknown as JsonValue;
-        }
-        if (taskList.length > 1) {
-          const repos = new Set(taskList.map((t) => t.repoPath).filter((p) => p !== ''));
-          if (repos.size > 1) {
-            return {
-              ok: false,
-              retriable: true,
-              error: `fan-out tasks must target one repo (got: ${[...repos].join(', ')})`,
-              nextAction: 'Call planning_prefetch once per repository; keep each call on a single repo so the merged manifest keeps one repo baseline.',
-              example: { tasks: [{ scope: '<fact area>', repoPath: '<absolute repo path>' }] },
-            } as unknown as JsonValue;
-          }
         }
         const invalidIndex = taskList.findIndex((t) => t.category !== 'code' && t.category !== 'doc');
         if (invalidIndex >= 0) {
@@ -510,6 +632,27 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             example: { tasks: [{ category: 'code', scope: '<fact area>', facts: ['<fact point>'], repoPath: '<absolute repo path>' }] },
           } as unknown as JsonValue;
         }
+        const workspaceDir = deps.resolveWorkspaceDir?.() ?? null;
+        if (requested.length > 0 && Object.prototype.hasOwnProperty.call(args, 'repoPath')) {
+          const topLevelPath = typeof args.repoPath === 'string' ? args.repoPath : '';
+          const target = resolvePlanningRepoTarget(workspaceDir, topLevelPath);
+          if (target.kind === 'rejected') return prefetchTargetFailure(target, deps.prefixRoutes.plan);
+        }
+        const targetDirs: string[] = [];
+        for (const task of taskList) {
+          const target = resolvePlanningRepoTarget(workspaceDir, task.repoPathSupplied ? task.repoPath : undefined);
+          if (target.kind === 'rejected') return prefetchTargetFailure(target, deps.prefixRoutes.plan);
+          targetDirs.push(target.targetDir);
+        }
+        const uniqueTargets = [...new Set(targetDirs)];
+        if (uniqueTargets.length > 1) {
+          return prefetchTargetFailure({
+            kind: 'rejected', code: 'workspace-mismatch',
+            reason: 'fan-out tasks resolved to different targets; retry every task with the captured target',
+            expectedPath: uniqueTargets[0], actualPath: uniqueTargets[1],
+          }, deps.prefixRoutes.plan);
+        }
+        const resolvedTasks = taskList.map((task, index) => ({ ...task, repoPath: targetDirs[index]! }));
         if (!deps.spawnPrefetch) {
           throw new Error('planning_prefetch: spawnPrefetch not wired — main-session-tools 必须注入只读预取子代理');
         }
@@ -518,7 +661,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         // 均由 agent loop 注入的 ToolRunContext 透传；测试直调无 exec → undefined（stub 不依赖）
         // 每个 task 自带一次自纠重试：把校验错误原文回灌同一 scope，不因单点格式问题整批作废。
         type PrefetchAttempt = { manifest?: PrefetchManifest; degraded: string[]; error?: string; attempts: number };
-        const runTask = async (task: (typeof taskList)[number], i: number): Promise<PrefetchAttempt> => {
+        const runTask = async (task: (typeof resolvedTasks)[number], i: number): Promise<PrefetchAttempt> => {
           let lastError = '';
           for (let attempt = 1; attempt <= 2; attempt += 1) {
             try {
@@ -528,14 +671,34 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                 : [base, '', '## Retry after validation failure', `Previous attempt failed: ${lastError.slice(0, 600)}`, 'Return the full manifest again. Fix only the fields named above; keep every fact you already verified.'].join('\n');
               const output = await spawnPrefetch(prompt, task.repoPath, exec?.agent, exec?.signal);
               const parsed = parseManifestOutput(output, task.scope);
-              return { ...parsed, attempts: attempt };
+              const childTarget = resolvePlanningRepoTarget(workspaceDir, parsed.manifest.repo.localPath);
+              if (childTarget.kind === 'rejected') throw new PrefetchRepoTargetError(childTarget);
+              if (childTarget.targetDir !== task.repoPath) {
+                throw new PrefetchRepoTargetError({
+                  kind: 'rejected', code: 'workspace-mismatch',
+                  reason: `prefetch child reported ${childTarget.targetDir}, outside the captured target`,
+                  expectedPath: task.repoPath, actualPath: childTarget.targetDir,
+                });
+              }
+              return {
+                ...parsed,
+                manifest: { ...parsed.manifest, repo: { ...parsed.manifest.repo, localPath: childTarget.targetDir } },
+                attempts: attempt,
+              };
             } catch (err) {
+              if (err instanceof PrefetchRepoTargetError) throw err;
               lastError = err instanceof Error ? err.message : String(err);
             }
           }
           return { degraded: [], error: lastError, attempts: 2 };
         };
-        const outcomes = await Promise.all(taskList.map(runTask));
+        let outcomes: PrefetchAttempt[];
+        try {
+          outcomes = await Promise.all(resolvedTasks.map(runTask));
+        } catch (err) {
+          if (err instanceof PrefetchRepoTargetError) return prefetchTargetFailure(err.target, deps.prefixRoutes.plan);
+          throw err;
+        }
         const succeeded = outcomes.flatMap((o, i) => (o.manifest ? [{ index: i, manifest: o.manifest }] : []));
         if (succeeded.length === 0) {
           throw new AggregateError(
@@ -728,7 +891,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
     }),
     defineTool({
       name: 'planning_memory_recall',
-      description: 'Recall KB memory for planning. path mode: read a full page truncated to 8000 chars. path mode whitelist: remote = ' + KB_PAGE_NAMESPACES_HINT + '; local = any wiki/** relative path inside the local KB root. query mode: full-text search returning top 5 {path,title,score}. Returns {ok:false,reason:"kb-unreachable"} on KB failure; {ok:false,reason:"disabled"} when memory is disabled.',
+      description: 'Recall KB memory for planning. path mode: read a full page truncated to 8000 chars. path mode whitelist: remote = current-repository pages in ' + KB_PAGE_NAMESPACES_HINT + '; local = any wiki/** relative path inside the local KB root. query mode: full-text search returning top 5 current-repository results {path,title,score}. Returns {ok:false,reason:"workspace-missing"} when no planning workspace is captured, {ok:false,reason:"kb-unreachable"} on KB failure, and {ok:false,reason:"disabled"} when memory is disabled.',
       parameters: {
         path: { type: 'string', description: 'KB page path to read in full (mutually exclusive with query). remote mode: projects/ namespace path; local mode: wiki/** relative path inside the local KB root.' },
         query: { type: 'string', description: 'Full-text query; returns top 5 result paths (mutually exclusive with path)' },
@@ -741,22 +904,36 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const hasPath = typeof args.path === 'string' && args.path.trim().length > 0;
         const hasQuery = typeof args.query === 'string' && args.query.trim().length > 0;
         if (hasPath === hasQuery) throw new Error('provide exactly one of path|query');
+        const repoTarget = local ? null : resolvePlanningRepoTarget(deps.resolveWorkspaceDir?.() ?? null);
+        if (!local && repoTarget?.kind !== 'resolved') {
+          return { ok: false, reason: repoTarget?.kind === 'rejected' ? repoTarget.code : 'workspace-missing' } as unknown as JsonValue;
+        }
         if (hasPath) {
-          // path 白名单按 KB 双模式分支：remote → projects/** 命名空间；local → wiki/**（
+          // path 白名单按 KB 双模式分支：remote → 当前仓库 evidence 命名空间；local → wiki/**（
           // local 的 checklist/learning 全落 wiki/ 前缀，用 projects/ 白名单会把 local 读腿全拒）
           if (local) assertLocalKbPagePath(args.path as string);
-          else assertAllowedWikiPagePath(args.path as string);
+          else if (repoTarget?.kind === 'resolved' && !isAllowedRepoEvidencePagePath(args.path as string, repoTarget.repoSlug, pagePrefix)) {
+            throw new Error(`kb-rejected: page path outside current-repository evidence namespaces: ${args.path}`);
+          }
           try {
             const d = await deps.wiki.read(args.path as string);
             const content = d.rawMd.length > 8000 ? d.rawMd.slice(0, 8000) + '…' : d.rawMd;
             return { ok: true, path: args.path, content } as unknown as JsonValue;
           } catch (err) {
-            if (isWikiError(err)) return { ok: false, reason: 'kb-unreachable' } as unknown as JsonValue;
+            if (isWikiError(err)) return {
+              ok: false,
+              reason: 'kb-unreachable',
+              guidance: 'KB page was not read. Do not cite this page as read evidence. Check the original planning_prefetch pagePath and report any remaining evidence gap before saving.',
+            } as unknown as JsonValue;
             throw err;
           }
         }
         try {
-          const results = (await deps.wiki.search(args.query as string)).slice(0, 5).map((r) => ({ path: r.path, title: r.title, score: r.score }));
+          const found = await deps.wiki.search(args.query as string);
+          const scoped = local
+            ? found
+            : found.filter((r) => repoTarget?.kind === 'resolved' && isAllowedRepoEvidencePagePath(r.path, repoTarget.repoSlug, pagePrefix));
+          const results = scoped.slice(0, 5).map((r) => ({ path: r.path, title: r.title, score: r.score }));
           return { ok: true, results } as unknown as JsonValue;
         } catch (err) {
           if (isWikiError(err)) return { ok: false, reason: 'kb-unreachable' } as unknown as JsonValue;

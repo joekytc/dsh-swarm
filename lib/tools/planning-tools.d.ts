@@ -4,6 +4,7 @@ import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
 import { type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import { type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
+import { type RuntimeCapabilityFacts } from '../services/capability-probe.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
@@ -49,11 +50,13 @@ export interface PlanningToolDeps {
     /** 外部 CLI 项目本地安装；只由澄清阶段动作在人类显式同意后调用。 */
     installer?: CapabilityInstaller;
     requiredPresets?: string[];
-    requiredMcp?: string[];
+    hardMcpDependencies?: string[];
     ocrPackage?: {
         packageName: string;
         version: string;
     } | null;
+    /** Runtime seam for tests; production reads the executing agent's public tool and preset registries. */
+    runtimeCapabilities?: (agent: Agent) => Promise<RuntimeCapabilityFacts>;
 }
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
 export declare function buildPlanningTools(deps: PlanningToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];

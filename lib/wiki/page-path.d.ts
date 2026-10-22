@@ -3,6 +3,8 @@ export declare const KB_PAGE_NAMESPACES_HINT = "projects/<repoSlug>/checklists/\
 /** 从需求名（回退 problem）派生 URL 安全 slug：ASCII 化、空格/特殊字符→-、限长 40；全非 ASCII（如中文）兜底 'req'。 */
 export declare function buildChecklistSlug(name: string): string;
 export declare function isAllowedWikiPagePath(pagePath: string, pagePrefix?: string): boolean;
+/** Remote evidence paths must use an allowed namespace under the captured repository. */
+export declare function isAllowedRepoEvidencePagePath(pagePath: string, repoSlug: string, pagePrefix?: string): boolean;
 /** learnings 路径谓词：项目级 / 需求级（均在 repoSlug 下）。 */
 export declare function isLearningsPath(pagePath: string): boolean;
 /** 工具边界硬校验：不符白名单直接抛 kb-rejected（wiki_write 用）。 */
