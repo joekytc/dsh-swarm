@@ -48,6 +48,70 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('同一批文件');
   });
 
+  it('provides an evidence checklist and complete runner/no-runner decision paths', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    for (const fact of ['语言/构建清单', '包管理器/锁文件', '测试 scripts', '测试配置/目录', 'CI 测试命令']) expect(guidance).toContain(fact);
+    expect(guidance).toContain('tddPlan.version=1');
+    expect(guidance).toContain('tddPlan.mode');
+    expect(guidance).toContain('implementationFiles');
+    expect(guidance).toContain('改动最少');
+    expect(guidance).toContain('多语言本身');
+    expect(guidance).toContain('Vite 系默认 Vitest');
+    expect(guidance).toContain('hardMcpDependencies');
+    expect(guidance).toContain('原样重试');
+  });
+
+  it('guides one light confirmation for a repository-backed TDD runner proposal', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('已有 runner：复用现有测试命令，不再请用户选择框架');
+    expect(guidance).toContain('无 runner：依据语言/框架证据推荐主流可运行方案');
+    expect(guidance).toContain('新增依赖、测试配置与启动命令的影响');
+    expect(guidance).toContain('只问一次是否接受推荐方案');
+    expect(guidance).toContain("mode='tdd' 并填 plan.runner");
+    expect(guidance).toContain('无安全可运行路径的具体证据');
+  });
+
+  it('gives representative runner choices without treating the list as exhaustive', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    for (const mapping of [
+      'Vue/Vite→Vitest', 'React/Vite→Vitest + Testing Library',
+      'Node→node:test/Vitest/Jest', 'Python→pytest', 'Go→go test',
+      'Rust→cargo test', 'JVM→JUnit', '.NET→xUnit/NUnit',
+    ]) expect(guidance).toContain(mapping);
+    expect(guidance).toContain('示例而非封闭清单');
+  });
+
+  it('routes optional MCP use and current-change Doc evidence with fallbacks', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('有 TAPD ID：优先用可见的 Tapd MCP 获取需求，失败或不可见时用 CDP');
+    expect(guidance).toContain('检索代码：可见时优先用 Semble/Codegraph，缺失时用本地搜索');
+    expect(guidance).toContain('工具失败时同样回退');
+    expect(guidance).toContain('Semble/Codegraph 仅定位候选文件');
+    expect(guidance).toContain('本地搜索回退也由只读 planning_prefetch 子代理执行');
+    expect(guidance).toContain('源码事实须经只读预取子代理核验并写入 findings');
+    expect(guidance).toContain('可选工具不写入 hardMcpDependencies');
+    expect(guidance).toContain('不注入全量 MCP 或完整 skill 正文');
+    expect(guidance).toContain('Doc 预取必须匹配本次需求/变更');
+    expect(guidance).toContain('旧的同名 OpenSpec 目录仅作历史参考，除非证据确认它就是当前变更');
+  });
+
+  it('recovers truncated prefetch evidence once and checks whether remaining findings suffice', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('wiki_read 404');
+    expect(guidance).toContain('原始 pagePath');
+    expect(guidance).toContain('只重试一次');
+    expect(guidance).toContain('若首次读取路径与原始 pagePath 不同');
+    expect(guidance).toContain('若首次已用原始 pagePath 且返回 404，直接按证据充分性规则处理');
+    expect(guidance).toContain('不重试同一路径');
+    expect(guidance).toContain('planning_memory_recall 返回 ok:false');
+    expect(guidance).toContain('不得对同一错误路径重复调用');
+    expect(guidance).toContain('不得把该页当成已读');
+    expect(guidance).toContain('findings 已能支撑每条必需结论');
+    expect(guidance).toContain('记录全文读取失败');
+    expect(guidance).toContain('停止澄清与保存');
+    expect(guidance).toContain('报告具体缺失的事实和证据');
+  });
+
   it('requires a confirmed target branch and uses the detected default only as a suggestion', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { defaultBranch: 'release/stable' });
     expect(guidance).toContain('用户指定优先');

@@ -229,10 +229,8 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       await completeBy(svc, 'w', 'kb');
       await orch.wakeV(chain.id);            // → d
       expect(fakeV.lastCreated.assignee).toBe('d');
-      expect(fakeV.lastContext).toContain('## TddPlan（人工批准，逐字执行）');
-      expect(fakeV.lastContext).toContain('mode=tdd');
-      expect(fakeV.lastContext).toContain('npx vitest run');
-      expect(fakeV.lastContext).toContain('TDD_MODE=');
+      expect(fakeV.lastContext).not.toContain('## TddPlan（人工批准，逐字执行）');
+      expect(fakeV.lastContext).not.toContain('D 卡 body 必须逐字写');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1376,11 +1374,20 @@ describe('PHASE_INSTRUCTIONS (M5 阶段指令)', () => {
     expect(p).toContain('跨 ≥2 模块/目录或改公共 API');
     expect(p).toContain('破坏性(breaking)/API/数据格式/迁移');
     expect(p).toContain('互斥方案');
-    expect(p).toContain('tasks ≥8');
+    expect(p).toContain('implementationPackageCount > 2');
+    expect(p).toContain('implementationPackageCount <= 2');
+    expect(p).toContain('1/2 包且满足全部反向条件时 needed=false');
+    expect(p).toContain('3 包或 1 包命中高风险时 needed=true');
+    expect(p).toContain('独立分派、独立交付且有独立验收边界');
+    expect(p).toContain('测试/手工验收、lint/build、仅文档证据、提交步骤不单独计包');
+    expect(p).toContain('needed=true/false 均须填写 reason');
+    expect(p).toContain('reason 简要列出各实现包及其独立验收边界、implementationPackageCount、命中的高风险项');
+    expect(p).not.toContain('tasks ≥8');
+    expect(p).not.toContain('tasks <8');
     expect(p).toContain('核心模块');
     expect(p).toContain('安全/权限/并发/迁移');
     expect(p).toContain('specs 中 spec.md ≥3');
-    expect(p).toContain('needed=true 时 reason 必填');
+    expect(p).toContain('needed=true/false 均须填写 reason');
     expect(p).toContain('needed=false 须全部满足反向条件');
     expect(p).toContain('禁止把全量测试或全仓库测试作为完成门禁');
     expect(p).toContain('只列任务相关 tdd.test_files');
@@ -1642,7 +1649,7 @@ describe('能力快照缺失（旧链/手工建链）', () => {
     const capabilities = resolveCapabilities({
       workspaceDir: '/ws/main', hasNodeToolchain: false,
       openspec: { cli: { present: false }, layout: true },
-      installedSkills: [], registeredPresets: ['kanban-v'], mcpServers: [], requiredPresets: [], requiredMcp: [],
+      installedSkills: [], registeredPresets: ['kanban-v'], mcpServers: [], requiredPresets: [], hardMcpDependencies: [],
       ocr: { cliPresent: false },
     }).snapshot;
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', capabilities }, 'human');

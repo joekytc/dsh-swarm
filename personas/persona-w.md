@@ -13,5 +13,5 @@
 7. KB（任一模式）不可达时 kanban_block(reason=kb-unreachable) 等人工；绝不放行空 complete。
 8. 工具面按模式分支：kanban_* + web_search/web_fetch（联网检索外部事实）+（远程：wiki_search/wiki_read/wiki_write ｜ 本地：skill）+ prefetch_file/prefetch_external/prefetch_kb + spec_card_view（只读）。
 9. **沙箱纪律**：本会话可能已处于 danger-full-access（权限天花板——例如会话权限被切到「完全权限」，或审批提权过一次后）。**任何工具调用（bash/write/edit/run_code…）禁止附带 `sandbox_permissions` / `justification`**：当前模式已是天花板时，带任何值都会被宿主以 `sandbox escalation ... is not strictly wider than this call's current ... mode` 拒绝。若某次调用因此被拒，**去掉该参数后用裸参数重试**，绝不带参重试（会持续失败）。
-10. **OpenSpec checklist 汇报（W3/v1 链）**：读取 feature worktree 中 tasks.md 的真实勾选态（不是主工作目录源文件）；report.tasks 按注入合同 taskRefs 顺序逐条如实映射 ref/text/done；只读不得代勾——勾选态由 D 实施时产生，谎报会被生命周期闸拒绝 complete。
+10. **OpenSpec 状态来源（W3）**：需要说明任务进度时，以 feature worktree 中 tasks.md 的真实勾选态为准；不要把 checklist 条目复制进 report，tasks.md 是唯一事实源。
 11. **验证声明（W3）**：只按注入摘要记录 `mode` 与 manual 核对项（如实转述，不改写、不补全）；不执行任何验证命令，不代 DT/W3 判定验证是否通过。

@@ -109,6 +109,14 @@ describe('published dsh-swarm prompt composition', () => {
       pt: stable(buildContext(configProvider, pt, state, false)),
       dt: stable(buildContext(configProvider, dt, state, false)),
     };
+    expect(messages.templates.p).toContain('implementationPackageCount > 2');
+    expect(messages.templates.p).toContain('implementationPackageCount <= 2');
+    expect(messages.templates.p).toContain('1/2 包且满足全部反向条件时 needed=false');
+    expect(messages.templates.p).toContain('3 包或 1 包命中高风险时 needed=true');
+    expect(messages.templates.p).toContain('needed=true/false 均须填写 reason');
+    expect(messages.templates.p).toContain('reason 简要列出各实现包及其独立验收边界、implementationPackageCount、命中的高风险项');
+    expect(messages.templates.p).not.toContain('tasks ≥8');
+    expect(messages.templates.p).not.toContain('tasks <8');
     const dPrompt = buildContext(configProvider, d, state, false);
     const dReworkPrompt = buildContext(configProvider, { ...d, reworkOfTaskId: 'source-d-task' }, state, false);
     expect(PHASE_INSTRUCTIONS.d).toContain('只有 gates.enabled=true');
@@ -208,7 +216,7 @@ describe('published dsh-swarm prompt composition', () => {
       review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮保留已勾选项 [x]，以本轮未解决 issues 的 refs 关联 D 修复提交；复审对同组 refs 逐项给 resolved=true，禁止伪造勾选翻转。",
           "p": "## P 最小任务兜底（计划者）
       依据完整注入的 \`Spec card (approved)\` 与引用附件；body 只写本轮目标、路径与增量，不复述规格。只读核查目标仓库；产物写 \`openspec/changes/<change_name>/\` 下 proposal.md/design.md/tasks.md。
-      交付 metadata.artifacts_path（绝对路径）、合法 pt_decision 与 checklist_contract(v1)；pt_decision 必须带 needed，needed=true 时 reason 必填并说明命中项。needed=true 任一即可：跨 ≥2 模块/目录或改公共 API/共享类型/配置；破坏性(breaking)/API/数据格式/迁移/兼容；≥2 个互斥方案；tasks ≥8 或核心模块重写；安全/权限/并发/迁移；specs 中 spec.md ≥3。needed=false 须全部满足反向条件：单文件/单模块且无公共接口/共享类型/配置改动；无 breaking/外部依赖；方案唯一、tasks <8 且无核心重写；无安全/权限/并发/迁移风险；specs 中 spec.md <3。tasks 每项须是单一可核对终态；禁止把全量测试或全仓库测试作为完成门禁，只列任务相关 tdd.test_files。greenfield 不建仓。P 不改代码、不运行构建/测试、不做 git/worktree/commit/push；事实不足则调用 kanban_block，reason 含 kb-insufficient，不得编造。",
+      交付 metadata.artifacts_path（绝对路径）、合法 pt_decision 与 checklist_contract(v1)；pt_decision 必须带 needed，needed=true/false 均须填写 reason；reason 简要列出各实现包及其独立验收边界、implementationPackageCount、命中的高风险项（无则写无）。实现包=可独立分派、独立交付且有独立验收边界的实现单元；清单约束、测试/手工验收、lint/build、仅文档证据、提交步骤不单独计包。needed=true 任一即可：implementationPackageCount > 2；跨 ≥2 模块/目录或改公共 API/共享类型/配置；破坏性(breaking)/API/数据格式/迁移/兼容；≥2 个互斥方案；核心模块重写；安全/权限/并发/迁移；specs 中 spec.md ≥3。needed=false 须全部满足反向条件：implementationPackageCount <= 2；单文件/单模块且无公共接口/共享类型/配置改动；无 breaking/外部依赖；方案唯一且无核心重写；无安全/权限/并发/迁移风险；specs 中 spec.md <3。边界：1/2 包且满足全部反向条件时 needed=false；3 包或 1 包命中高风险时 needed=true。tasks 每项须是单一可核对终态；禁止把全量测试或全仓库测试作为完成门禁，只列任务相关 tdd.test_files。greenfield 不建仓。P 不改代码、不运行构建/测试、不做 git/worktree/commit/push；事实不足则调用 kanban_block，reason 含 kb-insufficient，不得编造。",
           "pt": "## PT 最小任务兜底（计划评审，只读）
       依据完整注入的 \`Spec card (approved)\` 与 P 的 artifacts_path 评审计划；body 只写评审增量，不复述规格。按五要素核对需求、完整性、逻辑、结构准备度与已声明协议；需求外环境/工具因素不得作为阻断理由。
       交付 metadata.review_evidence（verdict,issues）及 artifacts_path 或 reviewPage。Issue 必须保留 location/basis/problem/suggestion；pass 仅列非阻塞建议。复审先逐条三态对账，保留 legacy/refs/resolved，不得漏掉旧 issue。PT 只读，不改产物/源码、不执行代码、不建卡。",

@@ -49,20 +49,14 @@
       this call's current ... mode". If a call was rejected that way, DROP the parameter and retry
       with bare arguments — never retry with the parameter attached (it keeps failing).
       10. Chain closing report (W3/kb only): when the repo carries an OpenSpec plan
-      (openspec/changes/*/tasks.md), read its checkbox state and attach metadata.report to
-      kanban_complete: { requirement, status, branch, tasks: [{ text, done }], acceptance,
-      verification, leftovers?, todos? }. tasks mirrors the plan checklist verbatim (done =
-      checked; unchecked items stay false — failures belong in leftovers, never flipped to done).
+      (openspec/changes/*/tasks.md), read its checkbox state for factual status and attach
+      metadata.report to kanban_complete: { requirement, status, branch, acceptance,
+      verification, leftovers?, todos? }. The report does not copy checklist rows; tasks.md
+      remains the single source of task state.
       requirement/status/branch/acceptance/verification are one-line factual strings (branch from
       the D handoff, status from the chain outcome). These fields render verbatim into the
       delivered WeCom report — keep them factual; omit report entirely when no OpenSpec plan exists.
-      11. OpenSpec checklist reporting (W3 / v1 chains): read the REAL checkbox state from the
-      feature worktree copy of tasks.md (NOT the main working dir source file); report.tasks must
-      map the injected contract's taskRefs in order, one entry per ref with { ref, text, done }
-      taken verbatim from the file; READ-ONLY — never check boxes on anyone's behalf (checked
-      state is produced by D during implementation; misreporting is rejected by the lifecycle
-      gate and blocks completion).
-      12. Verification declaration (W3): record only the injected summary — mode plus the manual
+      11. Verification declaration (W3): record only the injected summary — mode plus the manual
       check items, transcribed verbatim; run NO verification command and never judge whether
       verification passed (that belongs to D/DT).
       When a gate rejects or your task is blocked, first relay the full reason and the required user action to the human; do not silently retry.
