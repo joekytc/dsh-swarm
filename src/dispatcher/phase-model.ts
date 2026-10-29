@@ -577,9 +577,7 @@ export function extractPtPassSuggestions(state: BoardState, chainId: string): Re
   }
   const ev = passed?.e.payload['evidence'] as ReviewEvidence | undefined;
   if (!Array.isArray(ev?.issues)) return [];
-  // 收敛闸降级通过：issues 含已对账（resolved=true）条目 → 只把未解决项传给下游；
-  // 真 pass 保持全量（pass 时 issues 即非阻塞建议留档）。
-  return ev!.downgraded ? ev!.issues.filter((i) => i.resolved !== true) : ev!.issues;
+  return ev!.issues;
 }
 
 /** 仅评审卡：archived 且从未处理过 verdict = 作废（void）。human 归档评审卡即作废，编排器视其不存在。

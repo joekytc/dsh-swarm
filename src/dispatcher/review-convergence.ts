@@ -80,30 +80,6 @@ export async function handleReviewCompletion(
   }
   // fail
   if (!lastReview) await deps.kanban.recordReview(reviewTask.id, root.id, evidence, 'system');
-  // 收敛闸（2026-09-15 Q7/Q10，治本）：旧账清零后，仅未解决的 critical 允许继续返工；其余降级为
-  // 下游「评审遗留建议」并按通过处理 —— 保证必然收敛。ch_1_mu235xfz 教训：4 轮对账 12 条全清仍 fail
-  //（"计划自述类"新问题可在返工文本上无限再生），唯一出口是 gave-up 熔断。
-  const unresolved = evidence.issues.filter((i) => i.resolved !== true);
-  const legacyUnresolved = unresolved.filter((i) => i.legacy === true); // 漏标=false=视为新问题（方向安全）
-  // 生效范围（2026-09-15 修正）：仅 PT 计划评审 + 复审轮（reviewAttempt ≥ 1）。
-  // 首轮评审保持原语义（high 阻断，给计划 1 轮返工机会，符合"小需求 1 轮返工通过"预期）；
-  // DT 评审依据机械实证（test/build/lint/diff），severity 门槛会误放行真问题 → 不适用。
-  const isPtReworkRound = role === 'pt' && (currentTarget.reviewAttempt ?? 0) >= 1;
-  const isLegacyChain = state.chains.get(chainId)?.executionContractVersion !== 2;
-  if (isLegacyChain && isPtReworkRound && legacyUnresolved.length === 0
-    && !unresolved.some((i) => i.severity === 'critical')) {
-    await deps.kanban.comment(reviewTask.id, [
-      `[review-final] 收敛闸：旧账已清零（0 条未修复遗留），本轮 ${unresolved.length} 条新问题无 critical → 降级为下游「评审遗留建议」，本轮评审按通过处理。`,
-      '## 降级条目（原文）',
-      formatIssues(unresolved) || '  -（无）',
-    ].join('\n'), 'system');
-    await deps.kanban.recordReview(reviewTask.id, root.id, {
-      ...evidence,
-      verdict: 'pass',
-      downgraded: { from: 'fail', reason: '旧账清零且无未解决 critical（收敛闸）' },
-    }, 'system');
-    return 'advanced';
-  }
   const maxR = deps.configProvider.getEffective().dispatcher?.maxReworksPerRole?.[role] ?? 3;
   if ((currentTarget.reviewAttempt ?? 0) >= maxR) {
     await deps.kanban.reviewGaveUp(reviewTask.id, root.id, 'exceeded max reworks (' + maxR + ')', 'system');
@@ -113,7 +89,7 @@ export async function handleReviewCompletion(
       .map((e) => `  - seq=${e.seq} ${e.kind} at=${e.at}`)
       .join('\n') || '  - (无)';
     await deps.kanban.comment(reviewTask.id, [
-      '[review-final] 评审超限（' + role + ' gave-up after ' + maxR + ' reworks），不再返工。',
+      '[review-final] 评审超限（' + role + ' gave-up after ' + maxR + ' reworks），不再返工' + (role === 'pt' ? '，交用户裁决。' : '。'),
       '## 评审时间线',
       timeline,
       '最终原因: exceeded max reworks (' + maxR + ')',

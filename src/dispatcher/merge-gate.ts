@@ -102,17 +102,6 @@ export function isAlreadyMerged(
   catch { return false; }
 }
 
-/** 该链最近 DT pass 是否收敛闸降级（payload.evidence.downgraded）。 */
-function lastDtPassDowngraded(state: BoardState, chainId: string): boolean {
-  const passed = [...state.events]
-    .filter((event) => event.kind === 'review/passed')
-    .map((event) => ({ event, reviewTask: state.tasks.get(String(event.payload['reviewTaskId'] ?? '')) }))
-    .filter(({ reviewTask }) => !!reviewTask && reviewTask.chainId === chainId && reviewTask.assignee === 'dt' && reviewTask.mode === 'review-impl')
-    .at(-1);
-  const evidence = passed?.event.payload['evidence'] as { downgraded?: unknown } | undefined;
-  return !!evidence?.downgraded;
-}
-
 interface WorktreeEntry { path: string; head?: string; branch?: string }
 
 function worktreeEntries(output: string): WorktreeEntry[] {
@@ -255,8 +244,8 @@ function removeTemporaryWorktree(repoDir: string, tempRoot: string, tempPath: st
   }
 }
 
-async function completeVerifiedMerge(kanban: KanbanService, state: BoardState, dTask: Task, hash: string, suffix: string): Promise<void> {
-  await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} feature branch verified at origin; hash=${hash}${suffix}`, 'system');
+async function completeVerifiedMerge(kanban: KanbanService, state: BoardState, dTask: Task, hash: string): Promise<void> {
+  await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} feature branch verified at origin; hash=${hash}`, 'system');
   if (state.chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') await kanban.completeChainMerge(dTask.chainId);
 }
 
@@ -280,7 +269,6 @@ export async function runMergeGate(
   let result: 'merged' | 'failed' | 'skipped' = 'failed';
   let failure = '';
   const { repoDir, targetBranch, featureBranch } = input;
-  const suffix = lastDtPassDowngraded(state, dTask.chainId) ? '（verdict=downgraded pass，收敛闸降级通过后合入）' : '';
   try {
     if (!isAbsolute(repoDir) || !existsSync(repoDir)) throw new Error('TARGET_REPO must be an existing absolute directory');
     if (!branchIsSafe(git, targetBranch, repoDir)) throw new Error('TARGET_BRANCH is missing or invalid; choose a valid branch before retrying');
@@ -306,14 +294,14 @@ export async function runMergeGate(
       fetchRemoteBranch(git, repoDir, targetBranch);
       safeRun(git, ['merge-base', '--is-ancestor', featureBranch, `origin/${targetBranch}`], repoDir);
       verified = true;
-      await completeVerifiedMerge(kanban, state, dTask, hash, suffix);
+      await completeVerifiedMerge(kanban, state, dTask, hash);
       result = 'merged';
     } else {
       if (!targetExists) throw new Error(`target branch ${targetBranch} is absent locally and on origin`);
       if (isAlreadyMerged(state, dTask.id, repoDir, targetBranch, featureBranch, git)) {
         const hash = safeRun(git, ['rev-parse', `origin/${targetBranch}`], repoDir);
         if (!hasMergeDoneForChain(state, dTask.chainId, dTask.id)) {
-          await completeVerifiedMerge(kanban, state, dTask, hash, suffix);
+          await completeVerifiedMerge(kanban, state, dTask, hash);
           result = 'merged';
         } else {
           if (state.chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
@@ -353,7 +341,7 @@ export async function runMergeGate(
         fetchRemoteBranch(git, repoDir, targetBranch);
         safeRun(git, ['merge-base', '--is-ancestor', featureBranch, `origin/${targetBranch}`], repoDir);
         verified = true;
-        await completeVerifiedMerge(kanban, state, dTask, mergedTargetSha, suffix);
+        await completeVerifiedMerge(kanban, state, dTask, mergedTargetSha);
         result = 'merged';
       }
     }

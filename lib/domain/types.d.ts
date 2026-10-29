@@ -46,19 +46,12 @@ export interface TddEvidence {
         reason: string;
     };
 }
-/** 评审证据（PT/DT 交接 metadata.review_evidence）：机械校验通过才允许评审卡 pass。 */
-export interface ReviewPageEvidence {
-    pagePath: string;
-    kbUrl: string;
-}
+/** 评审页形状的唯一来源是 role-contract 的 PT review artifact location table。 */
+import type { PtReviewPageEvidence } from './role-contract.js';
+export type { PtReviewPageEvidence as ReviewPageEvidence } from './role-contract.js';
 export interface ReviewEvidence {
     verdict: ReviewVerdict;
     issues: ReviewIssue[];
-    /** 收敛闸降级留痕（2026-09-15）：verdict 由 fail 降级为 pass 时记录原判定与原因，审计可查。 */
-    downgraded?: {
-        from: ReviewVerdict;
-        reason: string;
-    };
     tdd?: TddEvidence;
     /** DT 对 tdd.unavailable 计划的显式审批（D 交接侧不自行声明）。 */
     tddUnavailableApproved?: boolean;
@@ -69,7 +62,7 @@ export interface ReviewEvidence {
     diff?: Record<string, unknown>;
     git?: Record<string, unknown>;
     openCodeReview?: Record<string, unknown>;
-    reviewPage?: ReviewPageEvidence;
+    reviewPage?: PtReviewPageEvidence;
 }
 export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
 export interface SpecCardSections {

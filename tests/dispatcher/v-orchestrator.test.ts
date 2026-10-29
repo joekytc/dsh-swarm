@@ -2200,7 +2200,12 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
 
-    it('路径③旧账已清且无 critical → 降级通过（推进 w2 + [review-final] 留痕 + 建议转下游）', async () => {
+    // 路径③的旧期望（「降级通过」+ downgraded.from='fail'）是 2026-09-15 Q7/Q10 的旧规则，
+    // 已被 2026-10-23 确认的设计取消：role-template-pt.md 第 7 节明确
+    // 「用户已明确接受取消这种因复审轮次自动降级通过的做法」，第 6 节要求
+    // 「不因发现轮次自动降低等级或改成通过」，第 8 节要求最多 3 轮真实返工、
+    // 超限 review/gave-up 交用户裁决。系统裁决层不得把模型的 fail 改写成 pass。
+    it('路径③旧账已清且无 critical → 仍按 fail 返工（不因轮次自动降级通过）', async () => {
       const { svc, dir, chain, card } = await freshChain();
       try {
         await svc.approveSpecCard(card.id, 'human');
@@ -2214,18 +2219,20 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
         ]);
         await orch.wakeV(chain.id);
         const st = await svc.snapshot();
-        // 降级通过 → advance 到 w2 并当轮建 w/kb 卡；按既有规则「建卡后推进 phase」→ 停在 d
-        //（生产上由 task/completed 事件串行唤醒下一阶段，测试直接唤醒验证建卡序列）。
-        expect(orchMap.get(chain.id)!.phase).toBe('d');
-        expect([...st.tasks.values()].some((t) => t.assignee === 'w' && t.mode === 'kb')).toBe(true);
-        expect(st.tasks.get(pRoot.id)!.reviewStatus).toBe('passed');           // 降级记 passed
-        const passed = st.events.filter((e) => e.kind === 'review/passed');
-        expect(passed.length).toBe(1);
-        expect((passed[0]!.payload['evidence'] as { downgraded?: { from?: string } }).downgraded?.from).toBe('fail');
-        const final = st.events.find((e) => e.kind === 'task/commented' && String(e.payload['body'] ?? '').includes('收敛闸'));
-        expect(final).toBeDefined();
-        expect(String(final!.payload['body'])).toContain('非阻断新问题'); // 降级条目原文留痕
-        expect([...st.tasks.values()].filter((t) => t.reworkOfTaskId).length).toBe(1); // 不再新建返工卡
+        // 模型的 fail 必须被原样保留：新问题未解决 → 继续返工，链不推进到 w2。
+        expect(orchMap.get(chain.id)!.phase).toBe('pt');
+        expect([...st.tasks.values()].some((t) => t.assignee === 'w' && t.mode === 'kb')).toBe(false);
+        // 评审状态是 failed（不是旧规则写下的 passed，也不是 pending —— pending 表示尚未评审）。
+        expect(st.tasks.get(pRoot.id)!.reviewStatus).toBe('failed');
+        expect(st.events.filter((e) => e.kind === 'review/passed')).toHaveLength(0);
+        expect(st.events.filter((e) => e.kind === 'review/failed').length).toBeGreaterThan(0);
+        // 不再存在「收敛闸降级」的留痕与 downgraded 标记。
+        expect(st.events.find((e) => e.kind === 'task/commented' && String(e.payload['body'] ?? '').includes('收敛闸'))).toBeUndefined();
+        const passedEvidence = st.events.filter((e) => e.kind === 'review/passed')
+          .map((e) => e.payload['evidence'] as { downgraded?: unknown });
+        expect(passedEvidence.every((evidence) => evidence.downgraded === undefined)).toBe(true);
+        // 新返工卡被创建（而不是像旧规则那样不再新建返工卡）。
+        expect([...st.tasks.values()].filter((t) => t.reworkOfTaskId).length).toBeGreaterThan(1);
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   });
