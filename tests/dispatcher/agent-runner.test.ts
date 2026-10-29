@@ -2219,13 +2219,23 @@ it('P resume repeats the v1 checklist output requirement without replaying the p
 });
 
 
-it('D resume repeats branch in both next-step and checklist completion requirements', async () => {
+it('D resume repeats downstream completion evidence without making it mechanical', async () => {
   const { svc, dir, t } = await setupChecklistChain('d', 'execute');
   try {
     const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
     const requirements = [...text.matchAll(/complete metadata: ([^\n]+)/g)].map(match => match[1]);
     expect(requirements).toHaveLength(2);
-    for (const requirement of requirements) expect(requirement.split(',')).toContain('branch');
+    const downstream = ['branch', 'verification', 'pre_existing_failures'];
+    for (const requirement of requirements) {
+      for (const key of downstream) expect(requirement.split(',')).toContain(key);
+    }
+    const schemaLine = text.split('\n').find(line => line.startsWith('- exact output schema:'))!;
+    const schema = JSON.parse(schemaLine.slice('- exact output schema:'.length)) as {
+      properties: Record<string, unknown>;
+      required: string[];
+    };
+    expect(schema.required).not.toEqual(expect.arrayContaining(downstream));
+    for (const key of downstream) expect(schema.properties).toHaveProperty(key);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

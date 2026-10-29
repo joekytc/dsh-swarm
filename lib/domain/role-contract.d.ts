@@ -86,6 +86,34 @@ export interface RoleDeliverySchema {
     minItems?: number;
     maxItems?: number;
 }
+export type DeliverySchemaValue<S extends RoleDeliverySchema> = S extends {
+    const: infer Value;
+} ? Value : S extends {
+    enum: readonly (infer Value)[];
+} ? Value : S extends {
+    type: 'object';
+    properties: infer Properties extends Readonly<Record<string, RoleDeliverySchema>>;
+    required: infer Required;
+} ? Required extends readonly (keyof Properties)[] ? Required extends readonly (infer Key extends keyof Properties)[] ? {
+    -readonly [Property in Key]-?: DeliverySchemaValue<Properties[Property]>;
+} & {
+    -readonly [Property in Exclude<keyof Properties, Key>]?: DeliverySchemaValue<Properties[Property]>;
+} : never : never : S extends {
+    type: 'array';
+    items: infer Item extends RoleDeliverySchema;
+} ? DeliverySchemaValue<Item>[] : S extends {
+    type: 'string';
+} ? string : S extends {
+    type: 'number' | 'integer';
+} ? number : S extends {
+    type: 'boolean';
+} ? boolean : S extends {
+    type: 'null';
+} ? null : S extends {
+    anyOf: readonly (infer Variant extends RoleDeliverySchema)[];
+} ? DeliverySchemaValue<Variant> : S extends {
+    oneOf: readonly (infer Variant extends RoleDeliverySchema)[];
+} ? DeliverySchemaValue<Variant> : unknown;
 export interface RoleDeliveryCurrentTarget {
     taskId: string;
     policyRef: Ref;
@@ -156,6 +184,9 @@ export declare const PT_REVIEW_ARTIFACT_LOCATIONS: readonly [{
     readonly v2Schema: true;
 }];
 export type PtReviewArtifactLocation = typeof PT_REVIEW_ARTIFACT_LOCATIONS[number]['completeKey'];
+export type PtReviewPageEvidence = DeliverySchemaValue<Extract<(typeof PT_REVIEW_ARTIFACT_LOCATIONS)[number], {
+    readonly completeKey: 'review_evidence.reviewPage';
+}>['valueSchema']>;
 /** Resolve the reviewed plan locator using the receiver's one location table. */
 export declare function ptReviewArtifactInMetadata(metadata: unknown): {
     location: PtReviewArtifactLocation;

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import {
   acquireCreationAdmission,
   repairAdmission,
@@ -20,8 +20,21 @@ vi.mock('node:child_process', async importOriginal => {
 });
 
 const stale = new Date(Date.now() - 3_600_000);
+const originalDshHome = process.env.DSH_HOME;
 
-afterEach(() => { faults.inspector = false; });
+afterEach(() => {
+  faults.inspector = false;
+  if (originalDshHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = originalDshHome;
+});
+
+function isolatedDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dshHome = join(dir, 'dsh-home');
+  mkdirSync(dshHome, { recursive: true });
+  process.env.DSH_HOME = dshHome;
+  return dir;
+}
 
 function admissionFiles(dir: string): string[] {
   return readdirSync(join(dir, 'session-admission')).sort();
@@ -39,9 +52,17 @@ function brokenTicket(dir: string, taskId: string, token: string): { lock: strin
   return { lock, ticket, lease };
 }
 
+function locklessBrokenTicket(dir: string, taskId: string, token: string): string {
+  const admission = join(dir, 'session-admission');
+  mkdirSync(admission, { recursive: true });
+  const ticket = join(admission, `${taskId}.ticket.${token}`);
+  writeFileSync(ticket, '{broken-json');
+  return ticket;
+}
+
 describe('session admission recovery', () => {
   it('automatically quarantines a broken ticket only when its public lock is stale', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'admission-repair-stale-'));
+    const dir = isolatedDir('admission-repair-stale-');
     try {
       const files = brokenTicket(dir, 't_broken', 'broken');
       utimesSync(files.lock, stale, stale);
@@ -55,20 +76,23 @@ describe('session admission recovery', () => {
   });
 
   it('does not quarantine a broken ticket while its public lock is fresh', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'admission-repair-fresh-'));
+    const dir = isolatedDir('admission-repair-fresh-');
     try {
       const files = brokenTicket(dir, 't_broken', 'broken');
       utimesSync(files.ticket, stale, stale);
       utimesSync(files.lease, stale, stale);
 
       expect(acquireCreationAdmission(dir, 't_broken', 60_000)).toMatchObject({ acquired: false, reason: 'error' });
+      expect(repairAdmission(dir, 't_broken', {
+        actor: 'ops-on-call', force: true, reason: 'Requested recovery while the public lock is still fresh.',
+      })).toMatchObject({ repaired: false, reason: 'fresh-public-lock' });
       expect(admissionFiles(dir)).toContain('t_broken.ticket.broken');
       expect(readFileSync(files.ticket, 'utf8')).toBe('{broken-json');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('keeps a permanent-unknown ticket fail-closed without mutating it', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'admission-repair-unknown-'));
+    const dir = isolatedDir('admission-repair-unknown-');
     try {
       const held = acquireCreationAdmission(dir, 't_unknown');
       expect(held.acquired).toBe(true);
@@ -84,7 +108,7 @@ describe('session admission recovery', () => {
   });
 
   it('requires explicit force and a reason for unknown tickets and writes durable audit evidence', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'admission-repair-force-'));
+    const dir = isolatedDir('admission-repair-force-');
     try {
       const held = acquireCreationAdmission(dir, 't_unknown');
       const leaseName = admissionFiles(dir).find(name => name.includes('.lease.'))!;
@@ -120,7 +144,7 @@ describe('session admission recovery', () => {
   });
 
   it('repairs a proven-broken stale ticket without force and records the evidence', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'admission-repair-broken-'));
+    const dir = isolatedDir('admission-repair-broken-');
     try {
       const files = brokenTicket(dir, 't_broken', 'broken');
       utimesSync(files.lock, stale, stale);
@@ -135,6 +159,119 @@ describe('session admission recovery', () => {
       const recovered = acquireCreationAdmission(dir, 't_broken', 0);
       expect(recovered.acquired).toBe(true);
       recovered.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('forces a lockless broken ticket, records the lack of death proof, and reacquires admission', () => {
+    const dir = isolatedDir('admission-repair-lockless-broken-');
+    try {
+      const ticketName = 't_orphan.ticket.orphan-token';
+      locklessBrokenTicket(dir, 't_orphan', 'orphan-token');
+
+      expect(acquireCreationAdmission(dir, 't_orphan', 0)).toMatchObject({ acquired: false, reason: 'error' });
+      expect(admissionFiles(dir)).toContain(ticketName);
+
+      const reason = 'No public lock exists; the malformed ticket is the only admission artifact.';
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', force: true, reason,
+      })).toMatchObject({ repaired: true, tokens: ['orphan-token'], reason: 'repaired', disposition: 'broken-json' });
+
+      const audit = JSON.parse(readFileSync(join(dir, 'session-admission-repair.jsonl'), 'utf8').trim());
+      expect(audit).toMatchObject({
+        taskId: 't_orphan', token: 'orphan-token', actor: 'ops-on-call', reason,
+        disposition: 'broken-json', deathProof: false, force: true,
+        forcedWithoutDeathProof: true, publicLock: null,
+      });
+      expect(typeof audit.time).toBe('string');
+      expect(audit.ownerSnapshot).toEqual({ raw: '{broken-json' });
+      expect(admissionFiles(dir)).not.toContain(ticketName);
+
+      const recovered = acquireCreationAdmission(dir, 't_orphan', 0);
+      expect(recovered).toMatchObject({ acquired: true });
+      expect(recovered.verify()).toBe(true);
+      recovered.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('forces recovery when the public lock path is present but unreadable', () => {
+    const dir = isolatedDir('admission-repair-unreadable-lock-');
+    try {
+      const files = brokenTicket(dir, 't_orphan', 'orphan-token');
+      rmSync(files.lock);
+      mkdirSync(files.lock);
+
+      expect(acquireCreationAdmission(dir, 't_orphan', 0)).toMatchObject({ acquired: false, reason: 'error' });
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', reason: 'The public lock path cannot be read.',
+      })).toMatchObject({ repaired: false, reason: 'confirmation-required' });
+      expect(admissionFiles(dir)).toContain('t_orphan.lock');
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', force: true, reason: 'The public lock path cannot be read.',
+      })).toMatchObject({ repaired: true, tokens: ['orphan-token'] });
+
+      const audit = JSON.parse(readFileSync(join(dir, 'session-admission-repair.jsonl'), 'utf8').trim());
+      expect(audit.publicLock).toMatchObject({ ino: expect.any(Number), dev: expect.any(Number) });
+      expect(admissionFiles(dir)).not.toContain('t_orphan.lock');
+
+      const recovered = acquireCreationAdmission(dir, 't_orphan', 0);
+      expect(recovered).toMatchObject({ acquired: true });
+      recovered.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('requires force for a lockless unknown owner and audits that no death proof exists', () => {
+    const dir = isolatedDir('admission-repair-lockless-unknown-');
+    try {
+      const ticketName = 't_orphan.ticket.unknown-token';
+      const ticket = locklessBrokenTicket(dir, 't_orphan', 'unknown-token');
+      writeFileSync(ticket, JSON.stringify({
+        owner: { token: 'unknown-token', pid: process.pid, host: hostname(), startId: 'unknown-start-identity' },
+        number: 1,
+      }));
+      faults.inspector = true;
+
+      expect(acquireCreationAdmission(dir, 't_orphan', 0)).toMatchObject({ acquired: false, reason: 'error' });
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', reason: 'Owner identity is present but cannot be inspected.',
+      })).toMatchObject({ repaired: false, reason: 'confirmation-required' });
+      expect(admissionFiles(dir)).toContain(ticketName);
+
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', force: true, reason: 'Manual recovery without a death proof.',
+      })).toMatchObject({ repaired: true, disposition: 'unknown-forced', deathProof: false });
+      const audit = JSON.parse(readFileSync(join(dir, 'session-admission-repair.jsonl'), 'utf8').trim());
+      expect(audit).toMatchObject({
+        token: 'unknown-token', disposition: 'unknown-forced', deathProof: false,
+        force: true, forcedWithoutDeathProof: true, publicLock: null,
+      });
+      expect(audit.ownerSnapshot).toMatchObject({
+        token: 'unknown-token', pid: process.pid, host: hostname(), startId: 'unknown-start-identity',
+      });
+      faults.inspector = false;
+
+      const recovered = acquireCreationAdmission(dir, 't_orphan', 0);
+      expect(recovered).toMatchObject({ acquired: true });
+      recovered.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('reports the residual ticket when a forced repair cannot safely remove it', () => {
+    const dir = isolatedDir('admission-repair-remaining-');
+    try {
+      const held = acquireCreationAdmission(dir, 't_orphan');
+      expect(held.acquired).toBe(true);
+      const liveTicket = admissionFiles(dir).find(name => name.startsWith('t_orphan.ticket.'))!;
+      const brokenName = 't_orphan.ticket.orphan-token';
+      writeFileSync(join(dir, 'session-admission', brokenName), '{broken-json');
+      rmSync(held.path);
+
+      expect(repairAdmission(dir, 't_orphan', {
+        actor: 'ops-on-call', force: true, reason: 'Attempted recovery while another owner remains live.',
+      })).toMatchObject({
+        repaired: false, reason: 'unsafe-evidence', remaining: [brokenName, liveTicket].sort(),
+      });
+      expect(admissionFiles(dir)).toEqual(expect.arrayContaining([brokenName, liveTicket]));
+      held.release();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

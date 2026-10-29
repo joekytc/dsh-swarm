@@ -92,12 +92,24 @@ export function normalizeChecklistRequestName(value: string): string {
   return normalizeChecklistIdentityName(value.replace(/\s*(确认|开干|开跑|开始|go)\s*$/i, ''));
 }
 
-function validRequirementConfirmation(value: unknown): value is RequirementConfirmation {
+/** Sole shape contract for typed requirement identity, shared by save, query and tool schema. */
+export const REQUIREMENT_CONFIRMATION_CONTRACT = {
+  version: { const: 1 },
+  type: { const: 'requirement-confirmation' },
+  decision: { enum: ['confirmed', 'rejected'] },
+  requirementName: { type: 'string', minLength: 1 },
+} as const;
+
+export function validRequirementConfirmation(value: unknown): value is RequirementConfirmation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return record['version'] === 1
-    && record['type'] === 'requirement-confirmation'
-    && (record['decision'] === 'confirmed' || record['decision'] === 'rejected')
+  const expectedKeys = Object.keys(REQUIREMENT_CONFIRMATION_CONTRACT).sort();
+  const keys = Object.keys(record).sort();
+  return keys.length === expectedKeys.length
+    && keys.every((key, index) => key === expectedKeys[index])
+    && record['version'] === REQUIREMENT_CONFIRMATION_CONTRACT.version.const
+    && record['type'] === REQUIREMENT_CONFIRMATION_CONTRACT.type.const
+    && (REQUIREMENT_CONFIRMATION_CONTRACT.decision.enum as readonly unknown[]).includes(record['decision'])
     && typeof record['requirementName'] === 'string'
     && normalizeChecklistIdentityName(record['requirementName']).length > 0;
 }
@@ -409,6 +421,17 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
         }
         if (o['requirementConfirmation'] !== undefined && !validRequirementConfirmation(o['requirementConfirmation'])) {
           errors.push(`checklist.clarifications[${i}].requirementConfirmation must be {version:1,type:"requirement-confirmation",decision:"confirmed"|"rejected",requirementName:string}`);
+        } else if (o['requirementConfirmation'] !== undefined) {
+          // The typed confirmation is the authoritative requirement identity. q/a may
+          // elaborate the decision but cannot establish, replace or contradict it.
+          // A rejected decision conflicts with the confirmed-only creation flow.
+          // Preserve explicit mixed confirmed/rejected records for the identity
+          // conflict result; the creation entry rejects that match as a whole.
+          if ((o['requirementConfirmation'] as RequirementConfirmation).decision !== 'confirmed'
+            && !(clar as Array<Record<string, unknown>>).some(item =>
+              (item['requirementConfirmation'] as RequirementConfirmation | undefined)?.decision === 'confirmed')) {
+            errors.push(`checklist.clarifications[${i}].requirementConfirmation must confirm the requirement before /openspec creation`);
+          }
         }
       }
       // 源码锚（可选）：存在则逐条校验形状 + 反查 manifest。引用未预取过的路径 = 无凭据引用，直接拒收。
@@ -746,24 +769,29 @@ const CHECKLIST_JSON_MARK = '<!-- dsh-swarm:checklist-json ';
 /** 从清单页原文提取机读 PlanningChecklist（无损恢复路径）：无段/损坏/校验不过一律返回 null，
  *  由调用方回退 legacy LLM 重建流程。domain 纯函数，无副作用。 */
 export function extractChecklistJson(pageMd: string): PlanningChecklist | null {
+  return parseChecklistJson(pageMd).checklist;
+}
+
+/** Preserve machine payload validity separately from checkpoint matching so invalid saved data fails closed. */
+export function parseChecklistJson(pageMd: string): { present: boolean; checklist: PlanningChecklist | null } {
   const start = pageMd.indexOf(CHECKLIST_JSON_MARK);
-  if (start < 0) return null;
+  if (start < 0) return { present: false, checklist: null };
   const jsonStart = start + CHECKLIST_JSON_MARK.length;
   const end = pageMd.indexOf('-->', jsonStart);
-  if (end < 0) return null;
+  if (end < 0) return { present: true, checklist: null };
   let raw: unknown;
   try {
     raw = JSON.parse(pageMd.slice(jsonStart, end).trim());
   } catch {
-    return null;
+    return { present: true, checklist: null };
   }
-  if (validatePlanningChecklist(raw).length > 0) return null;
+  if (validatePlanningChecklist(raw).length > 0) return { present: true, checklist: null };
   const { requiredMcp, ...canonical } = raw as Record<string, unknown>;
-  return {
+  return { present: true, checklist: {
     ...canonicalChecklistSnapshot({ ...canonical, ...(canonical['hardMcpDependencies'] !== undefined || requiredMcp !== undefined
       ? { hardMcpDependencies: canonical['hardMcpDependencies'] ?? requiredMcp } : {}) } as unknown as PlanningChecklist),
     targetBranch: canonical['targetBranch'] ?? null,
-  } as unknown as PlanningChecklist;
+  } as unknown as PlanningChecklist };
 }
 
 /** PRD 链接域名路由：已知平台直接判定，其余返回 null 交 LLM 自判。 */

@@ -247,11 +247,12 @@ type TicketArtifact =
   };
 
 interface PublicLockState {
-  kind: 'missing' | 'mismatch' | 'fresh' | 'stale' | 'unverifiable';
+  kind: 'missing' | 'mismatch' | 'fresh' | 'stale' | 'unreadable' | 'unverifiable';
   path: string;
   token?: string;
   mtimeMs?: number;
   identity?: FileIdentity;
+  directory?: boolean;
 }
 
 function readLifetimeTicket(path: string, token: string): TicketArtifact {
@@ -281,23 +282,33 @@ function publicLockState(
   dir: string, taskId: string, token: string, staleAfterMs: number,
 ): PublicLockState {
   const path = join(dir, `${taskId}.lock`);
+  let stat: ReturnType<typeof statSync>;
+  try { stat = statSync(path); }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { kind: 'missing', path }
+      : { kind: 'unreadable', path };
+  }
+  const identity = hasStableIdentity(stat) ? { ino: stat.ino, dev: stat.dev } : undefined;
+  if (!stat.isFile()) {
+    return {
+      kind: 'unreadable', path, mtimeMs: stat.mtimeMs, identity, directory: stat.isDirectory(),
+    };
+  }
   const publicToken = readPublicToken(dir, taskId);
-  if (!publicToken) return { kind: 'missing', path };
+  if (!publicToken) return { kind: 'unreadable', path, mtimeMs: stat.mtimeMs, identity };
   if (publicToken !== token) return { kind: 'mismatch', path, token: publicToken };
   try {
-    const stat = statSync(path);
-    const identity = hasStableIdentity(stat) ? { ino: stat.ino, dev: stat.dev } : undefined;
     return {
       kind: !identity ? 'unverifiable'
         : Date.now() - stat.mtimeMs > staleAfterMs ? 'stale' : 'fresh',
       path, token: publicToken, mtimeMs: stat.mtimeMs, identity,
     };
-  } catch {
-    return { kind: 'missing', path };
-  }
+  } catch { return { kind: 'unreadable', path, mtimeMs: stat.mtimeMs, identity }; }
 }
 
 type StalePublicLock = PublicLockState & { kind: 'stale'; identity: FileIdentity; token: string; mtimeMs: number };
+type UnreadablePublicLock = PublicLockState & { kind: 'unreadable'; identity: FileIdentity; mtimeMs: number };
 
 function requireStalePublicLock(
   dir: string, taskId: string, token: string, staleAfterMs: number,
@@ -316,8 +327,10 @@ interface AdmissionRepairAudit {
   reason: string;
   disposition: RepairDisposition;
   deathProof: boolean;
+  force: boolean;
+  forcedWithoutDeathProof: boolean;
   ownerSnapshot: unknown;
-  publicLock: { mtimeMs: number; ino?: number; dev?: number };
+  publicLock: { mtimeMs: number; ino?: number; dev?: number; unreadable?: boolean; directory?: boolean } | null;
   quarantineDir: string;
 }
 
@@ -341,9 +354,9 @@ function quarantineAdmissionArtifacts(
   actor: string,
   reason: string,
   ownerSnapshot: unknown,
-  evidence: StalePublicLock,
+  evidence: StalePublicLock | UnreadablePublicLock | null,
+  force: boolean,
 ): AdmissionRepairAudit | undefined {
-  if (!evidence.identity) return undefined;
   const dir = admissionDir(storageDir);
   const quarantineDir = join(
     dir, 'quarantine', `${Date.now()}-${token}-${randomUUID()}`,
@@ -360,17 +373,24 @@ function quarantineAdmissionArtifacts(
     // Move and verify the identity-bearing public lock first. Private ticket
     // and owner files are named by token and cannot identify a successor's
     // public lock on their own.
-    const lockTo = join(quarantineDir, `${taskId}.lock`);
-    renameSync(evidence.path, lockTo);
-    moves.push({ from: evidence.path, to: lockTo });
-    const movedIdentity = identityOf(lockTo);
-    const movedToken = readFileSync(lockTo, 'utf8').trim();
-    if (!movedIdentity || movedIdentity.ino !== evidence.identity.ino
-      || movedIdentity.dev !== evidence.identity.dev || movedToken !== token) {
-      rollbackQuarantinedMoves(moves);
-      return undefined;
+    if (evidence) {
+      if (!evidence.identity) return undefined;
+      const lockTo = join(quarantineDir, `${taskId}.lock`);
+      renameSync(evidence.path, lockTo);
+      if (existsSync(lockTo)) {
+        const movedIdentity = identityOf(lockTo);
+        if (!movedIdentity || movedIdentity.ino !== evidence.identity?.ino
+          || movedIdentity.dev !== evidence.identity?.dev) {
+          rollbackQuarantinedMoves(moves);
+          return undefined;
+        }
+      }
+      moves.push({ from: evidence.path, to: lockTo });
+      if (evidence.kind === 'stale' && readFileSync(lockTo, 'utf8').trim() !== token) {
+        rollbackQuarantinedMoves(moves); return undefined;
+      }
     }
-    for (const name of names.slice(0, -1)) {
+    for (const name of evidence ? names.slice(0, -1) : names.slice(0, 3)) {
       const from = join(dir, name);
       if (!existsSync(from)) continue;
       const to = join(quarantineDir, name);
@@ -381,12 +401,17 @@ function quarantineAdmissionArtifacts(
       time: new Date().toISOString(),
       taskId, token, actor, reason, disposition,
       deathProof: disposition === 'dead',
+      force,
+      forcedWithoutDeathProof: force && disposition !== 'dead',
       ownerSnapshot,
-      publicLock: {
+      publicLock: evidence ? {
         mtimeMs: evidence.mtimeMs ?? 0,
-        ino: evidence.identity.ino,
-        dev: evidence.identity.dev,
-      },
+        ino: evidence.identity?.ino,
+        dev: evidence.identity?.dev,
+        ...(evidence.kind === 'unreadable' ? {
+          unreadable: true, directory: evidence.directory,
+        } : {}),
+      } : null,
       quarantineDir,
     };
     appendFileSync(
@@ -419,15 +444,19 @@ export interface AdmissionRepairResult {
   disposition?: RepairDisposition;
   deathProof?: boolean;
   auditPath?: string;
+  /** Admission artifacts that remain when a repair cannot safely finish. */
+  remaining?: string[];
 }
 
 /**
  * Explicit, audited recovery for unusable admission-ticket artifacts.
  *
  * Broken tickets may be removed without force only when their matching public
- * lock is stale. A ticket whose owner probe is unavailable must additionally
- * be forced by a human, and the audit entry records that no death proof was
- * obtained. Unknown records remain fail-closed during normal acquisition.
+ * lock is stale. A missing public lock leaves the ticket as the sole residual
+ * artifact; it may be removed when its owner is proven dead, or explicitly
+ * forced by a human. A ticket whose owner probe is unavailable must also be
+ * forced, and the audit records that no death proof was obtained. Unknown
+ * records remain fail-closed during normal acquisition.
  */
 export function repairAdmission(
   storageDir: string,
@@ -449,7 +478,7 @@ export function repairAdmission(
     token: string;
     disposition: RepairDisposition;
     ownerSnapshot: unknown;
-    staleLock: StalePublicLock;
+    lockEvidence: StalePublicLock | UnreadablePublicLock | null;
   }> = [];
   for (const name of tickets) {
     const token = name.slice(prefix.length);
@@ -457,11 +486,21 @@ export function repairAdmission(
     if (artifact.kind === 'missing') continue;
     const lock = publicLockState(dir, taskId, token, staleAfterMs);
     if (lock.kind === 'unverifiable') {
-      return { repaired: false, taskId, tokens: [], reason: 'unsafe-evidence' };
+      return { repaired: false, taskId, tokens: [], reason: 'unsafe-evidence', remaining: tickets };
     }
-    const staleLock = requireStalePublicLock(dir, taskId, token, staleAfterMs);
-    if (!staleLock) {
-      return { repaired: false, taskId, tokens: [], reason: 'fresh-public-lock' };
+    const staleLock = lock.kind === 'stale' ? lock as StalePublicLock : undefined;
+    // A lock path that exists but cannot be identified must remain fail-closed;
+    // it must never reach the automatic stale-lock quarantine path.
+    const unreadableLock = lock.kind === 'unreadable' && lock.identity && lock.mtimeMs !== undefined
+      ? lock as UnreadablePublicLock : undefined;
+    if (lock.kind === 'unreadable' && !unreadableLock) {
+      return { repaired: false, taskId, tokens: [], reason: 'unsafe-evidence', remaining: tickets };
+    }
+    if (lock.kind === 'fresh') {
+      return { repaired: false, taskId, tokens: [], reason: 'fresh-public-lock', remaining: tickets };
+    }
+    if (lock.kind === 'mismatch') {
+      return { repaired: false, taskId, tokens: [], reason: 'unsafe-evidence', remaining: tickets };
     }
     let disposition: RepairDisposition;
     let ownerSnapshot: unknown;
@@ -474,14 +513,17 @@ export function repairAdmission(
       if (status === 'dead') disposition = 'dead';
       else if (status === 'unknown' && opts.force === true) disposition = 'unknown-forced';
       else if (status === 'unknown') return {
-        repaired: false, taskId, tokens: [], reason: 'confirmation-required',
+        repaired: false, taskId, tokens: [], reason: 'confirmation-required', remaining: tickets,
       };
       else return {
         repaired: false, taskId, tokens: [],
-        reason: 'unsafe-evidence',
+        reason: 'unsafe-evidence', remaining: tickets,
       };
     }
-    repairs.push({ token, disposition, ownerSnapshot, staleLock });
+    if ((unreadableLock || (!staleLock && artifact.kind === 'broken')) && opts.force !== true) {
+      return { repaired: false, taskId, tokens: [], reason: 'confirmation-required', remaining: tickets };
+    }
+    repairs.push({ token, disposition, ownerSnapshot, lockEvidence: staleLock ?? unreadableLock ?? null });
   }
   if (repairs.length === 0) return { repaired: false, taskId, tokens: [], reason: 'not-found' };
 
@@ -490,9 +532,20 @@ export function repairAdmission(
   for (const repair of repairs) {
     const audit = quarantineAdmissionArtifacts(
       storageDir, taskId, repair.token, repair.disposition, actor, reason,
-      repair.ownerSnapshot, repair.staleLock,
+      repair.ownerSnapshot, repair.lockEvidence, opts.force === true,
     );
-    if (!audit) return { repaired: false, taskId, tokens: repairedTokens, reason: 'unsafe-evidence' };
+    if (!audit) {
+      let remaining: string[];
+      try {
+        remaining = readdirSync(dir).filter(name => name.startsWith(`${taskId}.`)).flatMap(name => {
+          try { statSync(join(dir, name)); return [name]; }
+          catch { return []; }
+        }).sort();
+      } catch {
+        remaining = tickets.filter(name => !repairedTokens.includes(name.slice(prefix.length)));
+      }
+      return { repaired: false, taskId, tokens: repairedTokens, reason: 'unsafe-evidence', remaining };
+    }
     repairedTokens.push(repair.token);
     lastDisposition = repair.disposition;
   }
@@ -555,7 +608,7 @@ function acquireLifetimeTicket(
           dirname(dir), taskId, otherToken,
           artifact.disposition, 'automatic-recovery',
           'Malformed ticket quarantined after matching public lock became stale.',
-          artifact.ownerSnapshot, staleLock,
+          artifact.ownerSnapshot, staleLock, false,
         )) return { tickets, reason: 'error' };
         continue;
       }

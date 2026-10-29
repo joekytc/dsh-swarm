@@ -11,7 +11,7 @@ import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journa
 import type { KanbanService } from '../domain/kanban-service.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
-import { collectPlanningSourceRefs, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, routePrdPlatform, slicePrdMarkdown, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { collectPlanningSourceRefs, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, routePrdPlatform, slicePrdMarkdown, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { validatePrefetchManifest, normalizePrefetchManifest, collectManifestPaths, type PrefetchEvidence, type PrefetchFinding, type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_SOURCE_DOCS_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
@@ -430,6 +430,16 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                 properties: {
                   q: { type: 'string', required: true, description: 'Key is exactly "q", not "question"' },
                   a: { type: 'string', required: true, description: 'Key is exactly "a", not "answer"' },
+                  requirementConfirmation: {
+                    type: 'object', additionalProperties: false,
+                    description: 'Authoritative typed requirement identity. q/a may elaborate it but never replace or contradict it.',
+                    properties: {
+                      version: { type: 'number', required: true, enum: [REQUIREMENT_CONFIRMATION_CONTRACT.version.const] },
+                      type: { type: 'string', required: true, enum: [REQUIREMENT_CONFIRMATION_CONTRACT.type.const] },
+                      decision: { type: 'string', required: true, enum: [...REQUIREMENT_CONFIRMATION_CONTRACT.decision.enum] },
+                      requirementName: { type: 'string', required: true, description: 'Non-empty exact requirement name; normalized NFKC/whitespace/case comparisons use the same domain validator.' },
+                    },
+                  },
                   evidence: {
                     type: 'array',
                     description: 'Optional source anchors backing this decision. Every path MUST already exist in checklist.manifest (files[].path or findings[].evidence[].path) — fabricated paths are rejected.',

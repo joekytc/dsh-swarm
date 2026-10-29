@@ -421,6 +421,9 @@ function legacyDeliverySection(state: BoardState, task: Task): string {
   const lines = [
     '## Delivery contract',
     `- complete metadata fields: ${facts.receiverKeys.join(', ') || 'summary'}`,
+    ...(facts.downstreamKeys.length > 0
+      ? [`- complete metadata downstream fields: ${facts.downstreamKeys.join(', ')}`]
+      : []),
     ...facts.guidance,
   ];
   if (facts.mount) lines.push(describeDeliveryMount(facts.mount));
@@ -431,7 +434,8 @@ function legacyDeliverySection(state: BoardState, task: Task): string {
 }
 
 function completeKeys(state: BoardState, task: Task): string {
-  return legacyReceiverFacts(state, task).receiverKeys.join(',') || 'summary';
+  const facts = legacyReceiverFacts(state, task);
+  return [...new Set([...facts.receiverKeys, ...facts.downstreamKeys])].join(',') || 'summary';
 }
 
 function executionContractMode(state: BoardState, task: Task): ExecutionContractMode {

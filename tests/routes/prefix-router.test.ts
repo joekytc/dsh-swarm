@@ -39,7 +39,7 @@ const TDD_PLAN = { version: 1 as const, mode: 'tdd' as const, docsOnly: true };
 const planChecklist = (): PlanningChecklist => ({
   spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
   manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-  clarifications: [], doubts: [],
+  clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
   tddPlan: TDD_PLAN,
   capabilities: capabilitySnapshot(),
@@ -79,7 +79,7 @@ describe('prefix router', () => {
     const checklist: PlanningChecklist = {
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-      clarifications: [], doubts: [],
+      clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),
@@ -399,6 +399,44 @@ describe('prefix router', () => {
     expect(acceptanceAsk).toHaveBeenCalledOnce();
     expect(restartedAcceptanceService.snapshotSync().events.filter(event => event.kind === 'chain/created')).toHaveLength(1);
 
+    const beforeIdentityReadback = restartedAcceptanceService.snapshotSync();
+    const readbackCard = beforeIdentityReadback.specCards.get(admitted.specCardId!)!;
+    const readbackIdentity = readbackCard.attachments.find(item => item.name === 'checklist-identity')!;
+    beforeIdentityReadback.specCards.set(readbackCard.id, {
+      ...readbackCard,
+      attachments: [readbackIdentity, { ...readbackIdentity, ref: identityAttachment!.ref + ' ' }],
+    });
+    const duplicateIdentityService = new Proxy(restartedAcceptanceService, {
+      get(target, property, receiver) {
+        if (property === 'snapshotSync') return () => beforeIdentityReadback;
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    await expect(handleOpenspecRoute(
+      '/openspec: 确认', duplicateIdentityService, cfg, acceptanceInput, 'session_main', acceptanceDeps,
+    )).rejects.toThrow(/checklist-identity attachment must occur exactly one time/);
+
+    const invalidIdentityDir = mkdtempSync(join(tmpdir(), 'pr-v2-invalid-identity-'));
+    const invalidIdentityService = new KanbanService(
+      new FileEventStore(invalidIdentityDir), undefined,
+      new PlanningScanJournal(join(invalidIdentityDir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const invalidIdentityResult = await handleOpenspecRoute(
+      '/openspec: 确认', invalidIdentityService, cfg, {
+        ...acceptanceInput,
+        checklist: {
+          ...checklist,
+          clarifications: [{
+            ...checklist.clarifications[0]!,
+            requirementConfirmation: { version: 77 },
+          } as never],
+        },
+      } as never, 'session_main', acceptanceDeps,
+    );
+    expect(invalidIdentityResult).toMatchObject({ approved: false, reason: 'checklist-invalid' });
+    expect(invalidIdentityService.snapshotSync().events).toHaveLength(0);
+
     const openService = new KanbanService(
       new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-v2-open-'))),
       undefined, undefined, undefined, () => 'open',
@@ -467,7 +505,7 @@ describe('prefix router', () => {
     const mkChecklist = (targetBranch?: string): PlanningChecklist => ({
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-      clarifications: [], doubts: [],
+      clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),
@@ -567,7 +605,7 @@ describe('prefix router', () => {
     const checklist: PlanningChecklist = {
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-      clarifications: [], doubts: [],
+      clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),
@@ -647,7 +685,7 @@ describe('/openspec: 同步等首卡（防线D）', () => {
     return {
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-      clarifications: [], doubts: [],
+      clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),

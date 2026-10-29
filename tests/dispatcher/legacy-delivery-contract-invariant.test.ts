@@ -42,7 +42,11 @@ function checklist(): PlanningChecklist {
   return {
     spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
     manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-    clarifications: [], doubts: [],
+    // clarifications 必须非空（既有清单规则：planning-checklist.ts 的
+    // "checklist.clarifications must be a non-empty array"）。建卡入口现在统一执行
+    // validatePlanningChecklist，空澄清项会在建链前被拒 —— 这里给一条合法的澄清记录。
+    clarifications: [{ q: '本轮澄清：需求范围', a: '确认仅实现构建更新检测与提示，不改动其它模块。' }],
+    doubts: [],
     sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: 'requirement' }], prdCollection: [],
     tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
     capabilities,
@@ -168,13 +172,23 @@ describe('legacy delivery contract prompt and receiver invariants', () => {
         .map(match => match[1]!.split(',').map(key => key.trim()));
       const receiverKeys = promptCompletionKeys(prompt)[0]!;
       expect(receiverKeys).toEqual(['changed_files', 'commit_hash|push', 'tdd', 'worktree_dir']);
-      const completionSets = [receiverKeys, ...resumeRequirements];
-      expect(completionSets).toHaveLength(3);
-      for (const keys of completionSets) {
-        expect(keys).toEqual(['changed_files', 'commit_hash|push', 'tdd', 'worktree_dir']);
+      // 三层语义必须分开（独立复审 2026-10-29 判定的第二套权威）：
+      //   complete metadata fields    = 接收端机械强制（缺则拒收）
+      //   complete metadata downstream fields = 下游消费但不强制
+      //   complete metadata:          = 完成这次交付实际要交的（两者之和）
+      // 「完成要交的」必须含下游项，否则模型不交 branch，DT 与合入核验就缺事实。
+      const downstreamKeys = [...prompt.matchAll(/^- complete metadata downstream fields: ([^\n]+)$/gm)]
+        .map(match => match[1]!.split(',').map(key => key.trim()))[0]!;
+      expect(downstreamKeys).toEqual(['branch', 'verification', 'pre_existing_failures']);
+      expect(receiverKeys).not.toContain('branch');
+      // 两条完成建议行（Next step 与 checklist 完成要求）都必须给出
+      // 「接收端必交 + 下游建议」的全集，模型据此知道要交什么。
+      expect(resumeRequirements).toHaveLength(2);
+      for (const keys of resumeRequirements) {
+        expect(keys).toEqual([...receiverKeys, ...downstreamKeys]);
       }
-      expect(prompt).toContain('下游建议填写 metadata.branch');
-      expect(prompt).toContain('缺失不会拒绝 legacy complete');
+      expect(prompt).toContain('legacy 下游消费但不强制');
+      expect(prompt).toContain('legacy complete 不因缺失而拒绝');
       expect(prompt).toMatch(/legacy 下游消费但不强制[^\n]*metadata\.branch/);
       expect(prompt).toMatch(/legacy 下游消费但不强制[^\n]*verification/);
       expect(prompt).toMatch(/legacy 下游消费但不强制[^\n]*pre_existing_failures/);

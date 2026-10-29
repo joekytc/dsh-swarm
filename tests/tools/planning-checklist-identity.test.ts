@@ -15,12 +15,14 @@ import {
   extractChecklistJson,
   formatChecklistBody,
   parseChecklistIdentityAttachment,
+  validatePlanningChecklist,
   type PlanningChecklist,
   type RequirementConfirmationDecision,
 } from '../../src/domain/planning-checklist.js';
 import { handleOpenspecRoute, OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import { planningBySession, registerMainSessionTools } from '../../src/tools/main-session-tools.js';
 import { buildPlanningTools } from '../../src/tools/planning-tools.js';
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 
 const CAPABILITIES = {
   openspec: { layout: true, validator: 'local' as const, state: 'available' as const },
@@ -99,6 +101,17 @@ function identityOf(card: ReturnType<KanbanService['snapshotSync']>['specCards']
   return parsed.ok ? parsed.value : null;
 }
 
+function invalidRequirementConfirmationChecklist(localPath: string): PlanningChecklist {
+  const value = checklist(localPath, { requirementName: '优化登录', targetBranch: 'release/invalid' });
+  return {
+    ...value,
+    clarifications: [{
+      ...value.clarifications[0]!,
+      requirementConfirmation: { version: 77 },
+    } as never],
+  };
+}
+
 const savedFirstCard = { ...OPENSPEC_FIRST_CARD };
 const previousDshHome = process.env.DSH_HOME;
 const isolatedDshHome = mkdtempSync(join(tmpdir(), 'planning-identity-dsh-home-'));
@@ -114,6 +127,154 @@ afterEach(() => {
 });
 
 describe('/openspec checklist identity recovery and spec-card persistence', () => {
+  it('rejects an invalid checklist during KB machine recovery without creating persisted work', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planning-identity-invalid-kb-'));
+    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
+    try {
+      const invalid = invalidRequirementConfirmationChecklist(workspace);
+      const slug = buildRepoSlug(workspace);
+      const path = `projects/${slug}/checklists/invalid.md`;
+      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
+      const { registry } = mainCtx(service, new Map([[path, invalid]]), [path]);
+      const route = registry.find(item => item.name === 'kanban_route')!;
+
+      const result = await route.execute(
+        { message: '/openspec: 优化登录 确认' },
+        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+      ) as { approved?: boolean; reason?: string };
+
+      expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
+      const persisted = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync();
+      expect(persisted.chains.size).toBe(0);
+      expect(persisted.specCards.size).toBe(0);
+      expect(persisted.events).toHaveLength(0);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an invalid checklist from memory without creating persisted work', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planning-identity-invalid-memory-'));
+    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
+    try {
+      const invalid = invalidRequirementConfirmationChecklist(workspace);
+      const ref = `projects/${buildRepoSlug(workspace)}/checklists/invalid.md`;
+      planningBySession.set('session_main', {
+        workspaceDir: workspace, sessionId: 'session_main', checklist: invalid,
+        checklistRef: ref, checklistSource: 'kb', requirementName: '优化登录',
+      });
+      OPENSPEC_FIRST_CARD.timeoutMs = 1;
+      OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
+      const { registry } = mainCtx(service, new Map(), []);
+      const route = registry.find(item => item.name === 'kanban_route')!;
+
+      const result = await route.execute(
+        { message: '/openspec: 确认' },
+        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+      ) as { approved?: boolean; reason?: string };
+
+      expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
+      const persisted = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync();
+      expect(persisted.chains.size).toBe(0);
+      expect(persisted.specCards.size).toBe(0);
+      expect(persisted.events).toHaveLength(0);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects an invalid checklist passed directly to handleOpenspecRoute without persisted work', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planning-identity-invalid-direct-'));
+    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
+    try {
+      const invalid = invalidRequirementConfirmationChecklist(workspace);
+      const ref = `projects/${buildRepoSlug(workspace)}/checklists/invalid.md`;
+      OPENSPEC_FIRST_CARD.timeoutMs = 1;
+      OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
+
+      const result = await handleOpenspecRoute('/openspec: 确认', service, DEFAULT_PREFIX_ROUTES, {
+        workspaceDir: workspace, checklist: invalid, checklistRef: ref,
+      }, 'session_main');
+
+      expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
+      expect(result.guidance).toContain('requirementConfirmation');
+      const persisted = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync();
+      expect(persisted.chains.size).toBe(0);
+      expect(persisted.specCards.size).toBe(0);
+      expect(persisted.events).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { label: 'wrong version', typed: { version: 77 }, path: 'version' },
+    { label: 'extra field', typed: { unexpected: 'accepted' }, path: null },
+  ])('rejects $label in both the tool schema and domain validator', ({ typed, path }) => {
+    const tool = buildPlanningTools({
+      service: new KanbanService(new FileEventStore(join(tmpdir(), 'planning-schema-extra-'))),
+      wiki: { write: vi.fn(), read: vi.fn() } as never,
+      getCaller: () => ({ actor: 'human' }),
+      tempDir: () => join(tmpdir(), 'planning-schema-extra-temp'),
+      prefixRoutes: DEFAULT_PREFIX_ROUTES,
+    } as never).find(item => item.name === 'planning_checklist_save')! as unknown as {
+      parameters: Parameters<typeof validateJsonSchemaValue>[0];
+    };
+    const base = checklist('/tmp/repo', { requirementName: '优化登录' });
+    const invalid = {
+      ...base,
+      clarifications: [{
+        ...base.clarifications[0]!,
+        requirementConfirmation: path === 'version'
+          ? typed
+          : { ...base.clarifications[0]!.requirementConfirmation!, ...typed },
+      }],
+    };
+    const schemaErrors = validateJsonSchemaValue(tool.parameters, { checklist: invalid }, '').join('; ');
+    const domainErrors = validatePlanningChecklist(invalid).join('; ');
+    expect(schemaErrors).toContain('requirementConfirmation');
+    expect(domainErrors).toContain('requirementConfirmation');
+    if (path !== null) expect(schemaErrors).toContain(path);
+  });
+
+  it('rejects duplicate and malformed persisted identity attachments on FileEventStore readback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planning-identity-readback-'));
+    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
+    OPENSPEC_FIRST_CARD.timeoutMs = 1;
+    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    try {
+      const value = checklist(workspace, { requirementName: '优化登录', targetBranch: 'release/readback' });
+      const ref = `projects/${buildRepoSlug(workspace)}/checklists/readback.md`;
+      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
+      const chain = await service.createChain({ title: 'readback', ownerSessionId: 'session_main' }, 'human');
+      const card = await service.createSpecCard(chain.id, value.spec, 'human', value.targetBranch, value.tddPlan);
+      const identity = checklistIdentityOf(ref, value)!;
+      const attachment = { name: 'checklist-identity', kind: 'other' as const, ref: JSON.stringify(identity) };
+      await service.addSpecCardAttachment(card.id, attachment, 'v');
+      await service.addSpecCardAttachment(card.id, attachment, 'v');
+      await service.approveSpecCard(card.id, 'human');
+
+      const replayed = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync().specCards.get(card.id)!;
+      expect(parseChecklistIdentityAttachment(replayed.attachments))
+        .toMatchObject({ ok: false, errors: expect.arrayContaining([expect.stringContaining('exactly one')]) });
+
+      const malformedDir = join(root, 'malformed-kanban');
+      const malformedService = new KanbanService(new FileEventStore(malformedDir));
+      const malformedChain = await malformedService.createChain({ title: 'malformed', ownerSessionId: 'session_main' }, 'human');
+      const malformedCard = await malformedService.createSpecCard(malformedChain.id, value.spec, 'human', value.targetBranch, value.tddPlan);
+      await malformedService.addSpecCardAttachment(malformedCard.id, { ...attachment, ref: '{broken' }, 'v');
+      const replayedMalformed = new KanbanService(new FileEventStore(malformedDir)).snapshotSync().specCards.get(malformedCard.id)!;
+      expect(parseChecklistIdentityAttachment(replayedMalformed.attachments))
+        .toMatchObject({ ok: false, errors: expect.arrayContaining([expect.stringContaining('valid JSON')]) });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('selects the repository and requirement identity match instead of the first parseable checklist', async () => {
     const root = mkdtempSync(join(tmpdir(), 'planning-identity-select-'));
     const dataDir = join(root, 'kanban');

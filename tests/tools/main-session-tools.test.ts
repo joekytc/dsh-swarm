@@ -534,7 +534,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
     requirementName: '优化登录',
     spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
     manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-    clarifications: [], doubts: [],
+    clarifications: [{ q: 'Execution scope?', a: 'Preserve the captured workspace and frozen capability snapshot.' }], doubts: [],
     sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
     tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
     capabilities: CAPABILITIES,
@@ -688,6 +688,7 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
       planningBySession.set('session_main', {
         workspaceDir, sessionId: 'session_main',
         checklist: checklist({
+          clarifications: [{ q: 'Frozen capabilities?', a: 'Use the saved capability snapshot without probing again.' }],
           capabilities: CAPABILITIES,
           manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
         }) as never, checklistRef: 'projects/ws/checklists/session_main.md',
@@ -709,7 +710,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
       requirementName: '优化登录',
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath, dirtyFiles: [] }, files: [] },
-      clarifications: [], doubts: [],
+      clarifications: [{ q: 'Execution scope?', a: 'Preserve the captured workspace and frozen capability snapshot.' }], doubts: [],
       sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
       capabilities: CAPABILITIES,

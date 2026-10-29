@@ -117,7 +117,7 @@ describe('full chain e2e (R20 semantics)', () => {
       const checklist: PlanningChecklist = {
         spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
         manifest: { repo: { localPath: repo, dirtyFiles: [] }, files: [] },
-        clarifications: [], doubts: [],
+        clarifications: [{ q: 'Execution scope?', a: 'Only update tasks.md checkboxes and reconcile the W3 report.' }], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
         // e2e 只勾选 tasks.md（纯文档/配置）：docsOnly 计划 + tdd.skipped{reason:'docs-only'}
         tddPlan: { version: 1, mode: 'tdd', docsOnly: true },

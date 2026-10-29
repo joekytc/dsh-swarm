@@ -5,7 +5,7 @@ import { resolveTddBaseline } from '../services/kanban-provider.js';
 import { preflightTddPlan, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { canonicalDigest, type ContractArtifactStore } from '../domain/execution-contract.js';
-import { checklistIdentityOf, collectPlanningSourceRefs, validateChecklistBranchAssembly, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { checklistIdentityOf, collectPlanningSourceRefs, parseChecklistIdentityAttachment, validateChecklistBranchAssembly, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { verifyPlanningPolicyApproval } from '../services/tdd-plan-confirmation.js';
 import { requestV2ChainAcceptance, type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
 import type { PrefixRoutes } from '../config.js';
@@ -91,6 +91,22 @@ const checklistIdentityAttachment = (planning: OpenspecPlanningInput) => {
   if (!identity) throw new Error('checklist identity requires a repository slug');
   return { identity, attachment: { name: 'checklist-identity', kind: 'other' as const, ref: JSON.stringify(identity) } };
 };
+
+/** Generic validation is the final checklist gate after branch-specific business checks. */
+function rejectInvalidChecklist(planning: OpenspecPlanningInput, rest: string): PrefixRouteResult | null {
+  const checklistErrors = validatePlanningChecklist(planning.checklist);
+  if (checklistErrors.length > 0) {
+    return {
+      kind: 'openspec', approved: false, reason: 'checklist-invalid', rest,
+      guidance: [
+        '## 建链被拦截：需求澄清清单非法（checklist-invalid）',
+        ...checklistErrors.map(error => '- ' + error),
+        '未创建链、规格卡或任务。请从 /plan: 重新保存合法清单后再发送 /openspec: 确认。',
+      ].join('\n'),
+    };
+  }
+  return null;
+}
 
 function rejectChecklistBranchAssembly(planning: OpenspecPlanningInput, assembled: string | null, rest: string): PrefixRouteResult | null {
   const errors = validateChecklistBranchAssembly(planning.checklist, assembled);
@@ -258,13 +274,15 @@ export async function handleOpenspecRoute(
         guidance: '建链被拦截：执行策略批准回执不是 planning 上下文；未创建链或规格卡。',
       };
     }
-    const identityRecord = checklistIdentityAttachment(planning);
-    const checklistIdentity = { ref: planning.checklistRef, digest: identityRecord.identity.digest };
     const assembledTargetBranch = deps.assembleTargetBranch
       ? deps.assembleTargetBranch(planning.checklist)
       : planning.checklist.targetBranch ?? null;
     const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
     if (assemblyFailure) return assemblyFailure;
+    const checklistFailure = rejectInvalidChecklist(planning, parsed.rest);
+    if (checklistFailure) return checklistFailure;
+    const identityRecord = checklistIdentityAttachment(planning);
+    const checklistIdentity = { ref: planning.checklistRef, digest: identityRecord.identity.digest };
     const acceptanceRequest: V2AcceptanceRequestBinding = {
       sessionId: ownerSessionId,
       repoDir: verified.receipt.context.repoDir,
@@ -337,6 +355,13 @@ export async function handleOpenspecRoute(
       expectedAcceptanceRequestId: acceptance?.requestId ?? null,
     });
     const existingAcceptedChain = acceptance ? service.findV2AcceptanceChain(acceptance) : null;
+    if (acceptance && existingAcceptedChain?.specCardId) {
+      const persistedCard = service.snapshotSync().specCards.get(existingAcceptedChain.specCardId);
+      if (persistedCard) {
+        const identity = parseChecklistIdentityAttachment(persistedCard.attachments);
+        if (!identity.ok) throw new Error(identity.errors.join('; '));
+      }
+    }
     const admission = existingAcceptedChain
       ? { ok: true as const, mode: 'acceptance' as const }
       : decideV2Admission(v2Admission, now);
@@ -365,6 +390,10 @@ export async function handleOpenspecRoute(
     const priorState = service.snapshotSync();
     const priorChain = priorState.chains.get(chain.id) ?? chain;
     const priorCard = priorChain.specCardId ? priorState.specCards.get(priorChain.specCardId) : undefined;
+    if (acceptance && priorCard) {
+      const identity = parseChecklistIdentityAttachment(priorCard.attachments);
+      if (!identity.ok) throw new Error(identity.errors.join('; '));
+    }
     if (acceptance && priorCard?.status === 'approved') {
       const task = priorChain.rootTaskId ? priorState.tasks.get(priorChain.rootTaskId) : undefined;
       return {
@@ -429,6 +458,9 @@ export async function handleOpenspecRoute(
     : planning.checklist.targetBranch ?? null;
   const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
   if (assemblyFailure) return { ...assemblyFailure, capability };
+  // Direct calls and both memory/KB recovery routes share this pre-write gate.
+  const checklistFailure = rejectInvalidChecklist(planning, parsed.rest);
+  if (checklistFailure) return { ...checklistFailure, capability };
   const identityRecord = checklistIdentityAttachment(planning);
   const chain = await service.createChain({
     title: buildChainTitle(planning.checklist.requirementName ?? planning.requirementName ?? null, parsed.rest, planning.checklist.spec.problem),
