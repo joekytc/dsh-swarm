@@ -18,7 +18,7 @@ import { buildKanbanTools } from './kanban-tools.js';
 import { buildSpecCardTools } from './spec-card-tools.js';
 import { buildPlanningTools, planningSessionPrincipal, type PlanningToolDeps } from './planning-tools.js';
 import { createPrefetchCacheState, type PrefetchCacheState } from './prefetch-cache.js';
-import { handlePlanRoute, handleOpenspecRoute, handleLearningRoute, type OpenspecPlanningInput } from '../routes/prefix-router.js';
+import { handlePlanRoute, handleOpenspecRoute, handleLearningRoute, parsePrefix, type OpenspecPlanningInput } from '../routes/prefix-router.js';
 import { sendChainReport, createSender, parseSendRequest, resolveReportChainId, DSH_IM_MISSING_PREFIX, DSH_IM_MISSING_GUIDANCE, type ReportVariant } from '../services/im-delivery.js';
 import { recallMemoryIndex, searchChecklists } from '../wiki/memory-recall.js';
 import { buildPlanningGuidance } from '../routes/planning-driver.js';
@@ -27,7 +27,7 @@ import { attachSessionToWorkspace, resolveOrCreateWorkspace } from '../dispatche
 import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { sessionPresetOf } from '../dispatcher/session-preset.js';
 import { PREFETCH_MANIFEST_SCHEMA } from '../domain/prefetch-manifest.js';
-import { extractChecklistJson, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { checklistIdentityOf, checklistMatchesRequest, extractChecklistJson, type ChecklistIdentity, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { canonicalDigest, type ApprovalReceipt, type ContractArtifactStore } from '../domain/execution-contract.js';
 import type { V2ReadinessBinding, V2ReadinessRequest } from '../domain/execution-contract-version.js';
@@ -128,6 +128,38 @@ const RECOVERY_NONE_GUIDANCE = (routes: PrefixRoutes) => `
 3. 保存成功后提示用户重新发送 ${routes.openspec} 确认。
 禁止：在清单落库前建链建卡；编造"先重试 / 查服务进程是否重启"之类与清单无关的诊断。
 `;
+const RECOVERY_AMBIGUOUS_GUIDANCE = (routes: PrefixRoutes, candidates: string[]) => `
+需求澄清清单无法按需求身份唯一确定。
+仓库与当前请求仍需在下列候选中选择：
+${candidates.map(candidate => '- ' + candidate).join('\n')}
+请用户明确选择清单 ref 后重新执行 ${routes.openspec}；禁止取第一个可解析清单或猜测分支。
+`;
+
+const RECOVERY_CONFIRMATION_CONFLICT_GUIDANCE = (routes: PrefixRoutes, candidates: string[]) => `
+需求澄清清单的专属用户确认记录相互冲突。
+冲突候选：
+${candidates.map(candidate => '- ' + candidate).join('\n')}
+系统未创建链、规格卡或任务。请用户澄清需求身份并修正清单确认记录后重新执行 ${routes.openspec}。
+`;
+
+const REQUIREMENT_CONFIRMATION_RULE = `
+## 需求身份确认记录
+每份需求澄清清单必须在 clarifications[] 中保留至少一条专属身份记录。记录仍须包含完整 q/a，并增加：
+{"requirementConfirmation":{"version":1,"type":"requirement-confirmation","decision":"confirmed","requirementName":"<与清单 requirementName 完全相同的需求名>"}}
+requirementName 只做 NFKC、首尾空白和内部连续空白规范化后的大小写精确比较；禁止子串、问题文本或来源备注代替该字段。null requirementName 清单也必须写入该记录，且同一请求只能有一个 confirmed 决策；confirmed 与 rejected 同时出现视为冲突并 fail-closed。
+`;
+
+const ambiguousRecovery = (routes: PrefixRoutes, candidates: string[]): JsonValue => ({
+  kind: 'openspec', approved: false, reason: 'checklist-ambiguous',
+  recovery: 'kb', checklistCandidates: candidates,
+  guidance: RECOVERY_AMBIGUOUS_GUIDANCE(routes, candidates),
+} as unknown as JsonValue);
+
+const confirmationConflictRecovery = (routes: PrefixRoutes, candidates: string[]): JsonValue => ({
+  kind: 'openspec', approved: false, reason: 'checklist-confirmation-conflict',
+  recovery: 'kb', checklistCandidates: candidates,
+  guidance: RECOVERY_CONFIRMATION_CONFLICT_GUIDANCE(routes, candidates),
+} as unknown as JsonValue);
 
 /** Legacy consumer shape, retained only for hosts exposing start(name, request). */
 interface SubagentRunLike {
@@ -634,7 +666,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话');
         planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix', prefetchCache: createPrefetchCacheState() });
         const defaultBranch = workspaceDir ? detectDefaultBranch(workspaceDir) : null;
-        let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch, contractPolicyApproval: contractPolicyApprovalAvailable }) + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
+        let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch, contractPolicyApproval: contractPolicyApprovalAvailable }) + REQUIREMENT_CONFIRMATION_RULE + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
         if ((configProvider.getEffective().memory?.enabled ?? true) && workspaceDir) {
           const idx = await recallMemoryIndex(wiki, {
             requirementName: plan.rest || null,
@@ -755,23 +787,69 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           planningBySession.set('session_main', { ...cur, workspaceDir });
         }
       }
+      const stored = planningBySession.get('session_main');
+      const routeRest = parsePrefix(routeMessage, configProvider.getEffective().prefixRoutes).rest;
+      const requirementHint = routeRest
+        .replace(/\s*(确认|开干|开跑|开始|go)\s*$/i, '')
+        .trim()
+        || stored?.requirementName
+        || stored?.checklist?.requirementName
+        || '';
       let candidates: string[] = [];
       try {
         candidates = await searchChecklists(wiki, kbMode === 'local' ? LOCAL_CHECKLIST_PREFIX : (configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'));
       } catch { /* KB 不可达/搜索失败 → 候选为空，走两条路皆空分支 */ }
-      let machineRestored: { path: string; checklist: PlanningChecklist } | null = null;
+      const parsedCandidates: Array<{ path: string; checklist: PlanningChecklist }> = [];
       for (const cpath of candidates) {
         try {
           const d = await wiki.read(cpath);
           const c = extractChecklistJson(d.rawMd);
-          if (c) { machineRestored = { path: cpath, checklist: c }; break; }
+          if (c) parsedCandidates.push({ path: cpath, checklist: c });
         } catch { /* 单页读取失败 → 试下一候选 */ }
       }
-      if (machineRestored) {
+      const identities = parsedCandidates.map(candidate => ({ ...candidate, identity: checklistIdentityOf(candidate.path, candidate.checklist) }));
+      const captured = stored?.workspaceDir;
+      const currentRepoSlug = captured ? checklistIdentityOf(
+        `${kbMode === 'local' ? LOCAL_CHECKLIST_PREFIX : (configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/')}`, {
+          spec: { problem: '', solution: '', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' },
+          manifest: { repo: { localPath: captured, dirtyFiles: [] }, files: [] },
+          clarifications: [], doubts: [], sources: [], prdCollection: [],
+        },
+      )?.repoSlug ?? null : null;
+      const byRepo = new Map<string, Array<{ path: string; checklist: PlanningChecklist; identity: ChecklistIdentity | null }>>();
+      for (const candidate of identities) {
+        const slug = candidate.identity?.repoSlug;
+        if (!slug) continue;
+        byRepo.set(slug, [...(byRepo.get(slug) ?? []), candidate]);
+      }
+      const repoScoped = currentRepoSlug && byRepo.has(currentRepoSlug)
+        ? byRepo.get(currentRepoSlug)! : [];
+      const phaseOne = currentRepoSlug ? repoScoped : identities;
+      const matchResults = requirementHint.trim()
+        ? phaseOne.map(candidate => ({ ...candidate, result: checklistMatchesRequest(candidate.checklist, requirementHint) }))
+        : phaseOne.map(candidate => ({ ...candidate, result: { kind: 'match' as const } }));
+      const conflicts = matchResults.filter(candidate => candidate.result.kind === 'conflict');
+      if (conflicts.length > 0) {
+        return confirmationConflictRecovery(
+          configProvider.getEffective().prefixRoutes,
+          conflicts.map(candidate => candidate.path),
+        );
+      }
+      const matches = matchResults.filter(candidate => candidate.result.kind === 'match');
+      if (!requirementHint.trim() && matches.length > 1) {
+        const ambiguousCandidates = matches.map(candidate => candidate.path);
+        return ambiguousRecovery(configProvider.getEffective().prefixRoutes, ambiguousCandidates);
+      }
+      if (matches.length === 1) {
+        const machineRestored = matches[0]!;
         const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
         const rpctx: PlanningContext & { checklist: PlanningChecklist; checklistRef: string } = { ...cur, checklist: machineRestored.checklist, checklistRef: machineRestored.path, checklistSource: 'kb', requirementName: machineRestored.checklist.requirementName ?? null };
         planningBySession.set('session_main', rpctx);
         return await openChainFromContext(rpctx);
+      }
+      if (matches.length > 1) {
+        const ambiguousCandidates = matches.map(candidate => candidate.path);
+        return ambiguousRecovery(configProvider.getEffective().prefixRoutes, ambiguousCandidates);
       }
       return {
         kind: 'openspec', approved: false, reason: 'no-checklist',

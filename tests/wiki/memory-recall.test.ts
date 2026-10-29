@@ -109,12 +109,13 @@ describe('memory-recall (KB 只读检索)', () => {
     const wiki = wikiOf(async () => []);
     expect(await recallMemoryIndex(wiki, { requirementName: null, workspaceDir: null, maxEntries: 4 })).toBeNull();
   });
-  it('searchChecklists: 【需求】候选页 top5', async () => {
+  it('searchChecklists: returns every in-scope candidate so identity matching can disambiguate', async () => {
     const wiki = wikiOf(async (q) => q === '【需求】' ? [
       { path: 'projects/checklists/a.md', title: 't', score: 1, mtime: 1 },
       { path: 'evil/x.md', title: 't', score: 1, mtime: 1 },
+      ...Array.from({ length: 5 }, (_, i) => ({ path: `projects/p/checklists/${i}.md`, title: 't', score: 1, mtime: 1 })),
     ] : []);
-    expect(await searchChecklists(wiki, 'projects/')).toEqual(['projects/checklists/a.md']);
+    expect(await searchChecklists(wiki, 'projects/')).toEqual(['projects/checklists/a.md', ...Array.from({ length: 5 }, (_, i) => `projects/p/checklists/${i}.md`)]);
   });
   it('local 模式：learnings 取 wiki/synthesis/learnings/，docs 取其余 wiki/**', async () => {
     const wiki = wikiOf(async () => [

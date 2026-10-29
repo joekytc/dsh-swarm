@@ -5,7 +5,7 @@ import { resolveTddBaseline } from '../services/kanban-provider.js';
 import { preflightTddPlan, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { canonicalDigest, type ContractArtifactStore } from '../domain/execution-contract.js';
-import { collectPlanningSourceRefs, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { checklistIdentityOf, collectPlanningSourceRefs, validateChecklistBranchAssembly, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { verifyPlanningPolicyApproval } from '../services/tdd-plan-confirmation.js';
 import { requestV2ChainAcceptance, type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
 import type { PrefixRoutes } from '../config.js';
@@ -82,7 +82,33 @@ export interface OpenspecRouteDeps {
     mode: V2AdmissionMode;
     resolveReadiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
   };
+  /** Narrow fault injection for the pre-write branch assembly check. Production omits it. */
+  assembleTargetBranch?: (checklist: PlanningChecklist) => string | null;
 }
+
+const checklistIdentityAttachment = (planning: OpenspecPlanningInput) => {
+  const identity = checklistIdentityOf(planning.checklistRef, planning.checklist);
+  if (!identity) throw new Error('checklist identity requires a repository slug');
+  return { identity, attachment: { name: 'checklist-identity', kind: 'other' as const, ref: JSON.stringify(identity) } };
+};
+
+function rejectChecklistBranchAssembly(planning: OpenspecPlanningInput, assembled: string | null, rest: string): PrefixRouteResult | null {
+  const errors = validateChecklistBranchAssembly(planning.checklist, assembled);
+  if (errors.length === 0) return null;
+  const identity = checklistIdentityOf(planning.checklistRef, planning.checklist);
+  const digest = identity?.digest ?? canonicalDigest(planning.checklist);
+  return {
+    kind: 'openspec', approved: false, reason: 'checklist-assembly-invalid', rest,
+    guidance: [
+      '## 建链被拦截：清单分支装配丢失或不一致（checklist-assembly-invalid）',
+      ...errors.map(error => '- ' + error),
+      `清单 ref: ${planning.checklistRef}`,
+      `清单 digest: ${digest}`,
+      '未创建链、规格卡或任务。请修复清单装配后重新发送建链命令；禁止以 null 或另一分支继续。',
+    ].join('\n'),
+  };
+}
+
 
 /** 新链计划闸：缺项/非法 → 拒绝建链（文案指回需求澄清清单）；existingRunner 基线不可解析 → 拒绝建卡。 */
 async function resolveTddPlan(
@@ -232,7 +258,13 @@ export async function handleOpenspecRoute(
         guidance: '建链被拦截：执行策略批准回执不是 planning 上下文；未创建链或规格卡。',
       };
     }
-    const checklistIdentity = { ref: planning.checklistRef, digest: canonicalDigest(planning.checklist) };
+    const identityRecord = checklistIdentityAttachment(planning);
+    const checklistIdentity = { ref: planning.checklistRef, digest: identityRecord.identity.digest };
+    const assembledTargetBranch = deps.assembleTargetBranch
+      ? deps.assembleTargetBranch(planning.checklist)
+      : planning.checklist.targetBranch ?? null;
+    const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
+    if (assemblyFailure) return assemblyFailure;
     const acceptanceRequest: V2AcceptanceRequestBinding = {
       sessionId: ownerSessionId,
       repoDir: verified.receipt.context.repoDir,
@@ -342,12 +374,13 @@ export async function handleOpenspecRoute(
       };
     }
     const card = await service.createSpecCard(
-      chain.id, planning.checklist.spec, 'human', planning.checklist.targetBranch ?? null,
+      chain.id, planning.checklist.spec, 'human', assembledTargetBranch,
       planning.checklist.tddPlan, null, acceptance?.requestId,
       planning.checklist.greenfield === true,
     );
     await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(仓库事实)', kind: 'file-prefetch', ref: planning.checklist.manifest.repo.localPath }, 'v', acceptance?.requestId);
     await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: planning.checklistRef }, 'v', acceptance?.requestId);
+    await service.addSpecCardAttachment(card.id, identityRecord.attachment, 'v', acceptance?.requestId);
     await service.approveSpecCard(card.id, 'human', acceptance?.requestId);
     const firstCard = await waitFirstCard(service, chain.id);
     return {
@@ -391,6 +424,12 @@ export async function handleOpenspecRoute(
   if (!tdd.ok) {
     return { kind: 'openspec', approved: false, reason: tdd.reason, rest: parsed.rest, guidance: tdd.guidance, capability };
   }
+  const assembledTargetBranch = deps.assembleTargetBranch
+    ? deps.assembleTargetBranch(planning.checklist)
+    : planning.checklist.targetBranch ?? null;
+  const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
+  if (assemblyFailure) return { ...assemblyFailure, capability };
+  const identityRecord = checklistIdentityAttachment(planning);
   const chain = await service.createChain({
     title: buildChainTitle(planning.checklist.requirementName ?? planning.requirementName ?? null, parsed.rest, planning.checklist.spec.problem),
     ownerSessionId, workspaceDir: planning.workspaceDir,
@@ -399,12 +438,13 @@ export async function handleOpenspecRoute(
   }, 'human');
   // targetBranch：清单声明（P 产出/human 确认）→ 规格卡字段；缺省 null（闸门回落 body 文本）
   const card = await service.createSpecCard(
-    chain.id, planning.checklist.spec, 'human', planning.checklist.targetBranch ?? null,
+    chain.id, planning.checklist.spec, 'human', assembledTargetBranch,
     tdd.value.plan, tdd.value.baseline, undefined,
     planning.checklist.greenfield === true,
   );
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(仓库事实)', kind: 'file-prefetch', ref: planning.checklist.manifest.repo.localPath }, 'v');
   await service.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: planning.checklistRef }, 'v');
+  await service.addSpecCardAttachment(card.id, identityRecord.attachment, 'v');
   await service.approveSpecCard(card.id, 'human');
   const firstCard = await waitFirstCard(service, chain.id);
   return { kind: 'openspec', chainId: chain.id, specCardId: card.id, rest: parsed.rest, firstCard, capability };

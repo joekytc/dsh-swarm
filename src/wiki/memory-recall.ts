@@ -76,5 +76,5 @@ export async function recallMemoryIndex(wiki: WikiSearchClient, opts: { requirem
 export async function searchChecklists(wiki: WikiSearchClient, pagePrefix = 'projects/'): Promise<string[]> {
   const r = await withTimeout(wiki.search('【需求】'));
   if (!r) return [];
-  return r.map((x) => x.path).filter((p) => p.startsWith(pagePrefix)).slice(0, 5);
+  return r.map((x) => x.path).filter((p) => p.startsWith(pagePrefix));
 }

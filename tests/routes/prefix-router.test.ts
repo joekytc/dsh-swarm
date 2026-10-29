@@ -14,7 +14,7 @@ import type { V2AcceptanceRequestBinding } from '../../src/domain/execution-cont
 import { requestPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { verifyV2ChainAcceptanceArtifact } from '../../src/services/v2-chain-acceptance.js';
-import { collectPlanningSourceRefs } from '../../src/domain/planning-checklist.js';
+import { checklistDigestOf, collectPlanningSourceRefs } from '../../src/domain/planning-checklist.js';
 
 // /openspec 只读澄清阶段冻结的快照：任何重新探测都必须让本用例失败。
 vi.mock('../../src/services/capability-probe.js', () => ({
@@ -177,6 +177,25 @@ describe('prefix router', () => {
     });
     expect(acceptanceService.snapshotSync().events).toHaveLength(0);
 
+    const nullBranch = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, acceptanceInput, 'session_main', {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' },
+      assembleTargetBranch: () => null,
+    });
+    expect(nullBranch).toMatchObject({ approved: false, reason: 'checklist-assembly-invalid' });
+    expect(nullBranch.guidance).toContain('targetBranch assembly lost');
+    expect(acceptanceService.snapshotSync().events).toHaveLength(0);
+
+    const otherBranch = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, acceptanceInput, 'session_main', {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' },
+      assembleTargetBranch: () => 'release/other',
+    });
+    expect(otherBranch).toMatchObject({ approved: false, reason: 'checklist-assembly-invalid' });
+    expect(otherBranch.guidance).toContain('feature/contracts');
+    expect(otherBranch.guidance).toContain('release/other');
+    expect(acceptanceService.snapshotSync().events).toHaveLength(0);
+
     const policyOnlyDir = mkdtempSync(join(tmpdir(), 'pr-v2-policy-only-'));
     const policyOnlyService = new KanbanService(
       new FileEventStore(policyOnlyDir),
@@ -325,6 +344,16 @@ describe('prefix router', () => {
     expect(acceptanceAsk).toHaveBeenCalledOnce();
     const acceptedState = acceptanceService.snapshotSync();
     expect(acceptedState.chains.get(admitted.chainId!)?.executionContractVersion).toBe(2);
+    const acceptedCard = acceptedState.specCards.get(admitted.specCardId!)!;
+    const identityAttachment = acceptedCard.attachments.find(item => item.name === 'checklist-identity');
+    expect(JSON.parse(identityAttachment!.ref)).toEqual({
+      version: 1,
+      kind: 'checklist-identity',
+      ref: acceptanceInput.checklistRef,
+      digest: checklistDigestOf(checklist),
+      repoSlug: 'ws',
+      requirementName: null,
+    });
     const acceptanceReceipt = acceptedState.chains.get(admitted.chainId!)?.v2Acceptance;
     expect(acceptanceReceipt).toMatchObject({
       requestId: expect.any(String), receiptDigest: expect.any(String), receiptRef: { complete: true },

@@ -67,6 +67,8 @@ export interface OpenspecRouteDeps {
         mode: V2AdmissionMode;
         resolveReadiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
     };
+    /** Narrow fault injection for the pre-write branch assembly check. Production omits it. */
+    assembleTargetBranch?: (checklist: PlanningChecklist) => string | null;
 }
 /** v2：/openspec: 建链——从清单机械映射规格卡六段 → 挂 file-prefetch(仓库 localPath)+kb(清单页) → 批准 → executing。 */
 export declare function handleOpenspecRoute(message: string, service: KanbanService, cfg: PrefixRoutes, planning: OpenspecPlanningInput, ownerSessionId: string, deps?: OpenspecRouteDeps): Promise<PrefixRouteResult>;

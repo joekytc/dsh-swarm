@@ -1,4 +1,4 @@
-import type { SpecCardSections } from './types.js';
+import type { SpecCardAttachment, SpecCardSections } from './types.js';
 import { type PrefetchManifest } from './prefetch-manifest.js';
 import { type TddPlanV1 } from './tdd-plan.js';
 import { type CapabilitySnapshot, type McpServer } from './capability.js';
@@ -27,15 +27,25 @@ export interface DecisionEvidence {
     path: string;
     lines?: string;
 }
+export type RequirementConfirmationDecision = 'confirmed' | 'rejected';
+/** A dedicated user decision bound to one exact requirement identity. */
+export interface RequirementConfirmation {
+    version: 1;
+    type: 'requirement-confirmation';
+    decision: RequirementConfirmationDecision;
+    requirementName: string;
+}
+export interface PlanningClarification {
+    q: string;
+    a: string;
+    evidence?: DecisionEvidence[];
+    requirementConfirmation?: RequirementConfirmation;
+}
 export interface PlanningChecklist {
     requirementName?: string | null;
     spec: SpecCardSections;
     manifest: PrefetchManifest;
-    clarifications: Array<{
-        q: string;
-        a: string;
-        evidence?: DecisionEvidence[];
-    }>;
+    clarifications: PlanningClarification[];
     doubts: Array<{
         q: string;
         resolved: boolean;
@@ -70,6 +80,49 @@ export interface PlanningChecklist {
         approvalRef: string;
     };
 }
+export interface ChecklistIdentity {
+    version: 1;
+    kind: 'checklist-identity';
+    ref: string;
+    digest: string;
+    repoSlug: string;
+    requirementName: string | null;
+}
+export type ChecklistMatchResult = {
+    kind: 'match';
+} | {
+    kind: 'no-match';
+} | {
+    kind: 'conflict';
+};
+/** NFKC + surrounding whitespace removal + internal whitespace collapse; identity comparison only. */
+export declare function normalizeChecklistIdentityName(value: string): string;
+/** A leading /openspec confirmation suffix is command syntax, not part of requirement identity. */
+export declare function normalizeChecklistRequestName(value: string): string;
+/**
+ * Third identity tier: only a dedicated typed decision can confirm a requirement.
+ * Named checklists additionally require an exact normalized name; null-name checklists
+ * require exactly one unique positive typed decision.
+ */
+export declare function checklistMatchesRequest(checklist: PlanningChecklist, requestText: string): ChecklistMatchResult;
+/** Canonical object shape is shared by save, page serialization and identity digesting. */
+export declare function canonicalChecklistSnapshot(checklist: PlanningChecklist): PlanningChecklist;
+/** The page machine payload always materializes targetBranch:null for an undeclared branch. */
+export declare function checklistDigestOf(checklist: PlanningChecklist): string;
+/** repoSlug comes from the KB path, with the checklist's captured repository as fallback. */
+export declare function checklistRepoSlug(ref: string, checklist: PlanningChecklist): string | null;
+export declare function checklistIdentityOf(ref: string, checklist: PlanningChecklist): ChecklistIdentity | null;
+export type ChecklistIdentityAttachmentParse = {
+    ok: true;
+    value: ChecklistIdentity;
+} | {
+    ok: false;
+    errors: string[];
+};
+/** Require exactly one versioned identity attachment and reject every malformed field. */
+export declare function parseChecklistIdentityAttachment(attachments: readonly SpecCardAttachment[]): ChecklistIdentityAttachmentParse;
+/** Fail before any chain or card write when branch assembly changes the checklist decision. */
+export declare function validateChecklistBranchAssembly(checklist: PlanningChecklist, assembled: string | null | undefined): string[];
 /** Source ids that can be referenced by an approved planning policy; only values present in this checklist are returned. */
 export declare function collectPlanningSourceRefs(checklist: PlanningChecklist): string[];
 /** Check an untrusted policy candidate against source-backed planning fields without inventing missing values. */
