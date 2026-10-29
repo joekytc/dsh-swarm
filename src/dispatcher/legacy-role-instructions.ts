@@ -1,6 +1,7 @@
 import type { VPhase } from './phase-model.js';
 import type { TddPlanV1 } from '../domain/tdd-plan.js';
 import type { Role, Task } from '../domain/types.js';
+import { heartbeatGuidanceSection } from './heartbeat-guidance.js';
 
 const LEGACY_ROLE_INSTRUCTIONS: Readonly<Record<'p' | 'pt' | 'w' | 'dt', readonly string[]>> = {
   p: [
@@ -39,6 +40,7 @@ export function legacyRoleInstructions(task: Pick<Task, 'assignee'>, mode: 'remo
     `- KB mode=${role === 'w' ? mode : 'not-applicable'}`,
     ...LEGACY_ROLE_INSTRUCTIONS[role],
     '- 按系统反馈处理可纠正的字段与引用；能力故障先恢复，权限或批准边界变化交既定流程，不绕过 ToolGuard。',
+    ...heartbeatGuidanceSection(role),
   ].join('\n');
 }
 
@@ -85,6 +87,7 @@ export function legacyDInstructions(plan: TddPlanV1 | null): string {
     legacyDPlanInstructions(plan),
     '- commit 格式为 <type>: [AI-GEN] <简洁描述>；完成前核对真实 diff 与验证输出。',
     '- OpenSpec checklist v1：开工将 P 的 change 目录整体复制到 feature worktree 同相对路径；逐项验证后把对应 checkbox 从 [ ] 勾为 [x]，与该项实现同一提交。禁止完成前一次性全勾选，禁止改任务语义文本与 <!-- dsh-task:... --> marker。返工保留已完成项，按本轮 refs 提交真实修复。',
+    ...heartbeatGuidanceSection('d'),
   ].filter(Boolean).join('\n');
 }
 

@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import fs from 'node:fs';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
 import {
@@ -273,5 +275,58 @@ describe('session admission recovery', () => {
       expect(admissionFiles(dir)).toEqual(expect.arrayContaining([brokenName, liveTicket]));
       held.release();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('restores the successor public lock when the owner swaps during quarantine', () => {
+    const dir = isolatedDir('admission-repair-successor-');
+    const taskId = 't_successor';
+    const admission = join(dir, 'session-admission');
+    const originalRename = fs.renameSync;
+    try {
+      const first = acquireCreationAdmission(dir, taskId, 0);
+      expect(first.acquired).toBe(true);
+      // 损坏持有者的票据，并把它的公开锁做成陈旧 —— repair 会走 force 隔离路径。
+      const ticketName = readdirSync(admission).find(name => name.startsWith(`${taskId}.ticket.`))!;
+      writeFileSync(join(admission, ticketName), '{broken-json');
+      utimesSync(first.path, new Date(0), new Date(0));
+
+      let successor: ReturnType<typeof acquireCreationAdmission> | undefined;
+      let verifiedBefore = false;
+      let armed = true;
+      // 在真实的 rename 边界上完成「持有者释放 → 继任者取得新鲜准入」的交错。
+      // 这里不替换任何源码行为：改的是文件系统原语，交错通过真实 API 发生。
+      (fs as { renameSync: typeof fs.renameSync }).renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+        if (armed && from === first.path && String(to).includes('/quarantine/')) {
+          armed = false;
+          first.release();
+          successor = acquireCreationAdmission(dir, taskId, 30_000);
+          verifiedBefore = successor.verify();
+        }
+        return originalRename(from, to);
+      }) as typeof fs.renameSync;
+      syncBuiltinESMExports();
+
+      const result = repairAdmission(dir, taskId, {
+        actor: 'ops-on-call',
+        force: true,
+        reason: 'deterministic successor identity replacement',
+        staleAfterMs: 0,
+      });
+
+      expect(successor?.acquired).toBe(true);
+      expect(verifiedBefore).toBe(true);
+      // 核心断言：继任者的公开锁不能被 repair 移走后留在隔离区里。
+      // 修复前这里会变成 false（锁被挪走而继任者毫不知情）。
+      expect(successor?.verify()).toBe(true);
+      expect(existsSync(first.path)).toBe(true);
+      // 失败必须 fail-closed：不得宣称已修复。
+      expect(result.repaired).toBe(false);
+      expect(result.reason).toBe('unsafe-evidence');
+      successor?.release();
+    } finally {
+      (fs as { renameSync: typeof fs.renameSync }).renameSync = originalRename;
+      syncBuiltinESMExports();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

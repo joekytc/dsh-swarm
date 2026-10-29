@@ -33,7 +33,7 @@ export interface ReviewIssue {
   fix?: string;
   /** 当前评审协议的可执行建议字段；fix 作为历史别名继续读取。 */
   suggestion?: string;
-  /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。收敛闸据此判定旧账是否清零（漏标=false=视为新问题，方向安全）。 */
+  /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。用于区分新旧问题来源；新旧问题按同一批准标准，不因发现轮次自动降低等级或改成通过。漏标=false=视为新问题，方向安全。 */
   legacy?: boolean;
   /** 本轮问题关联的 tasks.md 合同 ref；返工轮增量判定据此核验 checkbox 转移。 */
   refs?: string[];

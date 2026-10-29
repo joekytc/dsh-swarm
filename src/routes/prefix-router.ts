@@ -5,7 +5,7 @@ import { resolveTddBaseline } from '../services/kanban-provider.js';
 import { preflightTddPlan, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { canonicalDigest, type ContractArtifactStore } from '../domain/execution-contract.js';
-import { checklistIdentityOf, collectPlanningSourceRefs, parseChecklistIdentityAttachment, validateChecklistBranchAssembly, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { checklistIdentityOf, collectPlanningSourceRefs, conflictingRequirementNames, parseChecklistIdentityAttachment, validateChecklistBranchAssembly, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { verifyPlanningPolicyApproval } from '../services/tdd-plan-confirmation.js';
 import { requestV2ChainAcceptance, type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
 import type { PrefixRoutes } from '../config.js';
@@ -106,6 +106,36 @@ function rejectInvalidChecklist(planning: OpenspecPlanningInput, rest: string): 
     };
   }
   return null;
+}
+
+/**
+ * 需求身份确认冲突闸（共享写前闸）。
+ *
+ * 同一需求同时被 confirmed 与 rejected 时，任何入口都不得建链。此前只有
+ * KB 恢复路径做这项判定，内存恢复与直接入口绕过了它，于是同一份冲突清单
+ * 能从内存和直接入口各建出 1 条链 + 7 个事件。
+ *
+ * 放在写前闸里（而不是各入口各判一次）才能保证三个入口口径一致 —— 一条
+ * 规则一个源。
+ */
+function rejectChecklistConfirmationConflict(
+  planning: OpenspecPlanningInput,
+  rest: string,
+): PrefixRouteResult | null {
+  const conflicts = conflictingRequirementNames(planning.checklist);
+  if (conflicts.length === 0) return null;
+  const identity = checklistIdentityOf(planning.checklistRef, planning.checklist);
+  const digest = identity?.digest ?? canonicalDigest(planning.checklist);
+  return {
+    kind: 'openspec', approved: false, reason: 'checklist-confirmation-conflict', rest,
+    guidance: [
+      '## 建链被拦截：需求身份确认记录自相矛盾（checklist-confirmation-conflict）',
+      ...conflicts.map(name => `- 需求「${name}」同时存在 confirmed 与 rejected 的类型化确认记录`),
+      `清单 ref: ${planning.checklistRef}`,
+      `清单 digest: ${digest}`,
+      '未创建链、规格卡或任务。请让用户澄清该需求的最终确认结论，并删除矛盾的那条记录后重新保存清单。',
+    ].join('\n'),
+  };
 }
 
 function rejectChecklistBranchAssembly(planning: OpenspecPlanningInput, assembled: string | null, rest: string): PrefixRouteResult | null {
@@ -459,6 +489,8 @@ export async function handleOpenspecRoute(
   const assemblyFailure = rejectChecklistBranchAssembly(planning, assembledTargetBranch, parsed.rest);
   if (assemblyFailure) return { ...assemblyFailure, capability };
   // Direct calls and both memory/KB recovery routes share this pre-write gate.
+  const conflictFailure = rejectChecklistConfirmationConflict(planning, parsed.rest);
+  if (conflictFailure) return { ...conflictFailure, capability };
   const checklistFailure = rejectInvalidChecklist(planning, parsed.rest);
   if (checklistFailure) return { ...checklistFailure, capability };
   const identityRecord = checklistIdentityAttachment(planning);

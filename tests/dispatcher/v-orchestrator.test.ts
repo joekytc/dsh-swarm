@@ -2136,7 +2136,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  describe('收敛闸（2026-09-15 Q7/Q10）：旧账清零后仅 critical 阻断', () => {
+  describe('评审收敛（2026-10-29 起保留 fail，不按轮次自动降级通过）', () => {
     /** 共同前置：首轮 PT fail → 返工 → P 返工 done → 复审 PT 卡就绪（reviewAttempt=1）。 */
     async function toReviewRound2(svc: KanbanService, orch: VOrchestrator, chainId: string) {
       await orch.wakeV(chainId);                 // → p 建卡

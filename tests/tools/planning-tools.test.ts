@@ -1,8 +1,9 @@
 import { afterAll, describe, it, expect, vi } from 'vitest';
-import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
+import { ToolArgsError, ToolRuntime, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { Context } from '@deepseek-ai/cordis';
 import { buildPlanningTools as buildActualPlanningTools } from '../../src/tools/planning-tools.js';
 import { registerMainSessionTools, planningBySession } from '../../src/tools/main-session-tools.js';
+import { guardToolDefinition } from '../../src/tools/tool-call-guard.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { PlanningScanJournal } from "../../src/services/planning-scan-journal.js";
 import { FileContractArtifactStore } from "../../src/services/contract-artifacts.js";
@@ -1876,6 +1877,82 @@ describe('planning_checklist_save: 官方参数 schema 防线（runtime ToolArgs
   it('历史失败2：整包双重编码（checklist=JSON 字符串）→ must be an object', () => {
     const joined = violationsOf({ checklist: JSON.stringify(baseChecklist) }).join('; ');
     expect(joined).toMatch(/checklist.*must be an object/);
+  });
+  it('real tool execution explains double encoding and accepts corrected object', async () => {
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
+    await expect(tool.execute({ checklist: JSON.stringify(baseChecklist) })).rejects.toThrow('checklist 必须是 JSON 对象，不要传 JSON 字符串');
+    await expect(tool.execute({ checklist: baseChecklist })).resolves.toMatchObject({ ok: true });
+  });
+  it('reports received field lengths and actionable schema and semantic categories without echoing long material', async () => {
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
+    const material = 'private-material-'.repeat(300);
+    await expect(tool.execute({ checklist: { manifest: { findings: material } } })).rejects.toThrow(/缺少必填.*manifest.*超长/s);
+    try {
+      await tool.execute({ checklist: { ...baseChecklist, clarifications: [{ q: 'Q', a: '同上' }], extra: material } });
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(String(error)).toContain('业务规则');
+      expect(String(error)).toContain('extra');
+      expect(String(error)).toContain('超长');
+      expect(String(error)).not.toContain(material);
+    }
+  });
+  it('publishes a placeholder example accepted by the real save after substituting the target repo', async () => {
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')! as unknown as { description: string; execute(args: unknown): Promise<unknown> };
+    const encoded = tool.description.split('MINIMAL_EXAMPLE: ')[1]?.split('\n')[0];
+    expect(encoded).toBeTruthy();
+    const args = JSON.parse(encoded!.replace('<replace with absolute repository path>', TEST_REPO));
+    await expect(tool.execute(args)).rejects.toThrow('示例占位符');
+    const replace = (value: unknown): unknown => typeof value === 'string' && /^<replace with .+>$/.test(value) ? 'actual decision' : Array.isArray(value) ? value.map(replace) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([k,v]) => [k, replace(v)])) : value;
+    const ready = replace(args);
+    await expect(tool.execute(ready)).resolves.toMatchObject({ ok: true });
+  });
+  it('summarizes nested long evidence and reports domain error progress per session', async () => {
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown, exec: unknown): Promise<unknown> };
+    const exec = { agent: { session: { header: { id: 'diagnostic-session' } } } };
+    const secret = 'PRIVATE'.repeat(400);
+    const input = { ...baseChecklist, spec: { ...baseChecklist.spec, problem: '' }, clarifications: [{ q:'q', a:'同上' }], manifest: { ...baseChecklist.manifest, findings: [{ question:'q', conclusion:'c', evidence:[{path:'a.ts', excerpt:secret}] }] } };
+    let first = '';
+    try { await tool.execute({ checklist: input }, exec); } catch (e) { first = String(e); }
+    expect(first).toContain('findings[0].evidence[0].excerpt');
+    expect(first).toContain('超长');
+    expect(first).not.toContain(secret);
+    let second = '';
+    try { await tool.execute({ checklist: { ...input, spec: baseChecklist.spec } }, exec); } catch (e) { second = String(e); }
+    expect(second).toContain('已解决');
+    expect(second).toContain('仍存在');
+    expect(second).toContain('业务规则');
+    let other = '';
+    try { await tool.execute({ checklist: { ...input, spec: baseChecklist.spec } }, { agent: { session: { header: { id: 'other-diagnostic-session' } } } }); } catch (e) { other = String(e); }
+    expect(other).toContain('已解决: 无');
+  });
+  it('allows ordinary angle brackets and does not reject optional prose with a template-like phrase', async () => {
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
+    const checklist = { ...baseChecklist, spec: { ...baseChecklist.spec, solution: 'render <Component>', impl_decisions: ['<replace with optional note>'] } };
+    await expect(tool.execute({ checklist })).resolves.toMatchObject({ ok: true });
+  });
+  it('does not relabel a downstream ToolArgsError as a checklist schema error', async () => {
+    const failure = new ToolArgsError(['downstream field invalid']);
+    const tool = buildPlanningTools(deps({ getCaller: () => { throw failure; } })).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
+    await expect(tool.execute({ checklist: baseChecklist })).rejects.toBe(failure);
+  });
+  it('reports the type correction through ToolRuntime and accepts the corrected object', async () => {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    root.provide('agentPresets', { list: async () => [] } as never);
+    new ToolRuntime(root);
+    const tool = buildPlanningTools(deps()).find(x => x.name === 'planning_checklist_save')!;
+    const dispose = root.tools.register(guardToolDefinition(tool));
+    const agent = { session: { header: { id: 'runtime-planning' } }, ctx: root };
+    const call = (args: unknown) => root.tools.execute({ name: 'planning_checklist_save', arguments: args, agent, callId: 'planning-test', signal: new AbortController().signal } as never);
+    try {
+      const bad = await call({ checklist: JSON.stringify(baseChecklist) });
+      expect(bad.isError).toBe(true);
+      expect(bad.error?.info).toMatchObject({ code: 'INVALID_ARGS' });
+      expect(JSON.stringify(bad)).toContain('checklist 必须是 JSON 对象，不要传 JSON 字符串');
+      const good = await call({ checklist: baseChecklist });
+      expect(good.isError, JSON.stringify(good)).not.toBe(true);
+    } finally { dispose(); }
   });
   it('历史失败3：files[].expected 用 modify/create 词表 → enum violation 逐条点名', () => {
     const bad = { checklist: { ...baseChecklist,

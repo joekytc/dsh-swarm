@@ -82,6 +82,32 @@ export type ChecklistMatchResult =
   | { kind: 'no-match' }
   | { kind: 'conflict' };
 
+/**
+ * 同一需求身份下的类型化确认冲突。
+ *
+ * 作用域限定为**精确归一化的需求身份**：只有当 confirmed 与 rejected 两条
+ * 记录指向同一个归一化需求名时才构成冲突。不同需求的记录并列不构成冲突。
+ *
+ * 这与 `checklistMatchesRequest` 的 conflict 分支同源，但作用域不同：后者
+ * 相对于「本次请求的需求名」，本函数相对于清单自身声明的需求名。两者都
+ * 必须 fail-closed —— 同一需求被同时确认和拒绝时，任何入口都不得建链。
+ */
+export function conflictingRequirementNames(checklist: PlanningChecklist): string[] {
+  const byName = new Map<string, { confirmed: number; rejected: number }>();
+  for (const item of checklist.clarifications) {
+    const confirmation = item.requirementConfirmation;
+    if (!validRequirementConfirmation(confirmation)) continue;
+    const name = normalizeChecklistIdentityName(confirmation.requirementName);
+    const bucket = byName.get(name) ?? { confirmed: 0, rejected: 0 };
+    if (confirmation.decision === 'confirmed') bucket.confirmed += 1;
+    else bucket.rejected += 1;
+    byName.set(name, bucket);
+  }
+  return [...byName.entries()]
+    .filter(([, bucket]) => bucket.confirmed > 0 && bucket.rejected > 0)
+    .map(([name]) => name);
+}
+
 /** NFKC + surrounding whitespace removal + internal whitespace collapse; identity comparison only. */
 export function normalizeChecklistIdentityName(value: string): string {
   return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('en-US');

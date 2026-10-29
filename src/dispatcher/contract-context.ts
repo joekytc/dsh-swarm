@@ -5,6 +5,7 @@ import {
   type DeliveryMount,
   type RoleContractView,
 } from '../domain/role-contract.js';
+import { heartbeatGuidanceSection } from './heartbeat-guidance.js';
 
 /**
  * 交付对象的挂载说明（由 descriptor.mount 决定，不写死字符串）。
@@ -261,5 +262,7 @@ export function renderRoleContract(view: RoleContractView): string {
     '',
     '## 交付与受阻处理',
     ...deliverySection,
+    '',
+    ...heartbeatGuidanceSection(view.role),
   ].join('\n');
 }

@@ -1,6 +1,7 @@
 import type { TddPlanAmendmentApproval } from './tdd-plan.js';
 // src/domain/kanban-service.ts
 import { isAbsolute } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import type { EventStore } from './event-store.js';
 import { project, applyTo } from './projection.js';
 import { transitionTask } from './state-machine.js';
@@ -35,7 +36,8 @@ import {
   type V2AdmissionContext,
   type V2AdmissionMode,
 } from './execution-contract-version.js';
-import { planningScopeKey, projectPlanningJournal, projectV2AcceptanceJournal, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningJournalInput, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
+import { planningScopeKey, projectPlanningJournal, projectPlanningFactsJournal, projectV2AcceptanceJournal, type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningJournalInput, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
+import { readPlanningFactsArtifact, type PlanningPrefetchFacts } from './planning-facts.js';
 import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import type { ArtifactRef, RevisionCandidateRecord } from './execution-contract.js';
 import { validatePDeliveryAgainstDescriptor, validatePublicationDeliveryAgainstDescriptor, validateV2RoleDelivery, type RoleDeliveryContext } from './role-contract.js';
@@ -302,6 +304,49 @@ export class KanbanService {
   }
 
   private planningQueue: Promise<void> = Promise.resolve();
+
+  /** Session identity must be derived from the authenticated execution context by the caller. */
+  async beginPlanningFacts(sessionId: string, repoDir: string): Promise<PlanningFactsScope> {
+    const scope = { sessionId, repoDir, generation: randomUUID() };
+    const operation = this.planningQueue.then(async () => {
+      if (!this.planningStore) throw new Error('[planning-facts-unavailable] Trusted planning journal is unavailable');
+      const event = { chainId: null, taskId: null, author: 'system' as const, at: Date.now(), kind: 'planning/facts-begun' as const, payload: { scope } };
+      const current = this.planningStore.readAllSync();
+      projectPlanningJournal([...current, { ...event, seq: current.length }]);
+      await this.planningStore.append(event);
+      return scope;
+    });
+    this.planningQueue = operation.then(() => {}, () => {});
+    return operation;
+  }
+
+  /** Only a trusted prefetch producer may register its own result. */
+  async recordPlanningFacts(scope: PlanningFactsScope, ref: ArtifactRef, sessionId: string): Promise<void> {
+    const operation = this.planningQueue.then(async () => {
+      if (!this.planningStore || !this.contractArtifacts) throw new Error('[planning-facts-unavailable] Journal or artifact store unavailable');
+      if (scope.sessionId !== sessionId) throw new Error('[planning-facts-context] Session mismatch');
+      await readPlanningFactsArtifact(this.contractArtifacts, scope, ref);
+      const current = this.planningStore.readAllSync();
+      const event = { chainId: null, taskId: null, author: 'system' as const, at: Date.now(), kind: 'planning/facts-recorded' as const, payload: { scope, ref } };
+      projectPlanningJournal([...current, { ...event, seq: current.length }]);
+      await this.planningStore.append(event);
+    });
+    this.planningQueue = operation.then(() => {}, () => {});
+    return operation;
+  }
+
+  async readPlanningFacts(sessionId: string, repoDir: string): Promise<{ scope: PlanningFactsScope; results: PlanningPrefetchFacts[] } | null> {
+    const operation = this.planningQueue.then(async () => {
+      if (!this.planningStore || !this.contractArtifacts) throw new Error('[planning-facts-unavailable] Journal or artifact store unavailable');
+      const entry = projectPlanningFactsJournal(this.planningStore.readAllSync()).get(sessionId);
+      if (!entry || entry.scope.repoDir !== repoDir) return null;
+      const results: PlanningPrefetchFacts[] = [];
+      for (const ref of entry.refs) results.push(await readPlanningFactsArtifact(this.contractArtifacts, entry.scope, ref));
+      return { scope: structuredClone(entry.scope), results };
+    });
+    this.planningQueue = operation.then(() => {}, () => {});
+    return operation;
+  }
 
   private planningRecords(scope: PlanningScope, sessionId: string): Map<string, PendingRunnerScan> {
     planningScopeKey(scope);

@@ -334,17 +334,38 @@ interface AdmissionRepairAudit {
   quarantineDir: string;
 }
 
-function rollbackQuarantinedMoves(moves: Array<{ from: string; to: string }>): void {
+/**
+ * 回滚隔离的移动，把「没能放回原位」的残留位置报出来。
+ *
+ * 放回失败时绝不能静默丢弃：残留的公开锁会让活持有者的 verify() 变成
+ * false —— 它自己还不知道锁已经被挪走。调用方据此 fail-closed 并把残留
+ * 路径交给人工，而不是宣称「已恢复」。
+ */
+function rollbackQuarantinedMovesReporting(
+  moves: Array<{ from: string; to: string }>,
+): string[] {
+  const residual: string[] = [];
   for (const { from, to } of [...moves].reverse()) {
     if (!existsSync(to)) continue;
+    // 原位已被他人占据：不能覆盖，隔离区里的那份必须报给人工。
+    if (existsSync(from)) { residual.push(to); continue; }
     try {
-      if (!existsSync(from)) {
-        linkSync(to, from);
-        unlinkSync(to);
-      }
-    } catch { /* Preserve the quarantined artifact when rollback cannot be proven safe. */ }
+      linkSync(to, from);
+      unlinkSync(to);
+    } catch {
+      residual.push(to);
+    }
   }
+  return residual;
 }
+
+/**
+ * 隔离失败的结果。`residual` 列出没能放回原位的文件路径 —— 这些路径必须
+ * 一路带到调用方的 `remaining` 里，否则人工无从得知活持有者的锁被挪到了哪。
+ */
+type QuarantineOutcome =
+  | { ok: true; audit: AdmissionRepairAudit }
+  | { ok: false; residual: string[] };
 
 function quarantineAdmissionArtifacts(
   storageDir: string,
@@ -356,7 +377,7 @@ function quarantineAdmissionArtifacts(
   ownerSnapshot: unknown,
   evidence: StalePublicLock | UnreadablePublicLock | null,
   force: boolean,
-): AdmissionRepairAudit | undefined {
+): QuarantineOutcome {
   const dir = admissionDir(storageDir);
   const quarantineDir = join(
     dir, 'quarantine', `${Date.now()}-${token}-${randomUUID()}`,
@@ -374,20 +395,25 @@ function quarantineAdmissionArtifacts(
     // and owner files are named by token and cannot identify a successor's
     // public lock on their own.
     if (evidence) {
-      if (!evidence.identity) return undefined;
+      if (!evidence.identity) return { ok: false, residual: [] };
       const lockTo = join(quarantineDir, `${taskId}.lock`);
       renameSync(evidence.path, lockTo);
+      // 簿记必须紧跟 rename：公开锁一旦被移走，就已经是「我们动过」的事实。
+      // 若等到身份校验之后才记录，校验失败时 moves 为空，回滚什么也不做——
+      // 继任者的新鲜锁会被永久留在隔离区，它自己的 verify() 随之变成 false，
+      // 而它完全不知道锁已被挪走。历史实现（HEAD~1）就是先记录再校验。
+      moves.push({ from: evidence.path, to: lockTo });
       if (existsSync(lockTo)) {
         const movedIdentity = identityOf(lockTo);
         if (!movedIdentity || movedIdentity.ino !== evidence.identity?.ino
           || movedIdentity.dev !== evidence.identity?.dev) {
-          rollbackQuarantinedMoves(moves);
-          return undefined;
+          const residual = rollbackQuarantinedMovesReporting(moves);
+          return { ok: false, residual: residual.length > 0 ? residual : [lockTo] };
         }
       }
-      moves.push({ from: evidence.path, to: lockTo });
       if (evidence.kind === 'stale' && readFileSync(lockTo, 'utf8').trim() !== token) {
-        rollbackQuarantinedMoves(moves); return undefined;
+        const residual = rollbackQuarantinedMovesReporting(moves);
+        return { ok: false, residual: residual.length > 0 ? residual : [lockTo] };
       }
     }
     for (const name of evidence ? names.slice(0, -1) : names.slice(0, 3)) {
@@ -419,10 +445,10 @@ function quarantineAdmissionArtifacts(
       JSON.stringify(audit) + '\n',
       { encoding: 'utf8', flag: 'a' },
     );
-    return audit;
+    return { ok: true, audit };
   } catch {
-    rollbackQuarantinedMoves(moves);
-    return undefined;
+    const residual = rollbackQuarantinedMovesReporting(moves);
+    return { ok: false, residual };
   }
 }
 
@@ -530,11 +556,11 @@ export function repairAdmission(
   const repairedTokens: string[] = [];
   let lastDisposition: RepairDisposition | undefined;
   for (const repair of repairs) {
-    const audit = quarantineAdmissionArtifacts(
+    const outcome = quarantineAdmissionArtifacts(
       storageDir, taskId, repair.token, repair.disposition, actor, reason,
       repair.ownerSnapshot, repair.lockEvidence, opts.force === true,
     );
-    if (!audit) {
+    if (!outcome.ok) {
       let remaining: string[];
       try {
         remaining = readdirSync(dir).filter(name => name.startsWith(`${taskId}.`)).flatMap(name => {
@@ -544,10 +570,13 @@ export function repairAdmission(
       } catch {
         remaining = tickets.filter(name => !repairedTokens.includes(name.slice(prefix.length)));
       }
+      // 回滚没能放回原位的文件必须一并报出：那是活持有者的公开锁被挪走后的
+      // 实际位置。漏掉它等于让人工以为「什么都没动过」。
+      for (const path of outcome.residual) remaining.push(path);
       return { repaired: false, taskId, tokens: repairedTokens, reason: 'unsafe-evidence', remaining };
     }
     repairedTokens.push(repair.token);
-    lastDisposition = repair.disposition;
+    lastDisposition = outcome.audit.disposition;
   }
   return {
     repaired: true, taskId, tokens: repairedTokens, reason: 'repaired',
@@ -604,12 +633,16 @@ function acquireLifetimeTicket(
         // a fresh public lock still represents a possibly live holder.
         if (lock.kind === 'unverifiable') return { tickets, reason: 'error' };
         const staleLock = requireStalePublicLock(dir, taskId, otherToken, staleAfterMs);
-        if (!staleLock || !quarantineAdmissionArtifacts(
+        if (!staleLock) return { tickets, reason: 'error' };
+        const outcome = quarantineAdmissionArtifacts(
           dirname(dir), taskId, otherToken,
           artifact.disposition, 'automatic-recovery',
           'Malformed ticket quarantined after matching public lock became stale.',
           artifact.ownerSnapshot, staleLock, false,
-        )) return { tickets, reason: 'error' };
+        );
+        // 自动恢复同样不得吞掉「没能放回原位」的残留：公开锁被挪走后，
+        // 活持有者的 verify() 会变成 false 而它自己不知情。
+        if (!outcome.ok) return { tickets, reason: 'error' };
         continue;
       }
       const ticket = artifact.ticket;

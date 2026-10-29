@@ -1,8 +1,102 @@
 import { createHash } from 'node:crypto';
-import { ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { ToolArgsError, validateJsonSchemaValue, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 
 const MAX_CALLS_PER_SIGNATURE = 3;
 const MAX_CALLS_PER_TOOL = 10;
+
+/**
+ * Exemption list for tools that carry a protocol-required liveness action.
+ *
+ * The exemption basis is "this tool carries the protocol-required keep-alive action",
+ * NOT "its arguments happen to be constant". Constant arguments are only the signal that
+ * lets us recognize such a tool: `kanban_heartbeat` carries taskId only, so every call
+ * has the same signature and the per-signature limit would reject the 4th heartbeat of
+ * a perfectly legal long task.
+ *
+ * Constant arguments alone do NOT justify an exemption. `kanban_show` and `kanban_chain`
+ * are also constant-argument tools, but repeatedly inspecting the same card or chain is
+ * the signature of a model stuck in an inspection loop, so the guard must keep limiting
+ * them. `kanban_complete` takes summary/metadata that differ per call, so its 3-call
+ * signature limit only trips on a verbatim retry of the same failing write — exactly the
+ * behavior that must be preserved.
+ *
+ * Budget derivation (2026-10-29 round 2). The heartbeat's only effect on the board is
+ * appending a timestamp to `task.heartbeats` (src/domain/kanban-service.ts), and the
+ * watchdog only reads `heartbeats.at(-1)` to decide that a running task went stale
+ * (src/dispatcher/watchdog.ts). Redundant heartbeats are therefore functionally
+ * redundant — the correct model is a RATE limit, not a raw call-count limit.
+ *
+ * `heartbeatIntervalSeconds` (default 300) is the watchdog POLL interval, NOT the
+ * heartbeat production rate; nothing in the runtime constrains how often a model emits a
+ * heartbeat. Measured on the real chain (ch_1_mvt6kobf / t_8_mvt6xuax, 35 within-task
+ * intervals): min 3.335s, p25 4.675s, median 12.395s, p75 44.11s. A pure call-count
+ * budget therefore has to assume the fastest observed cadence to stay safe, and
+ * 14400s / 3.335s = 4318 calls would be needed to cover one stale window — a count-only
+ * budget is the wrong shape (and 100 calls covered just 2.3%–9.2% of the window,
+ * truncating legal long tasks at the very same code path).
+ *
+ * Instead, only count a heartbeat when at least HEARTBEAT_MIN_INTERVAL_MS has passed
+ * since the last counted one. Heartbeats inside that window still execute — they are
+ * free — so the model's cadence can never be what reclaims the task. The counted
+ * budget then bounds a single session to HEARTBEAT_MAX_COUNTED_CALLS counted heartbeats,
+ * and with MIN_INTERVAL = 60s a 240-call budget spans 240 * 60s = 14400s, exactly the
+ * default `staleTimeoutSeconds` reclaim window: a legal long task is never reclaimed
+ * by the guard, while a runaway model still hits a finite ceiling.
+ *
+ * Rate gating alone would leave the TOTAL number of heartbeat executions unbounded
+ * (inside one stale window a model could emit thousands of sub-interval heartbeats,
+ * each writing a persistent event and each triggering a full event-log re-read), so a
+ * total-call backstop bounds that cost. HEARTBEAT_MAX_TOTAL_CALLS is derived from the
+ * same reclaim window at one call per second (14400s * 1 = 14400, rounded up), which is
+ * ~7x the fastest cadence ever observed (3.335s) — so it cannot truncate a legal task,
+ * while a runaway model still terminates. This ceiling is a COST boundary, not a safety
+ * boundary: the safety property is the rate limit above.
+ */
+const HEARTBEAT_MIN_INTERVAL_MS = 60_000;
+const HEARTBEAT_MAX_COUNTED_CALLS = 240;
+const HEARTBEAT_MAX_TOTAL_CALLS = 15_000;
+
+interface ToolLimitPolicy {
+  /** Skips the per-signature limit; only meaningful for tools with constant arguments. */
+  skipSignatureLimit: boolean;
+  /**
+   * Per-session total call budget for this tool. When `minIntervalMs` is set, the budget
+   * counts only calls that arrive at least that long after the previous counted call.
+   */
+  maxCallsPerTool: number;
+  /** Minimum spacing between counted calls; undefined means every call counts. */
+  minIntervalMs?: number;
+  /**
+   * Absolute ceiling on executions in one session, independent of the counted budget.
+   * Undefined means the counted budget is also the only ceiling.
+   */
+  maxTotalCalls?: number;
+}
+
+/**
+ * Explicit exemption list. Kept as data (not scattered conditionals) so the set of
+ * exempt tools stays auditable and can be extended without touching the guard flow.
+ * Every entry must document why the tool carries a protocol-required action that the
+ * per-signature limit would wrongly reject; "constant arguments" is not a sufficient reason.
+ */
+const TOOL_LIMIT_POLICIES: Record<string, ToolLimitPolicy> = {
+  planning_checklist_save: { skipSignatureLimit: false, maxCallsPerTool: 30 },
+  kanban_heartbeat: {
+    skipSignatureLimit: true,
+    maxCallsPerTool: HEARTBEAT_MAX_COUNTED_CALLS,
+    minIntervalMs: HEARTBEAT_MIN_INTERVAL_MS,
+    maxTotalCalls: HEARTBEAT_MAX_TOTAL_CALLS,
+  },
+};
+
+const DEFAULT_TOOL_LIMIT_POLICY: ToolLimitPolicy = {
+  skipSignatureLimit: false,
+  maxCallsPerTool: MAX_CALLS_PER_TOOL,
+};
+
+function limitPolicyFor(toolName: string): ToolLimitPolicy {
+  return TOOL_LIMIT_POLICIES[toolName] ?? DEFAULT_TOOL_LIMIT_POLICY;
+}
 
 interface SignatureCalls {
   count: number;
@@ -11,10 +105,21 @@ interface SignatureCalls {
 }
 
 interface ToolCalls {
+  /** Total calls observed for this tool in this session. */
   count: number;
+  /**
+   * Calls that consumed the tool budget. Equals `count` for plain tools; for rate-limited
+   * tools only the calls spaced at least `minIntervalMs` apart are counted here.
+   */
+  budgetCount: number;
   lastError?: string;
+  schemaFingerprint?: string;
+  schemaStreak?: number;
+  schemaRejected?: number;
   signatures: Map<string, SignatureCalls>;
   limitOutcome?: Promise<ToolCallLimitOutcome>;
+  /** Timestamp of the last call that consumed the budget (rate-limited policies only). */
+  lastCountedAt?: number;
 }
 
 interface SessionCalls {
@@ -37,6 +142,7 @@ export interface ToolCallGuardOptions {
 }
 
 const callsBySession = new Map<string, SessionCalls>();
+const planningQueues = new Map<string, Promise<void>>();
 
 function sessionIdFrom(exec: unknown): string | undefined {
   const context = exec as { agent?: { session?: { header?: { id?: unknown } } } } | undefined;
@@ -76,7 +182,7 @@ function sessionCallsFor(sessionId: string): SessionCalls {
 function callsFor(sessionCalls: SessionCalls, toolName: string): ToolCalls {
   let toolCalls = sessionCalls.tools.get(toolName);
   if (!toolCalls) {
-    toolCalls = { count: 0, signatures: new Map() };
+    toolCalls = { count: 0, budgetCount: 0, signatures: new Map() };
     sessionCalls.tools.set(toolName, toolCalls);
   }
   return toolCalls;
@@ -110,17 +216,33 @@ async function handleLimit(
   toolCalls: ToolCalls,
   signatureCalls: SignatureCalls | undefined,
   options: ToolCallGuardOptions,
+  policy: ToolLimitPolicy,
+  ceiling: 'counted' | 'total' = 'counted',
 ): Promise<never> {
   const limitMessage = kind === 'signature'
     ? `同一工具与同一组参数最多调用 ${MAX_CALLS_PER_SIGNATURE} 次（含首次调用）；${toolName} 已达到 3 次上限。`
-    : `每个工具在单个会话最多调用 ${MAX_CALLS_PER_TOOL} 次（含参数变化）；${toolName} 已达到 10 次上限。`;
+    : `每个工具在单个会话最多调用 ${policy.maxCallsPerTool} 次（含参数变化）；${toolName} 已达到 ${policy.maxCallsPerTool} 次上限。`;
+  const budgetKind = policy.minIntervalMs === undefined
+    ? ''
+    : `按每 ${Math.round(policy.minIntervalMs / 1000)} 秒至多计 1 次的速率计费`;
+  const toolLimitMessage = kind !== 'tool'
+    ? limitMessage
+    : ceiling === 'total'
+      ? `每个工具在单个会话最多执行 ${policy.maxTotalCalls} 次；${toolName} 已达到该总量上限。`
+      : budgetKind
+        ? `${limitMessage}（${budgetKind}）`
+        : limitMessage;
   const latestError = (kind === 'signature' ? signatureCalls?.lastError : toolCalls.lastError);
   const previousError = latestError
     ? `最近一次真实工具错误：${latestError}`
     : '前序调用未返回可识别的错误字段；请先核对其实际返回结果。';
-  const blockReason = `[tool-call-limit] ${limitMessage} ${previousError} 超限调用未执行。`;
-  const sessionGuide = kind === 'tool'
-    ? '人工恢复后，该会话开启新的执行轮次并重置本轮 3/10 计数；等待恢复后再继续。'
+  const blockReason = `[tool-call-limit] ${toolLimitMessage} ${previousError} 超限调用未执行。`;
+  const sessionGuide = kind === 'tool' && !options.taskId
+    ? '当前会话预算已用尽；请结束当前 agent 会话并新建会话，再继续处理。'
+    : kind === 'tool'
+    ? ceiling === 'total'
+      ? `人工恢复后，该会话开启新的执行轮次并重置本轮计数（总量上限 ${policy.maxTotalCalls} 次）；等待恢复后再继续。`
+      : `人工恢复后，该会话开启新的执行轮次并重置本轮计数（上限 ${policy.maxCallsPerTool} 次）；等待恢复后再继续。`
     : '';
   const slot = kind === 'signature' ? signatureCalls! : toolCalls;
   const createdLatch = Boolean(options.taskId && !sessionCalls.blockedTask);
@@ -141,7 +263,7 @@ async function handleLimit(
     sessionCalls.blockedTask = undefined;
   }
   throw new Error(
-    `${limitMessage} 本次调用未执行。${previousError}\n${outcome.message}${sessionGuide ? `\n${sessionGuide}` : ''}\n`
+    `${toolLimitMessage} 本次调用未执行。${previousError}\n${outcome.message}${sessionGuide ? `\n${sessionGuide}` : ''}\n`
     + (outcome.blocked
       ? '请用 kanban_comment 向用户转述上述真实错误和修正字段/操作，再等待任务级恢复。'
       : '停止原样重试；按上述真实错误修正参数，或将原因和所需操作转告用户。'),
@@ -156,12 +278,25 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
     async execute(args, exec) {
       const sessionId = sessionIdFrom(exec);
       const toolName = definition.name;
+      let release: (() => void) | undefined;
+      let tail: Promise<void> | undefined;
+      if (sessionId && toolName === 'planning_checklist_save') {
+        const previous = planningQueues.get(sessionId) ?? Promise.resolve();
+        const next = new Promise<void>(resolve => { release = resolve; });
+        tail = previous.then(() => next);
+        planningQueues.set(sessionId, tail);
+        await previous;
+      }
+      try {
+      if (exec?.signal?.aborted) throw new Error('Tool call aborted before execution');
       let toolCalls: ToolCalls | undefined;
       let signatureCalls: SignatureCalls | undefined;
       let sessionCalls: SessionCalls | undefined;
+      let schemaFingerprint: string | undefined;
 
       if (sessionId) {
         sessionCalls = sessionCallsFor(sessionId);
+        const policy = limitPolicyFor(toolName);
         if (options.taskId && options.getTaskUnblockSeq) {
           try {
             const unblockSeq = await options.getTaskUnblockSeq();
@@ -184,27 +319,80 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
           );
         }
         toolCalls = callsFor(sessionCalls, toolName);
+        if (toolName === 'planning_checklist_save') {
+          const violations = validateJsonSchemaValue(definition.parameters, args, '');
+          // Only identify documented path/type, enum and required-property violations. Unknown
+          // diagnostics remain subject to the ordinary signature and cost limits.
+          const keys = violations.map(v => {
+            const enumMatch = /^"([^"]+)" must be one of \[.*\]$/.exec(v);
+            if (enumMatch) return `enum:${enumMatch[1]}`;
+            if (/^missing required property "[^"]+"$/.test(v)
+              || /^"[^"]+" must be (an object|an array|a string|a number|an integer|a boolean|null)$/.test(v)) return v;
+            return undefined;
+          });
+          schemaFingerprint = keys.length && keys.every(k => k !== undefined) ? JSON.stringify(keys.sort()) : undefined;
+          if (schemaFingerprint && schemaFingerprint === toolCalls.schemaFingerprint && (toolCalls.schemaStreak ?? 0) >= 3) {
+            toolCalls.schemaRejected = (toolCalls.schemaRejected ?? 0) + 1;
+            throw new ToolArgsError([...violations, `相同参数结构错误连续 3 次；请修正所列字段，本次调用未执行（本会话第 ${toolCalls.schemaRejected} 次拦截）。`]);
+          }
+        }
         const signature = signatureOf(args);
         const knownSignature = toolCalls.signatures.get(signature);
-        if (knownSignature?.count !== undefined && knownSignature.count >= MAX_CALLS_PER_SIGNATURE) {
-          await handleLimit(toolName, 'signature', sessionCalls, toolCalls, knownSignature, options);
+        if (
+          !policy.skipSignatureLimit
+          && knownSignature?.count !== undefined
+          && knownSignature.count >= MAX_CALLS_PER_SIGNATURE
+        ) {
+          await handleLimit(toolName, 'signature', sessionCalls, toolCalls, knownSignature, options, policy);
         }
-        if (toolCalls.count >= MAX_CALLS_PER_TOOL) {
-          await handleLimit(toolName, 'tool', sessionCalls, toolCalls, knownSignature, options);
+        // Rate-limited tools count a call only when the minimum interval since the last
+        // counted call has elapsed. Calls inside the window still execute (they are free),
+        // so the model's own cadence can never be what trips the budget.
+        const now = Date.now();
+        const countsAgainstBudget = policy.minIntervalMs === undefined
+          || toolCalls.lastCountedAt === undefined
+          || now - toolCalls.lastCountedAt >= policy.minIntervalMs;
+        if (countsAgainstBudget && toolCalls.budgetCount >= policy.maxCallsPerTool) {
+          await handleLimit(toolName, 'tool', sessionCalls, toolCalls, knownSignature, options, policy);
+        }
+        // Absolute cost ceiling: bounds total executions even when the rate limit lets
+        // uncounted calls through. Kept separate from the counted budget so the two
+        // ceilings stay independently auditable.
+        if (policy.maxTotalCalls !== undefined && toolCalls.count >= policy.maxTotalCalls) {
+          await handleLimit(toolName, 'tool', sessionCalls, toolCalls, knownSignature, options, policy, 'total');
         }
         signatureCalls = knownSignature ?? { count: 0 };
         if (!knownSignature) toolCalls.signatures.set(signature, signatureCalls);
-        signatureCalls.count += 1;
+        if (toolName !== 'planning_checklist_save') signatureCalls.count += 1;
         toolCalls.count += 1;
+        if (countsAgainstBudget) {
+          toolCalls.budgetCount += 1;
+          toolCalls.lastCountedAt = now;
+        }
       }
 
+      if (exec?.signal?.aborted) throw new Error('Tool call aborted before execution');
       try {
         const result = await originalExecute.call(definition, args, exec);
-        if (toolCalls && signatureCalls) recordOutcome(toolCalls, signatureCalls, resultErrorText(result));
+        if (toolCalls && signatureCalls) {
+          recordOutcome(toolCalls, signatureCalls, resultErrorText(result));
+          if (toolName === 'planning_checklist_save') {
+            signatureCalls.count = resultErrorText(result) ? signatureCalls.count + 1 : 0;
+            toolCalls.schemaFingerprint = undefined; toolCalls.schemaStreak = 0;
+          }
+        }
         return result;
       } catch (error) {
         const detail = errorText(error).slice(0, 1500);
-        if (toolCalls && signatureCalls) recordOutcome(toolCalls, signatureCalls, detail);
+        if (toolCalls && signatureCalls) {
+          recordOutcome(toolCalls, signatureCalls, detail);
+          if (toolName === 'planning_checklist_save') {
+            signatureCalls.count += 1;
+            const fingerprint = error instanceof ToolArgsError ? schemaFingerprint : undefined;
+            toolCalls.schemaStreak = fingerprint ? (fingerprint === toolCalls.schemaFingerprint ? (toolCalls.schemaStreak ?? 0) + 1 : 1) : 0;
+            toolCalls.schemaFingerprint = fingerprint;
+          }
+        }
         if (error instanceof ToolArgsError) {
           throw new ToolArgsError([
             ...error.violations,
@@ -212,6 +400,10 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
           ]);
         }
         throw error;
+      }
+      } finally {
+        release?.();
+        if (sessionId && tail && planningQueues.get(sessionId) === tail) planningQueues.delete(sessionId);
       }
     },
   };

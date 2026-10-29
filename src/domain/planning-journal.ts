@@ -1,5 +1,13 @@
 import { canonicalDigest, type ArtifactRef } from './execution-contract.js';
 import { v2AcceptanceRequestId, type V2AcceptanceRequestBinding, type V2ChainAcceptanceReceipt } from './execution-contract-version.js';
+import { isAbsolute, normalize } from 'node:path';
+
+export interface PlanningFactsScope {
+  sessionId: string;
+  repoDir: string;
+  generation: string;
+}
+export interface PlanningFactsRecord { scope: PlanningFactsScope; refs: ArtifactRef[] }
 
 export interface PlanningScope {
   sessionId: string;
@@ -28,6 +36,8 @@ type PlanningJournalEnvelope<K extends string, P> = {
   seq: number; chainId: null; taskId: null; author: 'system'; at: number; kind: K; payload: P;
 };
 export type PlanningJournalEvent =
+  | PlanningJournalEnvelope<'planning/facts-begun', { scope: PlanningFactsScope }>
+  | PlanningJournalEnvelope<'planning/facts-recorded', { scope: PlanningFactsScope; ref: ArtifactRef }>
   | PlanningJournalEnvelope<'planning/scan-recorded', { scope: PlanningScope; ref: ArtifactRef }>
   | PlanningJournalEnvelope<'planning/scan-approved', { scope: PlanningScope; ref: ArtifactRef; approval: PlanningApprovalBinding }>
   | PlanningJournalEnvelope<'planning/write-intended', { scope: PlanningScope; ref: ArtifactRef; intent: PlanningWriteIntent }>
@@ -58,6 +68,36 @@ export function validPlanningScope(raw: unknown): raw is PlanningScope {
 export function validScanRef(raw: unknown): raw is ArtifactRef {
   return exact(raw, ['path', 'sha256', 'mediaType', 'complete']) && hash(raw.sha256)
     && raw.path === `objects/${raw.sha256}.json` && raw.mediaType === 'application/json' && raw.complete === true;
+}
+
+export function projectPlanningFactsJournal(events: readonly PlanningJournalEvent[]): Map<string, PlanningFactsRecord> {
+  const records = new Map<string, PlanningFactsRecord>();
+  const generations = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== 'planning/facts-begun' && event.kind !== 'planning/facts-recorded') continue;
+    const payload = event.payload;
+    const scope = payload?.scope;
+    if (event.chainId !== null || event.taskId !== null || event.author !== 'system' || !Number.isFinite(event.at)
+      || !exact(scope, ['sessionId', 'repoDir', 'generation']) || !text(scope.sessionId) || scope.sessionId === 'session_main'
+      || !text(scope.generation) || !text(scope.repoDir) || !isAbsolute(scope.repoDir) || normalize(scope.repoDir) !== scope.repoDir) {
+      throw new Error('[planning-facts-corrupt] Invalid facts event scope');
+    }
+    if (event.kind === 'planning/facts-begun') {
+      if (!exact(payload, ['scope']) || generations.has(scope.generation)) throw new Error('[planning-facts-corrupt] Reused planning generation');
+      generations.add(scope.generation);
+      records.set(scope.sessionId, { scope, refs: [] });
+      continue;
+    }
+    const recorded = event.payload as { scope: PlanningFactsScope; ref: ArtifactRef };
+    const prior = records.get(scope.sessionId);
+    if (!exact(recorded, ['scope', 'ref']) || !validScanRef(recorded.ref) || !prior
+      || canonicalDigest(prior.scope) !== canonicalDigest(scope)
+      || prior.refs.some(ref => canonicalDigest(ref) === canonicalDigest(recorded.ref))) {
+      throw new Error('[planning-facts-corrupt] Invalid, stale or duplicate facts reference');
+    }
+    prior.refs.push(recorded.ref);
+  }
+  return records;
 }
 export function planningScopeKey(scope: PlanningScope): string {
   if (!validPlanningScope(scope)) throw new Error('[runner-scan-pending-context] Invalid authenticated planning scope');
@@ -124,6 +164,7 @@ export function projectV2AcceptanceJournal(events: readonly PlanningJournalEvent
 
 export function projectPlanningJournal(events: readonly PlanningJournalEvent[]): Map<string, PendingRunnerScan> {
   projectV2AcceptanceJournal(events);
+  projectPlanningFactsJournal(events);
   const records = new Map<string, PendingRunnerScan>();
   let seq = 0;
   for (const event of events) {
@@ -131,7 +172,8 @@ export function projectPlanningJournal(events: readonly PlanningJournalEvent[]):
       || event.chainId !== null || event.taskId !== null || event.author !== 'system' || !Number.isFinite(event.at)) {
       throw new Error('[runner-scan-pending-corrupt] Invalid planning event envelope');
     }
-    if (event.kind === 'planning/acceptance-requested' || event.kind === 'planning/acceptance-decided') continue;
+    if (event.kind === 'planning/acceptance-requested' || event.kind === 'planning/acceptance-decided'
+      || event.kind === 'planning/facts-begun' || event.kind === 'planning/facts-recorded') continue;
     const payload = event.payload;
     if (!validPlanningScope(payload?.scope) || !validScanRef(payload?.ref)) throw new Error('[runner-scan-pending-corrupt] Invalid planning scope or artifact reference');
     const key = planningScopeKey(payload.scope);
