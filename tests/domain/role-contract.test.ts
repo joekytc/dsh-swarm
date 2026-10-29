@@ -268,6 +268,7 @@ describe('role delivery descriptor', () => {
         },
       };
       const planReview = (verdict: 'pass' | 'fail' | 'needs-evidence', overrides: Record<string, unknown> = {}) => ({
+        artifacts_path: '/workspace/openspec/changes/plan',
         review_evidence: {
           target: { kind: 'plan', taskId: 'plan-producer', policyRef: f.policy.ref, planRef: f.plan.ref },
           verdict,

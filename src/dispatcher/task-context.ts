@@ -8,7 +8,8 @@ import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
 import {
   describeRoleDelivery,
-  type DeliveryDescriptor,
+  PT_NESTED_REVIEW_PAGE_SCHEMA,
+  PT_REVIEW_ARTIFACT_LOCATIONS,
   type RoleContractRole,
   type RoleDeliverySchema,
 } from '../domain/role-contract.js';
@@ -23,6 +24,9 @@ import { legacyDErrorRouting, legacyDInstructions, legacyRoleInstructions } from
 import { resolveRoleContractView, resolveW3StopContractView } from './contract-view.js';
 import { describeDeliveryMount, renderRoleContract } from './contract-context.js';
 import { resolveApprovedTargetBranch } from './target-repo.js';
+import { requiredDeliveryKeys } from '../domain/delivery-contract.js';
+import { hasDeliveryEvidence, hasTddDeclaration } from '../domain/delivery-evidence.js';
+import { parseChainReport } from '../domain/im-message.js';
 
 /** 链规格卡上冻结的 TDD 计划；无卡/旧链 → null（不投影）。 */
 function tddPlanOf(state: BoardState, task: Task): TddPlanV1 | null {
@@ -100,6 +104,76 @@ function subagentDrivenSection(): string {
   ].join('\n');
 }
 
+/**
+ * legacy 路径的**任务事实段**（首卡与原卡续跑共用）。
+ *
+ * 2026-10-29 审计 B 实测（真实持久会话原文）：
+ *   - `ch_1_mvsbv33x` 的 t_7 续跑（会话 seq 92 / 139）与 t_1 续跑（seq 773）
+ *     **全部缺失** `## Body`（TARGET_REPO / TARGET_BRANCH 等任务事实）、`## Environment`
+ *     （父卡 branch / worktree_dir 预载）与 D 的「执行者职责」段；
+ *   - 后果：续跑的 D 看不到目标仓库与目标分支正文，只能靠穷举 7 条权威源自行得出
+ *     「target_branch 未解析」的同一结论，整卡预算消耗在逆向查找上。
+ *
+ * 这三段是**任务事实**（不是场景差异），首卡与续跑必须一致；
+ * 续跑只额外增加「本次恢复」。因此由同一组函数产出，避免两处各维护一套规则（同一事实一个源）。
+ */
+function legacyEnvironmentSection(task: Task, state: BoardState): string[] {
+  if (!((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd')) return [];
+  const environment = task.parents.flatMap(id => {
+    const metadata = state.handoffs.get(id)?.metadata ?? {};
+    const keys = task.assignee === 'd'
+      ? ['page_path', 'kb_url', 'branch', 'worktree_dir']
+      : ['page_path', 'branch', 'worktree_dir'];
+    return keys.flatMap(key => typeof metadata[key] === 'string' ? [`${key}=${metadata[key]}`] : []);
+  });
+  return environment.length ? ['## Environment\n' + environment.join('\n')] : [];
+}
+
+/** D(execute) 的「执行者职责」段（首卡与续跑共用；返工卡用定点修复变体）。 */
+function legacyExecutorDutySection(task: Task, state: BoardState): string[] {
+  if (!(task.assignee === 'd' && task.mode === 'execute')) return [];
+  const checklistRequired = state.chains.get(task.chainId)?.checklistContractVersion === 1;
+  const completionFields = checklistRequired
+    ? '接收端必带 changed_files、commit_hash 或 push、tdd，以及 metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）；下游建议填写 metadata.branch（当前执行 worktree 实际检出的 feature 分支）、verification 与 pre_existing_failures，缺失不会拒绝 legacy complete'
+    : '接收端必带 changed_files、commit_hash 或 push、tdd（本链非 checklist-v1，worktree_dir 不受校验）；下游建议填写 metadata.branch（当前执行 worktree 实际检出的 feature 分支）、verification 与 pre_existing_failures，缺失不会拒绝 legacy complete';
+  if (task.reworkOfTaskId) {
+    return [`## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会以规范路径执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门或命令失败。仓库身份核验不是沙箱，执行策略仍为 danger-full-access，可访问宿主其他文件与进程。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令，不额外跑 build。complete metadata：${completionFields}（tdd 代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。`];
+  }
+  const sections = [`## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 danger-full-access，可访问宿主文件与进程；闸只核验 worktree 与 TARGET_REPO 同属一个 Git 仓库并使用规范路径，这不是沙箱。不要做只读对齐/校验交差。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门或命令失败。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令，不额外跑 build/打包。因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata：${completionFields}。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。`];
+  const subagentDriven = subagentDrivenSection();
+  if (subagentDriven) sections.push(subagentDriven);
+  return sections;
+}
+
+/** Legacy P role guidance must use the same conditional checklist contract as the receiver. */
+function legacyRoleSection(state: BoardState, task: Task, mode: 'remote' | 'local'): string {
+  const text = legacyRoleInstructions(task, mode);
+  if (task.assignee !== 'p') return text;
+  const checklistRequired = state.chains.get(task.chainId)?.checklistContractVersion === 1;
+  const receiverLine = checklistRequired
+    ? '- 交接 metadata 带 artifacts_path 绝对路径、合法 pt_decision 与 v1 checklist_contract。needed=true/false 均写具体 reason；按实现包和实质风险判断，不以文档数量机械触发。'
+    : '- 交接 metadata 带 artifacts_path 绝对路径、合法 pt_decision；本链非 checklist-v1，不要求 checklist_contract。needed=true/false 均写具体 reason；按实现包和实质风险判断，不以文档数量机械触发。';
+  return text.replace(/^- 交接 metadata 带 artifacts_path.*$/m, receiverLine);
+}
+
+/** `## Body`（任务正文事实；D 卡剥离非阻断的 PT 建议）。首卡与续跑共用。 */
+function legacyBodySection(task: Task, state: BoardState, resume = false): string[] {
+  if (!task.body) return [];
+  // Resume replays only persisted task facts. Detached/synthetic task copies must not inject arbitrary body content.
+  if (resume && state.tasks.get(task.id)?.body !== task.body) return [];
+  return [`## Body
+${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`];
+}
+
+/** 任务事实三段（Environment / 执行者职责 / Body）——首卡与续跑共用的唯一产出点。 */
+function legacyTaskFactsSections(task: Task, state: BoardState, resume = false): string[] {
+  return [
+    ...legacyEnvironmentSection(task, state),
+    ...legacyExecutorDutySection(task, state),
+    ...legacyBodySection(task, state, resume),
+  ];
+}
+
 /** PT 已通过后留档的非阻塞建议不属于 D 当前交付范围，避免随任务体重复注入。 */
 function stripNonblockingPtAdvice(body: string): string {
   if (!body.includes('PT pass 留档的非阻塞建议')) return body;
@@ -132,141 +206,232 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
     && semanticParentDeps(state.tasks.values(), task.chainId, 'w', 'kb').some(x => x.assignee === 'd') ? 'w3' : null;
 }
 
-interface LegacyDeliveryContract {
-  descriptor: DeliveryDescriptor | null;
+type LegacyDeliveryRole = 'p' | 'pt' | 'w2' | 'w3' | 'd' | 'dt';
+
+interface LegacyReceiverFacts {
+  role: LegacyDeliveryRole | null;
+  receiverKeys: string[];
+  downstreamKeys: string[];
   schema: RoleDeliverySchema | null;
-  /** Top-level keys derived from the descriptor schema, not a second hand-written list. */
-  completeKeys: string[];
-  fallback: string[];
+  mount: 'metadata' | null;
+  guidance: string[];
+  example: Record<string, unknown> | null;
+  fallbackReason: string | null;
 }
 
 function legacyDescriptorRole(task: Task, state: BoardState): RoleContractRole | null {
   if (task.assignee === 'p' || task.assignee === 'pt' || task.assignee === 'd' || task.assignee === 'dt' || task.assignee === 'v') {
     return task.assignee;
   }
-  if (task.assignee === 'w' && task.mode === 'kb') return isV2W3Task(state, task) ? 'w3' : 'w2';
+  if (task.assignee === 'w' && task.mode === 'kb') {
+    const parentTasks = task.parents.map(parentId => state.tasks.get(parentId)).filter((parent): parent is Task => parent !== undefined);
+    const hasPlanParent = parentTasks.some(parent => parent.assignee === 'p' && parent.mode === 'openspec');
+    const hasDeliveryParent = parentTasks.some(parent => parent.assignee === 'd' && parent.mode === 'execute');
+    // Match the role toolset consumer: a D parent is W3; other durable input is W2.
+    if (hasDeliveryParent) return 'w3';
+    return 'w2';
+  }
   return null;
 }
 
-/**
- * Legacy uses the shared descriptor as the only source of the field structure it can expose.
- * W2/W3 publication is v2-only. Legacy manifests that structure while explicitly withholding
- * `publication`, because the legacy receiver reads only kb_url/page_path and would otherwise
- * promise a rule it never enforces. D/DT lack v2 plan items, so the descriptor's deliberate
- * fail-closed throw becomes an explicit legacy-only fallback instead of a prompt-build failure.
- */
-function legacyDeliveryContract(state: BoardState, task: Task): LegacyDeliveryContract {
-  const role = legacyDescriptorRole(task, state);
+function legacyReceiverFacts(state: BoardState, task: Task): LegacyReceiverFacts {
+  const role = legacyDescriptorRole(task, state) as LegacyDeliveryRole | null;
+  const chain = state.chains.get(task.chainId);
+  if (!chain) throw new Error(`missing chain binding for task ${task.id}`);
   if (!role) {
     return {
-      descriptor: null,
-      schema: null,
-      completeKeys: [],
-      fallback: [
-        '## Legacy delivery contract fallback',
-        '- 当前角色/模式没有可用的 descriptor；不宣告未生成的可执行 schema、规则或示例。',
-        '- complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。',
-      ],
+      role: null, receiverKeys: [], downstreamKeys: [], schema: null, mount: null, example: null, guidance: [],
+      fallbackReason: 'current task role/mode has no legacy receiver delivery contract',
     };
   }
-
-  let descriptor: DeliveryDescriptor;
+  const pRequired = requiredDeliveryKeys('p', 'openspec');
+  const ptArtifact = PT_REVIEW_ARTIFACT_LOCATIONS
+    .filter(location => location.legacySchema)
+    .map(location => location.completeKey)
+    .join('|');
+  const dReceiverKeys = ['changed_files', 'commit_hash|push', 'tdd', ...(chain.checklistContractVersion === 1 ? ['worktree_dir'] : [])];
+  const dDownstreamKeys = ['branch', 'verification', 'pre_existing_failures'];
+  const wRequired = requiredDeliveryKeys('w', 'kb');
+  const reportKeys = Object.keys(parseChainReport({
+    requirement: 'x', status: 'x', branch: 'x', acceptance: 'x', verification: 'x', leftovers: [], todos: [],
+  }) ?? {});
+  let descriptorProperties: Readonly<Record<string, RoleDeliverySchema>> = {};
+  let descriptorFallbackReason: string | null = null;
   try {
-    descriptor = describeRoleDelivery(role, { phase: role, items: [], featurePushRequired: false });
+    descriptorProperties = describeRoleDelivery(role, { phase: role, items: [], featurePushRequired: false }).schema.properties ?? {};
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    if ((role === 'd' || role === 'dt') && reason === 'D/DT delivery requires non-empty current plan items') {
-      return {
-        descriptor: null,
-        schema: null,
-        completeKeys: ['changed_files', 'commit_hash|push', 'worktree_dir', 'tdd'],
-        fallback: [
-          '## Legacy delivery contract fallback',
-          `- ${reason}。本 legacy 链没有 v2 current plan，接收端仍按既有 legacy 校验。`,
-          ...(role === 'd' ? [
-            '- legacy 接收端实际要求：changed_files 与 commit_hash|push 至少其一、worktree_dir(absolute execution path)、tdd（test_files 或 skipped.reason）。',
-            '- complete metadata fields: changed_files, commit_hash|push, worktree_dir, tdd',
-          ] : [
-            '- legacy 接收端实际要求：review_evidence 含 verdict 与 issues；DT 还校验 test、build/typecheck、lint、diff、git、openCodeReview、tdd，以及 test.runner 与 D 声明一致。',
-            '- complete metadata fields: review_evidence',
-          ]),
-          '- 不宣告未生成的可执行 schema、规则或示例。',
-        ],
-      };
-    }
+    descriptorFallbackReason = error instanceof Error ? error.message : String(error);
+  }
+  const pDecisionLegacy: RoleDeliverySchema = {
+    anyOf: [
+      { type: 'object', properties: { needed: { const: false }, reason: { type: 'string', minLength: 1 } }, required: ['needed'] },
+      { type: 'object', properties: { needed: { const: true }, reason: { type: 'string', minLength: 1 } }, required: ['needed', 'reason'] },
+    ],
+  };
+  const checklistContractLegacy: RoleDeliverySchema = {
+    type: 'object',
+    properties: {
+      checklistContractVersion: { const: 1 },
+      artifactsPath: { type: 'string', minLength: 1 },
+      tasksPath: { type: 'string', minLength: 1 },
+    },
+    required: ['checklistContractVersion', 'artifactsPath', 'tasksPath'],
+  };
+  const tddLegacy: RoleDeliverySchema = {
+    anyOf: [
+      { type: 'object', properties: { test_files: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }, test_first: { type: 'boolean' } }, required: ['test_files'] },
+      { type: 'object', properties: { skipped: { type: 'object', properties: { reason: { type: 'string', minLength: 1 } }, required: ['reason'] } }, required: ['skipped'] },
+    ],
+  };
+  const reviewEvidenceLegacy: RoleDeliverySchema = {
+    type: 'object',
+    properties: {
+      verdict: { enum: ['pass', 'fail'] },
+      issues: { type: 'array', items: { type: 'object' } },
+      reviewPage: PT_NESTED_REVIEW_PAGE_SCHEMA,
+    },
+    required: ['verdict', 'issues'],
+  };
+  const properties: Readonly<Record<string, RoleDeliverySchema>> = {
+    ...descriptorProperties,
+    artifacts_path: { type: 'string' as const, minLength: 1 },
+    checklist_contract: checklistContractLegacy,
+    pt_decision: pDecisionLegacy,
+    review_evidence: reviewEvidenceLegacy,
+    reviewPage: PT_REVIEW_ARTIFACT_LOCATIONS.find(location => location.completeKey === 'reviewPage')!.valueSchema,
+    changed_files: { type: 'array' as const, items: { type: 'string' as const, minLength: 1 }, minItems: 1 },
+    commit_hash: { type: 'string' as const, minLength: 1 },
+    push: { anyOf: [{ const: true }, { type: 'string' as const, minLength: 1 }] },
+    worktree_dir: { type: 'string' as const, minLength: 1 },
+    tdd: tddLegacy,
+    branch: { type: 'string' as const, minLength: 1 },
+    verification: { type: 'object' },
+    pre_existing_failures: { type: 'array' },
+    kb_url: { type: 'string' as const },
+    page_path: { type: 'string' as const, minLength: 1 },
+  };
+  const schemaForP = (): RoleDeliverySchema => {
+    const required = [...pRequired, ...(chain.checklistContractVersion === 1 ? ['checklist_contract'] : [])];
+    return { type: 'object', properties: Object.fromEntries(required.map(key => [key, properties[key]!])), required };
+  };
+  const schemaForPt = (): RoleDeliverySchema => {
+    const reviewPageVariant: RoleDeliverySchema = {
+      ...reviewEvidenceLegacy,
+      required: ['verdict', 'issues', 'reviewPage'],
+    };
+    const artifactsPath = PT_REVIEW_ARTIFACT_LOCATIONS.find(location => location.completeKey === 'artifacts_path')!;
+    const topLevelAlias = PT_REVIEW_ARTIFACT_LOCATIONS.find(location => location.completeKey === 'reviewPage')!;
     return {
-      descriptor: null,
-      schema: null,
-      completeKeys: [],
-      fallback: [
-        '## Legacy delivery contract fallback',
-        '- descriptor 未生成可执行合同；不宣告未生成的可执行 schema、规则或示例。',
-        '- complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。',
+      type: 'object',
+      properties: {
+        review_evidence: reviewEvidenceLegacy,
+        artifacts_path: properties['artifacts_path']!,
+        reviewPage: properties['reviewPage']!,
+      },
+      anyOf: [
+        { type: 'object', properties: { review_evidence: reviewEvidenceLegacy, artifacts_path: properties['artifacts_path']! }, required: ['review_evidence', artifactsPath.completeKey] },
+        { type: 'object', properties: { review_evidence: reviewPageVariant }, required: ['review_evidence'] },
+        { type: 'object', properties: { review_evidence: reviewEvidenceLegacy, reviewPage: properties['reviewPage']! }, required: ['review_evidence', topLevelAlias.completeKey] },
       ],
     };
-  }
-
-  let schema = descriptor.schema;
-  if (role === 'w2') {
-    const properties = schema.properties ?? {};
-    schema = {
-      ...schema,
-      properties: {
-        page_path: properties['page_path'],
-        kb_url: properties['kb_url'],
-      },
-      required: (schema.required ?? []).filter(key => key !== 'publication'),
-    } as RoleDeliverySchema;
-  }
-  const required = schema.type === 'object' ? schema.required ?? [] : [];
-  let completeKeys = required.length > 0
-    ? [...required]
-    : schema.type === 'object' ? Object.keys(schema.properties ?? {}) : [];
-  if (role === 'w2') completeKeys = ['kb_url', 'page_path'].filter(key => completeKeys.includes(key));
-  return {
-    descriptor,
-    schema,
-    completeKeys,
-    fallback: [],
   };
+  const schemaForD = (): RoleDeliverySchema => ({
+    type: 'object',
+    properties: Object.fromEntries([...dReceiverKeys, ...dDownstreamKeys]
+      .filter(key => key !== 'commit_hash|push')
+      .map(key => [key, properties[key]!])),
+    required: dReceiverKeys.filter(key => key !== 'commit_hash|push'),
+    anyOf: [
+      { type: 'object', properties: { changed_files: properties['changed_files']!, commit_hash: properties['commit_hash']!, tdd: properties['tdd']!, ...(chain.checklistContractVersion === 1 ? { worktree_dir: properties['worktree_dir']! } : {}) }, required: chain.checklistContractVersion === 1 ? ['changed_files', 'commit_hash', 'tdd', 'worktree_dir'] : ['changed_files', 'commit_hash', 'tdd'] },
+      { type: 'object', properties: { changed_files: properties['changed_files']!, push: properties['push']!, tdd: properties['tdd']!, ...(chain.checklistContractVersion === 1 ? { worktree_dir: properties['worktree_dir']! } : {}) }, required: chain.checklistContractVersion === 1 ? ['changed_files', 'push', 'tdd', 'worktree_dir'] : ['changed_files', 'push', 'tdd'] },
+    ],
+  });
+  const dtReviewVariant = (verdict: 'pass' | 'fail'): RoleDeliverySchema => ({
+    type: 'object',
+    properties: {
+      verdict: { const: verdict },
+      issues: { type: 'array', items: { type: 'object' } },
+      test: { type: 'object', properties: { exit: verdict === 'pass' ? { const: 0 } : { type: 'number' }, runner: { const: String(tddRuntimeOf(state, task)?.['runner'] ?? 'vitest') } }, required: ['exit', 'runner'] },
+      build: { type: 'object' },
+      typecheck: { type: 'object' },
+      lint: { type: 'object' },
+      diff: { type: 'object' },
+      git: { type: 'object' },
+      openCodeReview: { type: 'object' },
+      tdd: tddLegacy,
+      tddUnavailableApproved: { const: true },
+    },
+    required: [
+      'verdict', 'issues', 'test', 'lint', 'diff', 'git', 'openCodeReview', 'tdd',
+      ...(tddPlanOf(state, task)?.mode === 'unavailable' ? ['tddUnavailableApproved'] : []),
+    ],
+    anyOf: [{ type: 'object', properties: { build: { type: 'object' } }, required: ['build'] }, { type: 'object', properties: { typecheck: { type: 'object' } }, required: ['typecheck'] }],
+  });
+  const schemaForDt = (): RoleDeliverySchema => ({
+    type: 'object',
+    properties: { review_evidence: { anyOf: [dtReviewVariant('pass'), dtReviewVariant('fail')] } },
+    required: ['review_evidence'],
+  });
+  const schemaForW = (): RoleDeliverySchema => ({
+    type: 'object',
+    properties: {
+      ...Object.fromEntries(wRequired.map(key => [key, properties[key]!])),
+      ...(role === 'w3' && properties['report'] ? { report: properties['report'] } : {}),
+    },
+    required: wRequired,
+  });
+  const schema = role === 'p' ? schemaForP()
+    : role === 'pt' ? schemaForPt()
+      : role === 'd' ? schemaForD()
+        : role === 'dt' ? schemaForDt()
+          : schemaForW();
+  const receiverKeys = role === 'p' ? schemaForP().required as string[]
+    : role === 'pt' ? ['review_evidence', ptArtifact]
+      : role === 'd' ? dReceiverKeys
+        : role === 'dt' ? ['review_evidence']
+          : wRequired;
+  const guidance = role === 'p'
+    ? [`- legacy 接收端机械校验：${receiverKeys.join('、')}；pt_decision 必须含布尔 needed，needed=true 时含非空 reason。`]
+    : role === 'pt'
+      ? [`- legacy 接收端机械校验：review_evidence.verdict、review_evidence.issues 与 ${ptArtifact} 之一；target 等 v2 字段不受校验。verdict=fail 必须至少一条未解决的 critical/high issue。`,
+        ...PT_REVIEW_ARTIFACT_LOCATIONS.filter(location => location.legacySchema).map(location => `- ${location.guidance}`)]
+      : role === 'd'
+        ? [chain.checklistContractVersion === 1
+          ? '- legacy 接收端机械校验：非空 changed_files、commit_hash|push 之一、tdd 声明，以及 checklist-v1 链的 worktree_dir(absolute execution path)。'
+          : '- legacy 接收端机械校验：非空 changed_files、commit_hash|push 之一、tdd 声明；本链非 checklist-v1，worktree_dir(absolute execution path) 不受校验。',
+          'legacy 下游消费但不强制：metadata.branch（消费点 task-context 的 DT 证据注入、merge-gate、kanban-service 合入请求，以及 v2 validateGitDelivery）是该 worktree 实际检出的 feature 分支；verification 与 pre_existing_failures（消费点 task-context 的 DT parent evidence 注入）分别记录自检事实与范围外既有失败。legacy complete 不因缺失而拒绝；缺少事实会使下游核验与收尾不完整。']
+        : role === 'dt'
+          ? ['- legacy 接收端机械校验 review_evidence；DT 还校验 test、build|typecheck、lint、diff、git、openCodeReview、tdd，以及 test.runner 与 D 声明一致。']
+          : ['- legacy 接收端机械校验：kb_url、page_path（均为 handoff.metadata 顶层键）。',
+            ...(role === 'w3' ? [`- optional W3 report fields: ${reportKeys.join(',')}`] : [])];
+  const example = role === 'p'
+    ? { artifacts_path: '<absolute openspec change path>', pt_decision: { needed: false }, ...(chain.checklistContractVersion === 1 ? { checklist_contract: { checklistContractVersion: 1, artifactsPath: '<absolute openspec change path>', tasksPath: '<artifactsPath>/tasks.md' } } : {}) }
+    : role === 'pt'
+      ? { review_evidence: { verdict: 'pass', issues: [] }, artifacts_path: '<absolute inherited artifacts path>' }
+      : role === 'd'
+        ? { changed_files: ['<repo-relative path>'], commit_hash: '<commit>', branch: '<feature branch>', verification: { focused_tests: '<exit and result>' }, pre_existing_failures: [], tdd: { test_files: ['<test path>'], test_first: true }, ...(chain.checklistContractVersion === 1 ? { worktree_dir: '/repo/.worktrees/feature' } : {}) }
+        : role === 'dt' ? { review_evidence: { verdict: 'pass', issues: [], test: { exit: 0, runner: String(tddRuntimeOf(state, task)?.['runner'] ?? 'vitest') }, build: { exit: 0 }, lint: { exit: 0 }, diff: { files: ['<repo-relative path>'] }, git: { branch: '<feature branch>' }, openCodeReview: { conclusion: 'pass' }, tdd: { test_files: ['<test path>'], test_first: true }, ...(tddPlanOf(state, task)?.mode === 'unavailable' ? { tddUnavailableApproved: true } : {}) } }
+          : { kb_url: '<KB url>', page_path: '<KB page path>' };
+  const downstreamKeys = role === 'd' ? dDownstreamKeys : [];
+  return { role, receiverKeys, downstreamKeys, schema, mount: 'metadata', guidance, example, fallbackReason: descriptorFallbackReason };
 }
 
 function legacyDeliverySection(state: BoardState, task: Task): string {
-  const contract = legacyDeliveryContract(state, task);
-  if (!contract.descriptor || !contract.schema) return contract.fallback.join('\n');
-  let example = contract.descriptor.examples[0];
-  if ((task.assignee === 'w') && task.mode === 'kb') {
-    const missingFields = example?.['missingFields'];
-    if (Array.isArray(missingFields)) {
-      example = {
-        ...example,
-        missingFields: missingFields.filter(field => typeof field !== 'string' || !field.startsWith('publication.')),
-      };
-    }
-  }
-  return [
+  const facts = legacyReceiverFacts(state, task);
+  const lines = [
     '## Delivery contract',
-    `- complete metadata fields: ${contract.completeKeys.join(', ')}`,
-    ...(task.assignee === 'p' ? [
-      '- legacy 接收端实际机械校验：artifacts_path、pt_decision；chain.checklistContractVersion=1 时另校验 checklist_contract。execution_plan、pt_risk 仅为 descriptor 合同字段，legacy 接收端不校验。',
-    ] : []),
-    ...(task.assignee === 'pt' ? [
-      '- artifacts_path|reviewPage（两者均为 metadata 顶层键）之一为 legacy 必交别名。',
-      '- legacy 接收端机械校验 review_evidence.verdict、review_evidence.issues 与 artifacts_path|reviewPage（后两者均为 metadata 顶层键）之一。',
-      '- review_evidence.target 等其余字段仅属 descriptor 合同，legacy 接收端不校验。',
-    ] : []),
-    ...(task.assignee === 'w' && task.mode === 'kb' ? [
-      '- legacy 接收端实际机械校验：kb_url、page_path（均为 handoff.metadata 顶层键）。',
-    ] : []),
-    describeDeliveryMount(contract.descriptor.mount),
-    `- exact output schema: ${JSON.stringify(contract.schema)}`,
-    `- shape example: ${JSON.stringify(example)}`,
-    `- delivery rules: ${contract.descriptor.ruleIds.filter(rule => task.assignee !== 'w' || rule !== 'publication-receipt-matches').join(', ') || 'none applicable'}`,
-  ].join('\n');
+    `- complete metadata fields: ${facts.receiverKeys.join(', ') || 'summary'}`,
+    ...facts.guidance,
+  ];
+  if (facts.mount) lines.push(describeDeliveryMount(facts.mount));
+  if (facts.schema) lines.push(`- exact output schema: ${JSON.stringify(facts.schema)}`);
+  if (facts.example) lines.push(`- shape example: ${JSON.stringify(facts.example)}`);
+  if (facts.fallbackReason) lines.push(`- fallback reason: ${facts.fallbackReason}`, '- complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。');
+  return lines.join('\n');
 }
 
 function completeKeys(state: BoardState, task: Task): string {
-  return legacyDeliveryContract(state, task).completeKeys.join(',') || 'summary';
+  return legacyReceiverFacts(state, task).receiverKeys.join(',') || 'summary';
 }
 
 function executionContractMode(state: BoardState, task: Task): ExecutionContractMode {
@@ -449,7 +614,12 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(state, task)}`,
   ];
   parts.push(legacyDeliverySection(state, task));
-  parts.push(legacyRoleInstructions(task, configProvider.mode));
+  parts.push(legacyRoleSection(state, task, configProvider.mode));
+  // 原卡续跑必须保留任务事实与执行者职责（2026-10-29 审计 B 实测：真实链 t_7 续跑 seq 92/139
+  // 与 t_1 续跑 seq 773 全部缺 ## Body / ## Environment / 执行者职责 —— 续跑因此看不到
+  // TARGET_REPO / TARGET_BRANCH / 父卡 branch 与 worktree_dir，只能靠穷举权威源自行得出结论）。
+  // 首卡与续跑共用同一组投影函数，避免两处各维护一套规则（同一事实一个源）。
+  parts.push(...legacyTaskFactsSections(task, state, true));
   if (task.assignee === 'd' && task.mode === 'execute') {
     parts.push(legacyDInstructions(tddPlanOf(state, task)));
     parts.push(dDeliverySourceSection(task, state));
@@ -501,35 +671,20 @@ export function buildContext(
   if (resume) return resumeDelta(task, state, configProvider);
   const parts: string[] = [`# Task ${task.id}: ${task.title}`, protocolHeader(state, task), `assignee=${task.assignee} mode=${task.mode}`];
   parts.push(legacyDeliverySection(state, task));
-  parts.push(legacyRoleInstructions(task, configProvider.mode));
+  parts.push(legacyRoleSection(state, task, configProvider.mode));
   if (task.assignee === 'd') parts.push(legacyDErrorRouting());
-  if ((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd') {
-    const environment = task.parents.flatMap(id => {
-      const metadata = state.handoffs.get(id)?.metadata ?? {};
-      const keys = task.assignee === 'd'
-        ? ['page_path', 'kb_url', 'branch', 'worktree_dir']
-        : ['page_path', 'branch', 'worktree_dir'];
-      return keys.flatMap(key => typeof metadata[key] === 'string' ? [`${key}=${metadata[key]}`] : []);
-    });
-    if (environment.length) parts.push('## Environment\n' + environment.join('\n'));
-  }
+  parts.push(...legacyEnvironmentSection(task, state));
   // 权限提示仅对受限角色显示（v 无写、d/execute 全权、p/w 全权但受工具级写护栏约束——写边界不靠 prompt 软约束）
   if (task.assignee !== 'v' && !(task.assignee === 'd' && task.mode === 'execute') && task.assignee !== 'p' && task.assignee !== 'w') {
     parts.push('权限提示：你的权限范围固定在会话工作区（workspace-write），越权操作（如 sandbox_permissions 升级写工作区外）会被自动拒绝且不可重试。遇到拒绝不要重试被拒操作，改用工作区内可行方式记录结果，然后调用 kanban_complete。');
   }
   // D(execute) = 唯一执行者（danger-full-access，无权限提示）——目标仓库内实际写代码 + git 提交推送
   if (task.assignee === 'd' && task.mode === 'execute') {
-    if (task.reworkOfTaskId) parts.push('## 执行者职责\n按本轮 issues/refs 定点修复；保留 TDD、测试、构建、feature 分支提交和交付义务。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会以规范路径执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified，task/gate-failed 可能是执行前置门或命令失败。仓库身份核验不是沙箱，执行策略仍为 danger-full-access，可访问宿主其他文件与进程。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类，ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令、不额外跑 build。complete metadata 必须带 changed_files、commit_hash 或 push、metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算）、tdd（代码必须 runner/command/source/test_files/test_first；仅文档配置可 skipped.reason）。');
-    else {
-      parts.push('## 执行者职责\n你是链路唯一执行者（不是只读对齐/校验）：在目标仓库（见 Body 的 TARGET_REPO）内 git worktree/branch → 按规格卡 solution/testing 改代码/README → git commit → git push → 自检（跑测试/构建）。本会话为 danger-full-access，可访问宿主文件与进程；闸只核验 worktree 与 TARGET_REPO 同属一个 Git 仓库并使用规范路径，这不是沙箱。不要做只读对齐/校验交差。complete 时只有 gates.enabled=true 且目标仓库绑定、command/source、test_files、分支等前置门均通过后，闸才会执行 tdd.command；关闭开关时 gateHook 静默跳过且不产事件，legacy 缺 command/source 或其他前置问题也可能跳过或打回。闸结果不能替代你自己的测试证据；complete 本身不证明命令运行。只有 system task/gate-passed 证明闸已执行并接受 D 声明命令；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门或命令失败。裁决按结构性事实：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失/调用被拒也归环境类留痕、不计账；任何非零退出码（包括 126/127、command not found）均打回；退出码为 0 但明确失败标记也打回。输出文字不能把非零退出码改判环境类。闸只跑该命令，不额外跑 build/打包。因此 command 必须是 argv 形式的单条命令、source 必须指向项目里真有这条命令的文件。调用 kanban_complete 时 metadata 必须带 git 产物证据：changed_files（v1 checklist 链为非空 string[] 仓库相对路径）+ commit_hash 与 push 至少其一 + metadata.worktree_dir（当前执行 worktree 的非空绝对路径；task body 路径不算），否则完成会被拒绝、链路不会收尾。v1 链仅在 changed_files 全为文档/配置路径（可含 tasks.md）时可声明 tdd.skipped；包含代码路径必须提供 TDD 证据。');
-      const subagentDriven = subagentDrivenSection();
-      if (subagentDriven) parts.push(subagentDriven);
-    }
+    parts.push(...legacyExecutorDutySection(task, state));
     parts.push(legacyDInstructions(tddPlanOf(state, task)));
     parts.push(dDeliverySourceSection(task, state));
   }
-  if (task.body) parts.push(`## Body
-${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
+  parts.push(...legacyBodySection(task, state));
   const tddPlan = tddPlanSection(state, task);
   if (tddPlan) parts.push(tddPlan);
   if (task.assignee === 'dt') {

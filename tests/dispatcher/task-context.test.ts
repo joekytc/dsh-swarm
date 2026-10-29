@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,21 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
+
+let previousDshHome: string | undefined;
+let isolatedDshHome: string;
+
+beforeEach(() => {
+  previousDshHome = process.env.DSH_HOME;
+  isolatedDshHome = mkdtempSync(join(tmpdir(), 'task-context-dsh-home-'));
+  process.env.DSH_HOME = isolatedDshHome;
+});
+
+afterEach(() => {
+  if (previousDshHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = previousDshHome;
+  rmSync(isolatedDshHome, { recursive: true, force: true });
+});
 
 describe('tdd plan projection', () => {
   const existing = {
@@ -293,11 +308,11 @@ describe('task context', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('requires D completion metadata to include the absolute execution worktree path', async () => {
+  it('states checklist-v1 D worktree requirements without imposing them on legacy-null chains', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-'));
     try {
       const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'D context', ownerSessionId: 's' }, 'human');
+      const chain = await service.createChain({ title: 'D context', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
       const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
       const state = await service.snapshot();
       const configProvider = { mode: 'remote' } as unknown as Parameters<typeof buildContext>[0];
@@ -308,6 +323,84 @@ describe('task context', () => {
       expect(context).not.toContain('## D gate event summary');
       const resumeContext = buildContext(configProvider, task, state, true);
       expect(resumeContext).toContain('worktree_dir(absolute execution path)');
+      expect(resumeContext).toContain('metadata.branch');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps prompt exact-output required keys inside properties and out of the downstream-only set', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-d-schema-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'D schema', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      const prompt = buildContext(
+        { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0],
+        task,
+        await service.snapshot(),
+        false,
+      );
+      const line = prompt.split('\n').find(candidate => candidate.startsWith('- exact output schema: '));
+      expect(line).toBeDefined();
+      const schema = JSON.parse(line!.slice('- exact output schema: '.length)) as {
+        properties?: Record<string, unknown>;
+        required?: string[];
+        anyOf?: Array<{ properties?: Record<string, unknown>; required?: string[] }>;
+      };
+      const properties = new Set(Object.keys(schema.properties ?? {}));
+      const required = new Set(schema.required ?? []);
+      expect([...required].filter(key => !properties.has(key))).toEqual([]);
+      for (const key of ['branch', 'verification', 'pre_existing_failures']) expect(required).not.toContain(key);
+      expect(prompt).toContain('下游建议填写 metadata.branch');
+      expect(prompt).toContain('缺失不会拒绝 legacy complete');
+      for (const branch of schema.anyOf ?? []) {
+        const branchProperties = new Set(Object.keys(branch.properties ?? {}));
+        expect((branch.required ?? []).filter(key => !branchProperties.has(key))).toEqual([]);
+        expect(branch.required ?? []).not.toContain('branch');
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('allows a legacy D task to complete when downstream-only fields are absent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-d-complete-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'D complete', ownerSessionId: 's', workspaceDir: dir }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      await service.claimTask(task.id, 'system');
+      await expect(service.completeTask(task.id, {
+        summary: 'delivered receiver fields only',
+        metadata: {
+          changed_files: ['src/example.ts'],
+          commit_hash: 'abcdef0',
+          tdd: { test_files: ['tests/example.test.ts'], test_first: true },
+        },
+        completedAt: Date.now(),
+      }, 'd', { boundTaskId: task.id })).resolves.toMatchObject({ id: task.id, status: 'done' });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps checklist_contract conditional on the persisted chain version for P prompts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-p-checklist-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
+      for (const version of [1, null] as const) {
+        const chain = await service.createChain({
+          title: `P checklist ${version ?? 'legacy'}`,
+          ownerSessionId: 's',
+          ...(version === 1 ? { checklistContractVersion: 1 as const } : {}),
+        }, 'human');
+        const task = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+        const prompt = buildContext(provider, task, await service.snapshot(), false);
+        const mechanicalLine = prompt.split('\n').find(line => line.startsWith('- legacy 接收端机械校验'));
+        if (version === 1) {
+          expect(mechanicalLine).toContain('checklist_contract');
+          expect(prompt).toContain('v1 checklist_contract');
+        } else {
+          expect(mechanicalLine).not.toContain('checklist_contract');
+          expect(prompt).toContain('本链非 checklist-v1，不要求 checklist_contract');
+        }
+      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -481,8 +574,11 @@ describe('task context', () => {
 
       const context = buildContext({ mode: 'remote' } as never, pt, state, false);
       const resume = buildContext({ mode: 'remote' } as never, pt, state, true);
-      expect(resume).toContain('artifacts_path|reviewPage（两者均为 metadata 顶层键）');
-      expect(resume).not.toContain('review_evidence.reviewPage');
+      expect(resume).toContain('artifacts_path|review_evidence.reviewPage');
+      expect(resume).toContain('artifacts_path 位于 handoff.metadata 顶层');
+      expect(resume).toContain('review_evidence.reviewPage 位于 handoff.metadata.review_evidence 内');
+      expect(resume).toContain('顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage');
+      expect(resume).not.toContain('两者均为 metadata 顶层键');
       expect(context).toContain('PT_TASK_DELTA');
       expect(context).toContain('/repo/openspec/changes/set-state');
       expect(context).toContain('"needed":true');

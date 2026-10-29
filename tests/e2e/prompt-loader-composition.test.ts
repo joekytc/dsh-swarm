@@ -136,7 +136,11 @@ describe('published dsh-swarm prompt composition', () => {
     // silently lose these obligations.
     expect(messages.p).toContain('## Legacy execution contract');
     expect(messages.p).toContain('artifacts_path');
-    expect(messages.p).toContain('checklist_contract(v1)');
+    // This chain was created directly without a checklist version. Its prompt must name the
+    // receiver's actual P delivery keys and explicitly withhold the v1-only contract field.
+    expect(messages.p).toMatch(/legacy 接收端机械校验[^\n]*artifacts_path[^\n]*pt_decision/);
+    expect(messages.p).toContain('本链非 checklist-v1，不要求 checklist_contract');
+    expect(messages.p).not.toContain('checklist_contract(v1)');
     expect(messages.p).toContain('只读仓库，不运行建构建或测试');
     expect(messages.pt).toContain('## Legacy execution contract');
     expect(messages.pt).toContain('review_evidence={verdict,issues}');
@@ -166,6 +170,15 @@ describe('published dsh-swarm prompt composition', () => {
       executionContractMode=legacy
 
       assignee=dt mode=review-impl
+
+      ## Delivery contract
+      - complete metadata fields: review_evidence
+      - legacy 接收端机械校验 review_evidence；DT 还校验 test、build|typecheck、lint、diff、git、openCodeReview、tdd，以及 test.runner 与 D 声明一致。
+      - 交付对象挂载位置：handoff.metadata 的**顶层键**（键名见下方 schema；不要放进 metadata.handoff 或其它嵌套层）
+      - exact output schema: {"type":"object","properties":{"review_evidence":{"anyOf":[{"type":"object","properties":{"verdict":{"const":"pass"},"issues":{"type":"array","items":{"type":"object"}},"test":{"type":"object","properties":{"exit":{"const":0},"runner":{"const":"vitest"}},"required":["exit","runner"]},"build":{"type":"object"},"typecheck":{"type":"object"},"lint":{"type":"object"},"diff":{"type":"object"},"git":{"type":"object"},"openCodeReview":{"type":"object"},"tdd":{"anyOf":[{"type":"object","properties":{"test_files":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"test_first":{"type":"boolean"}},"required":["test_files"]},{"type":"object","properties":{"skipped":{"type":"object","properties":{"reason":{"type":"string","minLength":1}},"required":["reason"]}},"required":["skipped"]}]},"tddUnavailableApproved":{"const":true}},"required":["verdict","issues","test","lint","diff","git","openCodeReview","tdd"],"anyOf":[{"type":"object","properties":{"build":{"type":"object"}},"required":["build"]},{"type":"object","properties":{"typecheck":{"type":"object"}},"required":["typecheck"]}]},{"type":"object","properties":{"verdict":{"const":"fail"},"issues":{"type":"array","items":{"type":"object"}},"test":{"type":"object","properties":{"exit":{"type":"number"},"runner":{"const":"vitest"}},"required":["exit","runner"]},"build":{"type":"object"},"typecheck":{"type":"object"},"lint":{"type":"object"},"diff":{"type":"object"},"git":{"type":"object"},"openCodeReview":{"type":"object"},"tdd":{"anyOf":[{"type":"object","properties":{"test_files":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"test_first":{"type":"boolean"}},"required":["test_files"]},{"type":"object","properties":{"skipped":{"type":"object","properties":{"reason":{"type":"string","minLength":1}},"required":["reason"]}},"required":["skipped"]}]},"tddUnavailableApproved":{"const":true}},"required":["verdict","issues","test","lint","diff","git","openCodeReview","tdd"],"anyOf":[{"type":"object","properties":{"build":{"type":"object"}},"required":["build"]},{"type":"object","properties":{"typecheck":{"type":"object"}},"required":["typecheck"]}]}]}},"required":["review_evidence"]}
+      - shape example: {"review_evidence":{"verdict":"pass","issues":[],"test":{"exit":0,"runner":"vitest"},"build":{"exit":0},"lint":{"exit":0},"diff":{"files":["<repo-relative path>"]},"git":{"branch":"<feature branch>"},"openCodeReview":{"conclusion":"pass"},"tdd":{"test_files":["<test path>"],"test_first":true}}}
+      - fallback reason: D/DT delivery requires non-empty current plan items
+      - complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。
 
       ## Legacy execution contract
       - KB mode=not-applicable
@@ -216,10 +229,17 @@ describe('published dsh-swarm prompt composition', () => {
 
       assignee=p mode=openspec
 
+      ## Delivery contract
+      - complete metadata fields: artifacts_path, pt_decision
+      - legacy 接收端机械校验：artifacts_path、pt_decision；pt_decision 必须含布尔 needed，needed=true 时含非空 reason。
+      - 交付对象挂载位置：handoff.metadata 的**顶层键**（键名见下方 schema；不要放进 metadata.handoff 或其它嵌套层）
+      - exact output schema: {"type":"object","properties":{"artifacts_path":{"type":"string","minLength":1},"pt_decision":{"anyOf":[{"type":"object","properties":{"needed":{"const":false},"reason":{"type":"string","minLength":1}},"required":["needed"]},{"type":"object","properties":{"needed":{"const":true},"reason":{"type":"string","minLength":1}},"required":["needed","reason"]}]}},"required":["artifacts_path","pt_decision"]}
+      - shape example: {"artifacts_path":"<absolute openspec change path>","pt_decision":{"needed":false}}
+
       ## Legacy execution contract
       - KB mode=not-applicable
       - 基于批准规格和父任务交接写出 proposal.md/design.md/tasks.md；仓库事实不足时只读查证，不查外网。
-      - 交接 metadata 带 artifacts_path 绝对路径、合法 pt_decision 与 checklist_contract(v1)。needed=true/false 均写具体 reason；按实现包和实质风险判断，不以文档数量机械触发。
+      - 交接 metadata 带 artifacts_path 绝对路径、合法 pt_decision；本链非 checklist-v1，不要求 checklist_contract。needed=true/false 均写具体 reason；按实现包和实质风险判断，不以文档数量机械触发。
       - tasks.md 每项须有单一、可独立核对的完成终态并保留 marker \`<!-- dsh-task:<ref> -->\`，交付时保持 [ ]；proposal.md 含「上游协议遵循说明」，只对账规格卡声明的协议。
       - testing 段与冻结的 SpecCard.tddPlan 逐字对齐 runner/command/source/testFiles，不引入计划外 runner、依赖或测试框架。
       - 只读仓库，不运行建构建或测试，不改源码、不执行 Git、不安装依赖；不改规格卡、不写 KB、不建卡。
@@ -241,6 +261,16 @@ describe('published dsh-swarm prompt composition', () => {
       executionContractMode=legacy
 
       assignee=pt mode=review-plan
+
+      ## Delivery contract
+      - complete metadata fields: review_evidence, artifacts_path|review_evidence.reviewPage|reviewPage
+      - legacy 接收端机械校验：review_evidence.verdict、review_evidence.issues 与 artifacts_path|review_evidence.reviewPage|reviewPage 之一；target 等 v2 字段不受校验。verdict=fail 必须至少一条未解决的 critical/high issue。
+      - artifacts_path 位于 handoff.metadata 顶层，值为非空字符串。
+      - review_evidence.reviewPage 位于 handoff.metadata.review_evidence 内，形状为 { pagePath, kbUrl }。
+      - 顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage；兼容值为 handoff.metadata.reviewPage 的非空字符串。
+      - 交付对象挂载位置：handoff.metadata 的**顶层键**（键名见下方 schema；不要放进 metadata.handoff 或其它嵌套层）
+      - exact output schema: {"type":"object","properties":{"review_evidence":{"type":"object","properties":{"verdict":{"enum":["pass","fail"]},"issues":{"type":"array","items":{"type":"object"}},"reviewPage":{"type":"object","properties":{"pagePath":{"type":"string","minLength":1},"kbUrl":{"type":"string","minLength":1}},"required":["pagePath","kbUrl"],"additionalProperties":false}},"required":["verdict","issues"]},"artifacts_path":{"type":"string","minLength":1},"reviewPage":{"type":"string","minLength":1}},"anyOf":[{"type":"object","properties":{"review_evidence":{"type":"object","properties":{"verdict":{"enum":["pass","fail"]},"issues":{"type":"array","items":{"type":"object"}},"reviewPage":{"type":"object","properties":{"pagePath":{"type":"string","minLength":1},"kbUrl":{"type":"string","minLength":1}},"required":["pagePath","kbUrl"],"additionalProperties":false}},"required":["verdict","issues"]},"artifacts_path":{"type":"string","minLength":1}},"required":["review_evidence","artifacts_path"]},{"type":"object","properties":{"review_evidence":{"type":"object","properties":{"verdict":{"enum":["pass","fail"]},"issues":{"type":"array","items":{"type":"object"}},"reviewPage":{"type":"object","properties":{"pagePath":{"type":"string","minLength":1},"kbUrl":{"type":"string","minLength":1}},"required":["pagePath","kbUrl"],"additionalProperties":false}},"required":["verdict","issues","reviewPage"]}},"required":["review_evidence"]},{"type":"object","properties":{"review_evidence":{"type":"object","properties":{"verdict":{"enum":["pass","fail"]},"issues":{"type":"array","items":{"type":"object"}},"reviewPage":{"type":"object","properties":{"pagePath":{"type":"string","minLength":1},"kbUrl":{"type":"string","minLength":1}},"required":["pagePath","kbUrl"],"additionalProperties":false}},"required":["verdict","issues"]},"reviewPage":{"type":"string","minLength":1}},"required":["review_evidence","reviewPage"]}]}
+      - shape example: {"review_evidence":{"verdict":"pass","issues":[]},"artifacts_path":"<absolute inherited artifacts path>"}
 
       ## Legacy execution contract
       - KB mode=not-applicable

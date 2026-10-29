@@ -7,6 +7,7 @@ import { EventWaker } from '../../src/dispatcher/event-waker.js';
 import { Watchdog } from '../../src/dispatcher/watchdog.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,6 +32,37 @@ function makeDispatcher(
 }
 
 describe('Dispatcher', () => {
+  it('bounds v2 infrastructure retries without spending task attempts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-v2-infra-'));
+    try {
+      const store = new FileEventStore(dir);
+      const chain = await seedControlledV2Chain(store, { id: 'ch_v2_infra', title: 'v2', ownerSessionId: 'owner', workspaceDir: dir });
+      const svc = new KanbanService(store);
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'infra', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.failTask(task.id, 'runner-error: spawn failed', 'system', { infra: true });
+      let dispatched = 0;
+      const dispatcher = makeDispatcher(svc, {
+        runner: { runTask: async (id) => {
+          dispatched++;
+          await svc.claimTask(id, 'system');
+          await svc.failTask(id, 'runner-error: spawn failed', 'system', { infra: true });
+        } },
+        maxRetries: 2,
+        stateFile: join(dir, 'dispatcher-state.json'),
+      });
+      await dispatcher.tick();
+      expect(dispatched).toBe(1);
+      await dispatcher.tick();
+      const state = await svc.snapshot();
+      expect(dispatched).toBe(1);
+      expect(state.tasks.get(task.id)!.status).toBe('blocked');
+      expect(state.tasks.get(task.id)!.attempts).toBe(0);
+      expect(state.events.findLast((event) => event.taskId === task.id && event.kind === 'task/blocked')?.payload['reason']).toContain('infra');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('re-dispatches failed task below maxRetries and circuit-breaks at the cap (B1)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-'));
     try {

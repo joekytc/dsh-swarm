@@ -14,6 +14,20 @@ function parentsDone(task: Task, state: { tasks: Map<string, { status: string }>
   });
 }
 
+function consecutiveInfraFailures(taskId: string, events: readonly KanbanEvent[]): number {
+  let count = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    if (event.taskId !== taskId) continue;
+    if (event.kind === 'task/unblocked' || event.kind === 'task/completed') break;
+    if (event.kind === 'task/failed') {
+      if (event.payload['infra'] !== true) break;
+      count++;
+    }
+  }
+  return count;
+}
+
 export interface DispatcherDeps {
   kanban: KanbanService;
   runner: { runTask(taskId: string): Promise<void> };
@@ -138,6 +152,11 @@ export class Dispatcher {
       if (advanced) saveLastSeq(this.stateFile, this.lastSeq!);
       for (const t of state.tasks.values()) {
         if (!parentsDone(t, state)) continue;
+        if (t.status === 'failed' && state.chains.get(t.chainId)?.executionContractVersion === 2
+          && consecutiveInfraFailures(t.id, state.events) >= this.maxRetries) {
+          await this.kanban.blockTask(t.id, 'infra-retry-exhausted: max infrastructure retries', 'system');
+          continue;
+        }
         if (t.status === 'ready' || t.status === 'todo') {
           await this.runner.runTask(t.id);
         } else if (t.status === 'failed' && t.attempts < this.maxRetries) {

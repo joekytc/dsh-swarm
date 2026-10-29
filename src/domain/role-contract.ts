@@ -109,6 +109,25 @@ export interface RoleDeliverySchema {
   maxItems?: number;
 }
 
+export type DeliverySchemaValue<S extends RoleDeliverySchema> =
+  S extends { const: infer Value } ? Value
+    : S extends { enum: readonly (infer Value)[] } ? Value
+      : S extends { type: 'object'; properties: infer Properties extends Readonly<Record<string, RoleDeliverySchema>>; required: infer Required }
+        ? Required extends readonly (keyof Properties)[]
+        ? Required extends readonly (infer Key extends keyof Properties)[]
+          ? { -readonly [Property in Key]-?: DeliverySchemaValue<Properties[Property]> }
+            & { -readonly [Property in Exclude<keyof Properties, Key>]?: DeliverySchemaValue<Properties[Property]> }
+          : never
+          : never
+        : S extends { type: 'array'; items: infer Item extends RoleDeliverySchema } ? DeliverySchemaValue<Item>[]
+          : S extends { type: 'string' } ? string
+            : S extends { type: 'number' | 'integer' } ? number
+              : S extends { type: 'boolean' } ? boolean
+                : S extends { type: 'null' } ? null
+                  : S extends { anyOf: readonly (infer Variant extends RoleDeliverySchema)[] } ? DeliverySchemaValue<Variant>
+                    : S extends { oneOf: readonly (infer Variant extends RoleDeliverySchema)[] } ? DeliverySchemaValue<Variant>
+                      : unknown;
+
 export interface RoleDeliveryCurrentTarget {
   taskId: string;
   policyRef: Ref;
@@ -125,6 +144,77 @@ export interface RoleDeliveryContext extends DeliveryContext {
 }
 
 export type V2ReceivingRole = 'p' | 'd' | 'pt' | 'dt';
+
+/**
+ * PT deliveries can name the reviewed plan in one of three receiver-supported
+ * locations. The nested object is authoritative for the KB review page; the
+ * top-level string is a v2 compatibility alias retained because accepted v2
+ * chains already deliver it. Every consumer reads this one location table.
+ */
+export const PT_REVIEW_ARTIFACT_LOCATIONS = [
+  {
+    completeKey: 'artifacts_path',
+    metadataPath: 'handoff.metadata.artifacts_path',
+    guidance: 'artifacts_path 位于 handoff.metadata 顶层，值为非空字符串。',
+    valueSchema: { type: 'string', minLength: 1 },
+    legacySchema: true,
+    v2Schema: true,
+  },
+  {
+    completeKey: 'review_evidence.reviewPage',
+    metadataPath: 'handoff.metadata.review_evidence.reviewPage',
+    guidance: 'review_evidence.reviewPage 位于 handoff.metadata.review_evidence 内，形状为 { pagePath, kbUrl }。',
+    valueSchema: {
+      type: 'object',
+      properties: {
+        pagePath: { type: 'string', minLength: 1 },
+        kbUrl: { type: 'string', minLength: 1 },
+      },
+      required: ['pagePath', 'kbUrl'],
+      additionalProperties: false,
+    },
+    legacySchema: true,
+    v2Schema: false,
+  },
+  {
+    completeKey: 'reviewPage',
+    metadataPath: 'handoff.metadata.reviewPage',
+    guidance: '顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage；兼容值为 handoff.metadata.reviewPage 的非空字符串。',
+    valueSchema: { type: 'string', minLength: 1 },
+    legacySchema: true,
+    v2Schema: true,
+  },
+] as const;
+
+export type PtReviewArtifactLocation = typeof PT_REVIEW_ARTIFACT_LOCATIONS[number]['completeKey'];
+
+export type PtReviewPageEvidence = DeliverySchemaValue<Extract<
+  (typeof PT_REVIEW_ARTIFACT_LOCATIONS)[number],
+  { readonly completeKey: 'review_evidence.reviewPage' }
+>['valueSchema']>;
+
+/** Resolve the reviewed plan locator using the receiver's one location table. */
+export function ptReviewArtifactInMetadata(metadata: unknown): {
+  location: PtReviewArtifactLocation;
+  value: unknown;
+} | null {
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return null;
+  for (const location of PT_REVIEW_ARTIFACT_LOCATIONS) {
+    const relativePath = location.metadataPath.slice('handoff.metadata.'.length).split('.');
+    let value: unknown = metadata;
+    for (const segment of relativePath) {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        value = undefined;
+        break;
+      }
+      value = (value as Record<string, unknown>)[segment];
+    }
+    if (value !== undefined && validateSchema(location.valueSchema, value, 'PT review artifact').length === 0) {
+      return { location: location.completeKey, value };
+    }
+  }
+  return null;
+}
 
 export const DELIVERY_RULE_IDS = [
   'plan-coverage',
@@ -174,6 +264,9 @@ const object = (
   properties: Readonly<Record<string, RoleDeliverySchema>>,
   required: readonly string[] = Object.keys(properties),
 ): RoleDeliverySchema => ({ type: 'object', properties, required, additionalProperties: false });
+
+export const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema = PT_REVIEW_ARTIFACT_LOCATIONS
+  .find(location => location.completeKey === 'review_evidence.reviewPage')!.valueSchema;
 
 const refSchema = object({ id: text(1), revision: { type: 'integer' }, digest: text(1) });
 const artifactRefSchema = object({
@@ -401,17 +494,17 @@ function schemaFor(role: RoleContractRole, context: DeliveryContext): RoleDelive
         pt_decision: pDecisionSchema,
       });
     case 'pt': {
+      const artifactsLocation = PT_REVIEW_ARTIFACT_LOCATIONS.find(location => location.completeKey === 'artifacts_path')!;
+      const aliasLocation = PT_REVIEW_ARTIFACT_LOCATIONS.find(location => location.completeKey === 'reviewPage')!;
       const properties = {
         review_evidence: planReviewSchema,
-        artifacts_path: text(1),
-        reviewPage: text(1),
+        artifacts_path: { ...text(1), description: artifactsLocation.guidance },
+        reviewPage: { ...text(1), description: aliasLocation.guidance },
       };
+      const v2Locations = PT_REVIEW_ARTIFACT_LOCATIONS.filter(location => location.v2Schema);
       return {
         ...object(properties, ['review_evidence']),
-        anyOf: [
-          object(properties, ['review_evidence', 'artifacts_path']),
-          object(properties, ['review_evidence', 'reviewPage']),
-        ],
+        anyOf: v2Locations.map(location => object(properties, ['review_evidence', location.completeKey])),
       };
     }
     case 'd':
@@ -1014,6 +1107,9 @@ function validateDescriptorDelivery(
   }
   if ((role === 'pt' || role === 'dt') && descriptor.ruleIds.includes('review-target-current')) {
     errors.push(...validateCurrentReviewTarget(role, payload, context));
+  }
+  if (role === 'pt' && !ptReviewArtifactInMetadata(payload)) {
+    errors.push('[contract-v2] PT delivery requires artifacts_path or reviewPage');
   }
   if (role === 'pt') errors.push(...validatePlanReviewOutcome(payload));
   if (role === 'dt') {

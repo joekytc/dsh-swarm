@@ -48,7 +48,10 @@ export interface TddEvidence {
   skipped?: { reason: string };
 }
 
-/** 评审证据（PT/DT 交接 metadata.review_evidence）：机械校验通过才允许评审卡 pass。 */
+/** 评审页形状的唯一来源是 role-contract 的 PT review artifact location table。 */
+import type { PtReviewPageEvidence } from './role-contract.js';
+export type { PtReviewPageEvidence as ReviewPageEvidence } from './role-contract.js';
+
 export interface ReviewEvidence {
   verdict: ReviewVerdict;
   issues: ReviewIssue[];
@@ -64,7 +67,7 @@ export interface ReviewEvidence {
   diff?: Record<string, unknown>;
   git?: Record<string, unknown>;
   openCodeReview?: Record<string, unknown>;
-  reviewPage?: { pagePath: string; kbUrl: string };
+  reviewPage?: PtReviewPageEvidence;
 }
 
 export type EventKind =

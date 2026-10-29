@@ -107,6 +107,60 @@ export interface RoleDeliveryContext extends DeliveryContext {
     };
 }
 export type V2ReceivingRole = 'p' | 'd' | 'pt' | 'dt';
+/**
+ * PT deliveries can name the reviewed plan in one of three receiver-supported
+ * locations. The nested object is authoritative for the KB review page; the
+ * top-level string is a v2 compatibility alias retained because accepted v2
+ * chains already deliver it. Every consumer reads this one location table.
+ */
+export declare const PT_REVIEW_ARTIFACT_LOCATIONS: readonly [{
+    readonly completeKey: "artifacts_path";
+    readonly metadataPath: "handoff.metadata.artifacts_path";
+    readonly guidance: "artifacts_path 位于 handoff.metadata 顶层，值为非空字符串。";
+    readonly valueSchema: {
+        readonly type: "string";
+        readonly minLength: 1;
+    };
+    readonly legacySchema: true;
+    readonly v2Schema: true;
+}, {
+    readonly completeKey: "review_evidence.reviewPage";
+    readonly metadataPath: "handoff.metadata.review_evidence.reviewPage";
+    readonly guidance: "review_evidence.reviewPage 位于 handoff.metadata.review_evidence 内，形状为 { pagePath, kbUrl }。";
+    readonly valueSchema: {
+        readonly type: "object";
+        readonly properties: {
+            readonly pagePath: {
+                readonly type: "string";
+                readonly minLength: 1;
+            };
+            readonly kbUrl: {
+                readonly type: "string";
+                readonly minLength: 1;
+            };
+        };
+        readonly required: readonly ["pagePath", "kbUrl"];
+        readonly additionalProperties: false;
+    };
+    readonly legacySchema: true;
+    readonly v2Schema: false;
+}, {
+    readonly completeKey: "reviewPage";
+    readonly metadataPath: "handoff.metadata.reviewPage";
+    readonly guidance: "顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage；兼容值为 handoff.metadata.reviewPage 的非空字符串。";
+    readonly valueSchema: {
+        readonly type: "string";
+        readonly minLength: 1;
+    };
+    readonly legacySchema: true;
+    readonly v2Schema: true;
+}];
+export type PtReviewArtifactLocation = typeof PT_REVIEW_ARTIFACT_LOCATIONS[number]['completeKey'];
+/** Resolve the reviewed plan locator using the receiver's one location table. */
+export declare function ptReviewArtifactInMetadata(metadata: unknown): {
+    location: PtReviewArtifactLocation;
+    value: unknown;
+} | null;
 export declare const DELIVERY_RULE_IDS: readonly ["plan-coverage", "review-target-current", "git-commit-real", "push-when-required", "method-evidence", "publication-receipt-matches"];
 export type DeliveryRuleId = typeof DELIVERY_RULE_IDS[number];
 export interface DeliveryDescriptor {
@@ -131,6 +185,7 @@ export interface DeliveryDescriptor {
 }
 /** 交付对象相对 handoff 的挂载位置。 */
 export type DeliveryMount = 'metadata';
+export declare const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema;
 /** Descriptor-bound P validation shared by completion tooling and production receivers. */
 export declare function validatePDeliveryAgainstDescriptor(payload: unknown, context: RoleDeliveryContext): string[];
 /** The W completion receipt must describe the publication recorded by the trusted writer. */
