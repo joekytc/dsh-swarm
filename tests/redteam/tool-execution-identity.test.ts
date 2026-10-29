@@ -15,7 +15,7 @@ import { resolveCaller } from '../../src/tools/tool-caller.js';
 type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> };
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
 const execution = (preset = 'swarm') => ({ agent: { session: { header: { agentPreset: preset, cwd: '/repo' } } } });
-const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain'];
+const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision'];
 
 describe('tool execution identity authorization floor', () => {
   let dir: string;
@@ -46,7 +46,7 @@ describe('tool execution identity authorization floor', () => {
       throw new Error('runtime capability probe must not run');
     } } } };
     for (const name of mainOnly) {
-      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', reason: 'override', message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, target: 'openspec', confirm: true, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true } } }, exec), name).rejects.toThrow(/permission denied/);
+      await expect(tools.get(name)!.execute({ taskId: 't', chainId: 'ch', cardId: 'sc', expectedRevision: 0, reason: 'override', humanConfirmation: 'approved', tddPlan: { version: 1, mode: 'tdd', docsOnly: true }, message: '/plan: x', text: 'x', scope: 'chain', url: 'http://example.test/prd', learning: {}, target: 'openspec', confirm: true, checklist: { spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [], doubts: [], sources: [], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true } } }, exec), name).rejects.toThrow(/permission denied/);
     }
     expect(runtimeReads).toEqual([]);
     expect(writes).toEqual([]);

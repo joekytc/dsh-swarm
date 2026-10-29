@@ -7,6 +7,8 @@ import { eventType, isRunCodeDispatchEvent, toolArgs, toolName } from './session
 import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { contractW3PublicationBlockers, isV2W3Task } from '../domain/review-target.js';
+import type { BoardState } from '../domain/types.js';
 
 /**
  * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
@@ -42,6 +44,26 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
     id: string;
     session?: { events: unknown[]; header?: { cwd?: string; agentPreset?: string } };
   }>;
+}
+
+/** Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected. */
+export function contractPublicationAuditEvidence(state: BoardState, chainId: string): AuditEvidence[] {
+  if (state.chains.get(chainId)?.executionContractVersion !== 2) return [];
+  const tasks = [...state.tasks.values()].filter(task => task.chainId === chainId);
+  return tasks
+    .filter(task => task.status === 'done' && isV2W3Task(state, task))
+    .flatMap(task => {
+      const publication = state.contracts?.publications.get(task.id);
+      const sourceBlockers = contractW3PublicationBlockers(state, task.id);
+      const verifiedPublication = publication?.phase === 'w3' && publication.taskId === task.id
+        && publication.sourceRefs.length > 0 && publication.result.complete === true;
+      if (verifiedPublication && sourceBlockers.length === 0) return [];
+      return [{
+        source: 'contract-publication',
+        detail: 'V2 W3 lacks an independently verifiable accepted D/DT source and verified publication record; chain-final status is unverified',
+        paths: [task.id],
+      }];
+    });
 }
 
 /** 写标记定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
@@ -206,6 +228,7 @@ export class ChainAuditor {
       const hit = sessionWriteEvidence(String(agent.id), this.workspacesRoot, sessionEvents);
       if (hit) evidence.push(hit);
     }
+    evidence.push(...contractPublicationAuditEvidence(await this.kanban.snapshot(), chainId));
     // 源 2：产物归属核对——链工作区根下非任务 id 的无主条目
     const orphan = await this.reconcileArtifacts(chainId);
     if (orphan.length > 0) {

@@ -3,6 +3,7 @@
  * 已有 runner 优先；无 runner 时按 bootstrap 计划创建 source；环境确实不可用才申报 unavailable。 */
 import { createHash } from 'node:crypto';
 import { parseArgvCommand } from './tdd-command.js';
+export { tddPlanSha256 } from './tdd-plan-fingerprint.js';
 
 export type TddMode = 'tdd' | 'unavailable';
 
@@ -13,6 +14,11 @@ export interface ExistingRunner {
   testPattern: string[];
   evidence: string[];
 }
+
+export type TddTestScope =
+  | { kind: 'explicit-files'; files: string[] }
+  | { kind: 'explicit-patterns'; patterns: string[] }
+  | { kind: 'runner-default'; patterns: string[] };
 
 export interface TddPlanPayload {
   runner: string;
@@ -49,6 +55,41 @@ const INSTALL_SKIP: ReadonlySet<string> = new Set([
   'npm', 'pnpm', 'yarn', 'bun', 'npx', 'install', 'i', 'add', 'ci', '--save', '--save-dev', '--save-prod',
   '--save-optional', '--save-peer', '--save-exact', '-D', '-E',
 ]);
+
+function globToRegExp(pattern: string): RegExp {
+  let out = '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') { out += '(?:[^/]+/)*'; i += 2; }
+        else { out += '.*'; i += 1; }
+      } else out += '[^/]*';
+    } else if (ch === '?') out += '[^/]';
+    else out += /[\\^$.*+?()[\]{}|]/.test(ch) ? '\\' + ch : ch;
+  }
+  return new RegExp(out + '$');
+}
+
+export function matchesTddTestPattern(path: string, patterns: readonly string[]): boolean {
+  return patterns.some((pattern) => globToRegExp(pattern).test(path));
+}
+
+/** The frozen argv is the source of truth for the test scope. */
+export function deriveTddTestScope(runner: ExistingRunner): TddTestScope {
+  const files: string[] = [];
+  const patterns: string[] = [];
+  for (const token of runner.command.slice(1)) {
+    if (runner.testPattern.includes(token)) {
+      patterns.push(token);
+      continue;
+    }
+    if (!token.startsWith('-') && matchesTddTestPattern(token, runner.testPattern)) files.push(token);
+  }
+  if (files.length > 0) return { kind: 'explicit-files', files: [...new Set(files)] };
+  if (patterns.length > 0) return { kind: 'explicit-patterns', patterns: [...new Set(patterns)] };
+  return { kind: 'runner-default', patterns: runner.testPattern };
+}
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -365,18 +406,18 @@ export function activeTddCommand(plan: TddPlanV1): { runner: string; command: st
   return null;
 }
 
-/** D 紧凑块：逐字执行 + 两条固定约束。 */
+/** D 紧凑块：冻结测试策略；闸执行 canonical command，计划变更需人工确认。 */
 export function formatTddPlanCompact(plan: TddPlanV1): string {
   if (plan.mode === 'unavailable') {
     return [
-      '## TddPlan (must execute verbatim)',
+      '## TddPlan (approved disposition)',
       `mode=unavailable reason=${plan.unavailable?.reason ?? ''} evidence=${(plan.unavailable?.evidence ?? []).join('; ')}`,
-      '- 本卡不得执行测试命令；按计划说明在 kanban_complete 中留证，由 DT 复核。',
+      '- 本卡没有可执行测试命令；在 kanban_complete 中如实留证，由 DT 复核，不要因 unavailable 自行 kanban_block。',
     ].join('\n');
   }
   if (plan.docsOnly) {
     return [
-      '## TddPlan (must execute verbatim)',
+      '## TddPlan (approved disposition)',
       'mode=tdd docs_only=true',
       '- 仅允许纯文档/配置变更；kanban_complete 必须声明 tdd.skipped{reason:"docs-only"}。',
       '- 禁止新增代码、依赖、scripts、测试配置或构建文件。',
@@ -387,16 +428,18 @@ export function formatTddPlanCompact(plan: TddPlanV1): string {
     ? `mode=tdd runner=${runner.runner} command="${runner.command.join(' ')}" source=${runner.source} test_pattern=${runner.testPattern.join(',')}`
     : `mode=tdd runner=${plan.plan?.runner ?? ''} command="${(plan.plan?.command ?? []).join(' ')}" source=${plan.plan?.source ?? ''} test_files=${(plan.plan?.testFiles ?? []).join(',')} implementation_files=${(plan.plan?.implementationFiles ?? []).join(',')} bootstrap=writeFiles(${plan.plan?.writeFiles.length ?? 0}) install=${(plan.plan?.installCommand ?? []).join(' ')} probe=${(plan.plan?.probeCommand ?? []).join(' ')}`;
   return [
-    '## TddPlan (must execute verbatim)',
+    '## TddPlan (frozen test scope; gate runs canonical command)',
     head,
-    '- 逐字执行本计划的 runner/command/source/test_files；不可执行时 kanban_block(reason=tdd-plan-unavailable)。',
+    '- runner、测试范围、依赖与启动/配置影响已经批准。TDD gate 会按本卡冻结的 command/source 执行；若 command 含 {testFile}/{testFiles}，只用 tdd.test_files 展开。',
+    '- 执行记录里的 command/source 写法可以不同，但不能据此换 runner 或扩大测试范围；成功时系统会把 runner/command/source 规范成规格卡值。需要换 runner、测试范围、依赖、scripts 或测试配置时，停止并 kanban_block(reason=tdd-plan-review-required)，等主会话预检并取得用户确认。',
+    '- existingRunner 的命令列出具体测试文件时，tdd.test_files 必须完全相同；命令只列模式/runner 默认范围时，tdd.test_files 的每个文件都必须落在批准模式内。',
     '- plan 模式新增业务源码必须在 implementation_files；bootstrap 只写 writeFiles，测试路径按 test_files；计划外依赖/scripts/测试配置/构建文件会被拒绝。',
   ].join('\n');
 }
 
 /** P / PT / DT：完整计划（人工批准原文）。 */
 export function formatTddPlanFull(plan: TddPlanV1): string {
-  const lines = ['## TddPlan（人工批准，逐字执行）', `- mode=${plan.mode}`];
+  const lines = ['## TddPlan（人工批准，范围冻结）', `- mode=${plan.mode}`];
   if (plan.docsOnly) lines.push('- docs_only=true（纯文档/配置变更）');
   if (plan.existingRunner) {
     const r = plan.existingRunner;
@@ -414,10 +457,16 @@ export function formatTddPlanFull(plan: TddPlanV1): string {
   if (plan.unavailable) {
     lines.push(`- reason=${plan.unavailable.reason}`, `- evidence=${plan.unavailable.evidence.join('; ')}`);
   }
+  if (plan.mode === 'unavailable') {
+    lines.push('- 本卡不运行测试；D 如实交代已尝试的验证与缺口，由 DT 复核；unavailable 本身不是 block 理由。');
+  } else if (!plan.docsOnly) {
+    lines.push('- 执行契约：系统闸执行卡片冻结的 command/source；占位符只按 D 的 tdd.test_files 安全展开。D 自报命令/source 写法不同不会授权替代命令。',
+      '- runner、测试范围、依赖、scripts/测试配置或启动影响需要变化时，必须停下并等主会话完成预检、取得用户确认、追加审计版本。');
+  }
   return lines.join('\n');
 }
 
-/** W3：runner + RED/GREEN 摘要（只记录，不执行）；运行证据缺失时只给 runner。 */
+/** W3：runner + D handoff 自报 RED/GREEN 摘要（只作声明留痕，不是系统闸的实跑证明）。 */
 export function formatTddPlanSummary(plan: TddPlanV1, runtime?: unknown): string {
   const active = activeTddCommand(plan);
   const lines = ['## TddPlan'];
@@ -434,7 +483,16 @@ export function formatTddPlanSummary(plan: TddPlanV1, runtime?: unknown): string
       typeof record['exit'] === 'number' ? `exit=${record['exit']}` : '',
       typeof record['commit'] === 'string' && record['commit'] ? `commit=${record['commit']}` : '',
     ].filter(Boolean);
-    if (facts.length) lines.push(`- ${phase}: ${facts.join(' ')}`);
+    if (facts.length) lines.push(`- D-reported ${phase}: ${facts.join(' ')}`);
   }
   return lines.join('\n');
+}
+
+/** Human UI approval bound to the normalized candidate and the current card revision. */
+export interface TddPlanAmendmentApproval {
+  source: 'userQuestions';
+  chainId: string;
+  specCardId: string;
+  revision: number;
+  planSha256: string;
 }

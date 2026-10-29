@@ -1,4 +1,4 @@
-/** tdd_bootstrap：只执行已冻结的 TddPlan（writeFiles → installCommand → probeCommand）。
+/** tdd_bootstrap：只执行已冻结且已批准的 TddPlan（writeFiles → installCommand → probeCommand）。
  *  未冻结/不可用/已有 runner 时不做任何事，交由 D 按计划逐字执行。 */
 import { type ToolDefinition as ToolDef } from '@deepseek-ai/dsh-tools';
 import { type GetToolCaller } from './tool-caller.js';
@@ -12,7 +12,7 @@ export interface TddBootstrapRunner {
 }
 export interface TddBootstrapToolDeps {
     kanban: KanbanService;
-    /** 配置读取（缺省不启用 verified 自动执行）。 */
+    /** 兼容既有配置；enabled=false 时明确跳过执行。 */
     config?: () => {
         enabled?: boolean;
         verifiedStacks?: string[];
@@ -20,6 +20,6 @@ export interface TddBootstrapToolDeps {
     run?: TddBootstrapRunner;
     getCaller?: GetToolCaller;
 }
-/** 首批 verified 栈从计划依赖推断；识别不出即 fallback（不猜框架）。 */
+/** 从批准计划依赖给出仅用于展示/核对的 framework hint；它不是执行门。 */
 export declare function inferTddStack(plan: TddPlanPayload): string | undefined;
 export declare function buildTddBootstrapTool(deps: TddBootstrapToolDeps): ToolDef;

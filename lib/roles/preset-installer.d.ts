@@ -9,7 +9,8 @@
  * 即在 Service.init 中 yield register(config)），无任何目录发现。本插件经 ctx 取 agentPresets
  * 服务（未就绪则短轮询等待），把与目录写同一份 yml 解析出的定义注册进去，两个路径语义同源。
  *
- * 幂等：目录写覆盖同名文件；运行时注册遇宿主 "Duplicate agent preset" 视为已注册成功。
+ * 幂等：目录写覆盖同名文件；角色 preset 的重复注册仅在宿主当前声明与 canonical 内核一致、且 persona 行已挂载可用时视为就绪。
+ * 无法检查或发现陈旧/不可用挂载时拒绝安装，让 dispatcher 启动门阻断；非角色 swarm preset 保留 registry 的重复注册语义。
  * 尽力而为：单 preset 目录写/注册失败仅告警不阻断插件启动，后续挂载失败由 runner 降级日志兜底。
  */
 export declare const PRESET_IDS: readonly ["kanban-v", "kanban-p", "kanban-w", "kanban-d", "kanban-pt", "kanban-dt", "swarm"];
@@ -37,9 +38,13 @@ export interface PresetDefinitionLike {
     readonly order?: number;
     readonly plugins: readonly PresetPluginRow[];
 }
-/** 宿主 agentPresets registry 的结构面（本插件只消费 register）。 */
+/** Clone a preset definition and replace only its unique canonical persona prefix. */
+export declare function composeRoleKernel(definition: PresetDefinitionLike, personaText: string): PresetDefinitionLike;
+/** 宿主 registry 的最小结构面；重复角色只在可检查时接受。 */
 export interface PresetRegistryLike {
     register(definition: PresetDefinitionLike): Promise<() => Promise<void>>;
+    readDocument?(id: string): Promise<unknown>;
+    compositionInventory?(): Promise<unknown>;
 }
 /** 安装期 ctx 的最小面（只需可选 get）。 */
 export interface PresetCtxLike {

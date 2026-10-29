@@ -1,4 +1,6 @@
 import type { CapabilitySnapshot } from './capability.js';
+import type { ContractEvent, ContractIndex } from './execution-contract.js';
+import type { V2AcceptanceBinding } from './execution-contract-version.js';
 import type { TddPlanV1 } from './tdd-plan.js';
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'align' | 'execute' | 'review-plan' | 'review-impl';
@@ -68,7 +70,7 @@ export interface ReviewEvidence {
         kbUrl: string;
     };
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'task/created' | 'task/claimed' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -105,8 +107,11 @@ export interface Chain {
     /** 发起 /plan: 的主 agent 会话工作目录（角色会话统一创建于此，便于管理 profile 会话）。null=未捕获（GUI 建链），回退 kanban 存储。 */
     workspaceDir: string | null;
     checklistContractVersion?: 1 | null;
+    executionContractVersion?: 2 | null;
     /** 建链 preflight 冻结的能力快照；null=旧链/手工建链（按 local 处理并留痕）。 */
     capabilities?: CapabilitySnapshot | null;
+    /** 独立 userQuestions 验收决定的不可变凭证摘要；只用于 v2 acceptance 链。 */
+    v2Acceptance?: V2AcceptanceBinding;
     createdAt: number;
 }
 export interface SpecCard {
@@ -117,8 +122,14 @@ export interface SpecCard {
     attachments: SpecCardAttachment[];
     /** diff 反证基准与合入目标分支；null=未声明（闸门回落 body 的 TARGET_BRANCH 解析）。 */
     targetBranch: string | null;
+    /** 绿地声明（目标目录无 .git 的全新项目）。来自规划期清单，批准后不可变；
+     *  true 时 D 卡由系统注入 GREENFIELD=1，merge-gate 据此建立首合入基线。
+     *  null/false=既有仓库。 */
+    greenfield?: boolean;
     /** 澄清阶段冻结的 TDD 计划；null=旧链（闸留痕 alarm-skip:tdd-plan-missing）。 */
     tddPlan?: TddPlanV1 | null;
+    /** Human 追加修订次数；旧事件缺省投影为 0，用于 TDD gate 预算隔离。 */
+    tddPlanRevision?: number;
     /** existingRunner 的 source 核对基线；null=未解析/plan 形态。 */
     baselineRef?: string | null;
     baselineSha?: string | null;
@@ -193,5 +204,6 @@ export interface BoardState {
     specCards: Map<string, SpecCard>;
     handoffs: Map<string, Handoff>;
     auditWarnings: Map<string, ChainAudit>;
+    contracts?: ContractIndex;
     events: KanbanEvent[];
 }

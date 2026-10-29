@@ -1,28 +1,36 @@
 // src/services/shell-runner.ts
-/** 执行闸执行层（IO）：拿一个执行函数（注入式，便于测试）跑一条命令，产出具判据结论。
- *  - 执行器由宿主 `ctx.get('shell')`（`ShellExecutor`）提供，**不经插件自建 spawn**：
- *    命令走宿主沙箱、超时与输出上限（宿主自带资源管理）；
- *  - 执行器不可用、执行抛错 → 一律归 `env`（fail-open 留痕放行，不阻断链）；
- *  - 本函数**绝不抛异常**，命令**只执行一次**（无重试）。 */
+/** Legacy TDD gate adapter: injected host execution is classified without retries.
+ * `runTddCommand` keeps its historical fail-open environment outcome. Contract execution
+ * consumes `shellExecFrom` directly and must fail closed when the capability is missing. */
 import { open } from 'node:fs/promises';
 import { classifyRunVerdict, type RunVerdict } from '../domain/run-verdict.js';
 // 宿主执行服务真实类型（peerDependencies 已声明 `@deepseek-ai/dsh-shell`，见 package.json）
-import type { CollectedOutput, ShellExecutor } from '@deepseek-ai/dsh-shell';
+import type { CollectedOutput, ShellExecution, ShellExecutor } from '@deepseek-ai/dsh-shell';
 
 export interface ShellRunOutcome extends RunVerdict {
   exitCode: number | null;
   signal: string | null;
   timedOut: boolean;
+  aborted?: boolean;
+  infrastructureError?: string | null;
   durationMs: number;
   /** 输出尾部（供 agent 自纠），默认裁到最后 2000 字符。 */
   outputTail: string;
   command: string;
+  /** The host's original stream facts; outputTail is only a diagnostic projection. */
+  stdout?: CollectedOutput;
+  stderr?: CollectedOutput;
 }
 
 /** 注入式执行器（生产由 {@link shellExecFrom} 用 ctx.get('shell') 包装，测试用假函数）。 */
 export type ShellRunExec = (req: {
   command: string; workdir: string; timeoutMs: number; stdoutMaxBytes?: number; signal?: AbortSignal;
-}) => Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean; output: string; durationMs: number }>;
+  onStarted?: (execution: Pick<ShellExecution, 'kill' | 'result'>) => Promise<void>;
+}) => Promise<{
+  exitCode: number | null; signal: string | null; timedOut: boolean; aborted?: boolean;
+  output: string; durationMs: number; stdout?: CollectedOutput; stderr?: CollectedOutput;
+  infrastructureError?: string | null;
+}>;
 
 /** 输出尾部保留长度（够 agent 一轮自纠）。 */
 const DEFAULT_OUTPUT_TAIL_CHARS = 2000;
@@ -36,7 +44,7 @@ export interface ShellRunDeps {
   stdoutMaxBytes?: number;
 }
 
-export interface ShellRunInput { command: string; workdir: string }
+export interface ShellRunInput { command: string; workdir: string; signal?: AbortSignal }
 
 /** 跑一条命令并给判据结论（不抛异常、不重试）。 */
 export async function runTddCommand(deps: ShellRunDeps, input: ShellRunInput): Promise<ShellRunOutcome> {
@@ -48,18 +56,18 @@ export async function runTddCommand(deps: ShellRunDeps, input: ShellRunInput): P
     return envOutcome('宿主 shell 执行器不可用，留痕放行', 0, '');
   const started = Date.now();
   try {
-    // 已知项（2026-10-17 复审，不接线）：{@link ShellRunExec} 的 `signal`（外部取消）当前**未使用**——
-    // 闸同步等待命令结束（宿主 `timeoutMs`，上限 10min），超时由宿主 `onExpiry:'kill'` 兜底；
-    // 历史行为已验证，如需外部取消再接线。
     const r = await deps.exec({
       command, workdir, timeoutMs: deps.timeoutMs,
       ...(deps.stdoutMaxBytes !== undefined ? { stdoutMaxBytes: deps.stdoutMaxBytes } : {}),
+      ...(input.signal ? { signal: input.signal } : {}),
     });
     const output = typeof r.output === 'string' ? r.output : '';
     const verdict = classifyRunVerdict({ exitCode: r.exitCode, signal: r.signal, timedOut: r.timedOut, output });
     return {
       ...verdict, exitCode: r.exitCode, signal: r.signal, timedOut: r.timedOut,
+      aborted: r.aborted ?? false, infrastructureError: r.infrastructureError ?? null,
       durationMs: r.durationMs, outputTail: tail(output, DEFAULT_OUTPUT_TAIL_CHARS), command,
+      ...(r.stdout ? { stdout: r.stdout } : {}), ...(r.stderr ? { stderr: r.stderr } : {}),
     };
   } catch (err) {
     // 执行器抛错（宿主基础设施失败）不是 D 的账：归环境类，带上错误文本便于判断
@@ -97,14 +105,35 @@ export function shellExecFrom(ctx: { get(name: string): unknown }): ShellRunExec
       sandboxPolicy: { mode: 'danger-full-access', workspaceRoot: req.workdir },
     });
     const execution = await shell.execute!(spec);
-    const result = await execution.result();
+    try {
+      await req.onStarted?.(execution);
+    } catch (error) {
+      execution.kill();
+      await execution.result().catch(() => undefined);
+      throw error;
+    }
+    let result;
+    try {
+      result = await execution.result();
+    } catch (error) {
+      const text = errText(error);
+      return {
+        exitCode: null, signal: null, timedOut: false, aborted: false,
+        output: text, durationMs: Date.now() - started,
+        stdout: { text: '', truncated: true }, stderr: { text: '', truncated: true },
+        infrastructureError: text,
+      };
+    }
     const output = await joinStreams(result.stdout, result.stderr);
     return {
       exitCode: result.exitCode,
       signal: result.signal,
       timedOut: result.timedOut,
+      aborted: result.aborted,
       output,
       durationMs: Date.now() - started,
+      stdout: result.stdout,
+      stderr: result.stderr,
     };
   };
 }

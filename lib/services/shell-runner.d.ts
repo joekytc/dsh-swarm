@@ -1,12 +1,18 @@
 import { type RunVerdict } from '../domain/run-verdict.js';
+import type { CollectedOutput, ShellExecution } from '@deepseek-ai/dsh-shell';
 export interface ShellRunOutcome extends RunVerdict {
     exitCode: number | null;
     signal: string | null;
     timedOut: boolean;
+    aborted?: boolean;
+    infrastructureError?: string | null;
     durationMs: number;
     /** 输出尾部（供 agent 自纠），默认裁到最后 2000 字符。 */
     outputTail: string;
     command: string;
+    /** The host's original stream facts; outputTail is only a diagnostic projection. */
+    stdout?: CollectedOutput;
+    stderr?: CollectedOutput;
 }
 /** 注入式执行器（生产由 {@link shellExecFrom} 用 ctx.get('shell') 包装，测试用假函数）。 */
 export type ShellRunExec = (req: {
@@ -15,12 +21,17 @@ export type ShellRunExec = (req: {
     timeoutMs: number;
     stdoutMaxBytes?: number;
     signal?: AbortSignal;
+    onStarted?: (execution: Pick<ShellExecution, 'kill' | 'result'>) => Promise<void>;
 }) => Promise<{
     exitCode: number | null;
     signal: string | null;
     timedOut: boolean;
+    aborted?: boolean;
     output: string;
     durationMs: number;
+    stdout?: CollectedOutput;
+    stderr?: CollectedOutput;
+    infrastructureError?: string | null;
 }>;
 export interface ShellRunDeps {
     /** null = 宿主 shell 执行器不可用（fail-open）。 */
@@ -31,6 +42,7 @@ export interface ShellRunDeps {
 export interface ShellRunInput {
     command: string;
     workdir: string;
+    signal?: AbortSignal;
 }
 /** 跑一条命令并给判据结论（不抛异常、不重试）。 */
 export declare function runTddCommand(deps: ShellRunDeps, input: ShellRunInput): Promise<ShellRunOutcome>;

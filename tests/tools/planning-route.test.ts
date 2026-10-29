@@ -6,9 +6,9 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const baseChecklist = {
   spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
@@ -18,12 +18,12 @@ const baseChecklist = {
   tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
 };
 
-function mainExecution() {
+function mainExecution(cwd: string) {
   const services: Record<string, unknown> = {
     tools: { schemas: () => [] },
     agentPresets: { list: async () => ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm'].map((id) => ({ id })) },
   };
-  return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } };
+  return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { agentPreset: 'swarm', cwd } } } };
 }
 
 describe('main-session planning route (v2)', () => {
@@ -31,6 +31,7 @@ describe('main-session planning route (v2)', () => {
 
   it('/plan: 零建卡 + planning_checklist_save + /openspec: 建链→executing', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-workspace-')));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
@@ -44,22 +45,26 @@ describe('main-session planning route (v2)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string };
+      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string };
       expect(plan.kind).toBe('plan');
       let state = await svc.snapshot();
       expect(state.chains.size).toBe(0);
       // 保存清单
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      await save.execute({ checklist: baseChecklist }, mainExecution());
+      const checklist = { ...baseChecklist, manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
+      await save.execute({ checklist }, mainExecution(workspaceDir));
       // /openspec: 建链（防线D：建链成功后同步等首卡，本用例无 V 建卡 → 注入短超时走 {pending:true}）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; chainId?: string };
+      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
       state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
       expect(state.chains.get(open.chainId!)!.status).toBe('executing');
-      expect(state.chains.get(open.chainId!)!.workspaceDir).toBe('/ws');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(state.chains.get(open.chainId!)!.workspaceDir).toBe(workspaceDir);
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('护栏：主 agent 工具面无 spec_card_edit/approve 与 kanban_create', () => {
@@ -163,19 +168,23 @@ describe('main-session planning route (v2)', () => {
 
   it('/plan: 响应 guidance 含 KB 记忆索引块（mock wiki 命中）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr7-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr7-workspace-')));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
-      const wiki = { search: async (q: string) => q === '【需求】' ? [] : [{ path: 'projects/ws/learnings/a.md', title: 'A 经验', score: 5, mtime: 1000 }], write: async (p: string) => ({ path: p }) };
+      const wiki = { search: async (q: string) => q === '【需求】' ? [] : [{ path: `projects/${basename(workspaceDir).toLowerCase()}/learnings/a.md`, title: 'A 经验', score: 5, mtime: 1000 }], write: async (p: string) => ({ path: p }) };
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? wiki : undefined } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, memory: { enabled: true, maxIndexEntries: 8 } }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws' } } } }) as { kind: string; guidance: string };
+      const res = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; guidance: string };
       expect(res.kind).toBe('plan');
       expect(res.guidance).toContain('KB 记忆索引');
       expect(res.guidance).toContain('A 经验');
       expect(res.guidance).toContain('planning_memory_recall');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('/plan: KB 不可达 → 无索引块但 guidance 照常（非阻塞）', async () => {
@@ -216,6 +225,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
 
   it("intent:'plan' → checklist_save(带 nextStep) → 确认后 intent:'openspec' → executing", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-swarm-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-swarm-workspace-')));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
@@ -229,7 +239,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const EXEC = mainExecution();
+      const EXEC = mainExecution(workspaceDir);
       // 1. 意图触发规划（零副作用）
       const plan = await route.execute({ message: '优化登录性能', intent: 'plan' }, EXEC) as { kind: string; guidance: string };
       expect(plan.kind).toBe('plan');
@@ -239,7 +249,8 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       expect((await svc.snapshot()).chains.size).toBe(0);
       // 2. 清单落库（swarm → nextStep）
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      const saved = await save.execute({ checklist: baseChecklist }, EXEC) as { ok: boolean; nextStep?: string };
+      const checklist = { ...baseChecklist, manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
+      const saved = await save.execute({ checklist }, EXEC) as { ok: boolean; nextStep?: string };
       expect(saved.ok).toBe(true);
       expect(saved.nextStep).toContain("intent:'openspec'");
       // 3. 用户确认后建链
@@ -249,7 +260,10 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       const state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
       expect(state.chains.get(open.chainId!)!.status).toBe('executing');
-      expect(state.chains.get(open.chainId!)!.workspaceDir).toBe('/ws');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(state.chains.get(open.chainId!)!.workspaceDir).toBe(workspaceDir);
+    } finally {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

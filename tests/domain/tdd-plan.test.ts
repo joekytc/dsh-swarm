@@ -2,11 +2,19 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  validateTddPlan, formatTddPlanCompact, formatTddPlanFull, formatTddPlanSummary, splitTddSource,
+  deriveTddTestScope, validateTddPlan, formatTddPlanCompact, formatTddPlanFull, formatTddPlanSummary, splitTddSource,
   type TddPlanPayload,
 } from '../../src/domain/tdd-plan.js';
+import { sha256Utf8 } from '../../src/domain/tdd-plan-fingerprint.js';
 
 const sha = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+
+describe('TDD plan audit fingerprint', () => {
+  it('computes portable SHA-256 values', () => {
+    expect(sha256Utf8('')).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    expect(sha256Utf8('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  });
+});
 
 const existingRunner = {
   runner: 'vitest',
@@ -31,6 +39,23 @@ const planPayload: TddPlanPayload = {
 };
 
 const all = (r: { ok: boolean; errors?: string[] }) => (r.ok ? '' : (r.errors ?? []).join('; '));
+
+describe('TDD test scope', () => {
+  it('derives explicit file scope from the frozen argv and runner-default scope otherwise', () => {
+    expect(deriveTddTestScope({
+      runner: 'Vitest',
+      command: ['pnpm', 'vitest', 'run', 'tests/a.test.js', 'tests/b.test.js'],
+      source: 'package.json#vitest',
+      testPattern: ['tests/**/*.test.js'],
+      evidence: ['package.json#vitest'],
+    })).toEqual({ kind: 'explicit-files', files: ['tests/a.test.js', 'tests/b.test.js'] });
+
+    expect(deriveTddTestScope({
+      runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
+      testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
+    })).toEqual({ kind: 'runner-default', patterns: ['tests/**/*.test.js'] });
+  });
+});
 
 describe('validateTddPlan（三态合同）', () => {
   it('existingRunner 形态通过并归一化', () => {
@@ -193,13 +218,17 @@ describe('TddPlan 投影文案', () => {
   const bootstrapPlan = { version: 1 as const, mode: 'tdd' as const, plan: planPayload };
   const unavailablePlan = { version: 1 as const, mode: 'unavailable' as const, unavailable: { reason: '无 Node 环境', evidence: ['node --version 失败'] } };
 
-  it('D 紧凑块：逐字执行 + 两条固定约束', () => {
+  it('D 紧凑块：冻结测试范围与系统执行策略一致', () => {
     const text = formatTddPlanCompact(existingPlan);
-    expect(text).toContain('## TddPlan (must execute verbatim)');
+    expect(text).toContain('## TddPlan (frozen test scope; gate runs canonical command)');
     expect(text).toContain('mode=tdd runner=vitest command="npx vitest run {testFile}" source=package.json#devDependencies.vitest');
-    expect(text).toContain('kanban_block(reason=tdd-plan-unavailable)');
+    expect(text).toContain('kanban_block(reason=tdd-plan-review-required)');
+    expect(text).toContain('gate 会按本卡冻结的 command/source 执行');
     expect(text).toContain('新增业务源码必须在 implementation_files');
     expect(text).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
+    const unavailable = formatTddPlanCompact(unavailablePlan);
+    expect(unavailable).toContain('不要因 unavailable 自行 kanban_block');
+    expect(unavailable).not.toContain('kanban_block(reason=');
   });
 
   it('D 紧凑块 plan 形态带 bootstrap 摘要', () => {
@@ -225,7 +254,7 @@ describe('TddPlan 投影文案', () => {
     const withRuns = formatTddPlanSummary(existingPlan, {
       red: { exit: 1, commit: 'aaa1111' }, green: { exit: 0, commit: 'bbb2222' },
     });
-    expect(withRuns).toContain('- red: exit=1 commit=aaa1111');
-    expect(withRuns).toContain('- green: exit=0 commit=bbb2222');
+    expect(withRuns).toContain('- D-reported red: exit=1 commit=aaa1111');
+    expect(withRuns).toContain('- D-reported green: exit=0 commit=bbb2222');
   });
 });

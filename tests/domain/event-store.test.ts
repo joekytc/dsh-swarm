@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import type { KanbanEvent } from '../../src/domain/types.js';
+import type { ContractEvent } from '../../src/domain/execution-contract.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
 
 function ev(seq: number): KanbanEvent {
   return { seq, chainId: 'ch_1', taskId: null, kind: 'chain/created', payload: {}, author: 'v', at: 1000 + seq };
@@ -56,6 +58,49 @@ describe('FileEventStore', () => {
     ])).rejects.toThrow('injected failure before rename');
     expect(new FileEventStore(dir).readAllSync()).toEqual([ev(0)]);
     expect(existsSync(join(dir, 'events.jsonl.tmp'))).toBe(false);
+  });
+
+  it('does not expose a v2 contract batch when append fails before rename', async () => {
+    class FailBeforeRenameStore extends FileEventStore {
+      protected commitBatch(tempPath: string, contents: string): void {
+        writeFileSync(tempPath, contents);
+        throw new Error('injected contract batch failure before rename');
+      }
+    }
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(dir);
+      await store.append({
+        chainId: fixture.chainId,
+        taskId: null,
+        kind: 'chain/created',
+        payload: { id: fixture.chainId, title: 'v2', ownerSessionId: 'session-a', executionContractVersion: 2 },
+        author: 'human',
+        at: 1,
+      });
+      const before = store.readAllSync();
+      const contract: ContractEvent = {
+        type: 'contract/policy-approved',
+        chainId: fixture.chainId,
+        policy: fixture.policy,
+        approval: fixture.index.approvals.get('approval-a')!,
+      };
+      const { type, ...payload } = contract;
+      const failing = new FailBeforeRenameStore(dir);
+
+      await expect(failing.appendBatch([{
+        chainId: fixture.chainId,
+        taskId: null,
+        kind: type as KanbanEvent['kind'],
+        payload,
+        author: 'human',
+        at: 2,
+      }])).rejects.toThrow('injected contract batch failure before rename');
+      expect(new FileEventStore(dir).readAllSync()).toEqual(before);
+      expect(existsSync(join(dir, 'events.jsonl.tmp'))).toBe(false);
+    } finally {
+      await fixture.dispose();
+    }
   });
 
   it('readSince returns only newer events', async () => {

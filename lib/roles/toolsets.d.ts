@@ -68,6 +68,7 @@ export interface RoleToolRestrictionOptions {
 export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, opts?: {
     kbMode?: 'remote' | 'local';
     pagePrefix?: string | (() => string);
+    trustedPublication?: boolean;
 }): (execution: {
     name?: string;
     arguments?: unknown;
@@ -201,4 +202,4 @@ export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (e
  *  行为一致（走 skill/fs 工具而非 wiki 原语）；wiki_read/wiki_search 不受写路径白名单
  *  约束，照常注册。
  *  registry 缺失会阻止 dispatcher 启动，避免无守卫的独立评审工具面。 */
-export declare function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider): void;
+export declare function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider, holdDisposer?: (dispose: () => void) => void): () => void;

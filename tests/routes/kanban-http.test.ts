@@ -27,7 +27,7 @@ function baseConfig(storageDir = '/tmp/kb'): KanbanConfig {
     roles: { models: {}, chainFallback: { provider: '', model: '', reasoningEffort: 'high' } }, dispatcher: { staleTimeoutSeconds: 1, maxRetries: 1, heartbeatIntervalSeconds: 1, maxProtocolViolations: 2, maxReworksPerRole: { pt: 2, dt: 3 } },
     prefixRoutes: { plan: '/plan:', openspec: '/openspec:', learning: '/learning', send: '/sms' },
     memory: { enabled: true, maxIndexEntries: 8 }, ui: { sseHeartbeatSeconds: 20 },
-    gates: { enabled: true, timeoutMs: 600000, forbidden: ['rm -rf /', 'git push'] },
+    gates: { enabled: true, timeoutMs: 600000, maxTrueGreenFailures: 5, forbidden: ['rm -rf /', 'git push'] },
     evidenceReplay: { enabled: false, timeoutMs: 600000, allowPrefixes: [] },
     imDelivery: { enabled: false, botId: '', targetId: '', dmTargetId: '', fallbackBotId: '' },
     reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } },
@@ -44,6 +44,40 @@ function stubConfigProvider(storageDir?: string, wikiBaseUrl = 'http://10.0.0.1:
 
 function stubLlm(): LlmRuntimeLike {
   return { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) };
+}
+
+/** 模拟宿主 webServer 的路由表：同路径重复注册即抛错（与 dsh-host-webserver 行为一致）。 */
+function stubWebServer(): {
+  register(route: { kind: string; path: string; handler?: unknown; owner?: string }): () => void;
+  paths: Set<string>;
+  prefixes: Map<string, unknown>;
+} {
+  const paths = new Set<string>();
+  const prefixes = new Map<string, unknown>();
+  return {
+    paths,
+    prefixes,
+    register(route) {
+      if (prefixes.has(route.path)) throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`);
+      prefixes.set(route.path, route);
+      paths.add(route.path);
+      return () => { prefixes.delete(route.path); paths.delete(route.path); };
+    },
+  };
+}
+
+/** 模拟 cordis fiber 的 effect：execute 立即执行，返回的 disposer 随 fiber 卸载执行。 */
+function stubEffectCtx(services: Record<string, unknown>): { ctx: never; disposers: Array<() => void> } {
+  const disposers: Array<() => void> = [];
+  const ctx = {
+    get: (name: string) => services[name],
+    effect: (execute: () => unknown) => {
+      const disposer = execute();
+      if (typeof disposer === 'function') disposers.push(disposer as () => void);
+      return () => { if (typeof disposer === 'function') (disposer as () => void)(); };
+    },
+  } as never;
+  return { ctx, disposers };
 }
 
 function mockRes() {
@@ -80,7 +114,7 @@ async function routeFor(
   const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-  const fakeCtx = { get: (name: string) => (name === 'webServer' ? webServerObj : name === 'agents' ? agents : undefined) } as never;
+  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj, agents });
   registerKanbanHttp(fakeCtx, provider, stubConfigProvider(), stubLlm());
   return route!;
 }
@@ -150,6 +184,30 @@ describe('kanban HTTP bridge', () => {
       const state = await svc.snapshot();
       expect(state.tasks.get(task.id)?.status).toBe('ready');
       expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', payload: { reason: 'dependency recovered' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('TDD 计划不能通过无 caller 身份的 HTTP action 修订', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-tdd-amend-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const plan = {
+        version: 1 as const, mode: 'tdd' as const,
+        existingRunner: {
+          runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
+          testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
+        },
+      };
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, plan);
+      await svc.approveSpecCard(card.id, 'human');
+      const route = await routeFor(svc);
+      const nextPlan = { ...plan, existingRunner: { ...plan.existingRunner, command: ['pnpm', 'vitest', 'run', 'tests/a.test.js'], source: 'package.json#vitest' } };
+
+      const result = await postAction(route, { type: 'amend-tdd-plan', cardId: card.id, expectedRevision: 0, reason: 'manual edit', tddPlan: nextPlan });
+      expect(result.status).toBe(400);
+      expect((await svc.snapshot()).specCards.get(card.id)?.tddPlan).toEqual(plan);
+      expect((await svc.snapshot()).events.some((event) => event.kind === 'spec-card/tdd-plan-amended')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -421,6 +479,67 @@ describe('kanban HTTP bridge', () => {
     expect(() => registerKanbanHttp(fakeCtx, { service: {} } as unknown as KanbanProvider, stubConfigProvider(), stubLlm())).not.toThrow();
   });
 
+  // 回归：插件热重载后旧实例的 /kanban prefix 路由若留在宿主路由表里，新实例注册同路径即撞
+  // "webserver: duplicate prefix route /kanban"，整条插件激活失败。路由必须随 fiber 卸载注销。
+  it('route registration is released on plugin unload, so a reload can re-register /kanban', () => {
+    const webServer = stubWebServer();
+    const provider = { service: {} } as unknown as KanbanProvider;
+    const first = stubEffectCtx({ webServer });
+    registerKanbanHttp(first.ctx, provider, stubConfigProvider(), stubLlm());
+    expect(webServer.paths.has('/kanban')).toBe(true);
+
+    // 插件卸载：fiber effect 的 disposer 执行 → 路由从宿主表注销
+    for (const dispose of first.disposers) dispose();
+    expect(webServer.paths.has('/kanban')).toBe(false);
+
+    // 新实例重新挂载同一路径不再撞 duplicate
+    const second = stubEffectCtx({ webServer });
+    expect(() => registerKanbanHttp(second.ctx, provider, stubConfigProvider(), stubLlm())).not.toThrow();
+    expect(webServer.paths.has('/kanban')).toBe(true);
+  });
+
+  // 回归：上一实例的 disposer 丢失时，它的路由条目会永久留在宿主表里（无人回收），
+  // 新实例注册同路径必撞 duplicate prefix route → 整个插件激活失败。dsh-swarm 独占 /kanban，
+  // 故接管无主标记的孤儿条目，让热重载不依赖宿主重启即可自愈。
+  it('reclaims an orphan /kanban route left by an instance whose disposer never ran', () => {
+    const webServer = stubWebServer();
+    const provider = { service: {} } as unknown as KanbanProvider;
+    // 旧实例的条目：带本插件 owner 标记（当前代码路径），disposer 已丢失
+    webServer.prefixes.set('/kanban', { kind: 'prefix', path: '/kanban', owner: '@joekytc/dsh-swarm', handler: () => {} });
+
+    const { ctx } = stubEffectCtx({ webServer });
+    expect(() => registerKanbanHttp(ctx, provider, stubConfigProvider(), stubLlm())).not.toThrow();
+    expect(webServer.paths.has('/kanban')).toBe(true);
+  });
+
+  it('does not reclaim a /kanban route owned by another plugin', () => {
+    const webServer = stubWebServer();
+    const provider = { service: {} } as unknown as KanbanProvider;
+    webServer.prefixes.set('/kanban', { kind: 'prefix', path: '/kanban', owner: 'other-plugin', handler: () => {} });
+
+    const { ctx } = stubEffectCtx({ webServer });
+    expect(() => registerKanbanHttp(ctx, provider, stubConfigProvider(), stubLlm())).toThrow(/duplicate prefix route/);
+  });
+
+  it('does not reclaim an unmarked /kanban route whose handler is not this plugin', () => {
+    const webServer = stubWebServer();
+    const provider = { service: {} } as unknown as KanbanProvider;
+    // 无 owner 标记、handler 也不是本插件的条目：与本插件无关，不得删除
+    webServer.prefixes.set('/kanban', { kind: 'prefix', path: '/kanban', handler: () => {} });
+
+    const { ctx } = stubEffectCtx({ webServer });
+    expect(() => registerKanbanHttp(ctx, provider, stubConfigProvider(), stubLlm())).toThrow(/duplicate prefix route/);
+  });
+
+  it('does not swallow a non-duplicate registration error', () => {
+    const webServer = stubWebServer();
+    const provider = { service: {} } as unknown as KanbanProvider;
+    webServer.register = () => { throw new Error('webserver: route handler rejected'); };
+
+    const { ctx } = stubEffectCtx({ webServer });
+    expect(() => registerKanbanHttp(ctx, provider, stubConfigProvider(), stubLlm())).toThrow(/route handler rejected/);
+  });
+
   it('validates and records a human comment action', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
@@ -659,7 +778,7 @@ function configRoute(svc: KanbanService): { route: { handler(req: IncomingMessag
   };
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-  const fakeCtx = { get: (n: string) => (n === 'webServer' ? webServerObj : undefined) } as never;
+  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj });
   registerKanbanHttp(fakeCtx, { service: svc } as never, cp, llm);
   return { route: route!, cp, dir };
 }
@@ -833,13 +952,11 @@ describe('ocr HTTP', () => {
     const cp = stubConfigProvider(newTempDir('ocr-route-'), opts.kbMode === 'local' ? '' : undefined);
     let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
     const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-    const fakeCtx = {
-      get: (n: string) =>
-        n === 'webServer' ? webServerObj
-        : (n === 'settings' && (opts.settingsValue !== undefined || opts.settingsDescribe)) ? { describe: opts.settingsDescribe ?? (() => [{ ns: 'llm-pi-ai', value: opts.settingsValue }]) }
-        : (n === 'credentials' && opts.credentialsResolve) ? { resolve: opts.credentialsResolve }
-        : undefined,
-    } as never;
+    const { ctx: fakeCtx } = stubEffectCtx({
+      webServer: webServerObj,
+      settings: (opts.settingsValue !== undefined || opts.settingsDescribe) ? { describe: opts.settingsDescribe ?? (() => [{ ns: 'llm-pi-ai', value: opts.settingsValue }]) } : undefined,
+      credentials: opts.credentialsResolve ? { resolve: opts.credentialsResolve } : undefined,
+    });
     mod.registerKanbanHttp(fakeCtx, { service: {} } as unknown as KanbanProvider, cp, stubLlm(), undefined, {
       probeFn: async () => (opts.probe ? { binPath: null, ...opts.probe } : { installed: true, version: 'ocr 1.0.0', binPath: null }),
       managedReadyFn: () => opts.managedReady ?? false,

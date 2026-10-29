@@ -30,3 +30,34 @@ export declare function delegationTraceResults(parents: ReadonlyArray<{
     state: string;
     detail: string;
 }>;
+/** D 交卡 delegation 的 T12 形状摘要（总计划 v1.1 T12：packages/attempts/recovery/takeover）。 */
+export interface DelegationT12Summary {
+    packageCount: number;
+    completedAttempts: number;
+    takeover: boolean;
+}
+/**
+ * Read the T12 delegation shape without judging it.
+ *
+ * The shape itself is validated by the shared role contract at the D completion
+ * receiver; this reader only extracts the counts the non-blocking review trace
+ * needs. A malformed delegation yields null rather than a guessed value.
+ */
+export declare function parseDelegationT12(raw: unknown): DelegationT12Summary | null;
+/**
+ * The DT review trace for a v2 D delivery.
+ *
+ * Still trace-only: the accept/reject judgement belongs to the D completion
+ * receiver and the DT review itself. This entry exists so a reviewer can see
+ * the declared package boundaries, how many child agents actually completed,
+ * and whether D took over — never to fabricate a verdict.
+ */
+export declare function delegationT12TraceResults(parents: ReadonlyArray<{
+    taskId: string;
+    metadata: Record<string, unknown>;
+}>): Array<{
+    title: string;
+    severity: string;
+    state: string;
+    detail: string;
+}>;

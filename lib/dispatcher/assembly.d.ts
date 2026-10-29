@@ -14,7 +14,7 @@ import { Dispatcher } from './dispatcher.js';
 /** 读取部署默认模型（settings 的 agent-default-model 优先，其次 dsh-agent-default-model），角色未单独配置时回退使用。 */
 export declare function resolveDefaultModel(ctx: Context): AgentModelOptions | undefined;
 /** 注册 bash 大输出落盘策略（宿主 bash 工具，按 exec.name 限定）。 */
-export declare function registerBashResultOffload(ctx: Context): void;
+export declare function registerBashResultOffload(ctx: Context): () => void;
 /** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
  *  原实现仅 console.error，无控制台运行时零痕迹（排障最大障碍）。吞异常是为防 withTimeout
  *  超时后迟到的 rejection 变 unhandledRejection；onSettled（saveOrchs）无论成败都执行。 */
@@ -44,7 +44,7 @@ export declare function buildDispatcherRuntime(ctx: Context, configProvider: Con
 /** 注册 standalone/child role 全局执行护栏；成功前不得安装可启动这些角色的 preset。 */
 export declare function registerGlobalRoleGuards(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService): void;
 /** Role presets are made available only after their global execution guards are live. */
-export declare function installRolePresetsAfterGuards<T>(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService, installPresets: () => T): T;
+export declare function installRolePresetsAfterGuards<T>(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService, installPresets: () => T): T | Promise<Awaited<T>>;
 /** Dispatcher ticks start only after the asynchronous runtime preset registration is complete. */
 export declare function startDispatcherAfterRolePresets<T>(installation: PromiseLike<unknown>, start: () => T, signal?: AbortSignal): Promise<T | undefined>;
 export declare function startDispatcher(ctx: Context, configProvider: ConfigProvider): void;

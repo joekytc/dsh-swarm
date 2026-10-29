@@ -6,10 +6,23 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, KanbanEvent, ReviewIssue, Task } from '../domain/types.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { resolveChainChecklistContract } from '../domain/openspec-checklist.js';
-import { requiredDeliveryKeys } from '../domain/delivery-contract.js';
+import {
+  describeRoleDelivery,
+  type DeliveryDescriptor,
+  type RoleContractRole,
+  type RoleDeliverySchema,
+} from '../domain/role-contract.js';
+import { isAbsolute } from 'node:path';
+import { isSafeBranchName, resolveDiffBase } from '../domain/gate-policy.js';
+import { isV2W3Task } from '../domain/review-target.js';
 import { semanticParentDeps } from '../domain/task-parents.js';
 import { slimParentMetadata } from './context-dedup.js';
 import { formatTddPlanCompact, formatTddPlanFull, formatTddPlanSummary, type TddPlanV1 } from '../domain/tdd-plan.js';
+import { executionContractModeOf, type ExecutionContractMode } from '../domain/execution-contract-version.js';
+import { legacyDErrorRouting, legacyDInstructions, legacyRoleInstructions } from './legacy-role-instructions.js';
+import { resolveRoleContractView, resolveW3StopContractView } from './contract-view.js';
+import { describeDeliveryMount, renderRoleContract } from './contract-context.js';
+import { resolveApprovedTargetBranch } from './target-repo.js';
 
 /** 链规格卡上冻结的 TDD 计划；无卡/旧链 → null（不投影）。 */
 function tddPlanOf(state: BoardState, task: Task): TddPlanV1 | null {
@@ -33,7 +46,7 @@ function tddRuntimeOf(state: BoardState, task: Task): Record<string, unknown> | 
   return undefined;
 }
 
-/** 计划投影按角色分档：D 紧凑逐字执行 / P·PT·DT 完整 / W3 仅摘要；旧链空投影。 */
+/** 计划投影按角色分档：D 收到冻结范围与闸执行规则 / P·PT·DT 收到完整计划 / W3 仅摘要；旧链空投影。 */
 function tddPlanSection(state: BoardState, task: Task): string | null {
   const plan = tddPlanOf(state, task);
   if (!plan) return null;
@@ -119,22 +132,172 @@ function checklistStageOf(task: Task, state: BoardState): 'd' | 'dt' | 'w3' | nu
     && semanticParentDeps(state.tasks.values(), task.chainId, 'w', 'kb').some(x => x.assignee === 'd') ? 'w3' : null;
 }
 
-function completeKeys(task: Task): string {
-  if (task.assignee === 'p' && task.mode === 'openspec') return 'artifacts_path,pt_decision,checklist_contract(v1)';
-  if (task.assignee === 'd') return 'branch,changed_files,commit_hash|push,worktree_dir(absolute execution path),tdd(runner,command,source,test_files,test_first|skipped.reason；闸仅在 gates.enabled=true 且仓库绑定、command/source、test_files、分支等前置门通过后执行；complete 不证明执行)';
-  if (task.assignee === 'dt') return 'review_evidence(verdict,issues(refs,resolved),test(exit,runner=<D 声明的 runner>),build|typecheck,lint,diff,git,openCodeReview,tdd(test_files,test_first|skipped.reason),D-gate execution=verified|unverified；缺闸明细时标记unverified并报告证据缺口，不推断或重跑任意D命令)';
-  if (task.assignee === 'pt') return 'review_evidence(verdict,issues),artifacts_path|review_evidence.reviewPage';
-  return requiredDeliveryKeys(task.assignee, task.mode).join(',') || 'summary';
+interface LegacyDeliveryContract {
+  descriptor: DeliveryDescriptor | null;
+  schema: RoleDeliverySchema | null;
+  /** Top-level keys derived from the descriptor schema, not a second hand-written list. */
+  completeKeys: string[];
+  fallback: string[];
+}
+
+function legacyDescriptorRole(task: Task, state: BoardState): RoleContractRole | null {
+  if (task.assignee === 'p' || task.assignee === 'pt' || task.assignee === 'd' || task.assignee === 'dt' || task.assignee === 'v') {
+    return task.assignee;
+  }
+  if (task.assignee === 'w' && task.mode === 'kb') return isV2W3Task(state, task) ? 'w3' : 'w2';
+  return null;
+}
+
+/**
+ * Legacy uses the shared descriptor as the only source of the field structure it can expose.
+ * W2/W3 publication is v2-only. Legacy manifests that structure while explicitly withholding
+ * `publication`, because the legacy receiver reads only kb_url/page_path and would otherwise
+ * promise a rule it never enforces. D/DT lack v2 plan items, so the descriptor's deliberate
+ * fail-closed throw becomes an explicit legacy-only fallback instead of a prompt-build failure.
+ */
+function legacyDeliveryContract(state: BoardState, task: Task): LegacyDeliveryContract {
+  const role = legacyDescriptorRole(task, state);
+  if (!role) {
+    return {
+      descriptor: null,
+      schema: null,
+      completeKeys: [],
+      fallback: [
+        '## Legacy delivery contract fallback',
+        '- 当前角色/模式没有可用的 descriptor；不宣告未生成的可执行 schema、规则或示例。',
+        '- complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。',
+      ],
+    };
+  }
+
+  let descriptor: DeliveryDescriptor;
+  try {
+    descriptor = describeRoleDelivery(role, { phase: role, items: [], featurePushRequired: false });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if ((role === 'd' || role === 'dt') && reason === 'D/DT delivery requires non-empty current plan items') {
+      return {
+        descriptor: null,
+        schema: null,
+        completeKeys: ['changed_files', 'commit_hash|push', 'worktree_dir', 'tdd'],
+        fallback: [
+          '## Legacy delivery contract fallback',
+          `- ${reason}。本 legacy 链没有 v2 current plan，接收端仍按既有 legacy 校验。`,
+          ...(role === 'd' ? [
+            '- legacy 接收端实际要求：changed_files 与 commit_hash|push 至少其一、worktree_dir(absolute execution path)、tdd（test_files 或 skipped.reason）。',
+            '- complete metadata fields: changed_files, commit_hash|push, worktree_dir, tdd',
+          ] : [
+            '- legacy 接收端实际要求：review_evidence 含 verdict 与 issues；DT 还校验 test、build/typecheck、lint、diff、git、openCodeReview、tdd，以及 test.runner 与 D 声明一致。',
+            '- complete metadata fields: review_evidence',
+          ]),
+          '- 不宣告未生成的可执行 schema、规则或示例。',
+        ],
+      };
+    }
+    return {
+      descriptor: null,
+      schema: null,
+      completeKeys: [],
+      fallback: [
+        '## Legacy delivery contract fallback',
+        '- descriptor 未生成可执行合同；不宣告未生成的可执行 schema、规则或示例。',
+        '- complete metadata 按既有 legacy 角色指令与接收端反馈提交；不得借用其它 phase 的 schema。',
+      ],
+    };
+  }
+
+  let schema = descriptor.schema;
+  if (role === 'w2') {
+    const properties = schema.properties ?? {};
+    schema = {
+      ...schema,
+      properties: {
+        page_path: properties['page_path'],
+        kb_url: properties['kb_url'],
+      },
+      required: (schema.required ?? []).filter(key => key !== 'publication'),
+    } as RoleDeliverySchema;
+  }
+  const required = schema.type === 'object' ? schema.required ?? [] : [];
+  let completeKeys = required.length > 0
+    ? [...required]
+    : schema.type === 'object' ? Object.keys(schema.properties ?? {}) : [];
+  if (role === 'w2') completeKeys = ['kb_url', 'page_path'].filter(key => completeKeys.includes(key));
+  return {
+    descriptor,
+    schema,
+    completeKeys,
+    fallback: [],
+  };
+}
+
+function legacyDeliverySection(state: BoardState, task: Task): string {
+  const contract = legacyDeliveryContract(state, task);
+  if (!contract.descriptor || !contract.schema) return contract.fallback.join('\n');
+  let example = contract.descriptor.examples[0];
+  if ((task.assignee === 'w') && task.mode === 'kb') {
+    const missingFields = example?.['missingFields'];
+    if (Array.isArray(missingFields)) {
+      example = {
+        ...example,
+        missingFields: missingFields.filter(field => typeof field !== 'string' || !field.startsWith('publication.')),
+      };
+    }
+  }
+  return [
+    '## Delivery contract',
+    `- complete metadata fields: ${contract.completeKeys.join(', ')}`,
+    ...(task.assignee === 'p' ? [
+      '- legacy 接收端实际机械校验：artifacts_path、pt_decision；chain.checklistContractVersion=1 时另校验 checklist_contract。execution_plan、pt_risk 仅为 descriptor 合同字段，legacy 接收端不校验。',
+    ] : []),
+    ...(task.assignee === 'pt' ? [
+      '- artifacts_path|reviewPage（两者均为 metadata 顶层键）之一为 legacy 必交别名。',
+      '- legacy 接收端机械校验 review_evidence.verdict、review_evidence.issues 与 artifacts_path|reviewPage（后两者均为 metadata 顶层键）之一。',
+      '- review_evidence.target 等其余字段仅属 descriptor 合同，legacy 接收端不校验。',
+    ] : []),
+    ...(task.assignee === 'w' && task.mode === 'kb' ? [
+      '- legacy 接收端实际机械校验：kb_url、page_path（均为 handoff.metadata 顶层键）。',
+    ] : []),
+    describeDeliveryMount(contract.descriptor.mount),
+    `- exact output schema: ${JSON.stringify(contract.schema)}`,
+    `- shape example: ${JSON.stringify(example)}`,
+    `- delivery rules: ${contract.descriptor.ruleIds.filter(rule => task.assignee !== 'w' || rule !== 'publication-receipt-matches').join(', ') || 'none applicable'}`,
+  ].join('\n');
+}
+
+function completeKeys(state: BoardState, task: Task): string {
+  return legacyDeliveryContract(state, task).completeKeys.join(',') || 'summary';
+}
+
+function executionContractMode(state: BoardState, task: Task): ExecutionContractMode {
+  const chain = state.chains.get(task.chainId);
+  if (!chain) throw new Error(`missing chain binding for task ${task.id}`);
+  return executionContractModeOf(chain.executionContractVersion);
+}
+
+function protocolHeader(state: BoardState, task: Task): string {
+  return `executionContractMode=${executionContractMode(state, task)}`;
 }
 
 function reviewTargetBranch(task: Task, state: BoardState): { branch: string; source: string } | null {
   const chain = state.chains.get(task.chainId);
   const spec = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   const isSafe = (branch: string): boolean => /^[A-Za-z0-9._/-]+$/.test(branch) && !branch.startsWith('-');
-  if (spec?.status === 'approved' && typeof spec.targetBranch === 'string') {
+  // v2 链的评审基准与执行合同同源：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
+  // 不能让评审基准与实际合入目标分叉。
+  const approved = resolveApprovedTargetBranch(state, task.chainId);
+  if (approved && isSafe(approved)) {
+    const source = chain?.executionContractVersion === 2
+      ? 'approved policy RepoBinding.targetBranch'
+      : 'approved SpecCard.targetBranch';
+    return { branch: approved, source };
+  }
+  if (chain?.executionContractVersion !== 2 && spec?.status === 'approved' && typeof spec.targetBranch === 'string') {
     const branch = spec.targetBranch.trim();
     if (branch && isSafe(branch)) return { branch, source: 'approved SpecCard.targetBranch' };
   }
+  // v2 链不得回落 D 父卡 body：那是模型自报文本，不是批准事实。
+  if (chain?.executionContractVersion === 2) return null;
   for (const parentId of task.parents) {
     const parent = state.tasks.get(parentId);
     if (!parent || parent.assignee !== 'd' || parent.mode !== 'execute') continue;
@@ -142,6 +305,57 @@ function reviewTargetBranch(task: Task, state: BoardState): { branch: string; so
     if (match && isSafe(match[1]!)) return { branch: match[1]!, source: `D parent task ${parent.id} TARGET_BRANCH` };
   }
   return null;
+}
+
+/** Describe existing execution fields without creating another completion contract. */
+function dDeliverySourceSection(task: Task, state: BoardState): string {
+  const approved = resolveApprovedTargetBranch(state, task.chainId);
+  const v2 = state.chains.get(task.chainId)?.executionContractVersion === 2;
+  // Legacy execution accepts the current D card marker; v2 only accepts approved policy.
+  const branch = v2 ? approved : resolveDiffBase(task.body, approved);
+  const target = branch && isSafeBranchName(branch) ? {
+    branch,
+    source: approved ? v2 ? 'approved policy RepoBinding.targetBranch' : 'approved SpecCard.targetBranch'
+      : `current D task ${task.id} TARGET_BRANCH (legacy fallback)`,
+  } : null;
+  const lines = [
+    '## 交付字段来源（当前任务与返工关系）',
+    '- metadata.worktree_dir = 本任务实际执行 worktree 的绝对路径；首次建立时由 D 创建并核对路径后回报。',
+    '- metadata.branch = 该执行 worktree 实际检出的 feature 分支名（不是合入目标分支）。',
+    '- 返工或续跑沿用本任务或关联返工源卡的执行身份；先核对仓库归属、实际路径与检出分支，不因恢复而另建 worktree。',
+    '- 已有交接记录可用于核对本任务的执行身份；不得把无任务或返工关联的历史路径当作当前事实。',
+  ];
+  const visited = new Set<string>();
+  let source: Task | undefined = task;
+  while (source && source.chainId === task.chainId && source.assignee === 'd' && source.mode === 'execute'
+    && !visited.has(source.id)) {
+    visited.add(source.id);
+    const metadata = state.handoffs.get(source.id)?.metadata;
+    const worktree = metadata?.['worktree_dir'];
+    const featureBranch = metadata?.['branch'];
+    if (typeof worktree === 'string' && worktree.trim() === worktree && isAbsolute(worktree)
+      && typeof featureBranch === 'string' && isSafeBranchName(featureBranch)) {
+      lines.push(
+        `- metadata.worktree_dir=${worktree}（source=D handoff ${source.id}；已有执行身份，沿用前核对磁盘）`,
+        `- metadata.branch=${featureBranch}（source=D handoff ${source.id}；自报交接，不等于系统已验证 Git 状态）`,
+      );
+      break;
+    }
+    source = source.reworkOfTaskId ? state.tasks.get(source.reworkOfTaskId) : undefined;
+  }
+  if (target) {
+    lines.push(
+      `- 合入目标分支 target_branch = ${target.branch}（source=${target.source}）。`,
+      '  target_branch 是只读输入；交付 metadata.branch 回报 feature 分支，不另增目标分支输出字段。',
+    );
+  } else {
+    lines.push(
+      '- 合入目标分支 target_branch **未解析**：当前合同允许的来源没有可用目标分支。',
+      '  不得猜测或用 feature 分支顶替；调用 kanban_block(reason 含 target-branch-unresolved)',
+      '  请求补充分支绑定后由任务级恢复继续。',
+    );
+  }
+  return lines.join('\n');
 }
 
 function reviewEngineSection(configProvider: ConfigProvider, task: Task, state: BoardState): string {
@@ -152,9 +366,14 @@ function reviewEngineSection(configProvider: ConfigProvider, task: Task, state: 
   const provider = re?.managed?.provider ?? '';
   const model = re?.managed?.model ?? '';
   const base = reviewTargetBranch(task, state);
+  const v2 = state.chains.get(task.chainId)?.executionContractVersion === 2;
   return [
     '## DT diff base',
-    base ? `- target_branch=${base.branch}（source=${base.source}）` : '- target_branch 未解析：SpecCard 无已批准 targetBranch 且 D 父卡未提供确认值。不得猜测或调用 ocr_review；调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。',
+    base
+      ? `- target_branch=${base.branch}（source=${base.source}）`
+      : v2
+        ? '- target_branch 未解析：已批准 policy 的 RepoBinding.targetBranch 不可用（v2 链不回落 SpecCard 字段或 D 父卡正文）。不得猜测或调用 ocr_review；调用 kanban_block(reason 含 target-branch-unresolved) 请求恢复已批准 policy 的分支绑定。'
+        : '- target_branch 未解析：SpecCard 无已批准 targetBranch 且 D 父卡未提供确认值。不得猜测或调用 ocr_review；调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。',
     '## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）',
     `- reviewEngine.mode = ${mode}${provider && model ? `（managed: provider=${provider} model=${model}）` : ''}`,
     !base
@@ -162,7 +381,7 @@ function reviewEngineSection(configProvider: ConfigProvider, task: Task, state: 
       : mode === 'managed'
         ? `- 托管：调 ocr_review{sub:'managed', from:'${base.branch}', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）`
         : `- 委托：ocr_review{sub:'preview', from:'${base.branch}', to:<metadata.branch>} → ocr_review{sub:'rule'} → 自行 git diff 逐文件评审`,
-    '- 测试验收范围：按 D 声明的 `tdd.runner`/`tdd.command` 评估（`review_evidence.test.runner` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，只有 task/gate-passed 证明闸已执行 D 声明命令并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能单凭事件类型推断执行。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
+    '- 测试验收范围以 SpecCard 冻结的 TddPlan 为准；成功的 D 闸会把实际执行的 runner/command/source 规范回 D handoff，review_evidence.test.runner 必须与该 canonical runner 一致（D 无 runner 声明时回落 vitest）。D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，只有 task/gate-passed 证明系统已执行冻结 command（含按 tdd.test_files 展开的占位符）并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能单凭事件类型推断执行。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。',
     '- 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。',
   ].join('\n');
 }
@@ -223,12 +442,18 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
   const decisions = state.events.filter(e => e.taskId === task.id && e.seq > lastClaim
     && (e.kind === 'task/unblocked' || (e.kind === 'task/commented' && (e.author === 'human' || e.author === 'system'))));
   const parts = [
-    `# Task ${task.id}: ${task.title}`, '## Resume delta',
+    `# Task ${task.id}: ${task.title}`, protocolHeader(state, task), '## Resume delta',
     `## Prior attempts: ${task.attempts} (resume session)`,
     '## Decisions',
     ...decisions.map(e => `${e.author}: ${e.kind === 'task/commented' ? String(e.payload['body'] ?? '').slice(0, 200) : String(e.payload['reason'] ?? '')}`),
-    '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(task)}`,
+    '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(state, task)}`,
   ];
+  parts.push(legacyDeliverySection(state, task));
+  parts.push(legacyRoleInstructions(task, configProvider.mode));
+  if (task.assignee === 'd' && task.mode === 'execute') {
+    parts.push(legacyDInstructions(tddPlanOf(state, task)));
+    parts.push(dDeliverySourceSection(task, state));
+  }
   if (task.assignee === 'dt') {
     parts.push(reviewEngineSection(configProvider, task, state));
     parts.push(dGateEventSummary(task, state));
@@ -242,7 +467,7 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
     const resolved = resolveChainChecklistContract(state, task.chainId);
     const copy = resolved.kind === 'v1'
       ? ['## OpenSpec checklist contract', `artifactsPath=${resolved.contract.artifactsPath}`, `tasksPath=${resolved.contract.tasksPath}`,
-        `complete metadata: ${completeKeys(task)}`,
+        `complete metadata: ${completeKeys(state, task)}`,
         stage === 'd'
           ? task.reworkReviewTaskId
             ? '返工按本轮未解决 issue refs 定点修复并绑定新 commit_hash；已勾选项保持 [x]，禁止伪造翻转。'
@@ -262,8 +487,22 @@ export function buildContext(
   state: Awaited<ReturnType<KanbanService['snapshot']>>,
   resume: boolean,
 ): string {
+  const executionMode = executionContractMode(state, task);
+  if (executionMode === 'v2') {
+    let resolved = resolveRoleContractView(state, task);
+    if (!resolved.ok && task.assignee === 'w' && task.mode === 'kb' && isV2W3Task(state, task)) {
+      resolved = resolveW3StopContractView(state, task);
+    }
+    if (!resolved.ok) {
+      throw new Error(`execution-contract-v2 contract context unavailable: ${resolved.code}: ${resolved.message}; refusing legacy prompt fallback`);
+    }
+    return renderRoleContract(resolved.view);
+  }
   if (resume) return resumeDelta(task, state, configProvider);
-  const parts: string[] = [`# Task ${task.id}: ${task.title}`, `assignee=${task.assignee} mode=${task.mode}`];
+  const parts: string[] = [`# Task ${task.id}: ${task.title}`, protocolHeader(state, task), `assignee=${task.assignee} mode=${task.mode}`];
+  parts.push(legacyDeliverySection(state, task));
+  parts.push(legacyRoleInstructions(task, configProvider.mode));
+  if (task.assignee === 'd') parts.push(legacyDErrorRouting());
   if ((task.assignee === 'w' && task.mode === 'kb') || task.assignee === 'd') {
     const environment = task.parents.flatMap(id => {
       const metadata = state.handoffs.get(id)?.metadata ?? {};
@@ -286,6 +525,8 @@ export function buildContext(
       const subagentDriven = subagentDrivenSection();
       if (subagentDriven) parts.push(subagentDriven);
     }
+    parts.push(legacyDInstructions(tddPlanOf(state, task)));
+    parts.push(dDeliverySourceSection(task, state));
   }
   if (task.body) parts.push(`## Body
 ${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
@@ -373,6 +614,14 @@ ${task.assignee === 'd' ? stripNonblockingPtAdvice(task.body) : task.body}`);
   // 已完成 P handoff，不走 slimParentMetadata 数组截断通道。
   const checklistStage = checklistStageOf(task, state);
   if (checklistStage) parts.push(checklistContractSection(state, task.chainId, checklistStage, Boolean(task.reworkReviewTaskId)));
+  if (isV2W3Task(state, task)) {
+    parts.push([
+      '## W3 publication fail-closed',
+      '- 仅使用当前正式 D 交付及其正式接受 DT 的 contract/review-recorded 来源；旧 review/passed、旧 handoff verdict 或 W3 自报通过均不能替代 accepted contract review source。',
+      '- 发布需要 requestId 绑定 task、phase、sourceRefs 与完整内容 digest 的持久 checkpoint，以及可安全读取的 ReviewResult/source artifact；缺任一来源或端口时禁止 wiki_write/本地落页，保留 W3 卡为 blocked/uncertain。',
+      '- W3 归档当前正式 D+DT 及有效 sourceRefs，不修改任何既有 W2 页面；W3 页面完成不表示已合入。',
+    ].join('\n'));
+  }
   // 阻塞 resume 场景：注入最近阻塞原因 + 阻塞后评论（[blocked-review]/主 agent 方向）
   const blocks = state.events.filter((e) => e.taskId === task.id && e.kind === 'task/blocked');
   const lastBlock = blocks.at(-1);

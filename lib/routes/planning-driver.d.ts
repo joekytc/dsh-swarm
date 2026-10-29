@@ -8,6 +8,7 @@ import { type PrefixRoutes } from '../config.js';
 export declare function buildPlanningGuidance(routes: PrefixRoutes, opts?: {
     swarm?: boolean;
     defaultBranch?: string | null;
+    contractPolicyApproval?: boolean;
 }): string;
 export declare function validateSpecCardForApproval(card: SpecCard): string[];
 export declare function buildPlanningContext(chainId: string, card: SpecCard, attachments: SpecCardAttachment[], routes?: PrefixRoutes): string;

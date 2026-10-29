@@ -1,25 +1,46 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
 import { FileEventStore } from '../domain/event-store.js';
+import { PlanningScanJournal } from './planning-scan-journal.js';
+import { resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
 import { deriveGatePlan, branchMatches, resolveDiffBase, resolveGateVerdict, evaluateTddGate, type ExecutePlan, type GateSourceCheck, type TddGateFacts } from '../domain/gate-policy.js';
-import { splitTddSource, type TddPlanV1 } from '../domain/tdd-plan.js';
+import { matchesTddTestPattern, splitTddSource, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { checkCommandSource, matchSessionRun } from '../domain/tdd-command.js';
+import { activeTddCommand } from '../domain/tdd-plan.js';
 import { runTddCommand, shellExecFrom, type ShellRunExec, type ShellRunOutcome } from './shell-runner.js';
 import { writeGateLog } from './gate-evidence.js';
 import { collectSessionTreeEvents, defaultSessionsRoot, type LiveAgentLike } from './session-tree.js';
 import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js';
-import { delegationTraceResults } from '../domain/delegation.js';
+import { delegationT12TraceResults, delegationTraceResults } from '../domain/delegation.js';
 import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
-import type { EvidenceCheckSummary, GateHookVerdict } from '../domain/kanban-service.js';
+import type { EvidenceCheckSummary, GateHookVerdict, GateV2HookContext, GateV2HookResult } from '../domain/kanban-service.js';
+import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
+import {
+  canonicalDigest,
+  type ContractArtifactStore,
+  type PlanBody,
+  type PolicyBody,
+  type Ref,
+  type RunRecord,
+  type Versioned,
+} from '../domain/execution-contract.js';
+import { resolveContract } from '../domain/contract-policy.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
-import type { BoardState, Handoff, Task } from '../domain/types.js';
+import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
+import type { GetToolCaller } from '../tools/tool-caller.js';
+import { buildContractTools } from '../tools/contract-tools.js';
+import {
+  createContractProductionExecution,
+  type ContractProductionInput,
+} from './contract-production.js';
+import { ContractPublicationService } from './contract-publication.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kanban: KanbanProvider; }
@@ -36,18 +57,40 @@ export class KanbanProvider extends Service {
   onMergeConfirmed: ((chainId: string) => Promise<'merged' | 'failed' | 'skipped'>) | null = null;
   /** 闸执行证据落盘根（构造期算好，来自 `config.storageDir`；writeGateLog 内部再拼 `gate-logs/<taskId>.log`）。 */
   private readonly gateLogDir: string;
+  private readonly contractArtifacts?: ContractArtifactStore;
+  /** Provider-local optional injection used by the main-session wiring after KanbanProvider construction. */
+  private runtimeContractArtifacts?: ContractArtifactStore;
+  private readonly runtimeConfigProvider: ConfigProvider;
   // 经 configProvider getter 读 effective 配置——配置面板改 wikiVault.baseUrl 后 kb_url 前缀校验热生效。
-  constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider) {
+  constructor(
+    ctx: Context,
+    config: KanbanConfig,
+    configProvider: ConfigProvider,
+    contractArtifacts?: ContractArtifactStore,
+  ) {
     super(ctx, 'kanban');
     const dir = config.storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? homedir());
     this.gateLogDir = dir;
-    this.service = new KanbanService(new FileEventStore(dir), () => configProvider.getEffective().wikiVault?.baseUrl);
+    this.contractArtifacts = contractArtifacts;
+    this.runtimeContractArtifacts = contractArtifacts;
+    this.runtimeConfigProvider = configProvider;
+    this.service = new KanbanService(
+      new FileEventStore(dir),
+      () => configProvider.getEffective().wikiVault?.baseUrl,
+      new PlanningScanJournal(join(dir, 'planning-journal')),
+      (task, state) => {
+        if (task.assignee !== 'pt' && task.assignee !== 'dt') return null;
+        return resolveReviewDeliveryContext(state, task, task.assignee);
+      },
+      () => configProvider.getEffective().contracts?.v2Admission ?? 'closed',
+    );
     // 执行闸装配（组合根，2026-10-17 §9 用户裁决）：complete 前派生 GateOutcome，前置门（argv 化 + source 出处锚）
     // 通过后经**宿主 ShellExecutor**（`ctx.get('shell')`）真执行 D 声明的命令，由执行结果裁决；
     // 日志闸（session-tree + matchSessionRun）降级为留痕（写入 detail，**不参与 verdict**），
     // 环境类失败不计 D 的账（skipped → task/gate-skipped，不消耗 MAX_GATE_BOUNCES 预算）。
     // Unexpected hook failures emit a visible skip; null is reserved for inapplicable gates.
-    // diff 基准：规格卡 targetBranch 优先，回落 body 的 TARGET_BRANCH（resolveDiffBase）——仅供 tdd.skipped 判定。
+    // diff 基准：链的已批准目标分支优先（v2=policy 的 RepoBinding，v1=规格卡字段），回落 body 的
+    // TARGET_BRANCH（resolveDiffBase）——仅供 tdd.skipped 判定。
     // 若声明值恰好是当前 feature branch（常见于 TARGET_BRANCH 指实施分支），改用 origin/HEAD；
     // 默认分支不可解析时保留 null diff，让纯策略层按既有 alarm-skip 留痕，不能把自 diff 为空误判为无测试。
     // 三态：null=silent-skip（不适用，零事件）；{skipped}=alarm-skip（legacy/核验不可得/**环境类**，不计入 bounces 预算）；
@@ -62,9 +105,15 @@ export class KanbanProvider extends Service {
         if (!cfg.enabled) return null;
         const metadata = (handoff.metadata ?? {}) as Record<string, unknown>;
         const state = this.service.snapshotSync();
-        const tdd = metadata['tdd'] as { command?: unknown; source?: unknown } | undefined;
-        const command = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
-        const source = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
+        const tdd = metadata['tdd'] as { command?: unknown; source?: unknown; runner?: unknown } | undefined;
+        const reportedCommand = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
+        const reportedSource = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
+        const frozen = specCardTddPlanOf(this.service.snapshotSync(), task.chainId);
+        const active = frozen && frozen.plan.mode === 'tdd' ? activeTddCommand(frozen.plan) : null;
+        // Agent 回报的 command/source 只作对账线索；有冻结计划时，日志查找、出处核验、执行计划一律使用卡片里的 canonical 值。
+        const command = active?.command.join(' ') ?? reportedCommand;
+        const source = active?.source ?? reportedSource;
+        let executionCommand = command;
         sessionTrace = await collectSessionTrace({
           taskId: task.id, command, liveAgents: listLiveAgents(this.ctx),
           cwd: resolveSessionCwd(this.ctx, task, state),
@@ -79,8 +128,9 @@ export class KanbanProvider extends Service {
         if (binding.kind === 'alarm-skip') return { skipped: true, reason: traced(binding.reason) };
         if (binding.kind === 'bounce') return { ok: false, detail: traced(binding.reason) };
         const wt = binding.workdir;
-        // 同步直读链规格卡 targetBranch（不 snapshot），交 resolveDiffBase 按「字段 > body 文本」取基准
-        let base = resolveDiffBase(task.body ?? '', this.service.specCardBranchOf(task.chainId));
+        // 同步直读链的已批准目标分支（不 snapshot）：v2 取已批准 policy 的 RepoBinding，
+        // v1 取规格卡字段。交 resolveDiffBase 按「已批准分支 > body 文本」取基准。
+        let base = resolveDiffBase(task.body ?? '', this.service.approvedTargetBranchOf(task.chainId));
         let currentBranch: string | null = null;
         let diffFiles: string[] | null = null;
         if (wt.trim() && base) {
@@ -101,12 +151,20 @@ export class KanbanProvider extends Service {
           diffFiles = diff.files;
         }
         // 核验事实（两段式：装配层取事实，纯函数只裁决）
-        const frozen = specCardTddPlanOf(state, task.chainId);
         if (frozen) {
           const entries = wt.trim() ? await gitChangeEntries(wt, frozen.baselineSha) : [];
           const facts = await buildTddGateFacts(wt, frozen, metadata, entries);
           const verdict = evaluateTddGate(frozen.plan, metadata, facts);
-          if (!verdict.ok) return { ok: false, detail: traced('TDD 计划闸未通过：' + (verdict.reason ?? 'unknown')) };
+          if (!verdict.ok) {
+            const detail = traced('TDD 计划闸未通过：' + (verdict.reason ?? 'unknown'));
+            if (verdict.classification === 'plan-review-required') return { planReviewRequired: true, detail };
+            return { ok: false, detail };
+          }
+          if (active) {
+            const materialized = materializeTddCommand(active.command, metadata['tdd']);
+            if (!materialized.ok) return { planReviewRequired: true, detail: traced(materialized.reason) };
+            executionCommand = materialized.command;
+          }
           if (verdict.alarms.length > 0) sessionTrace += '｜' + verdict.alarms.join(',');
           // unavailable / docsOnly：不执行命令，由 DT 按计划核对留证
           if (frozen.plan.mode === 'unavailable' || frozen.plan.docsOnly === true) {
@@ -121,9 +179,13 @@ export class KanbanProvider extends Service {
             sourceCheck = await checkCommandSource(wt, source, command, (p) => readFile(p, 'utf8').then((c) => c, () => null));
           } catch (error) { sourceCheck = null; console.error('[dsh-swarm] gate source check failed: ' + String(error)); }
         }
+        const plannedTdd = active
+          ? { ...((metadata['tdd'] && typeof metadata['tdd'] === 'object' ? metadata['tdd'] : {}) as Record<string, unknown>),
+              command: executionCommand, source, runner: active.runner }
+          : metadata['tdd'];
         const outcome = deriveGatePlan({
           assignee: task.assignee, mode: task.mode,
-          handoff: { ...handoff, metadata: { ...metadata, worktree_dir: wt } },
+          handoff: { ...handoff, metadata: { ...metadata, tdd: plannedTdd, worktree_dir: wt } },
           config: { enabled: cfg.enabled }, diffFiles, sourceCheck,
         });
         if (outcome.kind === 'silent-skip') return null; // 不适用：零事件（旧语义）
@@ -148,7 +210,11 @@ export class KanbanProvider extends Service {
         // E10 证据落盘：每轮 execute 一条记录追加写 gate-logs/<taskId>.log，路径进 detail/reason；
         // 落盘失败不影响 verdict（旁路留档，不是判据）
         const evidence = await writeGateEvidence(this.gateLogDir, task.id, { plan, run, sessionTrace, workspaceDelta });
-        if (!('skipped' in verdict)) return { ...verdict, detail: `${verdict.ok ? verdict.detail : traced(verdict.detail)}｜evidence: ${evidence}` };
+        if (!('skipped' in verdict)) return {
+          ...verdict,
+          ...(verdict.ok && active ? { canonicalTdd: { runner: active.runner, command: executionCommand, source } } : {}),
+          detail: `${verdict.ok ? verdict.detail : traced(verdict.detail)}｜evidence: ${evidence}`,
+        };
         // F4：环境类放行可观测——把同 task **累计**环境类放行次数写进 reason（只观测，不改成 block；E5 不变）
         const reason = verdict.reason.includes('环境类')
           ? await this.annotateEnvSkip(task.id, verdict.reason)
@@ -166,6 +232,19 @@ export class KanbanProvider extends Service {
       // 执行器**惰性取**（同 gate hook 口径：构造期宿主服务可能未挂载）→ null 即 could-not-replay，不阻断
       exec: () => shellExecFrom(this.ctx),
     }));
+    this.service.setGateV2Hook(async (task, _handoff, context) => this.evaluateGateV2(task, context));
+    this.service.setContractArtifactStore(this.runtimeContractArtifacts ?? null);
+    this.service.setGreenFailureLimit(configProvider.getEffective().gates?.maxTrueGreenFailures ?? 5);
+    this.installReviewCompletionPreflight();
+    this.service.setGateV2CompletionHook(async (guard) => {
+      if (guard.runRefs.length === 0) return true;
+      const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
+      if (runs.some(run => !run)) return false;
+      for (const run of runs) {
+        if (!run || !await this.verifyCompletionContractInputs(run)) return false;
+      }
+      return true;
+    });
     // OpenSpec checklist 生命周期闸装配：D/DT/W3 complete 前只读核对真实 tasks.md。
     // 执行目录：D=自身 handoff worktree_dir；DT/W3=语义父 D(execute) 卡的 worktree_dir（evidence-replay 同口径）。
     // 合同 tasksPath 是 P 主工作目录绝对源路径，执行副本 = 执行目录下同相对路径；D 普通轮证明逐 ref [ ]→[x]；关联返工证明修复提交，复审核对同组 refs resolved。
@@ -205,6 +284,312 @@ export class KanbanProvider extends Service {
     });
   }
 
+  /** Build one production v2 execution adapter from the authenticated tool surface. */
+  async contractExecutionForTool(input: ContractProductionInput) {
+    const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
+    return createContractProductionExecution({
+      service: this.service,
+      ctx: this.ctx,
+      ...(artifacts ? { artifacts } : {}),
+      timeoutMs: () => this.runtimeConfigProvider.getEffective().gates?.timeoutMs ?? 600_000,
+    }, input);
+  }
+
+  private async verifyCurrentContractInputs(run: RunRecord): Promise<boolean> {
+    const execution = await this.contractExecutionForTool({
+      taskId: run.taskId,
+      sessionId: run.sessionId,
+      agentCwd: run.before.worktreeDir,
+      action: 'd-gate',
+    });
+    try {
+      return await execution.verifyCurrentInputs(run);
+    } finally {
+      await execution.dispose();
+    }
+  }
+
+  private async verifyCompletionContractInputs(run: RunRecord): Promise<boolean> {
+    const execution = await this.contractExecutionForTool({
+      taskId: run.taskId,
+      sessionId: run.sessionId,
+      agentCwd: run.before.worktreeDir,
+      action: 'd-gate',
+    });
+    try {
+      return await execution.verifyCompletionSnapshot(run);
+    } finally {
+      await execution.dispose();
+    }
+  }
+
+  /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
+  setContractArtifactStore(store: ContractArtifactStore): void {
+    this.runtimeContractArtifacts = store;
+    this.service.setContractArtifactStore(store);
+    this.installReviewCompletionPreflight();
+  }
+
+  /** Build a production publication coordinator over the same persisted board and artifact store. */
+  contractPublicationService(): ContractPublicationService {
+    return new ContractPublicationService({
+      kanban: this.service,
+      artifacts: this.runtimeContractArtifacts ?? this.contractArtifacts ?? null,
+      mode: this.runtimeConfigProvider.mode,
+      pagePrefix: this.runtimeConfigProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
+    });
+  }
+
+  private installReviewCompletionPreflight(): void {
+    this.service.setReviewCompletionPreflight(async task => {
+      const state = this.service.snapshotSync();
+      if (task.assignee !== 'dt' || task.mode !== 'review-impl'
+        || state.chains.get(task.chainId)?.executionContractVersion !== 2) {
+        return null;
+      }
+      const sourceD = task.reworkOfTaskId
+        ? state.tasks.get(task.reworkOfTaskId)
+        : task.parents.length === 1 ? state.tasks.get(task.parents[0]!) : undefined;
+      const active = state.contracts?.active.get(task.chainId);
+      const plan = active?.planRef
+        ? state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
+        : undefined;
+      const automated = plan?.body.items.filter(item => item.method === 'automated') ?? [];
+      const runs = [...(state.contracts?.runs.values() ?? [])]
+        .filter(run => run.chainId === task.chainId && run.taskId === sourceD?.id
+          && run.origin === 'd-gate'
+          && active?.planRef
+          && canonicalDigest(run.policyRef) === canonicalDigest(active.policyRef)
+          && canonicalDigest(run.planRef) === canonicalDigest(active.planRef)
+          && automated.some(item => item.id === run.itemId));
+      const runsByItem = new Map(runs.map(run => [run.itemId, run]));
+      if (sourceD?.status !== 'done' || automated.length === 0
+        || automated.some(item => !runsByItem.has(item.id))) {
+        return {
+          ok: false,
+          kind: 'needs-evidence',
+          code: 'delivery-target-unavailable',
+          paths: ['taskId'],
+          evidenceRefs: [],
+          nextAction: 'Restore one completed same-chain D and current evidence for every active automated item',
+        };
+      }
+      for (const run of automated.map(item => runsByItem.get(item.id)!)) {
+        try {
+          const execution = await this.contractExecutionForTool({
+            taskId: run.taskId,
+            sessionId: run.sessionId,
+            agentCwd: run.before.worktreeDir,
+            action: 'd-gate',
+          });
+          let valid = false;
+          try {
+            valid = await execution.verifyCompletionSnapshot(run);
+          } finally {
+            await execution.dispose();
+          }
+          if (!valid) {
+            return {
+              ok: false,
+              kind: 'needs-evidence',
+              code: 'review-current-input-mismatch',
+              paths: ['run'],
+              evidenceRefs: [`run:${run.id}`],
+              nextAction: 'Re-run the approved verification after the D inputs changed',
+            };
+          }
+        } catch (error) {
+          return {
+            ok: false,
+            kind: 'needs-evidence',
+            code: 'review-current-input-verification-unavailable',
+            paths: ['verification'],
+            evidenceRefs: [`run:${run.id}`],
+            nextAction: `Restore current D code/input verification before completing DT: ${String(error)}`,
+          };
+        }
+      }
+      return null;
+    });
+  }
+
+  /** Install the v2 execution tools into one D agent scope. */
+  installContractToolsForAgent(
+    role: Role,
+    agentCtx: Context,
+    taskId: string,
+    getCaller: GetToolCaller,
+  ): void {
+    if (role !== 'd') return;
+    const registry = (agentCtx as { tools?: { register(def: unknown): () => void } }).tools;
+    if (!registry) throw new Error('required tool registry unavailable for contract tools');
+    const contractTools = buildContractTools({
+      kanban: this.service,
+      getCaller,
+      executionFor: input => this.contractExecutionForTool(input),
+    });
+    for (const tool of contractTools) registry.register(tool);
+  }
+
+  private async evaluateGateV2(task: Task, context: GateV2HookContext): Promise<GateV2HookResult> {
+    const state = this.service.snapshotSync();
+    const contracts = state.contracts;
+    const resolved = contracts ? resolveContract(contracts, task.chainId) : null;
+    if (!resolved?.ok || !resolved.value.plan) {
+      return { run: null, outcome: {
+        ok: false, kind: 'needs-evidence', code: 'active-contract-unavailable',
+        paths: ['policyRef', 'planRef'], evidenceRefs: [],
+        nextAction: 'Restore the approved policy and adopted plan before completing D',
+      } };
+    }
+    if (canonicalDigest(resolved.value.policy.ref) !== canonicalDigest(context.policyRef)
+      || canonicalDigest(resolved.value.plan.ref) !== canonicalDigest(context.planRef)) {
+      return { run: null, outcome: {
+        ok: false, kind: 'correctable', code: 'active-contract-changed',
+        paths: ['policyRef', 'planRef'], evidenceRefs: [],
+        nextAction: 'Refresh the current contract and resubmit the completion request',
+      } };
+    }
+    const automated = resolved.value.plan.body.items.filter(item => item.method === 'automated');
+    if (automated.length === 0) {
+      return { run: null, outcome: {
+        ok: false, kind: 'needs-evidence', code: 'green-verification-unavailable',
+        paths: ['plan.items'], evidenceRefs: [],
+        nextAction: 'Provide an adopted automated verification item or an approved completion path',
+      } };
+    }
+    const runRefs: string[] = [];
+    const semanticUnknowns: string[] = [];
+    let lastRun: RunRecord | null = null;
+    for (const item of automated) {
+      const prior = findCurrentRun(contracts!, task, {
+        policy: resolved.value.policy,
+        plan: resolved.value.plan,
+      }, item.id, context);
+      let run = prior;
+      if (!run) {
+        for (const obligationId of item.obligationIds) {
+          const limit = contracts!.budgetLimits.get(`${task.chainId}:${obligationId}`);
+          if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) {
+            return { run: null, outcome: {
+              ok: false, kind: 'needs-evidence', code: 'green-failure-budget-unavailable',
+              paths: ['budgetLimits'], evidenceRefs: [],
+              nextAction: 'Restore the adopted per-obligation GREEN failure limit before another system run',
+            } };
+          }
+          const count = countTrueGreenFailures(
+            [...contracts!.failureLedger.values()], task.chainId, obligationId,
+          );
+          if (greenBudgetDecision(count, limit) === 'human-decision-required') {
+            return { run: null, outcome: {
+              ok: false, kind: 'needs-approval', code: 'green-failure-budget-exhausted',
+              paths: [obligationId], evidenceRefs: [],
+              nextAction: 'Obtain an explicit human decision before another automatic D GREEN run',
+            } };
+          }
+        }
+        let requestedSelection: readonly string[] = item.selection.values;
+        if (item.selection.kind === 'patterns' || item.selection.kind === 'discovery') {
+          const discovered = await discoverContractSelection(context.worktreeDir, item.selection.values);
+          if (!discovered.ok) {
+            return { run: null, outcome: {
+              ok: false, kind: 'needs-evidence', code: discovered.code,
+              paths: ['plan.items.selection'], evidenceRefs: [],
+              nextAction: 'Provide a non-empty pattern selection whose regular files stay inside the verified task worktree',
+            } };
+          }
+          requestedSelection = discovered.files;
+        }
+        const execution = await this.contractExecutionForTool({
+          taskId: task.id, sessionId: context.sessionId,
+          agentCwd: context.worktreeDir, action: 'd-gate',
+        });
+        const result = await execution.run({
+          requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, context.commitHash),
+          chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
+          expectedPolicyRef: resolved.value.policy.ref,
+          expectedPlanRef: resolved.value.plan.ref,
+          selectedFiles: requestedSelection,
+        });
+        await execution.dispose();
+        if (!result.ok) return { run: null, outcome: result };
+        run = result.value;
+      }
+      const latest = this.service.snapshotSync().contracts;
+      const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run!.id);
+      if (!assessment) {
+        return { run, outcome: {
+          ok: false, kind: 'needs-evidence', code: 'run-assessment-unavailable',
+          paths: ['assessment'], evidenceRefs: [], nextAction: 'Restore the persisted assessment for this GREEN run',
+        } };
+      }
+      if (assessment.category === 'true-test-failure') {
+        for (const obligationId of run.obligationIds) {
+          const admitted = await this.service.recordContractFailure(run.id, assessment.id, obligationId);
+          if (admitted.decision === 'human-decision-required') {
+            return { run, outcome: { kind: 'true-failure', runId: run.id, failures: [{
+              obligationId, count: admitted.count, limit: admitted.limit,
+            }] } };
+          }
+        }
+        return { run, outcome: { kind: 'true-failure', runId: run.id, failures: run.obligationIds.map(obligationId => ({
+          obligationId,
+          count: this.contractFailureCount(run!.chainId, obligationId),
+          limit: contracts!.budgetLimits.get(`${run!.chainId}:${obligationId}`)!,
+        })) } };
+      }
+      if (assessment.category === 'stale' || assessment.category === 'infrastructure'
+        || assessment.category === 'zero-tests') {
+        return { run, outcome: {
+          ok: false, kind: 'needs-evidence', code: `green-${assessment.category}`,
+          paths: ['run', 'assessment'], evidenceRefs: assessment.evidenceRefs.map(value => value.id),
+          nextAction: 'Correct the execution precondition and obtain a new verified GREEN run',
+        } };
+      }
+      if (assessment.category === 'unknown' && !run.stdout.complete && !run.stderr.complete) {
+        semanticUnknowns.push(`${item.id}: incomplete raw output`);
+      }
+      const current = this.service.snapshotSync();
+      const currentActive = current.contracts?.active.get(task.chainId);
+      const currentPlan = current.contracts?.plans.get(
+        `${currentActive?.planRef?.id}:${currentActive?.planRef?.revision}`,
+      );
+      const currentItem = currentPlan?.body.items.find(value => value.id === item.id);
+      if (!currentActive
+        || canonicalDigest(currentActive.policyRef) !== canonicalDigest(context.policyRef)
+        || canonicalDigest(currentActive.planRef) !== canonicalDigest(context.planRef)
+        || !currentItem || canonicalDigest(currentItem) !== canonicalDigest(item)
+        || current.tasks.get(task.id)?.status !== 'running'
+        || run.before.headSha !== context.commitHash
+        || run.after.headSha !== context.commitHash
+        || canonicalDigest(run.before) !== canonicalDigest(run.after)) {
+        return { run, outcome: {
+          ok: false, kind: 'needs-evidence', code: 'green-binding-stale',
+          paths: ['activeContract', 'task', 'run'], evidenceRefs: assessment.evidenceRefs.map(value => value.id),
+          nextAction: 'Refresh the active contract, task state, worktree and commit before retrying completion',
+        } };
+      }
+      runRefs.push(run.id);
+      lastRun = run;
+    }
+    return { run: lastRun, outcome: {
+      kind: 'ready-for-dt', runRefs, semanticUnknowns,
+      completionGuard: async guard => {
+        const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
+        if (runs.some(run => !run)) return false;
+        for (const run of runs) {
+          if (!run || !await this.verifyCompletionContractInputs(run)) return false;
+        }
+        return true;
+      },
+    } };
+  }
+
+  private contractFailureCount(chainId: string, obligationId: string): number {
+    const entries = [...(this.service.snapshotSync().contracts?.failureLedger.values() ?? [])];
+    return countTrueGreenFailures(entries, chainId, obligationId);
+  }
+
   /** 环境类放行留痕计数（F4，只观测不拦截）：数同 task 已发生的「环境类」`task/gate-skipped` 事件，
    *  把本次算作第 N 次拼进 reason（`环境类放行（本任务累计第 N 次）：<原因>`）——让"闸长期环境类放行、
    *  实际没在把关"这件事在事件流里可见。E5 不变：**不计 D 的账、不消耗 bounces**，也不改 verdict。
@@ -230,6 +615,112 @@ function listLiveAgents(ctx: Context): LiveAgentLike[] {
       | undefined;
     return (agents?.list?.() ?? []) as LiveAgentLike[];
   } catch { return []; }
+}
+
+function findCurrentRun(
+  contracts: NonNullable<BoardState['contracts']>,
+  task: Task,
+  resolved: { policy: Versioned<PolicyBody>; plan: Versioned<PlanBody> },
+  itemId: string,
+  context: GateV2HookContext,
+): RunRecord | null {
+  const matches = [...contracts.runs.values()].filter(run =>
+    run.chainId === task.chainId && run.taskId === task.id && run.origin === 'd-gate'
+    && run.itemId === itemId
+    && canonicalDigest(run.policyRef) === canonicalDigest(resolved.policy.ref)
+    && canonicalDigest(run.planRef) === canonicalDigest(resolved.plan.ref)
+    && run.before.worktreeDir === context.worktreeDir
+    && run.before.branch === context.branch
+    && run.before.headSha === context.commitHash
+    && run.before.inputDigest === run.after.inputDigest);
+  for (const run of matches.sort((left, right) => right.endedAt - left.endedAt)) {
+    const assessments = [...contracts.assessments.values()]
+      .filter(value => value.runId === run.id);
+    if (assessments.some(assessment => assessment.category === 'stale')) continue;
+    const assessment = assessments[0];
+    if (assessment && (assessment.category === 'unknown' || assessment.category === 'satisfied')) return run;
+  }
+  return null;
+}
+
+function nextGreenRequestId(
+  contracts: NonNullable<BoardState['contracts']>,
+  taskId: string,
+  policyRef: Ref,
+  planRef: Ref,
+  itemId: string,
+  commitHash: string,
+): string {
+  const existing = new Set([
+    ...[...contracts.runs.values()].map(run => run.requestId),
+    ...[...contracts.pendingRuns.values()].map(pending => pending.request.request.requestId),
+  ]);
+  for (let generation = 0; ; generation++) {
+    const candidate = greenRequestId(taskId, policyRef, planRef, itemId, commitHash, generation);
+    if (!existing.has(candidate)) return candidate;
+  }
+}
+
+async function discoverContractSelection(
+  worktreeDir: string,
+  patterns: readonly string[],
+): Promise<{ ok: true; files: readonly string[] } | { ok: false; code: string }> {
+  if (!patterns.length) return { ok: false, code: 'green-selection-empty-pattern' };
+  let root: string;
+  try { root = await realpath(worktreeDir); } catch { return { ok: false, code: 'green-selection-worktree-unavailable' }; }
+  const found = new Set<string>();
+  const visit = async (relativeDir: string): Promise<boolean> => {
+    const absoluteDir = relativeDir ? join(root, relativeDir) : root;
+    let entries;
+    try {
+      const realDir = await realpath(absoluteDir);
+      if (realDir !== root && !realDir.startsWith(root + sep)) return false;
+      entries = await readdir(absoluteDir, { withFileTypes: true });
+    } catch { return false; }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const path = relativeDir ? relativeDir + '/' + entry.name : entry.name;
+      const matched = patterns.some(pattern => matchesTddTestPattern(path, [pattern]));
+      if (entry.isSymbolicLink()) {
+        if (matched) return false;
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (!await visit(path)) return false;
+      } else if (entry.isFile() && matched) {
+        const absolute = join(root, path);
+        try {
+          const stat = await lstat(absolute);
+          const real = await realpath(absolute);
+          if (!stat.isFile() || stat.isSymbolicLink() || (real !== root && !real.startsWith(root + sep))) return false;
+          found.add(path);
+        } catch { return false; }
+      }
+    }
+    return true;
+  };
+  if (!await visit('')) return { ok: false, code: 'green-selection-unreadable' };
+  if (!found.size) return { ok: false, code: 'green-selection-empty' };
+  return { ok: true, files: [...found].sort() };
+}
+
+function greenRequestId(
+  taskId: string,
+  policyRef: Ref,
+  planRef: Ref,
+  itemId: string,
+  commitHash: string,
+  generation = 0,
+): string {
+  return 'green-' + canonicalDigest({
+    taskId,
+    policyRef,
+    planRef,
+    itemId,
+    commitHash,
+    ...(generation === 0 ? {} : { generation }),
+  });
 }
 
 /** D 会话**真实** cwd（F6，会话落盘的桶定位提示）：活 D 会话 `session.header.cwd` 优先——
@@ -486,10 +977,16 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
         .filter((t): t is NonNullable<typeof t> => Boolean(t));
       // D 交卡 delegation 留痕：父卡直接取全部 parents（首评卡父卡=D 交卡，复审卡父卡=D 返工卡），
       // 只留痕不阻断——结果并入同一汇总，故 issues 为空时也可能有内容可落。
-      const delegationResults = delegationTraceResults(parentTasks.map((t) => ({
-        taskId: t.id,
-        metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
-      })));
+      // The delegation trace follows the chain's contract version: v1 chains
+      // carry the legacy packages/subagents count, v2 chains carry the T12
+      // packages/attempts/recovery/takeover shape (master plan v1.1 T12).
+      const chainVersion = state.chains.get(task.chainId)?.executionContractVersion ?? null;
+      const delegationResults = (chainVersion === 2
+        ? delegationT12TraceResults
+        : delegationTraceResults)(parentTasks.map((t) => ({
+          taskId: t.id,
+          metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
+        })));
       const issues = (handoff.metadata?.['review_evidence'] as { issues?: unknown } | undefined)?.issues;
       // Replay may only execute in the canonical, repository-bound parent-D directory.
       let worktreeDir: string | null = null;
@@ -599,6 +1096,20 @@ async function buildTddGateFacts(
 async function readBaselineText(wt: string, sha: string, path: string): Promise<string | null> {
   const shown = await probeGit(wt, ['show', `${sha}:${path}`]);
   return shown.code === 0 ? shown.stdout : null;
+}
+
+function materializeTddCommand(argv: readonly string[], rawTdd: unknown): { ok: true; command: string } | { ok: false; reason: string } {
+  const tdd = rawTdd && typeof rawTdd === 'object' && !Array.isArray(rawTdd) ? rawTdd as Record<string, unknown> : {};
+  const placeholders = argv.map((token) => /^\{([A-Za-z0-9_.-]+)\}$/.exec(token)?.[1] ?? null).filter((value): value is string => value !== null);
+  if (placeholders.length === 0) return { ok: true, command: argv.join(' ') };
+  const unknown = placeholders.filter((name) => name !== 'testFile' && name !== 'testFiles');
+  if (unknown.length > 0) return { ok: false, reason: `冻结命令包含无法安全展开的占位符：${unknown.map((name) => `{${name}}`).join(', ')}` };
+  const files = Array.isArray(tdd['test_files'])
+    ? tdd['test_files'].filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
+    : [];
+  if (files.length === 0) return { ok: false, reason: '冻结命令需要 {testFile}/{testFiles}，但 D 未声明具体 test_files' };
+  const expanded = argv.flatMap((token) => /^\{(?:testFile|testFiles)\}$/.test(token) ? files : [token]);
+  return { ok: true, command: expanded.join(' ') };
 }
 
 async function readWorktreeText(wt: string, path: string): Promise<string | null> {

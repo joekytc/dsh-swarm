@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
 import type { KanbanEvent } from '../../src/domain/types.js';
+import type { ContractEvent } from '../../src/domain/execution-contract.js';
 import {
   eventLabelOf, isExceptionEvent, eventSummary, foldTimeline, authorNameOf, timelineStatusOf, timelineEventsFor,
   type TimelineStatus,
@@ -164,6 +165,29 @@ describe('timelineStatusOf', () => {
   ];
   it.each(cases)('kind=%s -> %s', (kind, expected) => {
     expect(timelineStatusOf(kind)).toBe(expected);
+  });
+
+  it.each([
+    ['contract/policy-approved', '合同策略批准'],
+    ['contract/plan-proposed', '合同计划候选'],
+    ['contract/plan-adopted', '合同计划采纳'],
+    ['contract/revision-requested', '合同修订申请'],
+    ['contract/revision-approved', '合同修订批准'],
+    ['contract/run-requested', '合同运行请求'],
+    ['contract/run-checkpoint', '合同运行检查点'],
+    ['contract/run-recorded', '合同运行记录'],
+    ['contract/run-assessed', '合同运行评估'],
+    ['contract/failure-correction-approved', '失败纠正批准'],
+    ['contract/failure-ledger-recorded', '失败账本记录'],
+    ['contract/publication-checkpoint', '发布检查点'],
+    ['contract/technical-recovery-recorded', '技术恢复记录'],
+    ['contract/recovery-checkpoint', '恢复检查点'],
+    ['contract/review-recorded', '合同评审记录'],
+    ['contract/publication-recorded', '发布结果记录'],
+  ] as Array<[ContractEvent['type'], string]>)('contract kind=%s stays neutral and has a label', (kind, label) => {
+    expect(timelineStatusOf(kind)).toBe('neutral');
+    expect(eventLabelOf(kind)).toBe(label);
+    expect(isExceptionEvent(base({ kind }))).toBe(false);
   });
 });
 

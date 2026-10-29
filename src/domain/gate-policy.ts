@@ -10,7 +10,7 @@
 import { isAbsolute } from 'node:path';
 import { isTestFile } from './tdd-classify.js';
 import { parseArgvCommand } from './tdd-command.js';
-import { activeTddCommand, splitTddSource, type TddPlanV1 } from './tdd-plan.js';
+import { activeTddCommand, deriveTddTestScope, matchesTddTestPattern, splitTddSource, type TddPlanV1 } from './tdd-plan.js';
 
 /** 执行计划（前置门全过后交装配层执行；留痕口径：命令 / 出处 / runner / 声明测试文件 / 执行目录）。 */
 export interface ExecutePlan {
@@ -203,26 +203,6 @@ function isAdded(status: string): boolean {
   return status === '??' || status === 'added' || /^A/.test(status);
 }
 
-/** 测试文件 glob：只支持 `**`、`*`、`?`（覆盖 tests/**、**\/*.test.*、*.spec.* 等常见形态）。 */
-function globToRegExp(pattern: string): RegExp {
-  let out = '^';
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i];
-    if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        if (pattern[i + 2] === '/') { out += '(?:[^/]+/)*'; i += 2; }
-        else { out += '.*'; i += 1; }
-      } else out += '[^/]*';
-    } else if (ch === '?') out += '[^/]';
-    else out += /[\\^$.*+?()[\]{}|]/.test(ch) ? '\\' + ch : ch;
-  }
-  return new RegExp(out + '$');
-}
-
-function matchesAny(path: string, patterns: string[]): boolean {
-  return patterns.some((pattern) => globToRegExp(pattern).test(path));
-}
-
 interface ManifestLike { dependencies?: unknown; devDependencies?: unknown; scripts?: unknown }
 
 function parseManifest(raw: string | null): ManifestLike | null {
@@ -304,7 +284,7 @@ export function evaluateTddGate(
   plan: TddPlanV1 | null,
   metadata: Record<string, unknown>,
   facts: TddGateFacts,
-): { ok: boolean; alarms: string[]; reason?: string } {
+): { ok: boolean; alarms: string[]; reason?: string; classification?: 'plan-review-required' } {
   const alarms: string[] = [];
   if (!plan) return { ok: true, alarms: ['alarm-skip:tdd-plan-missing'] };
   const tdd = metadata['tdd'] as TddDecl | undefined;
@@ -328,11 +308,11 @@ export function evaluateTddGate(
       return { ok: false, alarms, reason: `docs-only 计划必须声明 tdd.skipped{reason:"docs-only"}（实际 reason: ${JSON.stringify(reason)}）` };
     }
     const infra = addedInfrastructure(facts.diff);
-    if (infra.length > 0) return { ok: false, alarms, reason: `docs-only 计划禁止新增基建：${infra.join(', ')}` };
+    if (infra.length > 0) return { ok: false, alarms, classification: 'plan-review-required', reason: `docs-only 计划与实际新增基建不一致：${infra.join(', ')}` };
     const code = facts.diff.filter((entry) => !isDocsOnlyPath(entry.path)).map((entry) => entry.path);
-    if (code.length > 0) return { ok: false, alarms, reason: `docs-only 计划禁止代码变更：${code.join(', ')}` };
+    if (code.length > 0) return { ok: false, alarms, classification: 'plan-review-required', reason: `docs-only 计划与实际代码范围不一致：${code.join(', ')}` };
     if (delta && (delta.deps.length > 0 || delta.scripts.length > 0)) {
-      return { ok: false, alarms, reason: `docs-only 计划禁止依赖/scripts 变更：${[...delta.deps, ...delta.scripts].join(', ')}` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `docs-only 计划与实际依赖/scripts 范围不一致：${[...delta.deps, ...delta.scripts].join(', ')}` };
     }
     return { ok: true, alarms };
   }
@@ -343,25 +323,18 @@ export function evaluateTddGate(
 
   const command = active.command.join(' ');
   const source = active.source;
-  const gotCommand = typeof tdd?.command === 'string' ? tdd.command.trim() : '';
-  const gotSource = typeof tdd?.source === 'string' ? tdd.source.trim() : '';
-  if (gotCommand !== command) {
-    return { ok: false, alarms, reason: `tdd.command 必须与冻结计划逐字一致：计划 "${command}"，实际 "${gotCommand}"` };
-  }
-  if (gotSource !== source) {
-    return { ok: false, alarms, reason: `tdd.source 必须与冻结计划逐字一致：计划 "${source}"，实际 "${gotSource}"` };
-  }
-
+  // command/source 是执行者的回报字段，不是执行授权。执行层一律用冻结卡里的 canonical
+  // command/source；文字不同不应打回，也绝不能据此执行 agent 自报的替代命令。
   const split = splitTddSource(source);
   if (!split) return { ok: false, alarms, reason: `source 格式非法（期望 '<path>#<anchor>'）：${source}` };
   const runner = plan.existingRunner;
   if (runner) {
-    if (!facts.baselineSha) return { ok: false, alarms, reason: '基线不可解析（baselineSha 为空）：existingRunner 的 source 必须有基线提交' };
+    if (!facts.baselineSha) return { ok: false, alarms, classification: 'plan-review-required', reason: '基线不可解析（baselineSha 为空）：existingRunner 的 source 必须有基线提交' };
     if (!facts.baselineFileExists(split.path)) {
-      return { ok: false, alarms, reason: `source 在基线提交 ${facts.baselineSha} 中不存在：${split.path}（新增基建不能充当 source）` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `source 在基线提交 ${facts.baselineSha} 中不存在：${split.path}（新增基建不能充当 source）` };
     }
     if (!facts.baselineFileContains(split.path, command) && !facts.baselineFileContains(split.path, split.anchor)) {
-      return { ok: false, alarms, reason: `source 不可证实命令出处：基线 ${split.path} 不含命令 "${command}" 或锚 "${split.anchor}"` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `source 不可证实命令出处：基线 ${split.path} 不含命令 "${command}" 或锚 "${split.anchor}"` };
     }
   } else if (plan.plan) {
     const writePaths = new Set(plan.plan.writeFiles.map((file) => file.path));
@@ -388,15 +361,26 @@ export function evaluateTddGate(
     const outside = facts.diff.filter((entry) => isAdded(entry.status) && !allowedAdded.has(entry.path))
       .map((entry) => entry.path);
     if (outside.length > 0) {
-      return { ok: false, alarms, reason: `新增文件超出冻结计划（bootstrap/test/implementation）：${outside.join(', ')}` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `新增文件超出冻结计划（bootstrap/test/implementation）：${outside.join(', ')}` };
+    }
+    const actualTests = Array.isArray(tdd?.test_files)
+      ? tdd.test_files.filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
+      : [];
+    if (!sameStringSet(actualTests, plan.plan.testFiles)) {
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `test_files 超出或遗漏冻结测试范围：计划 [${plan.plan.testFiles.join(', ')}]，实际 [${actualTests.join(', ')}]` };
     }
   } else if (runner) {
     const declared = Array.isArray(tdd?.test_files)
       ? tdd.test_files.filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
       : [];
-    const unmatched = declared.filter((file) => !matchesAny(file, runner.testPattern));
+    const scope = deriveTddTestScope(runner);
+    if (scope.kind === 'explicit-files' && !sameStringSet(declared, scope.files)) {
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `test_files 超出或遗漏冻结测试范围：计划 [${scope.files.join(', ')}]，实际 [${declared.join(', ')}]` };
+    }
+    const allowedPatterns = scope.kind === 'explicit-patterns' ? scope.patterns : runner.testPattern;
+    const unmatched = declared.filter((file) => !matchesTddTestPattern(file, allowedPatterns));
     if (unmatched.length > 0) {
-      return { ok: false, alarms, reason: `test_files 不匹配 testPattern（${runner.testPattern.join(', ')}）：${unmatched.join(', ')}` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `test_files 超出冻结测试范围（${allowedPatterns.join(', ')}）：${unmatched.join(', ')}` };
     }
   }
 
@@ -404,32 +388,31 @@ export function evaluateTddGate(
     const planned = plan.plan?.devDependencies ?? {};
     const outsideDeps = delta.deps.filter((name) => !Object.hasOwn(planned, name));
     if (outsideDeps.length > 0) {
-      return { ok: false, alarms, reason: `依赖超出冻结计划（禁止计划外依赖）：${outsideDeps.join(', ')}` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `依赖超出冻结计划（需确认后修订）：${outsideDeps.join(', ')}` };
     }
     if (delta.scripts.length > 0) {
-      return { ok: false, alarms, reason: `存在计划外 scripts 变更：${delta.scripts.join(', ')}` };
+      return { ok: false, alarms, classification: 'plan-review-required', reason: `存在计划外 scripts 变更（需确认后修订）：${delta.scripts.join(', ')}` };
     }
   }
 
   const red = redVerdict(metadata, tdd, facts);
   if (!red.ok) return { ok: false, alarms, reason: red.reason ?? 'RED 证据不足' };
   alarms.push(...red.alarms);
-  const green = typeof tdd?.green === 'object' && tdd.green !== null ? tdd.green as Record<string, unknown> : null;
-  if (!green || typeof green['exit'] !== 'number') {
-    return { ok: false, alarms, reason: '缺少 GREEN 证据：需记录 tdd.green.exit=0' };
-  }
-  if (green['exit'] !== 0) {
-    return { ok: false, alarms, reason: `GREEN 必须退出码 0（实际 ${green['exit']}）` };
-  }
+  // GREEN 由下游 ShellExecutor 的实跑退出码判定；agent 自报字段缺失/不一致不应覆盖系统实测。
 
   const allowed = runner
     ? new Set([split.path])
     : new Set((plan.plan?.writeFiles ?? []).map((file) => file.path));
   const infra = addedInfrastructure(facts.diff).filter((path) => !allowed.has(path));
   if (infra.length > 0) {
-    return { ok: false, alarms, reason: `新增基建不在冻结计划内（禁止自建依赖/scripts/测试配置/构建文件）：${infra.join(', ')}` };
+    return { ok: false, alarms, classification: 'plan-review-required', reason: `新增基建超出冻结计划（需确认后修订）：${infra.join(', ')}` };
   }
   return { ok: true, alarms };
+}
+
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && new Set(left).size === new Set(right).size
+    && left.every((value) => new Set(right).has(value));
 }
 
 /** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。

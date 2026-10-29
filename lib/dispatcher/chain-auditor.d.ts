@@ -1,5 +1,6 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { AuditEvidence, Task } from '../domain/types.js';
+import type { BoardState } from '../domain/types.js';
 /**
  * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
  *
@@ -40,6 +41,8 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
         };
     }>;
 }
+/** Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected. */
+export declare function contractPublicationAuditEvidence(state: BoardState, chainId: string): AuditEvidence[];
 export declare class ChainAuditor {
     private readonly kanban;
     private readonly workspacesRoot;

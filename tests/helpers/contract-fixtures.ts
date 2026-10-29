@@ -1,0 +1,21 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import type { PolicyBody, PlanBody, Versioned, ContractIndex, RunRecord, GreenFailureEntry, CodeState, ApprovalReceipt } from '../../src/domain/execution-contract.js';
+export function contractFixture() {
+  const tempDir = mkdtempSync(join(tmpdir(), 'contract-'));
+  const body: PolicyBody = { repo: { repoDir: tempDir, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' }, targets: [{ id: 'target-a', text: 'Preserve behavior', mandatory: true }], runnerConstraints: [], dependencyGrants: [], environmentEffects: [], verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null }], exactFiles: ['tests/a.test.ts'], gaps: [], featurePushRequired: false };
+  const policy: Versioned<PolicyBody> = { ref: { id: 'policy-a', revision: 1, digest: canonicalDigest(body) }, body, previous: null, sourceRefs: ['approval-a'] };
+  const item: PlanBody['items'][number] = { id: 'item-a', obligationIds: ['obligation-a'], targetIds: ['target-a'], method: 'automated', layer: 'unit', runner: 'npm', argv: ['test', '--', 'tests/a.test.ts'], cwd: '.', sourceRefs: ['analysis-a'], selection: { kind: 'files', values: ['tests/a.test.ts'] }, expectedAssertions: ['Preserves behavior'], evidenceRequirements: ['Complete report'], gapId: null };
+  const planBody: PlanBody = { policyRef: policy.ref, items: [item], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [] };
+  const plan: Versioned<PlanBody> = { ref: { id: 'plan-a', revision: 1, digest: canonicalDigest(planBody) }, body: planBody, previous: null, sourceRefs: ['analysis-a'] };
+  const chainId = 'chain-a';
+  const code: CodeState = { repo: body.repo, worktreeDir: tempDir, branch: 'feature/contracts', headSha: null, inputDigest: canonicalDigest([]), inputs: [], inputCoverage: 'complete' };
+  const artifact = { path: join(tempDir, 'output.txt'), sha256: canonicalDigest(''), mediaType: 'text/plain', complete: true };
+  const run: RunRecord = { id: 'run-a', requestId: 'request-a', chainId, taskId: 'task-a', sessionId: 'session-a', policyRef: policy.ref, planRef: plan.ref, itemId: item.id, obligationIds: item.obligationIds, origin: 'd-gate', argv: ['test', '--', 'tests/a.test.ts'], cwd: tempDir, before: code, after: code, startedAt: 1, endedAt: 2, process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null }, stdout: artifact, stderr: artifact };
+  const failure: GreenFailureEntry = { id: 'failure-a', chainId, obligationId: 'obligation-a', runId: run.id, action: 'debit', debitId: null, assessmentId: 'assessment-a', basisRefs: ['analysis-a'], correctionApprovalId: null };
+  const approval: ApprovalReceipt = { id: 'approval-a', requestId: 'approval-request-a', candidateDigest: policy.ref.digest, context: { kind: 'planning', sessionId: 'session-a', repoDir: tempDir }, decision: 'approved', source: 'userQuestions', answeredAt: 1 };
+  const index: ContractIndex = { revisionRequests: new Map(), planProposals: new Map(), planAdoptions: new Map(), revisionApprovals: new Map(), policies: new Map([[policy.ref.id, policy]]), plans: new Map([[plan.ref.id, plan]]), approvals: new Map([[approval.id, approval]]), active: new Map([[chainId, { policyRef: policy.ref, planRef: plan.ref }]]), runs: new Map(), assessments: new Map(), consumedApprovals: new Map([[approval.id, canonicalDigest(approval)]]), failureLedger: new Map(), budgetLimits: new Map(), obligationBindings: new Map(), revisionCandidates: new Map(), recoveries: new Map(), reviews: new Map(), publications: new Map(), pendingRuns: new Map(), pendingPublications: new Map(), technicalRecoveries: new Map() };
+  return { chainId, code, run, failure, index, tempDir, policy, plan, item, write: (name: string, content: string) => { if (!/^[a-zA-Z0-9._-]+$/.test(name) || name === '..') throw new Error('Invalid fixture filename'); const path = join(tempDir, name); writeFileSync(path, content); return path; }, dispose: async () => rmSync(tempDir, { recursive: true, force: true }) };
+}

@@ -5,6 +5,10 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { assertAllowedWikiPagePath } from '../wiki/page-path.js';
+import { publicationKbUrl } from '../domain/delivery-contract.js';
+import { contractW3PublicationBlockers } from '../domain/review-target.js';
+import type { ContractPublicationService } from '../services/contract-publication.js';
+import type { PublicationRecord } from '../domain/execution-contract.js';
 
 function workspaceOf(chainId: string, taskId: string): string {
   return join(process.env.DSH_HOME ?? process.cwd(), 'storages', 'kanban', 'workspaces', chainId, taskId);
@@ -40,11 +44,19 @@ function isWorkspaceSource(ws: string, value: string, allowMissing: boolean): bo
 export class WikiWorker {
   private readonly kanban: KanbanService;
   private readonly wiki: WikiVaultClient;
-  private readonly cfg: { pagePrefix: string | (() => string); kbMode?: 'remote' | 'local' };
+  private readonly cfg: {
+    pagePrefix: string | (() => string);
+    kbMode?: 'remote' | 'local';
+    publication?: Pick<ContractPublicationService, 'publishForTask'>;
+  };
   constructor(
     kanban: KanbanService,
     wiki: WikiVaultClient,
-    cfg: { pagePrefix: string | (() => string); kbMode?: 'remote' | 'local' },
+    cfg: {
+      pagePrefix: string | (() => string);
+      kbMode?: 'remote' | 'local';
+      publication?: Pick<ContractPublicationService, 'publishForTask'>;
+    },
   ) { this.kanban = kanban; this.wiki = wiki; this.cfg = cfg; }
 
   async executePrefetch(task: Task, mode: 'file' | 'external' | 'kb', source: string): Promise<{ ref: string }> {
@@ -72,19 +84,54 @@ export class WikiWorker {
     return { ref: source || ref };
   }
 
-  async syncToWiki(task: Task, sourceRef: string): Promise<{ kb_url: string; page_path: string }> {
-    const chain = (await this.kanban.snapshot()).chains.get(task.chainId);
+  /** Contract-v2 callers echo the returned publication unchanged in completion metadata. */
+  async syncToWiki(task: Task, sourceRef: string): Promise<{
+    kb_url: string;
+    page_path: string;
+    publication?: {
+      sourceRefs: PublicationRecord['sourceRefs'];
+      contentDigest: string;
+      resultRef: PublicationRecord['result'];
+    };
+  }> {
+    const state = await this.kanban.snapshot();
+    const chain = state.chains.get(task.chainId);
     if (!chain?.workspaceDir) throw new Error('syncToWiki requires chain.workspaceDir: ' + task.chainId);
+    if (chain.executionContractVersion === 2) {
+      const blockers = contractW3PublicationBlockers(state, task.id);
+      if (blockers.length > 0) throw new Error(blockers.join('; '));
+      if (!this.cfg.publication) {
+        throw new Error('contract-v2 publication blocked: durable publication checkpoints are not connected');
+      }
+      if (!isWorkspaceSource(workspaceOf(task.chainId, task.id), sourceRef, false)) {
+        throw new Error('syncToWiki source outside workspace: ' + sourceRef);
+      }
+      const content = readFileSync(sourceRef, 'utf8');
+      const result = await this.cfg.publication.publishForTask(task.id, content, {
+        baseUrl: this.wiki.baseUrl,
+        write: async (pagePath, text) => ({ path: (await this.wiki.write(pagePath, text)).path }),
+        read: async pagePath => {
+          const page = await this.wiki.read(pagePath);
+          return { path: page.path, rawMd: page.rawMd };
+        },
+      });
+      return {
+        kb_url: result.kbUrl,
+        page_path: result.pagePath,
+        publication: {
+          sourceRefs: result.publication.sourceRefs,
+          contentDigest: result.publication.contentDigest,
+          resultRef: result.publication.result,
+        },
+      };
+    }
+    if (this.cfg.kbMode === 'local') throw new Error('syncToWiki remote writer is unavailable in local KB mode');
     if (!isWorkspaceSource(workspaceOf(task.chainId, task.id), sourceRef, false)) throw new Error('syncToWiki source outside workspace: ' + sourceRef);
     const content = readFileSync(sourceRef, 'utf8'); // 原汁原味：不压缩不蒸馏
     const prefix = typeof this.cfg.pagePrefix === 'function' ? this.cfg.pagePrefix() : this.cfg.pagePrefix;
     const pagePath = `${prefix}${buildRepoSlug(chain.workspaceDir)}/${task.chainId}/${task.id}.md`;
     assertAllowedWikiPagePath(pagePath, prefix);
     await this.wiki.write(pagePath, content);
-    return { kb_url: this.wikiBase() + '/#/page/' + pagePath, page_path: pagePath };
-  }
-
-  private wikiBase(): string {
-    return this.wiki.baseUrl; // 用 WikiVaultClient 公开 getter，不做类型强转
+    return { kb_url: publicationKbUrl('remote', this.wiki.baseUrl, pagePath), page_path: pagePath };
   }
 }

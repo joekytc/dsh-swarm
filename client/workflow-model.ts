@@ -1,4 +1,9 @@
 import type { AuditEvidence, BoardState, Chain, Task } from '../src/domain/types.js';
+import { countTrueGreenFailures } from '../src/domain/contract-budget.js';
+import { canonicalDigest } from '../src/domain/execution-contract.js';
+import type { GreenFailureEntry, Ref, RunAssessment, RunRecord } from '../src/domain/execution-contract.js';
+import { countReviewReworks, MAX_CONTRACT_REVIEW_REWORKS } from '../src/dispatcher/phase-model.js';
+import type { KanbanEvent } from '../src/domain/types.js';
 
 export type WorkflowLineState = 'complete' | 'active' | 'pending' | 'blocked';
 
@@ -43,6 +48,7 @@ export function chainFilterStateOf(chain: Chain, chainTasks: Task[]): ChainFilte
 
 export interface TaskCardView {
   task: Task;
+  contractEvidence: ContractEvidenceView | null;
   phase: string;
   statusLabel: string;
   activityLabel: string;
@@ -50,6 +56,587 @@ export interface TaskCardView {
   lineState: WorkflowLineState;
   selected: boolean;
   related: boolean;
+}
+
+export type ContractRunStatus = 'not-run' | 'unknown' | 'failure' | 'run-fault' | 'satisfied';
+
+export interface ContractEvidenceView {
+  runStatus: ContractRunStatus;
+  greenFailureCount: number | null;
+  greenFailureLimit: number | null;
+  ptReviewRounds: number | null;
+  dtReviewRounds: number | null;
+  reviewRoundLimit: number;
+  acceptance: 'unknown';
+}
+
+type PlanAdoptionView = {
+  policyRef: Ref;
+  planRef: Ref;
+  budget: Record<string, unknown>;
+  obligationBindings: Array<{ itemId: string; obligationIds: string[]; basisRefs: string[] }>;
+};
+type TaskEventIdentity = {
+  id: string; assignee: string; mode: string; parents: string[]; reworkOfTaskId: string | null;
+};
+type RunAttempt = {
+  requestId: string;
+  taskId: string;
+  planRef: Ref;
+  policyRef: Ref;
+  itemId: string;
+  origin: string;
+  identity: string;
+  before: Record<string, unknown>;
+  argv: string[];
+  cwd: string;
+  requestedAt: number;
+  state: 'requested' | 'running' | 'interrupted';
+  seq: number;
+  checkpointed: boolean;
+  run: RunRecord | null;
+};
+
+export interface NextHandlerView {
+  taskId: string;
+  assignee: Task['assignee'];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Reflect.ownKeys(value);
+  return actual.length === keys.length && actual.every(key => typeof key === 'string' && keys.includes(key));
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? String(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(',')}}`;
+}
+
+function sameValue(left: unknown, right: unknown): boolean {
+  return stableJson(left) === stableJson(right);
+}
+
+function nonBlank(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function refOf(value: unknown): Ref | null {
+  if (!isRecord(value) || !hasExactKeys(value, ['id', 'revision', 'digest']) || !nonBlank(value['id'])
+    || !Number.isSafeInteger(value['revision']) || (value['revision'] as number) <= 0
+    || typeof value['digest'] !== 'string' || !/^[a-f0-9]{64}$/.test(value['digest'])) return null;
+  return { id: value['id'], revision: value['revision'] as number, digest: value['digest'] };
+}
+
+function artifactRefOf(value: unknown, requireComplete = false): value is { path: string; sha256: string; mediaType: string; complete: boolean } {
+  return isRecord(value) && hasExactKeys(value, ['path', 'sha256', 'mediaType', 'complete'])
+    && nonBlank(value['path']) && typeof value['sha256'] === 'string' && /^[a-f0-9]{64}$/.test(value['sha256'])
+    && nonBlank(value['mediaType']) && typeof value['complete'] === 'boolean'
+    && (!requireComplete || value['complete'] === true);
+}
+
+function evidenceRefOf(value: unknown): value is { id: string; artifact: { path: string; sha256: string; mediaType: string; complete: boolean } } {
+  return isRecord(value) && hasExactKeys(value, ['id', 'artifact']) && nonBlank(value['id']) && artifactRefOf(value['artifact']);
+}
+
+function codeStateOf(value: unknown): boolean {
+  if (!isRecord(value) || !hasExactKeys(value, ['repo', 'worktreeDir', 'branch', 'headSha', 'inputDigest', 'inputs', 'inputCoverage'])) return false;
+  const repo = value['repo'];
+  const inputs = value['inputs'];
+  if (!isRecord(repo) || !hasExactKeys(repo, ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch'])
+    || !nonBlank(repo['repoDir']) || !(repo['commonGitDir'] === null || nonBlank(repo['commonGitDir']))
+    || !(repo['baselineSha'] === null || nonBlank(repo['baselineSha'])) || !nonBlank(repo['targetBranch'])
+    || !nonBlank(value['worktreeDir']) || !nonBlank(value['branch'])
+    || !(value['headSha'] === null || nonBlank(value['headSha']))
+    || typeof value['inputDigest'] !== 'string' || !/^[a-f0-9]{64}$/.test(value['inputDigest'])
+    || !Array.isArray(inputs) || inputs.length === 0 || !inputs.every(input => artifactRefOf(input))
+    || !['complete', 'partial'].includes(String(value['inputCoverage']))) return false;
+  if (value['inputCoverage'] === 'complete' && !inputs.every(input => artifactRefOf(input, true))) return false;
+  try {
+    return canonicalDigest({
+      repo, worktreeDir: value['worktreeDir'], branch: value['branch'], inputs,
+      inputCoverage: value['inputCoverage'],
+    }) === value['inputDigest'];
+  } catch {
+    return false;
+  }
+}
+
+function sameRef(left: Ref, right: Ref): boolean {
+  return left.id === right.id && left.revision === right.revision && left.digest === right.digest;
+}
+
+function latestPlanAdoption(events: readonly KanbanEvent[], chainId: string): PlanAdoptionView | null {
+  const event = [...events].filter(value => value.chainId === chainId && value.kind === 'contract/plan-adopted')
+    .sort((left, right) => left.seq - right.seq).at(-1);
+  if (!event || !hasExactKeys(event.payload, ['chainId', 'planRef', 'expectedPolicyRef', 'expectedPlanRef', 'basisRefs', 'budgetSnapshot', 'obligationBindings'])
+    || event.payload['chainId'] !== chainId
+    || !(event.payload['expectedPlanRef'] === null || refOf(event.payload['expectedPlanRef']))
+    || !Array.isArray(event.payload['basisRefs']) || event.payload['basisRefs'].length === 0
+    || !event.payload['basisRefs'].every(nonBlank)) return null;
+  const policyRef = refOf(event.payload['expectedPolicyRef']);
+  const planRef = refOf(event.payload['planRef']);
+  const budget = event.payload['budgetSnapshot'];
+  const rawBindings = event.payload['obligationBindings'];
+  if (!policyRef || !planRef || !isRecord(budget) || !Array.isArray(rawBindings)) return null;
+  const obligationBindings: PlanAdoptionView['obligationBindings'] = [];
+  const itemIds = new Set<string>();
+  const obligations = new Set<string>();
+  for (const value of rawBindings) {
+    if (!isRecord(value) || !hasExactKeys(value, ['itemId', 'obligationIds', 'basisRefs'])
+      || !nonBlank(value['itemId']) || itemIds.has(value['itemId'])
+      || !Array.isArray(value['obligationIds']) || value['obligationIds'].length === 0 || !value['obligationIds'].every(nonBlank)
+      || !Array.isArray(value['basisRefs']) || value['basisRefs'].length === 0 || !value['basisRefs'].every(nonBlank)) return null;
+    itemIds.add(value['itemId']);
+    for (const id of value['obligationIds']) obligations.add(id);
+    obligationBindings.push({ itemId: value['itemId'], obligationIds: [...value['obligationIds']], basisRefs: [...value['basisRefs']] });
+  }
+  const budgetEntries = Object.entries(budget);
+  if (budgetEntries.length !== obligations.size
+    || budgetEntries.some(([id, limit]) => !obligations.has(id) || !Number.isSafeInteger(limit) || (limit as number) <= 0)
+    || [...obligations].some(id => !Object.hasOwn(budget, id))) return null;
+  return { policyRef, planRef, budget, obligationBindings };
+}
+
+function planGreenBudget(adoption: PlanAdoptionView | null): { obligationId: string; limit: number } | null {
+  if (!adoption?.budget) return null;
+  const entries = Object.entries(adoption.budget);
+  if (entries.length !== 1) return null;
+  const [obligationId, limit] = entries[0]!;
+  if (!nonBlank(obligationId) || !Number.isSafeInteger(limit) || (limit as number) <= 0) return null;
+  return { obligationId, limit: limit as number };
+}
+
+function greenFailureEntries(
+  events: readonly KanbanEvent[],
+  chainId: string,
+  adoption: PlanAdoptionView,
+  attempts: readonly RunAttempt[],
+): GreenFailureEntry[] | null {
+  const eventsById = new Map<string, KanbanEvent>();
+  const entriesById = new Map<string, GreenFailureEntry>();
+  const runObligations = new Set<string>();
+  for (const event of events) {
+    if (event.chainId !== chainId || event.kind !== 'contract/failure-ledger-recorded') continue;
+    if (!hasExactKeys(event.payload, ['chainId', 'entry']) || event.payload['chainId'] !== chainId
+      || !isRecord(event.payload['entry'])) return null;
+    const value = event.payload['entry'];
+    if (!hasExactKeys(value, ['id', 'chainId', 'obligationId', 'runId', 'action', 'debitId', 'assessmentId', 'basisRefs', 'correctionApprovalId'])
+      || value['chainId'] !== chainId || !nonBlank(value['id']) || !nonBlank(value['obligationId'])
+      || !nonBlank(value['runId']) || !nonBlank(value['assessmentId'])
+      || (value['action'] !== 'debit' && value['action'] !== 'void')
+      || !Array.isArray(value['basisRefs']) || value['basisRefs'].length === 0
+      || !value['basisRefs'].every(nonBlank) || new Set(value['basisRefs']).size !== value['basisRefs'].length
+      || !(value['debitId'] === null || nonBlank(value['debitId']))
+      || !(value['correctionApprovalId'] === null || nonBlank(value['correctionApprovalId']))) return null;
+    const entry = value as unknown as GreenFailureEntry;
+    const prior = entriesById.get(entry.id);
+    if (prior && !sameValue(prior, entry)) return null;
+    if (!prior) {
+      entriesById.set(entry.id, entry);
+      eventsById.set(entry.id, event);
+    }
+  }
+  const entries = [...entriesById.values()];
+  for (const entry of entries) {
+    if (entry.action !== 'debit') continue;
+    if (entry.debitId !== null || entry.correctionApprovalId !== null) return null;
+    const attemptMatches = attempts.filter(attempt => attempt.run?.id === entry.runId);
+    if (attemptMatches.length !== 1) return null;
+    const attempt = attemptMatches[0]!;
+    const run = attempt.run!;
+    const debitEvent = eventsById.get(entry.id)!;
+    const assessment = assessmentForRun(events, chainId, run);
+    const binding = adoption.obligationBindings.find(value => value.itemId === run.itemId);
+    const evidenceById = new Map((assessment?.evidenceRefs ?? []).map(value => [value.id, value]));
+    const process = run.process;
+    if (debitEvent.taskId !== run.taskId || attempt.taskId !== run.taskId || attempt.state !== 'running'
+      || !sameRef(run.planRef, adoption.planRef) || !sameRef(run.policyRef, adoption.policyRef)
+      || !binding || !binding.obligationIds.includes(entry.obligationId) || binding.basisRefs.length === 0
+      || !run.obligationIds.includes(entry.obligationId)
+      || process.exitCode === null || process.exitCode === 0 || process.signal !== null || process.timedOut
+      || process.aborted || process.infrastructureError !== null || !sameValue(run.before, run.after)
+      || run.before.inputCoverage !== 'complete' || !run.before.inputs.every(input => input.complete)
+      || !assessment || assessment.producer !== 'system-adapter' || assessment.category !== 'true-test-failure'
+      || entry.assessmentId !== assessment.id
+      || assessment.authorTaskId !== null || assessment.authorSessionId !== run.sessionId
+      || !assessment.failureObligationIds.includes(entry.obligationId) || assessment.caseCount === null || assessment.caseCount <= 0
+      || assessment.evidenceRefs.length === 0
+      || !entry.basisRefs.every(ref => evidenceById.get(ref)?.artifact.complete === true)) return null;
+    const key = `${entry.runId}:${entry.obligationId}`;
+    if (runObligations.has(key)) return null;
+    runObligations.add(key);
+  }
+  const voided = new Set<string>();
+  for (const entry of entries) {
+    if (entry.action !== 'void') continue;
+    const debit = entry.debitId ? entriesById.get(entry.debitId) : null;
+    const debitEvent = entry.debitId ? eventsById.get(entry.debitId) : null;
+    const voidEvent = eventsById.get(entry.id)!;
+    if (!entry.debitId || !debit || debit.action !== 'debit' || !debitEvent || debit.chainId !== entry.chainId
+      || debit.obligationId !== entry.obligationId || !entry.correctionApprovalId
+      || (voidEvent.taskId !== null && voidEvent.taskId !== debitEvent.taskId)
+      || voided.has(entry.debitId!)) return null;
+    const approvals = events.filter(event => event.chainId === chainId && event.kind === 'contract/failure-correction-approved'
+      && isRecord(event.payload['approval']) && event.payload['approval']['id'] === entry.correctionApprovalId);
+    if (approvals.length !== 1) return null;
+    const approvalEvent = approvals[0]!;
+    const approval = approvalEvent.payload['approval'];
+    const debitIds = approvalEvent.payload['debitIds'];
+    const context = isRecord(approval) ? approval['context'] : null;
+    if (!hasExactKeys(approvalEvent.payload, ['chainId', 'approval', 'debitIds']) || approvalEvent.payload['chainId'] !== chainId
+      || approvalEvent.taskId !== null || !isRecord(approval) || !hasExactKeys(approval, ['id', 'requestId', 'candidateDigest', 'context', 'decision', 'source', 'answeredAt'])
+      || !nonBlank(approval['requestId']) || typeof approval['candidateDigest'] !== 'string' || !/^[a-f0-9]{64}$/.test(approval['candidateDigest'])
+      || approval['decision'] !== 'approved' || approval['source'] !== 'userQuestions'
+      || !Number.isFinite(approval['answeredAt']) || (approval['answeredAt'] as number) < 0
+      || !isRecord(context) || !hasExactKeys(context, ['kind', 'chainId', 'obligationId', 'debitIds'])
+      || context['kind'] !== 'budget-correction' || context['chainId'] !== chainId || context['obligationId'] !== entry.obligationId
+      || !Array.isArray(debitIds) || !debitIds.every(nonBlank) || new Set(debitIds).size !== debitIds.length
+      || !sameValue(context['debitIds'], debitIds) || !debitIds.includes(entry.debitId)
+      || approvalEvent.seq >= voidEvent.seq || debitEvent.seq >= approvalEvent.seq) return null;
+    for (const debitId of debitIds) {
+      const approved = entriesById.get(debitId);
+      if (!approved || approved.action !== 'debit' || approved.chainId !== chainId || approved.obligationId !== entry.obligationId) return null;
+    }
+    voided.add(entry.debitId!);
+  }
+  return entries;
+}
+
+function taskIdentityFromEvents(events: readonly KanbanEvent[], chainId: string, taskId: string): TaskEventIdentity | null {
+  let identity: TaskEventIdentity | null = null;
+  for (const event of events) {
+    if (event.chainId !== chainId || event.kind !== 'task/created') continue;
+    const created = event.payload;
+    if (event.taskId !== taskId && created['id'] !== taskId) continue;
+    if (event.taskId !== taskId || created['chainId'] !== chainId || created['id'] !== taskId || !nonBlank(created['assignee'])
+      || !nonBlank(created['mode']) || !Array.isArray(created['parents']) || !created['parents'].every(nonBlank)
+      || !(created['reworkOfTaskId'] === null || nonBlank(created['reworkOfTaskId']))) return null;
+    const candidate = {
+      id: taskId, assignee: created['assignee'], mode: created['mode'], parents: [...created['parents']],
+      reworkOfTaskId: created['reworkOfTaskId'] as string | null,
+    };
+    if (identity && !sameValue(identity, candidate)) return null;
+    identity = candidate;
+  }
+  return identity;
+}
+
+function taskRootIdFromEvents(
+  events: readonly KanbanEvent[],
+  chainId: string,
+  task: TaskEventIdentity,
+  assignee: 'p' | 'd',
+  mode: 'openspec' | 'execute',
+): string | null {
+  const visited = new Set<string>();
+  let current: TaskEventIdentity | null = task;
+  while (current) {
+    if (current.assignee !== assignee || current.mode !== mode || visited.has(current.id)) return null;
+    visited.add(current.id);
+    if (current.reworkOfTaskId === null) return current.id;
+    current = taskIdentityFromEvents(events, chainId, current.reworkOfTaskId);
+  }
+  return null;
+}
+
+function reviewCouldBelongToRole(event: KanbanEvent, events: readonly KanbanEvent[], chainId: string, role: 'pt' | 'dt'): boolean {
+  const targetKind = role === 'pt' ? 'plan' : 'delivery';
+  const review = isRecord(event.payload['review']) ? event.payload['review'] : null;
+  if (review && isRecord(review['target']) && review['target']['kind'] === targetKind) return true;
+  const taskId = review && nonBlank(review['reviewTaskId']) ? review['reviewTaskId'] : event.taskId;
+  return nonBlank(taskId) && taskIdentityFromEvents(events, chainId, taskId)?.assignee === role;
+}
+
+function reviewRoundsOf(events: readonly KanbanEvent[], chainId: string, role: 'pt' | 'dt'): number | null {
+  const targetKind = role === 'pt' ? 'plan' : 'delivery';
+  const records = new Map<string, string>();
+  let found = false;
+  for (const event of events) {
+    if (event.chainId !== chainId || event.kind !== 'contract/review-recorded') continue;
+    if (!reviewCouldBelongToRole(event, events, chainId, role)) continue;
+    found = true;
+    const review = event.payload['review'];
+    if (!hasExactKeys(event.payload, ['chainId', 'review']) || event.payload['chainId'] !== chainId
+      || !isRecord(review) || !hasExactKeys(review, ['reviewTaskId', 'target', 'result', 'reasonKind'])
+      || !nonBlank(review['reviewTaskId']) || event.taskId !== review['reviewTaskId']
+      || !isRecord(review['target']) || review['target']['kind'] !== targetKind
+      || !hasExactKeys(review['target'], targetKind === 'plan'
+        ? ['kind', 'taskId', 'policyRef', 'planRef']
+        : ['kind', 'taskId', 'policyRef', 'planRef', 'codeDigest'])
+      || !nonBlank(review['target']['taskId']) || !refOf(review['target']['policyRef']) || !refOf(review['target']['planRef'])
+      || (targetKind === 'delivery' && (typeof review['target']['codeDigest'] !== 'string'
+        || !/^[a-f0-9]{64}$/.test(review['target']['codeDigest'])))
+      || !['plan-failure', 'implementation-failure', 'method-revision', 'evidence-supplement', 'technical-recovery', 'accepted']
+        .includes(String(review['reasonKind'])) || !artifactRefOf(review['result'], true)) return null;
+    const reviewTaskId = review['reviewTaskId'];
+    const targetTaskId = (review['target'] as Record<string, unknown>)['taskId'] as string;
+    const reviewer = taskIdentityFromEvents(events, chainId, reviewTaskId);
+    const target = taskIdentityFromEvents(events, chainId, targetTaskId);
+    const reviewerMode = role === 'pt' ? 'review-plan' : 'review-impl';
+    const targetAssignee = role === 'pt' ? 'p' : 'd';
+    const targetMode = role === 'pt' ? 'openspec' : 'execute';
+    if (!reviewer || reviewer.assignee !== role || reviewer.mode !== reviewerMode
+      || reviewer.parents.length !== 1 || reviewer.parents[0] !== targetTaskId
+      || !target || target.assignee !== targetAssignee || target.mode !== targetMode) return null;
+    const targetRootTaskId = taskRootIdFromEvents(events, chainId, target, targetAssignee, targetMode);
+    if (!targetRootTaskId) return null;
+    const fingerprint = stableJson(review);
+    const prior = records.get(reviewTaskId);
+    if (prior && prior !== fingerprint) return null;
+    records.set(reviewTaskId, fingerprint);
+    const terminals = events.filter(candidate => candidate.chainId === chainId
+      && ['review/passed', 'review/failed', 'review/gave-up', 'review/waived'].includes(candidate.kind)
+      && (candidate.taskId === reviewTaskId || candidate.payload['reviewTaskId'] === reviewTaskId));
+    if (terminals.length === 0) return null;
+    const terminalFingerprints = new Set<string>();
+    let terminalKind: string | null = null;
+    for (const terminal of terminals) {
+      const passedOrFailed = terminal.kind === 'review/passed' || terminal.kind === 'review/failed';
+      const allowed = passedOrFailed ? ['reviewTaskId', 'targetTaskId', 'evidence']
+        : terminal.kind === 'review/waived' && Object.hasOwn(terminal.payload, 'reworkTaskId')
+          ? ['reviewTaskId', 'targetTaskId', 'reason', 'reworkTaskId', ...(Object.hasOwn(terminal.payload, 'followupReviewTaskId') ? ['followupReviewTaskId'] : [])]
+          : terminal.kind === 'review/waived' && Object.hasOwn(terminal.payload, 'followupReviewTaskId')
+            ? ['reviewTaskId', 'targetTaskId', 'reason', 'followupReviewTaskId']
+            : ['reviewTaskId', 'targetTaskId', 'reason'];
+      if (terminal.taskId !== reviewTaskId || terminal.payload['reviewTaskId'] !== reviewTaskId
+        || !hasExactKeys(terminal.payload, allowed) || !nonBlank(terminal.payload['targetTaskId'])
+        || terminal.payload['targetTaskId'] !== targetRootTaskId
+        || (terminal.kind === 'review/gave-up' || terminal.kind === 'review/waived') && !nonBlank(terminal.payload['reason'])
+        || passedOrFailed && (!isRecord(terminal.payload['evidence'])
+          || terminal.payload['evidence']['verdict'] !== (terminal.kind === 'review/passed' ? 'pass' : 'fail')
+          || !Array.isArray(terminal.payload['evidence']['issues']))) return null;
+      if (terminalKind !== null && terminalKind !== terminal.kind) return null;
+      terminalKind = terminal.kind;
+      terminalFingerprints.add(stableJson({ kind: terminal.kind, payload: terminal.payload }));
+    }
+    if (terminalFingerprints.size !== 1) return null;
+  }
+  return found && records.size > 0 ? countReviewReworks(events, chainId, role) : null;
+}
+
+export function nextHandlerOf(task: Task, events: readonly KanbanEvent[]): NextHandlerView | null {
+  const next = new Map<string, { assignee: Task['assignee']; fingerprint: string }>();
+  for (const event of events) {
+    if (event.chainId !== task.chainId || event.kind !== 'task/created') continue;
+    const created = event.payload;
+    if (!Array.isArray(created['parents']) || !created['parents'].includes(task.id)) continue;
+    const id = created['id'];
+    const assignee = created['assignee'];
+    if (created['chainId'] !== task.chainId || event.taskId !== id || !nonBlank(id)
+      || !['v', 'p', 'pt', 'w', 'd', 'dt'].includes(String(assignee))) return null;
+    const candidate = { assignee: assignee as Task['assignee'], fingerprint: stableJson({ assignee, parents: created['parents'] }) };
+    const prior = next.get(id);
+    if (prior && !sameValue(prior, candidate)) return null;
+    next.set(id, candidate);
+  }
+  if (next.size !== 1) return null;
+  const [taskId, { assignee }] = [...next.entries()][0]!;
+  return { taskId, assignee };
+}
+
+function runIntentOf(event: KanbanEvent, chainId: string): RunAttempt | null {
+  const checkpoint = event.kind === 'contract/run-checkpoint';
+  if ((event.kind !== 'contract/run-requested' && !checkpoint) || event.chainId !== chainId
+    || !hasExactKeys(event.payload, checkpoint ? ['chainId', 'pending'] : ['chainId', 'request', 'before', 'requestedAt', 'effectiveTimeoutMs'])
+    || event.payload['chainId'] !== chainId) return null;
+  const pending = checkpoint ? event.payload['pending'] : {
+    request: event.payload['request'], before: event.payload['before'], requestedAt: event.payload['requestedAt'],
+    effectiveTimeoutMs: event.payload['effectiveTimeoutMs'], state: 'requested',
+  };
+  if (!isRecord(pending) || !hasExactKeys(pending, ['request', 'before', 'requestedAt', 'effectiveTimeoutMs', 'state'])
+    || !isRecord(pending['request'])) return null;
+  const resolved = pending['request'];
+  const request = isRecord(resolved['request']) ? resolved['request'] : null;
+  if (!hasExactKeys(resolved, ['request', 'argv', 'cwd', 'command', 'sourceArtifacts', 'selectedFiles', 'environmentRef'])
+    || !request || !hasExactKeys(request, ['requestId', 'chainId', 'taskId', 'itemId', 'origin', 'expectedPolicyRef', 'expectedPlanRef', 'selectedFiles'])) return null;
+  const policyRef = refOf(request['expectedPolicyRef']);
+  const planRef = refOf(request['expectedPlanRef']);
+  const before = pending['before'];
+  const argv = resolved['argv'];
+  const selectedFiles = request['selectedFiles'];
+  if (!nonBlank(request['requestId']) || request['chainId'] !== chainId || !nonBlank(request['taskId'])
+    || event.taskId !== request['taskId'] || !nonBlank(request['itemId'])
+    || !['d-gate', 'red-capture', 'dt-recheck'].includes(String(request['origin']))
+    || !policyRef || !planRef || !isRecord(before) || !codeStateOf(before)
+    || !Array.isArray(argv) || argv.length === 0 || !argv.every(nonBlank)
+    || !Array.isArray(selectedFiles) || !selectedFiles.every(nonBlank)
+    || !sameValue(resolved['selectedFiles'], selectedFiles) || !nonBlank(resolved['cwd']) || !nonBlank(resolved['command'])
+    || !Array.isArray(resolved['sourceArtifacts']) || !resolved['sourceArtifacts'].every(value => artifactRefOf(value))
+    || !artifactRefOf(resolved['environmentRef'])
+    || !Number.isFinite(pending['requestedAt']) || (pending['requestedAt'] as number) < 0
+    || !Number.isSafeInteger(pending['effectiveTimeoutMs']) || (pending['effectiveTimeoutMs'] as number) <= 0
+    || !['requested', 'running', 'interrupted'].includes(String(pending['state']))) return null;
+  return {
+    requestId: request['requestId'] as string, taskId: request['taskId'] as string, planRef, policyRef,
+    itemId: request['itemId'] as string, origin: request['origin'] as string, identity: stableJson({ ...pending, state: 'requested' }),
+    before, argv: [...argv] as string[], cwd: resolved['cwd'] as string, requestedAt: pending['requestedAt'] as number,
+    state: pending['state'] as RunAttempt['state'], seq: event.seq, checkpointed: checkpoint, run: null,
+  };
+}
+
+function runFromEvent(event: KanbanEvent, chainId: string): RunRecord | null {
+  if (event.chainId !== chainId || event.kind !== 'contract/run-recorded'
+    || !hasExactKeys(event.payload, ['chainId', 'run']) || event.payload['chainId'] !== chainId
+    || !isRecord(event.payload['run'])) return null;
+  const value = event.payload['run'];
+  if (!hasExactKeys(value, ['id', 'requestId', 'chainId', 'taskId', 'sessionId', 'policyRef', 'planRef', 'itemId', 'obligationIds', 'origin', 'argv', 'cwd', 'before', 'after', 'startedAt', 'endedAt', 'process', 'stdout', 'stderr'])
+    || !['id', 'requestId', 'chainId', 'taskId', 'sessionId', 'itemId'].every(key => nonBlank(value[key]) )
+    || value['chainId'] !== chainId || event.taskId !== value['taskId']
+    || !['d-gate', 'red-capture', 'dt-recheck'].includes(String(value['origin']))
+    || !refOf(value['policyRef']) || !refOf(value['planRef'])
+    || !Array.isArray(value['obligationIds']) || !value['obligationIds'].length
+    || !value['obligationIds'].every(nonBlank) || new Set(value['obligationIds']).size !== value['obligationIds'].length
+    || !Array.isArray(value['argv']) || !value['argv'].length || !value['argv'].every(nonBlank)
+    || !nonBlank(value['cwd']) || !isRecord(value['before']) || !isRecord(value['after'])
+    || !codeStateOf(value['before']) || !codeStateOf(value['after'])
+    || !artifactRefOf(value['stdout']) || !artifactRefOf(value['stderr'])
+    || !Number.isFinite(value['startedAt']) || !Number.isFinite(value['endedAt'])
+    || (value['endedAt'] as number) < (value['startedAt'] as number) || !isRecord(value['process'])
+    || !hasExactKeys(value['process'], ['exitCode', 'signal', 'timedOut', 'aborted', 'infrastructureError'])) return null;
+  const process = value['process'];
+  if (!(process['exitCode'] === null || Number.isSafeInteger(process['exitCode']))
+    || !(process['signal'] === null || nonBlank(process['signal']))
+    || typeof process['timedOut'] !== 'boolean' || typeof process['aborted'] !== 'boolean'
+    || !(process['infrastructureError'] === null || nonBlank(process['infrastructureError']))) return null;
+  return value as unknown as RunRecord;
+}
+
+function runHistoryOf(events: readonly KanbanEvent[], chainId: string, adoption: PlanAdoptionView): RunAttempt[] | null {
+  const attempts = new Map<string, RunAttempt>();
+  const runIds = new Map<string, RunRecord>();
+  const ordered = events.filter(event => event.chainId === chainId && (
+    event.kind === 'contract/run-requested' || event.kind === 'contract/run-checkpoint' || event.kind === 'contract/run-recorded'
+  )).sort((left, right) => left.seq - right.seq);
+  for (const event of ordered) {
+    if (event.kind === 'contract/run-requested' || event.kind === 'contract/run-checkpoint') {
+      const intent = runIntentOf(event, chainId);
+      if (!intent) return null;
+      if (intent.origin !== 'd-gate') continue;
+      if (!sameRef(intent.planRef, adoption.planRef) || !sameRef(intent.policyRef, adoption.policyRef)) return null;
+      const prior = attempts.get(intent.requestId);
+      if (!prior) {
+        if (event.kind === 'contract/run-checkpoint') return null;
+        attempts.set(intent.requestId, intent);
+        continue;
+      }
+      if (prior.identity !== intent.identity || prior.taskId !== intent.taskId) return null;
+      if (event.kind === 'contract/run-checkpoint' && intent.state !== prior.state) {
+        const allowed = (prior.state === 'requested' && (intent.state === 'running' || intent.state === 'interrupted'))
+          || (prior.state === 'running' && intent.state === 'interrupted');
+        if (!allowed || prior.run) return null;
+      }
+      if (event.kind === 'contract/run-checkpoint') prior.state = intent.state;
+      prior.seq = event.seq;
+      prior.checkpointed ||= intent.checkpointed;
+      continue;
+    }
+    const run = runFromEvent(event, chainId);
+    if (!run) return null;
+    if (run.origin !== 'd-gate') continue;
+    const prior = attempts.get(run.requestId);
+    const priorRun = runIds.get(run.id);
+    if (priorRun && !sameValue(priorRun, run)) return null;
+    if (!prior) return null;
+    if (prior.run) {
+      if (prior.run.id !== run.id || !sameValue(prior.run, run)) return null;
+      continue;
+    }
+    const binding = adoption.obligationBindings.find(value => value.itemId === run.itemId);
+    if (prior.state !== 'running' || !binding || !sameRef(run.planRef, prior.planRef)
+      || !sameRef(run.policyRef, prior.policyRef) || !sameRef(run.planRef, adoption.planRef)
+      || !sameRef(run.policyRef, adoption.policyRef) || run.taskId !== prior.taskId || run.itemId !== prior.itemId
+      || run.origin !== prior.origin || !sameValue(run.obligationIds, binding.obligationIds)
+      || !sameValue(run.argv, prior.argv) || run.cwd !== prior.cwd || !sameValue(run.before, prior.before)
+      || run.startedAt < prior.requestedAt || !sameValue(run.before.repo, run.after.repo)
+      || run.before.worktreeDir !== run.after.worktreeDir || run.before.branch !== run.after.branch) return null;
+    prior.run = run;
+    prior.seq = event.seq;
+    runIds.set(run.id, run);
+  }
+  return [...attempts.values()].sort((left, right) => left.seq - right.seq);
+}
+
+function assessmentForRun(events: readonly KanbanEvent[], chainId: string, run: RunRecord): RunAssessment | null {
+  const matches = events.filter(event => event.chainId === chainId && event.kind === 'contract/run-assessed'
+    && isRecord(event.payload['assessment']) && event.payload['assessment']['runId'] === run.id);
+  if (matches.length !== 1) return null;
+  const event = matches[0]!;
+  const runRecordedEvents = events.filter(candidate => candidate.chainId === chainId && candidate.kind === 'contract/run-recorded'
+    && isRecord(candidate.payload['run']) && candidate.payload['run']['id'] === run.id);
+  if (runRecordedEvents.length === 0 || runRecordedEvents.some(candidate => candidate.seq >= event.seq)) return null;
+  const value = event.payload['assessment'];
+  if (!hasExactKeys(event.payload, ['chainId', 'assessment']) || event.payload['chainId'] !== chainId
+    || event.taskId !== null || event.author !== 'system' || !isRecord(value)
+    || !hasExactKeys(value, ['id', 'runId', 'category', 'producer', 'failureObligationIds', 'authorTaskId', 'authorSessionId', 'caseCount', 'observedFiles', 'evidenceRefs', 'explanation'])
+    || !nonBlank(value['id']) || value['runId'] !== run.id
+    || !['satisfied', 'true-test-failure', 'expected-red', 'infrastructure', 'zero-tests', 'stale', 'unknown'].includes(String(value['category']))
+    || !['system-adapter', 'agent-analysis'].includes(String(value['producer']))
+    || !Array.isArray(value['failureObligationIds']) || !value['failureObligationIds'].every(nonBlank)
+    || new Set(value['failureObligationIds']).size !== value['failureObligationIds'].length
+    || !(value['authorTaskId'] === null || nonBlank(value['authorTaskId'])) || value['authorSessionId'] !== run.sessionId
+    || !(value['caseCount'] === null || (Number.isSafeInteger(value['caseCount']) && (value['caseCount'] as number) >= 0))
+    || !(value['observedFiles'] === null || (Array.isArray(value['observedFiles']) && value['observedFiles'].every(nonBlank)))
+    || !Array.isArray(value['evidenceRefs']) || !value['evidenceRefs'].every(evidenceRefOf)
+    || new Set(value['evidenceRefs'].map(ref => (ref as { id: string }).id)).size !== value['evidenceRefs'].length
+    || !nonBlank(value['explanation'])) return null;
+  if (value['producer'] === 'system-adapter' && value['authorTaskId'] !== null) return null;
+  return value as unknown as RunAssessment;
+}
+
+function runStatusOf(
+  task: Task,
+  events: readonly KanbanEvent[],
+  attempts: readonly RunAttempt[] | null,
+  failures: readonly GreenFailureEntry[] | null,
+): ContractRunStatus {
+  if (task.assignee !== 'd' || task.mode !== 'execute' || !attempts) return 'unknown';
+  const latest = attempts.filter(attempt => attempt.taskId === task.id).at(-1);
+  if (!latest) return 'unknown';
+  if (latest.state === 'requested') return latest.checkpointed ? 'not-run' : 'unknown';
+  if (latest.state === 'interrupted') return 'run-fault';
+  if (!latest.run) return 'unknown';
+  const { run } = latest;
+  const { process } = run;
+  if (process.signal !== null || process.timedOut || process.aborted || process.infrastructureError !== null) return 'run-fault';
+  const assessment = assessmentForRun(events, run.chainId, run);
+  if (!assessment) return 'unknown';
+  if (assessment.category === 'infrastructure' && assessment.producer === 'system-adapter') return 'run-fault';
+  if (assessment.category === 'true-test-failure' && failures?.some(entry => entry.action === 'debit'
+    && entry.chainId === run.chainId && entry.runId === run.id && entry.assessmentId === assessment.id
+    && run.obligationIds.includes(entry.obligationId))) return 'failure';
+  if (assessment.category === 'satisfied' && assessment.producer === 'system-adapter'
+    && process.exitCode === 0 && run.before.inputDigest === run.after.inputDigest) return 'satisfied';
+  return 'unknown';
+}
+
+/** Projects only persisted v2 contract events; absent or ambiguous evidence remains unknown. */
+export function contractEvidenceOf(task: Task, chain: Chain, events: readonly KanbanEvent[]): ContractEvidenceView | null {
+  if (chain.executionContractVersion !== 2) return null;
+  const adoption = latestPlanAdoption(events, chain.id);
+  const budget = planGreenBudget(adoption);
+  const attempts = adoption ? runHistoryOf(events, chain.id, adoption) : null;
+  const failures = adoption && attempts ? greenFailureEntries(events, chain.id, adoption, attempts) : null;
+  const greenFailureCount = budget && attempts && failures
+    ? countTrueGreenFailures(failures, chain.id, budget.obligationId)
+    : null;
+  const reviewEvents = events.filter(event => event.chainId === chain.id);
+  return {
+    runStatus: runStatusOf(task, events, attempts, failures),
+    greenFailureCount,
+    greenFailureLimit: greenFailureCount === null ? null : budget!.limit,
+    ptReviewRounds: reviewRoundsOf(reviewEvents, chain.id, 'pt'),
+    dtReviewRounds: reviewRoundsOf(reviewEvents, chain.id, 'dt'),
+    reviewRoundLimit: MAX_CONTRACT_REVIEW_REWORKS,
+    acceptance: 'unknown',
+  };
 }
 
 export interface ChainWorkflowView {
@@ -226,6 +813,7 @@ export function deriveWorkflowBoard(
         : null,
       tasks: ordered.map((task) => ({
         task,
+        contractEvidence: contractEvidenceOf(task, chain, state.events),
         phase: phaseOf(task, ordered),
         statusLabel: statusLabelOf(task.status),
         activityLabel: activityLabel(task, state, opts.now),

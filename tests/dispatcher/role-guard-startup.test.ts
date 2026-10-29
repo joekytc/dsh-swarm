@@ -158,24 +158,128 @@ describe('role guard startup barrier', () => {
     expect(installPresets).not.toHaveBeenCalled();
   });
 
-  it('deduplicates registration and permits reinstallation after throwing disposers', async () => {
+  it('waits for asynchronous cleanup and blocks sibling recovery without installing duplicate resources', async () => {
+    const { installRolePresetsAfterGuards, registerGlobalRoleGuards } = await import('../../src/dispatcher/assembly.js');
+    const guards = new Set<unknown>();
+    const tools = { guard: (guard: unknown) => { guards.add(guard); return () => { guards.delete(guard); }; } };
+    const effects: Array<() => Promise<void>> = [];
+    const old = makeContext((name) => name === 'tools' ? tools : undefined, effects);
+    const config = { getEffective: () => ({}) } as never;
+    let finishCleanup!: () => void;
+    const cleanup = new Promise<void>((resolve) => { finishCleanup = resolve; });
+    const disposePreset = vi.fn(() => cleanup);
+    installRolePresetsAfterGuards(old as never, config, {} as never, () => {
+      registerRoleRuntimeCleanup(old as never, disposePreset);
+    });
+    const firstDisposal = effects[0]!();
+    const repeatedDisposal = effects[0]!();
+    const freshEffects: Array<() => Promise<void>> = [];
+    const fresh = makeContext(old.get, freshEffects);
+    fresh.root = old.root;
+    const sibling = makeContext(old.get);
+    sibling.root = old.root;
+    const installPreset = vi.fn();
+    const recovery = installRolePresetsAfterGuards(fresh as never, config, {} as never, installPreset);
+    expect(() => installRolePresetsAfterGuards(sibling as never, config, {} as never, vi.fn())).toThrow(/cleanup recovery pending/);
+    expect(() => registerGlobalRoleGuards(sibling as never, config, {} as never)).toThrow(/cleanup pending/);
+    expect(() => installRolePresetsAfterGuards(old as never, config, {} as never, vi.fn())).toThrow(/inactive Context/);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(disposePreset).toHaveBeenCalledTimes(1);
+    expect(installPreset).not.toHaveBeenCalled();
+    expect(guards.size).toBe(7);
+    finishCleanup();
+    await Promise.all([firstDisposal, repeatedDisposal, recovery]);
+    expect(disposePreset).toHaveBeenCalledTimes(1);
+    expect(installPreset).toHaveBeenCalledTimes(1);
+    expect(guards.size).toBe(7);
+    await freshEffects[0]!();
+    expect(guards.size).toBe(0);
+  });
+
+  it('does not publish presets or start a dispatcher if a fresh recovery Context is disposed while awaiting cleanup', async () => {
+    const { installRolePresetsAfterGuards, startDispatcherAfterRolePresets } = await import('../../src/dispatcher/assembly.js');
+    const guards = new Set<unknown>();
+    const tools = { guard: (guard: unknown) => { guards.add(guard); return () => { guards.delete(guard); }; } };
+    const oldEffects: Array<() => Promise<void>> = [];
+    const old = makeContext((name) => name === 'tools' ? tools : undefined, oldEffects);
+    const config = { getEffective: () => ({}) } as never;
+    let finishCleanup!: () => void;
+    installRolePresetsAfterGuards(old as never, config, {} as never, () => {
+      registerRoleRuntimeCleanup(old as never, () => new Promise<void>((resolve) => { finishCleanup = resolve; }));
+    });
+    const oldDisposal = oldEffects[0]!();
+    const freshEffects: Array<() => Promise<void>> = [];
+    const fresh = makeContext(old.get, freshEffects);
+    fresh.root = old.root;
+    const installPreset = vi.fn();
+    const installation = Promise.resolve(installRolePresetsAfterGuards(fresh as never, config, {} as never, installPreset));
+    const starts = vi.fn();
+    const starting = startDispatcherAfterRolePresets(installation, starts);
+    const rejected = expect(starting).rejects.toThrow(/inactive Context/);
+    const freshDisposal = freshEffects[0]!();
+    await Promise.resolve();
+    await Promise.resolve();
+    finishCleanup();
+    await Promise.all([oldDisposal, freshDisposal, rejected]);
+    expect(installPreset).not.toHaveBeenCalled();
+    expect(starts).not.toHaveBeenCalled();
+    expect(guards.size).toBe(0);
+  });
+
+  it('cleans installed resources after installation rejects and keeps the old Context inactive', async () => {
     const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');
-    const guards: unknown[] = [];
+    const order: string[] = [];
+    const effects: Array<() => Promise<void>> = [];
+    const ctx = makeContext((name) => name === 'tools' ? { guard: () => () => { order.push('guard'); } } : undefined, effects);
+    const installation = installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, async () => {
+      await Promise.resolve();
+      registerRoleRuntimeCleanup(ctx as never, () => { order.push('preset'); });
+      throw new Error('installation failed');
+    });
+    const rejected = expect(installation).rejects.toThrow('installation failed');
+    const disposing = effects[0]!();
+    await Promise.all([rejected, disposing]);
+    expect(order).toEqual(['preset', ...Array(7).fill('guard')]);
+    expect(() => installRolePresetsAfterGuards(ctx as never, {} as never, {} as never, vi.fn())).toThrow(/inactive Context/);
+  });
+
+  it('deduplicates active registration and recovers failed cleanup only through a fresh Context', async () => {
+    const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');
+    const guards = new Set<unknown>();
     const disposers: Array<() => Promise<void>> = [];
     const disposed: number[] = [];
-    const ctx = makeContext((name: string) => name === 'tools' ? { guard: (guard: unknown) => {
-        guards.push(guard);
-        const id = guards.length;
-        return () => { disposed.push(id); if (id === 2) throw new Error('dispose failed'); };
-      } } : undefined, disposers);
-    const install = () => installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {});
-
+    let registrations = 0;
+    let failed = false;
+    const tools = { guard: (guard: unknown) => {
+      guards.add(guard);
+      const id = ++registrations;
+      return () => {
+        disposed.push(id);
+        if (id === 2 && !failed) { failed = true; throw new Error('dispose failed'); }
+        guards.delete(guard);
+      };
+    } };
+    const ctx = makeContext((name) => name === 'tools' ? tools : undefined, disposers);
+    const install = (context = ctx) => installRolePresetsAfterGuards(context as never, { getEffective: () => ({}) } as never, {} as never, () => {});
     install();
     install();
-    expect(guards).toHaveLength(7);
+    expect(guards.size).toBe(7);
+    expect(registrations).toBe(7);
     await expect(disposers[0]!()).rejects.toThrow('dispose failed');
     expect(disposed).toEqual([7, 6, 5, 4, 3, 2, 1]);
-    install();
-    expect(guards).toHaveLength(14);
+    expect(guards.size).toBe(1);
+    expect(() => install()).toThrow(/inactive Context/);
+    expect(registrations).toBe(7);
+    const freshDisposers: Array<() => Promise<void>> = [];
+    const fresh = makeContext(ctx.get, freshDisposers);
+    fresh.root = ctx.root;
+    await install(fresh);
+    await install(fresh);
+    expect(guards.size).toBe(7);
+    expect(registrations).toBe(14);
+    expect(() => install()).toThrow(/inactive Context/);
+    await freshDisposers[0]!();
+    expect(guards.size).toBe(0);
   });
 });

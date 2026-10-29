@@ -47,17 +47,17 @@ describe('tdd plan projection', () => {
 
   const configProvider = () => ({ mode: 'remote', getEffective: () => ({}) }) as never;
 
-  it('D gets the compact verbatim block with both constraints', async () => {
+  it('D gets the compact frozen-scope block with execution and revision rules', async () => {
     const { dir, service, chain } = await chainWith(existing);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).toContain('## TddPlan (must execute verbatim)');
+      expect(context).toContain('## TddPlan (frozen test scope; gate runs canonical command)');
       expect(context).toContain('mode=tdd runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
-      expect(context).toContain('逐字执行本计划的 runner/command/source/test_files');
-      expect(context).toContain('kanban_block(reason=tdd-plan-unavailable)');
+      expect(context).toContain('TDD gate 会按本卡冻结的 command/source 执行');
+      expect(context).toContain('kanban_block(reason=tdd-plan-review-required)');
       expect(context).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
-      expect(context).not.toContain('## TddPlan（人工批准，逐字执行）');
+      expect(context).not.toContain('## TddPlan（人工批准，范围冻结）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -100,7 +100,7 @@ describe('tdd plan projection', () => {
       try {
         const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
         const context = buildContext(configProvider(), task, await service.snapshot(), false);
-        expect(context).toContain('## TddPlan（人工批准，逐字执行）');
+        expect(context).toContain('## TddPlan（人工批准，范围冻结）');
         expect(context).toContain('- mode=unavailable');
         expect(context).toContain('- reason=仓库无 Node 环境');
         expect(context).toContain('- evidence=node --version 失败');
@@ -113,7 +113,7 @@ describe('tdd plan projection', () => {
     try {
       const p = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
       const context = buildContext(configProvider(), p, await service.snapshot(), false);
-      expect(context).toContain('## TddPlan（人工批准，逐字执行）');
+      expect(context).toContain('## TddPlan（人工批准，范围冻结）');
       expect(context).toContain('- runner=vitest');
       expect(context).toContain('- runner=mocha');
       expect(context).toContain('- source=package.json#devDependencies.vitest');
@@ -139,8 +139,8 @@ describe('tdd plan projection', () => {
       }, 'd', { boundTaskId: d.id });
       const w3 = await service.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
       const context = buildContext(configProvider(), w3, await service.snapshot(), false);
-      expect(context).toContain('## TddPlan\n- runner=vitest\n- red: exit=1 commit=aaa1111\n- green: exit=0 commit=bbb2222');
-      expect(context).not.toContain('## TddPlan（人工批准，逐字执行）');
+      expect(context).toContain('## TddPlan\n- runner=vitest\n- D-reported red: exit=1 commit=aaa1111\n- D-reported green: exit=0 commit=bbb2222');
+      expect(context).not.toContain('## TddPlan（人工批准，范围冻结）');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -156,8 +156,8 @@ describe('tdd plan projection', () => {
       const w3 = await service.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
       const context = buildContext(configProvider(), w3, await service.snapshot(), false);
       expect(context).toContain('## TddPlan\n- runner=vitest');
-      expect(context).not.toContain('- red:');
-      expect(context).not.toContain('- green:');
+      expect(context).not.toContain('- D-reported red:');
+      expect(context).not.toContain('- D-reported green:');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -195,6 +195,104 @@ describe('tdd plan projection', () => {
 });
 
 describe('task context', () => {
+  it('retains legacy execution duties in every D scenario after removing them from the stable kernel', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-legacy-body-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'legacy body', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const spec = await service.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human', null, {
+        version: 1, mode: 'tdd', existingRunner: {
+          runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#devDependencies.vitest',
+          testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#scripts.test'],
+        },
+      } as never);
+      await service.approveSpecCard(spec.id, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      const state = await service.snapshot();
+      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
+      for (const resume of [false, true]) {
+        const context = buildContext(provider, task, state, resume);
+        expect(context).toContain('executionContractMode=legacy');
+        expect(context).toContain('任何非零退出码（包括 126/127、command not found）');
+        expect(context).toContain('tdd_bootstrap');
+        expect(context).toContain('包数 ≥2');
+        expect(context).toContain('真实本地提交');
+        expect(context).toContain('<!-- dsh-task:');
+        expect(context).toContain('禁止完成前一次性全勾选');
+        expect(context).not.toContain('本链任务项 ≥3');
+        expect(context).not.toContain('门禁拒绝或本任务阻塞时');
+        expect(context).toContain(resume ? '## Resume delta' : '## 执行者职责');
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects unsupported execution markers instead of sending a legacy body', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-version-guard-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'bad marker', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      const state = await service.snapshot();
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 3 as never });
+      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
+      expect(() => buildContext(provider, task, state, false)).toThrow('unsupported executionContractVersion marker');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('fails closed before v2 prompt fallback when the v2 resolver is unavailable', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-v2-guard-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'v2 guard', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
+      const state = await service.snapshot();
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 2 });
+      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
+      expect(() => buildContext(provider, task, state, false)).toThrow('execution-contract-v2 contract context unavailable: active-contract-unavailable');
+      expect(() => buildContext(provider, task, state, true)).toThrow('execution-contract-v2 contract context unavailable: active-contract-unavailable');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    ['p', 'openspec', ['pt_decision', 'checklist_contract', 'SpecCard.tddPlan', '上游协议遵循说明']],
+    ['pt', 'review-plan', ['review_evidence', 'legacy: true', '旧账是否清零']],
+    ['dt', 'review-impl', ['test = { exit: 0, runner', 'reviewEngine.mode', '[exit code: N]', 'ocr_review']],
+    ['w', 'kb', ['wiki_write', 'page_path', 'kb_url']],
+  ] as const)('retains the removed %s legacy instructions in the runner body', async (assignee, mode, expected) => {
+    const dir = mkdtempSync(join(tmpdir(), `task-context-${assignee}-legacy-body-`));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: `${assignee} legacy`, ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
+      const provider = { mode: 'remote', getEffective: () => ({ reviewEngine: { mode: 'delegate' } }) } as unknown as Parameters<typeof buildContext>[0];
+      for (const resume of [false, true]) {
+        const context = buildContext(provider, task, await service.snapshot(), resume);
+        expect(context).toContain('executionContractMode=legacy');
+        for (const text of expected) expect(context).toContain(text);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('uses the rework relationship to keep current D duties distinct from an initial card', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-rework-legacy-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: 'rework', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: 'D rework', assignee: 'd', mode: 'execute' }, 'v');
+      const rework = { ...task, reworkOfTaskId: 'source-d', body: '## 本轮修复清单\nFIX_CURRENT_CRITERION' };
+      const state = await service.snapshot();
+      state.tasks.set(rework.id, rework);
+      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
+      const context = buildContext(provider, rework, state, false);
+      expect(context).toContain('FIX_CURRENT_CRITERION');
+      expect(context).toContain('按本轮 issues/refs 定点修复');
+      expect(context).toContain('返工保留已完成项');
+      expect(context).toContain('executionContractMode=legacy');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('requires D completion metadata to include the absolute execution worktree path', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-'));
     try {
@@ -297,6 +395,44 @@ describe('task context', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('delivers the PT pass advice that V actually writes into the D task body', async () => {
+    // The V orchestrator writes the advice section with this exact heading
+    // (src/dispatcher/v-orchestrator.ts). Master plan v1.1 §T10 Step 4 and
+    // row R06 require 建议单列，已解决仅引用，D 可取舍 — D must actually see
+    // the advice. The historical "PT pass 留档的非阻塞建议" wording is a
+    // different, older section and keeps its own behaviour.
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-pt-advice-'));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({
+        title: 'D advice', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
+      }, 'human');
+      await service.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      const spec = [...(await service.snapshot()).specCards.values()][0]!;
+      await service.approveSpecCard(spec.id, 'human');
+
+      const source = await service.createTask({
+        chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute',
+        body: [
+          'TARGET_REPO=/repo',
+          'TARGET_BRANCH=feat/d',
+          '## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）',
+          '- [low] 保留公开接口注释 — location: src/api.ts; problem: 注释与实现不一致; suggestion: 同步注释; refs: task-001; resolved=false',
+        ].join('\n'),
+      }, 'v');
+      const state = await service.snapshot();
+      const configProvider = { mode: 'remote' } as unknown as Parameters<typeof buildContext>[0];
+
+      const context = buildContext(configProvider, source, state, false);
+      expect(context).toContain('评审遗留建议');
+      expect(context).toContain('保留公开接口注释');
+      expect(context).toContain('src/api.ts');
+      expect(context).toContain('refs: task-001');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('resume delta omits the Progress section but keeps decisions, last failure and gate evidence', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-resume-'));
     try {
@@ -344,6 +480,9 @@ describe('task context', () => {
       });
 
       const context = buildContext({ mode: 'remote' } as never, pt, state, false);
+      const resume = buildContext({ mode: 'remote' } as never, pt, state, true);
+      expect(resume).toContain('artifacts_path|reviewPage（两者均为 metadata 顶层键）');
+      expect(resume).not.toContain('review_evidence.reviewPage');
       expect(context).toContain('PT_TASK_DELTA');
       expect(context).toContain('/repo/openspec/changes/set-state');
       expect(context).toContain('"needed":true');
@@ -587,6 +726,67 @@ describe('task context', () => {
         'APPROVED_DECISION_FACT', 'APPROVED_TESTING_FACT', 'APPROVED_OUT_OF_SCOPE_FACT', 'TASK_SPECIFIC_REPAIR_DELTA',
       ]) expect(context).toContain(fact);
       expect(context).toContain('## Spec card (approved)');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe('D delivery field source facts', () => {
+  const configProvider = () => ({ mode: 'remote', getEffective: () => ({}) }) as never;
+
+  async function dChainWithTargetBranch(targetBranch: string | null) {
+    const dir = mkdtempSync(join(tmpdir(), 'task-context-d-source-'));
+    const service = new KanbanService(new FileEventStore(dir));
+    const chain = await service.createChain(
+      { title: 'd source', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', targetBranch);
+    await service.approveSpecCard(card.id, 'human');
+    const d = await service.createTask(
+      { chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+    return { dir, service, chain, d };
+  }
+
+  it('describes execution fields and limits reuse to the current task or rework lineage', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch('main');
+    try {
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('## 交付字段来源');
+      expect(context).toContain('本任务实际执行 worktree 的绝对路径');
+      expect(context).toContain('已有交接记录可用于核对本任务的执行身份');
+      expect(context).toContain('无任务或返工关联的历史路径');
+      expect(context).toContain('metadata.branch = 该执行 worktree 实际检出的 feature 分支名');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('gives the resolved target branch as a system fact when the spec card approved one', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch('release/2026-10');
+    try {
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('target_branch = release/2026-10');
+      expect(context).toContain('source=approved SpecCard.targetBranch');
+      // 有合法目标分支时不得要求阻塞。
+      expect(context).not.toContain('target-branch-unresolved');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('fails closed with target-branch-unresolved when no approved target branch exists', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch(null);
+    try {
+      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      expect(context).toContain('target_branch **未解析**');
+      expect(context).toContain('target-branch-unresolved');
+      expect(context).toContain('不得猜测');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not inject the delivery source section for roles other than D(execute)', async () => {
+    const { dir, service, chain } = await dChainWithTargetBranch('main');
+    try {
+      const w = await service.createTask(
+        { chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb' }, 'v');
+      const context = buildContext(configProvider(), w, await service.snapshot(), false);
+      expect(context).not.toContain('## 交付字段来源');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

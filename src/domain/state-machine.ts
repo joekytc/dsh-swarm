@@ -24,7 +24,7 @@ const CHAIN_TRANSITIONS: Record<ChainStatus, Partial<Record<EventKind, ChainStat
 
 const SPEC_TRANSITIONS: Record<SpecCardStatus, Partial<Record<EventKind, SpecCardStatus>>> = {
   draft: { 'spec-card/approved': 'approved' },
-  approved: {},
+  approved: { 'spec-card/tdd-plan-amended': 'approved' },
 };
 
 function step<T extends string>(name: string, table: Record<T, Partial<Record<EventKind, T>>>, current: T, kind: EventKind): T {

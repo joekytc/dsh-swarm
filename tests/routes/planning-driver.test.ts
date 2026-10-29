@@ -44,8 +44,8 @@ describe('planning driver (phase 0)', () => {
 
   it('guidance 软指引：按域拆预取任务，同一批文件的问题合并', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
-    expect(guidance).toContain('按「域」');
-    expect(guidance).toContain('同一批文件');
+    expect(guidance).toContain('按事实域');
+    expect(guidance).toContain('scope 必须独立且不重叠');
   });
 
   it('provides an evidence checklist and complete runner/no-runner decision paths', () => {
@@ -95,19 +95,32 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('旧的同名 OpenSpec 目录仅作历史参考，除非证据确认它就是当前变更');
   });
 
-  it('recovers truncated prefetch evidence once and checks whether remaining findings suffice', () => {
+  it('plans bounded, independent prefetch work and reuses findings returned in this /plan', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
-    expect(guidance).toContain('wiki_read 404');
-    expect(guidance).toContain('原始 pagePath');
-    expect(guidance).toContain('只重试一次');
-    expect(guidance).toContain('若首次读取路径与原始 pagePath 不同');
-    expect(guidance).toContain('若首次已用原始 pagePath 且返回 404，直接按证据充分性规则处理');
-    expect(guidance).toContain('不重试同一路径');
-    expect(guidance).toContain('planning_memory_recall 返回 ok:false');
-    expect(guidance).toContain('不得对同一错误路径重复调用');
-    expect(guidance).toContain('不得把该页当成已读');
+    expect(guidance).toContain('code≤2/doc≤2/total≤4');
+    expect(guidance).toContain('独立');
+    expect(guidance).toContain('不得依赖');
+    expect(guidance).toContain('本轮 /plan 已返回的 findings');
+    expect(guidance).not.toContain('子代理数量不设上限');
+    expect(guidance).not.toContain('second task references the first task');
+    expect(guidance).not.toContain('parallel sibling');
+  });
+
+  it('reads overflow pages on demand through bounded scoped recall chunks', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('planning_memory_recall');
+    expect(guidance).toContain('offset: 0');
+    expect(guidance).toContain('nextOffset');
+    expect(guidance).toContain('8000 个 Unicode code point');
+    expect(guidance).toContain('仅当');
     expect(guidance).toContain('findings 已能支撑每条必需结论');
-    expect(guidance).toContain('记录全文读取失败');
+    expect(guidance).toContain('planning_memory_recall 返回 ok:false');
+    expect(guidance).toContain('不得把该页当成已读');
+    expect(guidance).toContain('pagePath');
+    expect(guidance).toContain('返回的 nextOffset');
+    expect(guidance).not.toContain('wiki_read');
+    expect(guidance).not.toContain('wiki_search');
+    expect(guidance).not.toContain('wiki_read 404');
     expect(guidance).toContain('停止澄清与保存');
     expect(guidance).toContain('报告具体缺失的事实和证据');
   });

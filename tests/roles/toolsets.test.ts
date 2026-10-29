@@ -13,6 +13,8 @@ import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE } from '../../src/domain/write-marker
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
+import { legacyDInstructions } from '../../src/dispatcher/legacy-role-instructions.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
 async function registeredFor(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt') {
@@ -552,15 +554,15 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     const sub = rows.find((r) => r.id === 'tool-subagent') as { config?: { maxDepth?: number } } | undefined;
     expect(sub?.config?.maxDepth).toBe(1);
   });
-  it('D delegation-threshold wording guardrail: preset + canonical persona text both carry the threshold and the depth limit', () => {
-    const yml = readFileSync(join(REPO_ROOT, 'personas', 'kanban-d', 'agent.cordis.yml'), 'utf8');
-    const md = readFileSync(join(REPO_ROOT, 'personas', 'persona-d.md'), 'utf8');
-    expect(yml).toContain('task items >= 3');
-    expect(yml).toContain('MORE THAN ONE package');
-    expect(yml).toContain('Delegation depth limit is 1');
-    expect(md).toContain('任务项 ≥3');
-    expect(md).toContain('纯文档/配置变更');
-    expect(md).toContain('委派深度上限 1 层');
+  it('D package-based delegation is supplied by the runtime body while the preset keeps depth at 1', () => {
+    const rows = loadComposition('kanban-d');
+    const maxDepth = (id: string): unknown => (rows.find((r) => r.id === id) as { config?: { maxDepth?: number } } | undefined)?.config?.maxDepth;
+    const body = legacyDInstructions(null);
+    expect(body).toContain('包数 ≥2');
+    expect(body).toContain('委派深度上限 1 层');
+    expect(body).not.toContain('本链任务项 ≥3');
+    expect(maxDepth('tool-subagent')).toBe(1);
+    expect(maxDepth('tool-subagent-fork')).toBe(1);
   });
   it('agent-runner mounts kanban-<role> trimmed preset (not full code) for p/w/d', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-preset-'));
@@ -676,6 +678,67 @@ async function registeredForWith(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt', opts
   return names;
 }
 
+async function registeredWLocalWithPublication() {
+  const definitions = new Map<string, { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+  const publishForTask = vi.fn(async (taskId: string, content: string, writer: {
+    write(path: string, text: string): Promise<{ path: string }>;
+    read(path: string): Promise<{ path: string; rawMd: string }>;
+  }) => {
+    const pagePath = 'wiki/sources/ch_local/t_local_w_' + 'a'.repeat(64) + '.md';
+    await writer.write(pagePath, content);
+    await writer.read(pagePath);
+    return {
+      pagePath,
+      kbUrl: '',
+      publication: {
+        taskId,
+        phase: 'w2' as const,
+        sourceRefs: [],
+        pagePath,
+        contentDigest: 'a'.repeat(64),
+        result: { path: pagePath, sha256: 'a'.repeat(64), mediaType: 'text/markdown', complete: true },
+      },
+      replayed: false,
+    };
+  });
+  const ctx = {
+    tools: {
+      register: vi.fn((def: { name?: string }) => {
+        definitions.set(def.name ?? '', def as { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> });
+        return () => {};
+      }),
+    },
+    get: vi.fn((name: string) => name === 'kanban'
+      ? { contractPublicationService: () => ({ publishForTask }) }
+      : undefined),
+  };
+  const wiki = {
+    write: vi.fn(async (path: string) => ({ path })),
+    read: vi.fn(async (path: string) => ({ path, rawMd: '# local' })),
+  };
+  const kanban = {
+    async snapshot() {
+      return {
+        tasks: new Map([['t_local_w', {
+          id: 't_local_w',
+          chainId: 'ch_local',
+          assignee: 'w',
+          mode: 'kb',
+          status: 'running',
+        }]]),
+        chains: new Map([['ch_local', { id: 'ch_local', executionContractVersion: 2 }]]),
+      };
+    },
+  };
+  await installRoleTools(ctx as never, 'w', {
+    kanban: kanban as never,
+    wiki: wiki as never,
+    taskId: 't_local_w',
+    kbMode: 'local',
+  });
+  return { definitions, publishForTask, wiki, ctx };
+}
+
 describe('installRoleTools kbMode（W 角色知识库双模式：D2 local 裁剪 / D9 remote 回归）', () => {
   it('local 模式：W 不注册 wiki 三原语，仍保留 prefetch 与 spec_card_view', async () => {
     const names = await registeredForWith('w', { kbMode: 'local' });
@@ -684,6 +747,34 @@ describe('installRoleTools kbMode（W 角色知识库双模式：D2 local 裁剪
     expect(names).not.toContain('wiki_write');
     expect(names).toContain('prefetch_file');
     expect(names).toContain('spec_card_view');
+  });
+  it('local 模式：trusted publication service adds the bound local W writer', async () => {
+    const { definitions, publishForTask, wiki } = await registeredWLocalWithPublication();
+    expect(definitions.has('local_w_write')).toBe(true);
+    expect(definitions.has('wiki_write')).toBe(false);
+    const tool = definitions.get('local_w_write')!;
+    const exec = { agent: { session: { header: { id: 'kbn-t_local_w', agentPreset: 'kanban-w' } } } };
+    await expect(tool.execute({ pagePath: 'model-guess', content: '# local' }, exec)).resolves.toEqual({
+      path: 'wiki/sources/ch_local/t_local_w_' + 'a'.repeat(64) + '.md',
+      kb_url: '',
+      page_path: 'wiki/sources/ch_local/t_local_w_' + 'a'.repeat(64) + '.md',
+      publication: {
+        sourceRefs: [],
+        contentDigest: 'a'.repeat(64),
+        resultRef: {
+          path: 'wiki/sources/ch_local/t_local_w_' + 'a'.repeat(64) + '.md',
+          sha256: 'a'.repeat(64),
+          mediaType: 'text/markdown',
+          complete: true,
+        },
+      },
+    });
+    expect(publishForTask).toHaveBeenCalledWith('t_local_w', '# local', expect.any(Object));
+    expect(wiki.write).toHaveBeenCalledTimes(1);
+    expect(wiki.read).toHaveBeenCalledTimes(1);
+    const before = publishForTask.mock.calls.length;
+    await expect(tool.execute({ pagePath: 'model-guess', content: '# local' })).rejects.toThrow(/actual execution identity/);
+    expect(publishForTask).toHaveBeenCalledTimes(before);
   });
   it('local 模式：D/DT/P 不注册 remote wiki 工具', async () => {
     expect(await registeredForWith('d', { kbMode: 'local' })).not.toContain('wiki_read');
@@ -1025,13 +1116,19 @@ describe('isRoleComposed (角色组合标记只读判定)', () => {
 
 describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
   it('remote 模式：注册 ocr_review + wiki 三原语（wiki 客户端经 ctx.get(\'wiki\') 注入）', () => {
-    const names: string[] = [];
+    const definitions = new Map<string, unknown>([['unrelated', { name: 'unrelated' }]]);
     const wikiMock = { baseUrl: 'http://kb', search: async () => [], read: async () => ({}), write: async () => ({ path: 'x' }) };
-    const registry = { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) };
+    const registry = { register: vi.fn((def: { name?: string }) => {
+      const name = def.name ?? '';
+      definitions.set(name, def);
+      return () => { if (definitions.get(name) === def) definitions.delete(name); };
+    }) };
     const ctx = { get: (k: string) => (k === 'tools' ? registry : k === 'wiki' ? wikiMock : undefined) };
     const configProvider = { mode: 'remote', getEffective: () => ({ wikiVault: { baseUrl: 'http://kb' } }) };
-    registerStandaloneReviewerTools(ctx as never, configProvider as never);
-    expect(names).toEqual(expect.arrayContaining(['ocr_review', 'wiki_read', 'wiki_search', 'wiki_write']));
+    const dispose = registerStandaloneReviewerTools(ctx as never, configProvider as never);
+    expect([...definitions.keys()]).toEqual(expect.arrayContaining(['ocr_review', 'wiki_read', 'wiki_search', 'wiki_write']));
+    dispose();
+    expect([...definitions.keys()]).toEqual(['unrelated']);
   });
 
   it('local 模式：注册 ocr_review + wiki_read/wiki_search；不注册 wiki_write（LocalWikiClient 只收 wiki/** 与工具边界 projects/** 双锁死）', () => {
@@ -1039,13 +1136,19 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
     const kbHome = mkdtempSync(join(tmpdir(), 'standalone-local-kb-'));
     process.env.DSH_HOME = kbHome; // local 注册路径会 ensureLocalKbRoot 建库根，隔离到临时目录
     try {
-      const names: string[] = [];
-      const registry = { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) };
+      const definitions = new Map<string, unknown>([['unrelated', { name: 'unrelated' }]]);
+      const registry = { register: vi.fn((def: { name?: string }) => {
+        const name = def.name ?? '';
+        definitions.set(name, def);
+        return () => { if (definitions.get(name) === def) definitions.delete(name); };
+      }) };
       const ctx = { get: (k: string) => (k === 'tools' ? registry : undefined) };
       const configProvider = { mode: 'local', getEffective: () => ({ wikiVault: { baseUrl: '' } }) };
-      registerStandaloneReviewerTools(ctx as never, configProvider as never);
-      expect(names).toEqual(expect.arrayContaining(['ocr_review', 'wiki_read', 'wiki_search']));
-      expect(names).not.toContain('wiki_write');
+      const dispose = registerStandaloneReviewerTools(ctx as never, configProvider as never);
+      expect([...definitions.keys()]).toEqual(expect.arrayContaining(['ocr_review', 'wiki_read', 'wiki_search']));
+      expect(definitions.has('wiki_write')).toBe(false);
+      dispose();
+      expect([...definitions.keys()]).toEqual(['unrelated']);
     } finally {
       if (prevHome === undefined) delete process.env.DSH_HOME;
       else process.env.DSH_HOME = prevHome;
@@ -1062,10 +1165,14 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
       read: async () => ({}),
       write: async (pagePath: string) => ({ path: pagePath }),
     };
-    const registry = { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { definitions.set(def.name ?? '', def); }) };
+    const registry = { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => {
+      const name = def.name ?? '';
+      definitions.set(name, def);
+      return () => { if (definitions.get(name) === def) definitions.delete(name); };
+    }) };
     const ctx = { get: (key: string) => key === 'tools' ? registry : key === 'wiki' ? wikiMock : undefined };
     const configProvider = { mode: 'remote', getEffective: () => ({ wikiVault: { baseUrl: 'https://kb.test' } }) };
-    registerStandaloneReviewerTools(ctx as never, configProvider as never);
+    const dispose = registerStandaloneReviewerTools(ctx as never, configProvider as never);
     const search = definitions.get('wiki_search')!;
     const exec = { agent: { session: { header: { id: 'standalone-review-session', agentPreset: 'dt' } } } };
 
@@ -1074,6 +1181,8 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
     }
     await expect(search.execute({ q: 'same-review-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
     expect(searched).toEqual(['same-review-query', 'same-review-query', 'same-review-query']);
+    dispose();
+    expect(definitions.size).toBe(0);
   });
 
   it('裸 Context（无 tools 服务）fail closed', () => {
@@ -1083,41 +1192,22 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
   });
 });
 
-// OpenSpec checklist 角色协议守卫：规范源 persona-*.md 与 runtime kanban-*/agent.cordis.yml 必须同步携带
-// checklist 职责关键词；D 指令禁止出现无「禁止」前缀的一次性全勾选指令（防角色协议把闸当摆设）。
-describe('checklist persona protocol guards (persona 规范源 + runtime yml 同步)', () => {
-  const readPersona = (role: string) => readFileSync(join(REPO_ROOT, 'personas', `persona-${role}.md`), 'utf8');
-  const readRuntime = (role: string) => {
-    const rows = loadComposition(`kanban-${role}`);
-    return rows.map((r) => JSON.stringify(r)).join('\n');
-  };
-
-  it('P：规范源与 runtime 均含 checklist_contract 合同交付职责', () => {
-    expect(readPersona('p')).toContain('checklist_contract');
-    expect(readPersona('p')).toContain('dsh-task:');
-    expect(readRuntime('p')).toContain('checklist_contract');
-  });
-
-  it('D：验证后才勾选；不得出现无禁止前缀的一次性全勾选指令', () => {
-    const persona = readPersona('d');
-    expect(persona).toContain('验证通过后才');
-    expect(persona).not.toMatch(/(?<!禁止)完成前一次性全勾选/);
-    const runtime = readRuntime('d');
-    expect(runtime).toContain('NEVER batch-check');
-    expect(runtime).not.toMatch(/(?<!NEVER )batch-check all boxes/);
-  });
-
-  it('DT：任务/实现/测试一致性核对；只读不得代勾', () => {
-    expect(readPersona('dt')).toContain('任务/实现/测试一致性');
-    expect(readPersona('dt')).toContain('不得代勾');
-    expect(readRuntime('dt')).toContain('task/implementation/test');
-  });
-
-  it('W：报告不重复 checklist；tasks.md 保持唯一事实源', () => {
-    expect(readPersona('w')).toContain('tasks.md');
-    expect(readRuntime('w')).toContain('tasks.md');
-    expect(readRuntime('w')).not.toContain('report.tasks');
-    expect(readRuntime('w')).not.toContain('ref, text, done');
+describe('checklist runtime contract guards', () => {
+  it.each([
+    ['p', 'openspec', ['checklist_contract', '<!-- dsh-task:']],
+    ['d', 'execute', ['逐项验证后', '禁止完成前一次性全勾选', '<!-- dsh-task:']],
+    ['dt', 'review-impl', ['只读核对 tasks.md', '不代勾']],
+    ['w', 'kb', ['tasks.md 为唯一进度源', '不复制任务表、不代勾']],
+  ] as const)('%s receives checklist duties from the versioned runtime body', async (role, mode, expected) => {
+    const dir = mkdtempSync(join(tmpdir(), `checklist-runtime-${role}-`));
+    try {
+      const service = new KanbanService(new FileEventStore(dir));
+      const chain = await service.createChain({ title: role, ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
+      const task = await service.createTask({ chainId: chain.id, title: role, assignee: role, mode }, 'v');
+      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, task, await service.snapshot(), false);
+      expect(context).toContain('executionContractMode=legacy');
+      for (const value of expected) expect(context).toContain(value);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

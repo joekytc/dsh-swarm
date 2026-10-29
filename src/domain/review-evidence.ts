@@ -1,5 +1,23 @@
 // src/domain/review-evidence.ts
 import type { Handoff, ReviewEvidence } from './types.js';
+import { validateV2RoleDelivery } from './role-contract.js';
+import type { RoleDeliveryContext } from './role-contract.js';
+export {
+  validateContractReview,
+  validateContractReviewResult,
+  validatePlanReviewResult,
+} from './review-result-validation.js';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface ReviewEvidenceValidationOptions {
+  /** Trusted by the caller from Chain.executionContractVersion; never read from handoff metadata. */
+  executionContractVersion: 1 | 2;
+  context?: RoleDeliveryContext;
+  contextUnavailableReason?: string;
+}
 
 /**
  * 评审证据机械校验（交付质量链 PT/DT 共用）：
@@ -22,7 +40,22 @@ export function validateReviewEvidence(
   requireIssueRefs = false,
   dRunner?: string | null,
   requireTddUnavailableApproval = false,
+  options?: ReviewEvidenceValidationOptions,
 ): string[] {
+  if (options?.executionContractVersion === 2) {
+    if (!options.context) {
+      return [options.contextUnavailableReason ?? '[contract-v2] current review context unavailable'];
+    }
+    if (options.context.phase !== role) return ['[contract-v2] review context phase does not match role'];
+    if (!handoff) return ['[contract-v2] handoff missing'];
+    const metadata: unknown = handoff.metadata;
+    if (!isRecord(metadata)) return ['[contract-v2] handoff metadata must be an object'];
+    const rawEvidence = metadata['review_evidence'];
+    if (!isRecord(rawEvidence)) return ['[contract-v2] review_evidence missing'];
+    if (!Object.prototype.hasOwnProperty.call(rawEvidence, 'target')) return ['[contract-v2] review_evidence.target required'];
+    return validateV2RoleDelivery(role, metadata, options.context);
+  }
+
   const missing: string[] = [];
   if (!handoff) return ['handoff missing'];
   const ev = (handoff.metadata ?? {})['review_evidence'] as Partial<ReviewEvidence> | undefined;

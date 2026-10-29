@@ -1,10 +1,17 @@
+import { requestPlanningPolicyApproval, verifyPlanningPolicyApproval, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
+import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
+import { canonicalDigest, type ArtifactRef, type ContractArtifactStore, type PolicyBody } from '../domain/execution-contract.js';
 // src/tools/planning-tools.ts
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journal.js';
 import type { KanbanService } from '../domain/kanban-service.js';
+import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
-import { validatePlanningChecklist, formatChecklistBody, routePrdPlatform, slicePrdMarkdown, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { collectPlanningSourceRefs, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, routePrdPlatform, slicePrdMarkdown, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { validatePrefetchManifest, normalizePrefetchManifest, collectManifestPaths, type PrefetchEvidence, type PrefetchFinding, type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_SOURCE_DOCS_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
@@ -15,6 +22,7 @@ import { OCR_PACKAGE, OCR_PACKAGE_VERSION } from '../services/ocr-cli.js';
 import { PRESET_IDS } from '../roles/preset-installer.js';
 import { resolvePlanningRepoTarget, type PlanningRepoTarget } from '../domain/planning-repo-target.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
+import { cachePrefetchFinding, findReusablePrefetchFinding, normalizePrefetchFact, type PrefetchCacheState } from './prefetch-cache.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
 
@@ -23,6 +31,18 @@ import type { PrefixRoutes } from '../config.js';
 export interface PrefetchExecContext {
   agent?: Agent;
   signal?: AbortSignal;
+}
+
+/** Resolve persistence ownership from the executing top-level agent, after caller authorization. */
+export function planningSessionPrincipal(exec?: { agent?: { session?: unknown } }): string {
+  const session = exec?.agent?.session as { id?: unknown; header?: { id?: unknown; origin?: unknown; delegationDepth?: unknown } } | undefined;
+  const id = session?.header?.id ?? session?.id;
+  if (!session?.header || typeof id !== 'string' || !id.trim() || id === 'session_main'
+    || (typeof session.id === 'string' && session.header.id !== undefined && session.id !== session.header.id)
+    || session.header.origin === 'subagent' || (session.header.delegationDepth !== undefined && session.header.delegationDepth !== 0)) {
+    throw new Error('[runner-scan-pending-context] Authenticated top-level execution session is required');
+  }
+  return id;
 }
 
 /** 单次只读预取任务：一个任务 = 一个子代理。tasks[] 扇出时并发派发，合并为一份 manifest。
@@ -86,6 +106,16 @@ export interface PlanningToolDeps {
   memoryEnabled?: boolean;
   /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
   resolveWorkspaceDir?: () => string | null;
+  /** 当前 /plan 的进程内预取缓存；尚未捕获工作区时返回 null。 */
+  resolvePrefetchCache?: () => PrefetchCacheState | null;
+  /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
+  userQuestions?: UserQuestionsLike;
+  tddPlanPreflight?: (repoDir: string, targetBranch: string | null, plan: unknown) => Promise<{
+    ok: boolean; code?: string; reason?: string; recommendation?: Extract<TddPlanPreflightResult, { ok: false }>['recommendation']; scan?: Extract<TddPlanPreflightResult, { ok: false }>['scan']; evidence?: string[]; customScriptFacts?: CustomScriptFact[];
+    baseline?: { ref: string; sha: string } | null;
+  }>;
+  /** Explicitly injected persistence seam. Missing T03a-safe production assembly keeps v2 planning approval unavailable. */
+  contractArtifactStore?: ContractArtifactStore;
   /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
    *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
   flowMode?: () => 'swarm' | 'prefix' | null;
@@ -106,6 +136,7 @@ const isWikiError = (e: unknown): e is WikiError =>
 /** KB 写入重试：仅对 kb-unreachable 重试一次（短退避）；4xx/程序错误不重试。 */
 const KB_WRITE_ATTEMPTS = 2;
 const KB_RETRY_DELAY_MS = 300;
+const PREFETCH_GIT_METADATA_TIMEOUT_MS = 2_000;
 
 interface KbWriteFailure { ok: false; error: unknown; attempts: number }
 
@@ -132,6 +163,42 @@ function describeKbError(err: unknown): { message: string; status?: number } {
   };
 }
 
+/** Refresh only the read-only Git fields needed by a cache-only result. */
+function readCurrentGitBaseline(repositoryRoot: string): { branch: string; dirtyFiles: string[] } {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith('GIT_')) env[key] = value;
+  }
+  env.LC_ALL = 'C';
+  const runGit = (args: string[]) => execFileSync('git', args, {
+    cwd: repositoryRoot,
+    encoding: 'utf8',
+    timeout: PREFETCH_GIT_METADATA_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env,
+  });
+  try {
+    const branch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']).trim();
+    const status = runGit(['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    const records = status.split('\0');
+    const dirtyFiles: string[] = [];
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i] ?? '';
+      if (record.length < 4) continue;
+      const path = record.slice(3);
+      if (path) dirtyFiles.push(path);
+      // -z emits the original path as a separate following record for renames/copies.
+      if (/[RC]/.test(record.slice(0, 2))) i += 1;
+    }
+    if (!branch) throw new Error('Git returned an empty branch name');
+    return { branch, dirtyFiles: [...new Set(dirtyFiles)].sort() };
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: Buffer | string; killed?: boolean; signal?: string };
+    const detail = String(failure.stderr ?? '').trim() || failure.message || String(error);
+    throw new Error(`planning_prefetch: unable to refresh Git metadata for ${repositoryRoot}: ${detail.slice(0, 500)}`);
+  }
+}
+
 /** planning_prefetch 返回体体积预算：超出即分级降级（compact → anchors），避免宿主截断丢失证据。 */
 const PREFETCH_RESULT_CHAR_BUDGET = 30_000;
 /** compact 级单个 excerpt 上限（超出追加省略号）。 */
@@ -140,8 +207,10 @@ const PREFETCH_EXCERPT_MAX = 300;
 const PREFETCH_EXCERPT_CAPS = [PREFETCH_EXCERPT_MAX, 200, 120] as const;
 /** compact 级每个 finding 保留的原文摘录条数：留一条可复核的关键证据，其余退为 path:lines 锚点。 */
 const PREFETCH_EXCERPTS_PER_FINDING = 1;
-const PREFETCH_NOTICE_COMPACT = 'Evidence excerpts were reduced to one per finding; remaining evidence keeps path:lines only. Full verbatim excerpts are on the KB page at pagePath. Use the returned pagePath exactly with wiki_read; do not reconstruct its slug. Read it before relying on a conclusion the anchors cannot verify.';
-const PREFETCH_NOTICE_ANCHORS = 'All evidence excerpts were omitted for size; only path:lines anchors are returned. Full verbatim excerpts are on the KB page at pagePath. Use the returned pagePath exactly with wiki_read; do not reconstruct its slug. Read it before relying on a conclusion the anchors cannot verify.';
+const PREFETCH_NOTICE_COMPACT = 'Evidence excerpts were reduced to one per finding; remaining evidence keeps path:lines only. Full verbatim excerpts are on the KB page at pagePath. First check whether the returned findings support every required conclusion. Only if a required conclusion remains unsupported, read the exact pagePath through scoped planning_memory_recall with offset 0 and limit up to 8000 Unicode code points, then continue from each returned nextOffset only as needed. Do not reconstruct the path.';
+const PREFETCH_NOTICE_ANCHORS = 'All evidence excerpts were omitted for size; only path:lines anchors are returned. Full verbatim excerpts are on the KB page at pagePath. First check whether the returned findings support every required conclusion. Only if a required conclusion remains unsupported, read the exact pagePath through scoped planning_memory_recall with offset 0 and limit up to 8000 Unicode code points, then continue from each returned nextOffset only as needed. Do not reconstruct the path.';
+const PREFETCH_NOTICE_PAGE_WRITE_FAILED = 'Evidence excerpts were reduced for size and the KB write failed, so full verbatim evidence is unavailable this run. Re-run planning_prefetch with narrower scopes when the exact source text is required.';
+const PREFETCH_NOTICE_BOUNDED = 'Some compact findings, file entries, or baseline details were omitted to keep this response within the size budget. The complete canonical result is on the KB page at pagePath. First check whether the returned findings support every required conclusion. Only if a required conclusion remains unsupported, read the exact pagePath through scoped planning_memory_recall with offset 0 and limit up to 8000 Unicode code points, then continue from each returned nextOffset only as needed. Do not reconstruct the path.';
 
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
 export function buildPlanningTools(deps: PlanningToolDeps) {
@@ -211,7 +280,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     defineTool({
       name: 'planning_checklist_save',
-      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Returns ref/path + authoritative repo path. When the KB write fails after one retry, the temp result carries kbWriteFailed:true + kbError{message,status} + attempts — relay that instead of claiming KB success. restoreRef (optional) = existing KB page path to overwrite in place (recovery path when in-memory context was lost); omit for first-time save (creates a new timestamped page). On schema/domain errors, correct every reported field path before calling again; never retry an unchanged payload. If correction still fails, summarize remaining errors and regenerate or ask the user for help.',
+      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Optional policyCandidate is an untrusted P/user proposal, not approval: it must match the checklist repository, confirmed target branch, user stories, TDD dependencies and cited source files; the top-level human session must explicitly approve the exact candidate through userQuestions and the injected ContractArtifactStore must persist/read back the receipt before any checklist write. Never provide executionContract directly. If store/UI is unavailable, or confirmation is cancelled, timed out, malformed or changed, nothing is saved. restoreRef (optional) = existing KB page path to overwrite in place; a stored matching approval is verified and reused without asking again. A verified v2 contract remains blocked from /openspec admission until T16. On schema/domain errors, correct every reported field path; never retry unchanged payload.',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
@@ -227,9 +296,19 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               description: 'Optional hard MCP dependencies for this task; omission and [] both mean none. Only a missing listed server blocks saving; optional MCPs are omitted.',
               items: { type: 'string', enum: [...MCP_SERVERS] },
             },
+            runnerScanRef: {
+              type: 'object', additionalProperties: false,
+              description: 'Optional ArtifactRef returned after a blocked RunnerScan. Copy it unchanged into the next candidate checklist; saved checklists retain it for exact restore verification.',
+              properties: {
+                path: { type: 'string', required: true },
+                sha256: { type: 'string', required: true },
+                mediaType: { type: 'string', required: true, enum: ['application/json'] },
+                complete: { type: 'boolean', required: true, enum: [true] },
+              },
+            },
             tddPlan: {
               type: 'object', required: true, additionalProperties: false,
-              description: 'Required for every new save: TddPlan v1 disposition. mode=tdd needs existingRunner or plan (existingRunner wins when both exist), or docsOnly=true without either. mode=unavailable forbids runners/plan/docsOnly=true and requires concrete reason+evidence. Omit inactive branches, never null. No runner or multiple languages alone does not justify unavailable.',
+              description: 'Required for every new save: TddPlan v1 disposition. mode=tdd needs existingRunner or plan (existingRunner wins when both exist), or docsOnly=true without either. mode=unavailable forbids runners/plan/docsOnly=true and requires concrete reason+evidence. Omit inactive branches, never null. No runner or multiple languages alone does not justify unavailable. Save performs a read-only target-repository preflight; conflicts return before KB write and require a light human confirmation.',
               properties: {
                 version: { type: 'number', required: true, enum: [1], description: 'TddPlan contract version: exactly 1.' },
                 mode: { type: 'string', required: true, enum: ['tdd', 'unavailable'], description: 'Use tdd for existing runner, bootstrap plan, or docsOnly; unavailable only when evidence proves no safe runnable path.' },
@@ -432,10 +511,24 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             targetBranch: { type: 'string', description: 'Optional; target branch = source of truth for the diff gate base and the merge target (upstream owns downstream). Whitelist [A-Za-z0-9._/-], no leading dash; empty/absent = not declared (gates fall back to the D-card body TARGET_BRANCH text).' },
           },
         },
+        policyCandidate: {
+          type: 'object', additionalProperties: true,
+          description: 'Optional untrusted PolicyBody candidate from P/user. Strict shape and repo/checklist consistency are validated in the domain. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
+        },
+        runnerScanRef: {
+          type: 'object', additionalProperties: false,
+          description: 'Optional exact RunnerScan ArtifactRef returned by an earlier blocked save. Required to continue that observed scan; do not reconstruct or edit it.',
+          properties: {
+            path: { type: 'string', required: true },
+            sha256: { type: 'string', required: true },
+            mediaType: { type: 'string', required: true, enum: ['application/json'] },
+            complete: { type: 'boolean', required: true, enum: [true] },
+          },
+        },
         restoreRef: { type: 'string', description: 'Optional KB page path to overwrite in place (recovery path); omit for new save' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { checklist: unknown; restoreRef?: string }, exec?: PrefetchExecContext) {
+      async execute(args: { checklist: unknown; policyCandidate?: unknown; runnerScanRef?: unknown; restoreRef?: string }, exec?: PrefetchExecContext) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_checklist_save');
         const errors = validatePlanningChecklist(args.checklist, { verifiedPaths: prefetchedPaths.get(session), newSave: true });
@@ -460,6 +553,131 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           hardMcpDependencies: submitted.hardMcpDependencies ?? [],
           manifest: { ...submitted.manifest, repo: { ...submitted.manifest.repo, localPath: target.targetDir } },
         };
+        // The page machine payload serializes an absent branch as null.
+        if (checklist.targetBranch == null) delete checklist.targetBranch;
+        if (args.runnerScanRef !== undefined && checklist.runnerScanRef !== undefined
+          && JSON.stringify(args.runnerScanRef) !== JSON.stringify(checklist.runnerScanRef)) {
+          throw new Error('[runner-scan-ref-conflict] Top-level and saved-checklist RunnerScan refs differ; preserve the exact prior reference. Nothing was saved.');
+        }
+        let runnerScanRef = (args.runnerScanRef ?? checklist.runnerScanRef) as ArtifactRef | undefined;
+        let pendingScan: PendingRunnerScan | null = null;
+        let planningScope: PlanningScope | undefined;
+        let principal: string | undefined;
+        let runnerScanArtifact: { ref: ArtifactRef; record: RunnerScanArtifactRecord } | undefined;
+        if ((args.policyCandidate !== undefined || checklist.executionContract !== undefined || runnerScanRef) && !deps.contractArtifactStore) {
+          throw new Error('[service-unavailable] ContractArtifactStore is not injected; the policy candidate was not approved or saved.');
+        }
+        if ((args.policyCandidate !== undefined || runnerScanRef || checklist.executionContract) && !deps.tddPlanPreflight) {
+          throw new Error('[service-unavailable] TDD repository preflight is not injected; the policy candidate was not approved or saved.');
+        }
+        let tddPreflight: unknown;
+        let preflightResult: Awaited<ReturnType<NonNullable<PlanningToolDeps['tddPlanPreflight']>>> | undefined;
+        if (checklist.tddPlan?.mode === 'unavailable' && !deps.tddPlanPreflight) {
+          throw new Error('[service-unavailable] TDD repository preflight is unavailable; restore the service and retry. This checklist was not saved.');
+        }
+        if (deps.tddPlanPreflight) {
+          const preflight = await deps.tddPlanPreflight(target.targetDir, checklist.targetBranch ?? null, checklist.tddPlan);
+          preflightResult = preflight;
+          tddPreflight = preflight;
+          const baseline = preflight.baseline ?? null;
+          const scanContext = {
+            repoDir: target.targetDir,
+            targetBranch: checklist.targetBranch?.trim() || null,
+            baselineSha: baseline?.sha ?? null,
+          };
+          if (preflight.scan || runnerScanRef || args.policyCandidate !== undefined || checklist.executionContract) {
+            principal = planningSessionPrincipal(exec);
+            planningScope = { sessionId: principal, repoDir: realpathSync(target.targetDir), targetBranch: scanContext.targetBranch, baselineSha: scanContext.baselineSha };
+            pendingScan = await deps.service.readPendingRunnerScan(planningScope, principal);
+            if (pendingScan) {
+              if (runnerScanRef && canonicalDigest(runnerScanRef) !== canonicalDigest(pendingScan.ref)) {
+                throw new Error('[runner-scan-pending-ref-conflict] Caller reference differs from the server-owned pending observation');
+              }
+              runnerScanRef = pendingScan.ref;
+              const retained = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, scanContext);
+              if (!retained.ok) throw new Error(`[runner-scan-${retained.reason}] Pending scan artifact could not be verified`);
+              runnerScanArtifact = { ref: retained.ref, record: retained.record };
+              if (pendingScan.approval && !checklist.executionContract) {
+                let saved: unknown;
+                try { saved = await deps.contractArtifactStore!.readJson(pendingScan.approval.checklistArtifact); }
+                catch { throw new Error('[runner-scan-pending-unavailable] Approved checklist artifact is unavailable'); }
+                if (canonicalDigest(saved) !== pendingScan.approval.checklistArtifact.sha256 || !saved || typeof saved !== 'object'
+                  || !('executionContract' in saved)) throw new Error('[runner-scan-pending-corrupt] Approved checklist artifact is invalid');
+                const contract = (saved as PlanningChecklist).executionContract;
+                if (!contract || contract.approvalRef !== pendingScan.approval.approvalRef
+                  || contract.policy.ref.digest !== pendingScan.approval.policyDigest) throw new Error('[runner-scan-pending-corrupt] Stored policy binding is invalid');
+                checklist.executionContract = contract;
+              }
+              if (pendingScan.approval && args.policyCandidate !== undefined
+                && canonicalDigest(args.policyCandidate) !== pendingScan.approval.policyDigest) {
+                throw new Error('[runner-scan-pending-ref-conflict] An approved pending observation cannot authorize a different policy candidate');
+              }
+              if (pendingScan.approval && checklist.executionContract
+                && (checklist.executionContract.approvalRef !== pendingScan.approval.approvalRef
+                  || checklist.executionContract.policy.ref.digest !== pendingScan.approval.policyDigest)) {
+                throw new Error('[runner-scan-pending-ref-conflict] Checklist policy differs from the server-owned approval binding');
+              }
+            }
+          }
+          if (preflight.scan) {
+            const record = createRunnerScanArtifactRecord({
+              repoDir: target.targetDir,
+              targetBranch: checklist.targetBranch?.trim() || null,
+              baseline,
+              scan: preflight.scan,
+              evidence: preflight.evidence ?? [],
+              customScriptFacts: preflight.customScriptFacts ?? [],
+              recommendation: preflight.recommendation,
+            });
+            if (!record) throw new Error(`[${preflight.code ?? 'tdd-scan'}] [runner-scan-record-invalid] Current scan facts cannot be normalized to a source-bound record. Scan: ${JSON.stringify(preflight.scan)}. This checklist was not saved.`);
+            if (runnerScanRef) {
+              const prior = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, scanContext);
+              if (!prior.ok) throw new Error(`[runner-scan-${prior.reason}] Prior RunnerScan cannot be verified for this repository, branch, and baseline; this checklist was not saved.`);
+              if (canonicalDigest(prior.record) !== canonicalDigest(record)) {
+                throw new Error(`[${preflight.code ?? 'tdd-scan'}] [runner-scan-observation-changed] Current observations differ from the retained artifact. Preserve prior runnerScanRef=${JSON.stringify(prior.ref)} and review the new scan before retrying; this checklist was not saved.`);
+              }
+              runnerScanArtifact = { ref: prior.ref, record: prior.record };
+              runnerScanRef = prior.ref;
+            } else {
+              const stored = await persistRunnerScanArtifact(deps.contractArtifactStore, record);
+              if (!stored.ok) {
+                const facts = preflight.code === 'tdd-runner-undetermined'
+                  ? 'A complete scan found no recognized runner, but absence is not proof that no safe test path exists.'
+                  : preflight.code === 'tdd-scan-incomplete'
+                    ? `Scan: ${JSON.stringify(preflight.scan)}. ${preflight.reason ?? ''}`
+                    : preflight.reason ?? 'TDD repository facts require review.';
+                throw new Error(`[${preflight.code ?? 'tdd-scan'}] ${facts} [runner-scan-${stored.reason}] Scan facts could not be read-back verified in the injected ContractArtifactStore; this checklist was not saved.`);
+              }
+              runnerScanRef = stored.ref;
+              runnerScanArtifact = { ref: stored.ref, record: stored.record };
+            }
+            pendingScan = await deps.service.recordPendingRunnerScan(planningScope!, runnerScanRef!, principal!);
+          } else if (runnerScanRef) {
+            const stored = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, scanContext);
+            if (!stored.ok) throw new Error(`[runner-scan-${stored.reason}] Saved RunnerScan cannot be verified for this repository, branch, and baseline; this checklist was not saved.`);
+            runnerScanRef = stored.ref;
+            runnerScanArtifact = { ref: stored.ref, record: stored.record };
+          }
+          if (checklist.tddPlan?.mode === 'unavailable' && preflight.ok) throw new Error('[tdd-plan-preflight] unavailable conflicts with a verifiable TDD plan. This checklist was not saved.');
+          if (!preflight.ok && checklist.tddPlan?.mode === 'unavailable'
+            && preflight.code === 'tdd-runner-undetermined' && preflight.scan?.complete === true) {
+            throw new Error(`[tdd-runner-undetermined] A complete scan found no recognized runner, but absence is not proof that no safe test path exists. Keep this unresolved, prepare a runnable P/user policy candidate, and resubmit. Evidence: ${JSON.stringify(preflight.evidence ?? [])}.${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} This checklist was not saved.`);
+          }
+          if (!preflight.ok) {
+            if (preflight.code === 'tdd-scan-incomplete') throw new Error(`[tdd-scan-incomplete] ${preflight.reason}. Scan: ${JSON.stringify(preflight.scan)}.${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} Resolve read/enumeration failures and retry a complete scan; this result cannot be confirmed. This checklist was not saved.`);
+            const candidate = preflight.recommendation === undefined ? '' : ` Candidate: ${JSON.stringify(preflight.recommendation)}.`;
+            throw new Error(`[${preflight.code ?? 'tdd-plan-preflight'}] ${preflight.reason ?? 'TDD plan preflight failed'}.${candidate}${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} Show the repository evidence and the smallest safe correction to the user; ask for light confirmation before resubmitting. This checklist was not saved.`);
+          }
+        }
+        if (runnerScanRef && !runnerScanArtifact) {
+          const stored = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, {
+            repoDir: target.targetDir, targetBranch: checklist.targetBranch?.trim() || null,
+          });
+          if (!stored.ok) throw new Error(`[runner-scan-${stored.reason}] Saved RunnerScan cannot be verified for this repository and branch; this checklist was not saved.`);
+          runnerScanRef = stored.ref;
+          runnerScanArtifact = { ref: stored.ref, record: stored.record };
+        }
+        if (runnerScanRef) checklist.runnerScanRef = runnerScanRef;
         // 澄清阶段探测：hard 依赖缺失拒绝开干，optional 缺失降级留痕；动作只展示、不进清单
         const probed = await probeCapabilities(
           target.targetDir,
@@ -469,20 +687,168 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         );
         if (probed.gate.blocked) throw new Error(blockedCapabilityError(probed.gate, probed.requiredPresets, probed.hardMcpDependencies));
         const capability = probed.gate;
-        const frozen: PlanningChecklist = { ...checklist, capabilities: capability.snapshot };
+        const sourceRefs = collectPlanningSourceRefs(checklist);
+        if (runnerScanArtifact) for (const source of runnerScanArtifact.record.sourceRefs) sourceRefs.push(source);
+        const uniqueSourceRefs = [...new Set(sourceRefs)].sort();
+        let executionContract = checklist.executionContract;
+        let reusedPolicyDigest: string | undefined;
+        if (executionContract) {
+          const consistencyErrors = validatePolicyCandidateForChecklist(executionContract.policy.body, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
+          if (consistencyErrors.length > 0) throw new Error('[policy-approval-invalid] ' + consistencyErrors.join('; ') + '. This checklist was not saved.');
+          const verification = await verifyPlanningPolicyApproval(deps.contractArtifactStore, executionContract, {
+            sessionId: principal ?? planningSessionPrincipal(exec), repoDir: target.targetDir,
+          }, new Set(uniqueSourceRefs), runnerScanArtifact ? {
+            ref: runnerScanArtifact.ref,
+            context: {
+              repoDir: target.targetDir,
+              targetBranch: checklist.targetBranch?.trim() || null,
+              baselineSha: preflightResult?.baseline?.sha ?? executionContract.policy.body.repo.baselineSha,
+            },
+          } : undefined);
+          if (!verification.ok) throw new Error(`[policy-${verification.reason}] The stored policy receipt is unavailable or does not match this session/checklist. This checklist was not saved.`);
+          reusedPolicyDigest = verification.policy.ref.digest;
+          executionContract = { version: 2, policy: verification.policy, approvalRef: executionContract.approvalRef };
+        }
+        if (args.policyCandidate !== undefined) {
+          const candidateErrors = validatePolicyCandidateForChecklist(args.policyCandidate, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
+          if (candidateErrors.length > 0) throw new Error('[policy-candidate-invalid] ' + candidateErrors.join('; ') + '. Show the listed source conflict and correct the candidate; this checklist was not saved.');
+          const validatedCandidate = args.policyCandidate as PolicyBody;
+          if (reusedPolicyDigest !== canonicalDigest(validatedCandidate)) {
+            const approved = await requestPlanningPolicyApproval({
+              userQuestions: deps.userQuestions,
+              artifactStore: deps.contractArtifactStore,
+              policyCandidate: validatedCandidate,
+              context: { sessionId: principal ?? planningSessionPrincipal(exec), repoDir: target.targetDir },
+              sourceRefs: uniqueSourceRefs,
+              ...(runnerScanArtifact ? { runnerScanRef: runnerScanArtifact.ref } : {}),
+              impact: {
+                tddPlan: checklist.tddPlan ?? null,
+                tddPreflight: preflightResult ?? null,
+                runnerScanArtifact: runnerScanArtifact ?? null,
+                capabilities: capability.snapshot,
+                capabilityActions: capability.actions,
+                targetBranch: checklist.targetBranch ?? null,
+              },
+              execution: exec,
+            });
+            if (!approved.ok) throw new Error(`[${approved.reason}] Planning policy approval failed; no checklist was saved.`);
+            const recheck = await deps.tddPlanPreflight!(target.targetDir, checklist.targetBranch ?? null, checklist.tddPlan);
+            if (JSON.stringify(recheck) !== JSON.stringify(preflightResult)) {
+              throw new Error('[policy-candidate-stale] TDD/repository facts changed while the approval UI was open. Re-run preflight, update the candidate and ask again; nothing was saved.');
+            }
+            const recheckErrors = validatePolicyCandidateForChecklist(args.policyCandidate, checklist, target.targetDir, recheck.baseline?.sha ?? null);
+            if (recheckErrors.length > 0) throw new Error('[policy-candidate-stale] ' + recheckErrors.join('; ') + '. Nothing was saved.');
+            executionContract = { version: 2, policy: approved.policy, approvalRef: approved.approvalRef };
+          }
+        }
+        let frozen: PlanningChecklist = {
+          ...checklist, requirementName: checklist.requirementName ?? null, risks: checklist.risks ?? [],
+          placeholders: checklist.placeholders ?? [], greenfield: checklist.greenfield ?? false,
+          capabilities: capability.snapshot,
+          ...(runnerScanRef ? { runnerScanRef } : {}),
+          ...(executionContract ? { executionContract } : {}),
+        };
+        if (pendingScan && !pendingScan.approval && planningScope && principal && frozen.executionContract) {
+          const checklistArtifact = await deps.contractArtifactStore!.putJson(frozen);
+          const readback = await deps.contractArtifactStore!.readJson(checklistArtifact);
+          if (canonicalDigest(readback) !== checklistArtifact.sha256 || canonicalDigest(readback) !== canonicalDigest(frozen)) throw new Error('[runner-scan-pending-corrupt] Approved checklist readback mismatch');
+          pendingScan = await deps.service.approvePendingRunnerScan(planningScope, pendingScan.ref, {
+            approvalRef: frozen.executionContract.approvalRef, policyDigest: frozen.executionContract.policy.ref.digest, checklistArtifact,
+          }, principal);
+        }
+        if (pendingScan?.approval) {
+          const approved = await deps.contractArtifactStore!.readJson(pendingScan.approval.checklistArtifact);
+          if (canonicalDigest(approved) !== pendingScan.approval.checklistArtifact.sha256) throw new Error('[runner-scan-pending-corrupt] Approved checklist snapshot is invalid');
+          if (canonicalDigest(frozen) !== pendingScan.approval.checklistArtifact.sha256) throw new Error('[runner-scan-pending-ref-conflict] Checklist content differs from the immutable approved snapshot');
+          // Use the same canonical snapshot for the first write and all retries.
+          frozen = approved as PlanningChecklist;
+        }
+        const recordSaved = async (ref: string) => {
+          if (pendingScan && planningScope && principal && frozen.executionContract) {
+            pendingScan = await deps.service.consumePendingRunnerScan(planningScope, pendingScan.ref, frozen.executionContract.approvalRef, ref, principal, pendingScan.approval!.checklistArtifact);
+          }
+        };
         const capabilityResult = { snapshot: capability.snapshot, actions: capability.actions };
+        const runnerScanResult = runnerScanArtifact ? { runnerScanArtifact } : {};
         const capabilityNotice = (capability.actions.length > 0 || capabilityGaps(capability.snapshot).length > 0)
           ? '能力快照已冻结进清单。安装/降级动作只用于本次澄清：向用户逐项展示并取得显式同意（安装需 confirm），确认后才进入开干；/openspec 之后不再探测、不安装、不提问。'
           : undefined;
         const body = formatChecklistBody(frozen);
+        if (pendingScan?.approval && planningScope && principal) {
+          const slug = buildChecklistSlug(frozen.requirementName ?? frozen.spec.problem);
+          const destination = pendingScan.writeIntent?.targetRef ?? pendingScan.savedRef ?? args.restoreRef ?? (local
+            ? `${checklistPrefix}${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`
+            : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`);
+          const temporary = destination.startsWith(`${deps.tempDir()}/`)
+            && !destination.slice(deps.tempDir().length + 1).includes('/') && !destination.includes('\\');
+          if ((!temporary && !destination.startsWith(checklistPrefix)) || destination.split('/').some(part => part === '.' || part === '..')) {
+            throw new Error('[runner-scan-pending-ref-conflict] Checklist destination is outside the configured save scope');
+          }
+          if (args.restoreRef && pendingScan.writeIntent && args.restoreRef !== pendingScan.writeIntent.targetRef) {
+            throw new Error('[runner-scan-pending-ref-conflict] Restore target differs from the immutable write intent');
+          }
+          const contentDigest = canonicalDigest(body);
+          pendingScan = await deps.service.intendPendingRunnerScanWrite(planningScope, pendingScan.ref, {
+            targetRef: destination, contentDigest, checklistArtifact: pendingScan.approval.checklistArtifact,
+          }, principal);
+          // A persisted intent always selects one target. Read it before any retry;
+          // only typed local ENOENT or remote HTTP 404 proves absence.
+          // Other failures retain uncertainty.
+          const readDestination = async (): Promise<string> => {
+            if (temporary) return (await import('node:fs')).readFileSync(destination, 'utf8');
+            const page = await deps.wiki.read(destination);
+            if (!page || page.path !== destination || typeof page.rawMd !== 'string') throw new Error('Invalid checklist readback response');
+            return page.rawMd;
+          };
+          let existing: string | undefined;
+          try { existing = await readDestination(); }
+          catch (error) {
+            const absent = temporary ? (error as NodeJS.ErrnoException).code === 'ENOENT'
+              : local ? error instanceof LocalKbPageNotFoundError && error.pagePath === destination
+                : error instanceof Error && 'status' in error && error.status === 404 && 'code' in error && (error.code === 'kb-unreachable' || error.code === 'kb-rejected');
+            if (!absent) throw new Error('[runner-scan-write-uncertain] Cannot verify the fixed checklist destination; retained for reconciliation', { cause: error });
+          }
+          if (existing !== undefined && canonicalDigest(existing) !== contentDigest) throw new Error('[runner-scan-write-conflict] Fixed checklist destination contains different content');
+          if (existing === undefined) {
+            if (temporary) {
+              const { writeFileSync, mkdirSync } = await import('node:fs');
+              mkdirSync(deps.tempDir(), { recursive: true });
+              writeFileSync(destination, body, { encoding: 'utf8', flag: 'wx' });
+            } else await deps.wiki.write(destination, body);
+            let readback: string;
+            try {
+              readback = await readDestination();
+            } catch (error) {
+              throw new Error('[runner-scan-write-uncertain] Checklist write could not be read-back verified; reconcile the fixed target before retrying', { cause: error });
+            }
+            if (canonicalDigest(readback) !== contentDigest) throw new Error('[runner-scan-write-conflict] Checklist readback differs from the immutable write intent');
+          }
+          await recordSaved(destination);
+          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
+          deps.onChecklistSaved?.({ ref: destination, source: temporary ? 'temp' : 'kb', checklist: frozen });
+          return { ok: true, ref: destination, source: temporary ? 'temp' : 'kb', repoPath: frozen.manifest.repo.localPath,
+            capabilities: capabilityResult, ...runnerScanResult, executionContract: frozen.executionContract,
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+        }
         let kbFailure: KbWriteFailure | undefined;
         // 恢复路径（内存丢失后重建）：传 restoreRef 则覆盖原页，不产生重复页
-        if (args.restoreRef && args.restoreRef.startsWith(checklistPrefix)) {
-          const restored = await writeKbWithRetry(() => deps.wiki.write(args.restoreRef!, body));
+        const restoreRef = pendingScan?.savedRef ?? args.restoreRef;
+        if (pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)) {
+          const { writeFileSync } = await import('node:fs');
+          writeFileSync(pendingScan.savedRef, body, 'utf8');
+          await recordSaved(pendingScan.savedRef);
+          deps.onChecklistSaved?.({ ref: pendingScan.savedRef, source: 'temp', checklist: frozen });
+          return { ok: true, ref: pendingScan.savedRef, source: 'temp', repoPath: frozen.manifest.repo.localPath,
+            capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...swarmNext() } as unknown as JsonValue;
+        }
+        if (restoreRef && restoreRef.startsWith(checklistPrefix)) {
+          const restored = await writeKbWithRetry(() => deps.wiki.write(restoreRef, body));
           if (restored.ok) {
+            await recordSaved(restoreRef);
             hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-            deps.onChecklistSaved?.({ ref: args.restoreRef, source: 'kb', checklist: frozen });
-            return { ok: true, ref: args.restoreRef, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+            deps.onChecklistSaved?.({ ref: restoreRef, source: 'kb', checklist: frozen });
+            return { ok: true, ref: restoreRef, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
           }
           if (!isWikiError(restored.error)) throw restored.error;
           // KB 不可达 → 落临时目录兜底（不覆盖原页），回调仍回填内存
@@ -494,17 +860,20 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${Date.now().toString(36)}.md`;
         const written = await writeKbWithRetry(() => deps.wiki.write(pagePath, body));
         if (written.ok) {
+          await recordSaved(pagePath);
           hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
           deps.onChecklistSaved?.({ ref: pagePath, source: 'kb', checklist: frozen });
-          return { ok: true, ref: pagePath, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+          return { ok: true, ref: pagePath, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
         }
         if (!isWikiError(written.error)) throw written.error;
         kbFailure = written;
         // KB 不可达 → 临时目录兜底；kbWriteFailed 必须显式回传，禁止静默降级
-        const localPath = `${deps.tempDir()}/${session}-${Date.now().toString(36)}.md`;
+        const localPath = pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)
+          ? pendingScan.savedRef : `${deps.tempDir()}/${session}-${Date.now().toString(36)}.md`;
         const { writeFileSync, mkdirSync } = await import('node:fs');
         mkdirSync(deps.tempDir(), { recursive: true });
         writeFileSync(localPath, body, 'utf8');
+        await recordSaved(localPath);
         hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
         deps.onChecklistSaved?.({ ref: localPath, source: 'temp', checklist: frozen });
         return {
@@ -513,6 +882,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           source: 'temp',
           repoPath: frozen.manifest.repo.localPath,
           capabilities: capabilityResult,
+          ...runnerScanResult,
+          ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
+          ...(tddPreflight === undefined ? {} : { tddPreflight }),
           ...(capabilityNotice ? { capabilityNotice } : {}),
           kbWriteFailed: true,
           kbError: describeKbError(kbFailure.error),
@@ -565,22 +937,22 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
     }),
     defineTool({
       name: 'planning_prefetch',
-      description: 'Dispatch one or more READ-ONLY sub-agents in parallel to gather repo/doc/KB facts for requirement clarification. Default: exactly one code task. Add one doc task only when repo docs/openspec/KB verification is genuinely needed. Use at most two code tasks, and only when their scopes do not overlap; caps are code<=2, doc<=2, total<=4. Split by independent fact area, never by question; the same file belongs to exactly one task, and a second task references the first task\'s findings instead of re-reading. Pass tasks[] to fan out (one task per fact area); omit tasks for a single prefetch. Returns a merged structured PrefetchManifest: repo baseline (localPath/branch/dirtyFiles) + files[] baseline + findings[] with verbatim source evidence (path:lines + excerpt). Never modifies the repo.',
+      description: 'Dispatch READ-ONLY sub-agents in parallel to gather repository code or document facts for requirement clarification. Default: exactly one code task; add a doc task only when repository docs/openspec verification is needed. Fan-out caps: code<=2, doc<=2, total<=4. Parallel tasks must have independent, non-overlapping scopes and must not depend on sibling findings from the same dispatch. Reuse findings already returned in this /plan when making later calls. doc tasks inspect repository documents only; KB evidence stays with the parent and, when needed, is read through scoped planning_memory_recall. Pass tasks[] to fan out; omit tasks for a single prefetch. Returns a merged structured PrefetchManifest with repo baseline, file baseline, and findings with verbatim source evidence. Never modifies the repo.',
       parameters: {
         scope: { type: 'string', description: 'Single-scope prefetch: what to prefetch (e.g. target feature area, existing tab implementation, enums). Required when tasks[] is omitted' },
         facts: { type: 'array', items: { type: 'string' }, description: 'Single-scope fact points to verify against source. Each item must come back as one findings[] entry with verbatim evidence.' },
         repoPath: { type: 'string', description: 'Optional repository path; when present it must resolve to the captured planning target. Omission uses that target.' },
-        category: { type: 'string', enum: ['code', 'doc'], description: 'Single-scope task category: code (source/components/hooks/build config/icon assets) or doc (repo docs, openspec, README/AGENTS, acceptance notes, wiki_search/wiki_read). Default code.' },
+        category: { type: 'string', enum: ['code', 'doc'], description: 'Single-scope task category: code (source/components/hooks/build config/icon assets) or doc (repository docs, openspec, README/AGENTS, acceptance notes). Doc children inspect repository documents only; KB evidence stays with the parent. Default code.' },
         tasks: {
           type: 'array',
-          description: 'Fan-out form: dispatch one read-only sub-agent per task, all in parallel. Split by independent fact area (e.g. backend enum, frontend component, existing hook). Every task must target the same repo as the merged manifest has a single repo baseline.',
+          description: 'Fan-out form: dispatch one read-only sub-agent per task, all in parallel. Use independent, non-overlapping fact areas; tasks must not depend on sibling results from the same dispatch. Keep within code<=2, doc<=2, total<=4. Every task must target the same repo as the merged manifest has a single repo baseline.',
           items: {
             type: 'object', additionalProperties: true,
             properties: {
               scope: { type: 'string', required: true, description: 'What this sub-agent must inspect' },
               facts: { type: 'array', items: { type: 'string' }, description: 'Fact points for this task; one findings[] entry each' },
               repoPath: { type: 'string', description: 'Optional path for this task; it must resolve to the captured planning target.' },
-              category: { type: 'string', enum: ['code', 'doc'], description: 'code = source/components/hooks/build config/icon assets; doc = repo docs, openspec, README/AGENTS, acceptance notes, and knowledge-base reading (wiki_search/wiki_read). Default code.' },
+              category: { type: 'string', enum: ['code', 'doc'], description: 'code = source/components/hooks/build config/icon assets; doc = repository docs, openspec, README/AGENTS, acceptance notes only. Doc children do not read the knowledge base; KB evidence stays with the parent. Default code.' },
             },
           },
         },
@@ -638,12 +1010,13 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           const target = resolvePlanningRepoTarget(workspaceDir, topLevelPath);
           if (target.kind === 'rejected') return prefetchTargetFailure(target, deps.prefixRoutes.plan);
         }
-        const targetDirs: string[] = [];
+        const resolvedTargets: Array<Extract<PlanningRepoTarget, { kind: 'resolved' }>> = [];
         for (const task of taskList) {
           const target = resolvePlanningRepoTarget(workspaceDir, task.repoPathSupplied ? task.repoPath : undefined);
           if (target.kind === 'rejected') return prefetchTargetFailure(target, deps.prefixRoutes.plan);
-          targetDirs.push(target.targetDir);
+          resolvedTargets.push(target);
         }
+        const targetDirs = resolvedTargets.map((target) => target.targetDir);
         const uniqueTargets = [...new Set(targetDirs)];
         if (uniqueTargets.length > 1) {
           return prefetchTargetFailure({
@@ -652,20 +1025,63 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             expectedPath: uniqueTargets[0], actualPath: uniqueTargets[1],
           }, deps.prefixRoutes.plan);
         }
+        const canonicalTarget = resolvedTargets[0]!;
         const resolvedTasks = taskList.map((task, index) => ({ ...task, repoPath: targetDirs[index]! }));
-        if (!deps.spawnPrefetch) {
+        const prefetchCache = deps.resolvePrefetchCache?.() ?? null;
+        // Bind and clear even when this request has no explicit facts; cache state never follows a target change.
+        if (prefetchCache && prefetchCache.targetDir !== canonicalTarget.targetDir) {
+          prefetchCache.findings.clear();
+          prefetchCache.targetDir = canonicalTarget.targetDir;
+        }
+        type PreparedTask = {
+          index: number;
+          task: (typeof resolvedTasks)[number];
+          childTask: (typeof resolvedTasks)[number];
+          cacheable: boolean;
+          requestedFacts: string[];
+          cachedFindings: PrefetchFinding[];
+        };
+        const preparedTasks: PreparedTask[] = await Promise.all(resolvedTasks.map(async (task, index) => {
+          const uniqueFacts: string[] = [];
+          const seenFacts = new Set<string>();
+          for (const fact of task.facts) {
+            const normalized = normalizePrefetchFact(fact);
+            if (!normalized || seenFacts.has(normalized)) continue;
+            seenFacts.add(normalized);
+            uniqueFacts.push(fact);
+          }
+          const cacheable = prefetchCache !== null && uniqueFacts.length > 0;
+          if (!cacheable) {
+            return { index, task, childTask: task, cacheable: false, requestedFacts: [], cachedFindings: [] };
+          }
+          const requestedFacts: string[] = [];
+          const cachedFindings: PrefetchFinding[] = [];
+          for (const fact of uniqueFacts) {
+            const cached = await findReusablePrefetchFinding(prefetchCache, task.repoPath, task.category, fact);
+            if (cached) cachedFindings.push(cached.finding);
+            else requestedFacts.push(fact);
+          }
+          return {
+            index, task, childTask: { ...task, facts: requestedFacts },
+            cacheable: true, requestedFacts, cachedFindings,
+          };
+        }));
+        const tasksToDispatch = preparedTasks.filter((prepared) => !prepared.cacheable || prepared.requestedFacts.length > 0);
+        if (tasksToDispatch.length > 0 && !deps.spawnPrefetch) {
           throw new Error('planning_prefetch: spawnPrefetch not wired — main-session-tools 必须注入只读预取子代理');
         }
         const spawnPrefetch = deps.spawnPrefetch;
         // 官方子代理缝要求 parent（血缘/模型继承/工作目录源）+ signal（取消通道），
         // 均由 agent loop 注入的 ToolRunContext 透传；测试直调无 exec → undefined（stub 不依赖）
         // 每个 task 自带一次自纠重试：把校验错误原文回灌同一 scope，不因单点格式问题整批作废。
-        type PrefetchAttempt = { manifest?: PrefetchManifest; degraded: string[]; error?: string; attempts: number };
-        const runTask = async (task: (typeof resolvedTasks)[number], i: number): Promise<PrefetchAttempt> => {
+        type PrefetchAttempt = { index: number; manifest?: PrefetchManifest; degraded: string[]; error?: string; attempts: number };
+        const runTask = async (prepared: PreparedTask, i: number): Promise<PrefetchAttempt> => {
+          const task = prepared.childTask;
+          if (!spawnPrefetch) throw new Error('planning_prefetch: spawnPrefetch not wired');
           let lastError = '';
           for (let attempt = 1; attempt <= 2; attempt += 1) {
             try {
-              const base = buildPrefetchPrompt(task, i, taskList.length);
+              const base = buildPrefetchPrompt(task, i, tasksToDispatch.length);
               const prompt = attempt === 1
                 ? base
                 : [base, '', '## Retry after validation failure', `Previous attempt failed: ${lastError.slice(0, 600)}`, 'Return the full manifest again. Fix only the fields named above; keep every fact you already verified.'].join('\n');
@@ -680,7 +1096,17 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                   expectedPath: task.repoPath, actualPath: childTarget.targetDir,
                 });
               }
+              if (prefetchCache && prepared.cacheable) {
+                for (const fact of prepared.requestedFacts) {
+                  const normalizedFact = normalizePrefetchFact(fact);
+                  const matching = (parsed.manifest.findings ?? []).filter((item) => normalizePrefetchFact(item.question) === normalizedFact);
+                  if (matching.length === 1) {
+                    await cachePrefetchFinding(prefetchCache, task.repoPath, task.category, fact, matching[0]!);
+                  }
+                }
+              }
               return {
+                index: prepared.index,
                 ...parsed,
                 manifest: { ...parsed.manifest, repo: { ...parsed.manifest.repo, localPath: childTarget.targetDir } },
                 attempts: attempt,
@@ -690,29 +1116,80 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               lastError = err instanceof Error ? err.message : String(err);
             }
           }
-          return { degraded: [], error: lastError, attempts: 2 };
+          return { index: prepared.index, degraded: [], error: lastError, attempts: 2 };
         };
         let outcomes: PrefetchAttempt[];
         try {
-          outcomes = await Promise.all(resolvedTasks.map(runTask));
+          outcomes = await Promise.all(tasksToDispatch.map((prepared, index) => runTask(prepared, index)));
         } catch (err) {
           if (err instanceof PrefetchRepoTargetError) return prefetchTargetFailure(err.target, deps.prefixRoutes.plan);
           throw err;
         }
-        const succeeded = outcomes.flatMap((o, i) => (o.manifest ? [{ index: i, manifest: o.manifest }] : []));
-        if (succeeded.length === 0) {
+        const outcomeByIndex = new Map(outcomes.map((outcome) => [outcome.index, outcome]));
+        const taskResults = preparedTasks.flatMap((prepared) => {
+          const outcome = outcomeByIndex.get(prepared.index);
+          if (!outcome?.manifest && prepared.cachedFindings.length === 0) return [];
+          const cachedEvidenceFiles = prepared.cachedFindings.flatMap((item) => item.evidence.map((evidence) => ({
+            path: evidence.path, expected: 'exists' as const,
+          })));
+          const reusedEvidencePaths = new Set(cachedEvidenceFiles.map((file) => file.path));
+          const taskManifest = mergePrefetchManifests([{
+            repo: outcome?.manifest?.repo ?? { localPath: canonicalTarget.targetDir, dirtyFiles: [] },
+            files: [
+              ...cachedEvidenceFiles,
+              ...(outcome?.manifest?.files ?? []).filter((file) => !reusedEvidencePaths.has(file.path)),
+            ],
+            findings: [...(outcome?.manifest?.findings ?? []), ...prepared.cachedFindings],
+          }]);
+          return [{
+            index: prepared.index,
+            manifest: taskManifest,
+            reusedEvidencePaths: [...reusedEvidencePaths],
+            summary: {
+              scope: prepared.task.scope,
+              files: new Set(taskManifest.files.map((file) => file.path)).size,
+              findings: taskManifest.findings?.length ?? 0,
+              reusedFindings: prepared.cachedFindings.length,
+            },
+          }];
+        });
+        if (taskResults.length === 0) {
           throw new AggregateError(
-            outcomes.map((o, i) => `tasks[${i}] scope="${taskList[i]!.scope}": ${o.error ?? 'unknown failure'}`),
-            `planning_prefetch: all ${taskList.length} read-only sub-agents failed after one self-repair retry — rewrite the scopes and retry`,
+            outcomes.map((outcome) => `tasks[${outcome.index}] scope="${taskList[outcome.index]!.scope}": ${outcome.error ?? 'unknown failure'}`),
+            `planning_prefetch: all ${tasksToDispatch.length} read-only sub-agents failed after one self-repair retry — rewrite the scopes and retry`,
           );
         }
-        const manifest = mergePrefetchManifests(succeeded.map((s) => s.manifest));
+        const hasFreshChildManifest = outcomes.some((outcome) => outcome.manifest !== undefined);
+        const taskManifests = taskResults.map((result) => result.manifest);
+        if (!hasFreshChildManifest) {
+          const metadata: { branch?: string; dirtyFiles: string[] } = canonicalTarget.targetType === 'git'
+            ? readCurrentGitBaseline(canonicalTarget.targetDir)
+            : { dirtyFiles: [] as string[] };
+          for (const taskManifest of taskManifests) {
+            taskManifest.repo = {
+              ...taskManifest.repo,
+              localPath: canonicalTarget.targetDir,
+              ...(metadata.branch ? { branch: metadata.branch } : {}),
+              dirtyFiles: metadata.dirtyFiles,
+            };
+          }
+        }
+        const mergedManifest = mergePrefetchManifests(taskManifests);
+        const reusedEvidencePaths = new Set(taskResults.flatMap((result) => result.reusedEvidencePaths));
+        const manifest: PrefetchManifest = reusedEvidencePaths.size === 0
+          ? mergedManifest
+          : {
+            ...mergedManifest,
+            files: mergedManifest.files.map((file) => reusedEvidencePaths.has(file.path)
+              ? { path: file.path, expected: 'exists' as const }
+              : file),
+          };
         // 服务端记录本次已核验路径，供 checklist evidence 反查（不依赖模型回抄 manifest）。
         recordPrefetchPaths(collectManifestPaths(manifest));
-        const failedTasks = outcomes.flatMap((o, i) => (o.manifest
+        const failedTasks = outcomes.flatMap((outcome) => (outcome.manifest
           ? []
-          : [{ scope: taskList[i]!.scope, attempts: o.attempts, error: (o.error ?? 'unknown failure').slice(0, 800) }]));
-        const degradedRaw = outcomes.flatMap((o, i) => o.degraded.map((d) => `tasks[${i}] ${d}`));
+          : [{ scope: taskList[outcome.index]!.scope, attempts: outcome.attempts, error: (outcome.error ?? 'unknown failure').slice(0, 800) }]));
+        const degradedRaw = outcomes.flatMap((outcome) => outcome.degraded.map((d) => `tasks[${outcome.index}] ${d}`));
         // 留痕要有界：异常输出可能产生海量纠偏条目，截断后仍保留总数。
         const degraded = degradedRaw.length > 50
           ? [...degradedRaw.slice(0, 50), `...and ${degradedRaw.length - 50} more`]
@@ -720,20 +1197,20 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const full: PrefetchToolResult = {
           ok: true,
           manifest,
-          tasks: succeeded.map((s) => ({ scope: taskList[s.index]!.scope, manifest: s.manifest })),
+          tasks: taskResults.map((result) => result.summary),
           ...(failedTasks.length > 0 ? { partial: true, failedTasks } : {}),
           ...(degraded.length > 0 ? { degraded } : {}),
         };
-        const compacted = compactPrefetchResult(full);
-        if (!compacted.truncated) return compacted.body as unknown as JsonValue;
+        if (JSON.stringify(full).length <= PREFETCH_RESULT_CHAR_BUDGET) return full as unknown as JsonValue;
         // 降级发生 → 完整返回体落 KB 页，供主 agent 经 planning_memory_recall 取回证据
         const slug = buildChecklistSlug(taskList.map((t) => t.scope).join('-'));
         const pagePath = local
           ? `${LOCAL_SOURCE_DOCS_PREFIX}prefetch-${slug}-${Date.now().toString(36)}.md`
           : `${pagePrefix}${buildRepoSlug(manifest.repo.localPath)}/source-docs/prefetch-${slug}-${Date.now().toString(36)}.md`;
+        const compacted = compactPrefetchResult(full, pagePath);
         const body = [
           '# Prefetch evidence',
-          '完整预取结果（未降级）。宿主展示层因体积预算截断了返回体，证据原文以本页为准；用 wiki_read{pagePath} 读取全文（planning_memory_recall 的 path 模式只返回前 8000 字符）。',
+          '完整预取结果（未降级）。宿主展示层因体积预算截断了返回体，证据原文以本页为准；仅当返回的 findings 无法支持某条必需结论时，才用 planning_memory_recall 读取精确 pagePath。path 模式每次最多返回 8000 个 Unicode code point，继续读取时使用上一响应的 nextOffset。',
           '',
           '```json',
           JSON.stringify(full, null, 2),
@@ -746,14 +1223,27 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           // KB 写入失败不得让工具失败：降级结果照常返回，仅附简短原因（无 pagePath）。
           // notice 同步改写，避免主 agent 按 pagePath 指引去读一个不存在的页面。
           const reason = err instanceof Error ? err.message : String(err);
-          return {
+          const pagePathError = reason.replace(/[\u0000-\u001f]/g, ' ').slice(0, 200);
+          const writeFailure: Record<string, unknown> = {
             ...compacted.body,
             truncated: {
               ...compacted.truncated,
-              notice: 'Evidence excerpts were reduced for size and the KB write failed, so full verbatim evidence is unavailable this run. Re-run planning_prefetch with narrower scopes when the exact source text is required.',
+              notice: PREFETCH_NOTICE_PAGE_WRITE_FAILED,
             },
-            pagePathError: reason.slice(0, 200),
-          } as unknown as JsonValue;
+            pagePathError,
+          };
+          if (JSON.stringify(writeFailure).length <= PREFETCH_RESULT_CHAR_BUDGET) {
+            return writeFailure as unknown as JsonValue;
+          }
+          const boundedWriteFailure = {
+            ok: false,
+            code: 'prefetch-overflow-page-write-failed',
+            pagePathError,
+            omittedFindings: compacted.truncated?.omittedFindings ?? full.manifest.findings?.length ?? 0,
+            omittedFiles: compacted.truncated?.omittedFiles ?? full.manifest.files.length,
+            notice: PREFETCH_NOTICE_PAGE_WRITE_FAILED,
+          };
+          return boundedWriteFailure as unknown as JsonValue;
         }
       },
     }),
@@ -891,13 +1381,15 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
     }),
     defineTool({
       name: 'planning_memory_recall',
-      description: 'Recall KB memory for planning. path mode: read a full page truncated to 8000 chars. path mode whitelist: remote = current-repository pages in ' + KB_PAGE_NAMESPACES_HINT + '; local = any wiki/** relative path inside the local KB root. query mode: full-text search returning top 5 current-repository results {path,title,score}. Returns {ok:false,reason:"workspace-missing"} when no planning workspace is captured, {ok:false,reason:"kb-unreachable"} on KB failure, and {ok:false,reason:"disabled"} when memory is disabled.',
+      description: 'Recall KB memory for planning. path mode reads a bounded chunk (offset defaults to 0; limit defaults to 8000 and is capped at 8000 Unicode code points) and returns {ok,path,offset,limit,content,nextOffset,hasMore}. Continue from nextOffset only as needed. Path whitelist: remote = current-repository pages in ' + KB_PAGE_NAMESPACES_HINT + '; local = any wiki/** relative path inside the local KB root. query mode is unchanged: full-text search returning top 5 current-repository results {path,title,score}. Returns {ok:false,reason:"workspace-missing"} when no planning workspace is captured, {ok:false,reason:"kb-unreachable"} on KB failure, and {ok:false,reason:"disabled"} when memory is disabled.',
       parameters: {
-        path: { type: 'string', description: 'KB page path to read in full (mutually exclusive with query). remote mode: projects/ namespace path; local mode: wiki/** relative path inside the local KB root.' },
+        path: { type: 'string', description: 'KB page path to read in bounded chunks (mutually exclusive with query). remote mode: projects/ namespace path; local mode: wiki/** relative path inside the local KB root.' },
         query: { type: 'string', description: 'Full-text query; returns top 5 result paths (mutually exclusive with path)' },
+        offset: { type: 'integer', description: 'Path mode only; non-negative Unicode code-point offset (default 0)' },
+        limit: { type: 'integer', description: 'Path mode only; chunk size in Unicode code points (default 8000, maximum 8000)' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { path?: string; query?: string }, exec?: PrefetchExecContext) {
+      async execute(args: { path?: string; query?: string; offset?: number; limit?: number }, exec?: PrefetchExecContext) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_memory_recall');
         if (deps.memoryEnabled === false) return { ok: false, reason: 'disabled' } as unknown as JsonValue;
@@ -915,10 +1407,22 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           else if (repoTarget?.kind === 'resolved' && !isAllowedRepoEvidencePagePath(args.path as string, repoTarget.repoSlug, pagePrefix)) {
             throw new Error(`kb-rejected: page path outside current-repository evidence namespaces: ${args.path}`);
           }
+          const offsetSupplied = Object.prototype.hasOwnProperty.call(args, 'offset');
+          const limitSupplied = Object.prototype.hasOwnProperty.call(args, 'limit');
+          const offset = offsetSupplied ? args.offset : 0;
+          const limit = limitSupplied ? args.limit : 8000;
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+            throw new Error('invalid path read offset: expected a non-negative safe integer');
+          }
+          if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 8000) {
+            throw new Error('invalid path read limit: expected an integer from 1 to 8000');
+          }
           try {
             const d = await deps.wiki.read(args.path as string);
-            const content = d.rawMd.length > 8000 ? d.rawMd.slice(0, 8000) + '…' : d.rawMd;
-            return { ok: true, path: args.path, content } as unknown as JsonValue;
+            const points = Array.from(d.rawMd);
+            const content = points.slice(offset, offset + limit).join('');
+            const nextOffset = offset + Array.from(content).length;
+            return { ok: true, path: args.path, offset, limit, content, nextOffset, hasMore: nextOffset < points.length } as unknown as JsonValue;
           } catch (err) {
             if (isWikiError(err)) return {
               ok: false,
@@ -951,7 +1455,7 @@ function buildPrefetchPrompt(task: PrefetchTaskSpec, index: number, total: numbe
     ? `你是 ${total} 个并行只读预取子代理之一（第 ${index + 1} 个）：只负责本任务 scope，不要越界采集其他任务的内容。`
     : '';
   const docHint = task.category === 'doc'
-    ? '本任务为文档类：优先读仓库文档/openspec；需要知识库事实时用 wiki_search 检索、wiki_read 读取（只读）。'
+    ? '本任务为文档类：只检查仓库文档/openspec/README/AGENTS 等；知识库证据由规划父会话通过 scoped planning_memory_recall 按需读取，如需 KB 事实请报告给父会话。'
     : '';
   return [
     '# Prefetch task',
@@ -959,7 +1463,7 @@ function buildPrefetchPrompt(task: PrefetchTaskSpec, index: number, total: numbe
     `scope: ${task.scope}`,
     `category: ${task.category}`,
     docHint,
-    task.facts.length ? `待查证事实点（逐条必须回一条 findings）：\n${task.facts.map((f, i) => `${i + 1}. ${f}`).join('\n')}` : '待查证事实点: (未显式列出，按 scope 自行拆分为可核验的事实点)',
+    task.facts.length ? `待查证事实点（逐条必须回一条 findings）：\n${task.facts.map((f, i) => `${i + 1}. ${f}`).join('\n')}\nfindings[].question 必须复述对应请求事实点原文（仅允许去掉首尾空白并折叠连续空白）；不得改写或释义。未匹配问题仍可返回，但不会缓存。` : '待查证事实点: (未显式列出，按 scope 自行拆分为可核验的事实点)',
     `目标仓库路径: ${task.repoPath || '(未指定，需你确认绝对路径)'}`,
   ].filter(Boolean).join('\n');
 }
@@ -968,7 +1472,7 @@ function buildPrefetchPrompt(task: PrefetchTaskSpec, index: number, total: numbe
 interface PrefetchToolResult {
   ok: true;
   manifest: PrefetchManifest;
-  tasks: Array<{ scope: string; manifest: PrefetchManifest }>;
+  tasks: Array<{ scope: string; files: number; findings: number; reusedFindings: number }>;
   /** true = 至少一个 task 在自纠重试后仍失败，其余成功结果已正常合并。 */
   partial?: boolean;
   failedTasks?: Array<{ scope: string; attempts: number; error: string }>;
@@ -981,6 +1485,12 @@ export interface PrefetchTruncation {
   excerptLimit: number;
   anchorsOnly: boolean;
   omittedExcerptChars: number;
+  omittedFindings?: number;
+  omittedFiles?: number;
+  omittedDirtyFiles?: number;
+  omittedTaskScopeChars?: number;
+  omittedProcessChars?: number;
+  omittedRepoChars?: number;
   /** 降级时给主 agent 的取全文指引（pagePath 由调用方在返回体顶部追加）。 */
   notice: string;
   /** compact 级是否已按 finding 收敛摘录条数。 */
@@ -993,6 +1503,129 @@ export interface PrefetchCompaction {
   truncated: PrefetchTruncation | null;
 }
 
+function fitsPrefetchResponse(body: Record<string, unknown>, pagePath?: string): boolean {
+  const success = pagePath ? { ...body, pagePath } : body;
+  return JSON.stringify(success).length <= PREFETCH_RESULT_CHAR_BUDGET;
+}
+
+function truncateCompactString(value: string, limit: number): { value: string; omitted: number } {
+  if (value.length <= limit) return { value, omitted: 0 };
+  return { value: `${value.slice(0, Math.max(0, limit - 1))}…`, omitted: value.length - limit + 1 };
+}
+
+/** Last-resort anchors view: preserve the manifest/tasks response shape and include as many whole entries as fit. */
+function compactOverflowPrefetchResult(
+  full: PrefetchToolResult,
+  anchorsManifest: Record<string, unknown>,
+  omittedExcerptChars: number,
+  pagePath?: string,
+): PrefetchCompaction {
+  const findings = Array.isArray(anchorsManifest['findings']) ? anchorsManifest['findings'] as NonNullable<PrefetchManifest['findings']> : [];
+  const totalFindings = findings.length;
+  const totalFiles = full.manifest.files.length;
+  const totalDirtyFiles = full.manifest.repo.dirtyFiles.length;
+  const totalRepo = full.manifest.repo;
+  const compactBranch = totalRepo.branch === undefined ? undefined : truncateCompactString(totalRepo.branch, 120);
+  const compactRemoteUrl = totalRepo.remoteUrl === undefined ? undefined : truncateCompactString(totalRepo.remoteUrl, 300);
+  const omittedRepoChars = (compactBranch?.omitted ?? 0) + (compactRemoteUrl?.omitted ?? 0);
+  const compactRepo = {
+    localPath: totalRepo.localPath,
+    ...(compactRemoteUrl ? { remoteUrl: compactRemoteUrl.value } : {}),
+    ...(compactBranch ? { branch: compactBranch.value } : {}),
+    dirtyFiles: [] as string[],
+  };
+  let omittedTaskScopeChars = 0;
+  const compactTasks = full.tasks.map((task) => {
+    const scope = truncateCompactString(task.scope, 180);
+    omittedTaskScopeChars += scope.omitted;
+    return { ...task, scope: scope.value };
+  });
+  let omittedProcessChars = 0;
+  const compactFailedTasks = full.failedTasks?.map((task) => {
+    const scope = truncateCompactString(task.scope, 180);
+    const error = truncateCompactString(task.error, 300);
+    omittedProcessChars += scope.omitted + error.omitted;
+    return { ...task, scope: scope.value, error: error.value };
+  });
+  const compactDegradedCandidates = full.degraded?.map((entry) => {
+    const detail = truncateCompactString(entry, 180);
+    omittedProcessChars += entry.length;
+    return detail.value;
+  });
+  let compactDegraded: string[] = [];
+
+  let retainedFindings: NonNullable<PrefetchManifest['findings']> = [];
+  let retainedFiles: PrefetchManifest['files'] = [];
+  let retainedDirtyFiles: string[] = [];
+  const makeTruncation = (): PrefetchTruncation => ({
+    excerptLimit: PREFETCH_EXCERPT_MAX,
+    anchorsOnly: true,
+    omittedExcerptChars,
+    omittedFindings: totalFindings - retainedFindings.length,
+    omittedFiles: totalFiles - retainedFiles.length,
+    omittedDirtyFiles: totalDirtyFiles - retainedDirtyFiles.length,
+    ...(omittedTaskScopeChars > 0 ? { omittedTaskScopeChars } : {}),
+    ...(omittedProcessChars > 0 ? { omittedProcessChars } : {}),
+    ...(omittedRepoChars > 0 ? { omittedRepoChars } : {}),
+    notice: PREFETCH_NOTICE_BOUNDED,
+  });
+  const makeBody = (): Record<string, unknown> => ({
+    ok: true,
+    manifest: { ...anchorsManifest, repo: { ...compactRepo, dirtyFiles: retainedDirtyFiles }, files: retainedFiles, findings: retainedFindings },
+    tasks: compactTasks,
+    truncated: makeTruncation(),
+    ...(full.partial ? { partial: true } : {}),
+    ...(compactFailedTasks ? { failedTasks: compactFailedTasks } : {}),
+    ...(compactDegraded.length > 0 ? { degraded: compactDegraded } : {}),
+  });
+
+  let body = makeBody();
+  if (!fitsPrefetchResponse(body, pagePath)) {
+    const truncated = makeTruncation();
+    const impossibleMinimum: Record<string, unknown> = {
+      ok: false,
+      code: 'prefetch-result-too-large',
+      error: 'The repository identity and bounded overflow metadata exceed the response budget.',
+      canonicalChars: JSON.stringify(full).length,
+      omittedFindings: totalFindings,
+      omittedFiles: totalFiles,
+      notice: PREFETCH_NOTICE_BOUNDED,
+      truncated,
+    };
+    return { body: impossibleMinimum, truncated };
+  }
+
+  for (const finding of findings) {
+    retainedFindings = [...retainedFindings, finding];
+    const candidate = makeBody();
+    if (fitsPrefetchResponse(candidate, pagePath)) body = candidate;
+    else retainedFindings.pop();
+  }
+  for (const file of full.manifest.files) {
+    retainedFiles = [...retainedFiles, file];
+    const candidate = makeBody();
+    if (fitsPrefetchResponse(candidate, pagePath)) body = candidate;
+    else retainedFiles.pop();
+  }
+  for (const dirtyFile of full.manifest.repo.dirtyFiles) {
+    retainedDirtyFiles = [...retainedDirtyFiles, dirtyFile];
+    const candidate = makeBody();
+    if (fitsPrefetchResponse(candidate, pagePath)) body = candidate;
+    else retainedDirtyFiles.pop();
+  }
+  for (const entry of compactDegradedCandidates ?? []) {
+    compactDegraded = [...compactDegraded, entry];
+    omittedProcessChars -= entry.length;
+    const candidate = makeBody();
+    if (fitsPrefetchResponse(candidate, pagePath)) body = candidate;
+    else {
+      compactDegraded.pop();
+      omittedProcessChars += entry.length;
+    }
+  }
+  return { body, truncated: body['truncated'] as PrefetchTruncation };
+}
+
 /** 逐条 evidence 映射为可序列化对象（保持 finding 其余字段不变）。 */
 function mapManifestEvidence(manifest: PrefetchManifest, map: (e: PrefetchEvidence) => unknown): Record<string, unknown> {
   return {
@@ -1002,9 +1635,6 @@ function mapManifestEvidence(manifest: PrefetchManifest, map: (e: PrefetchEviden
       : {}),
   };
 }
-
-const summarizeTasks = (tasks: PrefetchToolResult['tasks']) =>
-  tasks.map((t) => ({ scope: t.scope, files: t.manifest.files.length, findings: t.manifest.findings?.length ?? 0 }));
 
 /** 降级形态必须保留的“过程事实”：缺了它们，主 agent 会把 partial 当成完整预取。 */
 const keepProcessFacts = (full: PrefetchToolResult): Record<string, unknown> => ({
@@ -1040,8 +1670,8 @@ function compactManifestExcerpts(manifest: PrefetchManifest, cap: number): { man
 
 /** 返回体体积预算的纯函数实现：小结果原样返回；超预算按 excerpt 阶梯压缩（每 finding 一条摘录），
  *  仍超预算再 anchors（evidence 只留 path/lines）。不读写任何外部状态。 */
-export function compactPrefetchResult(full: PrefetchToolResult): PrefetchCompaction {
-  if (JSON.stringify(full).length <= PREFETCH_RESULT_CHAR_BUDGET) {
+export function compactPrefetchResult(full: PrefetchToolResult, pagePath?: string): PrefetchCompaction {
+  if (!pagePath && JSON.stringify(full).length <= PREFETCH_RESULT_CHAR_BUDGET) {
     return { body: full as unknown as Record<string, unknown>, truncated: null };
   }
   for (const cap of PREFETCH_EXCERPT_CAPS) {
@@ -1054,9 +1684,9 @@ export function compactPrefetchResult(full: PrefetchToolResult): PrefetchCompact
       excerptsPerFinding: PREFETCH_EXCERPTS_PER_FINDING,
     };
     const compact: Record<string, unknown> = {
-      ok: true, manifest: compactManifest, tasks: summarizeTasks(full.tasks), truncated: compactTruncation, ...keepProcessFacts(full),
+      ok: true, manifest: compactManifest, tasks: full.tasks, truncated: compactTruncation, ...keepProcessFacts(full),
     };
-    if (JSON.stringify(compact).length <= PREFETCH_RESULT_CHAR_BUDGET) return { body: compact, truncated: compactTruncation };
+    if (fitsPrefetchResponse(compact, pagePath)) return { body: compact, truncated: compactTruncation };
   }
   let omittedAnchors = 0;
   const anchorsManifest = mapManifestEvidence(full.manifest, (e) => {
@@ -1066,10 +1696,11 @@ export function compactPrefetchResult(full: PrefetchToolResult): PrefetchCompact
   const anchorsTruncation: PrefetchTruncation = {
     excerptLimit: PREFETCH_EXCERPT_MAX, anchorsOnly: true, omittedExcerptChars: omittedAnchors, notice: PREFETCH_NOTICE_ANCHORS,
   };
-  return {
-    body: { ok: true, manifest: anchorsManifest, tasks: summarizeTasks(full.tasks), truncated: anchorsTruncation, ...keepProcessFacts(full) },
-    truncated: anchorsTruncation,
+  const anchors: Record<string, unknown> = {
+    ok: true, manifest: anchorsManifest, tasks: full.tasks, truncated: anchorsTruncation, ...keepProcessFacts(full),
   };
+  if (fitsPrefetchResponse(anchors, pagePath)) return { body: anchors, truncated: anchorsTruncation };
+  return compactOverflowPrefetchResult(full, anchorsManifest, omittedAnchors, pagePath);
 }
 
 /** 同一条 finding 内按 path+lines 去重 evidence（保留第一条；excerpt 不同也算重复）。

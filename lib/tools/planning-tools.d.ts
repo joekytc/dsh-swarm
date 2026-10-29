@@ -1,3 +1,6 @@
+import { type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
+import { type CustomScriptFact, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
+import { type ContractArtifactStore } from '../domain/execution-contract.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
@@ -6,6 +9,7 @@ import { type PrefetchManifest } from '../domain/prefetch-manifest.js';
 import { type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
 import { type RuntimeCapabilityFacts } from '../services/capability-probe.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
+import { type PrefetchCacheState } from './prefetch-cache.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
 /** 工具运行时上下文（dsh-tools ToolRunContext 窄型）：agent loop 注入调用者 Agent 与取消信号，
@@ -14,6 +18,12 @@ export interface PrefetchExecContext {
     agent?: Agent;
     signal?: AbortSignal;
 }
+/** Resolve persistence ownership from the executing top-level agent, after caller authorization. */
+export declare function planningSessionPrincipal(exec?: {
+    agent?: {
+        session?: unknown;
+    };
+}): string;
 export interface PlanningToolDeps {
     service: KanbanService;
     wiki: WikiVaultClient;
@@ -42,6 +52,29 @@ export interface PlanningToolDeps {
     memoryEnabled?: boolean;
     /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
     resolveWorkspaceDir?: () => string | null;
+    /** 当前 /plan 的进程内预取缓存；尚未捕获工作区时返回 null。 */
+    resolvePrefetchCache?: () => PrefetchCacheState | null;
+    /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
+    userQuestions?: UserQuestionsLike;
+    tddPlanPreflight?: (repoDir: string, targetBranch: string | null, plan: unknown) => Promise<{
+        ok: boolean;
+        code?: string;
+        reason?: string;
+        recommendation?: Extract<TddPlanPreflightResult, {
+            ok: false;
+        }>['recommendation'];
+        scan?: Extract<TddPlanPreflightResult, {
+            ok: false;
+        }>['scan'];
+        evidence?: string[];
+        customScriptFacts?: CustomScriptFact[];
+        baseline?: {
+            ref: string;
+            sha: string;
+        } | null;
+    }>;
+    /** Explicitly injected persistence seam. Missing T03a-safe production assembly keeps v2 planning approval unavailable. */
+    contractArtifactStore?: ContractArtifactStore;
     /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
      *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
     flowMode?: () => 'swarm' | 'prefix' | null;
@@ -66,7 +99,9 @@ interface PrefetchToolResult {
     manifest: PrefetchManifest;
     tasks: Array<{
         scope: string;
-        manifest: PrefetchManifest;
+        files: number;
+        findings: number;
+        reusedFindings: number;
     }>;
     /** true = 至少一个 task 在自纠重试后仍失败，其余成功结果已正常合并。 */
     partial?: boolean;
@@ -83,6 +118,12 @@ export interface PrefetchTruncation {
     excerptLimit: number;
     anchorsOnly: boolean;
     omittedExcerptChars: number;
+    omittedFindings?: number;
+    omittedFiles?: number;
+    omittedDirtyFiles?: number;
+    omittedTaskScopeChars?: number;
+    omittedProcessChars?: number;
+    omittedRepoChars?: number;
     /** 降级时给主 agent 的取全文指引（pagePath 由调用方在返回体顶部追加）。 */
     notice: string;
     /** compact 级是否已按 finding 收敛摘录条数。 */
@@ -95,5 +136,5 @@ export interface PrefetchCompaction {
 }
 /** 返回体体积预算的纯函数实现：小结果原样返回；超预算按 excerpt 阶梯压缩（每 finding 一条摘录），
  *  仍超预算再 anchors（evidence 只留 path/lines）。不读写任何外部状态。 */
-export declare function compactPrefetchResult(full: PrefetchToolResult): PrefetchCompaction;
+export declare function compactPrefetchResult(full: PrefetchToolResult, pagePath?: string): PrefetchCompaction;
 export {};

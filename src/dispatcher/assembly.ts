@@ -24,7 +24,7 @@ import { buildPrefetchGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, bui
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
-import { ensureRoleRuntimeLifecycle, registerRoleRuntimeCleanup, setRoleRuntimeInstallation } from '../roles/runtime-lifecycle.js';
+import { assertRoleRuntimeContextActive, assertNoPendingRoleRuntimeCleanup, ensureRoleRuntimeLifecycle, registerRoleRuntimeCleanup, retryPendingRoleRuntimeCleanup, setRoleRuntimeInstallation } from '../roles/runtime-lifecycle.js';
 
 /** 读取部署默认模型（settings 的 agent-default-model 优先，其次 dsh-agent-default-model），角色未单独配置时回退使用。 */
 export function resolveDefaultModel(ctx: Context): AgentModelOptions | undefined {
@@ -72,8 +72,14 @@ function offloadOversizedBash(name: string, decision: PostToolDecision): PostToo
 }
 
 /** 注册 bash 大输出落盘策略（宿主 bash 工具，按 exec.name 限定）。 */
-export function registerBashResultOffload(ctx: Context): void {
-  ctx.on('tools/post-execute', async (exec, _result, next) => offloadOversizedBash(exec.name, await next()));
+export function registerBashResultOffload(ctx: Context): () => void {
+  const unregister = ctx.on('tools/post-execute', async (exec, _result, next) => offloadOversizedBash(exec.name, await next()));
+  let active = true;
+  return () => {
+    if (!active) return;
+    unregister();
+    active = false;
+  };
 }
 
 /** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
@@ -175,57 +181,175 @@ export function buildDispatcherRuntime(
 /** 调度层装配：事件唤醒 V（逐阶段建卡）+ 每任务一次性角色 agent + 心跳看门狗。
  *  仅在 agents 与 kanban 服务同时可用时由插件入口调用（不依赖可能已错过的 ready 事件）。
  *  收 ConfigProvider——storageDir 取启动时快照；wiki/模型链经 getEffective() 调用时热读取。 */
-const roleGuardsRegistered = new WeakSet<object>();
+interface GlobalRoleGuardRegistration {
+  guardDisposers: Array<() => void>;
+  reviewerDisposers: Array<() => void>;
+  reviewerToolsRegistered: boolean;
+  lifecycleCleanupStarted: boolean;
+}
+
+const roleGuardsRegistered = new WeakMap<object, GlobalRoleGuardRegistration>();
+const pendingRoleGuardDisposers = new WeakMap<object, Array<() => void>>();
 
 function disposeRoleGuards(disposers: Array<() => void>): { failed: boolean; error?: unknown } {
   let failed = false;
   let error: unknown;
-  for (const dispose of [...disposers].reverse()) {
-    try { dispose(); }
+  for (let index = disposers.length - 1; index >= 0; index--) {
+    try {
+      disposers[index]!();
+      disposers.splice(index, 1);
+    }
     catch (caught) { if (!failed) { failed = true; error = caught; } }
   }
   return { failed, error };
 }
 
+function retainPendingRoleGuardDisposers(root: object, disposers: Array<() => void>): void {
+  if (disposers.length === 0) return;
+  const pending = pendingRoleGuardDisposers.get(root);
+  if (!pending) {
+    pendingRoleGuardDisposers.set(root, disposers);
+  } else if (pending !== disposers) {
+    pending.push(...disposers.splice(0));
+  }
+}
+
+function retryPendingRoleGuardDisposers(root: object): void {
+  const pending = pendingRoleGuardDisposers.get(root);
+  if (!pending) return;
+  const cleanup = disposeRoleGuards(pending);
+  if (cleanup.failed) {
+    throw new Error('global role guard cleanup pending; presets cannot be installed on this root: ' + String(cleanup.error));
+  }
+  if (pending.length === 0) pendingRoleGuardDisposers.delete(root);
+}
+
+function disposeRolePresetResources(disposers: Array<() => void>): { failed: boolean; error?: unknown } {
+  let failed = false;
+  let error: unknown;
+  for (let index = disposers.length - 1; index >= 0; index--) {
+    try {
+      disposers[index]!();
+      disposers.splice(index, 1);
+    } catch (caught) {
+      if (!failed) { failed = true; error = caught; }
+    }
+  }
+  return { failed, error };
+}
+
 /** 注册 standalone/child role 全局执行护栏；成功前不得安装可启动这些角色的 preset。 */
-export function registerGlobalRoleGuards(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService): void {
-  if (roleGuardsRegistered.has(ctx as object)) return;
+export function registerGlobalRoleGuards(
+  ctx: Context,
+  configProvider: ConfigProvider,
+  kanban: KanbanService,
+): void {
+  assertRoleRuntimeContextActive(ctx);
+  assertNoPendingRoleRuntimeCleanup(ctx);
+  const key = ctx as object;
   // ToolRuntime.guard normally binds its returned Cordis effect to the caller fiber.
   // Root ownership lets the explicit shared lifecycle keep guards alive until preset teardown settles.
-  const toolsSvc = ctx.root.get('tools') as { guard?(g: unknown): () => void } | undefined;
+  const toolsSvc = ctx.root.get('tools') as { guard?(g: unknown): () => void; register?(definition: unknown): () => void } | undefined;
   if (!toolsSvc || typeof toolsSvc.guard !== 'function') throw new Error('required global ToolGuard unavailable');
-  ensureRoleRuntimeLifecycle(ctx);
-  const disposers: Array<() => void> = [];
-  const registerGuard = (guard: unknown): void => {
-    const dispose = toolsSvc.guard!(guard);
-    if (typeof dispose !== 'function') throw new Error('global ToolGuard registration failed');
-    disposers.push(dispose);
-  };
-  const readPreset = (agent: unknown): string => sessionPresetOf(ctx, agent);
-  const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
+  const priorRegistration = roleGuardsRegistered.get(key);
+  if (priorRegistration?.lifecycleCleanupStarted) {
+    throw new Error('global role guard cleanup belongs to an inactive Context; retry through a fresh Context under the same root');
+  }
+  retryPendingRoleGuardDisposers(ctx.root as object);
+  let registration = roleGuardsRegistered.get(key);
+  if (!registration) {
+    ensureRoleRuntimeLifecycle(ctx);
+    const guardDisposers: Array<() => void> = [];
+    const registerGuard = (guard: unknown): void => {
+      const dispose = toolsSvc.guard!(guard);
+      if (typeof dispose !== 'function') throw new Error('global ToolGuard registration failed');
+      guardDisposers.push(dispose);
+    };
+    const readPreset = (agent: unknown): string => sessionPresetOf(ctx, agent);
+    const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
+    try {
+      registerGuard(buildPrefetchGuard());
+      const provider = ctx.get('kanban') as { contractPublicationService?: () => unknown } | undefined;
+      registerGuard(buildCompletedRoleSessionGuard(kanban, {
+        kbMode: configProvider.mode,
+        pagePrefix: getPagePrefix,
+        trustedPublication: typeof provider?.contractPublicationService === 'function',
+      }));
+      registerGuard(buildSubagentTreeGuard({ readPreset, getPagePrefix }));
+      registerGuard(buildSwarmSessionGuard({ readPreset }));
+      registerGuard(buildStandaloneWGuard({ readPreset, kbMode: configProvider.mode }));
+      registerGuard(buildStandalonePtGuard({ readPreset }));
+      registerGuard(buildStandaloneDtGuard({
+        getWikiWritePresets: () => configProvider.getEffective().wikiWritePresets ?? [],
+        getPagePrefix,
+        readPreset,
+      }));
+    } catch (error) {
+      const cleanup = disposeRoleGuards(guardDisposers);
+      if (cleanup.failed) {
+        retainPendingRoleGuardDisposers(ctx.root as object, guardDisposers);
+        console.error('[dsh-swarm] partial global role guard rollback failed: ' + String(cleanup.error));
+      }
+      throw error;
+    }
+    const nextRegistration: GlobalRoleGuardRegistration = {
+      guardDisposers,
+      reviewerDisposers: [],
+      reviewerToolsRegistered: false,
+      lifecycleCleanupStarted: false,
+    };
+    try {
+      registerRoleRuntimeCleanup(ctx, () => {
+        nextRegistration.lifecycleCleanupStarted = true;
+        const cleanup = disposeRoleGuards(nextRegistration.guardDisposers);
+        if (cleanup.failed) {
+          retainPendingRoleGuardDisposers(ctx.root as object, nextRegistration.guardDisposers);
+          throw new Error('global role guard disposal failed: ' + String(cleanup.error));
+        }
+        roleGuardsRegistered.delete(key);
+      }, 'guard');
+      registerRoleRuntimeCleanup(ctx, () => {
+        nextRegistration.reviewerToolsRegistered = false;
+        const cleanup = disposeRolePresetResources(nextRegistration.reviewerDisposers);
+        if (cleanup.failed) throw new Error('standalone reviewer cleanup failed: ' + String(cleanup.error));
+      }, 'preset');
+    } catch (error) {
+      const cleanup = disposeRoleGuards(guardDisposers);
+      if (cleanup.failed) {
+        retainPendingRoleGuardDisposers(ctx.root as object, guardDisposers);
+        console.error('[dsh-swarm] global role guard cleanup registration rollback failed: ' + String(cleanup.error));
+      }
+      throw error;
+    }
+    registration = nextRegistration;
+    roleGuardsRegistered.set(key, registration);
+  }
+
+  if (!registration.reviewerToolsRegistered && registration.reviewerDisposers.length > 0) {
+    throw new Error('standalone reviewer tool cleanup pending; presets cannot be installed on this context');
+  }
+  if (registration.reviewerToolsRegistered) return;
+  const firstReviewerDisposer = registration.reviewerDisposers.length;
+  const hasCordisEventApi = typeof (ctx as unknown as { on?: unknown }).on === 'function';
   try {
-    registerGuard(buildPrefetchGuard());
-    registerGuard(buildCompletedRoleSessionGuard(kanban, { kbMode: configProvider.mode, pagePrefix: getPagePrefix }));
-    registerGuard(buildSubagentTreeGuard({ readPreset, getPagePrefix }));
-    registerGuard(buildSwarmSessionGuard({ readPreset }));
-    registerGuard(buildStandaloneWGuard({ readPreset, kbMode: configProvider.mode }));
-    registerGuard(buildStandalonePtGuard({ readPreset }));
-    registerGuard(buildStandaloneDtGuard({
-      getWikiWritePresets: () => configProvider.getEffective().wikiWritePresets ?? [],
-      getPagePrefix,
-      readPreset,
-    }));
+    // Partial unit-test contexts may expose guards without a Cordis event API.
+    // A real Cordis host must also provide the reviewer registry before presets install.
+    if (hasCordisEventApi && typeof toolsSvc.register !== 'function') {
+      throw new Error('standalone reviewer tool registry unavailable');
+    }
+    if (typeof toolsSvc.register === 'function') {
+      registerStandaloneReviewerTools(ctx, configProvider, (dispose) => registration!.reviewerDisposers.push(dispose));
+      if (!hasCordisEventApi) throw new Error('global tools post-execute lifecycle unavailable');
+      registration.reviewerDisposers.push(registerBashResultOffload(ctx));
+    }
+    registration.reviewerToolsRegistered = true;
   } catch (error) {
-    const cleanup = disposeRoleGuards(disposers);
-    if (cleanup.failed) console.error('[dsh-swarm] partial global role guard rollback failed: ' + String(cleanup.error));
+    const reviewerDisposers = registration.reviewerDisposers.splice(firstReviewerDisposer);
+    const cleanup = disposeRolePresetResources(reviewerDisposers);
+    if (reviewerDisposers.length > 0) registration.reviewerDisposers.push(...reviewerDisposers);
+    if (cleanup.failed) console.error('[dsh-swarm] partial standalone reviewer registration rollback failed: ' + String(cleanup.error));
     throw error;
   }
-  registerRoleRuntimeCleanup(ctx, () => {
-    const cleanup = disposeRoleGuards(disposers);
-    roleGuardsRegistered.delete(ctx as object);
-    if (cleanup.failed) throw new Error('global role guard disposal failed: ' + String(cleanup.error));
-  }, 'guard');
-  roleGuardsRegistered.add(ctx as object);
 }
 
 /** Role presets are made available only after their global execution guards are live. */
@@ -234,7 +358,19 @@ export function installRolePresetsAfterGuards<T>(
   configProvider: ConfigProvider,
   kanban: KanbanService,
   installPresets: () => T,
-): T {
+): T | Promise<Awaited<T>> {
+  const recovery = retryPendingRoleRuntimeCleanup(ctx);
+  if (recovery) {
+    // Bind ownership before creating the recovery continuation. A disposed Context must
+    // fail synchronously here, leaving the pending cleanup to its legal fresh owner.
+    setRoleRuntimeInstallation(ctx, recovery);
+    const installation = recovery.then(async (): Promise<Awaited<T>> => {
+      registerGlobalRoleGuards(ctx, configProvider, kanban);
+      return await installPresets();
+    });
+    setRoleRuntimeInstallation(ctx, installation);
+    return installation;
+  }
   registerGlobalRoleGuards(ctx, configProvider, kanban);
   const installation = installPresets();
   setRoleRuntimeInstallation(ctx, installation);
@@ -325,11 +461,7 @@ function startDispatcherInner(
   });
   vOrch.onOrchChange = saveOrchs; // stall re-wake 路径绕过 EventWaker，orch 变化自行落盘
   waker.setWakeImpl(makeWakeImpl(vOrch.wakeV.bind(vOrch), logFile, saveOrchs));
-  // Global role guards were registered before role preset installation in apply().
-  // 独立评审工具全局注册：ocr_review + wiki 三原语（wiki_write 会话级收紧由上 guard 完成）。
-  registerStandaloneReviewerTools(ctx, configProvider);
-  // bash 大输出落盘（按工具名限定，不影响其他工具结果）。
-  registerBashResultOffload(ctx);
+  // Global guards, standalone reviewer tools, and post-execute handlers share the role runtime lifecycle.
   provider.runner = runner; // HTTP retry 复用同一执行器（failed→claim→spawn/resume）
   (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => { dispatcher.stop(); watchdog.stop(); vOrch.dispose(); });
   dispatcher.start(2000);

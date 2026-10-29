@@ -2,9 +2,13 @@ import { Service, type Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import { type ShellRunExec } from './shell-runner.js';
 import type { EvidenceCheckSummary } from '../domain/kanban-service.js';
+import { type ContractArtifactStore } from '../domain/execution-contract.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
-import type { BoardState, Handoff, Task } from '../domain/types.js';
+import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
+import type { GetToolCaller } from '../tools/tool-caller.js';
+import { type ContractProductionInput } from './contract-production.js';
+import { ContractPublicationService } from './contract-publication.js';
 declare module '@deepseek-ai/cordis' {
     interface Context {
         kanban: KanbanProvider;
@@ -23,7 +27,24 @@ export declare class KanbanProvider extends Service {
     onMergeConfirmed: ((chainId: string) => Promise<'merged' | 'failed' | 'skipped'>) | null;
     /** 闸执行证据落盘根（构造期算好，来自 `config.storageDir`；writeGateLog 内部再拼 `gate-logs/<taskId>.log`）。 */
     private readonly gateLogDir;
-    constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider);
+    private readonly contractArtifacts?;
+    /** Provider-local optional injection used by the main-session wiring after KanbanProvider construction. */
+    private runtimeContractArtifacts?;
+    private readonly runtimeConfigProvider;
+    constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider, contractArtifacts?: ContractArtifactStore);
+    /** Build one production v2 execution adapter from the authenticated tool surface. */
+    contractExecutionForTool(input: ContractProductionInput): Promise<import("./contract-production.js").ContractProductionExecution>;
+    private verifyCurrentContractInputs;
+    private verifyCompletionContractInputs;
+    /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
+    setContractArtifactStore(store: ContractArtifactStore): void;
+    /** Build a production publication coordinator over the same persisted board and artifact store. */
+    contractPublicationService(): ContractPublicationService;
+    private installReviewCompletionPreflight;
+    /** Install the v2 execution tools into one D agent scope. */
+    installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
+    private evaluateGateV2;
+    private contractFailureCount;
     /** 环境类放行留痕计数（F4，只观测不拦截）：数同 task 已发生的「环境类」`task/gate-skipped` 事件，
      *  把本次算作第 N 次拼进 reason（`环境类放行（本任务累计第 N 次）：<原因>`）——让"闸长期环境类放行、
      *  实际没在把关"这件事在事件流里可见。E5 不变：**不计 D 的账、不消耗 bounces**，也不改 verdict。

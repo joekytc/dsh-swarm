@@ -100,6 +100,7 @@ export declare function evaluateTddGate(plan: TddPlanV1 | null, metadata: Record
     ok: boolean;
     alarms: string[];
     reason?: string;
+    classification?: 'plan-review-required';
 };
 /** 执行闸裁决（纯函数）：把「执行计划 + 一次执行事实 + 留痕钩子」判成 gate hook 返回形状。
  *  - run === null（执行器不可用/未执行）→ skipped：留痕放行，不阻断链；

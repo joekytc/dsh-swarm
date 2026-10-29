@@ -15,6 +15,7 @@ import { ROLES } from '../domain/config-override.js';
 import { INSTALL_GUIDANCE, OCR_PACKAGE, OCR_PACKAGE_VERSION, managedProviderReady, probeOcr, wireManagedProvider } from '../services/ocr-cli.js';
 import { serveKanbanEvents } from './kanban-sse.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
+import { logToDispatcherLog } from '../dispatcher/dispatcher-log.js';
 
 interface WebRouteLike {
   kind: 'exact' | 'prefix';
@@ -24,6 +25,50 @@ interface WebRouteLike {
 
 interface WebServerLike {
   register(route: WebRouteLike): () => void;
+  /** 宿主的 prefix 路由表：仅在回收上一实例遗留的孤儿路由时读取。 */
+  prefixes?: Map<string, unknown>;
+}
+
+/** dsh-swarm 独占 /kanban 路径：路由条目带此标记，用于识别自有条目与他人条目。 */
+const ROUTE_OWNER = '@joekytc/dsh-swarm';
+
+interface OwnedWebRouteLike extends WebRouteLike {
+  owner?: string;
+}
+
+/** 宿主 webserver 的重复注册错误文案（dsh-host-webserver：duplicate prefix route "<path>"）。 */
+function isDuplicatePrefixRouteError(error: unknown, path: string): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('duplicate prefix route') && message.includes(`"${path}"`);
+}
+
+/**
+ * 注册 /kanban prefix 路由。
+ * 上一实例若在 disposer 生效前被替换（宿主热重载、进程内代码替换），它注册的路由会留在宿主表里
+ * 且无人回收——新实例注册同路径必然撞 duplicate prefix route，整个插件激活失败。
+ * dsh-swarm 独占 /kanban，故接管自身遗留的孤儿条目：条目必须带本插件 owner 标记，
+ * 或其 handler 就是本插件的 /kanban 处理器（老版本注册时没有 owner 标记）。
+ * 带他人 owner 标记、或与本插件无关的条目一律不碰；非 duplicate 错误也绝不吞掉。
+ */
+function registerKanbanRoute(
+  webServer: WebServerLike,
+  route: OwnedWebRouteLike,
+  onReclaim?: (msg: string) => void,
+): () => void {
+  try {
+    return webServer.register(route);
+  } catch (error) {
+    if (!isDuplicatePrefixRouteError(error, route.path)) throw error;
+    const stale = webServer.prefixes?.get(route.path);
+    const owner = (stale as { owner?: string } | undefined)?.owner;
+    const staleHandler = (stale as { handler?: unknown } | undefined)?.handler;
+    const isOwnOrphan = owner === ROUTE_OWNER
+      || (owner === undefined && staleHandler === route.handler);
+    if (!stale || !isOwnOrphan) throw error;
+    webServer.prefixes?.delete(route.path);
+    onReclaim?.('[kanban-route] reclaimed an orphan /kanban route left by a previous instance');
+    return webServer.register(route);
+  }
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -165,9 +210,12 @@ export function registerKanbanHttp(
   const webServer = ctx.get('webServer') as WebServerLike | undefined;
   if (!webServer) return;
   const mergeFlights = new Map<string, Promise<{ ok: true; result: 'merged' | 'skipped' } | { ok: false; status: number; error: string }>>();
-  webServer.register({
+  // 路由生命周期归插件 fiber：webServer.register 的 disposer 必须随插件卸载执行，
+  // 否则热重载后旧 prefix 路由残留在宿主表里，新实例注册同路径即撞 duplicate prefix route。
+  const route: OwnedWebRouteLike = {
     kind: 'prefix',
     path: '/kanban',
+    owner: ROUTE_OWNER,
     async handler(req, res) {
       try {
         if (req.method === 'GET' && req.url?.startsWith('/kanban/board')) {
@@ -190,7 +238,8 @@ export function registerKanbanHttp(
         }
         if (req.method === 'POST' && req.url?.startsWith('/kanban/action')) {
           const body = JSON.parse((await readBody(req)) || '{}') as {
-            type?: string; taskId?: string; chainId?: string; title?: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string;
+            type?: string; taskId?: string; chainId?: string;
+            title?: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string;
           };
           // confirm-audit 是链级 action（无 taskId），提前分流处理
           if (body.type === 'confirm-audit') {
@@ -461,5 +510,12 @@ export function registerKanbanHttp(
         json(res, 500, { error: String(err) });
       }
     },
-  });
+  };
+  ctx.effect(
+    () => registerKanbanRoute(webServer, route, (msg) => {
+      console.warn('[dsh-swarm] ' + msg);
+      logToDispatcherLog(configProvider, msg);
+    }),
+    'dsh-swarm: kanban http route',
+  );
 }

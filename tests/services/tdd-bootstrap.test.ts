@@ -123,6 +123,37 @@ describe('tdd bootstrap', () => {
     expect(h.files.has(LOCK)).toBe(false);
   });
 
+  it('安装失败时不覆盖回滚窗口内发生的并发 manifest 修改', async () => {
+    const concurrentManifest = '{"name":"app","private":true,"scripts":{"lint":"eslint ."}}\n';
+    const h = harness(freshRepo());
+    let afterInstallRead = false;
+    const deps: BootstrapDeps = {
+      ...h.deps,
+      async exec(argv, opts) {
+        h.execCalls.push({ argv: [...argv], cwd: opts.cwd });
+        if (argv[0] === 'npm') {
+          h.files.set(MANIFEST, '{"name":"app","devDependencies":{"vitest":"3.2.4"}}\n');
+          afterInstallRead = true;
+          return { code: 1, stdout: '', stderr: 'npm ERR! install failed' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      async readFile(path) {
+        const value = h.files.get(path) ?? null;
+        if (afterInstallRead && path === MANIFEST) h.files.set(MANIFEST, concurrentManifest);
+        return value;
+      },
+    };
+
+    const r = await createTddBootstrap(deps).run(plan(), REPO, { stack: 'vite-vue' });
+
+    expect(r.ok).toBe(false);
+    expect(r.rolledBack).toBe(false);
+    expect(r.error).toContain('rollback-conflict');
+    expect(h.files.get(MANIFEST)).toBe(concurrentManifest);
+    expect(h.files.has(CONFIG_PATH)).toBe(false);
+  });
+
   it('probe 失败 → 同样回滚（含已写入文件）', async () => {
     const h = harness(freshRepo(), (argv) => (argv[0] === 'npx' ? { code: 2, stderr: 'vitest: not found' } : { code: 0 }));
     const r = await createTddBootstrap(h.deps).run(plan(), REPO, { stack: 'vite-vue' });
@@ -132,6 +163,43 @@ describe('tdd bootstrap', () => {
     expect(r.error).toContain('probeCommand');
     expect(h.files.has(CONFIG_PATH)).toBe(false);
     expect(h.files.get(MANIFEST)).toBe(MANIFEST_CONTENT);
+  });
+
+  it('安装失败 → 恢复此前已存在且由 bootstrap 覆盖的计划文件', async () => {
+    const originalConfig = 'export default { test: { include: ["legacy/**/*.spec.ts"] } };\n';
+    const h = harness(
+      { [CONFIG_PATH]: originalConfig, [MANIFEST]: MANIFEST_CONTENT },
+      (argv) => (argv[0] === 'npm' ? { code: 1, stderr: 'npm ERR! install failed' } : { code: 0 }),
+    );
+
+    const r = await createTddBootstrap(h.deps).run(plan(), REPO, { stack: 'vite-vue' });
+
+    expect(r.ok).toBe(false);
+    expect(r.rolledBack).toBe(true);
+    expect(r.error).toContain('installCommand');
+    expect(h.files.get(CONFIG_PATH)).toBe(originalConfig);
+  });
+
+  it('安装失败时保留第三方对既有计划文件的并发修改', async () => {
+    const originalConfig = 'export default { test: { include: ["legacy/**/*.spec.ts"] } };\n';
+    const concurrentConfig = 'export default { test: { include: ["concurrent/**/*.spec.ts"] } };\n';
+    const h = harness(
+      { [CONFIG_PATH]: originalConfig, [MANIFEST]: MANIFEST_CONTENT },
+      (argv) => {
+        if (argv[0] === 'npm') {
+          h.files.set(CONFIG_PATH, concurrentConfig);
+          return { code: 1, stderr: 'npm ERR! install failed' };
+        }
+        return { code: 0 };
+      },
+    );
+
+    const r = await createTddBootstrap(h.deps).run(plan(), REPO, { stack: 'vite-vue' });
+
+    expect(r.ok).toBe(false);
+    expect(r.rolledBack).toBe(false);
+    expect(r.error).toContain('rollback-conflict');
+    expect(h.files.get(CONFIG_PATH)).toBe(concurrentConfig);
   });
 
   it('exec 抛错（可执行文件缺失）不抛出，转为 ok=false + 回滚', async () => {
@@ -216,28 +284,23 @@ describe('tdd bootstrap', () => {
     const h = harness(freshRepo());
     const r = await createTddBootstrap(h.deps).run(plan(), REPO, { stack: 'python-pytest' });
 
-    expect(r).toEqual({
-      ok: true,
-      mode: 'fallback',
-      files: ['vitest.config.ts'],
-      deps: ['vitest'],
-      installCommand: ['npm', 'install', '--save-dev', 'vitest@3.2.4'],
-      probeCommand: ['npx', 'vitest', '--version'],
-      rolledBack: false,
-    });
-    expect(h.execCalls).toEqual([]);
-    expect(h.writes).toEqual([]);
+    expect(r.ok).toBe(true);
+    expect(r.mode).toBe('verified');
+    expect(r.rolledBack).toBe(false);
+    expect(h.writes).toEqual([CONFIG_PATH]);
+    expect(h.execCalls.map(call => call.argv[0])).toEqual(['npm', 'npx']);
   });
 
-  it('无 stack 或 enabled=false → fallback', async () => {
+  it('无 stack 仍使用批准计划执行；enabled=false 才 fallback', async () => {
     const h = harness(freshRepo());
     const noStack = await createTddBootstrap(h.deps).run(plan(), REPO);
-    expect(noStack.mode).toBe('fallback');
+    expect(noStack.mode).toBe('verified');
+    expect(h.execCalls).toHaveLength(2);
 
     const off = await createTddBootstrap(h.deps, { enabled: false }).run(plan(), REPO, { stack: 'vite-vue' });
     expect(off.mode).toBe('fallback');
     expect(off.ok).toBe(true);
-    expect(h.execCalls).toEqual([]);
+    expect(h.execCalls).toHaveLength(2); // only the first no-stack run executed
   });
 
   it('可自定义 verifiedStacks', async () => {

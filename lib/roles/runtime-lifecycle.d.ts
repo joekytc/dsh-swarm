@@ -1,4 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
+export declare function assertRoleRuntimeContextActive(ctx: Context): void;
+export declare function assertNoPendingRoleRuntimeCleanup(ctx: Context): void;
+/** Retry the previous owner's complete ordered teardown before a fresh Context installs. */
+export declare function retryPendingRoleRuntimeCleanup(ctx: Context): Promise<void> | undefined;
 /** Order role resource cleanup in one Cordis effect; preset registration drains before its guards. */
 export declare function ensureRoleRuntimeLifecycle(ctx: Context): void;
 /** Keep the guard effect alive until asynchronous preset installation has settled. */

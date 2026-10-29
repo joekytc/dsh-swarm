@@ -1,9 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
+import { describe, it, expect, vi } from 'vitest';
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
 import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
+import { canonicalizeAuthorizationPath } from '../../src/dispatcher/target-repo.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import type { Actor } from '../../src/domain/permissions.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -73,6 +78,98 @@ describe('kanban tools', () => {
     })).rejects.toThrow(/testing|must be a string/i);
   });
 
+  it('TDD 卡片修订先预检、再要求人类确认，并追加审计版本', async () => {
+    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-card-tool-'))));
+    const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+    const plan = {
+      version: 1 as const, mode: 'tdd' as const,
+      existingRunner: {
+        runner: 'Vitest', command: ['pnpm', 'vitest', 'run', 'tests/a.test.js'], source: 'package.json#vitest',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#vitest'],
+      },
+    };
+    const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, plan);
+    await service.approveSpecCard(card.id, 'human');
+    const revised = { ...plan, existingRunner: { ...plan.existingRunner, command: ['pnpm', 'vitest', 'run', 'tests/b.test.js'] } };
+    const preflight = vi.fn(async () => ({ ok: true as const, baseline: null, scope: { kind: 'explicit-files' as const, files: ['tests/b.test.js'] }, source: { ok: true as const, path: 'package.json', anchor: 'vitest' } }));
+    const ask = vi.fn(async () => ({ answers: [{ id: 'tdd-plan-approval', selected: ['取消并保持阻塞'] }] }));
+    const tools = buildSpecCardTools(service, () => ({ actor: 'human' as Actor }), preflight, { ask });
+    const inspect = tools.find((tool) => (tool as { name?: string }).name === 'spec_card_tdd_preflight')! as unknown as {
+      execute(args: { cardId: string; tddPlan: unknown }): Promise<unknown>;
+    };
+    const amend = tools.find((tool) => (tool as { name?: string }).name === 'spec_card_amend_tdd_plan')! as unknown as {
+      execute(args: { cardId: string; expectedRevision: number; tddPlan: unknown; reason: string; humanConfirmation?: string }): Promise<{ card: { tddPlanRevision: number } }>;
+    };
+
+    await expect(amend.execute({ cardId: card.id, expectedRevision: 0, tddPlan: revised, reason: 'scope correction' }))
+      .rejects.toThrow(/declined/);
+    expect((await service.snapshot()).specCards.get(card.id)?.tddPlanRevision ?? 0).toBe(0);
+    ask.mockImplementation(async () => ({ answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'] }] }));
+    expect((amend as unknown as { parameters: Record<string, unknown> }).parameters).not.toHaveProperty('humanConfirmation');
+    await expect(inspect.execute({ cardId: card.id, tddPlan: revised })).resolves.toMatchObject({ ok: true, scope: { files: ['tests/b.test.js'] } });
+    await expect(amend.execute({
+      cardId: card.id, expectedRevision: 0, tddPlan: revised,
+      reason: 'correct declared test scope',
+    })).resolves.toMatchObject({ card: { tddPlanRevision: 1 } });
+    await expect(amend.execute({ cardId: card.id, expectedRevision: 0, tddPlan: revised, reason: 'retry' })).rejects.toThrow(/stale/);
+    expect((await service.snapshot()).events.at(-1)).toMatchObject({
+      kind: 'spec-card/tdd-plan-amended', author: 'human',
+      payload: { reason: 'correct declared test scope', approval: { source: 'userQuestions', chainId: chain.id, specCardId: card.id, revision: 0, planSha256: expect.any(String) } },
+    });
+  });
+
+
+  it.each(['unavailable', 'missing-ui', 'incomplete', 'scan-change', 'plan-change', 'card-change'])('rechecks scoped amendment approval: %s', async (scenario) => {
+    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-recheck-'))));
+    const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+    const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, { version: 1, mode: 'tdd', docsOnly: true });
+    await service.approveSpecCard(card.id, 'human');
+    const candidate = { version: 1 as const, mode: 'unavailable' as const, unavailable: { reason: ' offline host ', evidence: ['README.md'] } };
+    const unresolved = { ok: false as const, code: 'tdd-runner-undetermined' as const, reason: 'undetermined', scan: { complete: true, outcomes: [{ path: 'package.json', status: 'absent' as const }], errors: [] } };
+    const preflight = vi.fn().mockResolvedValueOnce(scenario === 'incomplete' ? { ...unresolved, code: 'tdd-scan-incomplete', scan: { ...unresolved.scan, complete: false } } : unresolved)
+      .mockResolvedValueOnce(scenario === 'scan-change' ? { ...unresolved, scan: { ...unresolved.scan, outcomes: [] } } : unresolved);
+    const agent = { session: { id: 'card-root' } };
+    const ask = vi.fn(async (request: { agent?: unknown; signal?: AbortSignal }) => {
+      if (request.agent !== agent || !request.signal) throw new Error('confirmation lost execution identity or cancellation');
+      if (scenario === 'plan-change') candidate.unavailable.reason = 'different reason';
+      if (scenario === 'card-change') await service.amendSpecCardTddPlan(card.id, 0, { version: 1, mode: 'unavailable', unavailable: { reason: 'another candidate', evidence: ['policy'] } }, 'concurrent approval', 'human', { approval: { source: 'userQuestions', chainId: chain.id, specCardId: card.id, revision: 0, planSha256: tddPlanSha256({ version: 1, mode: 'unavailable', unavailable: { reason: 'another candidate', evidence: ['policy'] } }) } });
+      return { answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'] }] };
+    });
+    const tool = buildSpecCardTools(service, () => ({ actor: 'human' as Actor }), preflight, scenario === 'missing-ui' ? undefined : { ask }).find(t => t.name === 'spec_card_amend_tdd_plan')! as unknown as { execute(args: unknown, exec: { agent: unknown; signal: AbortSignal }): Promise<unknown> };
+    const result = tool.execute({ cardId: card.id, expectedRevision: 0, tddPlan: candidate, reason: 'offline approval' }, { agent, signal: new AbortController().signal });
+    if (scenario === 'unavailable') await expect(result).resolves.toMatchObject({ card: { tddPlanRevision: 1 } });
+    else await expect(result).rejects.toThrow();
+    const events = (await service.snapshot()).events.filter(e => e.kind === 'spec-card/tdd-plan-amended');
+    expect(events).toHaveLength(['unavailable', 'card-change'].includes(scenario) ? 1 : 0);
+    if (scenario === 'incomplete') expect(ask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the card and D task blocked when the chain changes during the second preflight', async () => {
+    const service = svc();
+    const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
+    const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, { version: 1, mode: 'tdd', docsOnly: true });
+    await service.approveSpecCard(card.id, 'human');
+    const task = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+    await service.claimTask(task.id, 'system');
+    await service.blockTask(task.id, 'tdd-plan-review-required: correct plan', 'system');
+    const candidate = { version: 1 as const, mode: 'unavailable' as const, unavailable: { reason: 'offline host', evidence: ['README.md'] } };
+    let calls = 0;
+    const preflight = async () => {
+      if (++calls === 2) await service.blockChain(chain.id, 'watchdog expired');
+      return { ok: false as const, code: 'tdd-runner-undetermined' as const, reason: 'undetermined', scan: { complete: true, outcomes: [], errors: [] } };
+    };
+    const agent = { session: { id: 'card-root' } };
+    const ask = async () => ({ answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'] }] });
+    const tool = buildSpecCardTools(service, () => ({ actor: 'human' }), preflight, { ask }).find(t => t.name === 'spec_card_amend_tdd_plan')! as unknown as { execute(args: unknown, exec: { agent: unknown; signal: AbortSignal }): Promise<unknown> };
+    await expect(tool.execute({ cardId: card.id, expectedRevision: 0, tddPlan: candidate, reason: 'correct plan', resumeTaskId: task.id }, { agent, signal: new AbortController().signal })).rejects.toThrow(/context.*changed|executing chain/);
+    expect(calls).toBe(2);
+    const state = await service.snapshot();
+    expect(state.chains.get(chain.id)?.status).toBe('blocked');
+    expect(state.tasks.get(task.id)?.status).toBe('blocked');
+    expect(state.specCards.get(card.id)?.tddPlanRevision ?? 0).toBe(0);
+    expect(state.events.filter(e => ['spec-card/tdd-plan-amended', 'task/unblocked'].includes(e.kind))).toHaveLength(0);
+  });
+
   it('Q2: kanban_chain 链级只读——链+规格卡+全卡(handoff/评论/blocked原因)+审计告警', async () => {
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kch-'))));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
@@ -112,12 +209,18 @@ describe('kanban tools', () => {
     expect(schema.properties?.metadata?.description).toContain('metadata.worktree_dir');
   });
 
-  it('kanban_complete: L1 schema 声明 metadata.delegation 为严格对象（additionalProperties:false + 必填整数）', () => {
+  // 新旧语义对照（总计划 v1.1 T12 Interfaces 行）：
+  //   旧形状 = { packages: integer, subagents: integer, reason?: string }（v1 派工规模计数留痕）
+  //   新形状 = { packages: Package[], attempts: Attempt[], recovery: Recovery, takeover: Takeover }
+  // T12 明确「Produces D delivery 中的 `delegation: { packages, attempts, recovery, takeover }`」，
+  // 且全文检索 `subagents` 在总计划中 0 次命中。旧形状保留在 v1 链，由 executionContractVersion 分流；
+  // 工具层在 v2 链上必须放行新形状，否则 D 按正式合同交付会在工具边界被拒。
+  it('kanban_complete: L1 schema 声明 metadata.delegation 为 T12 形状（packages/attempts/recovery/takeover）', () => {
     const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
     const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
       parameters: { properties: { metadata: { properties: { delegation: {
         additionalProperties?: boolean; required?: string[]; description?: string;
-        properties: Record<string, { type?: string; required?: boolean }>;
+        properties: Record<string, { type?: string; required?: boolean; items?: { properties?: Record<string, unknown> } }>;
       } } } } };
     };
     const delegation = t.parameters.properties.metadata.properties.delegation;
@@ -125,12 +228,15 @@ describe('kanban tools', () => {
     expect(delegation.additionalProperties).toBe(false);
     // DSL 的 property 级 `required: true` 在 dsh-tools 编译期收敛为对象级 required 数组
     // （runSchemaCompiler property-map-tail），故此处按编译产物断言必填键。
-    expect(delegation.required).toEqual(expect.arrayContaining(['packages', 'subagents']));
-    expect(delegation.required).toHaveLength(2);
-    expect(delegation.properties.packages.type).toBe('integer');
-    expect(delegation.properties.subagents.type).toBe('integer');
-    expect(delegation.properties.reason?.type).toBe('string');
-    expect(delegation.properties.reason?.required).toBeUndefined(); // reason 可选
+    expect(delegation.required).toEqual(expect.arrayContaining(['packages', 'attempts', 'recovery', 'takeover']));
+    expect(delegation.required).toHaveLength(4);
+    expect(delegation.properties.packages.type).toBe('array');
+    expect(delegation.properties.attempts.type).toBe('array');
+    expect(delegation.properties.recovery.type).toBe('object');
+    expect(delegation.properties.takeover.type).toBe('object');
+    // 旧形状的键不再出现在 v2 工具 schema 上（否则两套形状同时为真）。
+    expect(delegation.properties.subagents).toBeUndefined();
+    expect(delegation.properties.reason).toBeUndefined();
   });
 
   it('kanban_complete: L1 schema 声明 metadata.tdd 三键可选（runner/command/source）且不收紧 additionalProperties（legacy 卡兼容）', () => {
@@ -165,14 +271,25 @@ describe('kanban tools', () => {
     expect(check({ tdd: { command: ['go', 'test'] } })).toMatch(/metadata\.tdd\.command" must be a string/);
   });
 
-  it('kanban_complete: L1 用同源 validateJsonSchemaValue 校验 delegation——字符串数字/缺键/额外键被拒，合法放行', () => {
+  // 新旧语义对照：旧形状 { packages: integer, subagents: integer, reason? } 改为总计划 v1.1 T12 的
+  // { packages: Package[], attempts: Attempt[], recovery: Recovery, takeover: Takeover }。
+  // 断言强度不减：类型错/缺键/额外键仍被拒，且旧形状现在被明确拒绝（两套形状不得同时为真）。
+  it('kanban_complete: L1 用同源 validateJsonSchemaValue 校验 delegation（T12 形状）——类型错/缺键/额外键被拒，合法放行', () => {
     const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
     const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { parameters: Parameters<typeof validateJsonSchemaValue>[0] };
     const check = (delegation: unknown) => validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { delegation } }, '').join('; ');
-    expect(check({ packages: '2', subagents: 0 })).toMatch(/metadata\.delegation\.packages" must be an integer/);
-    expect(check({ packages: 1 })).toMatch(/missing required property "metadata\.delegation\.subagents"/);
-    expect(check({ packages: 1, subagents: 0, foo: 1 })).toMatch(/metadata\.delegation\.foo" is not a declared property/);
-    expect(check({ packages: 1, subagents: 0, reason: '单包' })).toBe('');
+    const valid = {
+      packages: [{ id: 'package-a', itemIds: ['item-a'], dependsOn: [], basisRefs: ['boundary-a'] }],
+      attempts: [],
+      recovery: { status: 'not-required', basisRefs: [], evidenceRefs: [], supportedEffort: null },
+      takeover: { status: 'not-taken-over', packageIds: [], evidenceRefs: [], preservedChangeRefs: [] },
+    };
+    expect(check({ ...valid, packages: '2' })).toMatch(/metadata\.delegation\.packages" must be an array/);
+    expect(check({ ...valid, attempts: undefined })).toMatch(/missing required property "metadata\.delegation\.attempts"/);
+    expect(check({ ...valid, foo: 1 })).toMatch(/metadata\.delegation\.foo" is not a declared property/);
+    // 旧形状的键不再被放行：subagents/reason 不是声明属性。
+    expect(check({ packages: 1, subagents: 0 })).toMatch(/metadata\.delegation\.subagents" is not a declared property/);
+    expect(check(valid)).toBe('');
     expect(validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { changed_files: ['a.ts'] } }, '')).toEqual([]);
   });
 
@@ -228,5 +345,383 @@ describe('kanban tools', () => {
     const state = await service.snapshot();
     expect(state.tasks.get(task.id)?.status).toBe('running');
     expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+  });
+});
+
+describe('kanban_create assembles the D target bindings from the approved chain', () => {
+  async function v2Chain(service: KanbanService, repo: string) {
+    const policyBody: PolicyBody = {
+      repo: { repoDir: repo, commonGitDir: null, baselineSha: null, targetBranch: 'main' },
+      targets: [{ id: 'target-a', text: 'Preserve behavior', mandatory: true }],
+      runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const policyRef = { id: 'policy-a', revision: 1, digest: canonicalDigest(policyBody) };
+    const policy = { ref: policyRef, body: policyBody, previous: null, sourceRefs: ['approval-a'] };
+    const approval = {
+      id: 'approval-a', requestId: 'approval-request-a', candidateDigest: policyRef.digest,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: repo },
+      decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: 1,
+    };
+    const artifacts = new MemoryExecutionArtifacts();
+    service.setContractArtifactStore(artifacts);
+    const admitted = approvedPolicyAdmission(policy, approval);
+    await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
+    return service.createChain({
+      title: 'v2 D target', ownerSessionId: 'owner', workspaceDir: repo,
+      executionContractVersion: 2,
+      v2Admission: admitted.v2Admission,
+      approvedPolicy: admitted.approvedPolicy,
+    }, 'human');
+  }
+
+  it('writes TARGET_REPO and TARGET_BRANCH into a v2 D card instead of asking the model to copy them', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-target-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    // The injected path is canonicalized exactly like the binding validation does.
+    expect(body).toContain('TARGET_REPO=' + canonicalizeAuthorizationPath(repo));
+    expect(body).toContain('TARGET_BRANCH=main');
+    expect(body).toContain('implement the plan');
+    expect(new KanbanService(new FileEventStore(dir)).snapshotSync().tasks.get(created.id)?.body).toBe(body);
+  });
+
+  it('leaves an existing TARGET_REPO marker to the binding validation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-target2-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-repo2-'));
+    const other = mkdtempSync(join(tmpdir(), 'kb-tool-other-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: 'TARGET_REPO=' + other,
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    // The body is not rewritten: the marker validation downstream decides whether
+    // it matches the approved binding.
+    expect(body).toContain('TARGET_REPO=' + other);
+    expect(body).not.toContain('TARGET_REPO=' + repo);
+  });
+
+  it('binds TARGET_BRANCH to the approved policy even when the spec card declares another branch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-target3-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-repo3-'));
+    const chain = await v2Chain(service, repo);
+    // The approved policy is the execution contract's only target-branch authority
+    // (RepoBinding in the master plan). The spec card field is a planning-era
+    // value that may drift after approval, so it must not become a second source.
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'drifted-branch');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    expect(body).toContain('TARGET_BRANCH=main');
+    expect(body).not.toContain('TARGET_BRANCH=drifted-branch');
+  });
+
+  it('injects GREENFIELD=1 into a v2 D card only when the approved spec card declares greenfield', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-greenfield-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-greenfield-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main', null, null, undefined, true);
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    // merge-gate consumes GREENFIELD=1 to establish the first merge baseline.
+    // The marker must come from the approved planning fact, not from the model.
+    expect(body).toContain('GREENFIELD=1');
+  });
+
+  it('does not inject GREENFIELD=1 when the approved spec card is not greenfield', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-nongreenfield-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-nongreenfield-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    expect(body).not.toContain('GREENFIELD=1');
+  });
+
+  it('still injects the approved greenfield fact when the body already carries TARGET_REPO', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-greenfield2-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-greenfield2-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main', null, null, undefined, true);
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}`,
+    });
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    // The approved greenfield fact must reach the D card even when the model
+    // supplied the repository marker itself; the marker stays untouched.
+    expect(body).toContain('GREENFIELD=1');
+    expect(body.match(/TARGET_REPO=/g)).toHaveLength(1);
+    expect(body).toContain('TARGET_BRANCH=main');
+  });
+
+  it('refuses to create a v2 D card whose body declares a target branch other than the approved policy', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-conflicting-branch-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-conflicting-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    // The body marker conflicts with the only approved branch authority.
+    await expect(create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}\nTARGET_BRANCH=other-branch`,
+    })).rejects.toThrow(/target branch/i);
+    const state = await service.snapshot();
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd')).toEqual([]);
+  });
+
+  it('refuses to create a v2 D card whose body carries a branch while no approved policy branch exists', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-no-policy-branch-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-no-policy-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+    // A real v2 chain always has an active policy, so the missing-authority
+    // case is expressed through the snapshot the tool reads.
+    const withoutPolicy = service.snapshotSync();
+    withoutPolicy.contracts!.active.delete(chain.id);
+    vi.spyOn(service, 'snapshot').mockResolvedValue(withoutPolicy);
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    await expect(create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}\nTARGET_BRANCH=body-main`,
+    })).rejects.toThrow(/target branch/i);
+    const state = await service.snapshot();
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd')).toEqual([]);
+  });
+
+  it('refuses to create a v2 D card whose body declares the target branch twice', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-duplicate-branch-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-duplicate-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    // Two branch declarations: the first matches the approved branch, the second
+    // conflicts. A single-match check would let the conflicting one survive.
+    await expect(create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}\nTARGET_BRANCH=main\nTARGET_BRANCH=other-branch`,
+    })).rejects.toThrow(/target branch/i);
+    const state = await service.snapshot();
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd')).toEqual([]);
+  });
+
+  it('refuses a v2 D card with conflicting branch declarations even when the repository is not approved yet', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-unapproved-repo-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-unapproved-repo-dir-'));
+    const chain = await v2Chain(service, repo);
+    // The spec card is still a draft: the repository binding is not authorized yet.
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    // The branch declarations are checked even though the repository binding is
+    // not resolved yet — an early return must not let them through.
+    await expect(create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}\nTARGET_BRANCH=main\nTARGET_BRANCH=other-branch`,
+    })).rejects.toThrow(/target branch/i);
+    const state = await service.snapshot();
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd')).toEqual([]);
+  });
+
+  it('refuses a v2 D card that declares an empty target branch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-empty-branch-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const repo = mkdtempSync(join(tmpdir(), 'kb-tool-empty-branch-repo-'));
+    const chain = await v2Chain(service, repo);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human', 'main');
+    await service.addSpecCardAttachment(card.id, {
+      name: 'repo', kind: 'file-prefetch', ref: repo,
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+
+    const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
+      execute(args: unknown): Promise<{ id: string }>;
+    };
+    await expect(create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
+      body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}\nTARGET_BRANCH=`,
+    })).rejects.toThrow(/target branch/i);
+    const state = await service.snapshot();
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd')).toEqual([]);
   });
 });

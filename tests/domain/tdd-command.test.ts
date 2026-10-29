@@ -58,6 +58,26 @@ describe('checkCommandSource（② source 出处锚，T2/T3）', () => {
       readFrom({ '/wt/feat/package.json': '{"bin":{"npx":"x"},"scripts":{"test":"dsh-runner"}}' }));
     expect(r.ok).toBe(true);
   });
+  it('包管理器 shim 命令可由 package.json 的 runner 依赖 source 证明', async () => {
+    const r = await checkCommandSource(wt, 'package.json#devDependencies.vitest', 'pnpm vitest run tests/a.test.js',
+      readFrom({ '/wt/feat/package.json': '{"devDependencies":{"vitest":"^3"}}' }));
+    expect(r.ok).toBe(true);
+  });
+  it('source 核验允许冻结命令里的安全 testFile 占位符', async () => {
+    const r = await checkCommandSource(wt, 'package.json#vitest', 'pnpm vitest run {testFile}',
+      readFrom({ '/wt/feat/package.json': '{"devDependencies":{"vitest":"^3"}}' }));
+    expect(r.ok).toBe(true);
+  });
+  it('Go 内置测试 runner 可由 go.mod module 锚与 go test 命令互证', async () => {
+    const r = await checkCommandSource(wt, 'go.mod#module', 'go test ./...',
+      readFrom({ '/wt/feat/go.mod': 'module example.com/app\n\ngo 1.23\n' }));
+    expect(r.ok).toBe(true);
+  });
+  it('.NET 测试 runner 可由 csproj 包引用与 dotnet test 命令互证', async () => {
+    const r = await checkCommandSource(wt, 'tests/App.Tests.csproj#Microsoft.NET.Test.Sdk', 'dotnet test tests/App.Tests.csproj',
+      readFrom({ '/wt/feat/tests/App.Tests.csproj': '<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.0.0" />\n<PackageReference Include="xunit" Version="2.0.0" />' }));
+    expect(r.ok).toBe(true);
+  });
   it('F5：仅有裸 `test` 单词（无 bin 落点）→ 不成立', async () => {
     const r = await checkCommandSource(wt, 'Makefile#test', 'go test ./...',
       readFrom({ '/wt/feat/Makefile': '# test\n' }));

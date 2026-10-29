@@ -1,7 +1,11 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { type CapabilitySnapshot } from '../domain/capability.js';
-import type { PlanningChecklist } from '../domain/planning-checklist.js';
+import { type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
+import { type ContractArtifactStore } from '../domain/execution-contract.js';
+import { type PlanningChecklist } from '../domain/planning-checklist.js';
+import { type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
 import type { PrefixRoutes } from '../config.js';
+import { type V2AdmissionMode, type V2ReadinessBinding, type V2ReadinessRequest } from '../domain/execution-contract-version.js';
 /** 防线D：/openspec: 建链后同步等待首张任务卡的最长时长与轮询间隔（fail-open：超时返回 pending，
  *  由链级看门狗接管）。可变对象供测试注入短值（vitest 文件级隔离）。 */
 export declare const OPENSPEC_FIRST_CARD: {
@@ -46,6 +50,23 @@ export interface OpenspecRouteDeps {
         ref: string;
         sha: string;
     } | null>;
+    /** 澄清期 TDD 预检；生产注入，测试可隔离。 */
+    preflightTddPlan?: (repoDir: string, ref: string | null, plan: unknown, baseline?: {
+        ref: string;
+        sha: string;
+    } | null) => Promise<TddPlanPreflightResult>;
+    /** Injected interface only; missing or unverifiable receipts block before chain creation. */
+    contractArtifactStore?: ContractArtifactStore;
+    /** Real top-level user confirmation seam for the exact acceptance chain request. */
+    userQuestions?: V2AcceptanceUserQuestions;
+    execution?: {
+        agent?: unknown;
+        signal?: AbortSignal;
+    };
+    v2Admission?: {
+        mode: V2AdmissionMode;
+        resolveReadiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
+    };
 }
 /** v2：/openspec: 建链——从清单机械映射规格卡六段 → 挂 file-prefetch(仓库 localPath)+kb(清单页) → 批准 → executing。 */
 export declare function handleOpenspecRoute(message: string, service: KanbanService, cfg: PrefixRoutes, planning: OpenspecPlanningInput, ownerSessionId: string, deps?: OpenspecRouteDeps): Promise<PrefixRouteResult>;

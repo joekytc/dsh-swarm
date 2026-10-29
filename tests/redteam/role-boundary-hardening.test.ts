@@ -96,7 +96,7 @@ describe('role boundary execution', () => {
   it('role setup fails when preset or scoped guard is missing', async () => {
     const { service, own } = await cards();
     const setup = createTaskSetup(
-      { ctx: {} as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
+      { ctx: { get: () => undefined } as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
       { task: own, taskId: own.id, isDExecute: false, dRepo: undefined, sessionCwd: dirs[0]! },
     );
     const base = { on: () => () => {}, tools: { register: () => () => {} } };
@@ -113,7 +113,7 @@ describe('role boundary execution', () => {
       session: { header: { id: `kbn-${own.id}`, cwd: dirs[0] }, append: () => {} },
     };
     const setup = createTaskSetup(
-      { ctx: {} as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
+      { ctx: { get: () => undefined } as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
       { task: own, taskId: own.id, isDExecute: false, dRepo: undefined, sessionCwd: dirs[0]! },
     );
     const tools = {

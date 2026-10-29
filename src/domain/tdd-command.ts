@@ -87,7 +87,8 @@ export async function checkCommandSource(
   try { content = await readFile(abs); } catch { content = null; }
   if (content === null)
     return { ok: false, reason: `source 文件不可读：期望 ${abs}（worktree ${worktreeDir} 内的 '${rel}'）——确认该文件已随实施提交进 worktree` };
-  const parsed = parseArgvCommand(command);
+  const commandForParse = command.replace(/\{testFile\}/g, 'tests/__planned_test_file__.test.ts');
+  const parsed = parseArgvCommand(commandForParse);
   const bin = parsed.ok ? parsed.bin : '';
   const sub = parsed.ok ? firstNonOptionArg(parsed.args) : '';
   const body = content;
@@ -96,6 +97,7 @@ export async function checkCommandSource(
     const n = needle.trim();
     return n.length > 0 && (body.includes(n) || collapsed.includes(collapse(n)));
   };
+  if (manifestRunnerSourceMatches(rel, anchor, parsed, body)) return { ok: true };
   // ① 完整命令串（最强锚：命令逐字落在项目文件里）
   if (hit(command)) return { ok: true };
   // ② bin + 首个非选项参数（`go test` / `vitest run` / `npx vitest`）
@@ -108,6 +110,53 @@ export async function checkCommandSource(
     reason: `source 锚不成立：${abs} 未命中——期望命中①完整命令串 '${command}'、`
       + `②'${bin} ${sub}'（bin + 首个非选项参数）、或③ bin '${bin}' 与锚段 ${segs.map((s) => `'${s}'`).join('+')} 同现`,
   };
+}
+
+/** Manifest anchors name a declared runner or script; package-manager/compiler shims may
+ * differ from the command text embedded in the manifest. */
+function manifestRunnerSourceMatches(
+  rel: string,
+  anchor: string,
+  parsed: ParseArgvResult,
+  content: string,
+): boolean {
+  if (!parsed.ok) return false;
+  const args = [parsed.bin, ...parsed.args].map((token) => token.toLowerCase());
+  const has = (...names: string[]) => names.some((name) => args.includes(name));
+  if (rel === 'go.mod' && anchor === 'module') return /^\s*module\s+\S+/m.test(content) && has('go') && has('test');
+  if (rel === 'Cargo.toml' && anchor === 'package') return /^\s*\[package\]\s*$/m.test(content) && has('cargo') && has('test');
+  if (['pyproject.toml', 'requirements.txt'].includes(rel) && anchor === 'pytest') {
+    return /\bpytest\b/i.test(content) && (has('pytest') || (has('python', 'python3') && args.includes('-m')));
+  }
+  if (rel === 'pom.xml' && anchor === 'test') return /junit|surefire/i.test(content) && has('mvn') && has('test');
+  if (['build.gradle', 'build.gradle.kts'].includes(rel) && anchor === 'testImplementation') {
+    return /testImplementation|useJUnitPlatform|junit/i.test(content) && has('test') && has('gradle', 'gradlew');
+  }
+  if (rel.endsWith('.csproj') && anchor === 'Microsoft.NET.Test.Sdk') {
+    return /Microsoft\.NET\.Test\.Sdk/i.test(content) && has('dotnet') && has('test');
+  }
+  if (rel !== 'package.json') return false;
+  let pkg: Record<string, unknown>;
+  try {
+    const value: unknown = JSON.parse(content);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    pkg = value as Record<string, unknown>;
+  } catch { return false; }
+  if (anchor.startsWith('scripts.')) {
+    const key = anchor.slice('scripts.'.length);
+    const scripts = pkg['scripts'];
+    return !!scripts && typeof scripts === 'object' && !Array.isArray(scripts)
+      && Object.hasOwn(scripts, key) && args.some((token) => token === key.toLowerCase());
+  }
+  const dependency = anchor.startsWith('devDependencies.') ? anchor.slice('devDependencies.'.length)
+    : anchor.startsWith('dependencies.') ? anchor.slice('dependencies.'.length) : anchor;
+  const declared = ['dependencies', 'devDependencies'].some((sectionName) => {
+    const section = pkg[sectionName];
+    return !!section && typeof section === 'object' && !Array.isArray(section) && Object.hasOwn(section, dependency);
+  });
+  if (!declared) return false;
+  const commandNames = new Set([dependency.toLowerCase(), dependency.split('/').at(-1)!.toLowerCase()]);
+  return args.some((token) => commandNames.has(token));
 }
 
 /** 首个非选项参数（`npx --no-install vitest run` → `vitest`；`go test ./...` → `test`）。 */

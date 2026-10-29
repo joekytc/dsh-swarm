@@ -4,11 +4,25 @@ import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { mkdtempSync, realpathSync, rmSync, readFileSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, readFileSync, existsSync, symlinkSync, utimesSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
+import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
+import { acquireCreationAdmission, admissionExists, hasStableIdentity } from '../../src/dispatcher/session-admission.js';
+import { spawnSync } from 'node:child_process';
+
+function exitedAdmissionOwner(dir: string, taskId: string): void {
+  const moduleUrl = new URL('../../src/dispatcher/session-admission.ts', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e',
+    `import { acquireCreationAdmission } from ${JSON.stringify(moduleUrl)};
+    const held = acquireCreationAdmission(${JSON.stringify(dir)}, ${JSON.stringify(taskId)});
+    console.log(JSON.stringify({ acquired: held.acquired, verified: held.verify() }));`],
+  { encoding: 'utf8', timeout: 10_000 });
+  expect(child.status).toBe(0);
+  expect(JSON.parse(child.stdout.trim())).toEqual({ acquired: true, verified: true });
+}
 
 type FakeAgent = { followup: ReturnType<typeof vi.fn>; whenIdle: ReturnType<typeof vi.fn>; session: { seq: number; snapshotEvents(fromSeq?: number, toSeqExclusive?: number): unknown[] } };
 
@@ -87,10 +101,12 @@ function turnEndFake(turns: Array<{ type: string; time?: number; data: Record<st
   };
 }
 
-async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string) {
+async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string, v2 = false) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-'));
-  const svc = new KanbanService(new FileEventStore(dir));
-  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+  const store = new FileEventStore(dir);
+  if (v2) await seedControlledV2Chain(store, { id: 'ch_v2_runner', title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' });
+  const svc = new KanbanService(store);
+  const chain = v2 ? (await svc.snapshot()).chains.get('ch_v2_runner')! : await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', targetBranch);
   await svc.approveSpecCard(card.id, 'human');
   const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
@@ -98,8 +114,8 @@ async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 
 }
 
 /** 假 ctx：经 get('agents') 提供 agents（cordis 4 可选服务读取路径）。 */
-function fakeCtx(agents: unknown) {
-  return { get: (name: string) => (name === 'agents' ? agents : undefined) };
+function fakeCtx(agents: unknown, extras: Record<string, unknown> = {}) {
+  return { get: (name: string) => (name === 'agents' ? agents : extras[name]) };
 }
 
 /** 假工具注册表（对齐宿主 ToolRuntime 能力子集）：register 记录、get 按 name 查（幂等修复校验用）。 */
@@ -150,6 +166,396 @@ async function runRoleCaptureGuards(assignee: 'p' | 'w' | 'pt', mode: 'openspec'
 }
 
 describe('AgentRunner', () => {
+  it('resumes a v2 claimed task when the stored session exists without a creation receipt', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      await svc.claimTask(t.id, 'system');
+      await svc.failTask(t.id, 'old failed startup', 'system', { infra: true });
+      const agents = { create: vi.fn(), resume: vi.fn(async () => ({ agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) } })), get: vi.fn() };
+      const persistence = { stat: vi.fn(async () => ({ header: { id: t.sessionId, cwd: '/ws/main' } })) };
+      await new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient).runTask(t.id);
+      const state = await svc.snapshot();
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocks a v2 task whose stored session header conflicts with the task, even without a receipt', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(), resume: vi.fn(), get: vi.fn() };
+      // 存储里的会话 cwd 与本卡链工作区不符：无回执时同样不得盲用
+      const persistence = { stat: vi.fn(async () => ({ header: { id: t.sessionId, cwd: '/somewhere/else' } })), flush: vi.fn() };
+      await new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient).runTask(t.id);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('blocked');
+      expect(state.events.findLast((event) => event.taskId === t.id && event.kind === 'task/blocked')?.payload['reason']).toContain('session-identity-unknown');
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('retries create and spends no role attempts after the first v2 create fails before a receipt', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(async () => { throw new Error('spawn setup failed'); }), resume: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      let state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('failed');
+      expect(state.tasks.get(t.id)!.attempts).toBe(0);
+      await runner.runTask(t.id);
+      state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('failed');
+      expect(state.tasks.get(t.id)!.attempts).toBe(0);
+      expect(agents.create).toHaveBeenCalledTimes(2);
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('writes the full v2 spawn stack and session decision to dispatcher.log', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: async () => { throw new Error('spawn stack marker'); } };
+      const persistence = { stat: async () => undefined, flush: async () => {} };
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      const log = readFileSync(join(dir, 'dispatcher.log'), 'utf8');
+      expect(log).toContain('decision=create');
+      expect(log).toContain('Error: spawn stack marker');
+      expect(log).toContain('agent-runner.test.ts');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('records a durable v2 creation receipt and resumes only while the stored session matches', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      let stored = false;
+      const persistence = {
+        stat: vi.fn(async () => stored ? { header: { id: t.sessionId, cwd: '/ws/main' } } : undefined),
+        flush: vi.fn(async () => { stored = true; }),
+      };
+      const calls: string[] = [];
+      const agents = {
+        create: vi.fn(async (o: unknown) => { calls.push('create'); return fakeCreate({ completes: false, svc, taskId: t.id })(o); }),
+        resume: vi.fn(async (o: unknown) => { calls.push('resume'); return fakeCreate({ completes: true, svc, taskId: t.id, metadata: { ref: '/ws' } })(o); }),
+      };
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      let state = await svc.snapshot();
+      expect(state.events.filter((event) => event.taskId === t.id && event.kind === 'task/session-created')).toHaveLength(1);
+      await runner.runTask(t.id);
+      state = await svc.snapshot();
+      expect(calls).toEqual(['create', 'resume']);
+      expect(state.events.filter((event) => event.taskId === t.id && event.kind === 'task/session-created')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocks v2 resume when a receipt exists but the stored session disappeared', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      let stored = false;
+      const persistence = { stat: vi.fn(async () => stored ? { header: { id: t.sessionId, cwd: '/ws/main' } } : undefined), flush: vi.fn(async () => { stored = true; }) };
+      const agents = { create: fakeCreate({ completes: false, svc, taskId: t.id }), resume: vi.fn() };
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      stored = false;
+      await runner.runTask(t.id);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('blocked');
+      expect(state.events.findLast((event) => event.taskId === t.id && event.kind === 'task/blocked')?.payload['reason']).toContain('session-missing');
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('admits at most one v2 creator across two dispatcher service instances', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-v2-race-'));
+    try {
+      const store = new FileEventStore(dir);
+      const chain = await seedControlledV2Chain(store, { id: 'ch_v2_race', title: 'race', ownerSessionId: 's', workspaceDir: '/ws/main' });
+      const first = new KanbanService(store);
+      const card = await first.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await first.approveSpecCard(card.id, 'human');
+      const task = await first.createTask({ chainId: chain.id, title: 'race', assignee: 'w', mode: 'file' }, 'v');
+      const second = new KanbanService(new FileEventStore(dir));
+      let stored = false;
+      const persistence = { stat: async () => stored ? { header: { id: task.sessionId, cwd: '/ws/main' } } : undefined, flush: async () => { stored = true; } };
+      let creations = 0;
+      const agents = { create: async () => {
+        creations++;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { agent: { followup: vi.fn(), whenIdle: vi.fn(), session: mockSession([]) } };
+      } };
+      // 两个实例共享同一个 storageDir —— 跨实例准入占位必须落在共享存储上。
+      const config = stubConfigProvider({ storageDir: dir });
+      const left = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, first, config, {} as WikiVaultClient);
+      const right = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, second, config, {} as WikiVaultClient);
+      await Promise.allSettled([left.runTask(task.id), right.runTask(task.id)]);
+      expect(creations).toBe(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rechecks durable session existence inside admission after another instance finished creation', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    let releaseRead: (value: undefined) => void = () => {};
+    let readStarted: () => void = () => {};
+    const started = new Promise<void>(resolve => { readStarted = resolve; });
+    const paused = new Promise<undefined>(resolve => { releaseRead = resolve; });
+    try {
+      const other = new KanbanService(new FileEventStore(dir));
+      let stored = false;
+      const stat = async () => stored ? { header: { id: t.sessionId, cwd: '/ws/main' } } : undefined;
+      const persistence = { stat, flush: async () => { stored = true; } };
+      let firstRead = true;
+      const delayedPersistence = { ...persistence, stat: async () => {
+        if (firstRead) { firstRead = false; readStarted(); return paused; }
+        return stat();
+      } };
+      const agents = { create: vi.fn(async () => ({ agent: {
+        followup: vi.fn(), whenIdle: vi.fn(), session: mockSession([]),
+      } })), resume: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const delayedClaim = vi.spyOn(other, 'claimTask');
+      const delayed = new AgentRunner(fakeCtx(agents, { sessionPersistence: delayedPersistence }) as never,
+        other, config, {} as WikiVaultClient).runTask(t.id);
+      await started;
+      await new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never,
+        svc, config, {} as WikiVaultClient).runTask(t.id);
+      releaseRead(undefined);
+      await delayed;
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      expect(delayedClaim).not.toHaveBeenCalled();
+    } finally {
+      releaseRead(undefined);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips the second instance without touching the shared task when the admission is held', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(), resume: vi.fn(), get: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      // 外部实例已持有占位（模拟另一进程正在创建同一张卡的会话）
+      const held = acquireCreationAdmission(dir, t.id);
+      expect(held.acquired).toBe(true);
+      const before = (await svc.snapshot()).events.filter(event => event.taskId === t.id).length;
+      await runner.runTask(t.id);
+      const state = await svc.snapshot();
+      // 竞争失败方绝不能改变共享任务的状态：第一个实例仍在合法创建这张卡的会话。
+      expect(state.tasks.get(t.id)!.status).toBe('todo');
+      expect(state.events.filter(event => event.taskId === t.id)).toHaveLength(before);
+      expect(state.events.filter(event => event.taskId === t.id && event.kind === 'task/claimed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === t.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      held.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocks infrastructure admission errors without consuming attempts', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const admissionDir = join(dir, 'session-admission');
+      mkdirSync(admissionDir, { recursive: true });
+      writeFileSync(join(admissionDir, `${t.id}.lock`), 'broken-token');
+      writeFileSync(join(admissionDir, `${t.id}.ticket.broken-token`), '{invalid');
+
+      const createSpy = vi.fn();
+      const runner = new AgentRunner(
+        fakeCtx({ create: createSpy }, { sessionPersistence: { stat: vi.fn(async () => undefined), flush: vi.fn() } }) as never,
+        svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient,
+      );
+      await runner.runTask(t.id);
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)).toMatchObject({ status: 'blocked', attempts: 0 });
+      expect(state.events.some(event => event.taskId === t.id && event.kind === 'task/blocked'
+        && String(event.payload['reason']).startsWith('session-admission-failed:'))).toBe(true);
+      expect(createSpy).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('releases the v2 creation admission when the create attempt fails', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(async () => { throw new Error('spawn setup failed'); }), resume: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      // 占位必须已释放，否则下一次重派会被自己的陈旧占位挡住。
+      expect(admissionExists(dir, t.id)).toBe(false);
+      const second = acquireCreationAdmission(dir, t.id);
+      expect(second.acquired).toBe(true);
+      second.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps a live creation admission fresh so it is not reclaimed as stale', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-v2-heartbeat-'));
+    try {
+      const held = acquireCreationAdmission(dir, 't_heartbeat');
+      expect(held.acquired).toBe(true);
+      // 把占位的 mtime 推到很久以前（模拟持有者很久没刷新）
+      const stale = new Date(Date.now() - 60 * 60_000);
+      utimesSync(join(dir, 'session-admission', 't_heartbeat.lock'), stale, stale);
+      // 心跳刷新后，占位不再被视为陈旧 → 另一个实例取不到占位。
+      held.heartbeat();
+      const second = acquireCreationAdmission(dir, 't_heartbeat');
+      expect(second.acquired).toBe(false);
+      held.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('refuses to reclaim a stale lock while its holder is still alive', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-v2-lease-alive-'));
+    try {
+      // A live PID with the same birth identity remains owner even when stale.
+      // 持有者可能只是事件循环被阻塞，回收会让两个实例同时为同一张卡创建会话。
+      const holder = acquireCreationAdmission(dir, 't_alive');
+      expect(holder.acquired).toBe(true);
+      const stale = new Date(Date.now() - 60 * 60_000);
+      utimesSync(join(dir, 'session-admission', 't_alive.lock'), stale, stale);
+      const reclaimer = acquireCreationAdmission(dir, 't_alive');
+      expect(reclaimer.acquired).toBe(false);
+      expect(reclaimer.reason).toBe('busy');
+      // 占用者仍然是原持有者。
+      expect(holder.verify()).toBe(true);
+      holder.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('reclaims a stale lock only after its holder is gone', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-v2-lease-dead-'));
+    try {
+      // A real exited process leaves its owner record; recovery proves death.
+      exitedAdmissionOwner(dir, 't_dead');
+      const stale = new Date(Date.now() - 60 * 60_000);
+      utimesSync(join(dir, 'session-admission', 't_dead.lock'), stale, stale);
+      const successor = acquireCreationAdmission(dir, 't_dead');
+      expect(successor.acquired).toBe(true);
+      expect(admissionExists(dir, 't_dead')).toBe(true);
+      const third = acquireCreationAdmission(dir, 't_dead');
+      expect(third.acquired).toBe(false);
+      successor.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not let a reclaimed stale holder delete the successor admission', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-v2-successor-'));
+    try {
+      exitedAdmissionOwner(dir, 't_successor');
+      const stale = new Date(Date.now() - 60 * 60_000);
+      utimesSync(join(dir, 'session-admission', 't_successor.lock'), stale, stale);
+      const successor = acquireCreationAdmission(dir, 't_successor');
+      expect(successor.acquired).toBe(true);
+      // 旧持有者若仍持有旧 inode 的硬链接，释放动作不得删掉继任者的占位。
+      const staleHold = join(dir, 'session-admission', 't_successor.hold.dead');
+      writeFileSync(staleHold, 'dead-token');
+      const staleHolder = {
+        release: () => { try { unlinkSync(staleHold); } catch { /* 忽略 */ } },
+        heartbeat: () => { /* 忽略 */ },
+        verify: () => false,
+      };
+      staleHolder.release();
+      expect(admissionExists(dir, 't_successor')).toBe(true);
+      const third = acquireCreationAdmission(dir, 't_successor');
+      expect(third.acquired).toBe(false);
+      successor.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('releases the v2 creation admission on an early-return path (no model candidates)', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      // 模型候选全部不可用 → block(model-unavailable) 提前返回；占位必须已释放。
+      const agents = { create: vi.fn(), resume: vi.fn(), get: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir, roles: { models: { w: { provider: 'nope', model: 'nope' } } } });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      // 提前返回路径也不能留下占位，否则后续调度永远见到 busy。
+      expect(admissionExists(dir, t.id)).toBe(false);
+      const next = acquireCreationAdmission(dir, t.id);
+      expect(next.acquired).toBe(true);
+      next.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('treats an unusable inode identity as fail-closed rather than equal', () => {
+    // 部分网络/FUSE 挂载的 stat 返回 ino=0：此时无法区分「占位仍是自己那份」与「已被易主」，
+    // 把它当成有效身份会把两个不同文件判成同一 inode → 误删他人占位。
+    expect(hasStableIdentity({ ino: 0 })).toBe(false);
+    expect(hasStableIdentity({ ino: -1 })).toBe(false);
+    expect(hasStableIdentity({ ino: Number.NaN })).toBe(false);
+    expect(hasStableIdentity({ ino: 12345 })).toBe(true);
+  });
+
+  it('does not create a session when the admission was reclaimed by another instance', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(), resume: vi.fn(), get: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      // 模拟陈旧回收：占位在我们取准入之后、create 之前被另一实例易主。
+      const original = acquireCreationAdmission(dir, t.id);
+      expect(original.acquired).toBe(true);
+      const successor = acquireCreationAdmission(dir, t.id);
+      expect(successor.acquired).toBe(false);
+      // 直接把占位易主（模拟回收后被他人接管）
+      rmSync(join(dir, 'session-admission', `${t.id}.lock`), { force: true });
+      writeFileSync(join(dir, 'session-admission', `${t.id}.lock`), 'someone-else');
+      // 持有者在使用准入前复核 → 发现占位已易主 → 放弃创建。
+      expect(original.verify()).toBe(false);
+      original.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('skips the v2 create when the admission was reclaimed before the create call', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const agents = { create: vi.fn(), resume: vi.fn(), get: vi.fn() };
+      const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      // claim 发生在「取准入」与「create」之间 —— 在这里把占位易主，
+      // 模拟陈旧回收后被另一实例接管。
+      const realClaim = svc.claimTask.bind(svc);
+      (svc as unknown as { claimTask: (id: string, actor: never) => Promise<unknown> }).claimTask =
+        async (id: string, actor: never) => {
+          const claimed = await realClaim(id, actor);
+          rmSync(join(dir, 'session-admission', `${t.id}.lock`), { force: true });
+          writeFileSync(join(dir, 'session-admission', `${t.id}.lock`), 'someone-else');
+          return claimed;
+        };
+      await runner.runTask(t.id);
+      // 持有者复核发现占位已易主 → 放弃创建，不得建会话。
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('releases the v2 creation admission after a successful create', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      let stored = false;
+      const persistence = {
+        stat: vi.fn(async () => stored ? { header: { id: t.sessionId, cwd: '/ws/main' } } : undefined),
+        flush: vi.fn(async () => { stored = true; }),
+      };
+      const agents = { create: fakeCreate({ completes: false, svc, taskId: t.id }), resume: vi.fn() };
+      const config = stubConfigProvider({ storageDir: dir });
+      const runner = new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, config, {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      expect(admissionExists(dir, t.id)).toBe(false);
+      expect(svc.snapshotSync().events.filter(event => event.taskId === t.id && event.kind === 'task/session-created')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('runs a task to completion', async () => {
     const { svc, dir, t } = await setupTask(true);
     try {
@@ -1526,7 +1932,14 @@ describe('AgentRunner checklist contract injection', () => {
       const { svc, dir, t, contract } = await setupChecklistChain(assignee, mode, { v1: true });
       try {
         const captured: string[] = [];
-        const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
+        const runner = new AgentRunner(
+          fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never,
+          svc,
+          stubConfigProvider(),
+          {} as unknown as WikiVaultClient,
+          undefined,
+          { probeOcrFn: async () => ({ installed: true, version: '0.1.0-test', binPath: '/usr/local/bin/ocr' }) },
+        );
         await runner.runTask(t.id);
         const text = captured.join('\n');
         expect(text.includes('## OpenSpec checklist contract')).toBe(expectSection);

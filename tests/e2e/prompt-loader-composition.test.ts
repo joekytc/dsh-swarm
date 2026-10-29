@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildContext } from '../../lib/dispatcher/task-context.js';
 import { PHASE_INSTRUCTIONS } from '../../lib/dispatcher/phase-model.js';
+import { PHASE_INSTRUCTIONS as SOURCE_PHASE_INSTRUCTIONS } from '../../src/dispatcher/phase-model.js';
+import { LEGACY_PHASE_INSTRUCTIONS } from '../../src/dispatcher/legacy-role-instructions.js';
 import { Config, type KanbanConfig } from '../../lib/config.js';
 
 describe('published dsh-swarm prompt composition', () => {
@@ -109,32 +111,69 @@ describe('published dsh-swarm prompt composition', () => {
       pt: stable(buildContext(configProvider, pt, state, false)),
       dt: stable(buildContext(configProvider, dt, state, false)),
     };
-    expect(messages.templates.p).toContain('implementationPackageCount > 2');
-    expect(messages.templates.p).toContain('implementationPackageCount <= 2');
-    expect(messages.templates.p).toContain('1/2 包且满足全部反向条件时 needed=false');
-    expect(messages.templates.p).toContain('3 包或 1 包命中高风险时 needed=true');
-    expect(messages.templates.p).toContain('needed=true/false 均须填写 reason');
-    expect(messages.templates.p).toContain('reason 简要列出各实现包及其独立验收边界、implementationPackageCount、命中的高风险项');
-    expect(messages.templates.p).not.toContain('tasks ≥8');
-    expect(messages.templates.p).not.toContain('tasks <8');
+    // Source intent and packaged legacy behavior are separate acceptance surfaces.
+    expect(SOURCE_PHASE_INSTRUCTIONS.p).toBe('## P 阶段任务\n按本轮 P 角色合同形成计划与风险判定。');
     const dPrompt = buildContext(configProvider, d, state, false);
     const dReworkPrompt = buildContext(configProvider, { ...d, reworkOfTaskId: 'source-d-task' }, state, false);
-    expect(PHASE_INSTRUCTIONS.d).toContain('只有 gates.enabled=true');
-    expect(PHASE_INSTRUCTIONS.d).toContain('不能声称命令已运行');
+    expect(SOURCE_PHASE_INSTRUCTIONS.d).toContain('按本轮 D 角色合同实施当前生效计划并交付。');
+    // The v2 stage intent no longer carries role duties, and it must not ask
+    // the model to self-report the greenfield marker: on a v2 chain the
+    // approved spec card fact drives the marker injection, and the scaffold
+    // obligation reaches the role through the role contract view.
+    expect(SOURCE_PHASE_INSTRUCTIONS.d).not.toContain('greenfield scaffold');
+    expect(SOURCE_PHASE_INSTRUCTIONS.d).not.toContain('GREENFIELD=1');
+    // The legacy chain keeps its original stage body verbatim.
+    expect(LEGACY_PHASE_INSTRUCTIONS.d).toContain('greenfield scaffold');
+    expect(SOURCE_PHASE_INSTRUCTIONS['d']!.length).toBeLessThanOrEqual(900);
     for (const prompt of [dPrompt, dReworkPrompt]) {
       expect(prompt).toContain('gates.enabled=true');
       expect(prompt).toContain('complete 本身不证明命令运行');
     }
-    expect(messages.templates.dt).toContain('D-gate execution 标记为 unverified');
-    expect(messages.templates.dt).toContain('报告证据缺口');
-    expect(messages.templates.dt).toContain('不得重跑任意 D 命令或绕过 DT 只读 guard');
+    // The stage kernel no longer carries the legacy role duties, so the
+    // compensation has to be proven at the packaged level: the legacy prompt
+    // body is the only place that still tells P/PT/DT what to write and what
+    // not to do. If the compensation were dropped, the legacy chain would
+    // silently lose these obligations.
+    expect(messages.p).toContain('## Legacy execution contract');
+    expect(messages.p).toContain('artifacts_path');
+    expect(messages.p).toContain('checklist_contract(v1)');
+    expect(messages.p).toContain('只读仓库，不运行建构建或测试');
+    expect(messages.pt).toContain('## Legacy execution contract');
+    expect(messages.pt).toContain('review_evidence={verdict,issues}');
+    expect(messages.pt).toContain('需求映射、完整性、逻辑一致性、结构准备度');
+    expect(messages.dt).toContain('## Legacy execution contract');
+    expect(messages.dt).toContain('review-tool-unavailable');
+    expect(messages.dt).toContain('不重跑 D 任意命令');
+    // The D legacy duties are compensation for the removed stage kernel, so
+    // the delegation rule has to survive at the packaged level too.
+    expect(dPrompt).toContain('## Legacy execution duties');
+    expect(dPrompt).toContain('子代理驱动');
+    expect(dPrompt).toContain('委派深度上限 1 层');
+    expect(SOURCE_PHASE_INSTRUCTIONS.dt).toBe('## DT 阶段任务\n按本轮 DT 角色合同评审当前实现。');
+    expect(messages.dt).toContain('只有 task/gate-passed 证明系统已执行冻结 command');
+    expect(messages.dt).toContain('不得从 D complete/handoff 推断命令已运行');
+    expect(messages.dt).toContain('不得重跑任意 D 命令');
+    expect(SOURCE_PHASE_INSTRUCTIONS['dt']!.length).toBeLessThanOrEqual(900);
     expect(messages.dt).toContain(`latest task/gate-skipped seq=${gateSkippedSeq} status=unverified (D parent <d-task>)`);
     expect(messages.dt).not.toContain('gates disabled; no gate command ran');
+    expect(messages.dt).toContain('测试验收范围以 SpecCard 冻结的 TddPlan 为准');
+    expect(messages.dt).toContain('成功的 D 闸会把实际执行的 runner/command/source 规范回 D handoff');
+    expect(messages.dt).not.toContain('测试验收范围：按 D 声明的 tdd.runner/tdd.command 评估');
     expect(messages).toMatchInlineSnapshot(`
       {
         "dt": "# Task <dt-task>: Implementation review
 
+      executionContractMode=legacy
+
       assignee=dt mode=review-impl
+
+      ## Legacy execution contract
+      - KB mode=not-applicable
+      - Legacy 实证范围：D 的交付提交/worktree、范围、规格映射、构建/类型检查和测试证据；如果缺少 D 闸记录，把执行标为 unverified，不重跑 D 任意命令。
+      - 按当前注入的 reviewEngine.mode 使用 ocr_review；托管不可用时只按合同允许的委托只读评审，缺少评审引擎才 block review-tool-unavailable。
+      - 交付 review_evidence={verdict,issues,...}。legacy test 形状必须为 test = { exit: 0, runner: "<D 声明的 runner>" }；critical/high 问题须附定位、触发、依据、影响与真实证据，证据文件首行为 [exit code: N]。
+      - Red evidence 可用测试提交早于实现、同提交 tdd.red.exit!=0 或真实输出证明；只读核对 tasks.md，不代勾、不修源码、不提交、不注入凭据。
+      - 按系统反馈处理可纠正的字段与引用；能力故障先恢复，权限或批准边界变化交既定流程，不绕过 ToolGuard。
 
       权限提示：你的权限范围固定在会话工作区（workspace-write），越权操作（如 sandbox_permissions 升级写工作区外）会被自动拒绝且不可重试。遇到拒绝不要重试被拒操作，改用工作区内可行方式记录结果，然后调用 kanban_complete。
 
@@ -146,7 +185,7 @@ describe('published dsh-swarm prompt composition', () => {
       ## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）
       - reviewEngine.mode = managed（managed: provider=fixture model=fixture-model）
       - 托管：调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）
-      - 测试验收范围：按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估（\`review_evidence.test.runner\` 必须与 D 声明逐字一致，D 无声明时回落 vitest）；D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，只有 task/gate-passed 证明闸已执行 D 声明命令并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能单凭事件类型推断执行。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
+      - 测试验收范围以 SpecCard 冻结的 TddPlan 为准；成功的 D 闸会把实际执行的 runner/command/source 规范回 D handoff，review_evidence.test.runner 必须与该 canonical runner 一致（D 无 runner 声明时回落 vitest）。D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，只有 task/gate-passed 证明系统已执行冻结 command（含按 tdd.test_files 展开的占位符）并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能单凭事件类型推断执行。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
       - 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。
 
       ## D gate event summary (read-only)
@@ -173,7 +212,18 @@ describe('published dsh-swarm prompt composition', () => {
       - 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得代勾任何 tasks.md。",
         "p": "# Task <p-task>: Plan
 
+      executionContractMode=legacy
+
       assignee=p mode=openspec
+
+      ## Legacy execution contract
+      - KB mode=not-applicable
+      - 基于批准规格和父任务交接写出 proposal.md/design.md/tasks.md；仓库事实不足时只读查证，不查外网。
+      - 交接 metadata 带 artifacts_path 绝对路径、合法 pt_decision 与 checklist_contract(v1)。needed=true/false 均写具体 reason；按实现包和实质风险判断，不以文档数量机械触发。
+      - tasks.md 每项须有单一、可独立核对的完成终态并保留 marker \`<!-- dsh-task:<ref> -->\`，交付时保持 [ ]；proposal.md 含「上游协议遵循说明」，只对账规格卡声明的协议。
+      - testing 段与冻结的 SpecCard.tddPlan 逐字对齐 runner/command/source/testFiles，不引入计划外 runner、依赖或测试框架。
+      - 只读仓库，不运行建构建或测试，不改源码、不执行 Git、不安装依赖；不改规格卡、不写 KB、不建卡。
+      - 按系统反馈处理可纠正的字段与引用；能力故障先恢复，权限或批准边界变化交既定流程，不绕过 ToolGuard。
 
       ## Body
       P_INCREMENT
@@ -188,7 +238,17 @@ describe('published dsh-swarm prompt composition', () => {
       attachments: ",
         "pt": "# Task <pt-task>: Plan review
 
+      executionContractMode=legacy
+
       assignee=pt mode=review-plan
+
+      ## Legacy execution contract
+      - KB mode=not-applicable
+      - 只读核对需求映射、完整性、逻辑一致性、结构准备度及声明协议；环境、工具或凭证等需求外事项不得单独阻断。按 SpecCard.tddPlan 核对计划 testing。
+      - 交付 review_evidence={verdict,issues}，并带 artifacts_path 或 reviewPage。Issue 必须有定位、依据、问题和建议；pass 只列非阻塞建议。
+      - 复审逐条三态对账并保留旧 issue 的 refs、resolved 与 legacy: true 标记；先判断旧账是否清零，未修复项继续 fail，不因轮次自动降级批准标准。
+      - 只读源码和计划，不修改产物，不执行开发验证，不建卡、不改规格、不写 KB。
+      - 按系统反馈处理可纠正的字段与引用；能力故障先恢复，权限或批准边界变化交既定流程，不绕过 ToolGuard。
 
       权限提示：你的权限范围固定在会话工作区（workspace-write），越权操作（如 sandbox_permissions 升级写工作区外）会被自动拒绝且不可重试。遇到拒绝不要重试被拒操作，改用工作区内可行方式记录结果，然后调用 kanban_complete。
 
@@ -210,16 +270,12 @@ describe('published dsh-swarm prompt composition', () => {
 
         metadata={"artifacts_path":"/repo/openspec/changes/prompt-demo","pt_decision":{"needed":true,"reason":"multi-module change"},"checklist_contract":{"checklistContractVersion":1,"artifactsPath":"/repo/openspec/changes/prompt-demo","tasksPath":"/repo/openspec/changes/prompt-demo/tasks.md"}}",
         "templates": {
-          "dt": "## DT 最小任务兜底（实现校验+评审，只读）
-      依据完整注入的 \`Spec card (approved)\` 与 D handoff；评审目标是 metadata.branch 指向的 feature 分支，metadata.worktree_dir 定位仓库（而非 TARGET_BRANCH），不猜目标。评审基准只用 DT 上下文 target_branch；缺失则不得猜测或调用 ocr_review，调用 kanban_block(reason 含 target-branch-unresolved) 请求补充分支。核对 changed_files、commit/push、TDD；按 D 声明的 \`tdd.runner\`/\`tdd.command\` 评估测试证据并留存 test/build/typecheck/lint/diff/git 证据。D 卡 complete 本身不证明闸已执行；只有 task/gate-passed 证明闸已执行 D 声明命令并接受结果，task/gate-skipped 或无事件为 unverified，task/gate-failed 可能是执行前置门或命令失败、不能单独证明执行。若 DT 上下文没有提供 D 闸结果与明细，必须把 D-gate execution 标记为 unverified 并报告证据缺口；不得从 D complete/handoff 推断命令已运行，也不得重跑任意 D 命令或绕过 DT 只读 guard。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类，ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。仅使用 DT 允许的只读核验方式；若无法核实实际命令或结果，明确标记缺证。若上下文提供 gate result/detail，核对其是否能证明实际命令、退出结果与 worktree；无论是否有闸结果，仍须独立判断验证范围与证据充分性。
-      仅 target_branch 已解析时按配置引擎调用 ocr_review；工具不可用时 kanban_block(reason 含 review-tool-unavailable)。交付 review_evidence.test={exit:0,runner:<D 在 tdd.runner 声明的 runner>}（runner 必须与 D 声明逐字一致，D 无声明时回落 vitest）与 verdict/issues；issues 必须引用真实 refs 并含 location/basis/problem/suggestion，返工复审保留 refs/resolved。全量测试失败只留痕，不阻断范围内通过。DT 只读，不改源码/产物、不写业务文件、不提交、不注入凭据。
-      review_evidence.issues 每条必须用 refs 标出其对应的 tasks.md dsh-task ref；只引用本链合同内真实 ref，不得编造或跨合同引用。返工轮保留已勾选项 [x]，以本轮未解决 issues 的 refs 关联 D 修复提交；复审对同组 refs 逐项给 resolved=true，禁止伪造勾选翻转。",
-          "p": "## P 最小任务兜底（计划者）
-      依据完整注入的 \`Spec card (approved)\` 与引用附件；body 只写本轮目标、路径与增量，不复述规格。只读核查目标仓库；产物写 \`openspec/changes/<change_name>/\` 下 proposal.md/design.md/tasks.md。
-      交付 metadata.artifacts_path（绝对路径）、合法 pt_decision 与 checklist_contract(v1)；pt_decision 必须带 needed，needed=true/false 均须填写 reason；reason 简要列出各实现包及其独立验收边界、implementationPackageCount、命中的高风险项（无则写无）。实现包=可独立分派、独立交付且有独立验收边界的实现单元；清单约束、测试/手工验收、lint/build、仅文档证据、提交步骤不单独计包。needed=true 任一即可：implementationPackageCount > 2；跨 ≥2 模块/目录或改公共 API/共享类型/配置；破坏性(breaking)/API/数据格式/迁移/兼容；≥2 个互斥方案；核心模块重写；安全/权限/并发/迁移；specs 中 spec.md ≥3。needed=false 须全部满足反向条件：implementationPackageCount <= 2；单文件/单模块且无公共接口/共享类型/配置改动；无 breaking/外部依赖；方案唯一且无核心重写；无安全/权限/并发/迁移风险；specs 中 spec.md <3。边界：1/2 包且满足全部反向条件时 needed=false；3 包或 1 包命中高风险时 needed=true。tasks 每项须是单一可核对终态；禁止把全量测试或全仓库测试作为完成门禁，只列任务相关 tdd.test_files。greenfield 不建仓。P 不改代码、不运行构建/测试、不做 git/worktree/commit/push；事实不足则调用 kanban_block，reason 含 kb-insufficient，不得编造。",
-          "pt": "## PT 最小任务兜底（计划评审，只读）
-      依据完整注入的 \`Spec card (approved)\` 与 P 的 artifacts_path 评审计划；body 只写评审增量，不复述规格。按五要素核对需求、完整性、逻辑、结构准备度与已声明协议；需求外环境/工具因素不得作为阻断理由。
-      交付 metadata.review_evidence（verdict,issues）及 artifacts_path 或 reviewPage。Issue 必须保留 location/basis/problem/suggestion；pass 仅列非阻塞建议。复审先逐条三态对账，保留 legacy/refs/resolved，不得漏掉旧 issue。PT 只读，不改产物/源码、不执行代码、不建卡。",
+          "dt": "## DT 阶段任务
+      按本轮 DT 角色合同评审当前实现。",
+          "p": "## P 阶段任务
+      按本轮 P 角色合同形成计划与风险判定。",
+          "pt": "## PT 阶段任务
+      按本轮 PT 角色合同评审当前计划。",
         },
       }
     `);

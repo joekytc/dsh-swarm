@@ -76,4 +76,85 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
     await expect(tool.execute({ pagePath: 'archive/projects/repo/ch_1/t_1.md', content: 'x' }, {} as never)).resolves.toMatchObject({ path: 'archive/projects/repo/ch_1/t_1.md' });
     await expect(tool.execute({ pagePath: 'projects/repo/ch_1/t_1.md', content: 'x' }, {} as never)).rejects.toThrow(/kb-rejected/);
   });
+
+  it('routes trusted v2 wiki_write through the publication service and its recorded result', async () => {
+    const wiki = {
+      baseUrl: 'http://kb.test',
+      write: vi.fn(),
+      read: vi.fn(),
+    } as unknown as WikiVaultClient;
+    const publication = {
+      publishForTask: vi.fn(async (taskId: string, content: string, writer: { write(p: string, c: string): Promise<{ path: string }> }) => {
+        expect(taskId).toBe('t_w3');
+        expect(content).toBe('# published');
+        expect(await writer.write('projects/repo/ch_1/t_w3.md', content))
+          .toEqual({ path: 'projects/repo/ch_1/t_w3.md' });
+        return {
+          pagePath: 'projects/repo/ch_1/t_w3.md',
+          kbUrl: 'http://kb.test/#/page/projects/repo/ch_1/t_w3.md',
+          publication: {
+            taskId, phase: 'w3' as const, sourceRefs: [], pagePath: 'projects/repo/ch_1/t_w3.md',
+            contentDigest: 'a'.repeat(64),
+            result: {
+              path: 'projects/repo/ch_1/t_w3.md', sha256: 'a'.repeat(64),
+              mediaType: 'text/markdown', complete: true,
+            },
+          },
+          replayed: false,
+        };
+      }),
+    };
+    const mc = wiki as unknown as { write: ReturnType<typeof vi.fn> };
+    mc.write.mockResolvedValue({ path: 'projects/repo/ch_1/t_w3.md' });
+    const tool = buildWikiTools(
+      wiki,
+      () => ({ actor: 'w', boundTaskId: 't_w3' }),
+      () => 'projects/',
+      { publication },
+    ).find(item => item.name === 'wiki_write')!;
+
+    await expect(tool.execute({
+      pagePath: 'model-guess-not-authoritative',
+      content: '# published',
+    }, {} as never)).resolves.toEqual({
+      path: 'projects/repo/ch_1/t_w3.md',
+      kb_url: 'http://kb.test/#/page/projects/repo/ch_1/t_w3.md',
+      page_path: 'projects/repo/ch_1/t_w3.md',
+      // 受信任发布工具必须把完整回执交给模型：接收端要求 metadata.publication 含
+      // sourceRefs / contentDigest / resultRef，而提示词明说模型不得推导 digest。
+      // 模型只能原样回显工具返回的这份受信回执（2026-10-29 t_7_mvsg59r7 实测事故的同类修复）。
+      publication: {
+        sourceRefs: [],
+        contentDigest: 'a'.repeat(64),
+        resultRef: {
+          path: 'projects/repo/ch_1/t_w3.md', sha256: 'a'.repeat(64),
+          mediaType: 'text/markdown', complete: true,
+        },
+      },
+    });
+    expect(publication.publishForTask).toHaveBeenCalledTimes(1);
+    expect(mc.write).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed for v2 publication without a trusted bound task', async () => {
+    const wiki = {
+      baseUrl: 'http://kb.test',
+      write: vi.fn(),
+      read: vi.fn(),
+    } as unknown as WikiVaultClient;
+    const publication = { publishForTask: vi.fn() };
+    const tool = buildWikiTools(
+      wiki,
+      () => ({ actor: 'w' }),
+      () => 'projects/',
+      { publication },
+    ).find(item => item.name === 'wiki_write')!;
+
+    await expect(tool.execute({
+      pagePath: 'projects/repo/ch_1/t_w3.md',
+      content: '# published',
+    }, {} as never)).rejects.toThrow(/trusted bound taskId/);
+    expect(publication.publishForTask).not.toHaveBeenCalled();
+    expect((wiki as unknown as { write: ReturnType<typeof vi.fn> }).write).not.toHaveBeenCalled();
+  });
 });

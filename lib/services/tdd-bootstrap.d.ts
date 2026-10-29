@@ -29,7 +29,7 @@ export interface TddBootstrap {
     }): Promise<BootstrapResult>;
 }
 export interface TddBootstrapOptions {
-    /** spike 验证过的栈；其余栈走 fallback（只回填计划，不执行命令）。 */
+    /** Optional known-stack hint. It never blocks an approved plan from execution. */
     verifiedStacks?: readonly string[];
     enabled?: boolean;
     timeoutMs?: number;

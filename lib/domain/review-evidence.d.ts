@@ -1,4 +1,12 @@
 import type { Handoff } from './types.js';
+import type { RoleDeliveryContext } from './role-contract.js';
+export { validateContractReview, validateContractReviewResult, validatePlanReviewResult, } from './review-result-validation.js';
+export interface ReviewEvidenceValidationOptions {
+    /** Trusted by the caller from Chain.executionContractVersion; never read from handoff metadata. */
+    executionContractVersion: 1 | 2;
+    context?: RoleDeliveryContext;
+    contextUnavailableReason?: string;
+}
 /**
  * 评审证据机械校验（交付质量链 PT/DT 共用）：
  * PT/DT 完成交接 metadata.review_evidence 必须满足角色所需的证据结构，
@@ -14,4 +22,4 @@ import type { Handoff } from './types.js';
  *   trim 后非空才作为期望值，否则回落 'vitest'。
  * @returns 缺失清单（空数组 = 证据完整）。
  */
-export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, requireIssueRefs?: boolean, dRunner?: string | null, requireTddUnavailableApproval?: boolean): string[];
+export declare function validateReviewEvidence(role: 'pt' | 'dt', handoff: Handoff | undefined, requireIssueRefs?: boolean, dRunner?: string | null, requireTddUnavailableApproval?: boolean, options?: ReviewEvidenceValidationOptions): string[];

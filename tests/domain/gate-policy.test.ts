@@ -169,15 +169,37 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
     expect(evaluateTddGate(plan, meta(aligned), facts())).toEqual({ ok: true, alarms: [] });
   });
 
-  it('命令不一致 → bounce（带期望与实际）', () => {
-    const r = evaluateTddGate(plan, meta({ ...aligned, command: 'npm test' }), facts());
-    expect(r.ok).toBe(false);
-    expect(r.reason).toContain('go test ./...');
-    expect(r.reason).toContain('npm test');
+  it('agent 上报的命令/source 文本不同不改变冻结计划；执行层使用冻结命令', () => {
+    const r = evaluateTddGate(plan, meta({ ...aligned, command: 'go test -count=1 ./...', source: 'go.mod#module' }), facts());
+    expect(r).toEqual({ ok: true, alarms: [] });
   });
 
-  it('source 不一致 → bounce', () => {
-    expect(evaluateTddGate(plan, meta({ ...aligned, source: 'package.json#scripts.test' }), facts()).ok).toBe(false);
+  it('runner/command/source 的 agent 回报不参与授权；系统以冻结计划执行并回填规范值', () => {
+    const r = evaluateTddGate(plan, meta({ ...aligned, runner: 'vitest' }), facts());
+    expect(r).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('显式测试文件超出冻结范围要求用户确认修订', () => {
+    const scoped: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'vitest', command: ['pnpm', 'vitest', 'run', 'tests/a.test.ts'], source: 'package.json#vitest',
+        testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#vitest'],
+      },
+    };
+    const r = evaluateTddGate(scoped, meta({ ...aligned, runner: 'vitest', test_files: ['tests/b.test.ts'] }), facts({
+      baselineFileExists: () => true,
+      baselineFileContains: () => true,
+    }));
+    expect(r.ok).toBe(false);
+    expect(r.classification).toBe('plan-review-required');
+    expect(r.reason).toContain('tests/a.test.ts');
+    expect(r.reason).toContain('tests/b.test.ts');
+  });
+
+  it('GREEN 由系统实跑结果裁决，不要求 agent 自报 green.exit', () => {
+    const { green: _green, ...withoutGreen } = aligned;
+    expect(evaluateTddGate(plan, meta(withoutGreen), facts())).toEqual({ ok: true, alarms: [] });
   });
 
   it('existingRunner 无基线 → bounce', () => {
@@ -363,7 +385,7 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
   it('existingRunner 声明的 test_files 不匹配 testPattern → bounce', () => {
     const r = evaluateTddGate(plan, meta({ ...aligned, test_files: ['src/a.ts'] }), facts());
     expect(r.ok).toBe(false);
-    expect(r.reason).toContain('testPattern');
+    expect(r.reason).toContain('冻结测试范围');
   });
 
   it('RED ①：测试提交早于实现提交 → 通过', () => {
@@ -395,12 +417,11 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
     expect(later.ok).toBe(false);
   });
 
-  it('GREEN 缺失或 exit 非 0 → bounce', () => {
+  it('GREEN 缺失或 agent 自报 exit 非 0 不覆盖系统的实跑裁决', () => {
     const { green: _green, ...withoutGreen } = aligned;
-    expect(evaluateTddGate(plan, meta(withoutGreen), facts()).ok).toBe(false);
+    expect(evaluateTddGate(plan, meta(withoutGreen), facts()).ok).toBe(true);
     const failed = evaluateTddGate(plan, meta({ ...aligned, green: { exit: 1 } }), facts());
-    expect(failed.ok).toBe(false);
-    expect(failed.reason).toContain('GREEN');
+    expect(failed.ok).toBe(true);
   });
 
   it('docsOnly 只允许纯文档/配置；代码文件或 package.json scripts 变更 → bounce', () => {

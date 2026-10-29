@@ -1,3 +1,4 @@
+export { tddPlanSha256 } from './tdd-plan-fingerprint.js';
 export type TddMode = 'tdd' | 'unavailable';
 export interface ExistingRunner {
     runner: string;
@@ -6,6 +7,16 @@ export interface ExistingRunner {
     testPattern: string[];
     evidence: string[];
 }
+export type TddTestScope = {
+    kind: 'explicit-files';
+    files: string[];
+} | {
+    kind: 'explicit-patterns';
+    patterns: string[];
+} | {
+    kind: 'runner-default';
+    patterns: string[];
+};
 export interface TddPlanPayload {
     runner: string;
     command: string[];
@@ -34,6 +45,9 @@ export interface TddPlanV1 {
         evidence: string[];
     };
 }
+export declare function matchesTddTestPattern(path: string, patterns: readonly string[]): boolean;
+/** The frozen argv is the source of truth for the test scope. */
+export declare function deriveTddTestScope(runner: ExistingRunner): TddTestScope;
 /** `<安全相对路径>#<锚>`。 */
 export declare function splitTddSource(source: string): {
     path: string;
@@ -53,9 +67,17 @@ export declare function activeTddCommand(plan: TddPlanV1): {
     command: string[];
     source: string;
 } | null;
-/** D 紧凑块：逐字执行 + 两条固定约束。 */
+/** D 紧凑块：冻结测试策略；闸执行 canonical command，计划变更需人工确认。 */
 export declare function formatTddPlanCompact(plan: TddPlanV1): string;
 /** P / PT / DT：完整计划（人工批准原文）。 */
 export declare function formatTddPlanFull(plan: TddPlanV1): string;
-/** W3：runner + RED/GREEN 摘要（只记录，不执行）；运行证据缺失时只给 runner。 */
+/** W3：runner + D handoff 自报 RED/GREEN 摘要（只作声明留痕，不是系统闸的实跑证明）。 */
 export declare function formatTddPlanSummary(plan: TddPlanV1, runtime?: unknown): string;
+/** Human UI approval bound to the normalized candidate and the current card revision. */
+export interface TddPlanAmendmentApproval {
+    source: 'userQuestions';
+    chainId: string;
+    specCardId: string;
+    revision: number;
+    planSha256: string;
+}

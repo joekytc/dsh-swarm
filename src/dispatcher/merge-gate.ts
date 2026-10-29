@@ -6,7 +6,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isSafeBranchName } from '../domain/gate-policy.js';
 import type { BoardState, Task } from '../domain/types.js';
-import { resolveTargetRepoDir } from './target-repo.js';
+import { resolveApprovedTargetBranch, resolveTargetRepoDir } from './target-repo.js';
 
 /** 合入输入：repoDir=目标仓库；branch=分支名；worktreeDir=可选的 D feature worktree。 */
 export interface MergeInput {
@@ -57,8 +57,14 @@ export function resolveMergeInput(dTask: Task, state: BoardState, _fallbackRepo:
   const repoDir = target.repoDir;
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  const upstream = typeof card?.targetBranch === 'string' && card.targetBranch.trim() ? card.targetBranch.trim() : null;
-  const targetBranch = upstream ?? dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1] ?? null;
+  const isV2 = chain?.executionContractVersion === 2;
+  // v2 执行合同只有一个分支权威：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
+  // D 卡 body 文本是模型自报，二者都不能在 v2 链上另立来源；权威不可得时直接不可合入。
+  // v1 链保留规格卡 → body 的原有回落。
+  const approvedBranch = resolveApprovedTargetBranch(state, dTask.chainId);
+  const targetBranch = isV2
+    ? approvedBranch
+    : approvedBranch ?? dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1] ?? null;
   const metadata = state.handoffs.get(dTask.id)?.metadata;
   const featureBranch = String(metadata?.['branch'] ?? '').trim();
   if (!targetBranch || !featureBranch || !isSafeBranchName(targetBranch) || !isSafeBranchName(featureBranch)) return null;
@@ -67,7 +73,11 @@ export function resolveMergeInput(dTask: Task, state: BoardState, _fallbackRepo:
     repoDir,
     targetBranch,
     featureBranch,
-    greenfield: /GREENFIELD\s*=\s*1/.test(dTask.body ?? ''),
+    // v2 链的 greenfield 只认已批准规格卡上的仓库事实；body marker 是模型自报，
+    // 不能据此改变合入语义。v1 链保留原有 body marker 行为。
+    greenfield: isV2
+      ? card?.greenfield === true
+      : /GREENFIELD\s*=\s*1/.test(dTask.body ?? ''),
     ...(typeof worktree === 'string' && worktree.trim() ? { worktreeDir: worktree.trim() } : {}),
   };
 }
@@ -385,6 +395,10 @@ function mergeInputProblem(dTask: Task, state: BoardState, _fallbackRepo: string
   if (!existsSync(resolve(targetRepo.repoDir))) return `Approved TARGET_REPO does not exist: ${targetRepo.repoDir}; rebuild the chain with a fresh /openspec and approve one valid file-prefetch repository target`;
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  if (chain?.executionContractVersion === 2 && !resolveApprovedTargetBranch(state, dTask.chainId)) {
+    // v2 的唯一分支权威是已批准 policy；缺失时修 D 卡没有意义。
+    return 'the approved policy target branch cannot be resolved; repair the persisted contract binding (not the D card body) before retrying';
+  }
   const target = typeof card?.targetBranch === 'string' && card.targetBranch.trim()
     ? card.targetBranch.trim() : dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1] ?? '';
   if (!target) return 'TARGET_BRANCH is missing; confirm the target branch in planning and repair the D card';

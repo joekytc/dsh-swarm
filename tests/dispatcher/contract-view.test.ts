@@ -1,0 +1,858 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { applyContractEvent, emptyContractIndex } from '../../src/domain/contract-projection.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import type { ContractIndex, PlanBody, PolicyBody } from '../../src/domain/execution-contract.js';
+import type { BoardState, Task } from '../../src/domain/types.js';
+import { resolveReviewDeliveryContext, resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
+import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { resolveContract } from '../../src/domain/contract-policy.js';
+import { project } from '../../src/domain/projection.js';
+import { reviewTask, taskCreatedEvent, contractReviewEvent, reviewFailureFacts } from '../helpers/contract-review-flow-fixture.js';
+import { validateV2RoleDelivery } from '../../src/domain/role-contract.js';
+import { validateReviewEvidence } from '../../src/domain/review-evidence.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
+
+function adoptedIndex(): { chainId: string; index: ContractIndex; pTaskId: string } {
+  const fixture = contractFixture();
+  const pTaskId = 't_contract_p';
+  let index = applyContractEvent(emptyContractIndex(), {
+    type: 'contract/policy-approved',
+    chainId: fixture.chainId,
+    policy: fixture.policy,
+    approval: fixture.index.approvals.get('approval-a')!,
+  });
+  index = applyContractEvent(index, {
+    type: 'contract/plan-proposed',
+    chainId: fixture.chainId,
+    plan: fixture.plan,
+    producerTaskId: pTaskId,
+  });
+  index = applyContractEvent(index, {
+    type: 'contract/plan-adopted',
+    chainId: fixture.chainId,
+    planRef: fixture.plan.ref,
+    expectedPolicyRef: fixture.policy.ref,
+    expectedPlanRef: null,
+    basisRefs: ['pt-pass'],
+    budgetSnapshot: { 'obligation-a': 5 },
+    obligationBindings: [{
+      itemId: fixture.item.id,
+      obligationIds: fixture.item.obligationIds,
+      basisRefs: ['approved-obligation'],
+    }],
+  });
+  return { chainId: fixture.chainId, index, pTaskId };
+}
+
+function task(id: string, chainId: string, assignee: Task['assignee'], mode: Task['mode'], parents: string[] = []): Task {
+  return {
+    id, chainId, title: id, body: '', assignee, mode,
+    status: 'running', priority: 1, parents, children: [],
+    createdBy: 'v', attempts: 0, heartbeats: [],
+    sessionId: `kbn-${id}`, reworkOfTaskId: null,
+    resumeSessionId: null, reviewAttempt: 0,
+    reviewStatus: 'not-required', capabilities: null,
+  };
+}
+
+function stateWith(index: ContractIndex, tasks: Task[], pTaskId: string): BoardState {
+  const openTask = tasks[0]!;
+  return {
+    chains: new Map([[
+      openTask.chainId,
+      {
+        id: openTask.chainId,
+        title: 'contract',
+        status: 'executing',
+        rootTaskId: null,
+        specCardId: null,
+        ownerSessionId: 'owner',
+        workspaceDir: mkdtempSync(join(tmpdir(), 'contract-view-state-')),
+        checklistContractVersion: 1,
+        executionContractVersion: 2,
+        capabilities: null,
+        createdAt: 1,
+      },
+    ]]),
+    tasks: new Map(tasks.map(value => [value.id, value])),
+    specCards: new Map(),
+    handoffs: new Map(),
+    auditWarnings: new Map(),
+    events: [
+      {
+        seq: 1,
+        chainId: openTask.chainId,
+        taskId: pTaskId,
+        kind: 'task/created',
+        payload: {},
+        author: 'v',
+        at: 1,
+      },
+    ],
+    contracts: index,
+  };
+}
+
+function appendSatisfiedAssessment(
+  state: BoardState,
+  run: ContractIndex['runs'] extends Map<string, infer R> ? R : never,
+  suffix: string,
+): void {
+  state.contracts!.assessments.set(`assessment-${suffix}`, {
+    id: `assessment-${suffix}`,
+    runId: run.id,
+    category: 'satisfied',
+    producer: 'system-adapter',
+    failureObligationIds: [],
+    authorTaskId: null,
+    authorSessionId: run.sessionId,
+    caseCount: 1,
+    observedFiles: [],
+    evidenceRefs: [],
+    explanation: 'current delivery is satisfied',
+  });
+}
+
+describe('production role contract view resolver', () => {
+  it('binds the D view to the approved greenfield fact and the approved target branch', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    const d = task('t_contract_d', chainId, 'd', 'execute', [pTaskId]);
+    const state = stateWith(index, [d, p], pTaskId);
+    state.specCards = new Map([[
+      'sc_greenfield',
+      {
+        id: 'sc_greenfield',
+        chainId,
+        status: 'approved' as const,
+        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+        attachments: [],
+        targetBranch: 'planning-era-branch',
+        greenfield: true,
+        tddPlanRevision: 0,
+        rawDialogueRef: null,
+        approvedAt: 1,
+        approvedBy: 'human',
+      },
+    ]]);
+    state.chains.set(chainId, { ...state.chains.get(chainId)!, specCardId: 'sc_greenfield' });
+
+    const result = resolveRoleContractView(state, d);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // The approved policy is the only target-branch authority; the spec card
+    // field is a planning-era value and must not become a second source.
+    expect(result.view.bindings).toContainEqual(expect.objectContaining({
+      name: 'targetBranch', status: 'bound', value: 'feature/contracts',
+    }));
+    expect(result.view.bindings).toContainEqual(expect.objectContaining({
+      name: 'greenfield', status: 'bound', value: 'true',
+    }));
+    // The approved fact must also tell the D role what to do: a greenfield
+    // target needs the repository scaffolded before the implementation work.
+    const greenfieldEntries = result.view.basis.filter(entry => entry.id.includes('greenfield'));
+    expect(greenfieldEntries.length).toBeGreaterThan(0);
+    expect(greenfieldEntries.map(entry => entry.text).join('\n')).toContain('git init');
+    expect(greenfieldEntries.map(entry => entry.text).join('\n')).toContain('GREENFIELD=1');
+    // The system injects the marker; the role must not write it by itself.
+    expect(greenfieldEntries.map(entry => entry.text).join('\n')).toContain('系统');
+    // The approved scaffold procedure (v-to-d-actual-context.md:55) keeps the
+    // directory creation and the TDD declaration for the initial commit.
+    expect(greenfieldEntries.map(entry => entry.text).join('\n')).toContain('mkdir -p');
+    expect(greenfieldEntries.map(entry => entry.text).join('\n')).toContain('greenfield scaffold');
+    // The obligation must reach the rendered prompt, not only the view object.
+    const rendered = renderRoleContract(result.view);
+    expect(rendered).toContain('git init');
+    expect(rendered).toContain('GREENFIELD=1');
+    expect(rendered).toContain('greenfield=true');
+  });
+
+  it('routes D and DT through the system-gate execution evidence rule', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    const d = task('t_contract_d2', chainId, 'd', 'execute', [pTaskId]);
+    const dView = resolveRoleContractView(stateWith(index, [d, p], pTaskId), d);
+    expect(dView.ok).toBe(true);
+    if (!dView.ok) return;
+    expect(dView.view.errorRoutes.map(route => route.condition)).toContain('execution-evidence-unavailable');
+    expect(dView.view.errorRoutes.map(route => route.condition)).not.toContain('target-branch-unresolved');
+  });
+
+  it('derives a PT plan target from the persisted adopted plan and actual P producer', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    const pt = task('t_contract_pt', chainId, 'pt', 'review-plan', [p.id]);
+    const result = resolveRoleContractView(stateWith(index, [pt, p], pTaskId), pt);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.deliveryContext.currentTarget).toMatchObject({
+      taskId: pTaskId,
+      codeDigest: null,
+      policyRef: index.active.get(chainId)!.policyRef,
+      planRef: index.active.get(chainId)!.planRef,
+    });
+    expect(result.view.contractVersion).toBe('v2');
+    // The reviewTarget binding is a prompt label (kind + target task). The
+    // authoritative versioned refs live in deliveryContext.currentTarget,
+    // which the PT receiver validates against; they are asserted above.
+    expect(result.view.bindings).toContainEqual(expect.objectContaining({
+      name: 'reviewTarget', status: 'bound', value: `plan:${pTaskId}`,
+    }));
+  });
+
+  it('rejects a PT task whose parent is not the persisted plan producer', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const foreign = task('t_other_p', chainId, 'p', 'openspec');
+    const pt = task('t_wrong_pt', chainId, 'pt', 'review-plan', [foreign.id]);
+    const result = resolveRoleContractView(stateWith(index, [pt, foreign], pTaskId), pt);
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'plan-producer-mismatch',
+      paths: ['planRef'],
+    });
+  });
+
+  it('rejects a PT view before any plan adoption instead of fabricating a current target', () => {
+    const f = contractFixture();
+    let index = applyContractEvent(emptyContractIndex(), {
+      type: 'contract/policy-approved',
+      chainId: f.chainId,
+      policy: f.policy,
+      approval: f.index.approvals.get('approval-a')!,
+    });
+    const p = task('t_p_without_adoption', f.chainId, 'p', 'openspec');
+    const pt = task('t_pt_without_adoption', f.chainId, 'pt', 'review-plan', [p.id]);
+    const result = resolveRoleContractView(stateWith(index, [pt, p], p.id), pt);
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'active-plan-adoption-required',
+      paths: ['planRef'],
+    });
+  });
+
+  it('requires a unique recorded code digest for DT instead of reusing a PlanBody digest', () => {
+    const f = contractFixture();
+    const d = task('t_d_digest', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_digest', f.chainId, 'dt', 'review-impl', [d.id]);
+    const { index, pTaskId } = adoptedIndex();
+    const result = resolveRoleContractView(stateWith(index, [dt, d], pTaskId), dt);
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'delivery-code-digest-unavailable',
+      paths: ['codeDigest'],
+    });
+    expect(canonicalDigest(index.active.get(f.chainId)?.planRef)).not.toBe('codeDigest');
+  });
+
+  it('does not turn handoff review prose into accepted history for W3', () => {
+    const f = contractFixture();
+    const { index, pTaskId } = adoptedIndex();
+    const d = task('t_d_w3', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_w3', f.chainId, 'dt', 'review-impl', [d.id]);
+    dt.status = 'done';
+    const w3 = task('t_w3_view', f.chainId, 'w', 'kb', [dt.id, d.id]);
+    const state = stateWith(index, [w3, dt, d], pTaskId);
+    state.handoffs.set(dt.id, {
+      summary: 'accepted',
+      metadata: { review_evidence: { acceptance: 'accepted' } },
+      completedAt: 1,
+    });
+    const result = resolveRoleContractView(state, w3);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.role).toBe('w3');
+    expect(result.view.delivery).toEqual([]);
+    expect(result.view.references).not.toContain(`task:${dt.id}`);
+    const rendered = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, w3, state, false);
+    expect(rendered).toContain('contractVersion=v2');
+    expect(rendered).toContain('accepted contract D/DT review');
+    expect(rendered).toContain('禁止 wiki_write');
+  });
+
+  it('rejects a history-identified W3 that has no final D parent', () => {
+    const f = contractFixture();
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_d_historical_w3', chainId, 'd', 'execute');
+    d.status = 'done';
+    const w3 = task('t_w3_history_without_final', chainId, 'w', 'kb');
+    const state = stateWith(index, [w3, d], pTaskId);
+    state.events = [
+      { seq: 1, chainId, taskId: d.id, kind: 'task/created', payload: {}, author: 'v', at: 1 },
+      { seq: 2, chainId, taskId: d.id, kind: 'task/completed', payload: {}, author: 'd', at: 2 },
+      { seq: 3, chainId, taskId: w3.id, kind: 'task/created', payload: {}, author: 'v', at: 3 },
+    ];
+
+    expect(resolveRoleContractView(state, w3)).toMatchObject({
+      ok: false,
+      code: 'w3-final-delivery-required',
+      paths: ['parents'],
+    });
+  });
+
+  it('excludes same-chain accepted plan reviews from the current W3 delivery context', () => {
+    const f = contractFixture();
+    const { index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, f.chainId, 'p', 'openspec');
+    p.status = 'done';
+    const pt = task('t_pt_unrelated_accepted', f.chainId, 'pt', 'review-plan', [p.id]);
+    pt.status = 'done';
+    const d = task('t_d_final', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_final', f.chainId, 'dt', 'review-impl', [d.id]);
+    dt.status = 'done';
+    const w3 = task('t_w3_exact', f.chainId, 'w', 'kb', [dt.id, d.id]);
+    const state = stateWith(index, [w3, pt, p, dt, d], pTaskId);
+    const active = index.active.get(f.chainId)!;
+    state.contracts!.reviews.set(pt.id, {
+      reviewTaskId: pt.id,
+      target: { kind: 'plan', taskId: p.id, policyRef: active.policyRef, planRef: active.planRef! },
+      result: { path: 'reviews/pt-unrelated.json', sha256: 'c'.repeat(64), mediaType: 'application/json', complete: true },
+      reasonKind: 'accepted',
+    });
+    state.events.push(contractReviewEvent('pt', 'accepted', pt.id, {
+      chainId: f.chainId, targetTaskId: p.id, seq: state.events.length + 1,
+    }));
+
+    const result = resolveRoleContractView(state, w3);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.delivery).toEqual([]);
+    expect(result.view.references).not.toContain(`task:${pt.id}`);
+  });
+
+  it('includes only the accepted DT review bound to the current final D', () => {
+    const f = contractFixture();
+    const { index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, f.chainId, 'p', 'openspec');
+    p.status = 'done';
+    const pt = task('t_pt_other_accepted', f.chainId, 'pt', 'review-plan', [p.id]);
+    pt.status = 'done';
+    const d = task('t_d_current', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_current', f.chainId, 'dt', 'review-impl', [d.id]);
+    dt.status = 'done';
+    const w3 = task('t_w3_positive', f.chainId, 'w', 'kb', [dt.id, d.id]);
+    const state = stateWith(index, [w3, pt, p, dt, d], pTaskId);
+    const active = index.active.get(f.chainId)!;
+    const currentRun = { ...f.run, id: 'run-current', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef! };
+    state.contracts!.runs.set('run-current', currentRun);
+    appendSatisfiedAssessment(state, currentRun, 'w3-current');
+    state.contracts!.reviews.set(pt.id, {
+      reviewTaskId: pt.id,
+      target: { kind: 'plan', taskId: p.id, policyRef: active.policyRef, planRef: active.planRef! },
+      result: { path: 'reviews/pt-other.json', sha256: 'c'.repeat(64), mediaType: 'application/json', complete: true },
+      reasonKind: 'accepted',
+    });
+    state.contracts!.reviews.set(dt.id, {
+      reviewTaskId: dt.id,
+      target: {
+        kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
+        codeDigest: f.run.after.inputDigest,
+      },
+      result: { path: 'reviews/dt-current.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
+      reasonKind: 'accepted',
+    });
+    state.events.push(contractReviewEvent('pt', 'accepted', pt.id, {
+      chainId: f.chainId, targetTaskId: p.id, seq: state.events.length + 1,
+    }));
+    state.events.push(contractReviewEvent('dt', 'accepted', dt.id, {
+      chainId: f.chainId, targetTaskId: d.id, seq: state.events.length + 2,
+    }));
+
+    const result = resolveRoleContractView(state, w3);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.delivery).toContainEqual(expect.objectContaining({ id: `review:${dt.id}` }));
+    expect(result.view.delivery).not.toContainEqual(expect.objectContaining({ id: `review:${pt.id}` }));
+    expect(result.view.references).toContain(`task:${dt.id}`);
+    expect(result.view.references).not.toContain(`task:${pt.id}`);
+  });
+
+  it('ignores a stale historical run when W3 binds the later satisfied current delivery', () => {
+    const f = contractFixture();
+    const { index, pTaskId } = adoptedIndex();
+    const d = task('t_d_w3_stale_recovery', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_w3_stale_recovery', f.chainId, 'dt', 'review-impl', [d.id]);
+    dt.status = 'done';
+    const w3 = task('t_w3_stale_recovery', f.chainId, 'w', 'kb', [dt.id, d.id]);
+    const state = stateWith(index, [w3, dt, d], pTaskId);
+    const active = index.active.get(f.chainId)!;
+    const currentRun = {
+      ...f.run,
+      id: 'run-w3-current',
+      taskId: d.id,
+      policyRef: active.policyRef,
+      planRef: active.planRef!,
+    };
+    const historicalRun = {
+      ...currentRun,
+      id: 'run-w3-history-stale',
+      after: { ...currentRun.after, inputDigest: 'e'.repeat(64) },
+    };
+    state.contracts!.runs.set(currentRun.id, currentRun);
+    state.contracts!.runs.set(historicalRun.id, historicalRun);
+    appendSatisfiedAssessment(state, currentRun, 'w3-stale-current');
+    state.contracts!.assessments.set('assessment-w3-history-stale', {
+      id: 'assessment-w3-history-stale',
+      runId: historicalRun.id,
+      category: 'stale',
+      producer: 'system-adapter',
+      failureObligationIds: [],
+      authorTaskId: null,
+      authorSessionId: historicalRun.sessionId,
+      caseCount: 1,
+      observedFiles: [],
+      evidenceRefs: [],
+      explanation: 'historical run was superseded',
+    });
+    state.contracts!.reviews.set(dt.id, {
+      reviewTaskId: dt.id,
+      target: {
+        kind: 'delivery',
+        taskId: d.id,
+        policyRef: active.policyRef,
+        planRef: active.planRef!,
+        codeDigest: currentRun.after.inputDigest,
+      },
+      result: { path: 'reviews/dt-stale-recovery.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
+      reasonKind: 'accepted',
+    });
+    state.events.push(contractReviewEvent('dt', 'accepted', dt.id, {
+      chainId: f.chainId, targetTaskId: d.id, seq: state.events.length + 1,
+    }));
+
+    const result = resolveRoleContractView(state, w3);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.delivery).toContainEqual(expect.objectContaining({ id: `review:${dt.id}` }));
+    expect(result.view.references).toContain(`task:${dt.id}`);
+    expect(result.view.deliveryContext).toEqual({
+      phase: 'w3',
+      items: active.planRef ? index.plans.get(`${active.planRef.id}:${active.planRef.revision}`)!.body.items : [],
+      featurePushRequired: index.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!.body.featurePushRequired,
+    });
+  });
+
+  it('fails closed when multiple accepted DT reviews match the current final D', () => {
+    const f = contractFixture();
+    const { index, pTaskId } = adoptedIndex();
+    const d = task('t_d_ambiguous', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dtOne = task('t_dt_ambiguous_one', f.chainId, 'dt', 'review-impl', [d.id]);
+    dtOne.status = 'done';
+    const dtTwo = task('t_dt_ambiguous_two', f.chainId, 'dt', 'review-impl', [d.id]);
+    dtTwo.status = 'done';
+    const w3 = task('t_w3_ambiguous', f.chainId, 'w', 'kb', [dtOne.id, dtTwo.id, d.id]);
+    const state = stateWith(index, [w3, dtOne, dtTwo, d], pTaskId);
+    const active = index.active.get(f.chainId)!;
+    const ambiguousRun = {
+      ...f.run, id: 'run-ambiguous', taskId: d.id,
+      policyRef: active.policyRef, planRef: active.planRef!,
+    };
+    state.contracts!.runs.set('run-ambiguous', ambiguousRun);
+    appendSatisfiedAssessment(state, ambiguousRun, 'w3-review-ambiguous');
+    for (const [reviewTaskId, digest] of [[dtOne.id, 'd'], [dtTwo.id, 'e']] as const) {
+      state.contracts!.reviews.set(reviewTaskId, {
+        reviewTaskId,
+        target: {
+          kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
+          codeDigest: f.run.after.inputDigest,
+        },
+        result: { path: `reviews/${reviewTaskId}.json`, sha256: digest.repeat(64), mediaType: 'application/json', complete: true },
+        reasonKind: 'accepted',
+      });
+    }
+
+    expect(resolveRoleContractView(state, w3)).toMatchObject({
+      ok: false,
+      code: 'w3-review-ambiguous',
+      paths: ['reviews'],
+    });
+  });
+
+  it('lets a real service with the provider resolver use the same persisted PT target only after adoption', async () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const root = mkdtempSync(join(tmpdir(), 'contract-pt-service-'));
+    const initial = task('t_contract_pt_service', chainId, 'pt', 'review-plan');
+    const state = stateWith(index, [initial], pTaskId);
+    state.chains.clear();
+    state.tasks.clear();
+    state.contracts = index;
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    p.status = 'done';
+    const pt = task('t_contract_pt_service', chainId, 'pt', 'review-plan', [p.id]);
+    state.chains.set(chainId, {
+      id: chainId,
+      title: 'contract',
+      status: 'executing',
+      rootTaskId: p.id,
+      specCardId: null,
+      ownerSessionId: 'owner',
+      workspaceDir: root,
+      checklistContractVersion: 1,
+      executionContractVersion: 2,
+      capabilities: null,
+      createdAt: 1,
+    });
+    state.tasks.set(p.id, p);
+    state.tasks.set(pt.id, pt);
+
+    expect(resolveRoleContractView(state, {
+      ...pt,
+      parents: ['t_other_p'],
+    })).toMatchObject({ ok: false, code: 'plan-producer-mismatch' });
+    expect(resolveRoleContractView(state, pt)).toMatchObject({ ok: true });
+  });
+
+  it('rejects a stale PT ReviewResult with the same current-target validator used by the prompt', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    p.status = 'done';
+    const pt = task('t_pt_stale_receiver', chainId, 'pt', 'review-plan', [p.id]);
+    const state = stateWith(index, [pt, p], pTaskId);
+    const view = resolveRoleContractView(state, pt);
+    expect(view.ok).toBe(true);
+    if (!view.ok) return;
+    const active = index.active.get(chainId)!;
+    const review = {
+      review_evidence: {
+        target: {
+          kind: 'plan',
+          taskId: pTaskId,
+          policyRef: { ...active.policyRef, digest: '0'.repeat(64) },
+          planRef: active.planRef,
+        },
+        verdict: 'needs-evidence',
+        acceptance: 'needs-evidence',
+        evidenceRefs: [],
+        gaps: [],
+        issues: [],
+      },
+      reviewPage: 'reviews/pt.md',
+    };
+    expect(validateV2RoleDelivery('pt', review, view.view.deliveryContext))
+      .toContain('[contract-v2] review target does not match current context');
+    const handoff = { summary: 'PT review', metadata: review, completedAt: 1 };
+    expect(validateReviewEvidence('pt', handoff, false, undefined, false, {
+      executionContractVersion: 2,
+      context: view.view.deliveryContext,
+    })).toContain('[contract-v2] review target does not match current context');
+  });
+
+  it('persists an exact production DT ReviewResult before completing and exposes the accepted relation', async () => {
+    const f = contractFixture();
+    const dir = mkdtempSync(join(tmpdir(), 'contract-dt-complete-'));
+    const store = new FileEventStore(dir);
+    const artifacts = new Map<string, unknown>();
+    const reviewArtifacts = {
+      putOutput: async () => ({ path: 'unused', sha256: canonicalDigest(''), mediaType: 'text/plain', complete: true }),
+      putJson: async (value: unknown) => {
+        const sha256 = canonicalDigest(value);
+        const ref = { path: `objects/${sha256}.json`, sha256, mediaType: 'application/json', complete: true as const };
+        artifacts.set(ref.path, structuredClone(value));
+        return ref;
+      },
+      readJson: async (ref: { path: string; sha256: string; mediaType: string; complete: boolean }) => {
+        if (!ref.complete || !artifacts.has(ref.path)) throw new Error('artifact unavailable');
+        const value = artifacts.get(ref.path);
+        if (canonicalDigest(value) !== ref.sha256) throw new Error('artifact digest mismatch');
+        return structuredClone(value);
+      },
+    };
+    let stateForRun: BoardState | null = null;
+    try {
+      const p = task('t_dt_source_p', f.chainId, 'p', 'openspec');
+      p.status = 'done';
+      const d = task('t_dt_actual_d', f.chainId, 'd', 'execute', [p.id]);
+      d.status = 'done';
+      const dt = task('t_dt_actual_review', f.chainId, 'dt', 'review-impl', [d.id]);
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'chain/created', author: 'human', at: 1,
+        payload: {
+          id: f.chainId, title: 'real DT receiver', status: 'planning', rootTaskId: p.id,
+          specCardId: null, ownerSessionId: 'owner', workspaceDir: f.tempDir,
+          checklistContractVersion: null, executionContractVersion: 2, capabilities: null, createdAt: 1,
+        },
+      });
+      await store.append(taskCreatedEvent(p, 2));
+      await store.append(taskCreatedEvent(d, 3));
+      await store.append(taskCreatedEvent(dt, 4));
+      await store.append({ chainId: f.chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: 4 });
+      await store.append({ chainId: f.chainId, taskId: d.id, kind: 'task/gate-passed', payload: { protocol: 2 }, author: 'system', at: 4 });
+      await store.append({ chainId: f.chainId, taskId: d.id, kind: 'task/blocked', payload: { reason: 'fixture' }, author: 'system', at: 4 });
+      await store.append({ chainId: f.chainId, taskId: d.id, kind: 'task/unblocked', payload: { reason: 'fixture' }, author: 'human', at: 4 });
+      await store.append({ chainId: f.chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: 4 });
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'contract/policy-approved', author: 'system', at: 5,
+        payload: { chainId: f.chainId, policy: f.policy, approval: f.index.approvals.get('approval-a')! },
+      });
+      await store.append({
+        chainId: f.chainId, taskId: p.id, kind: 'contract/plan-proposed', author: 'system', at: 6,
+        payload: { chainId: f.chainId, plan: f.plan, producerTaskId: p.id },
+      });
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'contract/plan-adopted', author: 'system', at: 7,
+        payload: {
+          chainId: f.chainId, planRef: f.plan.ref, expectedPolicyRef: f.policy.ref,
+          expectedPlanRef: null, basisRefs: ['pt-pass'],
+          budgetSnapshot: { 'obligation-a': 5 },
+          obligationBindings: [{ itemId: f.item.id, obligationIds: f.item.obligationIds, basisRefs: ['approved-obligation'] }],
+        },
+      });
+      let svc = new KanbanService(new FileEventStore(dir), undefined, undefined,
+        (reviewTask, board) => resolveReviewDeliveryContext(board, reviewTask, 'dt'));
+      svc.setContractArtifactStore(reviewArtifacts);
+      stateForRun = svc.snapshotSync();
+      const active = stateForRun.contracts!.active.get(f.chainId)!;
+      const codeCore = {
+        repo: f.code.repo,
+        worktreeDir: f.code.worktreeDir,
+        branch: f.code.branch,
+        inputs: [f.run.stdout],
+        inputCoverage: 'complete' as const,
+      };
+      const code = {
+        ...f.code,
+        inputs: codeCore.inputs,
+        inputCoverage: codeCore.inputCoverage,
+        inputDigest: canonicalDigest(codeCore),
+      };
+      const pendingRequest = {
+        request: {
+          requestId: 'request-dt-current', chainId: f.chainId, taskId: d.id, itemId: f.item.id,
+          origin: 'd-gate' as const, expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!,
+          selectedFiles: f.item.selection.values,
+        },
+        argv: f.item.argv, cwd: code.worktreeDir, command: 'npm test',
+        sourceArtifacts: [], selectedFiles: f.item.selection.values, environmentRef: f.run.stdout,
+      };
+      await svc.appendContractEvent({
+        type: 'contract/run-requested', chainId: f.chainId,
+        request: pendingRequest, before: code, requestedAt: 1, effectiveTimeoutMs: 1000,
+      }, d.id);
+      const pending = svc.snapshotSync().contracts!.pendingRuns.get('request-dt-current')!;
+      await svc.appendContractEvent({
+        type: 'contract/run-checkpoint', chainId: f.chainId,
+        pending: { ...pending, state: 'running' },
+      }, d.id);
+      await svc.appendContractEvent({
+        type: 'contract/run-recorded', chainId: f.chainId,
+        run: {
+          ...f.run, id: 'run-dt-current', requestId: 'request-dt-current', chainId: f.chainId,
+          taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
+          before: code, after: code,
+        },
+      }, d.id);
+      await svc.appendContractEvent({
+        type: 'contract/run-assessed', chainId: f.chainId,
+        assessment: {
+          id: 'assessment-dt-current', runId: 'run-dt-current', category: 'satisfied',
+          producer: 'system-adapter', failureObligationIds: [], authorTaskId: null,
+          authorSessionId: f.run.sessionId, caseCount: 1, observedFiles: [],
+          evidenceRefs: [], explanation: 'The bound system run completed successfully.',
+        },
+      }, null);
+      await store.append({
+        chainId: f.chainId,
+        taskId: d.id,
+        kind: 'task/completed',
+        author: 'system',
+        at: 8,
+        payload: {
+          summary: 'delivery complete',
+          metadata: {
+            changed_files: ['tests/a.test.ts'],
+            commit_hash: 'a'.repeat(40),
+            branch: code.branch,
+            worktree_dir: code.worktreeDir,
+            tdd: { items: [] },
+          },
+          completedAt: 8,
+        },
+      });
+      svc = new KanbanService(new FileEventStore(dir), undefined, undefined,
+        (reviewTask, board) => resolveReviewDeliveryContext(board, reviewTask, 'dt'));
+      svc.setContractArtifactStore(reviewArtifacts);
+      const fixtureProjection = project(new FileEventStore(dir).readAllSync());
+      expect(fixtureProjection.tasks.get(d.id)?.status).toBe('done');
+      expect(fixtureProjection.contracts?.runs.get('run-dt-current')?.after.inputDigest).toBe(code.inputDigest);
+      expect(resolveReviewDeliveryContext(fixtureProjection, fixtureProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
+        phase: 'dt',
+        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+      });
+      await svc.claimTask(dt.id, 'system');
+      const serviceProjection = svc.snapshotSync();
+      expect(serviceProjection.tasks.get(d.id)?.status).toBe('done');
+      expect(serviceProjection.tasks.get(dt.id)?.status).toBe('running');
+      expect(resolveReviewDeliveryContext(serviceProjection, serviceProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
+        phase: 'dt',
+        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+      });
+      expect(resolveReviewDeliveryContext(svc.snapshotSync(), svc.snapshotSync().tasks.get(dt.id)!, 'dt')).toMatchObject({
+        phase: 'dt',
+        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+      });
+      const currentTarget = {
+        kind: 'delivery' as const, taskId: d.id,
+        policyRef: f.policy.ref, planRef: f.plan.ref,
+        codeDigest: code.inputDigest,
+      };
+      const staleReview = {
+        summary: 'stale review', completedAt: 10,
+        metadata: { review_evidence: {
+          target: { ...currentTarget, codeDigest: '0'.repeat(64) },
+          verdict: 'pass', acceptance: 'accepted', evidenceRefs: ['run:run-dt-current'], gaps: [], issues: [],
+        }, reviewMode: { actual: 'managed', engineStatus: 'completed', evidenceRefs: ['run:run-dt-current'] } },
+      };
+      await expect(svc.completeTask(dt.id, staleReview, 'dt', { boundTaskId: dt.id }))
+        .rejects.toThrow(/target does not match the current delivery binding/);
+      let state = await svc.snapshot();
+      expect(state.tasks.get(dt.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === dt.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.contracts?.reviews.has(dt.id)).toBe(false);
+
+      const accepted = {
+        summary: 'accepted review', completedAt: 11,
+        metadata: { review_evidence: {
+          target: currentTarget, verdict: 'pass', acceptance: 'accepted',
+          evidenceRefs: ['run:run-dt-current'], gaps: [], issues: [],
+        }, reviewMode: { actual: 'managed', engineStatus: 'completed', evidenceRefs: ['run:run-dt-current'] } },
+      };
+      const completed = await svc.completeTask(dt.id, accepted, 'dt', { boundTaskId: dt.id });
+      expect(completed.status).toBe('done');
+      state = await svc.snapshot();
+      const record = state.contracts?.reviews.get(dt.id);
+      expect(record).toMatchObject({ reviewTaskId: dt.id, reasonKind: 'accepted', target: currentTarget });
+      expect(record?.result.complete).toBe(true);
+      expect(await reviewArtifacts.readJson(record!.result)).toEqual(accepted.metadata.review_evidence);
+      expect(state.events.filter(event => event.taskId === dt.id && event.kind === 'task/completed')).toHaveLength(1);
+      expect(state.events.filter(event => {
+        if (event.kind !== 'contract/review-recorded') return false;
+        const recorded = event.payload['review'];
+        return typeof recorded === 'object' && recorded !== null
+          && (recorded as Record<string, unknown>)['reviewTaskId'] === dt.id;
+      })).toHaveLength(1);
+      const w3 = task('t_dt_actual_w3', f.chainId, 'w', 'kb', [d.id]);
+      const w3View = resolveRoleContractView(state, w3);
+      expect(w3View.ok).toBe(true);
+      if (w3View.ok) expect(w3View.view.delivery).toContainEqual(expect.objectContaining({ id: `review:${dt.id}` }));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await f.dispose();
+    }
+  });
+
+  it('rejects a wrong PT target without completing, then accepts the same card after correction through KanbanService', async () => {
+    const f = contractFixture();
+    const dir = mkdtempSync(join(tmpdir(), 'contract-pt-complete-'));
+    const store = new FileEventStore(dir);
+    let resolverCalls = 0;
+    try {
+      const p = task('t_real_p', f.chainId, 'p', 'openspec');
+      const pt = task('t_real_pt', f.chainId, 'pt', 'review-plan', [p.id]);
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'chain/created', author: 'human', at: 1,
+        payload: {
+          id: f.chainId, title: 'real PT receiver', status: 'planning', rootTaskId: null,
+          specCardId: null, ownerSessionId: 'owner', workspaceDir: f.tempDir,
+          checklistContractVersion: null, executionContractVersion: 2, capabilities: null, createdAt: 1,
+        },
+      });
+      await store.append(taskCreatedEvent(p, 2));
+      await store.append(taskCreatedEvent(pt, 3));
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'contract/policy-approved', author: 'system', at: 4,
+        payload: { chainId: f.chainId, policy: f.policy, approval: f.index.approvals.get('approval-a')! },
+      });
+      await store.append({
+        chainId: f.chainId, taskId: p.id, kind: 'contract/plan-proposed', author: 'system', at: 5,
+        payload: { chainId: f.chainId, plan: f.plan, producerTaskId: p.id },
+      });
+      await store.append({
+        chainId: f.chainId, taskId: null, kind: 'contract/plan-adopted', author: 'system', at: 6,
+        payload: {
+          chainId: f.chainId,
+          planRef: f.plan.ref,
+          expectedPolicyRef: f.policy.ref,
+          expectedPlanRef: null,
+          basisRefs: ['pt-pass'],
+          budgetSnapshot: { 'obligation-a': 5 },
+          obligationBindings: [{ itemId: f.item.id, obligationIds: f.item.obligationIds, basisRefs: ['approved-obligation'] }],
+        },
+      });
+
+      const svc = new KanbanService(new FileEventStore(dir), undefined, undefined, (reviewTask, board) => {
+        resolverCalls += 1;
+        return resolveReviewDeliveryContext(board, reviewTask, 'pt');
+      });
+      svc.setContractArtifactStore(new MemoryReviewArtifacts());
+      await svc.claimTask(pt.id, 'system');
+      const review = (taskId: string) => ({
+        summary: 'PT review',
+        completedAt: 10,
+        metadata: {
+          review_evidence: {
+            target: { kind: 'plan', taskId, policyRef: f.policy.ref, planRef: f.plan.ref },
+            verdict: 'pass', evidenceRefs: ['analysis-a'], gaps: [], issues: [],
+          },
+          reviewPage: 'reviews/pt-real.md',
+        },
+      });
+
+      await expect(svc.completeTask(pt.id, {
+        summary: 'PT review without evidence',
+        completedAt: 10,
+        metadata: {
+          review_evidence: {
+            target: { kind: 'plan', taskId: p.id, policyRef: f.policy.ref, planRef: f.plan.ref },
+            verdict: 'pass', evidenceRefs: [], gaps: [], issues: [],
+          },
+          reviewPage: 'reviews/pt-real.md',
+        },
+      }, 'pt', { boundTaskId: pt.id })).rejects.toThrow(/conclusive plan review requires at least one evidence reference/);
+      await expect(svc.completeTask(pt.id, {
+        summary: 'PT fail without a blocking issue',
+        completedAt: 10,
+        metadata: {
+          review_evidence: {
+            target: { kind: 'plan', taskId: p.id, policyRef: f.policy.ref, planRef: f.plan.ref },
+            verdict: 'fail', evidenceRefs: ['analysis-a'], gaps: [], issues: [],
+          },
+          reviewPage: 'reviews/pt-real.md',
+        },
+      }, 'pt', { boundTaskId: pt.id })).rejects.toThrow(/fail plan review requires at least one unresolved critical or high issue/);
+
+      await expect(svc.completeTask(pt.id, review('wrong-producer'), 'pt', { boundTaskId: pt.id }))
+        .rejects.toThrow(/review target does not match current context/);
+      let state = await svc.snapshot();
+      expect(state.tasks.get(pt.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === pt.id && event.kind === 'task/completed')).toHaveLength(0);
+
+      const completed = await svc.completeTask(pt.id, review(p.id), 'pt', { boundTaskId: pt.id });
+      expect(completed.status).toBe('done');
+      state = await svc.snapshot();
+      expect(resolverCalls).toBeGreaterThanOrEqual(4);
+      expect(resolverCalls).toBeLessThanOrEqual(6);
+      expect(state.tasks.get(pt.id)?.status).toBe('done');
+      expect(state.events.filter(event => event.taskId === pt.id && event.kind === 'task/completed')).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await f.dispose();
+    }
+  });
+});

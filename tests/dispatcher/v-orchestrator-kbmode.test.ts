@@ -1,3 +1,4 @@
+import { LEGACY_PHASE_INSTRUCTIONS } from '../../src/dispatcher/legacy-role-instructions.js';
 // tests/dispatcher/v-orchestrator-kbmode.test.ts
 import { describe, it, expect, vi } from 'vitest';
 import { buildPhaseInstruction, PHASE_INSTRUCTIONS } from '../../src/dispatcher/phase-model.js';
@@ -19,7 +20,13 @@ describe('v-orchestrator 指令分模式（D9）', () => {
     expect(body).not.toContain('wiki_write');
   });
   it('w2 remote：与 PHASE_INSTRUCTIONS 原文一致（护栏测试零改动前提）', () => {
-    expect(buildPhaseInstruction('w2', ctx, 'remote')).toBe(PHASE_INSTRUCTIONS['w2'] ?? '');
+    expect(buildPhaseInstruction('w2', ctx, 'remote')).toBe(LEGACY_PHASE_INSTRUCTIONS['w2'] ?? '');
+  });
+  it.each(['remote', 'local'] as const)('v2 w2/w3 %s delegates publication to the current W contract', mode => {
+    for (const phase of ['w2', 'w3'] as const) {
+      expect(buildPhaseInstruction(phase, { ...ctx, executionContractVersion: 2 }, mode))
+        .toBe(PHASE_INSTRUCTIONS[phase]);
+    }
   });
   it('w3 local：收尾同步指令含空 kb_url（taskId 缺省用占位符）', () => {
     const body = buildPhaseInstruction('w3', { chainId: 'ch_c1' }, 'local');

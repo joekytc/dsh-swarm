@@ -105,6 +105,57 @@ describe('shellExecFrom（宿主执行器包装）', () => {
     expect(typeof r.durationMs).toBe('number');
   });
 
+  it('保留宿主 stdout/stderr 原始流、截断/spill 与 aborted 事实', async () => {
+    const stdout = { text: 'stdout tail', truncated: true, spillPath: '/tmp/host-stdout.log' };
+    const stderr = { text: 'stderr complete', truncated: false };
+    const controller = new AbortController();
+    let resolvedSignal: AbortSignal | undefined;
+    const ctx = {
+      get: () => ({
+        resolve: (req: Record<string, unknown>) => {
+          resolvedSignal = req.signal as AbortSignal;
+          return { stdoutMaxBytes: 65536, onExpiry: 'kill', ...req };
+        },
+        execute: async () => ({
+          result: async () => ({
+            exitCode: null, signal: 'SIGTERM', timedOut: false, timeoutMs: 1000, aborted: true,
+            stdout, stderr,
+          }),
+        }),
+      }),
+    };
+
+    const result = await shellExecFrom(ctx)!({
+      command: 'npm test', workdir: '/wt', timeoutMs: 1000, signal: controller.signal,
+    });
+
+    expect(resolvedSignal).toBe(controller.signal);
+    expect(result).toMatchObject({
+      aborted: true,
+      stdout,
+      stderr,
+    });
+  });
+
+  it('result() rejection is returned as infrastructure fact with unavailable streams', async () => {
+    const ctx = {
+      get: () => ({
+        resolve: (req: Record<string, unknown>) => ({ stdoutMaxBytes: 65536, onExpiry: 'kill', ...req }),
+        execute: async () => ({
+          result: async () => { throw new Error('spawn projection failed'); },
+        }),
+      }),
+    };
+
+    const result = await shellExecFrom(ctx)!({ command: 'npm test', workdir: '/wt', timeoutMs: 1000 });
+
+    expect(result).toMatchObject({
+      infrastructureError: 'spawn projection failed',
+      stdout: { text: '', truncated: true },
+      stderr: { text: '', truncated: true },
+    });
+  });
+
   it('输出溢出时取 spill 文件尾部（长于内联 text 时用它）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'shell-runner-'));
     const spillPath = join(dir, 'spill.txt');

@@ -123,10 +123,13 @@ describe('buildSpawnPrefetch (public consumer seam)', () => {
     expect(PREFETCH_PERSONA).toContain('one concern per command');
   });
 
-  it('routes KB evidence needs to the parent scoped recall path', () => {
+  it('keeps document children on repository docs and routes KB evidence to the parent', () => {
     expect(PREFETCH_PERSONA).toContain('repository documents only');
+    expect(PREFETCH_PERSONA).toContain('does not search the global knowledge base');
+    expect(PREFETCH_PERSONA).toContain('only phase-0 caller for KB evidence recall');
     expect(PREFETCH_PERSONA).toContain('scoped planning_memory_recall');
     expect(PREFETCH_PERSONA).toContain('Do not use unscoped KB search or read tools');
+    expect(PREFETCH_PERSONA).toContain('If KB evidence is needed, report that need to the parent.');
   });
 
   it('persona 不重复 JSON 骨架（结构由 outputSchema 强制）', () => {
@@ -482,17 +485,23 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       const svc = new KanbanService(new FileEventStore(dir));
       const globalTools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
       const scopedTools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+      const roleTools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
       const agent = {
         id: 'main-agent',
         session: { header: { id: 'main-scoped-session', agentPreset: 'swarm', cwd: '/ws' } },
         ctx: { tools: { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { scopedTools.set(def.name ?? '', def); return () => {}; } } },
+      };
+      const roleAgent = {
+        id: 'd-agent',
+        session: { header: { id: 'd-scoped-session', agentPreset: 'kanban-d', cwd: '/ws' } },
+        ctx: { tools: { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { roleTools.set(def.name ?? '', def); return () => {}; } } },
       };
       const ctx = {
         get(key: string) {
           if (key === 'tools') return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { globalTools.set(def.name ?? '', def); return () => {}; } };
           if (key === 'kanban') return { service: svc };
           if (key === 'wiki') return { search: async () => [], write: async (path: string) => ({ path }) };
-          if (key === 'agents') return { list: () => [agent] };
+          if (key === 'agents') return { list: () => [agent, roleAgent] };
           return undefined;
         },
         on: () => () => {},
@@ -500,6 +509,15 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = scopedTools.get('kanban_route')!;
+      expect(scopedTools.has('spec_card_tdd_preflight')).toBe(true);
+      expect(scopedTools.has('spec_card_amend_tdd_plan')).toBe(true);
+      expect(scopedTools.has('kanban_approve_tdd_revision')).toBe(true);
+      expect(roleTools.has('spec_card_tdd_preflight')).toBe(false);
+      expect(roleTools.has('spec_card_amend_tdd_plan')).toBe(false);
+      expect(roleTools.has('kanban_approve_tdd_revision')).toBe(false);
+      expect(globalTools.has('spec_card_tdd_preflight')).toBe(false);
+      expect(globalTools.has('spec_card_amend_tdd_plan')).toBe(false);
+      expect(globalTools.has('kanban_approve_tdd_revision')).toBe(false);
 
       await expect(route.execute({ message: false }, { agent })).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);
       expect((await svc.snapshot()).chains.size).toBe(0);
@@ -1293,6 +1311,34 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       await route.execute({ message: '/plan: 另一个需求' }, EXEC);
       expect(planningBySession.get('session_main')?.mode).toBe('prefix');
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('/plan starts each captured requirement with a fresh empty prefetch cache', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'prefetch-cache-plan-'));
+    planningBySession.delete('session_main');
+    try {
+      const { registry } = setup(dir);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      await route.execute({ message: '/plan: first requirement' }, EXEC);
+      const firstCache = planningBySession.get('session_main')?.prefetchCache;
+      expect(firstCache).toBeDefined();
+      expect(firstCache?.findings.size).toBe(0);
+      firstCache?.findings.set('code\u0000first fact', {
+        fact: 'first fact', category: 'code',
+        finding: { question: 'first fact', conclusion: 'old planning run', evidence: [] },
+        evidenceHashes: [],
+      } as never);
+
+      await route.execute({ message: '/plan: second requirement' }, EXEC);
+      const secondCache = planningBySession.get('session_main')?.prefetchCache;
+
+      expect(secondCache).toBeDefined();
+      expect(secondCache).not.toBe(firstCache);
+      expect(secondCache?.findings.size).toBe(0);
+    } finally {
+      planningBySession.delete('session_main');
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

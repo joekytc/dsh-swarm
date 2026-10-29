@@ -1,0 +1,25 @@
+import type { ContractArtifactStore, ContractExecution, RunRecord } from '../domain/execution-contract.js';
+import type { KanbanService } from '../domain/kanban-service.js';
+export interface ContractProductionInput {
+    taskId: string;
+    sessionId: string;
+    agentCwd: string | null;
+    action: 'red-capture' | 'd-gate';
+}
+export interface ContractProductionDeps {
+    service: KanbanService;
+    ctx: {
+        get(name: string): unknown;
+    };
+    artifacts?: ContractArtifactStore;
+    timeoutMs(): number;
+}
+export interface ContractProductionExecution extends ContractExecution {
+    verifyCurrentInputs(run: RunRecord): Promise<boolean>;
+    /** Replay the run's controlled inputs after D has completed, for the downstream DT review boundary. */
+    verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
+    /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */
+    verifyCompletionSnapshot(run: RunRecord): Promise<boolean>;
+    dispose(): Promise<void>;
+}
+export declare function createContractProductionExecution(deps: ContractProductionDeps, input: ContractProductionInput): Promise<ContractProductionExecution>;

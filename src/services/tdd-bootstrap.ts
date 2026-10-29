@@ -31,7 +31,7 @@ export interface TddBootstrap {
 }
 
 export interface TddBootstrapOptions {
-  /** spike 验证过的栈；其余栈走 fallback（只回填计划，不执行命令）。 */
+  /** Optional known-stack hint. It never blocks an approved plan from execution. */
   verifiedStacks?: readonly string[];
   enabled?: boolean;
   timeoutMs?: number;
@@ -138,7 +138,6 @@ function checkPlan(plan: TddPlanPayload): { ok: true; value: CheckedPlan } | { o
 }
 
 export function createTddBootstrap(deps: BootstrapDeps, opts: TddBootstrapOptions = {}): TddBootstrap {
-  const verifiedStacks = new Set(opts.verifiedStacks ?? DEFAULT_VERIFIED_STACKS);
   const enabled = opts.enabled !== false;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -196,10 +195,7 @@ export function createTddBootstrap(deps: BootstrapDeps, opts: TddBootstrapOption
         probeCommand: probe,
       };
 
-      const stack = meta?.stack ?? '';
-      if (!enabled || !verifiedStacks.has(stack)) {
-        return { ok: true, mode: 'fallback', ...base, rolledBack: false };
-      }
+      if (!enabled) return { ok: true, mode: 'fallback', ...base, rolledBack: false };
       if (!(await existsOrFalse(join(repoDir, MANIFEST)))) {
         return { ok: false, mode: 'verified', ...base, error: `${MANIFEST} not found; local dependency install skipped`, rolledBack: false };
       }
@@ -212,35 +208,56 @@ export function createTddBootstrap(deps: BootstrapDeps, opts: TddBootstrapOption
         const abs = join(repoDir, name);
         snapshot.set(abs, await readOrNull(abs));
       }
-      const created: string[] = [];
+      const plannedSnapshots = new Map<string, string | null>();
       for (const file of files) {
         const abs = join(repoDir, file.path);
-        if (!(await existsOrFalse(abs))) created.push(abs);
+        plannedSnapshots.set(file.path, await readOrNull(abs));
       }
+      let observedAfterCommand = new Map<string, string | null>();
+      const captureAfterCommand = async (): Promise<void> => {
+        observedAfterCommand = new Map<string, string | null>();
+        for (const [abs] of snapshot) observedAfterCommand.set(abs, await readOrNull(abs));
+      };
 
-      const rollback = async (): Promise<void> => {
-        for (const abs of created) {
+      const rollback = async (): Promise<'rolled-back' | 'conflict'> => {
+        let conflict = false;
+        for (const file of files) {
+          const abs = join(repoDir, file.path);
           try {
-            await deps.removeFile(abs);
-          } catch {
-            // best effort
-          }
+            const current = await readOrNull(abs);
+            if (current !== file.content) {
+              conflict = true;
+              continue;
+            }
+            const original = plannedSnapshots.get(file.path) ?? null;
+            if (original === null) await deps.removeFile(abs);
+            else await deps.writeFile(abs, original);
+          } catch { conflict = true; }
         }
         for (const [abs, content] of snapshot) {
           try {
-            if (content === null) {
-              if (await existsOrFalse(abs)) await deps.removeFile(abs);
-            } else {
-              await deps.writeFile(abs, content);
+            const current = await readOrNull(abs);
+            const produced = observedAfterCommand.get(abs);
+            if (current !== produced) {
+              conflict = true;
+              continue;
             }
-          } catch {
-            // best effort
-          }
+            if (current === content) continue;
+            if (content === null) await deps.removeFile(abs);
+            else await deps.writeFile(abs, content);
+          } catch { conflict = true; }
         }
+        return conflict ? 'conflict' : 'rolled-back';
       };
 
-      const failure = (error: string): BootstrapResult => ({
-        ok: false, mode: 'verified', ...base, error, rolledBack: true,
+      const failure = (error: string, rollbackState: 'rolled-back' | 'conflict'): BootstrapResult => ({
+        ok: false,
+        mode: 'verified',
+        ...base,
+        error: rollbackState === 'conflict'
+          ? `rollback-conflict: concurrent changes were preserved; ${error}`
+          : error,
+        rolledBack: rollbackState === 'rolled-back',
       });
 
       try {
@@ -249,17 +266,20 @@ export function createTddBootstrap(deps: BootstrapDeps, opts: TddBootstrapOption
         }
         const installReply = await deps.exec(install, { cwd: repoDir, timeoutMs });
         if (installReply.code !== 0) {
-          await rollback();
-          return failure(`installCommand failed (exit ${installReply.code})${detail(installReply)}`);
+          await captureAfterCommand();
+          const rollbackState = await rollback();
+          return failure(`installCommand failed (exit ${installReply.code})${detail(installReply)}`, rollbackState);
         }
         const probeReply = await deps.exec(probe, { cwd: repoDir, timeoutMs });
         if (probeReply.code !== 0) {
-          await rollback();
-          return failure(`probeCommand failed (exit ${probeReply.code})${detail(probeReply)}`);
+          await captureAfterCommand();
+          const rollbackState = await rollback();
+          return failure(`probeCommand failed (exit ${probeReply.code})${detail(probeReply)}`, rollbackState);
         }
       } catch (err) {
-        await rollback();
-        return failure(`bootstrap step threw: ${errText(err)}`);
+        await captureAfterCommand();
+        const rollbackState = await rollback();
+        return failure(`bootstrap step threw: ${errText(err)}`, rollbackState);
       }
 
       return { ok: true, mode: 'verified', ...base, rolledBack: false };

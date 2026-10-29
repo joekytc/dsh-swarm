@@ -1,3 +1,4 @@
+import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
 import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1384,6 +1385,99 @@ describe('SpecCard tddPlan（TDD 计划合同）', () => {
       const state = await svc.snapshot();
       expect(state.specCards.get(card.id)!.tddPlan).toEqual(plan);
       expect(state.specCards.get(card.id)!.baselineRef).toBe('main');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('human 可修订已批准卡的 TDD 计划：保留卡片身份并追加 before/after 审计事件', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, plan, { ref: 'main', sha: 'abc123' });
+      await svc.approveSpecCard(card.id, 'human');
+      const nextPlan = {
+        ...plan,
+        existingRunner: {
+          ...plan.existingRunner,
+          command: ['pnpm', 'vitest', 'run', 'tests/a.test.js'],
+          source: 'package.json#vitest',
+        },
+      };
+
+      const approval = { source: 'userQuestions' as const, chainId: chain.id, specCardId: card.id, revision: 0, planSha256: tddPlanSha256(nextPlan) };
+      await expect(svc.amendSpecCardTddPlan(card.id, 0, nextPlan, 'reason', 'human', undefined as never)).rejects.toThrow(/approval/);
+      for (const bad of [{ source: 'model' }, { chainId: 'wrong' }, { specCardId: 'wrong' }, { revision: 1 }, { planSha256: 'wrong' }]) {
+        await expect(svc.amendSpecCardTddPlan(card.id, 0, nextPlan, 'reason', 'human', { approval: { ...approval, ...bad } as typeof approval })).rejects.toThrow(/approval/);
+      }
+      const updated = await svc.amendSpecCardTddPlan(card.id, 0, nextPlan, '确认命令与来源已实测', 'human', { approval });
+
+      expect(updated).toMatchObject({
+        status: 'approved',
+        approvedBy: 'human',
+        approvedAt: expect.any(Number),
+        baselineSha: 'abc123',
+        tddPlanRevision: 1,
+        tddPlan: nextPlan,
+      });
+      expect(updated.sections).toEqual(SECTIONS);
+      const amended = (await svc.snapshot()).events.at(-1)!;
+      expect(amended).toMatchObject({
+        kind: 'spec-card/tdd-plan-amended', author: 'human', chainId: chain.id,
+        payload: {
+          id: card.id, previousRevision: 0, revision: 1,
+          tddPlan: nextPlan, reason: '确认命令与来源已实测',
+        },
+      });
+      expect(amended.payload['previousPlanSha256']).toMatch(/^[a-f0-9]{64}$/);
+      expect(amended.payload['tddPlanSha256']).toMatch(/^[a-f0-9]{64}$/);
+      expect(amended.payload['previousPlanSha256']).not.toBe(amended.payload['tddPlanSha256']);
+
+      const replayed = await new KanbanService(new FileEventStore(dir)).snapshot();
+      expect(replayed.specCards.get(card.id)).toMatchObject({ status: 'approved', tddPlanRevision: 1, tddPlan: nextPlan });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['blocked-chain', 'chain-context', 'revision'])('checks amendment preconditions inside the serialized mutation: %s', async (scenario) => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, plan);
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'tdd-plan-review-required: correct runner', 'system');
+      const approved = await svc.snapshot();
+      const expectedContext = { card: approved.specCards.get(card.id)!, chain: approved.chains.get(chain.id)! };
+      const nextPlan = { version: 1 as const, mode: 'tdd' as const, docsOnly: true };
+      const approval = { source: 'userQuestions' as const, chainId: chain.id, specCardId: card.id, revision: 0, planSha256: tddPlanSha256(nextPlan) };
+      const queued = scenario === 'blocked-chain' ? svc.blockChain(chain.id, 'watchdog expired')
+        : scenario === 'chain-context' ? svc.updateChainTitle(chain.id, 'changed requirement', 'human')
+        : svc.amendSpecCardTddPlan(card.id, 0, nextPlan, 'first amendment', 'human', { approval });
+      await Promise.resolve();
+      const attempted = svc.amendSpecCardTddPlan(card.id, 0, nextPlan, 'stale approval', 'human', { approval, resumeTaskId: task.id, expectedContext });
+      const [first, second] = await Promise.allSettled([queued, attempted]);
+      expect(first.status).toBe('fulfilled');
+      expect(second.status).toBe('rejected');
+      if (second.status === 'rejected') expect(String(second.reason)).toMatch(/context|executing chain|revision/);
+      const after = await svc.snapshot();
+      expect(after.tasks.get(task.id)?.status).toBe('blocked');
+      expect(after.events.filter(e => e.kind === 'spec-card/tdd-plan-amended')).toHaveLength(scenario === 'revision' ? 1 : 0);
+      expect(after.events.filter(e => e.kind === 'task/unblocked')).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('TDD 计划 amendment 拒绝非 human、草稿卡和 stale revision，且不追加事件', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const draft = await svc.createSpecCard(chain.id, SECTIONS, 'human', null, plan);
+      await expect(svc.amendSpecCardTddPlan(draft.id, 0, plan, 'reason', 'human', undefined as never)).rejects.toThrow(/approved/);
+      await svc.approveSpecCard(draft.id, 'human');
+      const before = (await svc.snapshot()).events.length;
+      await expect(svc.amendSpecCardTddPlan(draft.id, 0, plan, 'reason', 'd', undefined as never)).rejects.toThrow(/permission denied/);
+      await expect(svc.amendSpecCardTddPlan(draft.id, 1, plan, 'reason', 'human', undefined as never)).rejects.toThrow(/revision/);
+      await expect(svc.amendSpecCardTddPlan(draft.id, 0, plan, '   ', 'human', undefined as never)).rejects.toThrow(/reason required/);
+      await expect(svc.amendSpecCardTddPlan(draft.id, 0, { version: 1, mode: 'tdd' }, 'reason', 'human', undefined as never)).rejects.toThrow(/invalid tdd plan/);
+      expect((await svc.snapshot()).events).toHaveLength(before);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

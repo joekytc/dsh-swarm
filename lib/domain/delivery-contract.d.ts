@@ -1,4 +1,81 @@
 import type { BoardState, Chain, Handoff, Role, TaskMode } from './types.js';
+import type { ArtifactRef, OperationResult, PendingPublicationRecord, PublicationRecord, ReviewResult, VerificationItem } from './execution-contract.js';
+import type { RoleContractView } from './role-contract.js';
+export interface DeliveryContext {
+    phase: RoleContractView['role'];
+    items: readonly VerificationItem[];
+    featurePushRequired: boolean;
+    /** Affirmative binding derived from trusted chain protocol/recovery state; never read from a delivery payload. */
+    fallbackEvidenceRequired?: true;
+}
+export interface DelegationPackage {
+    id: string;
+    itemIds: readonly string[];
+    dependsOn: readonly string[];
+    basisRefs: readonly string[];
+}
+export interface DelegationAttemptEvent {
+    sequence: number;
+    attemptId: string;
+    packageId: string;
+    status: 'unsupported-effort' | 'started' | 'completed' | 'failed' | 'stopped';
+    childTaskId: string | null;
+    effort: string | null;
+    evidenceRefs: readonly string[];
+    partialChangeRefs: readonly string[];
+    selfCheckRefs: readonly string[];
+}
+export interface DelegationRecovery {
+    status: 'not-required' | 'recovered' | 'exhausted';
+    basisRefs: readonly string[];
+    evidenceRefs: readonly string[];
+    supportedEffort: string | null;
+}
+export interface DelegationTakeover {
+    status: 'not-taken-over' | 'taken-over';
+    packageIds: readonly string[];
+    evidenceRefs: readonly string[];
+    preservedChangeRefs: readonly string[];
+}
+export interface DelegationContract {
+    packages: readonly DelegationPackage[];
+    attempts: readonly DelegationAttemptEvent[];
+    recovery: DelegationRecovery;
+    takeover: DelegationTakeover;
+}
+export interface ReviewModeEvidence {
+    actual: 'managed' | 'delegate' | 'direct';
+    engineStatus: 'completed' | 'unavailable';
+    evidenceRefs: readonly string[];
+}
+export type EvidenceRequirement = 'required' | 'not-applicable' | 'system-appended-after-gate';
+export interface DeliveryItemCoverage {
+    itemId: string;
+    method: VerificationItem['method'];
+    obligationIds: readonly string[];
+    targetIds: readonly string[];
+    evidence: {
+        redRunRef: EvidenceRequirement;
+        greenRunRef: EvidenceRequirement;
+        analysisEvidenceRefs: 'required';
+        approvedGapId: string | null;
+        runRefsAllowed: boolean;
+    };
+}
+export interface ReviewReferenceIndex {
+    evidenceRefs: readonly string[];
+    approvedGapIds: readonly string[];
+    requirementRefs: readonly string[];
+}
+/** Checks reference membership only; callers must obtain this index from the bound source records. */
+export declare function validateReviewReferences(review: Pick<ReviewResult, 'evidenceRefs' | 'gaps' | 'issues'>, available: ReviewReferenceIndex): string[];
+export declare function validateReviewReferences(review: unknown, available: unknown): string[];
+/** Derives evidence obligations independently; an approved gap never covers another item. */
+export declare function deriveDeliveryCoverage(context: DeliveryContext): readonly DeliveryItemCoverage[];
+/** Checks ordered delegation events against the current plan item boundaries. */
+export declare function validateDelegationContract(value: unknown, plannedItems: readonly VerificationItem[]): string[];
+/** Ensures a stated review mode and its evidence are part of the current DT result. */
+export declare function validateReviewModeEvidence(value: unknown, reviewEvidence: unknown): string[];
 export declare function requiredDeliveryKeys(assignee: Role, mode: TaskMode): string[];
 /** v2：pt_decision 结构校验（needed 布尔必填；needed=true 时 reason 必填）。返回缺失键列表。
  *  2026-09-21：metadata 非对象（双重编码字符串）时报类型真因，不产生误导性 'pt_decision' 缺键文案。 */
@@ -9,6 +86,33 @@ export declare function missingPtDecisionKeys(handoff: Handoff | undefined): str
 export declare function missingDeliveryKeys(assignee: Role, mode: TaskMode, handoff: Handoff | undefined, kbUrlBase?: string): string[];
 export declare function missingChecklistContractKeys(chain: Chain, handoff: Handoff | undefined): string[];
 export declare function hasRequiredDelivery(assignee: Role, mode: TaskMode, handoff: Handoff | undefined): boolean;
+export interface GitDelivery {
+    commitHash: string;
+    branch: string;
+    worktreeDir: string;
+    push: {
+        required: boolean;
+        status: 'not-required' | 'succeeded' | 'failed';
+        evidenceRefs: readonly string[];
+    };
+}
+/** Local KB pages never expose a remote URL; remote URLs must use the configured wiki-vault base. */
+export declare function publicationKbUrl(kbMode: 'remote' | 'local', configuredBaseUrl: string, pagePath: string): string;
+/** Immutable W2/W3 paths include the full content digest so a later version cannot overwrite history. */
+export declare function versionedPublicationPagePath(pagePrefix: string, repoSlug: string, chainId: string, taskId: string, contentDigest: string): string;
+/** Validates the system projection of a D handoff; push policy is supplied by the active contract. */
+export declare function validateGitDelivery(value: unknown, requiredPush: boolean): OperationResult<GitDelivery>;
+export type PublicationObservation = {
+    state: 'not-checked' | 'read-failed' | 'matching' | 'missing' | 'mismatch' | 'unknown';
+    result: ArtifactRef | null;
+};
+export interface PublicationRecoveryPlan {
+    action: 'write' | 'read-original' | 'verified' | 'uncertain';
+    checkpoint: PendingPublicationRecord;
+    publication: PublicationRecord | null;
+}
+/** Pure checkpoint transition planner. It does not persist events or perform wiki IO. */
+export declare function resolvePublicationCheckpoint(current: PendingPublicationRecord | null, request: Omit<PendingPublicationRecord, 'step' | 'result'>, observation: PublicationObservation): OperationResult<PublicationRecoveryPlan>;
 /** 交付契约缺失的父卡项（供 V 建下游卡前的前置校验）。 */
 export interface MissingParentDelivery {
     taskId: string;

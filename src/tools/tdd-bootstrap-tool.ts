@@ -1,5 +1,5 @@
 // src/tools/tdd-bootstrap-tool.ts
-/** tdd_bootstrap：只执行已冻结的 TddPlan（writeFiles → installCommand → probeCommand）。
+/** tdd_bootstrap：只执行已冻结且已批准的 TddPlan（writeFiles → installCommand → probeCommand）。
  *  未冻结/不可用/已有 runner 时不做任何事，交由 D 按计划逐字执行。 */
 import { defineTool, type ToolDefinition as ToolDef } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { resolveCaller, type GetToolCaller, type ToolExecContext } from './tool-caller.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { TddPlanPayload } from '../domain/tdd-plan.js';
-import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { resolveApprovedTargetBranch, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { createTddBootstrap, nodeBootstrapDeps, type BootstrapResult } from '../services/tdd-bootstrap.js';
 import { checkRegisteredWorktree } from '../services/worktree-binding.js';
 
@@ -18,13 +18,13 @@ export interface TddBootstrapRunner {
 
 export interface TddBootstrapToolDeps {
   kanban: KanbanService;
-  /** 配置读取（缺省不启用 verified 自动执行）。 */
+  /** 兼容既有配置；enabled=false 时明确跳过执行。 */
   config?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined;
   run?: TddBootstrapRunner;
   getCaller?: GetToolCaller;
 }
 
-/** 首批 verified 栈从计划依赖推断；识别不出即 fallback（不猜框架）。 */
+/** 从批准计划依赖给出仅用于展示/核对的 framework hint；它不是执行门。 */
 export function inferTddStack(plan: TddPlanPayload): string | undefined {
   const names = new Set(Object.keys(plan.devDependencies ?? {}));
   if (plan.runner !== 'vitest' || !names.has('vite')) return undefined;
@@ -47,7 +47,7 @@ export function buildTddBootstrapTool(deps: TddBootstrapToolDeps): ToolDef {
       + 'install command, then the probe command. Never adds anything outside the plan. '
       + 'The repo must be a registered linked worktree of the approved TARGET_REPO, not its root. '
       + 'A supplied stack must match the frozen plan dependencies. Returns noop for existing-runner plans '
-      + 'and fallback for unverified stacks (run the plan yourself).',
+      + 'and fallback only when bootstrap is explicitly disabled.',
     parameters: {
       repo: { type: 'string', description: '当前 D 任务 worktree 的绝对路径；必须是已批准 TARGET_REPO 的 Git linked worktree' },
       stack: { type: 'string', description: '可选核对值（vite-vue / vite-react），必须与冻结计划依赖推断结果相同' },
@@ -73,7 +73,16 @@ export function buildTddBootstrapTool(deps: TddBootstrapToolDeps): ToolDef {
       const explicitRepo = typeof args.repo === 'string' && args.repo.trim() ? args.repo.trim() : '';
       const repo = explicitRepo || (typeof header?.cwd === 'string' ? header.cwd : '');
       if (!repo) return { status: 'blocked', reason: 'repo unresolved: pass repo or run inside the task worktree' };
-      const targetBranch = card?.targetBranch?.trim() || task.body.match(/^TARGET_BRANCH\s*=\s*(\S+)$/m)?.[1] || null;
+      // v2 链的目标分支只有一个权威（已批准 policy）；规格卡字段是规划期值、
+      // body 文本是模型自报，都不能另立来源，权威不可得时不得用它们兜底。
+      const isV2 = chain?.executionContractVersion === 2;
+      const approvedBranch = resolveApprovedTargetBranch(state, task.chainId);
+      const targetBranch = isV2
+        ? approvedBranch
+        : approvedBranch ?? card?.targetBranch?.trim() ?? task.body.match(/^TARGET_BRANCH\s*=\s*(\S+)$/m)?.[1] ?? null;
+      if (isV2 && !targetBranch) {
+        return { status: 'blocked', reason: 'approved target branch is unavailable; the worktree binding cannot be verified' };
+      }
       const worktree = await checkRegisteredWorktree({ targetRepoDir: target.repoDir, worktreeDir: repo, targetBranch, signal: exec?.signal });
       if (worktree.kind !== 'registered') return { status: 'blocked', reason: worktree.reason };
       const chainWorkspace = chain?.workspaceDir

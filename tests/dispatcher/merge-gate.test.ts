@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
 import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';
+import { emptyContractIndex } from '../../src/domain/contract-projection.js';
+import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 
 function dTask(body: string): Task {
   return { id: 't_d', chainId: 'ch_1', title: 'd', body, assignee: 'd', status: 'done', mode: 'execute', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_d', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' };
@@ -20,6 +22,24 @@ function stateWith(d: Task, metadata: Record<string, unknown>, events: Array<{ t
     targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
   }]]) : new Map();
   return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), events: events as KanbanEvent[] };
+}
+
+/** Give a v2 chain its approved policy branch (the only target-branch authority). */
+function withApprovedPolicy(state: BoardState, repoDir: string, targetBranch: string): BoardState {
+  const policyBody: PolicyBody = {
+    repo: { repoDir, commonGitDir: null, baselineSha: null, targetBranch },
+    targets: [], runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+    verificationRequirements: [], exactFiles: [], gaps: [], featurePushRequired: false,
+  };
+  const policyRef = { id: 'policy-a', revision: 1, digest: canonicalDigest(policyBody) };
+  state.contracts = {
+    ...emptyContractIndex(),
+    policies: new Map([['policy-a:1', {
+      ref: policyRef, body: policyBody, previous: null, sourceRefs: [],
+    }]]),
+    active: new Map([['ch_1', { policyRef, planRef: null }]]),
+  };
+  return state;
 }
 
 describe('resolveMergeInput', () => {
@@ -47,6 +67,83 @@ describe('resolveMergeInput', () => {
       });
       expect(resolveMergeInput(d, state, '/fallback')?.targetBranch).toBe('release/stable');
       expect(resolveMergeInput(d, stateWith(d, { branch: '--upload-pack=/tmp/x' }, [], repo), '/fallback')).toBeNull();
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('takes greenfield from the approved spec card fact instead of the D body marker', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'merge-input-greenfield-'));
+    try {
+      // The D body marker is model-authored text; the approved spec card fact is
+      // the only greenfield authority for a v2 chain. A v1 chain keeps the legacy
+      // body-marker behavior (the legacy role instruction still writes it).
+      const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=main`);
+      const state = withApprovedPolicy(stateWith(d, { branch: 'feat/abc' }, [], repo), repo, 'main');
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, specCardId: 'sc_1', executionContractVersion: 2 });
+      state.specCards.set('sc_1', {
+        id: 'sc_1', chainId: 'ch_1', status: 'approved',
+        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+        attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
+        targetBranch: null, greenfield: true, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+      });
+      expect(resolveMergeInput(d, state, '/fallback')?.greenfield).toBe(true);
+
+      // A body marker without the approved fact must not create a greenfield merge.
+      const claimed = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=main\nGREENFIELD=1`);
+      const claimedState = withApprovedPolicy(stateWith(claimed, { branch: 'feat/abc' }, [], repo), repo, 'main');
+      claimedState.chains.set('ch_1', { ...claimedState.chains.get('ch_1')!, specCardId: 'sc_1', executionContractVersion: 2 });
+      claimedState.specCards.set('sc_1', {
+        id: 'sc_1', chainId: 'ch_1', status: 'approved',
+        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+        attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
+        targetBranch: null, greenfield: false, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+      });
+      expect(resolveMergeInput(claimed, claimedState, '/fallback')?.greenfield).toBe(false);
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('takes the v2 target branch from the approved policy instead of the spec card field', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'merge-input-v2-branch-'));
+    try {
+      const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=body-main`);
+      const state = stateWith(d, { branch: 'feat/abc' }, [], repo);
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, specCardId: 'sc_1', executionContractVersion: 2 });
+      state.specCards.set('sc_1', {
+        id: 'sc_1', chainId: 'ch_1', status: 'approved',
+        sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+        attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
+        targetBranch: 'drifted-branch', rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+      });
+      const policyBody: PolicyBody = {
+        repo: { repoDir: repo, commonGitDir: null, baselineSha: null, targetBranch: 'policy-main' },
+        targets: [], runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+        verificationRequirements: [], exactFiles: [], gaps: [], featurePushRequired: false,
+      };
+      state.contracts = {
+        ...emptyContractIndex(),
+        policies: new Map([['policy-a:1', {
+          ref: { id: 'policy-a', revision: 1, digest: canonicalDigest(policyBody) },
+          body: policyBody, previous: null, sourceRefs: [],
+        }]]),
+        active: new Map([['ch_1', { policyRef: { id: 'policy-a', revision: 1, digest: canonicalDigest(policyBody) }, planRef: null }]]),
+      };
+      expect(resolveMergeInput(d, state, '/fallback')?.targetBranch).toBe('policy-main');
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('refuses to resolve a v2 merge input when the approved policy branch is unavailable', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'merge-input-v2-missing-policy-'));
+    try {
+      // A v2 chain has exactly one branch authority: the approved policy. When
+      // that authority is unavailable, the model-authored body marker must not
+      // become a fallback — the merge input simply cannot be resolved.
+      const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=body-main`);
+      const state = stateWith(d, { branch: 'feat/abc' }, [], repo);
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
+      expect(resolveMergeInput(d, state, '/fallback')).toBeNull();
+
+      // The v1 chain keeps the body-marker fallback.
+      const legacy = stateWith(d, { branch: 'feat/abc' }, [], repo);
+      expect(resolveMergeInput(d, legacy, '/fallback')?.targetBranch).toBe('body-main');
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 

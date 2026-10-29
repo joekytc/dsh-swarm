@@ -2,7 +2,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { PrefixRoutes } from '../config.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { type PlanningToolDeps } from './planning-tools.js';
+import { type PrefetchCacheState } from './prefetch-cache.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
+import { type ContractArtifactStore } from '../domain/execution-contract.js';
+import type { V2ReadinessBinding, V2ReadinessRequest } from '../domain/execution-contract-version.js';
 /** v2 规划上下文（/plan: 捕获 → planning_checklist_save 回写 → /openspec: 建链）。模块级内存，随插件进程存活。 */
 export interface PlanningContext {
     workspaceDir: string | null;
@@ -14,6 +17,14 @@ export interface PlanningContext {
     requirementName: string | null;
     /** 蜂群模式标记：kanban_route 触发方式（intent=swarm / 前缀=prefix）；planning_checklist_save 指导文案分叉数据源。 */
     mode?: 'swarm' | 'prefix' | null;
+    /** 仅当前 /plan 使用的进程内预取事实缓存；旧恢复上下文可在首次使用时惰性补齐。 */
+    prefetchCache?: PrefetchCacheState;
+}
+/** Host/application assembly may inject a reviewed artifact store; this module never constructs one. */
+export interface MainSessionToolsDeps {
+    contractArtifactStore?: ContractArtifactStore;
+    /** Optional trusted, read-only current-artifact readiness source. Missing source keeps open mode closed. */
+    resolveV2Readiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
 }
 export declare const planningBySession: Map<string, PlanningContext>;
 export declare const KANBAN_HANDOFF_RULE: (routes: PrefixRoutes, opts?: {
@@ -47,7 +58,7 @@ export declare function buildSpawnPrdCollect(ctx: Context, listSkills?: () => st
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
  *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
-export declare function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider): void;
+export declare function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider, deps?: MainSessionToolsDeps): void;
 /** 预取子代理工具面裁剪。时机：发起预取时先登记父会话（registerPrefetchParent），
  *  子代理 agent/created 发生在 startActivation 内部且是 serial 事件，首个请求装配前生效，
  *  因此窗口期内也能按父会话识别子代理。 */

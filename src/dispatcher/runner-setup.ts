@@ -16,6 +16,7 @@ import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
 import { markRoleComposition, type SetupAgent } from './session-identity.js';
+import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
 
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
@@ -83,6 +84,24 @@ export function createTaskSetup(
       getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
       tddBootstrap: () => deps.configProvider.getEffective().tddBootstrap,
     });
+    const kanbanProvider = deps.ctx.get('kanban') as {
+      installContractToolsForAgent?: (
+        role: typeof task.assignee,
+        agentCtx: Context,
+        taskId: string,
+        getCaller: (exec?: ToolExecContext) => { actor: typeof task.assignee; boundTaskId: string },
+      ) => void;
+      contractPublicationService?: () => unknown;
+    } | undefined;
+    kanbanProvider?.installContractToolsForAgent?.(
+      task.assignee,
+      agentCtx,
+      task.id,
+      exec => {
+        const resolved = resolveCaller(exec!, task.id, agentCtx);
+        return { actor: resolved.actor as typeof task.assignee, boundTaskId: task.id };
+      },
+    );
     // P0-1：preset 与自有工具就位后、首轮请求前裁剪继承工具面（自有层不受 restrict 影响）。
     const restriction = applyRoleToolRestriction(agentCtx, task.assignee, { warn: (message) => console.warn('[dsh-swarm] ' + message) });
     console.error('[dsh-swarm][debug] role tool restriction role=' + task.assignee + ' mode=' + restriction.mode + ' names=' + restriction.names.length);
@@ -93,6 +112,7 @@ export function createTaskSetup(
     const lifecycleGuard = buildCompletedRoleSessionGuard(deps.kanban, {
       kbMode: deps.configProvider.mode,
       pagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
+      trustedPublication: typeof kanbanProvider?.contractPublicationService === 'function',
     });
     if (typeof taskTools.guard(lifecycleGuard) !== 'function') throw new Error('required role ToolGuard registration failed for task lifecycle: ' + task.assignee);
     // danger-full-access 会话（P、D(execute)）write/edit/bash 菜单去毒
@@ -145,7 +165,9 @@ export function createTaskSetup(
       const kbMode = deps.configProvider.mode;
       const guardFn = task.assignee === 'p'
         ? buildPlanWriteGuard(sessionCwd)
-        : (kbMode === 'local' && task.assignee === 'w')
+        : (kbMode === 'local' && task.assignee === 'w'
+          && (typeof (deps.kanban as { snapshotSync?: unknown }).snapshotSync !== 'function'
+            || deps.kanban.snapshotSync().chains.get(task.chainId)?.executionContractVersion !== 2))
           ? buildKbWriteGuard(ensureLocalKbRoot())
           : buildReadOnlyWriteGuard(sessionCwd);
       if (typeof toolsSvc.guard((e: unknown) => guardFn(e as { name?: string; arguments?: unknown })) !== 'function') {

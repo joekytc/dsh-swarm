@@ -1,0 +1,110 @@
+import type { BoardState, Task } from './types.js';
+import type { Ref } from './execution-contract.js';
+import { canonicalDigest } from './execution-contract.js';
+import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from './current-review-evidence.js';
+import { contractW3PublicationBlockers } from './review-target.js';
+
+function sameRef(left: Ref, right: Ref): boolean {
+  return left.id === right.id && left.revision === right.revision && left.digest === right.digest;
+}
+
+/**
+ * Select the single final D for a W3 task.
+ *
+ * A D rework chain leaves the root D and the rework D both terminal, so the
+ * plain parent resolver returns two D parents and the publication gate refuses
+ * the W3. The final D is the one that carries an accepted delivery review for
+ * the current policy and plan. No accepted review, or more than one candidate,
+ * fails closed instead of guessing.
+ */
+export function selectFinalDParent(
+  state: BoardState,
+  chainId: string,
+  candidateDTaskIds: readonly string[],
+): { ok: true; finalD: Task } | { ok: false; reason: string } {
+  const contracts = state.contracts;
+  const active = contracts?.active.get(chainId);
+  const policyRef = active?.policyRef;
+  const planRef = active?.planRef;
+  if (!contracts || !policyRef || !planRef) {
+    return { ok: false, reason: 'active contract is unavailable' };
+  }
+  if ([...state.tasks.values()].some(task => task.chainId === chainId && task.assignee === 'd'
+    && task.mode === 'execute' && task.status !== 'done' && task.status !== 'archived')) {
+    return { ok: false, reason: 'D delivery is still in progress' };
+  }
+  const dParents = candidateDTaskIds
+    .map(parentId => state.tasks.get(parentId))
+    .filter((parent): parent is Task => parent?.chainId === chainId && parent.assignee === 'd' && parent.mode === 'execute' && parent.status === 'done');
+  if (dParents.length === 0) return { ok: false, reason: 'W3 requires a D parent' };
+  const reviews = [...contracts.reviews.values()];
+  const candidateIds = new Set(dParents.map(parent => parent.id));
+  const candidateReviews = reviews.filter(record => record.reasonKind === 'accepted'
+    && record.target.kind === 'delivery' && candidateIds.has(record.target.taskId)
+    && sameRef(record.target.policyRef, policyRef) && sameRef(record.target.planRef, planRef));
+  if (candidateReviews.length > 1) return { ok: false, reason: 'multiple D parents have accepted delivery reviews' };
+  const accepted = dParents.filter(parent => {
+    const hasSuccessor = [...state.tasks.values()].some(task => {
+      if (task.chainId !== chainId || task.assignee !== 'd' || task.mode !== 'execute') return false;
+      const seen = new Set<string>();
+      let next = task.reworkOfTaskId;
+      while (next && !seen.has(next)) {
+        if (next === parent.id) return task.status !== 'archived' || parent.reviewStatus !== 'waived';
+        seen.add(next);
+        next = state.tasks.get(next)?.reworkOfTaskId ?? null;
+      }
+      return false;
+    });
+    if (hasSuccessor) return false;
+    const matching = reviews.filter(record =>
+    record.reasonKind === 'accepted'
+    && record.target.kind === 'delivery'
+    && record.target.taskId === parent.id
+    && sameRef(record.target.policyRef, policyRef)
+    && sameRef(record.target.planRef, planRef));
+    if (matching.length !== 1) return false;
+    const record = matching[0]!;
+    const dt = state.tasks.get(record.reviewTaskId);
+    if (!dt || dt.chainId !== chainId || dt.assignee !== 'dt' || dt.mode !== 'review-impl'
+      || dt.status !== 'done' || (dt.reworkOfTaskId ?? (dt.parents.length === 1 ? dt.parents[0] : null)) !== parent.id
+      || !record.result?.complete) return false;
+    const probeId = `w3-selection:${parent.id}`;
+    if (state.tasks.has(probeId)) return false;
+    const probe: Task = { ...parent, id: probeId, assignee: 'w', mode: 'kb', parents: [parent.id] };
+    const probeState = { ...state, tasks: new Map(state.tasks).set(probeId, probe) };
+    const blockers = contractW3PublicationBlockers(probeState, probeId);
+    if (blockers.length !== 1 || !blockers[0]!.includes('cannot be independently read')) return false;
+    const digests = currentReviewEvidenceDigests(selectCurrentReviewEvidence(state, chainId, parent.id, policyRef, planRef));
+    if (digests.length !== 1 || record.target.kind !== 'delivery' || record.target.codeDigest !== digests[0]) return false;
+    const events = state.events.filter(event => event.chainId === chainId && event.taskId === dt.id
+      && event.kind === 'contract/review-recorded');
+    const payload = events[0]?.payload as { review?: unknown } | undefined;
+    return events.length === 1 && payload?.review != null
+      && canonicalDigest(payload.review) === canonicalDigest(record);
+  });
+  if (accepted.length === 0) {
+    return { ok: false, reason: 'no D parent has an accepted delivery review' };
+  }
+  if (accepted.length > 1) {
+    return { ok: false, reason: 'multiple D parents have accepted delivery reviews' };
+  }
+  return { ok: true, finalD: accepted[0]! };
+}
+
+/** Replace the W3 D parents with only the accepted final D; other parents are kept. */
+export function w3ParentsWithFinalD(
+  state: BoardState,
+  chainId: string,
+  candidateDTaskIds: readonly string[],
+): { ok: true; parents: string[] } | { ok: false; reason: string } {
+  const selected = selectFinalDParent(state, chainId, candidateDTaskIds);
+  if (!selected.ok) return selected;
+  const finalDId = selected.finalD.id;
+  const parents = candidateDTaskIds.filter(parentId => {
+    const parent = state.tasks.get(parentId);
+    if (!parent) return true;
+    if (parent.assignee !== 'd' || parent.mode !== 'execute') return true;
+    return parentId === finalDId;
+  });
+  return { ok: true, parents };
+}

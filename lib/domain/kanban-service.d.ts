@@ -1,26 +1,73 @@
+import type { TddPlanAmendmentApproval } from './tdd-plan.js';
 import type { EventStore } from './event-store.js';
 import { type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import type { CapabilitySnapshot } from './capability.js';
 import { type TddPlanV1 } from './tdd-plan.js';
+import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
+import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
+import { type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
+import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
+import type { ArtifactRef, RevisionCandidateRecord } from './execution-contract.js';
+import { type RoleDeliveryContext } from './role-contract.js';
 export type KanbanListener = (event: KanbanEvent) => void;
 /** 首句：trim 后按首个换行或「。？！ 」截断；超长兜底 40 字（需求标题规范化）。 */
 export declare function firstSentence(text: string): string;
 /** 默认链标题：【需求】<一句话需求描述>。来源优先级 /plan: rest 首句 → checklist.problem 首句 → 未命名需求。 */
 export declare function buildChainTitle(requirementName: string | null, _openspecRest: string, problem: string): string;
-/** gate hook 三态裁决（PR1 互证 → 2026-10-17 执行闸 v2）：null=不适用（总开关关/非 D/旧卡，静默零事件）；
+/** gate hook 裁决：null=不适用；skipped=环境/兼容告警放行；planReviewRequired=计划边界冲突，阻塞等人确认但不计执行失败；ok=false=真实执行/证据闸失败。
+ * 2026-10-17 执行闸 v2：
  * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed；含**环境类**执行失败）；
  * {ok,detail}=执行闸裁决（ok=false → gate-failed + throw 同会话修复重交）。 */
 export type GateHookVerdict = {
     ok: boolean;
     detail: string;
+    canonicalTdd?: {
+        runner: string;
+        command: string;
+        source: string;
+    };
+} | {
+    planReviewRequired: true;
+    detail: string;
 } | {
     skipped: true;
     reason: string;
 } | null;
-/** 同一任务执行闸打回上限（累计计数）：超过后 blockTask 转人工。
- * gate fail 不走 failTask、attempts 不递增（仅会话死亡路径 +1），故按 gate-failed 事件数自建计数。
- * **环境类失败不消耗预算**（走 task/gate-skipped，天然不增长本计数），故 3 次全部留给真实失败。 */
+export interface GateHookContext {
+    tddPlanRevision: number;
+}
+export interface GateV2HookContext {
+    protocol: 2;
+    taskId: string;
+    taskChainId: string;
+    sessionId: string;
+    policyRef: Ref;
+    planRef: Ref;
+    worktreeDir: string;
+    branch: string;
+    commitHash: string;
+    selectedFiles: readonly string[];
+}
+export interface GateV2HookResult {
+    outcome: GateV2Outcome;
+    run: RunRecord | null;
+}
+export interface ContractFailureAdmission {
+    entry: GreenFailureEntry;
+    count: number;
+    limit: number;
+    decision: 'continue' | 'human-decision-required';
+}
+export interface ApprovedPolicy {
+    policy: Versioned<PolicyBody>;
+    approval: ApprovalReceipt;
+    approvalRef: string;
+    artifactIdentity: string;
+}
+/** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
+ * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
+ * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
 export declare const MAX_GATE_BOUNCES = 3;
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
  * （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。 */
@@ -43,9 +90,9 @@ export declare function resolveDeclaredRunner(parents: readonly string[], handof
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export declare class KanbanService {
     private state;
-    /** Execution guards require a synchronous read of persisted task state. */
-    snapshotSync(): BoardState;
     private readonly store;
+    private readonly reviewContextResolver?;
+    private contractArtifacts;
     private readonly getKbUrlBase;
     private emitQueue;
     private readonly completingTasks;
@@ -53,17 +100,95 @@ export declare class KanbanService {
     private onChainExecutionDoneHook;
     private onTaskCompletedHook;
     private gateHook;
+    private gateV2Hook;
+    private gateV2CompletionHook;
+    private reviewCompletionPreflight;
     private evidenceCheckHook;
     private checklistLifecycleHook;
-    constructor(store: EventStore, getKbUrlBase?: () => string | undefined);
+    private readonly planningStore?;
+    private readonly getV2AdmissionMode;
+    /** Configured D true-failure budget per obligation; the service owns the limit. */
+    private greenFailureLimit?;
+    constructor(store: EventStore, getKbUrlBase?: () => string | undefined, planningStore?: EventStore<PlanningJournalEvent>, reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null, getV2AdmissionMode?: () => V2AdmissionMode);
+    private planningQueue;
+    private planningRecords;
+    readPendingRunnerScan(scope: PlanningScope, sessionId: string): Promise<PendingRunnerScan | null>;
+    readV2AcceptanceRequest(requestId: string): Promise<V2AcceptanceJournalRecord | null>;
+    latestV2AcceptanceRequest(binding: V2AcceptanceRequestBinding): Promise<V2AcceptanceJournalRecord | null>;
+    isV2AcceptanceConsumed(requestId: string): boolean;
+    registerV2AcceptanceRequest(requestId: string, binding: V2AcceptanceRequestBinding): Promise<V2AcceptanceJournalRecord>;
+    recordV2AcceptanceDecision(requestId: string, receipt: V2ChainAcceptanceReceipt): Promise<V2AcceptanceJournalRecord>;
+    private updateV2AcceptanceRequest;
+    private updatePlanningScan;
+    recordPendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, sessionId: string): Promise<PendingRunnerScan>;
+    approvePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approval: PlanningApprovalBinding, sessionId: string): Promise<PendingRunnerScan>;
+    intendPendingRunnerScanWrite(scope: PlanningScope, ref: ArtifactRef, intent: PlanningWriteIntent, sessionId: string): Promise<PendingRunnerScan>;
+    consumePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approvalRef: string, savedRef: string, sessionId: string, checklistArtifact: ArtifactRef): Promise<PendingRunnerScan>;
     private emit;
+    /** Execution guards require a synchronous read of persisted task state. */
+    snapshotSync(): BoardState;
     private emitBatch;
+    private emitBatchAfterPreflight;
     /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
     setOnChainExecutionDone(hook: (chainId: string) => void | Promise<void>): void;
     /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
     setOnTaskCompleted(hook: (taskId: string) => void | Promise<void>): void;
     /** 注入实测闸钩子（由装配层设置；null=关闭实测闸，行为与旧版逐字节一致）。 */
-    setGateHook(hook: ((task: Task, handoff: Handoff) => Promise<GateHookVerdict>) | null): void;
+    setGateHook(hook: ((task: Task, handoff: Handoff, context: GateHookContext) => Promise<GateHookVerdict>) | null): void;
+    /** Inject the execution-contract-v2 gate boundary. It cannot return a legacy skip verdict. */
+    setGateV2Hook(hook: ((task: Task, handoff: Handoff, context: GateV2HookContext) => Promise<GateV2HookResult>) | null): void;
+    /** Re-read current inputs at the final serialized completion boundary. */
+    setGateV2CompletionHook(hook: ((input: {
+        chainId: string;
+        taskId: string;
+        worktreeDir: string;
+        branch: string;
+        commitHash: string;
+        policyRef: Ref;
+        planRef: Ref;
+        runRefs: readonly string[];
+    }) => Promise<boolean>) | null): void;
+    /** Provider-owned check that current D code/input verification can still be replayed before DT completion. */
+    setReviewCompletionPreflight(hook: ((task: Task) => Promise<Extract<GateV2Outcome, {
+        ok: false;
+    }> | null>) | null): void;
+    /** Inject the reviewed content-addressed store used to persist immutable DT ReviewResults. */
+    setContractArtifactStore(store: ContractArtifactStore | null): void;
+    /** Inject the configured D true-failure budget used by plan adoption snapshots. */
+    setGreenFailureLimit(limit: number): void;
+    /** Provider-internal read probe for the injected review artifact store. */
+    hasContractArtifactStore(): boolean;
+    /**
+     * Archive a revision candidate content and return its immutable reference.
+     *
+     * The candidate must be stored before it can be referenced: the contract
+     * requires the artifact to be a complete, content-addressed archive entry,
+     * not a model-written claim about where the proposal lives.
+     */
+    archiveRevisionCandidate(content: unknown): Promise<ArtifactRef>;
+    /**
+     * Read a stored revision candidate back from the artifact store.
+     *
+     * The recovery service validates a request against the stored candidate and
+     * derives the amendment from it, so the candidate has to be readable from
+     * the same archive the request was written to.
+     */
+    readRevisionCandidate(candidate: RevisionCandidateRecord): Promise<RevisionCandidateRecord | null>;
+    /** Read and verify the exact immutable candidate envelope for recovery. */
+    readRevisionCandidateContent(candidate: RevisionCandidateRecord): Promise<unknown | null>;
+    /** Read and verify the immutable ReviewResult bound by a persisted review record. */
+    readContractReviewResult(reviewTaskId: string): Promise<ContractReviewResult | null>;
+    private reviewContext;
+    /**
+     * Validate a v2 D delegation against the shared role contract.
+     *
+     * The context comes from the persisted active contract, so the plan items the
+     * delegation claims to cover are the real current ones. A missing active
+     * contract fails closed: the delivery cannot be judged against an unknown
+     * plan, and the model text must never stand in for that fact.
+     */
+    private v2DDeliveryErrors;
+    private v2DelegationErrors;
     /** 注入评审证据核验钩子（PR2；null=关闭，行为与旧版一致）。 */
     setEvidenceCheckHook(hook: ((task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>) | null): void;
     /** 注入 OpenSpec checklist 生命周期闸钩子（独立单槽；null=关闭，行为与旧版一致）。 */
@@ -72,26 +197,132 @@ export declare class KanbanService {
     subscribe(listener: KanbanListener): () => void;
     /** 返回 seq >= 入参 的事件（与 EventStore.readSince 同为 inclusive 语义）。 */
     eventsSince(seq: number): Promise<KanbanEvent[]>;
+    /** Internal admission operation for the run service; roles receive IDs, never ledger entries. */
+    recordContractFailure(runId: string, assessmentId: string, obligationId: string): Promise<ContractFailureAdmission>;
+    /** Provider-internal reader for the contract execution adapter. */
+    contractIndexSnapshot(): ReturnType<KanbanService['snapshotSync']>['contracts'];
+    /** Provider-internal atomic contract-event append; reducer enforces immutable associations. */
+    appendContractEvent(event: ContractEvent, taskId: string | null): Promise<void>;
     private publish;
     private chainOf;
     private taskOf;
+    /**
+     * v2 P producer: validate the delivered plan against the chain's approved policy,
+     * evaluate the declared six-category risk, and persist the exact candidate as
+     * `contract/plan-proposed`. The proposal stays inactive until an exact adoption
+     * event lands; an unadopted plan never reaches W2 or D.
+     */
+    private proposePlanFromP;
+    /**
+     * Record the readiness of a rebound task and the outcome of its activation.
+     *
+     * §4.10: "activation is a side effect after the batch; actual running still
+     * follows the real claim/activation result, and a failure keeps a recoverable
+     * checkpoint." The ready step says the task may be claimed; the activated or
+     * activation-failed step records what the host actually did. A task that was
+     * never really running must not be reported as activated.
+     */
+    recordRevisionActivation(input: {
+        candidateId: string;
+        outcome: 'activated' | 'activation-failed';
+        errorRef?: string;
+    }, actor: Actor): Promise<boolean>;
+    /**
+     * v2 D method revision approval (master plan v1.1 T08, §4.10).
+     *
+     * One batch makes the whole revision self-consistent: the approval, the
+     * complete new policy/plan objects, the adoption, the approval consumption,
+     * the task rebind and the approved checkpoint. The candidate reference comes
+     * from the persisted request — a replay must never depend on in-memory
+     * state to supply it.
+     */
+    approveRevision(input: {
+        candidateId: string;
+        approval: ApprovalReceipt;
+        policy: Versioned<PolicyBody>;
+        plan: Versioned<PlanBody>;
+    }): Promise<boolean>;
+    /**
+     * v2 D method revision request (master plan v1.1 T08).
+     *
+     * The D task proposes a replacement method, the system persists the exact
+     * candidate together with a `task/blocked` in one batch, and the task waits
+     * for an exact user approval before anything is rebound. The candidate is
+     * bound to the persisted active contract and the current code facts — the
+     * model never gets to name the policy, plan, or code digest it is judged by.
+     */
+    requestRevision(input: {
+        taskId: string;
+        candidate: RevisionCandidateRecord;
+        reason: string;
+    }, actor: Actor): Promise<RevisionCandidateRecord>;
+    /**
+     * v2 plan adoption: bind the exact proposed plan to an accepted PT review of
+     * that same proposal, then commit the adoption with the current policy ref,
+     * the configured failure budget, and the per-item obligation bindings.
+     * A skipped PT still requires a completed compliant P with a full low-risk
+     * declaration; an old pass, a different proposal, or a stale review fails closed.
+     */
+    adoptProposedPlan(chainId: string, reviewTaskId: string): Promise<boolean>;
+    /**
+     * Build the adoption event for an accepted PT review. The proposal, the review
+     * target, the active policy and the current plan must all agree; otherwise the
+     * adoption is refused instead of activating an unreviewed candidate.
+     */
+    private buildPlanAdoption;
+    /** Configured D failure budget for the same obligation; the service owns this limit. */
+    private getGreenFailureLimit;
+    /**
+     * Build the terminal review event for a v2 review completion.
+     *
+     * `needs-evidence` never reaches this point (the service refuses the
+     * completion), and `method-revision-required` is handled by its own
+     * controlled disposition, so only conclusive verdicts produce a terminal
+     * event. The target is the review-chain root, matching the legacy
+     * `recordReview` semantics: a re-review of a reworked delivery still names
+     * the root task so the projection keeps a single review status per root.
+     */
+    private buildTerminalReviewEvent;
+    private verifyPersistedV2Acceptance;
     createChain(input: {
         title: string;
         ownerSessionId: string;
         workspaceDir?: string | null;
         checklistContractVersion?: 1;
+        executionContractVersion?: 2;
         capabilities?: CapabilitySnapshot | null;
+        v2Admission?: V2AdmissionContext;
+        approvedPolicy?: ApprovedPolicy;
+        signal?: AbortSignal;
     }, actor: Actor): Promise<Chain>;
+    findV2AcceptanceChain(binding: V2AcceptanceBinding): Chain | null;
     createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null, tddPlan?: TddPlanV1 | null, baseline?: {
         ref: string;
         sha: string;
-    } | null): Promise<SpecCard>;
+    } | null, idempotencyKey?: string, greenfield?: boolean): Promise<SpecCard>;
     /** 计划入卡前硬校验：非法计划拒绝建卡（旧链缺省 → null）。 */
     private normalizeTddPlan;
     /** 链规格卡的 targetBranch；无链/无卡/未声明 → null。直读内存 state。 */
     specCardBranchOf(chainId: string): string | null;
+    /** v2 链已批准 policy 的目标分支；非 v2 链或无活动合同 → null。 */
+    private v2PolicyBranchOf;
+    /**
+     * The approved target branch for a chain: the active policy's RepoBinding on
+     * a v2 chain (the execution contract's only branch authority), the spec card
+     * field on a v1 chain. Direct memory read; no snapshot.
+     */
+    approvedTargetBranchOf(chainId: string): string | null;
     editSpecCard(cardId: string, sections: SpecCardSections, actor: Actor): Promise<SpecCard>;
-    approveSpecCard(cardId: string, actor: Actor): Promise<SpecCard>;
+    /** Human-only amendment of an approved card's TDD plan; the append-only event preserves the original approval and audit trail. */
+    amendSpecCardTddPlan(cardId: string, expectedRevision: number, plan: unknown, reason: string, actor: Actor, opts: {
+        resumeTaskId?: string;
+        approval: TddPlanAmendmentApproval;
+        expectedContext?: {
+            card: SpecCard;
+            chain: Chain;
+        };
+    }): Promise<SpecCard>;
+    approveSpecCard(cardId: string, actor: Actor, idempotencyKey?: string): Promise<SpecCard>;
     /** 链级停滞终态（防线A，看门狗/V stall 超限专用机械记账）：executing → blocked。
      *  非 executing 调用即抛（fail-closed）；人工恢复=GUI 删链重跑（blocked 无出边）。 */
     blockChain(chainId: string, reason: string): Promise<void>;
@@ -110,6 +341,8 @@ export declare class KanbanService {
         reviewAttempt?: number;
     }, actor: Actor): Promise<Task>;
     claimTask(taskId: string, actor: Actor): Promise<Task>;
+    /** Record a v2 role session only after the host creation and persistence flush succeed. */
+    recordSessionCreated(taskId: string, sessionId: string, actor: Actor): Promise<void>;
     completeTask(taskId: string, handoff: Handoff, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
@@ -145,7 +378,7 @@ export declare class KanbanService {
     }): Promise<KanbanEvent>;
     archiveTask(taskId: string, actor: Actor): Promise<Task>;
     /** 仅 draft 规格卡可挂附件（V 挂清单附件（/openspec: 建链）/ human GUI 上传）。 */
-    addSpecCardAttachment(cardId: string, attachment: SpecCardAttachment, actor: Actor): Promise<SpecCard>;
+    addSpecCardAttachment(cardId: string, attachment: SpecCardAttachment, actor: Actor, idempotencyKey?: string): Promise<SpecCard>;
     /** 评审事件（交付质量链）：recordReview 记录评审卡结论并更新被评审任务 reviewStatus。
      *  actor 必须 system（V/角色不可伪造评审结论）；verdict=pass → review/passed，否则 review/failed。
      *  投影（projection.ts）据事件更新 target.reviewStatus（passed/failed）。 */

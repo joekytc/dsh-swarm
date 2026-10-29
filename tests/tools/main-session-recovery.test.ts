@@ -44,6 +44,7 @@ describe('主会话恢复工具（2026-09-15）', () => {
       const names = registry.map((t) => t.name);
       expect(names).toContain('kanban_reopen_chain');
       expect(names).toContain('kanban_waive_review');
+      expect(names).toContain('kanban_approve_tdd_revision');
       // 越权面不扩大：主会话不注册 create/complete/block
       expect(names).not.toContain('kanban_create');
       expect(names).not.toContain('kanban_complete');

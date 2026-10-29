@@ -3,6 +3,7 @@ node_modules/
 .superpowers/
 .history
 .learnings
+docs/reviews/
 
 # build artifacts / tool caches
 *.tgz

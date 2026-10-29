@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
 import { localKbRoot } from '../../src/wiki/local-kb.js';
 import { existsSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -104,6 +105,36 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
   afterEach(() => {
     if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome;
     rmSync(dshHome, { recursive: true, force: true });
+  });
+
+  it('tells v2 W3 to stop without accepted contract review sources and a durable publication checkpoint', () => {
+    const d = {
+      id: 't_d', chainId: 'ch_t13', title: 'D', body: '', assignee: 'd', status: 'done', mode: 'execute', priority: 1,
+      parents: [], children: ['t_dt'], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_d',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required',
+    };
+    const dt = {
+      id: 't_dt', chainId: 'ch_t13', title: 'DT', body: '', assignee: 'dt', status: 'done', mode: 'review-impl', priority: 1,
+      parents: ['t_d'], children: ['t_w3'], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_dt',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'passed',
+    };
+    const w3 = {
+      id: 't_w3', chainId: 'ch_t13', title: 'W3', body: '', assignee: 'w', status: 'ready', mode: 'kb', priority: 1,
+      parents: ['t_dt', 't_d'], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_w3',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required',
+    };
+    const state = {
+      chains: new Map([['ch_t13', { id: 'ch_t13', executionContractVersion: 2, workspaceDir: '/repo', specCardId: null }]]),
+      tasks: new Map([[d.id, d], [dt.id, dt], [w3.id, w3]]),
+      specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), events: [],
+      contracts: { reviews: new Map() },
+    };
+
+    const context = buildContext(stubConfigProvider('remote'), w3 as never, state as never, false);
+
+    expect(context).toContain('W3 publication fail-closed');
+    expect(context).toContain('旧 review/passed');
+    expect(context).toContain('持久 checkpoint');
   });
 
   it('W local: 挂 KB 写护栏（库根内 write 放行；库根外 fs 写与库内 cp bash 均拒）', async () => {

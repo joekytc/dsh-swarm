@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { resolveChainTargetBranch } from '../domain/contract-policy.js';
 import type { BoardState, Task } from '../domain/types.js';
 
 export type TargetRepoRejectionCode =
@@ -65,6 +66,61 @@ export function classifyPathContainment(child: string, parent: string): PathCont
 /** 判断 child 是否位于 parent 目录内（含等于）；无法规范化时 fail-closed。 */
 export function isPathInside(child: string, parent: string): boolean {
   return classifyPathContainment(child, parent).kind === 'inside';
+}
+
+/**
+ * The approved repository for a chain, read only from the binding: the single
+ * file-prefetch attachment of the approved SpecCard. This is the same source
+ * `resolveTargetRepoDir` validates the D card marker against, without the
+ * marker requirement, so a task body can be assembled from the binding instead
+ * of asking the model to copy the path.
+ */
+export function resolveApprovedRepoDir(state: BoardState, chainId: string): TargetRepoResolution {
+  const chain = state.chains.get(chainId);
+  const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  if (!chain || !card || card.chainId !== chainId) {
+    return { kind: 'rejected', code: 'chain-unavailable', reason: '当前链没有可用的 SpecCard 仓库授权；请用 /openspec 新建链，并在批准前配置唯一有效的 file-prefetch 仓库路径。' };
+  }
+  if (card.status !== 'approved') {
+    return { kind: 'rejected', code: 'spec-card-not-approved', reason: 'SpecCard 尚未批准；请先确认唯一有效的 file-prefetch 仓库路径，再完成审批。' };
+  }
+  const attachments = Array.isArray(card.attachments)
+    ? card.attachments.filter((attachment) => attachment && typeof attachment === 'object' && attachment.kind === 'file-prefetch')
+    : [];
+  if (attachments.length === 0) {
+    return { kind: 'rejected', code: 'attachment-missing', reason: '已批准 SpecCard 缺少 file-prefetch 仓库附件，不能原地补附件；请用 /openspec 新建链，并在批准前加入唯一有效的仓库路径。' };
+  }
+  if (attachments.length !== 1) {
+    return { kind: 'rejected', code: 'attachment-ambiguous', reason: '已批准 SpecCard 的 file-prefetch 仓库附件有歧义，不能原地修改；请用 /openspec 新建链，并在批准前只配置一个有效仓库路径。' };
+  }
+  const attachmentRef: unknown = attachments[0]!.ref;
+  if (typeof attachmentRef !== 'string' || !attachmentRef.trim() || !isAbsolute(attachmentRef)) {
+    return { kind: 'rejected', code: 'attachment-path-invalid', reason: '已批准 SpecCard 的仓库附件必须是可解析的绝对路径；请用 /openspec 新建链并在批准前配置有效目标。' };
+  }
+  let approvedRepo: string;
+  try { approvedRepo = canonicalizeAuthorizationPath(attachmentRef); }
+  catch { return { kind: 'rejected', code: 'attachment-path-invalid', reason: '无法安全解析已批准的仓库附件路径（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建链并配置有效目标。' }; }
+  return { kind: 'resolved', repoDir: approvedRepo };
+}
+
+/**
+ * The approved target branch of a chain.
+ *
+ * On a v2 chain the active policy's RepoBinding is the only branch authority
+ * (the master plan defines `repo.targetBranch` there); the spec card field is
+ * a planning-era value and the D body text is model-authored, so neither may
+ * become a second source. A v1 chain keeps the spec card field.
+ */
+export function resolveApprovedTargetBranch(state: BoardState, chainId: string): string | null {
+  const chain = state.chains.get(chainId);
+  if (!chain) return null;
+  const card = chain.specCardId ? state.specCards.get(chain.specCardId) : undefined;
+  return resolveChainTargetBranch({
+    chainVersion: chain.executionContractVersion,
+    contracts: state.contracts,
+    chainId,
+    specCardTargetBranch: card?.targetBranch ?? null,
+  });
 }
 
 function isErrno(error: unknown, code: string): boolean {

@@ -8,9 +8,19 @@ import { openSession, useSessionIds } from './session-bridge.js';
 export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) => void; onOpenView?: (view: string, focus: string) => void }) {
   const { view } = props;
   const { task } = view;
+  const evidence = view.contractEvidence;
   const blocked = view.lineState === 'blocked' && view.dependencyLabel.length > 0;
   const sessionIds = useSessionIds();
   const sessionId = task.resumeSessionId ?? task.sessionId;
+  const runStatus = evidence?.runStatus === 'not-run' ? '未执行'
+    : evidence?.runStatus === 'failure' ? '失败'
+      : evidence?.runStatus === 'run-fault' ? '运行故障'
+        : evidence?.runStatus === 'satisfied' ? '本次执行满足（非验收）'
+          : '未知 / 阻塞';
+  const greenFailures = evidence?.greenFailureCount === null || evidence?.greenFailureLimit === null
+    ? '未知' : `${evidence?.greenFailureCount}/${evidence?.greenFailureLimit}`;
+  const rounds = (value: number | null | undefined) => value === null || value === undefined
+    ? `未知/${evidence?.reviewRoundLimit ?? 3}` : `${value}/${evidence?.reviewRoundLimit ?? 3}`;
   return (
     <div
       role="button"
@@ -57,6 +67,20 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
           </svg>
           <span>{view.dependencyLabel}</span>
         </span>
+      )}
+      {evidence && task.assignee === 'd' && task.mode === 'execute' && (
+        <span className="dsh-kb-task__contract" aria-label="v2 协议证据">
+          <span>D GREEN运行：{runStatus}</span>
+          <span>D GREEN失败：{greenFailures}</span>
+          <span>PT真实返工：{rounds(evidence.ptReviewRounds)}</span>
+          <span>DT真实返工：{rounds(evidence.dtReviewRounds)}</span>
+        </span>
+      )}
+      {evidence && task.assignee === 'pt' && (
+        <span className="dsh-kb-task__contract">PT真实返工：{rounds(evidence.ptReviewRounds)}</span>
+      )}
+      {evidence && task.assignee === 'dt' && (
+        <span className="dsh-kb-task__contract">DT真实返工：{rounds(evidence.dtReviewRounds)}</span>
       )}
     </div>
   );

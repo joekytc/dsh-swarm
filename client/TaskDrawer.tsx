@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
-import { statusLabelOf } from './workflow-model.js';
+import { contractEvidenceOf, nextHandlerOf, statusLabelOf, type ContractRunStatus } from './workflow-model.js';
 import { foldTimeline, timelineEventsFor } from './timeline-model.js';
 
 const ROLE_NAME: Record<Task['assignee'], string> = {
@@ -19,6 +19,18 @@ function formatValue(value: unknown): string {
 
 function formatTime(at: number): string {
   return new Date(at).toLocaleString();
+}
+
+function runStatusLabel(status: ContractRunStatus): string {
+  if (status === 'not-run') return '未执行';
+  if (status === 'failure') return '失败';
+  if (status === 'run-fault') return '运行故障';
+  if (status === 'satisfied') return '本次执行满足（非验收）';
+  return '未知 / 阻塞';
+}
+
+function reviewRoundsLabel(value: number | null, limit: number): string {
+  return value === null ? `未知/${limit}` : `${value}/${limit}`;
 }
 
 /** T27/T32：原位任务详情，固定五区；未读提示、乐观操作失败重试、破坏性操作二次确认。 */
@@ -41,6 +53,8 @@ export function TaskDrawer(props: {
   onClose(): void;
 }) {
   const { task, events, handoff, specCard, chain } = props;
+  const contractEvidence = contractEvidenceOf(task, chain, events);
+  const nextHandler = nextHandlerOf(task, events);
   const [tab, setTab] = useState<string>('overview');
   const [pending, setPending] = useState<{ kind: 'archive' | 'waive' | 'unblock'; value: string } | null>(null);
   // 2026-09-15：豁免弹窗反馈三态（校验提示 / 在途 / 成功）——此前点击无任何反馈
@@ -170,6 +184,10 @@ export function TaskDrawer(props: {
           <p>{props.upstream.at(-1)?.title ?? '无上游'} → {task.title} → {props.downstream[0]?.title ?? '无下游'}</p>
           <dl>
             <dt>Profile</dt><dd>{task.assignee.toUpperCase()} / {ROLE_NAME[task.assignee]}</dd>
+            <dt>当前任务责任角色</dt><dd>当前任务责任角色：{task.assignee.toUpperCase()} / {ROLE_NAME[task.assignee]}</dd>
+            <dt>下一处理方</dt><dd>下一处理方：{nextHandler
+              ? `${nextHandler.assignee.toUpperCase()} / ${ROLE_NAME[nextHandler.assignee]}（${nextHandler.taskId}）`
+              : '未知（无持久路由记录）'}</dd>
             <dt>状态</dt><dd>{statusLabelOf(task.status)}</dd>
             <dt>Chain</dt><dd>{chain.title}</dd>
             <dt>优先级</dt><dd>{task.priority}</dd>
@@ -178,6 +196,26 @@ export function TaskDrawer(props: {
             <dt>重试</dt><dd>{task.attempts} 次{task.status === 'failed' ? ' · 可立即重试' : task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
           </dl>
           <p>{task.body || '无附加任务描述'}</p>
+          {contractEvidence && (
+            <section className="dsh-kb-contract-evidence" aria-label="v2 协议证据">
+              <h4>v2 协议证据</h4>
+              <dl>
+                {task.assignee === 'd' && task.mode === 'execute' && (
+                  <>
+                    <dt>D GREEN运行</dt><dd>D GREEN运行：{runStatusLabel(contractEvidence.runStatus)}</dd>
+                    <dt>D GREEN失败</dt>
+                    <dd>D GREEN失败：{contractEvidence.greenFailureCount === null || contractEvidence.greenFailureLimit === null
+                      ? '未知' : `${contractEvidence.greenFailureCount}/${contractEvidence.greenFailureLimit}`}</dd>
+                  </>
+                )}
+                <dt>PT真实返工</dt><dd>PT真实返工：{reviewRoundsLabel(contractEvidence.ptReviewRounds, contractEvidence.reviewRoundLimit)}</dd>
+                <dt>DT真实返工</dt><dd>DT真实返工：{reviewRoundsLabel(contractEvidence.dtReviewRounds, contractEvidence.reviewRoundLimit)}</dd>
+                {(task.assignee === 'd' || task.assignee === 'dt') && (
+                  <><dt>验收结果</dt><dd>验收结果：未知（ReviewResult 内容未读取）</dd></>
+                )}
+              </dl>
+            </section>
+          )}
         </section>
       )}
       {tab === 'timeline' && (

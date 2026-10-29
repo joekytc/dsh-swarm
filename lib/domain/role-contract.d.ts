@@ -1,0 +1,140 @@
+import type { DeliveryContext, DeliveryItemCoverage } from './delivery-contract.js';
+import { type PublicationRecord, type Ref } from './execution-contract.js';
+export { DT_ACCEPTANCE_VERDICTS } from './review-result-validation.js';
+export type RoleContractRole = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'v';
+export interface ContentEntry {
+    id: string;
+    text: string;
+    sourceRefs: readonly string[];
+    producer: 'system' | 'agent' | 'user';
+    status: 'current' | 'historical' | 'unknown';
+}
+export interface RoleContractView {
+    role: RoleContractRole;
+    scenario: 'initial' | 'rework' | 'resume';
+    chainId: string;
+    taskId: string | null;
+    contractVersion: 'v1' | 'v2' | 'unknown';
+    task: readonly ContentEntry[];
+    basis: readonly ContentEntry[];
+    delivery: readonly ContentEntry[];
+    upstream: readonly ContentEntry[];
+    references: readonly string[];
+    issues: readonly RoleContractIssue[];
+    bindings: readonly RoleContractBinding[];
+    errorRoutes: readonly RoleContractErrorRoute[];
+    recovery: RoleContractRecovery | null;
+    revisions: RoleContractRevisions;
+    deliveryContext: RoleDeliveryContext;
+}
+export interface RoleContractIssue {
+    ref: string;
+    status: 'open' | 'resolved' | 'unknown';
+    /** The issue headline. Without it the rework card cannot name the defect. */
+    title?: string;
+    /** Where the defect lives, so a rework card can act on it. */
+    location?: string;
+    text?: string;
+    criterion?: string;
+    suggestion?: string;
+    sourceRefs?: readonly string[];
+}
+export interface RoleContractBinding {
+    name: string;
+    status: 'bound' | 'unknown' | 'missing';
+    value?: string;
+}
+export interface RoleContractErrorRoute {
+    condition: string;
+    action: string;
+}
+export interface RoleContractRecovery {
+    status: string;
+    checkpoint: string | null;
+    nextAction: string;
+    userComment: string | null;
+    /** Why the task was blocked. This is the block reason, not the unblock
+     *  decision — the two are separate persisted facts. */
+    blockReason?: string | null;
+    /** The human unblock decision that released the task. */
+    unblockReason?: string | null;
+    sourceRefs: readonly string[];
+    currentIssueRefs: readonly string[];
+}
+export interface RoleContractRevisions {
+    active: readonly ContentEntry[];
+    pending: readonly ContentEntry[];
+}
+export type RoleContractKernel = 'p' | 'pt' | 'w' | 'd' | 'dt' | 'v';
+/** W2 and W3 share one stable kernel; phase-specific instructions remain explicit. */
+export declare function roleKernelForContractRole(role: RoleContractRole): RoleContractKernel;
+export interface RoleDeliverySchema {
+    type?: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null';
+    description?: string;
+    properties?: Readonly<Record<string, RoleDeliverySchema>>;
+    required?: readonly string[];
+    additionalProperties?: false;
+    items?: RoleDeliverySchema;
+    oneOf?: readonly RoleDeliverySchema[];
+    anyOf?: readonly RoleDeliverySchema[];
+    allOf?: readonly RoleDeliverySchema[];
+    not?: RoleDeliverySchema;
+    enum?: readonly (string | number | boolean | null)[];
+    const?: string | number | boolean | null;
+    pattern?: string;
+    minLength?: number;
+    minItems?: number;
+    maxItems?: number;
+}
+export interface RoleDeliveryCurrentTarget {
+    taskId: string;
+    policyRef: Ref;
+    planRef: Ref;
+    codeDigest: string | null;
+}
+export interface RoleDeliveryContext extends DeliveryContext {
+    currentTarget?: RoleDeliveryCurrentTarget;
+    roleBindings?: readonly RoleContractBinding[];
+    /** Trusted current policy/gaps exposed to descriptor rules; never inferred from the delivery. */
+    currentPolicy?: {
+        ref: Ref;
+        approvedGapIds: readonly string[];
+    };
+    packageAssessmentCheck?: {
+        count: number | null;
+        basis: string | null;
+        sourceRefs: readonly string[];
+    };
+}
+export type V2ReceivingRole = 'p' | 'd' | 'pt' | 'dt';
+export declare const DELIVERY_RULE_IDS: readonly ["plan-coverage", "review-target-current", "git-commit-real", "push-when-required", "method-evidence", "publication-receipt-matches"];
+export type DeliveryRuleId = typeof DELIVERY_RULE_IDS[number];
+export interface DeliveryDescriptor {
+    role: RoleContractRole;
+    schema: RoleDeliverySchema;
+    examples: readonly Readonly<Record<string, unknown>>[];
+    ruleIds: readonly DeliveryRuleId[];
+    itemCoverage: readonly DeliveryItemCoverage[];
+    /**
+     * 交付对象在 handoff 里的**挂载位置**。
+     *
+     * schema 只描述交付对象内部的键与形状，不说明这个对象本身挂在哪一层。
+     * 接收端一律读 `handoff.metadata.<key>`（顶层），但模型只看 schema 无法推断这一点
+     * —— 它可能把字段放进 `metadata.handoff.<key>`，接收端读不到，报出与真实原因不符的
+     * 「缺键」错误（2026-10-29 t_7_mvsg59r7 实测：同一字段挂载层级猜错，两次都报
+     * `delivery required: kb_url, page_path`）。
+     *
+     * 把挂载位置作为**系统事实**与 schema 同源地产出：提示词显式注入、接收端按同一位置读。
+     * 不是新增第二套规则，而是把接收端已有的隐含约定显式化。
+     */
+    readonly mount: DeliveryMount;
+}
+/** 交付对象相对 handoff 的挂载位置。 */
+export type DeliveryMount = 'metadata';
+/** Descriptor-bound P validation shared by completion tooling and production receivers. */
+export declare function validatePDeliveryAgainstDescriptor(payload: unknown, context: RoleDeliveryContext): string[];
+/** The W completion receipt must describe the publication recorded by the trusted writer. */
+export declare function validatePublicationDeliveryAgainstDescriptor(role: 'w2' | 'w3', payload: unknown, record: PublicationRecord | null, taskId: string): string[];
+/** Receives descriptor-bound P/D/PT/DT deliveries and applies the shared role rules. */
+export declare function validateV2RoleDelivery(role: V2ReceivingRole, payload: unknown, context: RoleDeliveryContext): string[];
+export declare function describeRoleDelivery(role: RoleContractRole, context: RoleDeliveryContext): DeliveryDescriptor;

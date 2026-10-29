@@ -1,3 +1,4 @@
+import type { UserQuestionsLike as TddUserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { WaiverAgents } from '../services/review-waiver.js';
 import { resolveCaller, type ToolExecContext } from './tool-caller.js';
 import type { Context } from '@deepseek-ai/cordis';
@@ -5,15 +6,18 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { clearToolCallSession, guardToolDefinition } from './tool-call-guard.js';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PrefixRoutes } from '../config.js';
 import { KanbanProvider } from '../services/kanban-provider.js';
+import { preflightTddPlan } from '../services/tdd-plan-preflight.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { buildKanbanTools } from './kanban-tools.js';
 import { buildSpecCardTools } from './spec-card-tools.js';
-import { buildPlanningTools, type PlanningToolDeps } from './planning-tools.js';
+import { buildPlanningTools, planningSessionPrincipal, type PlanningToolDeps } from './planning-tools.js';
+import { createPrefetchCacheState, type PrefetchCacheState } from './prefetch-cache.js';
 import { handlePlanRoute, handleOpenspecRoute, handleLearningRoute, type OpenspecPlanningInput } from '../routes/prefix-router.js';
 import { sendChainReport, createSender, parseSendRequest, resolveReportChainId, DSH_IM_MISSING_PREFIX, DSH_IM_MISSING_GUIDANCE, type ReportVariant } from '../services/im-delivery.js';
 import { recallMemoryIndex, searchChecklists } from '../wiki/memory-recall.js';
@@ -25,6 +29,10 @@ import { sessionPresetOf } from '../dispatcher/session-preset.js';
 import { PREFETCH_MANIFEST_SCHEMA } from '../domain/prefetch-manifest.js';
 import { extractChecklistJson, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
+import { canonicalDigest, type ApprovalReceipt, type ContractArtifactStore } from '../domain/execution-contract.js';
+import type { V2ReadinessBinding, V2ReadinessRequest } from '../domain/execution-contract-version.js';
+import { createContractRecovery } from '../services/contract-recovery.js';
+import { createContractRecoveryPorts } from '../services/contract-recovery-ports.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LOCAL_CHECKLIST_PREFIX } from '../wiki/page-path.js';
@@ -41,6 +49,15 @@ export interface PlanningContext {
   requirementName: string | null;
   /** 蜂群模式标记：kanban_route 触发方式（intent=swarm / 前缀=prefix）；planning_checklist_save 指导文案分叉数据源。 */
   mode?: 'swarm' | 'prefix' | null;
+  /** 仅当前 /plan 使用的进程内预取事实缓存；旧恢复上下文可在首次使用时惰性补齐。 */
+  prefetchCache?: PrefetchCacheState;
+}
+
+/** Host/application assembly may inject a reviewed artifact store; this module never constructs one. */
+export interface MainSessionToolsDeps {
+  contractArtifactStore?: ContractArtifactStore;
+  /** Optional trusted, read-only current-artifact readiness source. Missing source keeps open mode closed. */
+  resolveV2Readiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
 }
 export const planningBySession = new Map<string, PlanningContext>();
 
@@ -59,6 +76,8 @@ export const KANBAN_HANDOFF_RULE = (routes: PrefixRoutes, opts?: { swarm?: boole
 - 你是计划者：只做需求澄清（grill-me）与最终收尾汇报；绝不执行任务本身。
 - 最高护栏：只读仓库——禁止 git 操作、禁止 write/edit 任何仓库源码；只允许写 KB（planning_checklist_save）与临时目录兜底。
 ${confirmLine}
+- TDD 澄清预检：planning_checklist_save 会先只读核对目标仓库基线。若 unavailable 与仓库已有 runner 冲突，或 existingRunner 的 source 无法核实，先把证据、最小命令/测试范围、依赖与启动影响讲给用户，取得轻确认后再改清单并保存；不得原样重试。无可复用 runner 时，按项目语言/框架给出主流最小方案，并在 /openspec 前让用户确认新增依赖与启动影响。
+- 运行中 TDD 计划冲突：先用 spec_card_view 和 spec_card_tdd_preflight 核对候选修订，把旧/新命令、测试范围、依赖与启动影响交给用户确认。只有收到明确确认后，才调 spec_card_amend_tdd_plan 追加审计版本；如任务因 TDD 计划冲突或 TDD 闸预算耗尽而阻塞，可同时传 resumeTaskId 解锁。禁止用 HTTP action 直接改计划。
 ${nextLine}
 - 用 kanban_show / kanban_list / spec_card_view 观察进度，链完成后向用户汇报产物链接与轨迹入口。
 - 经验沉淀：链路完成后，用户可发 ${routes.learning}（或 ${routes.learning} <chainId>）沉淀本链经验；主 agent 消化机械证据包后调 planning_learning_save 入库。
@@ -357,7 +376,7 @@ type SessionLike = { header?: { cwd?: string; agentPreset?: string } };
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
  *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
-export function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider): void {
+export function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider, deps: MainSessionToolsDeps = {}): void {
   const globalRegistry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
   if (!globalRegistry) return; // 测试裸 Context 无 tools 服务，跳过注册
   const provider = ctx.get('kanban') as KanbanProvider | undefined;
@@ -373,8 +392,10 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const caller = (exec?: ToolExecContext) => exec === undefined
     ? { actor: 'human' as const } // Bare direct-call compatibility for tests.
     : resolveCaller(exec, undefined, ctx);
+  const userQuestions = ctx.get('userQuestions') as TddUserQuestionsLike | undefined;
+  const contractPolicyApprovalAvailable = Boolean(deps.contractArtifactStore && typeof userQuestions?.ask === 'function');
   const mainTools: ToolDefinition[] = [];
-  const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'sms_send']);
+  const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'sms_send', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision']);
   const registry = {
     register(tool: ToolDefinition) {
       const guarded = guardToolDefinition(tool);
@@ -391,10 +412,169 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     const name = (tool as { name?: string }).name;
     if (name && readOnly.has(name)) registry.register(tool);
   }
-  // spec_card_view 仅保留（主 agent 只读规格卡；编辑/批准经清单→/openspec: 建链，GUI 走 HTTP 桥）
-  for (const tool of buildSpecCardTools(service, caller)) {
-    if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
+  // 规格卡只读 + TDD 预检/已确认后的审计修订入口；修订工具只进入顶层主会话，不进入任何角色工具面。
+  for (const tool of buildSpecCardTools(service, caller, preflightTddPlan, userQuestions)) {
+    if (['spec_card_view', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan'].includes((tool as { name?: string }).name ?? '')) registry.register(tool);
   }
+
+  registry.register(defineTool({
+    name: 'kanban_approve_tdd_revision',
+    description: 'Review and approve one exact persisted D method-revision candidate. The tool reads the archived candidate, current policy/plan/code binding and task identity itself. It asks the top-level user through userQuestions, persists the receipt with the amendment, and lets the dispatcher resume the same D task. It never accepts policy, plan, task, chain, or actor values from arguments.',
+    parameters: {
+      candidateId: { type: 'string', description: 'Persisted revision candidate ID returned by the D request tool.' },
+    },
+    output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    async execute(args: { candidateId: string }, exec?: ToolExecContext) {
+      if (!exec?.agent) throw new Error('permission denied: TDD revision approval requires a resolved top-level session');
+      if (caller(exec).actor !== 'human') throw new Error('permission denied: TDD revision approval is main-session only');
+      if (typeof args.candidateId !== 'string' || !args.candidateId.trim()) throw new Error('candidateId is required');
+      if (!deps.contractArtifactStore || typeof userQuestions?.ask !== 'function') {
+        return { ok: false, code: 'approval-unavailable', guidance: 'Keep D blocked: the persisted artifact store and top-level userQuestions service are required.' } as unknown as JsonValue;
+      }
+      if (exec.signal?.aborted) return { ok: false, code: 'cancelled', guidance: 'Keep D blocked; no approval was recorded.' } as unknown as JsonValue;
+
+      const candidateId = args.candidateId;
+      const initial = service.snapshotSync();
+      const storedRequest = initial.contracts?.revisionRequests.get(candidateId);
+      const requestedCandidate = storedRequest?.candidate;
+      const task = storedRequest ? initial.tasks.get(storedRequest.taskId) : undefined;
+      if (!storedRequest || !requestedCandidate || !task
+        || task.chainId !== storedRequest.chainId || task.assignee !== 'd' || task.mode !== 'execute') {
+        return { ok: false, code: 'revision-request-unavailable', guidance: 'Keep D blocked; reload the exact persisted D revision request.' } as unknown as JsonValue;
+      }
+
+      const ports = createContractRecoveryPorts({
+        kanban: service, chainId: storedRequest.chainId, taskId: storedRequest.taskId, role: 'user',
+      });
+      const recovery = createContractRecovery(ports);
+      const snapshot = await ports.load();
+      const matchingReceipts = [...snapshot.approvals.values()].filter(receipt =>
+        receipt.context.kind === 'amendment'
+        && receipt.context.chainId === storedRequest.chainId
+        && receipt.context.taskId === storedRequest.taskId
+        && receipt.candidateDigest === requestedCandidate.ref.digest);
+      if (matchingReceipts.length > 1) {
+        return { ok: false, code: 'multiple-candidate-approvals', guidance: 'Keep D stopped; reconcile duplicate approval receipts before resuming.' } as unknown as JsonValue;
+      }
+      let receipt: ApprovalReceipt | null = matchingReceipts[0] ?? null;
+      if (receipt && snapshot.consumedApprovals.get(receipt.id) !== canonicalDigest(receipt)) {
+        return { ok: false, code: 'approval-not-consumed', guidance: 'Keep D stopped; reconcile the persisted approval receipt before recovery.' } as unknown as JsonValue;
+      }
+
+      if (!receipt) {
+        const checkpoint = snapshot.checkpoints.get(`revision:${candidateId}`);
+        if (checkpoint?.step !== 'requested' || task.status !== 'blocked') {
+          return { ok: false, code: 'revision-not-awaiting-approval', guidance: 'Keep D stopped; only the exact blocked request can receive a new approval.' } as unknown as JsonValue;
+        }
+        const amendment = await ports.resolveAmendment(requestedCandidate);
+        const currentPolicy = initial.contracts?.policies.get(`${storedRequest.oldRefs.policyRef.id}:${storedRequest.oldRefs.policyRef.revision}`);
+        const currentPlan = initial.contracts?.plans.get(`${storedRequest.oldRefs.planRef.id}:${storedRequest.oldRefs.planRef.revision}`);
+        const archived = await service.readRevisionCandidateContent(requestedCandidate);
+        const envelope = archived && typeof archived === 'object' && !Array.isArray(archived)
+          ? archived as Record<string, unknown> : null;
+        const envelopeKeys = envelope ? Object.keys(envelope).sort().join(',') : '';
+        if (!amendment || !currentPolicy || !currentPlan || !envelope
+          || envelopeKeys !== 'candidate,failureEvidence,impact,reason'
+          || ['failureEvidence', 'impact', 'reason'].some(key => typeof envelope[key] !== 'string' || !(envelope[key] as string).trim())) {
+          return { ok: false, code: 'candidate-amendment-invalid', guidance: 'Keep D blocked; restore and validate the complete archived candidate and current contract objects.' } as unknown as JsonValue;
+        }
+        const presentation = {
+          chainId: storedRequest.chainId,
+          task: { id: task.id, title: task.title, status: task.status },
+          candidateId,
+          candidateDigest: requestedCandidate.ref.digest,
+          codeDigest: requestedCandidate.codeDigest,
+          previous: { policy: currentPolicy, plan: currentPlan },
+          proposed: {
+            failureEvidence: envelope.failureEvidence,
+            reason: envelope.reason,
+            impact: envelope.impact,
+            policy: amendment.policy,
+            plan: amendment.plan,
+          },
+        };
+        const controller = new AbortController();
+        const cancel = () => controller.abort(exec.signal?.reason);
+        exec.signal?.addEventListener('abort', cancel, { once: true });
+        let timedOut = false;
+        let answered = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          timer = setTimeout(() => {
+            timedOut = true;
+            controller.abort(new Error('TDD revision approval timed out'));
+          }, 120_000);
+          const response = await userQuestions.ask({ agent: exec.agent, signal: controller.signal, questions: [{
+            id: 'tdd-revision-approval',
+            header: 'D 方法修订确认',
+            question: '是否批准这份精确方法修订并恢复原 D 卡？取消、拒绝或超时都保持阻塞。',
+            detail: JSON.stringify(presentation, null, 2),
+            options: [{ label: '批准该方法修订' }, { label: '拒绝并保持阻塞' }],
+          }] });
+          answered = true;
+          if (controller.signal.aborted) {
+            return { ok: false, code: timedOut ? 'approval-timeout' : 'cancelled', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+          }
+          const answers = response?.answers;
+          if (!Array.isArray(answers) || answers.length !== 1 || answers[0]?.id !== 'tdd-revision-approval'
+            || !Array.isArray(answers[0]?.selected) || answers[0].selected.length !== 1 || answers[0].custom !== undefined) {
+            return { ok: false, code: 'invalid-answer', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+          }
+          if (answers[0].selected[0] === '拒绝并保持阻塞') {
+            return { ok: false, code: 'declined', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+          }
+          if (answers[0].selected[0] !== '批准该方法修订') {
+            return { ok: false, code: 'invalid-answer', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+          }
+          receipt = {
+            id: randomUUID(), requestId: `revision:${candidateId}`,
+            candidateDigest: requestedCandidate.ref.digest,
+            context: {
+              kind: 'amendment', chainId: storedRequest.chainId, taskId: storedRequest.taskId,
+              policyRef: structuredClone(storedRequest.oldRefs.policyRef),
+              planRef: structuredClone(storedRequest.oldRefs.planRef),
+              codeDigest: storedRequest.codeDigest,
+            },
+            decision: 'approved', source: 'userQuestions', answeredAt: Date.now(),
+          };
+        } catch {
+          return { ok: false, code: timedOut ? 'approval-timeout' : 'approval-unavailable', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+        } finally {
+          if (timer) clearTimeout(timer);
+          exec.signal?.removeEventListener('abort', cancel);
+        }
+        if (!answered || !receipt || controller.signal.aborted) {
+          return { ok: false, code: timedOut ? 'approval-timeout' : 'cancelled', guidance: 'D remains blocked; no approval was recorded.' } as unknown as JsonValue;
+        }
+      }
+
+      const result = await recovery.approveAndResume(candidateId, receipt, exec.signal);
+      const latest = service.snapshotSync().contracts;
+      const persistedReceipt = [...(latest?.approvals.values() ?? [])].find(value => value.id === receipt!.id);
+      const approvalPersisted = !!persistedReceipt
+        && latest?.consumedApprovals.get(persistedReceipt.id) === canonicalDigest(persistedReceipt);
+      if (!result.ok && result.code === 'activation-pending' && approvalPersisted) {
+        return {
+          ok: true, candidateId, taskId: storedRequest.taskId,
+          approvalPersisted: true, activation: 'pending',
+          guidance: 'The exact approval is durable and D is ready; wait for the dispatcher claim. Re-running this tool will reuse the stored receipt without asking again.',
+        } as unknown as JsonValue;
+      }
+      if (result.ok) {
+        return {
+          ok: true, candidateId, taskId: storedRequest.taskId,
+          approvalPersisted: true, activation: result.value.step,
+          guidance: result.value.step === 'activated'
+            ? 'The persisted approval and exact D claim are confirmed.'
+            : 'The approval is persisted; D remains queued until the dispatcher claim is observed.',
+        } as unknown as JsonValue;
+      }
+      return {
+        ok: false, candidateId, taskId: storedRequest.taskId,
+        approvalPersisted, code: result.code, guidance: result.nextAction,
+      } as unknown as JsonValue;
+    },
+  }));
   // planning 工具（清单落库 + 只读预取 + PRD 采集）——spawnPrefetch/spawnPrdCollect 由模块级 builder 提供（可单测）
 
   for (const tool of buildPlanningTools({
@@ -408,7 +588,16 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     prefixRoutes: configProvider.getEffective().prefixRoutes,
     memoryEnabled: configProvider.getEffective().memory?.enabled ?? true,
     resolveWorkspaceDir: () => planningBySession.get('session_main')?.workspaceDir ?? null,
+    resolvePrefetchCache: () => {
+      const context = planningBySession.get('session_main');
+      if (!context?.workspaceDir) return null;
+      context.prefetchCache ??= createPrefetchCacheState();
+      return context.prefetchCache;
+    },
     flowMode: () => planningBySession.get('session_main')?.mode ?? null,
+    tddPlanPreflight: preflightTddPlan,
+    userQuestions,
+    contractArtifactStore: deps.contractArtifactStore,
     ownerSessionId: 'session_main',
     onChecklistSaved({ ref, source, checklist }) {
       const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
@@ -423,7 +612,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     description: `Route hub for dsh-swarm kanban workflow (NOT the built-in /plan plan mode). Two trigger forms. (1) PREFIX form — MUST be called when the human message starts with ${plan}, ${openspec}, ${learning}, or ${send}; omit intent. (2) INTENT form (swarm preset sessions) — MUST be called with intent when the human expresses: a hands-on development requirement → intent='plan'; explicit approval to start the workflow after the checklist was saved → intent='openspec'; distill/retrospect lessons from a chain → intent='learning' (message = chainId or title words, may be empty = latest chain); deliver a chain report to the WeCom group, or free-form delivery of user-intent content → intent='send' (block notice: prefix message with 'blocked '). When intent is set, message = the user's raw words (no prefix). Ambiguous intent → do NOT call, ask the user instead. Semantics: ${plan} = zero side-effect + start grill-me (+ auto KB memory index); ${openspec} = create chain from saved checklist; ${learning} = distill experience from a chain (evidence pack + planning_learning_save); ${send} = manually deliver a chain report to the WeCom group (bare = latest completed chain; '${send} blocked [chainId]' = resend block notice; bypasses imDelivery.enabled; the message body is composed by system code — never compose or repeat it, only relay the delivery status; any other non-empty message = free-form delivery: compose a fact-grounded body per the returned guidance and call sms_send (append ' -s' to the message or mention 私聊 for private chat)).`,
     parameters: { message: { type: 'string', required: true }, intent: { type: 'string', description: "swarm preset sessions: 'plan' | 'openspec' | 'learning' | 'send' — model-judged intent; omit for prefix-triggered calls" } },
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-    async execute(args: { message: string; intent?: string }, exec?: { agent?: { session?: SessionLike } }) {
+    async execute(args: { message: string; intent?: string }, exec?: { agent?: { session?: SessionLike }; signal?: AbortSignal }) {
       if (caller(exec).actor !== 'human') throw new Error('permission denied: kanban_route');
       // intent 路径（蜂群模式）：handler 内部会重 parsePrefix(message)，无前缀 message
       // 会判成 none —— 因此 intent 命中时合成「前缀 + rest」消息再进 handler；handler 零改动、
@@ -443,9 +632,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       if (plan.kind === 'plan') {
         const headerCwd = exec?.agent?.session?.header?.cwd ?? null;
         const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话');
-        planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix' });
+        planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix', prefetchCache: createPrefetchCacheState() });
         const defaultBranch = workspaceDir ? detectDefaultBranch(workspaceDir) : null;
-        let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch }) + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
+        let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch, contractPolicyApproval: contractPolicyApprovalAvailable }) + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
         if ((configProvider.getEffective().memory?.enabled ?? true) && workspaceDir) {
           const idx = await recallMemoryIndex(wiki, {
             requirementName: plan.rest || null,
@@ -526,7 +715,18 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           targetWorkspaceDir = target.targetDir;
         }
         const input: OpenspecPlanningInput = { workspaceDir: targetWorkspaceDir, checklist: pctx.checklist, checklistRef: pctx.checklistRef, requirementName: pctx.requirementName };
-        const r = await handleOpenspecRoute(routeMessage, service, configProvider.getEffective().prefixRoutes, input, 'session_main');
+        const owner = input.checklist.executionContract ? planningSessionPrincipal(exec) : 'session_main';
+        const admissionMode = configProvider.getEffective().contracts?.v2Admission ?? 'closed';
+        const r = await handleOpenspecRoute(routeMessage, service, configProvider.getEffective().prefixRoutes, input, owner, {
+          preflightTddPlan,
+          contractArtifactStore: deps.contractArtifactStore,
+          userQuestions,
+          execution: { agent: exec?.agent, signal: exec?.signal },
+          v2Admission: {
+            mode: admissionMode,
+            ...(deps.resolveV2Readiness ? { resolveReadiness: deps.resolveV2Readiness } : {}),
+          },
+        });
         // 护栏拦截（如 workspace-unknown）：透传失败原因与恢复指引，不得伪装成建链成功
         if (r.approved === false || !r.chainId || !r.specCardId) {
           return { kind: 'openspec', approved: false, reason: r.reason ?? 'unknown', guidance: r.guidance } as unknown as JsonValue;
@@ -621,7 +821,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   }));
   registerPrefetchToolScope(ctx);
   registerMainToolScopes(ctx, globalRegistry, mainTools);
-  console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec view + read-only kanban)');
+  console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec/TDD preflight-amend + read-only kanban)');
 }
 
 /** 预取子代理工具面裁剪。时机：发起预取时先登记父会话（registerPrefetchParent），

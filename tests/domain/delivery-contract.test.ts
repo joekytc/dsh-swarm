@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { requiredDeliveryKeys, missingDeliveryKeys, missingParentDelivery, missingChecklistContractKeys } from '../../src/domain/delivery-contract.js';
+import * as deliveryContractModule from '../../src/domain/delivery-contract.js';
 import { KB_PAGE_NAMESPACES_HINT } from '../../src/wiki/page-path.js';
 import type { BoardState, Chain, Task } from '../../src/domain/types.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { contractDeliveryFixture } from '../helpers/contract-delivery-fixture.js';
 
 const task = (id: string, assignee: Task['assignee'], mode: Task['mode']): Task => ({
   id, chainId: 'ch_1', title: 'x', body: '', assignee, status: 'done', mode, priority: 1,
@@ -88,6 +91,87 @@ describe('delivery-contract (R20 上游对下游负责)', () => {
   });
 });
 
+  // 2026-10-29 t_7_mvsg59r7 实测事故：模型把交付字段放进 metadata.handoff 嵌套层，
+  // 接收端读 metadata 顶层读不到，报出与真因不符的「缺键」错误。
+  it('reports the real cause when a delivery key sits at the wrong metadata level', () => {
+    const nested = {
+      summary: 's', completedAt: 0,
+      metadata: { handoff: { kb_url: 'http://x', page_path: 'projects/p/t.md' } },
+    };
+    const missing = missingDeliveryKeys('w', 'kb', nested);
+    expect(missing).toHaveLength(2);
+    for (const entry of missing) {
+      expect(entry).toContain('found under metadata.handoff');
+      expect(entry).toContain('must be a top-level key of metadata');
+    }
+  });
+
+  it('still reports a plain missing key when the field is genuinely absent', () => {
+    const missing = missingDeliveryKeys('w', 'kb', { summary: 's', completedAt: 0, metadata: {} });
+    expect(missing).toEqual(['kb_url', 'page_path']);
+  });
+
+  // 嵌套诊断的边界：只有顶层键**不存在**时才提示层级。
+  // 顶层键存在但为空是「值不合法」，报「found under ...」会把模型引向改层级而不是补值。
+  it('does not blame the metadata level when the top-level key exists but is empty', () => {
+    const missing = missingDeliveryKeys('w', 'kb', {
+      summary: 's', completedAt: 0,
+      metadata: { kb_url: '', page_path: '', handoff: { kb_url: 'http://x', page_path: 'projects/p/t.md' } },
+    });
+    expect(missing).toEqual(['kb_url', 'page_path']);
+    for (const entry of missing) {
+      expect(entry).not.toContain('found under');
+    }
+  });
+
+  // local KB 严格模式：kb_url 走「必须为空串」分支时，同样要先区分层级错与真缺键。
+  it('reports the metadata level for a nested kb_url in local KB mode', () => {
+    const missing = missingDeliveryKeys('w', 'kb', {
+      summary: 's', completedAt: 0,
+      metadata: { page_path: 'wiki/p/t.md', handoff: { kb_url: 'http://x' } },
+    }, '');
+    const kbUrlEntry = missing.find((entry) => entry.startsWith('kb_url'));
+    expect(kbUrlEntry).toBeDefined();
+    expect(kbUrlEntry).toContain('found under metadata.handoff');
+    expect(kbUrlEntry).toContain('must be a top-level key of metadata');
+  });
+
+describe('T13 GitDelivery contract', () => {
+  const validate = Reflect.get(deliveryContractModule, 'validateGitDelivery') as
+    ((value: unknown, requiredPush: boolean) => { ok: boolean }) | undefined;
+  const fixture = contractDeliveryFixture();
+
+  it('keeps an unperformed optional push acceptable only with a commit', () => {
+    expect(typeof validate).toBe('function');
+    if (!validate) return;
+    expect(validate(fixture.gitDeliveryNoPush(), false).ok).toBe(true);
+    expect(validate(fixture.gitDeliveryPushWithoutCommit(), false).ok).toBe(false);
+  });
+
+  it('rejects a failed required push and closed-shape violations', () => {
+    expect(typeof validate).toBe('function');
+    if (!validate) return;
+    expect(validate(fixture.gitDeliveryRequiredPushFailed(), true).ok).toBe(false);
+    const extraRefField = fixture.gitDeliveryNoPush();
+    (extraRefField['push'] as Record<string, unknown>)['fabricatedReceipt'] = 'stub';
+    expect(validate(extraRefField, false).ok).toBe(false);
+  });
+});
+
+describe('T13 publication URL derivation', () => {
+  const buildUrl = Reflect.get(deliveryContractModule, 'publicationKbUrl') as
+    ((kbMode: 'remote' | 'local', configuredBaseUrl: string, pagePath: string) => string) | undefined;
+
+  it('uses an empty local URL and only the injected remote base URL', () => {
+    expect(typeof buildUrl).toBe('function');
+    if (!buildUrl) return;
+    expect(buildUrl('local', 'https://unused.example.test', 'wiki/sources/ch_1/t_1.md')).toBe('');
+    expect(buildUrl('remote', 'https://kb-injected.example.test/', 'projects/repo/ch_1/t_1.md'))
+      .toBe('https://kb-injected.example.test/#/page/projects/repo/ch_1/t_1.md');
+    expect(() => buildUrl('remote', '', 'projects/repo/ch_1/t_1.md')).toThrow(/base URL/i);
+  });
+});
+
 describe('w:kb local 模式契约（D5）', () => {
   const handoff = (m: Record<string, unknown>) => ({ metadata: m }) as never;
   it('local：kb_url 空串 + page_path 命中 wiki/** → 通过', () => {
@@ -107,5 +191,67 @@ describe('w:kb local 模式契约（D5）', () => {
     const errs = missingDeliveryKeys('p', 'openspec', { summary: 's', metadata: '{"artifacts_path":"/x"}' as unknown as Record<string, unknown>, completedAt: 0 });
     expect(errs.some((e) => e.includes('metadata must be an object, got string'))).toBe(true);
     expect(errs.some((e) => e.includes('pt_decision'))).toBe(true);
+  });
+});
+
+describe('per-item contract delivery coverage', () => {
+  it('derives evidence requirements independently for automated, docs-only, and approved-gap items', async () => {
+    const f = contractFixture();
+    try {
+      const docsItem = {
+        ...f.item,
+        id: 'docs-item',
+        obligationIds: ['docs-obligation'],
+        method: 'docs-only' as const,
+        runner: null,
+        argv: [],
+        gapId: null,
+      };
+      const gapItem = {
+        ...f.item,
+        id: 'approved-gap-item',
+        obligationIds: ['gap-obligation'],
+        method: 'approved-gap' as const,
+        runner: null,
+        argv: [],
+        gapId: 'approved-gap-1',
+      };
+      const resolveCoverage = (deliveryContractModule as unknown as {
+        deriveDeliveryCoverage?: (context: unknown) => unknown;
+      }).deriveDeliveryCoverage;
+
+      expect(resolveCoverage?.({ phase: 'd', items: [f.item, docsItem, gapItem], featurePushRequired: false })).toEqual([
+        {
+          itemId: 'item-a', method: 'automated', obligationIds: ['obligation-a'], targetIds: ['target-a'],
+          evidence: {
+            redRunRef: 'required', greenRunRef: 'system-appended-after-gate',
+            analysisEvidenceRefs: 'required', approvedGapId: null, runRefsAllowed: true,
+          },
+        },
+        {
+          itemId: 'docs-item', method: 'docs-only', obligationIds: ['docs-obligation'], targetIds: ['target-a'],
+          evidence: {
+            redRunRef: 'not-applicable', greenRunRef: 'not-applicable',
+            analysisEvidenceRefs: 'required', approvedGapId: null, runRefsAllowed: false,
+          },
+        },
+        {
+          itemId: 'approved-gap-item', method: 'approved-gap', obligationIds: ['gap-obligation'], targetIds: ['target-a'],
+          evidence: {
+            redRunRef: 'not-applicable', greenRunRef: 'not-applicable',
+            analysisEvidenceRefs: 'required', approvedGapId: 'approved-gap-1', runRefsAllowed: false,
+          },
+        },
+      ]);
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('keeps pre-adoption P coverage empty instead of inventing verification items', () => {
+    const resolveCoverage = (deliveryContractModule as unknown as {
+      deriveDeliveryCoverage?: (context: unknown) => unknown;
+    }).deriveDeliveryCoverage;
+    expect(resolveCoverage?.({ phase: 'p', items: [], featurePushRequired: false })).toEqual([]);
   });
 });

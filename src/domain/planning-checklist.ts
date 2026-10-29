@@ -3,8 +3,10 @@ import type { SpecCardSections } from './types.js';
 import { collectManifestPaths, validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
 import { isSafeBranchName } from './gate-policy.js';
-import { formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
+import { activeTddCommand, formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
 import { formatCapabilitySnapshot, MCP_SERVERS, validateCapabilitySnapshot, type CapabilitySnapshot, type McpServer } from './capability.js';
+import { validatePolicy } from './contract-policy.js';
+import { canonicalDigest, type ArtifactRef, type PolicyBody, type Versioned } from './execution-contract.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
 export interface PrdCollectionEntry {
@@ -42,6 +44,94 @@ export interface PlanningChecklist {
   capabilities?: CapabilitySnapshot;
   /** 本需求明确依赖的硬 MCP；缺省或 [] 均无硬依赖，只有列出的缺失项才阻断。 */
   hardMcpDependencies?: McpServer[];
+  /** Read-back verified RunnerScan observation bound to this planning save and any policy approval. */
+  runnerScanRef?: ArtifactRef;
+  /** Produced by the planning service after a scoped userQuestions approval; never accepted as proof without reading approvalRef. */
+  executionContract?: { version: 2; policy: Versioned<PolicyBody>; approvalRef: string };
+}
+
+/** Source ids that can be referenced by an approved planning policy; only values present in this checklist are returned. */
+export function collectPlanningSourceRefs(checklist: PlanningChecklist): string[] {
+  const refs = new Set<string>();
+  const add = (value: unknown) => { if (typeof value === 'string' && value.trim()) refs.add(value.trim()); };
+  add(checklist.manifest.repo.localPath);
+  for (const file of checklist.manifest.files ?? []) add(file.path);
+  for (const finding of checklist.manifest.findings ?? []) for (const evidence of finding.evidence ?? []) add(evidence.path);
+  for (const clarification of checklist.clarifications ?? []) for (const evidence of clarification.evidence ?? []) add(evidence.path);
+  for (const source of checklist.sources ?? []) add(source.url);
+  for (const page of checklist.prdCollection ?? []) { add(page.url); for (const path of page.pages ?? []) add(path); }
+  if (checklist.tddPlan?.existingRunner) {
+    add(checklist.tddPlan.existingRunner.source);
+    for (const evidence of checklist.tddPlan.existingRunner.evidence) add(evidence);
+  }
+  if (checklist.tddPlan?.plan) {
+    add(checklist.tddPlan.plan.source);
+    for (const file of checklist.tddPlan.plan.writeFiles) add(file.path);
+    for (const file of checklist.tddPlan.plan.testFiles) add(file);
+    for (const file of checklist.tddPlan.plan.implementationFiles ?? []) add(file);
+  }
+  if (checklist.tddPlan?.unavailable) for (const evidence of checklist.tddPlan.unavailable.evidence) add(evidence);
+  if (checklist.runnerScanRef) add(`runnerScan:${checklist.runnerScanRef.sha256}`);
+  return [...refs].sort();
+}
+
+/** Check an untrusted policy candidate against source-backed planning fields without inventing missing values. */
+export function validatePolicyCandidateForChecklist(
+  raw: unknown,
+  checklist: PlanningChecklist,
+  repoDir: string,
+  baselineSha?: string | null,
+): string[] {
+  const errors: string[] = [];
+  const checked = validatePolicy(raw);
+  if (!checked.ok) return [`policyCandidate ${checked.code}: ${checked.paths.join(', ')}`];
+  const policy = checked.value;
+  if (policy.repo.repoDir !== repoDir) errors.push('policyCandidate.repo.repoDir must match the captured planning repository');
+  if (policy.repo.commonGitDir !== null) errors.push('policyCandidate.repo.commonGitDir must remain null until a source-backed Git common directory is available');
+  if (!checklist.targetBranch?.trim()) errors.push('checklist.targetBranch must be explicitly confirmed before approving a policy candidate');
+  else if (policy.repo.targetBranch !== checklist.targetBranch.trim()) errors.push('policyCandidate.repo.targetBranch must match the explicitly confirmed checklist.targetBranch');
+  if (baselineSha !== undefined && policy.repo.baselineSha !== baselineSha) errors.push('policyCandidate.repo.baselineSha must match the read-only TDD preflight baseline');
+  if (policy.targets.length !== checklist.spec.user_stories.length
+    || policy.targets.some((target, index) => target.text !== checklist.spec.user_stories[index])) {
+    errors.push('policyCandidate.targets must preserve the checklist user_stories one-to-one and in order');
+  }
+  if (checklist.tddPlan?.mode === 'unavailable') {
+    errors.push('an unavailable TDD disposition cannot be approved from an unrecognized-runner scan alone; submit a runnable P/user candidate or retain the block');
+  } else if (checklist.tddPlan?.docsOnly === true) {
+    if (!policy.runnerConstraints.includes('tddPlan.docsOnly=true')) errors.push('policyCandidate.runnerConstraints must explicitly bind tddPlan.docsOnly=true');
+  } else if (checklist.tddPlan?.mode === 'tdd') {
+    const runner = activeTddCommand(checklist.tddPlan);
+    const marker = runner ? `runner=${runner.runner}; source=${runner.source}; command=${JSON.stringify(runner.command)}` : null;
+    if (!marker || !policy.runnerConstraints.includes(marker)) errors.push('policyCandidate.runnerConstraints must include the exact TDD runner, source and argv binding');
+  }
+  const expectedGrants = checklist.tddPlan?.plan
+    ? Object.entries(checklist.tddPlan.plan.devDependencies).map(([name, requestedRange]) => ({ name, requestedRange, scope: 'project-dev' as const, installDir: '.' }))
+    : [];
+  if (canonicalPlanningJson(policy.dependencyGrants) !== canonicalPlanningJson(expectedGrants)) {
+    errors.push('policyCandidate.dependencyGrants must exactly match the declared TDD plan dependencies');
+  }
+  const sourceRefs = new Set(collectPlanningSourceRefs(checklist));
+  const plannedFiles = new Set([
+    ...(checklist.tddPlan?.plan?.testFiles ?? []),
+    ...(checklist.tddPlan?.plan?.implementationFiles ?? []),
+    ...(checklist.tddPlan?.plan?.writeFiles.map(file => file.path) ?? []),
+  ]);
+  for (const path of policy.exactFiles) {
+    if (!sourceRefs.has(path) && !plannedFiles.has(path)) errors.push(`policyCandidate.exactFiles contains ${path} without a checklist or TDD-plan source`);
+  }
+  const requiredEffects = [
+    ...(checklist.tddPlan?.plan?.writeFiles.map(file => `writeFile:${file.path}`) ?? []),
+    ...(checklist.tddPlan?.plan?.installCommand.length ? [`installCommand:${JSON.stringify(checklist.tddPlan.plan.installCommand)}`] : []),
+  ];
+  for (const effect of requiredEffects) if (!policy.environmentEffects.includes(effect)) errors.push(`policyCandidate.environmentEffects must include ${effect}`);
+  return errors;
+}
+
+function canonicalPlanningJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalPlanningJson).join(',') + ']';
+  const record = value as Record<string, unknown>;
+  return '{' + Object.keys(record).sort().map(key => JSON.stringify(key) + ':' + canonicalPlanningJson(record[key])).join(',') + '}';
 }
 
 const STR_FIELDS: Array<[string, keyof SpecCardSections]> = [
@@ -274,6 +364,47 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
       errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
     }
   }
+  const runnerScanRef = c['runnerScanRef'];
+  if (runnerScanRef !== undefined) {
+    const ref = runnerScanRef as Record<string, unknown> | null;
+    if (typeof ref !== 'object' || ref === null || Array.isArray(ref) || Object.getPrototypeOf(ref) !== Object.prototype
+      || Object.keys(ref).length !== 4 || !['path', 'sha256', 'mediaType', 'complete'].every(key => Object.hasOwn(ref, key))
+      || typeof ref['path'] !== 'string' || !ref['path'].trim()
+      || typeof ref['sha256'] !== 'string' || !/^[a-f0-9]{64}$/.test(ref['sha256'])
+      || ref['mediaType'] !== 'application/json' || ref['complete'] !== true) {
+      errors.push('checklist.runnerScanRef must be a complete JSON ArtifactRef from the injected ContractArtifactStore');
+    }
+  }
+  const executionContract = c['executionContract'];
+  if (executionContract !== undefined) {
+    if (typeof executionContract !== 'object' || executionContract === null || Array.isArray(executionContract)
+      || Object.keys(executionContract).length !== 3 || !Object.hasOwn(executionContract, 'version')
+      || !Object.hasOwn(executionContract, 'policy') || !Object.hasOwn(executionContract, 'approvalRef')) {
+      errors.push('checklist.executionContract must be {version: 2, policy: Versioned<PolicyBody>, approvalRef: string}');
+    } else {
+      const contract = executionContract as Record<string, unknown>;
+      const policy = contract['policy'] as Record<string, unknown> | null;
+      if (contract['version'] !== 2 || typeof contract['approvalRef'] !== 'string' || !(contract['approvalRef'] as string).trim()
+        || typeof policy !== 'object' || policy === null || Array.isArray(policy)
+        || Object.keys(policy).length !== 4 || !['ref', 'body', 'previous', 'sourceRefs'].every(key => Object.hasOwn(policy, key))) {
+        errors.push('checklist.executionContract must contain a versioned policy and non-empty approvalRef');
+      } else {
+        const ref = policy['ref'] as Record<string, unknown> | null;
+        const sourceRefs = policy['sourceRefs'];
+        const candidate = validatePolicy(policy['body']);
+        if (!candidate.ok || typeof ref !== 'object' || ref === null || Array.isArray(ref)
+          || Object.keys(ref).length !== 3 || typeof ref['id'] !== 'string' || !ref['id'].trim()
+          || !Number.isInteger(ref['revision']) || (ref['revision'] as number) < 1
+          || typeof ref['digest'] !== 'string' || !/^[a-f0-9]{64}$/.test(ref['digest'])
+          || policy['previous'] !== null
+          || (candidate.ok && canonicalDigest(candidate.value) !== ref['digest'])
+          || !Array.isArray(sourceRefs) || !sourceRefs.every(value => typeof value === 'string' && value.trim())
+          || (Array.isArray(sourceRefs) && sourceRefs.length === 0)) {
+          errors.push('checklist.executionContract policy or approval reference is malformed');
+        }
+      }
+    }
+  }
   // Legacy names are accepted only while reading saved records; new payloads must use the canonical field.
   if (opts.newSave && c['requiredMcp'] !== undefined) {
     errors.push('checklist.requiredMcp is a legacy field; rename it to checklist.hardMcpDependencies (omit or [] when none)');
@@ -412,10 +543,14 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   if (c.tddPlan) {
     lines.push('', formatTddPlanFull(c.tddPlan));
   }
+  if (c.executionContract) {
+    lines.push('', '## Execution Policy (v2)', '', `- policyRef=${c.executionContract.policy.ref.id}@${c.executionContract.policy.ref.revision}`, `- policyDigest=${c.executionContract.policy.ref.digest}`, `- approvalRef=${c.executionContract.approvalRef}`);
+  }
+  if (c.runnerScanRef) lines.push('', '## Runner Scan Artifact', '', `- ref=${c.runnerScanRef.path}`, `- digest=${c.runnerScanRef.sha256}`);
   // 机读段（2026-09-21 恢复流程矫正）：页正文是人读 markdown（有损），重启恢复若让 LLM 读页重建
   // 再回存 = 有损再创作 + 双重编码风险（销服一体清单 7 轮失败即发生在恢复场景）。页尾内嵌无损
   // JSON 单行段，/openspec: 路由2 直接提取灌内存建链，LLM 零参与；HTML 注释对人读零干扰。
-  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, hardMcpDependencies, ...(c.tddPlan ? { tddPlan: c.tddPlan } : {}), ...(c.capabilities ? { capabilities: c.capabilities } : {}) });
+  const machine = JSON.stringify({ requirementName: c.requirementName ?? null, spec: c.spec, manifest: c.manifest, clarifications: c.clarifications, doubts: c.doubts, risks: c.risks ?? [], sources: c.sources, prdCollection: c.prdCollection ?? [], placeholders: c.placeholders ?? [], greenfield: c.greenfield ?? false, targetBranch: c.targetBranch ?? null, hardMcpDependencies, ...(c.tddPlan ? { tddPlan: c.tddPlan } : {}), ...(c.capabilities ? { capabilities: c.capabilities } : {}), ...(c.runnerScanRef ? { runnerScanRef: c.runnerScanRef } : {}), ...(c.executionContract ? { executionContract: c.executionContract } : {}) });
   lines.push('', `<!-- dsh-swarm:checklist-json ${machine} -->`);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n');
 }

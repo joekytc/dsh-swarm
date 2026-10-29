@@ -9,6 +9,12 @@ import type { PlanningChecklist } from '../../src/domain/planning-checklist.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { createCapabilityProbe } from '../../src/services/capability-probe.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import type { V2AcceptanceRequestBinding } from '../../src/domain/execution-contract-version.js';
+import { requestPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { verifyV2ChainAcceptanceArtifact } from '../../src/services/v2-chain-acceptance.js';
+import { collectPlanningSourceRefs } from '../../src/domain/planning-checklist.js';
 
 // /openspec 只读澄清阶段冻结的快照：任何重新探测都必须让本用例失败。
 vi.mock('../../src/services/capability-probe.js', () => ({
@@ -97,6 +103,336 @@ describe('prefix router', () => {
     expect(chain.checklistContractVersion).toBe(1);
   });
 
+  it('keeps a verified v2 policy closed by default and admits it atomically in controlled acceptance mode', async () => {
+    OPENSPEC_FIRST_CARD.timeoutMs = 1;
+    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-policy-approval-'))));
+    const body = {
+      repo: { repoDir: '/ws/repo', commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: 'Preserve behavior', mandatory: true }],
+      runnerConstraints: ['tddPlan.docsOnly=true'], dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-1', layer: 'unit', method: 'automated', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const checklist = {
+      ...planChecklist(),
+      targetBranch: 'feature/contracts',
+      spec: { ...planChecklist().spec, user_stories: ['Preserve behavior'] },
+      executionContract: {
+        version: 2 as const,
+        policy: { ref: { id: 'policy-a', revision: 1, digest: canonicalDigest(body) }, body, previous: null, sourceRefs: ['approval-a'] },
+        approvalRef: 'forged-receipt-reference',
+      },
+    } as PlanningChecklist;
+    const invalid = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main');
+    expect(invalid).toMatchObject({ kind: 'openspec', approved: false, reason: 'policy-approval-store-unavailable' });
+    expect((await svc.snapshot()).chains.size).toBe(0);
+
+    const objects = new Map<string, unknown>();
+    const artifactStore = {
+      async putJson(value: unknown) {
+        const sha256 = canonicalDigest(value);
+        const ref = { path: `objects/${sha256}.json`, sha256, mediaType: 'application/json', complete: true };
+        objects.set(ref.path, structuredClone(value)); return ref;
+      },
+      async readJson(ref: { path: string }) { return structuredClone(objects.get(ref.path)); },
+      async putOutput() { throw new Error('not used'); },
+    };
+    const approval = await requestPlanningPolicyApproval({
+      userQuestions: { ask: async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] }) },
+      artifactStore, policyCandidate: body, context: { sessionId: 'session_main', repoDir: '/ws/repo' },
+      sourceRefs: collectPlanningSourceRefs(checklist), execution: { agent: { session: { id: 'live-main' } } },
+    });
+    expect(approval.ok).toBe(true);
+    if (!approval.ok) return;
+    checklist.executionContract = { version: 2, policy: approval.policy, approvalRef: approval.approvalRef };
+
+    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { contractArtifactStore: artifactStore });
+
+    expect(result).toMatchObject({ kind: 'openspec', approved: false, reason: 'execution-contract-v2-closed' });
+    const state = await svc.snapshot();
+    expect(state.chains.size).toBe(0);
+    expect(state.events).toHaveLength(0);
+
+    const acceptanceDir = mkdtempSync(join(tmpdir(), 'pr-v2-admitted-'));
+    const acceptanceStore = new FileEventStore(acceptanceDir);
+    const acceptanceService = new KanbanService(
+      acceptanceStore, undefined, new PlanningScanJournal(join(acceptanceDir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const acceptanceInput = {
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    };
+    const mismatchedWorkspace = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, {
+      workspaceDir: '/ws/other', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' },
+    });
+    expect(mismatchedWorkspace).toMatchObject({
+      kind: 'openspec', approved: false, reason: 'workspace-mismatch',
+    });
+    expect(acceptanceService.snapshotSync().events).toHaveLength(0);
+
+    const policyOnlyDir = mkdtempSync(join(tmpdir(), 'pr-v2-policy-only-'));
+    const policyOnlyService = new KanbanService(
+      new FileEventStore(policyOnlyDir),
+      undefined, new PlanningScanJournal(join(policyOnlyDir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const policyOnly = await handleOpenspecRoute('/openspec: 确认', policyOnlyService, cfg, acceptanceInput, 'session_main', {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' },
+    });
+    expect(policyOnly).toMatchObject({ kind: 'openspec', approved: false, reason: 'v2-acceptance-service-unavailable' });
+    expect(policyOnlyService.snapshotSync().chains.size).toBe(0);
+    expect(policyOnlyService.snapshotSync().specCards.size).toBe(0);
+    expect(policyOnlyService.snapshotSync().tasks.size).toBe(0);
+
+    const liveAgent = { session: { id: 'live-main' } };
+    const assertRejectedWithoutChain = async (
+      tag: string,
+      userQuestions?: { ask: (request: unknown) => Promise<unknown> },
+      signal?: AbortSignal,
+      contractStore = artifactStore,
+    ) => {
+      const dir = mkdtempSync(join(tmpdir(), `pr-v2-${tag}-`));
+      const targetService = new KanbanService(
+        new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+      );
+      const outcome = await handleOpenspecRoute('/openspec: 确认', targetService, cfg, acceptanceInput, 'session_main', {
+        contractArtifactStore: contractStore,
+        v2Admission: { mode: 'acceptance' },
+        userQuestions: userQuestions as never,
+        execution: { agent: liveAgent, signal },
+      });
+      expect(outcome.approved).toBe(false);
+      const state = targetService.snapshotSync();
+      expect(state.chains.size).toBe(0);
+      expect(state.specCards.size).toBe(0);
+      expect(state.tasks.size).toBe(0);
+      expect(state.events).toHaveLength(0);
+      return outcome;
+    };
+    const declined = await assertRejectedWithoutChain('declined', {
+      ask: async () => ({ answers: [{ id: 'v2-chain-acceptance', selected: ['拒绝并保持关闭'] }] }),
+    });
+    expect(declined.reason).toBe('v2-acceptance-declined');
+    const invalidAnswer = await assertRejectedWithoutChain('invalid-answer', {
+      ask: async () => ({ answers: [{ id: 'wrong-question', selected: ['确认创建本次受控验收链'] }] }),
+    });
+    expect(invalidAnswer.reason).toBe('v2-acceptance-invalid-answer');
+    const abortedController = new AbortController();
+    abortedController.abort(new Error('caller cancelled'));
+    const abortedAsk = vi.fn(async () => ({ answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] }));
+    const aborted = await assertRejectedWithoutChain('aborted', { ask: abortedAsk }, abortedController.signal);
+    expect(aborted.reason).toBe('v2-acceptance-cancelled');
+    expect(abortedAsk).not.toHaveBeenCalled();
+    let promptSignal: AbortSignal | undefined;
+    let promptReached!: () => void;
+    const promptIsPending = new Promise<void>(resolve => { promptReached = resolve; });
+    const inFlightAbortController = new AbortController();
+    const inFlightAttempt = assertRejectedWithoutChain('in-flight-abort', {
+      ask: async (raw: unknown) => {
+        promptSignal = (raw as { signal?: AbortSignal }).signal;
+        promptReached();
+        return await new Promise<never>((_resolve, reject) => {
+          promptSignal?.addEventListener('abort', () => reject(new Error('question cancelled')), { once: true });
+        });
+      },
+    }, inFlightAbortController.signal);
+    await promptIsPending;
+    inFlightAbortController.abort(new Error('caller cancelled after prompt'));
+    const inFlightAborted = await inFlightAttempt;
+    expect(inFlightAborted.reason).toBe('v2-acceptance-cancelled');
+    expect(promptSignal?.aborted).toBe(true);
+    const failingArtifactStore = {
+      async putJson(value: unknown) {
+        if ((value as { kind?: string })?.kind === 'v2-chain-acceptance') throw new Error('simulated acceptance artifact failure');
+        return artifactStore.putJson(value);
+      },
+      async readJson(ref: { path: string }) { return artifactStore.readJson(ref as never); },
+      async putOutput() { throw new Error('not used'); },
+    };
+    const artifactFailed = await assertRejectedWithoutChain('artifact-io', {
+      ask: async () => ({ answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] }),
+    }, undefined, failingArtifactStore as never);
+    expect(artifactFailed.reason).toBe('v2-acceptance-artifact-store-failed');
+
+    const postApprovalAbort = new AbortController();
+    const cancelledArtifactStore = {
+      async putJson(value: unknown) {
+        const ref = await artifactStore.putJson(value);
+        if ((value as { kind?: string })?.kind === 'v2-chain-acceptance') postApprovalAbort.abort(new Error('caller cancelled during artifact write'));
+        return ref;
+      },
+      async readJson(ref: { path: string }) { return artifactStore.readJson(ref as never); },
+      async putOutput() { throw new Error('not used'); },
+    };
+    const cancelledAfterApproval = await assertRejectedWithoutChain('post-approval-abort', {
+      ask: async () => ({ answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] }),
+    }, postApprovalAbort.signal, cancelledArtifactStore as never);
+    expect(cancelledAfterApproval.reason).toBe('v2-acceptance-cancelled');
+
+    const recoveryDir = mkdtempSync(join(tmpdir(), 'pr-v2-receipt-recovery-'));
+    const closedBeforeCommit = new KanbanService(
+      new FileEventStore(recoveryDir), undefined,
+      new PlanningScanJournal(join(recoveryDir, 'planning-journal')), undefined, () => 'closed',
+    );
+    const recoveryAsk = vi.fn(async () => ({ answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] }));
+    const recoveryDeps = {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' as const },
+      userQuestions: { ask: recoveryAsk },
+      execution: { agent: liveAgent },
+    };
+    await expect(handleOpenspecRoute('/openspec: 确认', closedBeforeCommit, cfg, acceptanceInput, 'session_main', recoveryDeps as never))
+      .rejects.toThrow(/execution-contract-v2-closed/);
+    expect(closedBeforeCommit.snapshotSync().events).toHaveLength(0);
+    expect(recoveryAsk).toHaveBeenCalledOnce();
+    const recoveredService = new KanbanService(
+      new FileEventStore(recoveryDir), undefined,
+      new PlanningScanJournal(join(recoveryDir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const replayAsk = vi.fn(async () => { throw new Error('persisted receipt must not ask again'); });
+    const recovered = await handleOpenspecRoute('/openspec: 确认', recoveredService, cfg, acceptanceInput, 'session_main', {
+      ...recoveryDeps,
+      userQuestions: { ask: replayAsk },
+    } as never);
+    expect(recovered).toMatchObject({ kind: 'openspec', chainId: expect.any(String), specCardId: expect.any(String) });
+    expect(replayAsk).not.toHaveBeenCalled();
+    expect(recoveredService.snapshotSync().events.filter(event => event.kind === 'chain/created')).toHaveLength(1);
+
+    const controller = new AbortController();
+    const acceptanceAsk = vi.fn(async (request: { agent?: unknown; signal?: AbortSignal; questions: Array<{ id: string }> }) => {
+      expect(request.agent).toBe(liveAgent);
+      expect(request.signal).toBeDefined();
+      expect(request.signal?.aborted).toBe(false);
+      return { answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] };
+    });
+    const acceptanceDeps = {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' as const },
+      userQuestions: { ask: acceptanceAsk },
+      execution: { agent: liveAgent, signal: controller.signal },
+    } as never;
+    const admitted = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, {
+      ...acceptanceInput,
+    }, 'session_main', acceptanceDeps);
+    expect(admitted).toMatchObject({ kind: 'openspec', chainId: expect.any(String), specCardId: expect.any(String) });
+    expect(acceptanceAsk).toHaveBeenCalledOnce();
+    const acceptedState = acceptanceService.snapshotSync();
+    expect(acceptedState.chains.get(admitted.chainId!)?.executionContractVersion).toBe(2);
+    const acceptanceReceipt = acceptedState.chains.get(admitted.chainId!)?.v2Acceptance;
+    expect(acceptanceReceipt).toMatchObject({
+      requestId: expect.any(String), receiptDigest: expect.any(String), receiptRef: { complete: true },
+    });
+    expect(acceptanceReceipt?.receiptRef.sha256).toBe(acceptanceReceipt?.receiptDigest);
+    const acceptanceArtifact = objects.get(acceptanceReceipt!.receiptRef.path) as { kind?: string; receipt?: { requestId?: string; source?: string } };
+    expect(acceptanceArtifact).toMatchObject({ kind: 'v2-chain-acceptance', receipt: { requestId: acceptanceReceipt?.requestId, source: 'userQuestions' } });
+    const acceptanceBinding: V2AcceptanceRequestBinding = {
+      sessionId: acceptanceReceipt!.sessionId,
+      repoDir: acceptanceReceipt!.repoDir,
+      workspaceDir: acceptanceReceipt!.workspaceDir,
+      checklistIdentity: acceptanceReceipt!.checklistIdentity,
+      requestText: acceptanceReceipt!.requestText,
+      policyRef: acceptanceReceipt!.policyRef,
+      policyDigest: acceptanceReceipt!.policyDigest,
+      approvalDigest: acceptanceReceipt!.approvalDigest,
+      artifactIdentity: acceptanceReceipt!.artifactIdentity,
+    };
+    for (const changed of [
+      { ...acceptanceBinding, sessionId: 'other-session' },
+      { ...acceptanceBinding, repoDir: '/other', workspaceDir: '/other' },
+      { ...acceptanceBinding, policyRef: { ...acceptanceBinding.policyRef, id: 'other-policy' } },
+      { ...acceptanceBinding, approvalDigest: 'f'.repeat(64) },
+      { ...acceptanceBinding, checklistIdentity: { ...acceptanceBinding.checklistIdentity, digest: 'f'.repeat(64) } },
+    ]) {
+      expect(await verifyV2ChainAcceptanceArtifact(
+        artifactStore, acceptanceReceipt!.receiptRef, changed, acceptanceReceipt!.requestId,
+      )).toMatchObject({ ok: false, reason: 'invalid-artifact' });
+    }
+    expect(acceptedState.contracts?.active.get(admitted.chainId!)?.policyRef)
+      .toEqual(approval.policy.ref);
+    const policyApprovalEvent = acceptedState.events.find(event => event.chainId === admitted.chainId && event.kind === 'contract/policy-approved');
+    expect((policyApprovalEvent?.payload['approval'] as { id?: string } | undefined)?.id).toBe(approval.receipt.id);
+    expect(acceptedState.events.filter(event => event.chainId === admitted.chainId).map(event => event.kind).slice(0, 2))
+      .toEqual(['chain/created', 'contract/policy-approved']);
+
+    const restartedAcceptanceService = new KanbanService(
+      new FileEventStore(acceptanceDir), undefined,
+      new PlanningScanJournal(join(acceptanceDir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const duplicate = await handleOpenspecRoute('/openspec: 确认', restartedAcceptanceService, cfg, acceptanceInput, 'session_main', acceptanceDeps);
+    expect(duplicate.chainId).toBe(admitted.chainId);
+    expect(acceptanceAsk).toHaveBeenCalledOnce();
+    expect(restartedAcceptanceService.snapshotSync().events.filter(event => event.kind === 'chain/created')).toHaveLength(1);
+
+    const openService = new KanbanService(
+      new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-v2-open-'))),
+      undefined, undefined, undefined, () => 'open',
+    );
+    const openInput = {
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    };
+    const missingReadiness = await handleOpenspecRoute(
+      '/openspec: 确认', openService, cfg, openInput, 'session_main',
+      { contractArtifactStore: artifactStore, v2Admission: { mode: 'open' } },
+    );
+    expect(missingReadiness).toMatchObject({
+      approved: false, reason: 'execution-contract-v2-readiness-required',
+    });
+    expect(openService.snapshotSync().events).toHaveLength(0);
+
+    const staleReadiness = await handleOpenspecRoute(
+      '/openspec: 确认', openService, cfg, openInput, 'session_main',
+      {
+        contractArtifactStore: artifactStore,
+        v2Admission: {
+          mode: 'open',
+          resolveReadiness: async request => ({
+            policyDigest: request.policyDigest,
+            approvalDigest: request.approvalDigest,
+            artifactIdentity: request.artifactIdentity,
+            currentArtifactDigest: request.artifactIdentity,
+            checkedAt: request.requestedAt - 600_000,
+            expiresAt: request.requestedAt + 60_000,
+            complete: true,
+            missingCapabilities: [],
+          }),
+        },
+      },
+    );
+    expect(staleReadiness).toMatchObject({
+      approved: false, reason: 'execution-contract-v2-readiness-required',
+    });
+    expect(openService.snapshotSync().events).toHaveLength(0);
+
+    const ready = await handleOpenspecRoute(
+      '/openspec: 确认', openService, cfg, openInput, 'session_main',
+      {
+        contractArtifactStore: artifactStore,
+        v2Admission: {
+          mode: 'open',
+          resolveReadiness: async request => ({
+            policyDigest: request.policyDigest,
+            approvalDigest: request.approvalDigest,
+            artifactIdentity: request.artifactIdentity,
+            currentArtifactDigest: request.artifactIdentity,
+            checkedAt: request.requestedAt,
+            expiresAt: request.requestedAt + 60_000,
+            complete: true,
+            missingCapabilities: [],
+          }),
+        },
+      },
+    );
+    expect(ready.chainId).toEqual(expect.any(String));
+    expect(openService.snapshotSync().chains.get(ready.chainId!)?.executionContractVersion).toBe(2);
+  });
+
   it('v2: /openspec: 清单 targetBranch → 规格卡真源字段落库（缺省 null）', async () => {
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr2b-'))));
     const mkChecklist = (targetBranch?: string): PlanningChecklist => ({
@@ -139,6 +475,23 @@ describe('prefix router', () => {
     const card = (await svc.snapshot()).specCards.get(r.specCardId!)!;
     expect(card.tddPlan).toEqual(TDD_PLAN);
     expect(card.baselineSha).toBeNull();
+  });
+
+  it('/openspec 建链前复核 TDD 计划；预检冲突时不得创建空链', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-tdd-preflight-'))));
+    const preflightTddPlan = vi.fn(async () => ({
+      ok: false as const,
+      code: 'tdd-source-unverified' as const,
+      reason: 'package.json baseline does not prove the selected command',
+    }));
+    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
+      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { preflightTddPlan });
+    expect(result.approved).toBe(false);
+    expect(result.reason).toBe('tdd-source-unverified');
+    expect(result.guidance).toContain('package.json baseline');
+    expect(preflightTddPlan).toHaveBeenCalledWith('/ws/repo', null, TDD_PLAN, null);
+    expect((await svc.snapshot()).chains.size).toBe(0);
   });
 
   it('existingRunner 解析不到基线 → 拒绝建卡；plan 形态允许无基线（bootstrap 建 source）', async () => {

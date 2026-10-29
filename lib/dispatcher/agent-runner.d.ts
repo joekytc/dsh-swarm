@@ -21,7 +21,16 @@ export declare class AgentRunner {
     constructor(ctx: Context, kanban: KanbanService, configProvider: ConfigProvider, wiki: WikiVaultClient, defaultModel?: AgentModelOptions, deps?: {
         probeOcrFn?: typeof probeOcr;
     });
+    private persistRevisionActivationAfterSpawn;
     runTask(taskId: string): Promise<void>;
+    /**
+     * 在真正创建会话前复核跨实例准入。
+     *
+     * 陈旧回收只把**占位路径**易主，无法通知旧持有者（它手里的准入对象仍然「有效」）。
+     * 若不复核，旧持有者会与接管者同时为同一张卡创建会话 —— 正是本机制最初要防的事故形态。
+     * 复核失败即放弃创建（fail-closed），不建第二个会话。
+     */
+    private createWithAdmission;
     /** D(execute) 目标仓库在会话工作空间外时，跑 D 前询问用户是否允许。
      *  经 ctx.userQuestions（GUI 弹窗）单次询问；无询问通道或拒绝 → 返回 false（由调用方 claim+block 等待人工放行）。 */
     private requestRepoPermission;

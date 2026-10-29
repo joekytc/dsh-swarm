@@ -2,6 +2,7 @@ import type { SpecCardSections } from './types.js';
 import { type PrefetchManifest } from './prefetch-manifest.js';
 import { type TddPlanV1 } from './tdd-plan.js';
 import { type CapabilitySnapshot, type McpServer } from './capability.js';
+import { type ArtifactRef, type PolicyBody, type Versioned } from './execution-contract.js';
 export interface SourceEntry {
     type: 'TAPD' | 'Jira' | '其他';
     url: string;
@@ -60,7 +61,19 @@ export interface PlanningChecklist {
     capabilities?: CapabilitySnapshot;
     /** 本需求明确依赖的硬 MCP；缺省或 [] 均无硬依赖，只有列出的缺失项才阻断。 */
     hardMcpDependencies?: McpServer[];
+    /** Read-back verified RunnerScan observation bound to this planning save and any policy approval. */
+    runnerScanRef?: ArtifactRef;
+    /** Produced by the planning service after a scoped userQuestions approval; never accepted as proof without reading approvalRef. */
+    executionContract?: {
+        version: 2;
+        policy: Versioned<PolicyBody>;
+        approvalRef: string;
+    };
 }
+/** Source ids that can be referenced by an approved planning policy; only values present in this checklist are returned. */
+export declare function collectPlanningSourceRefs(checklist: PlanningChecklist): string[];
+/** Check an untrusted policy candidate against source-backed planning fields without inventing missing values. */
+export declare function validatePolicyCandidateForChecklist(raw: unknown, checklist: PlanningChecklist, repoDir: string, baselineSha?: string | null): string[];
 /** 闸2 禁词表：澄清答案中指代不明的缩写；宁窄后扩，避免误伤正常表述。 */
 export declare const FORBIDDEN_SHORTHANDS: string[];
 /** 整段近似缩写判定：只看短答案，命中禁词即拒。 */
