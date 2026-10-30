@@ -11,6 +11,7 @@ import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import type { Handoff, Task } from '../../src/domain/types.js';
 import type { Actor } from '../../src/domain/permissions.js';
 import { runTddCommand, type ShellRunExec } from '../../src/services/shell-runner.js';
+import { evaluateTddGate } from '../../src/domain/gate-policy.js';
 import { createContractProductionExecution } from '../../src/services/contract-production.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
@@ -674,6 +675,45 @@ describe('completeTask concurrency', () => {
 });
 
 describe('completeTask gateHook（实测闸）', () => {
+  it('accepts a frozen package.json colon-script source through the real completion gate boundary', async () => {
+    const { svc, dir, taskId, chainId } = await freshWithDTask();
+    try {
+      const card = await svc.createSpecCard(chainId, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human', null, {
+        version: 1, mode: 'tdd',
+        existingRunner: {
+          runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
+          testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
+        },
+      });
+      await svc.approveSpecCard(card.id, 'human');
+      const manifest = JSON.stringify({ scripts: { 'test:run': 'vitest run' } });
+      svc.setGateHook(async (_task, handoff) => {
+        const frozen = svc.snapshotSync().specCards.get(card.id)?.tddPlan;
+        const verdict = evaluateTddGate(frozen ?? null, handoff.metadata as Record<string, unknown>, {
+          baselineSha: 'base', baselineFileExists: p => p === 'package.json',
+          baselineFileContains: () => false,
+          baselineFileContent: p => p === 'package.json' ? manifest : null,
+          currentFileContent: p => p === 'package.json' ? manifest : null,
+          diff: [{ status: 'A', path: 'tests/a.test.js' }], isAncestor: () => true,
+        });
+        return verdict.ok ? { ok: true, detail: 'colon script gate passed' }
+          : verdict.classification === 'plan-review-required'
+            ? { planReviewRequired: true, detail: verdict.reason ?? 'plan review' }
+            : { ok: false, detail: verdict.reason ?? 'gate failed' };
+      });
+      const done = await svc.completeTask(taskId, {
+        summary: 'implemented', completedAt: Date.now(), metadata: {
+          changed_files: ['src/a.ts'], commit_hash: 'abc123',
+          tdd: { test_files: ['tests/a.test.js'], red: { commit: 'red', exit: 1, output: 'FAIL' }, green: { exit: 0 } },
+        },
+      }, 'd', { boundTaskId: taskId });
+      expect(done.status).toBe('done');
+      expect((await svc.snapshot()).events.some(e => e.taskId === taskId && e.kind === 'task/gate-passed')).toBe(true);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('v2 typed failures block without task/gate-skipped and preserve every failure field', async () => {
     const fixture = await realV2DGateFixture();
     const { svc, task, handoff } = fixture;

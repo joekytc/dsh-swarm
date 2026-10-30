@@ -1,6 +1,12 @@
 // src/domain/task-parents.ts
 import type { Role, Task, TaskMode } from './types.js';
 
+/** A replaced task was archived after human abandonment. It is not a successful
+ *  delivery source for downstream parents; only its replacement is. */
+export function isReplacedTask(task: Task): boolean {
+  return typeof task.replacedByTaskId === 'string' && task.replacedByTaskId.length > 0;
+}
+
 /**
  * 每阶段任务卡的语义输入来源：第 1 项为主来源。
  * key = `${assignee}:${mode}`；w:kb 特判（w2→P、w3→D）见 semanticParentDeps。
@@ -27,7 +33,7 @@ export function semanticParentDeps(
   if (assignee === 'w' && mode === 'kb') {
     const dDone = [...tasks].some(
       (t) => t.chainId === chainId && t.assignee === 'd' && t.mode === 'execute' &&
-        (t.status === 'done' || t.status === 'archived'),
+        (t.status === 'done' || (t.status === 'archived' && !isReplacedTask(t))),
     );
     return dDone ? [{ assignee: 'd', mode: 'execute' }] : [{ assignee: 'p', mode: 'openspec' }];
   }
@@ -76,7 +82,9 @@ export function resolveTaskParents(
   };
   const ids = (a: Role, m: TaskMode) =>
     chainTasks.filter(
-      (t) => t.assignee === a && t.mode === m && (t.status === 'done' || t.status === 'archived') && !isWaivedArchivedRework(t),
+      (t) => t.assignee === a && t.mode === m
+        && (t.status === 'done' || (t.status === 'archived' && !isReplacedTask(t)))
+        && !isWaivedArchivedRework(t),
     ).map((t) => t.id);
   return semanticParentDeps(chainTasks, chainId, assignee, mode).flatMap((d) => ids(d.assignee, d.mode));
 }

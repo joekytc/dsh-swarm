@@ -27,7 +27,7 @@ export interface ReviewIssue {
     fix?: string;
     /** 当前评审协议的可执行建议字段；fix 作为历史别名继续读取。 */
     suggestion?: string;
-    /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。收敛闸据此判定旧账是否清零（漏标=false=视为新问题，方向安全）。 */
+    /** 对账标记：true=上一轮遗留 issue 的对账条目；false/缺省=本轮新问题。用于区分新旧问题来源；新旧问题按同一批准标准，不因发现轮次自动降低等级或改成通过。漏标=false=视为新问题，方向安全。 */
     legacy?: boolean;
     /** 本轮问题关联的 tasks.md 合同 ref；返工轮增量判定据此核验 checkbox 转移。 */
     refs?: string[];
@@ -64,7 +64,7 @@ export interface ReviewEvidence {
     openCodeReview?: Record<string, unknown>;
     reviewPage?: PtReviewPageEvidence;
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -159,6 +159,10 @@ export interface Task {
     reviewStatus: ReviewStatus;
     /** 建卡时从 Chain 复制的能力快照；角色与闸只读。 */
     capabilities?: CapabilitySnapshot | null;
+    /** 人工放弃 blocked 卡后重建的新卡所替代的来源卡。 */
+    replacementOfTaskId?: string | null;
+    /** 此卡被人工放弃并重建后，新卡 id。 */
+    replacedByTaskId?: string | null;
 }
 export interface Handoff {
     summary: string;

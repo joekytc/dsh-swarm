@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
-import { contractEvidenceOf, nextHandlerOf, statusLabelOf, type ContractRunStatus } from './workflow-model.js';
+import {
+  blockCategoryLabel, blockDispositionLabel, blockInfoOf, blockOwnerLabel, contractEvidenceOf, nextHandlerOf, statusLabelOf,
+  type BlockDisposition, type ContractRunStatus,
+} from './workflow-model.js';
 import { foldTimeline, timelineEventsFor } from './timeline-model.js';
 
 const ROLE_NAME: Record<Task['assignee'], string> = {
@@ -49,14 +52,15 @@ export function TaskDrawer(props: {
   readOnly?: boolean;
   onRetry?: () => void;
   onComment(body: string): void;
-  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string }): void | Promise<unknown>;
+  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string }): void | Promise<unknown>;
   onClose(): void;
 }) {
   const { task, events, handoff, specCard, chain } = props;
   const contractEvidence = contractEvidenceOf(task, chain, events);
+  const blockInfo = blockInfoOf(task, events);
   const nextHandler = nextHandlerOf(task, events);
   const [tab, setTab] = useState<string>('overview');
-  const [pending, setPending] = useState<{ kind: 'archive' | 'waive' | 'unblock'; value: string } | null>(null);
+  const [pending, setPending] = useState<{ kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition } | null>(null);
   // 2026-09-15：豁免弹窗反馈三态（校验提示 / 在途 / 成功）——此前点击无任何反馈
   const [waiveError, setWaiveError] = useState<string | null>(null);
   const [waiveBusy, setWaiveBusy] = useState(false);
@@ -119,18 +123,24 @@ export function TaskDrawer(props: {
   const submitUnblock = async () => {
     if (pending?.kind !== 'unblock') return;
     const reason = pending.value.trim();
+    if (!pending.disposition) {
+      setUnblockError('请先选择处置方式');
+      return;
+    }
     if (!reason) {
-      setUnblockError('请填写解除阻塞理由（必填，用于审计留痕）');
+      setUnblockError('请填写补充说明（必填，用于审计留痕）');
       return;
     }
     setUnblockError(null);
     setUnblockBusy(true);
     try {
-      await props.onAction({ type: 'unblock', taskId: task.id, reason });
+      const result = await props.onAction({ type: 'unblock', taskId: task.id, reason, disposition: pending.disposition }) as { ok?: boolean } | undefined;
+      if (result && result.ok === false) throw new Error('server rejected the action');
       setUnblockOk(true);
       window.setTimeout(() => { setPending(null); setUnblockOk(false); }, 800);
     } catch (err) {
       setUnblockError('解除阻塞失败：' + String(err));
+      setUnblockOk(false);
     } finally {
       setUnblockBusy(false);
     }
@@ -149,9 +159,9 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {task.status === 'blocked' && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '' }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
+          {task.status === 'blocked' && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {task.status === 'failed' && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
-          {['done', 'failed', 'blocked'].includes(task.status) && (
+          {['done', 'failed'].includes(task.status) && (
             <button type="button" data-confirming={pending?.kind === 'archive' || undefined} onClick={pending?.kind === 'archive' ? submitArchive : () => arm('archive')}>
               {pending?.kind === 'archive' ? '确认归档' : '归档'}
             </button>
@@ -194,6 +204,7 @@ export function TaskDrawer(props: {
             <dt>心跳</dt><dd>{task.heartbeats.length}</dd>
             <dt>依赖</dt><dd>{props.parentTasks && props.parentTasks.length > 0 ? props.parentTasks.map((p) => p.title).join(' → ') : '无'}</dd>
             <dt>重试</dt><dd>{task.attempts} 次{task.status === 'failed' ? ' · 可立即重试' : task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
+            {blockInfo && (<><dt>阻塞诊断</dt><dd>{blockCategoryLabel(blockInfo.category)} · 责任方：{blockOwnerLabel(blockInfo.owner)} · blocked {blockInfo.blockCount} 次 · 已解除 {blockInfo.unblockCount} 次 · 上次处置：{blockDispositionLabel(blockInfo.lastDisposition)}</dd></>)}
           </dl>
           <p>{task.body || '无附加任务描述'}</p>
           {contractEvidence && (
@@ -326,24 +337,52 @@ export function TaskDrawer(props: {
           >
             <div className="dsh-kb-rename-modal__label">解除阻塞</div>
             <div className="dsh-kb-delete-modal__text">
-              人工解除「{task.title}」（{task.id}）的阻塞后，任务将回到待处理状态。请填写裁决理由。
+              「{task.title}」（{task.id}）现在停在这里，先看清原因，再决定让它怎么继续。
             </div>
+            <div className="dsh-kb-unblock-diagnosis" aria-label="阻塞诊断">
+              <div><strong>阻塞类型：</strong>{blockCategoryLabel(blockInfo?.category ?? 'unknown')}</div>
+              <div><strong>谁该处理：</strong>{blockOwnerLabel(blockInfo?.owner ?? 'unknown')}</div>
+              <div><strong>历史：</strong>blocked {blockInfo?.blockCount ?? 0} 次 · 已解除 {blockInfo?.unblockCount ?? 0} 次{blockInfo?.lastResult === 'reblocked' ? ' · 上次解除后仍失败' : ''}</div>
+              {blockInfo && blockInfo.failedChecks.length > 0 && (
+                <div><strong>卡住的检查：</strong><ul>{blockInfo.failedChecks.map((check) => <li key={check}>{check}</li>)}</ul></div>
+              )}
+            </div>
+            <fieldset className="dsh-kb-unblock-choice">
+              <legend>让它怎么继续</legend>
+              {([
+                ['continue', '继续修', '角色带着上面的失败项重跑，修正后重提'],
+                ['external-fixed', '我改好了外部条件', '例如工具已安装、依赖已恢复，让它重新验证'],
+                ['redirect', '换个方向', '给出新指令；涉及已批准范围时仍走正式修订'],
+                ['abandon', '放弃重建', '归档本卡，新派同角色卡，继承父任务与合同'],
+              ] as const).map(([value, label, hint]) => (
+                <label key={value}>
+                  <input
+                    type="radio"
+                    name={`unblock-disposition-${task.id}`}
+                    value={value}
+                    checked={pending.disposition === value}
+                    onChange={() => { setPending({ ...pending, disposition: value }); if (unblockError) setUnblockError(null); }}
+                  />
+                  <span><strong>{label}</strong><small>{hint}</small></span>
+                </label>
+              ))}
+            </fieldset>
             <input
               className="dsh-kb-comment-input"
-              aria-label="解除理由"
-              placeholder="解除理由（必填）"
-              autoFocus
+              aria-label="补充说明"
+              placeholder={pending.disposition === 'continue' ? '说明要角色重点修正什么（必填）' : pending.disposition === 'external-fixed' ? '说明你修好了什么（必填）' : pending.disposition === 'redirect' ? '说明新方向（必填）' : pending.disposition === 'abandon' ? '说明为什么放弃重建（必填）' : '请先选择处置方式'}
+              disabled={!pending.disposition}
               value={pending.value}
-              onChange={(e) => { setPending({ kind: 'unblock', value: e.target.value }); if (unblockError) setUnblockError(null); }}
+              onChange={(e) => { setPending({ ...pending, value: e.target.value }); if (unblockError) setUnblockError(null); }}
               onKeyDown={(e) => { if (e.key === 'Enter') void submitUnblock(); }}
             />
-            <div className="dsh-kb-rename-modal__hint">解除理由必填并写入事件审计；填写后点「确认解除」。</div>
+            <div className="dsh-kb-rename-modal__hint">{pending.disposition ? `处置「${pending.disposition === 'continue' ? '继续修' : pending.disposition === 'external-fixed' ? '外部已修复' : pending.disposition === 'redirect' ? '换方向' : '放弃重建'}」；说明会写入事件审计。` : '先选一个处置方式，输入框才会启用。'}</div>
             {unblockError && <div className="dsh-kb-delete-modal__error" role="alert">{unblockError}</div>}
-            {unblockOk && <div className="dsh-kb-rename-modal__success" role="status">✓ 已解除阻塞，任务可继续处理</div>}
+            {unblockOk && <div className="dsh-kb-rename-modal__success" role="status">{pending.disposition === 'abandon' ? '✓ 已归档原卡并创建替代卡' : '✓ 已解除阻塞，任务可继续处理'}</div>}
             <div className="dsh-kb-rename-modal__actions">
               <button type="button" className="dsh-kb-rename-cancel" disabled={unblockBusy} onClick={() => { setPending(null); setUnblockError(null); }}>取消</button>
               <button type="button" className="dsh-kb-rename-save" disabled={unblockBusy || unblockOk} onClick={() => void submitUnblock()}>
-                {unblockOk ? '已解除' : unblockBusy ? '解除中…' : '确认解除'}
+                {unblockOk ? '已提交' : unblockBusy ? '处理中…' : pending.disposition === 'abandon' ? '确认放弃并重建' : '确认解除'}
               </button>
             </div>
           </div>

@@ -610,11 +610,40 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
   const lastClaim = state.events.filter(e => e.taskId === task.id && e.kind === 'task/claimed').at(-1)?.seq ?? 0;
   const decisions = state.events.filter(e => e.taskId === task.id && e.seq > lastClaim
     && (e.kind === 'task/unblocked' || (e.kind === 'task/commented' && (e.author === 'human' || e.author === 'system'))));
+  const allTaskEvents = state.events.filter(e => e.taskId === task.id);
+  const lastBlock = allTaskEvents.filter(e => e.kind === 'task/blocked').at(-1) ?? null;
+  const lastUnblock = allTaskEvents.filter(e => e.kind === 'task/unblocked').at(-1) ?? null;
+  const blockCount = allTaskEvents.filter(e => e.kind === 'task/blocked').length;
+  const unblockCount = allTaskEvents.filter(e => e.kind === 'task/unblocked').length;
+  const diagnosis = lastBlock?.payload['diagnosis'];
+  const failedChecks = diagnosis && typeof diagnosis === 'object' && !Array.isArray(diagnosis)
+    && Array.isArray((diagnosis as Record<string, unknown>)['failedChecks'])
+    ? ((diagnosis as Record<string, unknown>)['failedChecks'] as unknown[]).map(String) : [];
+  const category = typeof lastBlock?.payload['category'] === 'string' ? String(lastBlock.payload['category']) : 'unknown';
+  const owner = typeof lastBlock?.payload['owner'] === 'string' ? String(lastBlock.payload['owner']) : 'unknown';
+  const disposition = typeof lastUnblock?.payload['disposition'] === 'string' ? String(lastUnblock.payload['disposition']) : 'unknown';
   const parts = [
     `# Task ${task.id}: ${task.title}`, protocolHeader(state, task), '## Resume delta',
     `## Prior attempts: ${task.attempts} (resume session)`,
+    ...(lastBlock ? [
+      '## 上次阻塞诊断',
+      `- 分类：${category}`,
+      `- 责任方：${owner}`,
+      `- blocked：${blockCount} 次；已解除：${unblockCount} 次`,
+      `- 阻塞原因：${String(lastBlock.payload['reason'] ?? '')}`,
+      ...(failedChecks.length > 0 ? ['- 失败项：', ...failedChecks.map((check, i) => `  ${i + 1}. ${check}`)] : []),
+    ] : []),
     '## Decisions',
     ...decisions.map(e => `${e.author}: ${e.kind === 'task/commented' ? String(e.payload['body'] ?? '').slice(0, 200) : String(e.payload['reason'] ?? '')}`),
+    ...(lastUnblock ? [
+      '## 人工处置',
+      `- 处置类型：${disposition}`,
+      `- 说明：${String(lastUnblock.payload['reason'] ?? '').slice(0, 200)}`,
+      `- 你要做的：${disposition === 'continue' ? '仅修正上面列出的失败项，不要重跑已通过的部分。'
+        : disposition === 'external-fixed' ? '外部条件已由人工修复；重新验证对应条件后继续，不得把备注当作验收证据。'
+          : disposition === 'redirect' ? '按人工说明调整方向；如触及已批准范围或验收，先走正式修订，不得仅凭本条备注改合同。'
+            : '先核对当前阻塞原因与权威合同；证据不足以继续时如实调用 kanban_block。'}`,
+    ] : []),
     '## Next step', `继续未完成修复，遵守角色合同与 TDD；按验证证据调用 kanban_complete 或 kanban_block。complete metadata: ${completeKeys(state, task)}`,
   ];
   parts.push(legacyDeliverySection(state, task));

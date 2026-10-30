@@ -1,5 +1,14 @@
 import { type ArtifactRef } from './execution-contract.js';
 import { type V2AcceptanceRequestBinding, type V2ChainAcceptanceReceipt } from './execution-contract-version.js';
+export interface PlanningFactsScope {
+    sessionId: string;
+    repoDir: string;
+    generation: string;
+}
+export interface PlanningFactsRecord {
+    scope: PlanningFactsScope;
+    refs: ArtifactRef[];
+}
 export interface PlanningScope {
     sessionId: string;
     repoDir: string;
@@ -32,7 +41,12 @@ type PlanningJournalEnvelope<K extends string, P> = {
     kind: K;
     payload: P;
 };
-export type PlanningJournalEvent = PlanningJournalEnvelope<'planning/scan-recorded', {
+export type PlanningJournalEvent = PlanningJournalEnvelope<'planning/facts-begun', {
+    scope: PlanningFactsScope;
+}> | PlanningJournalEnvelope<'planning/facts-recorded', {
+    scope: PlanningFactsScope;
+    ref: ArtifactRef;
+}> | PlanningJournalEnvelope<'planning/scan-recorded', {
     scope: PlanningScope;
     ref: ArtifactRef;
 }> | PlanningJournalEnvelope<'planning/scan-approved', {
@@ -64,6 +78,7 @@ export interface V2AcceptanceJournalRecord {
 }
 export declare function validPlanningScope(raw: unknown): raw is PlanningScope;
 export declare function validScanRef(raw: unknown): raw is ArtifactRef;
+export declare function projectPlanningFactsJournal(events: readonly PlanningJournalEvent[]): Map<string, PlanningFactsRecord>;
 export declare function planningScopeKey(scope: PlanningScope): string;
 export declare function projectV2AcceptanceJournal(events: readonly PlanningJournalEvent[]): Map<string, V2AcceptanceJournalRecord>;
 export declare function projectPlanningJournal(events: readonly PlanningJournalEvent[]): Map<string, PendingRunnerScan>;

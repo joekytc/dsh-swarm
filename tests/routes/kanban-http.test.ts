@@ -163,7 +163,7 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('unblock：缺理由返回 400 且不变更状态；有效理由入事件', async () => {
+  it('unblock：缺处置或理由返回 400 且不变更状态；有效处置与理由入事件', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-unblock-'));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
@@ -179,11 +179,47 @@ describe('kanban HTTP bridge', () => {
       expect(missing.status).toBe(400);
       expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
 
-      const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered' });
+      const noDisposition = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered' });
+      expect(noDisposition.status).toBe(400);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+
+      const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered', disposition: 'external-fixed' });
       expect(result.status).toBe(200);
       const state = await svc.snapshot();
       expect(state.tasks.get(task.id)?.status).toBe('ready');
-      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', payload: { reason: 'dependency recovered' } });
+      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', payload: { reason: 'dependency recovered', disposition: 'external-fixed' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('unblock records the human disposition and reject-and-rebuild archives the blocked task', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-replace-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'replacement route', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', body: 'original body', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'environment unavailable', 'human');
+      const route = await routeFor(svc);
+
+      const genericArchive = await postAction(route, { type: 'archive', taskId: task.id });
+      expect(genericArchive.status).toBe(500);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+
+      const invalid = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'x', disposition: 'invented' });
+      expect(invalid.status).toBe(400);
+
+      const replaced = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'rebuild after environment repair', disposition: 'abandon' });
+      expect(replaced.status).toBe(200);
+      const state = await svc.snapshot();
+      const source = state.tasks.get(task.id)!;
+      const replacement = source.replacedByTaskId ? state.tasks.get(source.replacedByTaskId)! : null;
+      expect(source.status).toBe('archived');
+      expect(replacement).toMatchObject({ assignee: 'd', mode: 'execute', status: 'todo', replacementOfTaskId: task.id });
+      expect(replacement!.body).toContain('original body');
+      expect(replacement!.body).toContain('rebuild after environment repair');
+      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/unblocked' && event.payload['disposition'] === 'abandon')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

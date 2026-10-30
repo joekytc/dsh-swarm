@@ -1,6 +1,7 @@
 import { type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import { type CustomScriptFact, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { type ContractArtifactStore } from '../domain/execution-contract.js';
+import { type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
@@ -92,7 +93,7 @@ export interface PlanningToolDeps {
     runtimeCapabilities?: (agent: Agent) => Promise<RuntimeCapabilityFacts>;
 }
 /** 主 agent 规划期工具：需求澄清清单落库（KB 优先/临时目录兜底）+ 只读仓库预取（子代理）。 */
-export declare function buildPlanningTools(deps: PlanningToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];
+export declare function buildPlanningTools(deps: PlanningToolDeps): ToolDefinition[];
 /** planning_prefetch 完整返回体（未降级形态）。 */
 interface PrefetchToolResult {
     ok: true;

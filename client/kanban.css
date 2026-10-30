@@ -311,6 +311,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.dsh-kb-task__blockinfo {
+  grid-column: 2 / 4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  color: var(--dsh-kb-text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
+}
 .dsh-kb-task--complete .dsh-kb-task__status { color: var(--dsh-kb-complete); }
 .dsh-kb-task--blocked .dsh-kb-task__status { color: var(--dsh-kb-blocked); }
 /* D17：选中任务所在链路的上游/当前/下游路径卡高亮；不改变连接线语义，选中卡保持强边框 */
@@ -792,6 +801,53 @@
   color: var(--dsh-kb-text-primary);
   font-size: 13px;
   font-weight: 600;
+}
+.dsh-kb-unblock-diagnosis {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--dsh-kb-radius-md);
+  background: var(--dsh-kb-hover);
+  color: var(--dsh-kb-text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.dsh-kb-unblock-diagnosis ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.dsh-kb-unblock-choice {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.dsh-kb-unblock-choice legend {
+  margin-bottom: 2px;
+  color: var(--dsh-kb-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.dsh-kb-unblock-choice label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--dsh-kb-border);
+  border-radius: var(--dsh-kb-radius-md);
+  cursor: pointer;
+}
+.dsh-kb-unblock-choice label:has(input:checked) {
+  border-color: var(--dsh-kb-active);
+  background: color-mix(in srgb, var(--dsh-kb-active) 7%, transparent);
+}
+.dsh-kb-unblock-choice small {
+  display: block;
+  margin-top: 1px;
+  color: var(--dsh-kb-text-secondary);
+  font-size: 11px;
+  line-height: 1.35;
 }
 .dsh-kb-rename-modal__input {
   padding: 6px 10px;

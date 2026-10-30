@@ -3,6 +3,7 @@ import type { Ref } from './execution-contract.js';
 import { canonicalDigest } from './execution-contract.js';
 import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from './current-review-evidence.js';
 import { contractW3PublicationBlockers } from './review-target.js';
+import { isReplacedTask } from './task-parents.js';
 
 function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id && left.revision === right.revision && left.digest === right.digest;
@@ -30,12 +31,13 @@ export function selectFinalDParent(
     return { ok: false, reason: 'active contract is unavailable' };
   }
   if ([...state.tasks.values()].some(task => task.chainId === chainId && task.assignee === 'd'
-    && task.mode === 'execute' && task.status !== 'done' && task.status !== 'archived')) {
+    && task.mode === 'execute' && !isReplacedTask(task) && task.status !== 'done' && task.status !== 'archived')) {
     return { ok: false, reason: 'D delivery is still in progress' };
   }
   const dParents = candidateDTaskIds
     .map(parentId => state.tasks.get(parentId))
-    .filter((parent): parent is Task => parent?.chainId === chainId && parent.assignee === 'd' && parent.mode === 'execute' && parent.status === 'done');
+    .filter((parent): parent is Task => parent?.chainId === chainId && parent.assignee === 'd' && parent.mode === 'execute'
+      && parent.status === 'done' && !isReplacedTask(parent));
   if (dParents.length === 0) return { ok: false, reason: 'W3 requires a D parent' };
   const reviews = [...contracts.reviews.values()];
   const candidateIds = new Set(dParents.map(parent => parent.id));

@@ -598,7 +598,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
           taskId: d.id, summary: `D invalid ${invalid}`, metadata,
         })).rejects.toThrow(invalid === "missing-analysis" ? /analysisEvidenceRefs/ : /redRunRef/);
         const state = provider.service.snapshotSync();
-        expect(state.events.some(event => event.taskId === d.id && event.kind === "task/blocked")).toBe(true);
+        const evidenceEvent = invalid === "missing-analysis" ? "task/completion-rejected" : "task/blocked";
+        expect(state.events.some(event => event.taskId === d.id && event.kind === evidenceEvent)).toBe(true);
         expect(state.events.some(event => event.taskId === d.id && event.kind === "task/completed")).toBe(false);
         expect(state.contracts!.runs.size).toBeGreaterThan(0);
         expect([...state.contracts!.runs.values()].filter(run => run.taskId === d.id && run.origin === "d-gate")).toHaveLength(invalid === "wrong-origin" ? 1 : 0);

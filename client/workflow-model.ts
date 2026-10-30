@@ -56,6 +56,44 @@ export interface TaskCardView {
   lineState: WorkflowLineState;
   selected: boolean;
   related: boolean;
+  blockInfo: BlockInfoView | null;
+}
+
+export type BlockDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
+
+export interface BlockInfoView {
+  category: 'correctable-exhausted' | 'environment' | 'role-reported' | 'guard-exhausted' | 'plan-revision-required' | 'unknown';
+  owner: 'agent' | 'human-env' | 'human-decision' | 'upstream' | 'unknown';
+  blockCount: number;
+  unblockCount: number;
+  lastDisposition: BlockDisposition | null;
+  lastResult: 'pending' | 'reblocked' | 'completed' | 'unknown';
+  failedChecks: string[];
+}
+
+export function blockCategoryLabel(category: BlockInfoView['category']): string {
+  if (category === 'correctable-exhausted') return '可自修失败未改完';
+  if (category === 'environment') return '环境不可用';
+  if (category === 'role-reported') return '角色主动上报';
+  if (category === 'guard-exhausted') return '护栏已耗尽';
+  if (category === 'plan-revision-required') return '需修订已批准计划';
+  return '未分类';
+}
+
+export function blockOwnerLabel(owner: BlockInfoView['owner']): string {
+  if (owner === 'agent') return '角色自己';
+  if (owner === 'human-env') return '人工环境';
+  if (owner === 'human-decision') return '待人工决策';
+  if (owner === 'upstream') return '上游任务';
+  return '责任方未知';
+}
+
+export function blockDispositionLabel(disposition: BlockDisposition | null): string {
+  if (disposition === 'continue') return '继续修';
+  if (disposition === 'external-fixed') return '外部已修复';
+  if (disposition === 'redirect') return '换方向';
+  if (disposition === 'abandon') return '放弃重建';
+  return '未记录';
 }
 
 export type ContractRunStatus = 'not-run' | 'unknown' | 'failure' | 'run-fault' | 'satisfied';
@@ -731,6 +769,39 @@ function blockedSummary(chainId: string, state: BoardState): string | null {
   return ev ? String(ev.payload['reason'] ?? '') : null;
 }
 
+/** Blocked cards expose persisted diagnosis, never inferred role ownership. Older
+ *  events without diagnosis remain explicitly unknown. */
+export function blockInfoOf(task: Task, events: readonly KanbanEvent[]): BlockInfoView | null {
+  if (task.status !== 'blocked') return null;
+  const taskEvents = events.filter(event => event.taskId === task.id);
+  const blocks = taskEvents.filter(event => event.kind === 'task/blocked');
+  const unblocks = taskEvents.filter(event => event.kind === 'task/unblocked');
+  const latestBlock = blocks.at(-1) ?? null;
+  const latestUnblock = unblocks.at(-1) ?? null;
+  const completedAfterBlock = latestBlock && taskEvents.some(event => event.seq > latestBlock.seq && event.kind === 'task/completed');
+  const dispositions = new Set<BlockDisposition>(['continue', 'external-fixed', 'redirect', 'abandon']);
+  const rawDisposition = latestUnblock?.payload['disposition'];
+  const categories = new Set<BlockInfoView['category']>(['correctable-exhausted', 'environment', 'role-reported', 'guard-exhausted', 'plan-revision-required', 'unknown']);
+  const owners = new Set<BlockInfoView['owner']>(['agent', 'human-env', 'human-decision', 'upstream', 'unknown']);
+  const rawCategory = latestBlock?.payload['category'];
+  const rawOwner = latestBlock?.payload['owner'];
+  const failedChecks = latestBlock?.payload['diagnosis'];
+  return {
+    category: typeof rawCategory === 'string' && categories.has(rawCategory as BlockInfoView['category'])
+      ? rawCategory as BlockInfoView['category'] : 'unknown',
+    owner: typeof rawOwner === 'string' && owners.has(rawOwner as BlockInfoView['owner'])
+      ? rawOwner as BlockInfoView['owner'] : 'unknown',
+    blockCount: blocks.length,
+    unblockCount: unblocks.length,
+    lastDisposition: typeof rawDisposition === 'string' && dispositions.has(rawDisposition as BlockDisposition)
+      ? rawDisposition as BlockDisposition : null,
+    // Currently blocked after an earlier release is the persisted, observable outcome.
+    lastResult: latestUnblock ? (completedAfterBlock ? 'completed' : 'reblocked') : 'pending',
+    failedChecks: isRecord(failedChecks) && Array.isArray(failedChecks['failedChecks'])
+      ? failedChecks['failedChecks'].map(String) : [],
+  };
+}
+
 function relatedIds(state: BoardState, chainId: string, selectedTaskId: string): Set<string> {
   const set = new Set<string>();
   const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
@@ -824,6 +895,7 @@ export function deriveWorkflowBoard(
         lineState: lineStateOf(task, opts.selectedTaskId),
         selected: task.id === opts.selectedTaskId,
         related: opts.selectedTaskId === task.id || related.has(task.id),
+        blockInfo: blockInfoOf(task, state.events),
       })),
     });
   }

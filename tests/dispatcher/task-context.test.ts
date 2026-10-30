@@ -536,6 +536,7 @@ describe('task context', () => {
       await service.claimTask(dt.id, 'system');
       await service.comment(dt.id, 'HUMAN_DIRECTION', 'human');
       await service.blockTask(dt.id, 'BLOCKED_REASON', 'system');
+      await service.unblockTask(dt.id, { disposition: 'redirect', reason: 'HUMAN_DISPOSITION_REASON' }, 'human');
       const state = await service.snapshot();
       state.events.push({ seq: 900, chainId: chain.id, taskId: d.id, kind: 'task/gate-passed', payload: {}, author: 'system', at: 1 });
 
@@ -544,6 +545,10 @@ describe('task context', () => {
       expect(context).toContain('## Decisions');
       expect(context).toContain('HUMAN_DIRECTION');
       expect(context).toContain('last failure: BLOCKED_REASON');
+      expect(context).toContain('## 上次阻塞诊断');
+      expect(context).toContain('## 人工处置');
+      expect(context).toContain('处置类型：redirect');
+      expect(context).toContain('HUMAN_DISPOSITION_REASON');
       expect(context).toContain('## Next step');
       expect(context).toContain('## D gate event summary');
       expect(context).toContain('status=verified');

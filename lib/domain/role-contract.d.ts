@@ -58,6 +58,16 @@ export interface RoleContractRecovery {
     blockReason?: string | null;
     /** The human unblock decision that released the task. */
     unblockReason?: string | null;
+    /** What the human asked recovery to do; separate from the audit note. */
+    disposition?: 'continue' | 'external-fixed' | 'redirect' | 'abandon' | null;
+    /** Persisted diagnosis from the last block. Missing means unknown, not healthy. */
+    blockDiagnosis?: {
+        category: string;
+        owner: string;
+        blockCount: number;
+        unblockCount: number;
+        failedChecks: readonly string[];
+    } | null;
     sourceRefs: readonly string[];
     currentIssueRefs: readonly string[];
 }

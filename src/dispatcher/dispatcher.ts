@@ -6,11 +6,13 @@ import { logToFile } from './dispatcher-log.js';
 import { reconcileOrphanRunningTasks } from './reconcile.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanEvent, Task } from '../domain/types.js';
+import { isReplacedTask } from '../domain/task-parents.js';
 
 function parentsDone(task: Task, state: { tasks: Map<string, { status: string }> }): boolean {
   return task.parents.every((pid) => {
     const parent = state.tasks.get(pid);
-    return parent !== undefined && (parent.status === 'done' || parent.status === 'archived');
+    return parent !== undefined && !isReplacedTask(parent as Task)
+      && (parent.status === 'done' || parent.status === 'archived');
   });
 }
 

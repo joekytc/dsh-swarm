@@ -140,7 +140,7 @@ describe('KanbanService', () => {
       const task = await svc.createTask({ chainId: chain.id, title: 'running', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(task.id, 'system');
 
-      await expect(svc.unblockTask(task.id, 'human approved resume', 'human')).rejects.toThrow(/illegal transition/);
+      await expect(svc.unblockTask(task.id, 'human approved resume', 'human')).rejects.toThrow(/only a blocked task/);
       const state = await svc.snapshot();
       expect(state.tasks.get(task.id)?.status).toBe('running');
       expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/unblocked')).toBe(false);
@@ -156,7 +156,7 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('blocks v1 P openspec completion when checklist contract is missing', async () => {
+  it('rejects v1 P openspec completion in place when checklist contract is missing', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
@@ -164,7 +164,8 @@ describe('KanbanService', () => {
       await svc.claimTask(p.id, 'system');
       await expect(svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/repo/openspec/changes/a', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id })).rejects.toThrow('checklist_contract');
       const state = await svc.snapshot();
-      expect(state.tasks.get(p.id)?.status).toBe('blocked');
+      expect(state.tasks.get(p.id)?.status).toBe('running');
+      expect(state.events.some((event) => event.taskId === p.id && event.kind === 'task/completion-rejected')).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -401,7 +402,7 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('delegation 非法（负数 / 额外键）→ 打回并 emit task/blocked', async () => {
+  it('delegation 非法（负数 / 额外键）→ 退回同一 running 卡，不 blocked', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
@@ -411,15 +412,15 @@ describe('KanbanService', () => {
       // 负数非负整数违规（DSL 表达不了，仅 L2 可拦）
       await expect(svc.completeTask(d.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: -1, subagents: 0 } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id }))
         .rejects.toThrow(/delegation invalid/);
-      const blocked = (await svc.snapshot()).events.find((e) => e.taskId === d.id && e.kind === 'task/blocked');
-      expect(blocked).toBeDefined();
-      expect(String(blocked!.payload.reason)).toContain('delegation invalid');
-      expect(String(blocked!.payload.reason)).toContain('delegation.packages');
-      // 额外键 → 同样打回（另起一张卡：上一张已被打回转 blocked，不能重复 complete）
-      const d2 = await svc.createTask({ chainId: chain.id, title: 'd-delegation-extra-key', assignee: 'd', mode: 'execute' }, 'v');
-      await svc.claimTask(d2.id, 'system');
-      await expect(svc.completeTask(d2.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: 1, subagents: 0, foo: 1 } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id }))
+      const afterFirst = await svc.snapshot();
+      expect(afterFirst.tasks.get(d.id)?.status).toBe('running');
+      expect(afterFirst.events.filter((e) => e.taskId === d.id && e.kind === 'task/blocked')).toHaveLength(0);
+      const rejection = afterFirst.events.find((e) => e.taskId === d.id && e.kind === 'task/completion-rejected');
+      expect(rejection?.payload['code']).toBe('delegation-invalid');
+      expect(String(rejection?.payload['reason'])).toContain('delegation.packages');
+      await expect(svc.completeTask(d.id, { summary: 'impl', metadata: { ...evidence, delegation: { packages: 1, subagents: 0, foo: 1 } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id }))
         .rejects.toThrow(/delegation invalid.*not a declared property/);
+      expect((await svc.snapshot()).tasks.get(d.id)?.status).toBe('running');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -494,7 +495,7 @@ describe('KanbanService', () => {
       await svc.claimTask(task.id, 'system');
       await svc.completeTask(task.id, { summary: 'done', metadata: { kb_url: 'http://x', page_path: '/kb/x' }, completedAt: Date.now() }, 'w', { boundTaskId: task.id });
 
-      await expect(svc.unblockTask(task.id, 'test confirms readiness', 'human')).rejects.toThrow(/illegal transition/);
+      await expect(svc.unblockTask(task.id, 'test confirms readiness', 'human')).rejects.toThrow(/only a blocked task/);
 
       const events = new FileEventStore(dir).readAllSync();
       expect(events.at(-1)?.kind).toBe('task/completed');
@@ -752,37 +753,205 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('delivery contract gate: non-human W(kb) complete without kb_url+page_path → kanban_block (not done)', async () => {
+  it('delivery contract gate: non-human W(kb) complete without kb_url+page_path stays running for correction', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
-      // 缺 page_path → 交付契约闸在「当前角色」W2 卡上标 task/blocked，而非留 running 等下游执行时才报错
+      // 缺 page_path 是可修正输入：当前卡保持 running，拒绝事件保留具体字段供同一角色重提。
       await expect(svc.completeTask(w2.id, { summary: 'sync', metadata: { kb_url: 'http://x' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id }))
         .rejects.toThrow(/delivery required/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(w2.id)!.status).toBe('blocked');
-      const blockEv = state.events.find((e) => e.taskId === w2.id && e.kind === 'task/blocked');
-      expect(String(blockEv!.payload['reason'])).toContain('page_path');
+      expect(state.tasks.get(w2.id)!.status).toBe('running');
+      expect(state.events.some((e) => e.taskId === w2.id && e.kind === 'task/blocked')).toBe(false);
+      expect(state.events.at(-1)).toMatchObject({ kind: 'task/completion-rejected', payload: { fields: ['page_path'] } });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('delivery contract gate: human force-complete W(kb) without page_path → blocked (no done-but-missing)', async () => {
+  it('correctable delivery rejection keeps the same task running and accepts a corrected completion', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'correctable delivery', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'publish plan', assignee: 'w', mode: 'kb' }, 'v');
+      await svc.claimTask(task.id, 'system');
+
+      await expect(svc.completeTask(task.id, {
+        summary: 'plan published', metadata: { kb_url: 'https://kb.example/page' }, completedAt: Date.now(),
+      }, 'w', { boundTaskId: task.id })).rejects.toThrow(/delivery required:.*page_path/);
+
+      let state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect(state.events.at(-1)).toMatchObject({
+        kind: 'task/completion-rejected',
+        payload: { code: 'delivery-required', fields: ['page_path'] },
+      });
+
+      const done = await svc.completeTask(task.id, {
+        summary: 'plan published',
+        metadata: { kb_url: 'https://kb.example/page', page_path: 'projects/repo/chain/task.md' },
+        completedAt: Date.now(),
+      }, 'w', { boundTaskId: task.id });
+      state = await svc.snapshot();
+      expect(done.status).toBe('done');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('repeated correctable rejections never auto-block or auto-rebuild the task', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'unlimited correction', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'publish plan', assignee: 'w', mode: 'kb' }, 'v');
+      await svc.claimTask(task.id, 'system');
+
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await expect(svc.completeTask(task.id, {
+          summary: 'plan published', metadata: { kb_url: 'https://kb.example/page' }, completedAt: Date.now(),
+        }, 'w', { boundTaskId: task.id })).rejects.toThrow(/delivery required:.*page_path/);
+      }
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect([...state.tasks.values()].filter(value => value.replacementOfTaskId === task.id)).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected')).toHaveLength(5);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('blocked diagnostics classify the human-facing reason and keep every block event', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'blocked diagnosis', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'model-unavailable: provider credential needs attention', 'system');
+
+      const state = await svc.snapshot();
+      const block = state.events.find(event => event.taskId === task.id && event.kind === 'task/blocked')!;
+      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      expect(block.payload).toMatchObject({
+        reason: 'model-unavailable: provider credential needs attention',
+        category: 'environment', owner: 'human-env',
+        diagnosis: { failedChecks: ['model-unavailable: provider credential needs attention'], attempts: 0 },
+      });
+      expect(block.payload['diagnosis']).toMatchObject({ firstSeenSeq: block.seq });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('manual blocked cycles stay human-controlled past three blocks and record the selected disposition', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'manual blocked cycles', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+
+      for (let cycle = 1; cycle <= 4; cycle += 1) {
+        await svc.blockTask(task.id, `human review ${cycle}`, 'human');
+        const ready = await svc.unblockTask(task.id, { disposition: 'continue', reason: `continue after review ${cycle}` }, 'human');
+        expect(ready.status).toBe('ready');
+        await svc.claimTask(task.id, 'system');
+      }
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(4);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/unblocked')).toHaveLength(4);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/unblocked')[3]?.payload)
+        .toMatchObject({ disposition: 'continue', reason: 'continue after review 4' });
+      expect([...state.tasks.values()].filter(value => value.replacementOfTaskId === task.id)).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('human abandon-and-rebuild atomically archives the blocked task and creates one linked replacement', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'replacement', ownerSessionId: 's' }, 'human');
+      const parent = await svc.createTask({ chainId: chain.id, title: 'parent', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(parent.id, 'system');
+      await svc.completeTask(parent.id, { summary: 'parent done', metadata: { artifacts_path: '/repo/change', pt_decision: { needed: false, reason: 'No implementation review required for the fixture.' } }, completedAt: Date.now() }, 'p', { boundTaskId: parent.id });
+      const task = await svc.createTask({ chainId: chain.id, title: 'implement', body: 'approved task body', assignee: 'd', mode: 'execute', parents: [parent.id] }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'environment unavailable', 'system');
+
+      await expect(svc.replaceBlockedTask(task.id, 'restart with recovered workspace', 'd')).rejects.toThrow(/permission denied/);
+      const [replacement, concurrent] = await Promise.all([
+        svc.replaceBlockedTask(task.id, 'restart with recovered workspace', 'human'),
+        svc.replaceBlockedTask(task.id, 'double click', 'human'),
+      ]);
+      const duplicate = await svc.replaceBlockedTask(task.id, 'duplicate click', 'human');
+      const state = await svc.snapshot();
+      expect(concurrent.id).toBe(replacement.id);
+      expect(duplicate.id).toBe(replacement.id);
+      expect(state.tasks.get(task.id)).toMatchObject({ status: 'archived', replacedByTaskId: replacement.id });
+      expect(replacement).toMatchObject({
+        status: 'todo', title: 'implement', assignee: 'd', mode: 'execute', parents: [parent.id],
+        body: expect.stringContaining('approved task body'), replacementOfTaskId: task.id,
+      });
+      expect(replacement.body).toContain('restart with recovered workspace');
+      expect(state.events.filter(event => event.kind === 'task/created' && event.payload['replacementOfTaskId'] === task.id)).toHaveLength(1);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/unblocked')).toHaveLength(0);
+      expect(state.events.find(event => event.taskId === task.id && event.kind === 'task/archived')?.payload)
+        .toMatchObject({ disposition: 'abandon', replacedByTaskId: replacement.id });
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects abandon-and-rebuild unless the source is currently blocked', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'replacement state', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked once', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'environment unavailable', 'system');
+      await svc.unblockTask(task.id, { disposition: 'external-fixed', reason: 'fixed' }, 'human');
+      await expect(svc.replaceBlockedTask(task.id, 'must not archive a ready task', 'human'))
+        .rejects.toThrow(/only a blocked task/);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not allow the generic archive action to bypass blocked disposition', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'archive guard', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'blocked', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'needs decision', 'system');
+      await expect(svc.archiveTask(task.id, 'human')).rejects.toThrow(/disposition/);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a corrected D tdd declaration error is returned to the same running card', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'd rejection', ownerSessionId: 's' }, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await expect(svc.completeTask(task.id, {
+        summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123' }, completedAt: Date.now(),
+      }, 'd', { boundTaskId: task.id })).rejects.toThrow(/tdd declaration/);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('running');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('delivery contract gate: human force-complete W(kb) without page_path → rejected (no done-but-missing)', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
-      // human 强制收尾缺 page_path → 交付契约闸对 human 同样生效，直接 blocked（而非 done-but-missing 拖到下游）
+      // human 强制收尾缺 page_path → 同样拒收且不产生 done-but-missing；可补齐后重提。
       await expect(svc.completeTask(w2.id, { summary: 'sync', metadata: { kb_url: 'http://x' }, completedAt: Date.now() }, 'human', { boundTaskId: w2.id }))
         .rejects.toThrow(/delivery required/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(w2.id)!.status).toBe('blocked');
+      expect(state.tasks.get(w2.id)!.status).toBe('running');
+      expect(state.events.some((e) => e.taskId === w2.id && e.kind === 'task/completed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('Q4: 注入 kbUrlBase 后 kb_url host 前缀错 → 交付闸 blocked（防 LLM 手写 127.0.0.1:3080）', async () => {
+  it('Q4: 注入 kbUrlBase 后 kb_url host 前缀错 → 交付闸拒收（防 LLM 手写 127.0.0.1:3080）', async () => {
     const base = 'http://kb.example.local:3000';
     const { svc, dir } = await fresh(base);
     try {
@@ -793,15 +962,14 @@ describe('KanbanService', () => {
       await svc.completeTask(w2.id, { summary: 'sync', metadata: { kb_url: base + '/#/page/projects/ws/ch_1/t_1.md', page_path: 'projects/ws/ch_1/t_1.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
       let state = await svc.snapshot();
       expect(state.tasks.get(w2.id)!.status).toBe('done');
-      // 错误 host（127.0.0.1:3080）→ blocked，blocked reason 带可读说明
+      // 错误 host（127.0.0.1:3080）→ 拒收，原因带可读说明
       const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w3.id, 'system');
       await expect(svc.completeTask(w3.id, { summary: 'sync', metadata: { kb_url: 'http://127.0.0.1:3080/#/page/projects/ws/ch_1/t_2.md', page_path: 'projects/ws/ch_1/t_2.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id }))
         .rejects.toThrow(/delivery required/);
       state = await svc.snapshot();
-      expect(state.tasks.get(w3.id)!.status).toBe('blocked');
-      const blockEv = state.events.find((e) => e.taskId === w3.id && e.kind === 'task/blocked');
-      expect(String(blockEv!.payload['reason'])).toContain(base);
+      expect(state.tasks.get(w3.id)!.status).toBe('running');
+      expect(state.events.some((e) => e.taskId === w3.id && e.kind === 'task/completed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -820,17 +988,18 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('P(openspec) complete 缺 pt_decision → 直接 blocked（hard gate）', async () => {
+  it('P(openspec) complete 缺 pt_decision → 拒收并保留 running（hard gate）', async () => {
     const { svc, dir } = await fresh();
     try {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      // 缺 pt_decision → 交付契约闸在「当前角色」P 卡上标 task/blocked，而非留 running
+      // 缺 pt_decision → 拒收并保留 P 卡身份，补齐后可重提。
       await expect(svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/p.md' }, completedAt: 0 }, 'p', { boundTaskId: p.id }))
         .rejects.toThrow(/pt_decision/i);
       const state = await svc.snapshot();
-      expect(state.tasks.get(p.id)!.status).toBe('blocked');
+      expect(state.tasks.get(p.id)!.status).toBe('running');
+      expect(state.events.some((e) => e.taskId === p.id && e.kind === 'task/completed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -771,6 +771,18 @@ describe('KanbanBoard', () => {
     expect(await screen.findByText(/已确认，合入开始/)).toBeTruthy();
     expect(postAction).toHaveBeenCalledWith({ type: 'confirm-merge', chainId: 'ch_running', reason: 'checked diff' });
   });
+  it('propagates a rejected unblock so the drawer cannot show false success', async () => {
+    history.replaceState({ kanbanTaskId: 't_blocked' }, '');
+    const fixture = workflowFixture();
+    const postAction = vi.fn(async () => { throw new Error('server rejected'); });
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: 'fix it' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    expect(screen.queryByText(/已解除阻塞/)).toBeNull();
+  });
   it('keeps committed waiver cancellation warning visible with failed session IDs', async () => {
     history.replaceState({ kanbanTaskId: 't_p' }, '');
     const fixture = workflowFixture();

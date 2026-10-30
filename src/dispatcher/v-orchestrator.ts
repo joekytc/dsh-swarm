@@ -8,7 +8,7 @@ import type { RoleContractView } from '../domain/role-contract.js';
 import { renderRoleContract } from './contract-context.js';
 import { handleReviewCompletion } from './review-convergence.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import { resolveTaskParents } from '../domain/task-parents.js';
+import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
 import { w3ParentsWithFinalD } from '../domain/w3-parent-selection.js';
 import { missingParentDelivery } from '../domain/delivery-contract.js';
 import { buildRepoSlug } from '../domain/memory.js';
@@ -626,7 +626,9 @@ export class VOrchestrator {
       const expect = R20_PHASE_EXPECT[orch.phase];
       if (expect === null) return; // summary：不再建卡
 
-      const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
+      // Abandoned cards remain archived for audit, but they are not completed
+      // work for this phase. Only their replacement can advance the chain.
+      const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId && !isReplacedTask(t));
       const terminal: ReadonlyArray<string> = ['done', 'archived'];
 
       // 评审阶段（pt/dt）：已完成评审卡按 verdict 分流——

@@ -45,6 +45,27 @@ describe('workflow model', () => {
       .toBe('[stall-watchdog] phase=pt 持续无进展，重唤醒 3 次未建卡');
   });
 
+  it('blocked cards expose persisted diagnosis, counts and missing diagnosis as unknown', () => {
+    const state = workflowFixture();
+    const blocked = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_blocked')!.tasks[0];
+    expect(blocked.blockInfo).toMatchObject({ category: 'unknown', owner: 'unknown', blockCount: 1, unblockCount: 0 });
+
+    state.events = [...state.events,
+      { seq: 10, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/unblocked', payload: { reason: 'retry', disposition: 'continue' }, author: 'human', at: 900 },
+      { seq: 11, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/blocked', payload: {
+        reason: 'test failed', category: 'correctable-exhausted', owner: 'agent', blockCount: 2,
+        diagnosis: { failedChecks: ['tests/a.test.ts > fails'], attempts: 1, firstSeenSeq: 8 },
+      }, author: 'd', at: 1000 },
+    ];
+    const after = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_blocked')!.tasks[0];
+    expect(after.blockInfo).toMatchObject({
+      category: 'correctable-exhausted', owner: 'agent', blockCount: 2, unblockCount: 1,
+      lastDisposition: 'continue', lastResult: 'reblocked', failedChecks: ['tests/a.test.ts > fails'],
+    });
+  });
+
   it('keeps archived chains out of the active view and reveals them via 已完成 statusFilter', () => {
     const state = workflowFixture();
     const active = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });

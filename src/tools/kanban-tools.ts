@@ -322,12 +322,21 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
     }),
     defineTool({
       name: 'kanban_unblock',
-      description: 'Unblock a task (human only; audited reason required).',
-      parameters: { taskId: { type: 'string', required: true }, reason: { type: 'string', required: true } },
+      description: 'Release a blocked task (human only; disposition and audited reason required).',
+      parameters: {
+        taskId: { type: 'string', required: true },
+        disposition: { type: 'string', required: true, description: 'continue | external-fixed | redirect (abandon creates a replacement card through the board action)' },
+        reason: { type: 'string', required: true },
+      },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; reason: string }, exec?: ToolExecContext) {
+      async execute(args: { taskId: string; disposition: string; reason: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
-        const task = await service.unblockTask(args.taskId, args.reason, caller.actor);
+        if (!['continue', 'external-fixed', 'redirect'].includes(args.disposition)) {
+          throw new Error('unsupported disposition; use continue, external-fixed, or redirect');
+        }
+        const task = await service.unblockTask(args.taskId, {
+          disposition: args.disposition as 'continue' | 'external-fixed' | 'redirect', reason: args.reason,
+        }, caller.actor);
         return task as unknown as JsonValue;
       },
     }),

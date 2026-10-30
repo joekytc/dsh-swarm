@@ -78,7 +78,7 @@ export type EventKind =
   | ContractEvent['type']
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended'
   | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented'
-  | 'task/completed' | 'task/blocked' | 'task/unblocked' | 'task/archived'
+  | 'task/completed' | 'task/completion-rejected' | 'task/blocked' | 'task/unblocked' | 'task/archived'
   | 'task/gate-passed' | 'task/gate-failed' // 实测闸：completeTask 实测执行结果（gateHook 装配层注入，human 无豁免）
   | 'task/gate-skipped' // 实测闸"本该跑却没跑"警报（PR1 互证：④声明跳过-纯文档放行留痕）
   | 'task/checklist-validated' // OpenSpec tasks.md 校验来源（local 本地解析 / cli 严格校验）
@@ -183,6 +183,10 @@ export interface Task {
   reviewStatus: ReviewStatus;
   /** 建卡时从 Chain 复制的能力快照；角色与闸只读。 */
   capabilities?: CapabilitySnapshot | null;
+  /** 人工放弃 blocked 卡后重建的新卡所替代的来源卡。 */
+  replacementOfTaskId?: string | null;
+  /** 此卡被人工放弃并重建后，新卡 id。 */
+  replacedByTaskId?: string | null;
 }
 
 export interface Handoff {

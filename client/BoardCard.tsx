@@ -1,4 +1,4 @@
-import type { TaskCardView } from './workflow-model.js';
+import { blockCategoryLabel, blockOwnerLabel, type TaskCardView } from './workflow-model.js';
 import { openSession, useSessionIds } from './session-bridge.js';
 
 /** T26：双行 Profile 任务卡。Profile 只用于头像/节点强调，不整卡染色。
@@ -66,6 +66,12 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
             <circle cx="8" cy="11.6" r="0.9" fill="currentColor" />
           </svg>
           <span>{view.dependencyLabel}</span>
+        </span>
+      )}
+      {view.blockInfo && (
+        <span className="dsh-kb-task__blockinfo" aria-label="阻塞诊断">
+          <span>{blockCategoryLabel(view.blockInfo.category)} · {blockOwnerLabel(view.blockInfo.owner)}</span>
+          <span>blocked {view.blockInfo.blockCount} 次 · 已解除 {view.blockInfo.unblockCount} 次</span>
         </span>
       )}
       {evidence && task.assignee === 'd' && task.mode === 'execute' && (

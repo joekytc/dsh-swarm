@@ -53,19 +53,41 @@ describe('TaskDrawer', () => {
     expect(screen.getByRole('button', { name: '归档' })).toBeTruthy();
   });
 
-  it('解除阻塞需要理由，成功后提交理由并显示反馈', async () => {
+  it('does not expose the generic archive action on a blocked card', () => {
+    renderDetail({ task: { ...task, status: 'blocked' } });
+    expect(screen.getByRole('button', { name: '解除阻塞' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
+  });
+
+  it('解除阻塞先选处置再填说明，成功后提交处置与说明并显示反馈', async () => {
     const onAction = vi.fn().mockResolvedValue(undefined);
     renderDetail({ task: { ...task, status: 'blocked' }, onAction });
     fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
     expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
+    expect((screen.getByLabelText('补充说明') as HTMLInputElement).disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
-    expect(screen.getByText('请填写解除阻塞理由（必填，用于审计留痕）')).toBeTruthy();
+    expect(screen.getByText('请先选择处置方式')).toBeTruthy();
     expect(onAction).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('解除理由'), { target: { value: '依赖服务已经恢复' } });
+    fireEvent.click(screen.getByRole('radio', { name: /我改好了外部条件/ }));
     fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
-    expect(onAction).toHaveBeenCalledWith({ type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复' });
+    expect(screen.getByText('请填写补充说明（必填，用于审计留痕）')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '依赖服务已经恢复' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(onAction).toHaveBeenCalledWith({ type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复', disposition: 'external-fixed' });
     expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
+
+  it('解除失败时显示错误且绝不显示成功，也不会关闭处置弹层', async () => {
+    const onAction = vi.fn().mockRejectedValue(new Error('server rejected'));
+    renderDetail({ task: { ...task, status: 'blocked' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: 'fix the failing check' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    expect(screen.queryByText(/已解除阻塞/)).toBeNull();
+    expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
   });
 
   it('评审卡 fail 后豁免弹窗：空理由点击有校验反馈 + 提交 waive-review + 成功提示（2026-09-15）', async () => {

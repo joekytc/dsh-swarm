@@ -6,7 +6,8 @@ import type { CapabilitySnapshot } from './capability.js';
 import { type TddPlanV1 } from './tdd-plan.js';
 import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
 import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
-import { type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
+import { type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
+import { type PlanningPrefetchFacts } from './planning-facts.js';
 import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import type { ArtifactRef, RevisionCandidateRecord } from './execution-contract.js';
 import { type RoleDeliveryContext } from './role-contract.js';
@@ -111,6 +112,14 @@ export declare class KanbanService {
     private greenFailureLimit?;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined, planningStore?: EventStore<PlanningJournalEvent>, reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null, getV2AdmissionMode?: () => V2AdmissionMode);
     private planningQueue;
+    /** Session identity must be derived from the authenticated execution context by the caller. */
+    beginPlanningFacts(sessionId: string, repoDir: string): Promise<PlanningFactsScope>;
+    /** Only a trusted prefetch producer may register its own result. */
+    recordPlanningFacts(scope: PlanningFactsScope, ref: ArtifactRef, sessionId: string): Promise<void>;
+    readPlanningFacts(sessionId: string, repoDir: string): Promise<{
+        scope: PlanningFactsScope;
+        results: PlanningPrefetchFacts[];
+    } | null>;
     private planningRecords;
     readPendingRunnerScan(scope: PlanningScope, sessionId: string): Promise<PendingRunnerScan | null>;
     readV2AcceptanceRequest(requestId: string): Promise<V2AcceptanceJournalRecord | null>;
@@ -125,6 +134,16 @@ export declare class KanbanService {
     intendPendingRunnerScanWrite(scope: PlanningScope, ref: ArtifactRef, intent: PlanningWriteIntent, sessionId: string): Promise<PendingRunnerScan>;
     consumePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approvalRef: string, savedRef: string, sessionId: string, checklistArtifact: ArtifactRef): Promise<PendingRunnerScan>;
     private emit;
+    /** A correctable completion rejection is feedback on the same round. It must not
+     *  terminalize the task: the role keeps ownership and can resubmit immediately. */
+    private rejectCompletion;
+    /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
+    private blockDiagnosis;
+    /** All system-issued blockers share one persisted diagnosis shape. */
+    private blockedEvent;
+    /** Abandonment keeps the old card as a historical record and returns a
+     *  structured recovery entry for the replacement's first prompt. */
+    private abandonedArchiveEvent;
     /** Execution guards require a synchronous read of persisted task state. */
     snapshotSync(): BoardState;
     private emitBatch;
@@ -365,7 +384,19 @@ export declare class KanbanService {
     blockTask(taskId: string, reason: string, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
-    unblockTask(taskId: string, reason: string, actor: Actor): Promise<Task>;
+    unblockTask(taskId: string, input: string | {
+        disposition: 'continue' | 'external-fixed' | 'redirect';
+        reason: string;
+    }, actor: Actor): Promise<Task>;
+    /** Human release of a blocked task. Disposition states what the human changed;
+     *  the reason remains the audit note. Block count has no automatic threshold. */
+    unblockTaskWithDisposition(taskId: string, input: {
+        disposition: 'continue' | 'external-fixed' | 'redirect';
+        reason: string;
+    }, actor: Actor): Promise<Task>;
+    /** Explicit human replacement of an abandoned blocked task. The source task is
+     *  archived and points at its one replacement; retries return the same link. */
+    replaceBlockedTask(taskId: string, reason: string, actor: Actor): Promise<Task>;
     heartbeat(taskId: string, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;

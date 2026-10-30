@@ -64,6 +64,12 @@ describe('resolveTaskParents（语义父交接推断）', () => {
     expect(resolveTaskParents([d], 'c_1', 'dt', 'review-impl')).toEqual([d.id]);
   });
 
+  it('an archived task replaced by a new card is not a downstream delivery parent', () => {
+    const oldD: Task = { ...task('d', 'execute', 'archived'), id: 't_old', replacedByTaskId: 't_new' };
+    const newD: Task = { ...task('d', 'execute', 'done'), id: 't_new' };
+    expect(resolveTaskParents([oldD, newD], 'c_1', 'dt', 'review-impl')).toEqual(['t_new']);
+  });
+
   it('忽略非终态（running/todo）与其它链任务', () => {
     const w1running = task('w', 'file', 'running', 'c_1');
     const otherChain = task('w', 'file', 'done', 'c_2');

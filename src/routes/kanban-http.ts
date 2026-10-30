@@ -240,6 +240,7 @@ export function registerKanbanHttp(
           const body = JSON.parse((await readBody(req)) || '{}') as {
             type?: string; taskId?: string; chainId?: string;
             title?: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string;
+            disposition?: string;
           };
           // confirm-audit 是链级 action（无 taskId），提前分流处理
           if (body.type === 'confirm-audit') {
@@ -330,7 +331,18 @@ export function registerKanbanHttp(
             case 'unblock': {
               const reason = String(body.reason ?? '').trim();
               if (!reason) { json(res, 400, { error: 'reason required' }); return; }
-              await provider.service.unblockTask(t, reason, 'human');
+              const disposition = String(body.disposition ?? '').trim();
+              if (!['continue', 'external-fixed', 'redirect', 'abandon'].includes(disposition)) {
+                json(res, 400, { error: 'disposition must be continue | external-fixed | redirect | abandon' });
+                return;
+              }
+              if (disposition === 'abandon') {
+                await provider.service.replaceBlockedTask(t, reason, 'human');
+                break;
+              }
+              await provider.service.unblockTask(t, {
+                disposition: disposition as 'continue' | 'external-fixed' | 'redirect', reason,
+              }, 'human');
               break;
             }
             case 'waive-review': {

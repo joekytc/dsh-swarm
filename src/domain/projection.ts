@@ -364,6 +364,8 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         reviewAttempt: p.reviewAttempt ?? 0,
         reviewStatus: p.reviewStatus ?? 'not-required',
         capabilities: p.capabilities ?? null,
+        replacementOfTaskId: p.replacementOfTaskId ?? null,
+        replacedByTaskId: p.replacedByTaskId ?? null,
       };
       next.tasks = new Map(state.tasks).set(p.id, normalized);
       break;
@@ -383,11 +385,18 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       // infra 失败不计入 attempts（瞬时基础设施错误不烧重试预算）；任务质量失败正常 +1
       if (ev.kind === 'task/failed' && !ev.payload['infra']) updated.attempts = t.attempts + 1;
       if (ev.kind === 'task/unblocked') updated.attempts = 0; // 人工解除阻塞 → 重试预算重置
+      if (ev.kind === 'task/archived' && typeof ev.payload['replacedByTaskId'] === 'string') {
+        updated.replacedByTaskId = ev.payload['replacedByTaskId'];
+      }
       if (ev.kind === 'task/completed') {
         const p = ev.payload as unknown as Handoff;
         next.handoffs = new Map(state.handoffs).set(ev.taskId, p);
       }
       next.tasks = new Map(state.tasks).set(ev.taskId, updated);
+      break;
+    }
+    case 'task/completion-rejected': {
+      if (!ev.taskId || !state.tasks.has(ev.taskId)) throw new Error('projection: completion rejection references unknown task');
       break;
     }
     // 评审事件（交付质量链）：非状态转换——按 payload.targetTaskId 更新被评审任务 reviewStatus

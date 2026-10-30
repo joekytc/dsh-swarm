@@ -95,6 +95,17 @@ export type ChecklistMatchResult = {
 } | {
     kind: 'conflict';
 };
+/**
+ * 同一需求身份下的类型化确认冲突。
+ *
+ * 作用域限定为**精确归一化的需求身份**：只有当 confirmed 与 rejected 两条
+ * 记录指向同一个归一化需求名时才构成冲突。不同需求的记录并列不构成冲突。
+ *
+ * 这与 `checklistMatchesRequest` 的 conflict 分支同源，但作用域不同：后者
+ * 相对于「本次请求的需求名」，本函数相对于清单自身声明的需求名。两者都
+ * 必须 fail-closed —— 同一需求被同时确认和拒绝时，任何入口都不得建链。
+ */
+export declare function conflictingRequirementNames(checklist: PlanningChecklist): string[];
 /** NFKC + surrounding whitespace removal + internal whitespace collapse; identity comparison only. */
 export declare function normalizeChecklistIdentityName(value: string): string;
 /** A leading /openspec confirmation suffix is command syntax, not part of requirement identity. */

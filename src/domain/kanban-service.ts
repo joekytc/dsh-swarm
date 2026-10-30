@@ -497,6 +497,88 @@ export class KanbanService {
     return emitted!;
   }
 
+  /** A correctable completion rejection is feedback on the same round. It must not
+   *  terminalize the task: the role keeps ownership and can resubmit immediately. */
+  private async rejectCompletion(task: Task, code: string, fields: readonly string[], reason: string): Promise<never> {
+    const priorRejections = this.state.events.filter(event =>
+      event.taskId === task.id && event.kind === 'task/completion-rejected').length;
+    await this.emit({
+      chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
+      payload: {
+        code, fields: [...fields], reason, attempt: priorRejections + 1,
+        nextAction: 'Correct the listed fields and call kanban_complete again on this same task.',
+      },
+      author: 'system', at: Date.now(),
+    });
+    throw new Error(reason);
+  }
+
+  /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
+  private blockDiagnosis(taskId: string, reason: string): Record<string, unknown> {
+    const previousBlocks = this.state.events.filter(event => event.taskId === taskId && event.kind === 'task/blocked');
+    const previousRejections = this.state.events.filter(event => event.taskId === taskId && event.kind === 'task/completion-rejected');
+    const classify = (): { category: string; owner: string } => {
+      if (/^tdd-plan-review-required:/.test(reason)) {
+        return { category: 'plan-revision-required', owner: 'human-decision' };
+      }
+      if (/^contract-v2 method-revision-required:/.test(reason)) {
+        return { category: 'plan-revision-required', owner: 'human-decision' };
+      }
+      if (/^(retry-exhausted|gave_up|infra-retry-exhausted):/.test(reason) || /gate bounced/.test(reason)) {
+        return { category: 'guard-exhausted', owner: 'human-decision' };
+      }
+      if (/^(model-unavailable|workspace-unknown|target-repo-|review-tool-unavailable|runner-interrupted):/.test(reason)
+        || /^kb-(unreachable|insufficient)/.test(reason)) {
+        return { category: 'environment', owner: 'human-env' };
+      }
+      if (/^(delivery required|D delivery invalid|delegation invalid|PT pass advice not transferred|checklist|checklist_contract|review evidence required|publication receipt invalid|contract-v2 (correctable|needs-evidence))/.test(reason)) {
+        return { category: 'correctable-exhausted', owner: 'agent' };
+      }
+      return { category: 'unknown', owner: 'unknown' };
+    };
+    const { category, owner } = classify();
+    return {
+      category, owner,
+      diagnosis: {
+        failedChecks: [reason],
+        firstSeenSeq: previousBlocks[0]?.seq ?? (this.state.events.at(-1)?.seq ?? 0) + 1,
+        attempts: previousRejections.length,
+      },
+      blockCount: previousBlocks.length + 1,
+      rejectionCount: previousRejections.length,
+    };
+  }
+
+  /** All system-issued blockers share one persisted diagnosis shape. */
+  private blockedEvent(
+    task: Task,
+    reason: string,
+    author: Actor = 'system',
+  ): Omit<KanbanEvent, 'seq'> {
+    return {
+      chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+      payload: { reason, ...this.blockDiagnosis(task.id, reason) }, author, at: Date.now(),
+    };
+  }
+
+  /** Abandonment keeps the old card as a historical record and returns a
+   *  structured recovery entry for the replacement's first prompt. */
+  private abandonedArchiveEvent(
+    task: Task,
+    replacementId: string,
+    reason: string,
+    block: KanbanEvent,
+    actor: Actor,
+  ): Omit<KanbanEvent, 'seq'> {
+    return {
+      chainId: task.chainId, taskId: task.id, kind: 'task/archived', author: actor, at: Date.now(),
+      payload: {
+        replacedByTaskId: replacementId, reason, disposition: 'abandon',
+        blockedSeq: block.seq, blockReason: String(block.payload['reason'] ?? ''),
+      },
+    };
+  }
+
   /** Execution guards require a synchronous read of persisted task state. */
   snapshotSync(): BoardState {
     return project(this.store.readAllSync());
@@ -663,27 +745,32 @@ export class KanbanService {
    * contract fails closed: the delivery cannot be judged against an unknown
    * plan, and the model text must never stand in for that fact.
    */
-  private v2DDeliveryErrors(task: Task, handoff: Handoff): string[] {
+  private v2DDeliveryErrors(task: Task, handoff: Handoff): {
+    errors: string[]; category: 'correctable' | 'blocked';
+  } {
     const context = resolveDeliveryContractContext(this.state, task);
-    if (!context) return ['[contract-v2] active contract is unavailable; the D delivery cannot be validated'];
+    if (!context) return {
+      errors: ['[contract-v2] active contract is unavailable; the D delivery cannot be validated'],
+      category: 'blocked',
+    };
     const metadata = handoff.metadata ?? {};
     // package_assessment is advisory input: malformed values become DT unknown,
     // so exclude only that field from the receiver's hard descriptor validation.
     const descriptorPayload = { ...metadata };
     delete descriptorPayload['package_assessment'];
     const errors = validateV2RoleDelivery('d', descriptorPayload, context);
-    if (errors.length > 0) return errors;
+    if (errors.length > 0) return { errors, category: 'correctable' };
 
     const contracts = this.state.contracts;
     const active = contracts?.active.get(task.chainId);
     if (!contracts || !active?.planRef) {
-      return ['[contract-v2] active plan is unavailable for D RED evidence validation'];
+      return { errors: ['[contract-v2] active plan is unavailable for D RED evidence validation'], category: 'blocked' };
     }
     const tdd = metadata['tdd'];
     const entries = tdd && typeof tdd === 'object' && !Array.isArray(tdd)
       ? (tdd as Record<string, unknown>)['items']
       : undefined;
-    if (!Array.isArray(entries)) return ['[contract-v2] tdd.items must be an array'];
+    if (!Array.isArray(entries)) return { errors: ['[contract-v2] tdd.items must be an array'], category: 'correctable' };
     const entryByItem = new Map<string, Record<string, unknown>>();
     for (const entry of entries) {
       if (entry && typeof entry === 'object' && !Array.isArray(entry)
@@ -711,7 +798,7 @@ export class KanbanService {
         errors.push(`tdd.items.${item.id}.redRunRef must reference a persisted expected-red run bound to this D task, item, and active plan`);
       }
     }
-    return errors;
+    return { errors, category: errors.length > 0 ? 'blocked' : 'correctable' };
   }
 
   private v2DelegationErrors(task: Task, delegationRaw: unknown): string[] {
@@ -859,14 +946,10 @@ export class KanbanService {
         storedContractEvent({ type: 'contract/failure-ledger-recorded', chainId: run!.chainId, entry }, run!.taskId),
       ];
       if (decision === 'human-decision-required') {
-        events.push({
-          chainId: run!.chainId,
-          taskId: run!.taskId,
-          kind: 'task/blocked',
-          payload: { reason: `contract true-green failure budget exhausted: ${count}/${limit} for ${obligationId}` },
-          author: 'system',
-          at: Date.now(),
-        });
+        const task = this.state.tasks.get(run!.taskId);
+        if (!task) throw new Error('contract failure admission task is unavailable');
+        events.push(this.blockedEvent(task,
+          `contract true-green failure budget exhausted: ${count}/${limit} for ${obligationId}`));
       }
       return events;
     });
@@ -1355,10 +1438,7 @@ export class KanbanService {
           errorRef: null,
         },
       }, t.id),
-      {
-        chainId: t.chainId, taskId: t.id, kind: 'task/blocked' as const,
-        payload: { reason: input.reason }, author: actor, at: Date.now(),
-      },
+      this.blockedEvent(t, input.reason, actor),
     ]);
     return input.candidate;
   }
@@ -2039,10 +2119,13 @@ export class KanbanService {
     {
       const metadata = handoff.metadata ?? {};
       if (executionContractMode === 'v2' && t.assignee === 'd' && t.mode === 'execute' && actor !== 'human') {
-        const errs = this.v2DDeliveryErrors(t, handoff);
-        if (errs.length > 0) {
-          const reason = 'D delivery invalid: ' + errs.join('; ');
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+        const delivery = this.v2DDeliveryErrors(t, handoff);
+        if (delivery.errors.length > 0) {
+          const reason = 'D delivery invalid: ' + delivery.errors.join('; ');
+          if (delivery.category === 'correctable') {
+            await this.rejectCompletion(t, 'd-delivery-invalid', delivery.errors, reason);
+          }
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
       } else if (metadata['delegation'] !== undefined) {
@@ -2051,8 +2134,7 @@ export class KanbanService {
           : validateDelegation(metadata['delegation']);
         if (errs.length > 0) {
           const reason = 'delegation invalid: ' + errs.join('; ');
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
-          throw new Error(reason);
+          await this.rejectCompletion(t, 'delegation-invalid', errs, reason);
         }
       }
     }
@@ -2066,7 +2148,7 @@ export class KanbanService {
       const adviceErrors = adviceTransferErrors({ expectedLines: adviceLines, body: t.body ?? '' });
       if (adviceErrors.length > 0) {
         const reason = 'PT pass advice not transferred: ' + adviceErrors.join('; ');
-        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+        await this.emit(this.blockedEvent(t, reason));
         throw new Error(reason);
       }
     }
@@ -2079,7 +2161,7 @@ export class KanbanService {
         const resolved = resolveChainChecklistContract(this.state, t.chainId);
         if (resolved.kind === 'invalid') {
           const reason = 'checklist contract invalid: ' + resolved.errors.join('; ');
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
       }
@@ -2143,14 +2225,7 @@ export class KanbanService {
               chainId: t.chainId,
               review: prepared.value.record,
             }, t.id),
-            {
-              chainId: t.chainId,
-              taskId: t.id,
-              kind: 'task/blocked',
-              payload: { reason },
-              author: 'system',
-              at: Date.now(),
-            },
+            this.blockedEvent(t, reason),
           ]);
           throw new Error(reason);
         }
@@ -2183,8 +2258,7 @@ export class KanbanService {
     {
       const missing = missingDeliveryKeys(t.assignee, t.mode, handoff, this.getKbUrlBase?.() ?? undefined);
       if (missing.length > 0) {
-        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: 'delivery required: ' + missing.join(', ') }, author: 'system', at: Date.now() });
-        throw new Error('delivery required: ' + missing.join(', '));
+        await this.rejectCompletion(t, 'delivery-required', missing, 'delivery required: ' + missing.join(', '));
       }
     }
     if (executionContractMode === 'v2' && t.assignee === 'w' && t.mode === 'kb') {
@@ -2193,7 +2267,7 @@ export class KanbanService {
       const errors = validatePublicationDeliveryAgainstDescriptor(phase, handoff.metadata ?? {}, publication, taskId);
       if (errors.length > 0) {
         const reason = 'publication receipt invalid: ' + errors.join('; ');
-        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+        await this.emit(this.blockedEvent(t, reason));
         throw new Error(reason);
       }
     }
@@ -2202,8 +2276,8 @@ export class KanbanService {
       if (!chain) throw new Error('unknown chain: ' + t.chainId);
       const missing = missingChecklistContractKeys(chain, handoff);
       if (chain.checklistContractVersion === 1 && missing.length > 0) {
-        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: 'checklist_contract required: ' + missing.join(', ') }, author: 'system', at: Date.now() });
-        throw new Error('checklist_contract required: ' + missing.join(', '));
+        const reason = 'checklist_contract required: ' + missing.join(', ');
+        await this.rejectCompletion(t, 'checklist-contract-required', missing, reason);
       }
       if (chain.checklistContractVersion !== 1 && !this.state.events.some((event) => event.chainId === t.chainId && event.kind === 'chain/checklist-legacy')) {
         await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: {}, author: 'system', at: Date.now() });
@@ -2230,14 +2304,14 @@ export class KanbanService {
           const reason = gateV2Hook
             ? 'contract-v2 D completion lacks the adopted plan or verified worktree delivery binding'
             : 'contract-v2 gate unavailable: verified v2 gate integration is not wired';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
       }
       if (t.assignee === 'd') {
         if (!gateV2Hook) {
           const reason = 'contract-v2 gate unavailable: verified v2 gate integration is not wired';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         const worktreeDir = String((handoff.metadata ?? {})['worktree_dir'] ?? '');
@@ -2256,21 +2330,26 @@ export class KanbanService {
         });
         if ('ok' in result.outcome) {
           const reason = `contract-v2 ${result.outcome.kind}: ${result.outcome.code} — ${result.outcome.nextAction}`;
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          if (result.outcome.kind === 'correctable') {
+            await this.rejectCompletion(t, `contract-v2-${result.outcome.kind}`, result.outcome.paths, reason);
+          }
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         if (result.outcome.kind === 'true-failure') {
           const trueFailure = result.outcome;
+          let alreadyBlocked = false;
           for (const failure of trueFailure.failures) {
             const assessment = [...(this.state.contracts?.assessments.values() ?? [])]
               .find(value => value.runId === trueFailure.runId);
             if (assessment && assessment.category === 'true-test-failure') {
-              await this.recordContractFailure(trueFailure.runId, assessment.id, failure.obligationId);
+              const admission = await this.recordContractFailure(trueFailure.runId, assessment.id, failure.obligationId);
+              if (admission.decision === 'human-decision-required') alreadyBlocked = true;
             }
           }
           const reason = 'contract-v2 true-failure: ' + result.outcome.failures.map(value =>
             `${value.obligationId} ${value.count}/${value.limit}`).join(', ');
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          if (!alreadyBlocked) await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         // 一对一绑定的前提是 runRefs 本身无重复：先去重会把「同一个 GREEN run 被列两次」
@@ -2279,13 +2358,13 @@ export class KanbanService {
         const runRefs = [...new Set(rawRunRefs)];
         if (runRefs.length !== rawRunRefs.length) {
           const reason = 'contract-v2 GREEN run set repeats a run reference';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         if (!result.run || runRefs.length === 0
           || !runRefs.includes(result.run.id)) {
           const reason = 'contract-v2 ready outcome lacks a persisted GREEN run set';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         const latest = this.state.contracts?.active.get(t.chainId);
@@ -2293,7 +2372,7 @@ export class KanbanService {
           || canonicalDigest(latest.planRef) !== canonicalDigest(active.planRef)
           || runRefs.some(runRef => !this.state.contracts?.runs.has(runRef))) {
           const reason = 'contract-v2 active references or GREEN evidence changed before completion';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         v2CompletionGuard = {
@@ -2307,7 +2386,7 @@ export class KanbanService {
         );
         if (!activePlan) {
           const reason = 'contract-v2 active plan record is unavailable';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         const automatedItemIds = new Set(
@@ -2323,7 +2402,7 @@ export class KanbanService {
             || canonicalDigest(run.planRef) !== canonicalDigest(active.planRef)
             || runsByItem.has(run.itemId)) {
             const reason = 'contract-v2 GREEN run set is not bound one-to-one to active automated items';
-            await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+            await this.emit(this.blockedEvent(t, reason));
             throw new Error(reason);
           }
           runsByItem.set(run.itemId, runRef);
@@ -2338,7 +2417,7 @@ export class KanbanService {
           || [...planItemIds].some(itemId => !tddItemIds.has(itemId))
           || [...tddItemIds].some(itemId => !planItemIds.has(itemId))) {
           const reason = 'contract-v2 GREEN runs or TDD items do not cover the active plan';
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
         }
         const priorTdd = (handoff.metadata ?? {})['tdd'];
@@ -2390,7 +2469,7 @@ export class KanbanService {
       if (verdict !== null) {
         if ('planReviewRequired' in verdict) {
           const reason = `tdd-plan-review-required: ${verdict.detail}`;
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+          await this.emit(this.blockedEvent(t, reason));
           throw new Error('TDD plan revision required; task blocked until the human confirms a revised plan: ' + verdict.detail);
         } else if ('skipped' in verdict) {
           // 警报放行：留痕后照常 completed（④ 诚实纯文档场景不被打扰，谎报由 DT/人工下游兜底）
@@ -2445,7 +2524,14 @@ export class KanbanService {
             await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: { warning: verdict.warning }, author: 'system', at: Date.now() });
           }
         } else if (!verdict.ok) {
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason: verdict.reason }, author: 'system', at: Date.now() });
+          // A reviewer naming a ref absent from the approved checklist is a
+          // correctable citation error: return it to the same running card.
+          if (/^checklist-review-refs-out-of-scope:/.test(verdict.reason)) {
+            await this.rejectCompletion(t, 'checklist-review-refs-out-of-scope',
+              verdict.reason.slice('checklist-review-refs-out-of-scope:'.length).split(',').map(value => value.trim()),
+              verdict.reason);
+          }
+          await this.emit(this.blockedEvent(t, verdict.reason));
           throw new Error(verdict.reason);
         } else if (verdict.validator) {
           await this.emit({ chainId: t.chainId, taskId, kind: 'task/checklist-validated', payload: { validator: verdict.validator }, author: 'system', at: Date.now() });
@@ -2574,7 +2660,7 @@ export class KanbanService {
             // The original completion error remains the authoritative fail-closed result.
           }
         }
-        await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: 'system', at: Date.now() });
+        await this.emit(this.blockedEvent(t, reason));
         throw error instanceof Error && error.message.includes('changed before completed')
           ? error : new Error(reason);
       }
@@ -2709,18 +2795,94 @@ export class KanbanService {
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('block', actor, t, opts)) throw new Error('permission denied');
     if (!reason.trim()) throw new Error('block reason required');
-    await this.emit({ chainId: t.chainId, taskId, kind: 'task/blocked', payload: { reason }, author: actor, at: Date.now() });
+    await this.emit(this.blockedEvent(t, reason, actor));
     return this.state.tasks.get(taskId)!;
   }
 
-  async unblockTask(taskId: string, reason: string, actor: Actor): Promise<Task> {
+  async unblockTask(
+    taskId: string,
+    input: string | { disposition: 'continue' | 'external-fixed' | 'redirect'; reason: string },
+    actor: Actor,
+  ): Promise<Task> {
+    // String callers are retained for direct service/test compatibility only.
+    // Production entries (HTTP and kanban_unblock) require an explicit disposition.
+    return this.unblockTaskWithDisposition(taskId,
+      typeof input === 'string' ? { disposition: 'continue', reason: input } : input, actor);
+  }
+
+  /** Human release of a blocked task. Disposition states what the human changed;
+   *  the reason remains the audit note. Block count has no automatic threshold. */
+  async unblockTaskWithDisposition(
+    taskId: string,
+    input: { disposition: 'continue' | 'external-fixed' | 'redirect'; reason: string },
+    actor: Actor,
+  ): Promise<Task> {
+    const request = input as unknown;
+    if (typeof request === 'string') input = { disposition: 'continue', reason: request };
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('unblock', actor, t)) throw new Error('permission denied');
-    const why = reason.trim();
+    if (t.status !== 'blocked') throw new Error(`task is ${t.status}; only a blocked task can be released`);
+    if (!['continue', 'external-fixed', 'redirect'].includes(input.disposition)) throw new Error('unsupported disposition');
+    const why = input.reason.trim();
     if (!why) throw new Error('reason required');
-    await this.emit({ chainId: t.chainId, taskId, kind: 'task/unblocked', payload: { reason: why }, author: actor, at: Date.now() });
+    const block = [...this.state.events].reverse().find(event => event.taskId === taskId && event.kind === 'task/blocked');
+    await this.emit({ chainId: t.chainId, taskId, kind: 'task/unblocked', payload: {
+      reason: why, disposition: input.disposition,
+      ...(block ? { blockedSeq: block.seq, blockReason: String(block.payload['reason'] ?? '') } : {}),
+    }, author: actor, at: Date.now() });
     return this.state.tasks.get(taskId)!;
+  }
+
+  /** Explicit human replacement of an abandoned blocked task. The source task is
+   *  archived and points at its one replacement; retries return the same link. */
+  async replaceBlockedTask(taskId: string, reason: string, actor: Actor): Promise<Task> {
+    if (actor !== 'human') throw new Error('permission denied');
+    const why = reason.trim();
+    if (!why) throw new Error('replacement reason required');
+    const source = this.state.tasks.get(taskId);
+    if (!source) throw new Error('unknown task: ' + taskId);
+    if (source.replacedByTaskId) {
+      const existing = this.state.tasks.get(source.replacedByTaskId);
+      if (existing) return existing;
+    }
+    const existingReplacement = [...this.state.tasks.values()].find(task => task.replacementOfTaskId === source.id);
+    if (existingReplacement) return existingReplacement;
+    if (source.status !== 'blocked') throw new Error(`task is ${source.status}; only a blocked task can be abandoned and rebuilt`);
+    const block = [...this.state.events].reverse().find(event => event.taskId === source.id && event.kind === 'task/blocked');
+    if (!block) throw new Error('replaceBlockedTask requires a currently blocked task');
+    const replacement: Task = {
+      id: nid('t'), chainId: source.chainId, title: source.title,
+      body: [source.body, '', '## 重建来源',
+        `原卡 ${source.id} 已由人工放弃并归档。重建原因：${why}`,
+        '继续承担同一父任务与合同；不得改动原卡的已批准范围。'].join('\n'),
+      assignee: source.assignee, status: 'todo', mode: source.mode, priority: source.priority,
+      parents: [...source.parents], children: [], createdBy: 'auto', attempts: 0, heartbeats: [],
+      sessionId: '', reworkOfTaskId: source.reworkOfTaskId ?? null,
+      reworkReviewTaskId: source.reworkReviewTaskId,
+      resumeSessionId: null, reviewAttempt: source.reviewAttempt, reviewStatus: source.reviewStatus,
+      capabilities: source.capabilities ?? null, replacementOfTaskId: source.id,
+    };
+    replacement.sessionId = 'kbn-' + replacement.id;
+    // The duplicate check and write run inside the serialized event queue. A
+    // double click therefore returns the first replacement instead of creating
+    // a second card.
+    const emitted = await this.emitBatch(state => {
+      const current = state.tasks.get(taskId);
+      if (!current) return null;
+      if (current.replacedByTaskId) return null;
+      if (current.status !== 'blocked') return null;
+      return [
+        this.abandonedArchiveEvent(current, replacement.id, why, block, actor),
+        { chainId: current.chainId, taskId: replacement.id, kind: 'task/created', payload: { ...replacement }, author: actor, at: Date.now() },
+      ];
+    });
+    if (!emitted) {
+      const concurrent = [...this.state.tasks.values()].find(task => task.replacementOfTaskId === taskId);
+      if (concurrent) return concurrent;
+      throw new Error('replacement batch was not written');
+    }
+    return this.state.tasks.get(replacement.id)!;
   }
 
   async heartbeat(taskId: string, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<Task> {
@@ -2752,6 +2914,11 @@ export class KanbanService {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('archive', actor, t)) throw new Error('permission denied');
+    // A blocked card has an explicit human disposition protocol. Archiving it
+    // through the generic path would silently bypass the replacement and audit.
+    if (t.status === 'blocked') {
+      throw new Error('a blocked task must be released through its disposition; choose abandon to archive and rebuild');
+    }
     await this.emit({ chainId: t.chainId, taskId, kind: 'task/archived', payload: {}, author: actor, at: Date.now() });
     return this.state.tasks.get(taskId)!;
   }
@@ -2891,7 +3058,7 @@ export class KanbanService {
         if (task.status === 'triage') throw new Error('waiveReview cannot close a triage task');
         if (!['todo', 'ready', 'failed', 'blocked', 'running'].includes(task.status)) return;
         if (task.status === 'running') {
-          batch.push({ chainId: task.chainId, taskId: task.id, kind: 'task/blocked', payload: { reason: 'waived-rework-closed' }, author: 'system', at: Date.now() });
+          batch.push(this.blockedEvent(task, 'waived-rework-closed'));
         }
         batch.push({ chainId: task.chainId, taskId: task.id, kind: 'task/archived', payload: {}, author: 'human', at: Date.now() });
       };

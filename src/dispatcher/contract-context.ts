@@ -92,7 +92,7 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
       });
     }
   }
-  if (view.scenario === 'resume' && view.recovery) {
+  if (view.recovery && (view.scenario === 'resume' || view.recovery.disposition === 'abandon')) {
     currentIssueRefs.forEach(reference => currentContextRefs.add(reference));
     view.recovery.sourceRefs.forEach(reference => currentContextRefs.add(reference));
     for (const issue of view.issues) {
@@ -112,7 +112,7 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
     if (issue.status !== 'open' || (view.scenario === 'resume' && !currentIssueRefs.has(issue.ref))) continue;
     issue.sourceRefs?.forEach(reference => add(reference, `issue:${issue.ref}`));
   }
-  if (view.scenario === 'resume' && view.recovery) {
+  if (view.recovery && (view.scenario === 'resume' || view.recovery.disposition === 'abandon')) {
     view.recovery.sourceRefs.forEach(reference => add(reference, 'recovery'));
   }
   if (origins.size === 0) return ['- no reference supplied'];
@@ -135,7 +135,7 @@ function bindingLines(view: RoleContractView): string[] {
 }
 
 function recoveryLines(view: RoleContractView): string[] {
-  if (view.scenario !== 'resume') return [];
+  if (view.scenario !== 'resume' && !view.recovery) return [];
   const recovery = view.recovery;
   if (!recovery) return ['- 本次恢复：status=unknown checkpoint=unknown nextAction=unknown'];
   const lines = [
@@ -148,6 +148,12 @@ function recoveryLines(view: RoleContractView): string[] {
   // running, and it does not mean a new policy is in effect.
   if (recovery.blockReason) lines.push(`- 阻塞原因=${recovery.blockReason}`);
   if (recovery.unblockReason) lines.push(`- 解阻记录=${recovery.unblockReason}`);
+  if (recovery.disposition) lines.push(`- 人工处置=${recovery.disposition}`);
+  if (recovery.blockDiagnosis) {
+    const diagnosis = recovery.blockDiagnosis;
+    lines.push(`- 阻塞分类=${diagnosis.category} 责任方=${diagnosis.owner} blocked=${diagnosis.blockCount} 次 已解除=${diagnosis.unblockCount} 次`);
+    if (diagnosis.failedChecks.length > 0) lines.push(`- 失败项=${diagnosis.failedChecks.join(' | ')}`);
+  }
   return lines;
 }
 

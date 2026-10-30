@@ -190,6 +190,8 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
     const r = evaluateTddGate(scoped, meta({ ...aligned, runner: 'vitest', test_files: ['tests/b.test.ts'] }), facts({
       baselineFileExists: () => true,
       baselineFileContains: () => true,
+      baselineFileContent: (p) => (p === 'package.json' ? '{"devDependencies":{"vitest":"^3"}}' : null),
+      currentFileContent: (p) => (p === 'package.json' ? '{"devDependencies":{"vitest":"^3"}}' : null),
     }));
     expect(r.ok).toBe(false);
     expect(r.classification).toBe('plan-review-required');
@@ -214,6 +216,161 @@ describe('evaluateTddGate（TDD 计划闸：一致性 + 基线 source + 禁自�
 
   it('基线内容不含命令/脚本名 → bounce', () => {
     expect(evaluateTddGate(plan, meta(aligned), facts({ baselineFileContains: () => false })).ok).toBe(false);
+  });
+
+  it('package.json 锚指向含冒号的 scripts 单键 → 放行（结构化解析，不靠裸文本包含）', () => {
+    const colonScript: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
+      },
+    };
+    const manifest = JSON.stringify({
+      name: 'x',
+      scripts: { test: 'vitest', 'test:run': 'vitest run' },
+    });
+    const colonFacts = (over: Partial<TddGateFacts> = {}): TddGateFacts => facts({
+      baselineFileExists: (p) => p === 'package.json',
+      baselineFileContains: () => false,
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+      ...over,
+    });
+    const alignedColon = {
+      runner: 'Vitest', command: 'pnpm test:run', source: 'package.json#scripts.test:run',
+      test_files: ['tests/a.test.js'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL tests/a.test.js' },
+      green: { exit: 0 },
+    };
+    expect(evaluateTddGate(colonScript, meta(alignedColon), colonFacts())).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('package.json 锚命中含冒号脚本键但命令没调用该脚本 → bounce（锚与命令必须对账）', () => {
+    const colonScript: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['pnpm', 'other:run'], source: 'package.json#scripts.test:run',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
+      },
+    };
+    const manifest = JSON.stringify({
+      name: 'x',
+      scripts: { test: 'vitest', 'test:run': 'vitest run' },
+    });
+    const r = evaluateTddGate(colonScript, meta({
+      runner: 'Vitest', command: 'pnpm other:run', source: 'package.json#scripts.test:run',
+      test_files: ['tests/a.test.js'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' },
+      green: { exit: 0 },
+    }), facts({
+      baselineFileExists: (p) => p === 'package.json',
+      baselineFileContains: () => false,
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+    }));
+    expect(r.ok).toBe(false);
+    expect(r.reason).toContain('scripts.test:run');
+  });
+
+  it('package.json 锚在基线 manifest 里不存在 → 仍 bounce（结构化解析不放水）', () => {
+    const colonScript: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.missing:run',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.missing:run'],
+      },
+    };
+    const manifest = JSON.stringify({
+      name: 'x',
+      scripts: { test: 'vitest', 'test:run': 'vitest run' },
+    });
+    const r = evaluateTddGate(colonScript, meta({
+      runner: 'Vitest', command: 'pnpm test:run', source: 'package.json#scripts.missing:run',
+      test_files: ['tests/a.test.js'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' },
+      green: { exit: 0 },
+    }), facts({
+      baselineFileExists: (p) => p === 'package.json',
+      baselineFileContains: () => false,
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+    }));
+    expect(r.ok).toBe(false);
+  });
+
+  it('package.json 锚不存在时即使命令文本出现在别处也 fail-closed', () => {
+    const bad: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.missing:run',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.missing:run'],
+      },
+    };
+    const manifest = JSON.stringify({ name: 'x', scripts: { 'test:run': 'vitest run' } });
+    const r = evaluateTddGate(bad, meta({
+      runner: 'Vitest', command: 'pnpm test:run', source: 'package.json#scripts.missing:run',
+      test_files: ['tests/a.test.js'], red: { commit: 'commit-impl', exit: 1, output: 'FAIL' }, green: { exit: 0 },
+    }), facts({
+      baselineFileExists: (p) => p === 'package.json', baselineFileContains: () => true,
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+    }));
+    expect(r.ok).toBe(false);
+  });
+
+  it('package.json 锚为依赖名（非段.键形式）且命令逐字命中基线 → 仍放行（旧锚口径不回归）', () => {
+    const vitestAnchor: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#vitest',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#vitest'],
+      },
+    };
+    const manifest = JSON.stringify({
+      name: 'x',
+      devDependencies: { vitest: '^3.0.0' },
+      scripts: { 'test:run': 'vitest run' },
+    });
+    const r = evaluateTddGate(vitestAnchor, meta({
+      runner: 'Vitest', command: 'npx vitest run', source: 'package.json#vitest',
+      test_files: ['tests/a.test.js'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' },
+      green: { exit: 0 },
+    }), facts({
+      baselineFileExists: (p) => p === 'package.json',
+      baselineFileContains: (p, needle) => p === 'package.json' && manifest.includes(needle),
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+    }));
+    expect(r).toEqual({ ok: true, alarms: [] });
+  });
+
+  it('依赖段锚的段名只剥前缀：依赖声明在另一依赖段也算命中（与执行层同口径）', () => {
+    const depAnchor: TddPlanV1 = {
+      version: 1, mode: 'tdd',
+      existingRunner: {
+        runner: 'Vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#dependencies.vitest',
+        testPattern: ['tests/**/*.test.js'], evidence: ['package.json#dependencies.vitest'],
+      },
+    };
+    const manifest = JSON.stringify({
+      name: 'x',
+      devDependencies: { vitest: '^3.0.0' },
+      scripts: { 'test:run': 'vitest run' },
+    });
+    const r = evaluateTddGate(depAnchor, meta({
+      runner: 'Vitest', command: 'npx vitest run', source: 'package.json#dependencies.vitest',
+      test_files: ['tests/a.test.js'],
+      red: { commit: 'commit-impl', exit: 1, output: 'FAIL' },
+      green: { exit: 0 },
+    }), facts({
+      baselineFileExists: (p) => p === 'package.json',
+      baselineFileContains: (p, needle) => p === 'package.json' && manifest.includes(needle),
+      baselineFileContent: (p) => (p === 'package.json' ? manifest : null),
+      currentFileContent: (p) => (p === 'package.json' ? manifest : null),
+    }));
+    expect(r).toEqual({ ok: true, alarms: [] });
   });
 
   it('计划声明的 test_files 未出现在当前 diff/worktree → bounce', () => {

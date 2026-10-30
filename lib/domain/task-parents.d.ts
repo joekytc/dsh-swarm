@@ -1,4 +1,7 @@
 import type { Role, Task, TaskMode } from './types.js';
+/** A replaced task was archived after human abandonment. It is not a successful
+ *  delivery source for downstream parents; only its replacement is. */
+export declare function isReplacedTask(task: Task): boolean;
 /**
  * 语义父依赖角色（不含状态判定）：返回当前阶段任务"本该依赖"的上游 (assignee, mode)。
  * 供 resolveTaskParents（取终态 id）与 createTask 硬拦（查非终态）共用，保证依赖推导单一来源。
