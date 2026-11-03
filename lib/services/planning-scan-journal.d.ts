@@ -11,10 +11,23 @@ export declare class PlanningScanJournal implements EventStore<PlanningJournalEv
     private readonly head;
     private readonly cursor;
     private cursorInitialized;
+    /** Device number observed for the journal directory while it differs from the device
+     * recorded in the cursor. The cursor is refreshed only after the journal log has been
+     * verified against its expected head, so a drifted device never widens what is trusted. */
+    private pendingDeviceSync;
     constructor(dir: string);
+    /** Reads the trusted cursor and compares it with the journal directory.
+     *  The directory identity is pinned by the inode. The device number records which mount
+     *  reached the directory and may change without the directory itself changing, so a
+     *  device difference alone is drift rather than identity loss.
+     *  A changed inode, a missing head, or a non-regular directory still fails closed. */
     private readCursor;
     private assertCursorContinuity;
     private writeCursor;
+    /** Adopts the currently observed device number for the journal directory once the log has
+     *  been verified against its expected head. The cursor file is replaced atomically, so an
+     *  interrupted refresh leaves either the previous or the refreshed cursor behind. */
+    private syncCursorDevice;
     private summary;
     private writeHeadValue;
     private writeHead;

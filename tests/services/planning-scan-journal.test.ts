@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
@@ -116,8 +116,16 @@ describe('trusted planning scan journal', () => {
     await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
     const next = JSON.parse(readFileSync(join(f.dir, 'expected-head.json'), 'utf8'));
     writeFileSync(join(f.dir, 'expected-head.json'), JSON.stringify({ previous, next }));
+    // The cursor records a drifted device, so the transition branch is the one
+    // that has to finalize the head and then refresh the cursor.
+    const cursor = JSON.parse(readFileSync(join(f.root, 'planning.cursor.json'), 'utf8'));
+    writeFileSync(join(f.root, 'planning.cursor.json'), JSON.stringify({ ...cursor, dev: cursor.dev === 1 ? 2 : 1 }));
     expect(await f.make().readPendingRunnerScan(f.scope, f.scope.sessionId)).toMatchObject({ ref: f.ref });
     expect(JSON.parse(readFileSync(join(f.dir, 'expected-head.json'), 'utf8'))).toEqual(next);
+    // The transition branch adopted the observed device after finalizing the head.
+    const refreshed = JSON.parse(readFileSync(join(f.root, 'planning.cursor.json'), 'utf8'));
+    expect(refreshed.dev).toBe(lstatSync(f.dir).dev);
+    expect(refreshed.ino).toBe(cursor.ino);
     await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
     expect(new PlanningScanJournal(f.dir).readAllSync()).toHaveLength(1);
   });
@@ -128,5 +136,90 @@ describe('trusted planning scan journal', () => {
     for (const session of [undefined, { id: 'session_main', header: {} }, { id: 'child', header: { origin: 'subagent' } }, { id: 'child', header: { delegationDepth: 1 } }, { id: 'unknown' }]) {
       expect(() => planningSessionPrincipal(exec(session))).toThrow(/context/);
     }
+  });
+
+  describe('cursor device drift', () => {
+    const cursorPath = (root: string) => join(root, 'planning.cursor.json');
+    it('recovers a valid journal whose cursor recorded a different device number', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      const directory = lstatSync(f.dir);
+      // Same inode, different device: the directory is reached through another mount.
+      writeFileSync(cursorPath(f.root), JSON.stringify({ ...cursor, dev: cursor.dev === 1 ? 2 : 1 }));
+      expect(JSON.parse(readFileSync(cursorPath(f.root), 'utf8')).ino).toBe(cursor.ino);
+      const recovered = new PlanningScanJournal(f.dir);
+      expect(recovered.readAllSync()).toHaveLength(1);
+      expect(JSON.parse(readFileSync(cursorPath(f.root), 'utf8'))).toEqual({
+        version: 1, directory: f.dir, dev: directory.dev, ino: directory.ino,
+      });
+      // The refreshed cursor keeps working for the next process.
+      expect(new PlanningScanJournal(f.dir).readAllSync()).toHaveLength(1);
+    });
+
+    it('keeps failing closed when the journal directory inode changed', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      writeFileSync(cursorPath(f.root), JSON.stringify({ ...cursor, ino: cursor.ino + 1 }));
+      expect(() => f.make()).toThrow(/runner-scan-pending-corrupt/);
+    });
+
+    it('keeps failing closed when the head is missing or the log does not match it', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      writeFileSync(cursorPath(f.root), JSON.stringify({ ...cursor, dev: cursor.dev === 1 ? 2 : 1 }));
+      unlinkSync(join(f.dir, 'expected-head.json'));
+      expect(() => f.make()).toThrow(/runner-scan-pending-corrupt/);
+
+      const g = fixture();
+      await g.make().recordPendingRunnerScan(g.scope, g.ref, g.scope.sessionId);
+      const otherCursor = JSON.parse(readFileSync(cursorPath(g.root), 'utf8'));
+      writeFileSync(cursorPath(g.root), JSON.stringify({ ...otherCursor, dev: otherCursor.dev === 1 ? 2 : 1 }));
+      writeFileSync(join(g.dir, 'events.jsonl'), '');
+      expect(() => g.make()).toThrow(/runner-scan-pending-corrupt/);
+    });
+
+    it('never rewrites the cursor when the journal does not match its head', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      const drifted = { ...cursor, dev: cursor.dev === 1 ? 2 : 1 };
+      writeFileSync(cursorPath(f.root), JSON.stringify(drifted));
+      // The log no longer matches the retained head.
+      writeFileSync(join(f.dir, 'events.jsonl'), '');
+      expect(() => f.make()).toThrow(/runner-scan-pending-corrupt/);
+      // The cursor keeps the recorded device: the device is adopted only after
+      // the journal was verified against its head.
+      expect(JSON.parse(readFileSync(cursorPath(f.root), 'utf8'))).toEqual(drifted);
+    });
+
+    it('never rewrites the cursor when an interrupted append matches neither retained head', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      const drifted = { ...cursor, dev: cursor.dev === 1 ? 2 : 1 };
+      writeFileSync(cursorPath(f.root), JSON.stringify(drifted));
+      // A transition head whose previous and next both differ from the log.
+      const head = JSON.parse(readFileSync(join(f.dir, 'expected-head.json'), 'utf8'));
+      writeFileSync(join(f.dir, 'expected-head.json'), JSON.stringify({
+        previous: { ...head, length: head.length + 1 },
+        next: { ...head, length: head.length + 2 },
+      }));
+      expect(() => f.make()).toThrow(/runner-scan-pending-corrupt/);
+      expect(JSON.parse(readFileSync(cursorPath(f.root), 'utf8'))).toEqual(drifted);
+    });
+
+    it('rejects a journal path that was replaced by a symlink', async () => {
+      const f = fixture();
+      await f.make().recordPendingRunnerScan(f.scope, f.ref, f.scope.sessionId);
+      const cursor = JSON.parse(readFileSync(cursorPath(f.root), 'utf8'));
+      writeFileSync(cursorPath(f.root), JSON.stringify({ ...cursor, dev: cursor.dev === 1 ? 2 : 1 }));
+      const real = join(f.root, 'planning-real');
+      renameSync(f.dir, real);
+      symlinkSync(real, f.dir);
+      expect(() => f.make()).toThrow(/runner-scan-pending-corrupt/);
+    });
   });
 });
