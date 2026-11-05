@@ -14,6 +14,13 @@ const TABS = [
   ['overview', '概览'], ['timeline', '轨迹'], ['handoff', '交接'], ['spec', '规格'], ['comments', '评论'],
 ] as const;
 
+function newActionRequestId(): string {
+  const randomUUID = globalThis.crypto?.randomUUID;
+  return typeof randomUUID === 'function'
+    ? randomUUID.call(globalThis.crypto)
+    : `board-action-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
 function formatValue(value: unknown): string {
   if (Array.isArray(value)) return value.map(String).join(', ');
   if (typeof value === 'object' && value !== null) return JSON.stringify(value);
@@ -52,7 +59,7 @@ export function TaskDrawer(props: {
   readOnly?: boolean;
   onRetry?: () => void;
   onComment(body: string): void;
-  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string }): void | Promise<unknown>;
+  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string; requestId?: string; expectedBlockEpochId?: string }): void | Promise<unknown>;
   onClose(): void;
 }) {
   const { task, events, handoff, specCard, chain } = props;
@@ -60,7 +67,10 @@ export function TaskDrawer(props: {
   const blockInfo = blockInfoOf(task, events);
   const nextHandler = nextHandlerOf(task, events);
   const [tab, setTab] = useState<string>('overview');
-  const [pending, setPending] = useState<{ kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition } | null>(null);
+  const [pending, setPending] = useState<{
+    kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition;
+    requestId?: string; requestFingerprint?: string;
+  } | null>(null);
   // 2026-09-15：豁免弹窗反馈三态（校验提示 / 在途 / 成功）——此前点击无任何反馈
   const [waiveError, setWaiveError] = useState<string | null>(null);
   const [waiveBusy, setWaiveBusy] = useState(false);
@@ -133,8 +143,16 @@ export function TaskDrawer(props: {
     }
     setUnblockError(null);
     setUnblockBusy(true);
+    const requestFingerprint = JSON.stringify([task.id, task.blockedEpochId ?? null, pending.disposition, reason]);
+    const requestId = pending.requestFingerprint === requestFingerprint && pending.requestId
+      ? pending.requestId
+      : newActionRequestId();
+    setPending({ ...pending, requestId, requestFingerprint });
     try {
-      const result = await props.onAction({ type: 'unblock', taskId: task.id, reason, disposition: pending.disposition }) as { ok?: boolean } | undefined;
+      const result = await props.onAction({
+        type: 'unblock', taskId: task.id, reason, disposition: pending.disposition,
+        requestId, expectedBlockEpochId: task.blockedEpochId ?? undefined,
+      }) as { ok?: boolean } | undefined;
       if (result && result.ok === false) throw new Error('server rejected the action');
       setUnblockOk(true);
       window.setTimeout(() => { setPending(null); setUnblockOk(false); }, 800);

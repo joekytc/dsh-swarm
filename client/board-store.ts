@@ -1,5 +1,11 @@
 import { applyTo } from '../src/domain/projection.js';
-import type { BoardState, Chain, ChainAudit, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
+import { emptyRuntimeIndex, runtimeIndexFromWire, type RuntimeIndexWire } from '../src/domain/runtime-execution.js';
+import type {
+  AcceptanceConfirmation, BoardState, Chain, ChainAudit, Handoff, KanbanEvent, SpecCard, Task,
+} from '../src/domain/types.js';
+import type {
+  AcceptanceAcceptance, AcceptanceCandidate, AcceptanceDraft, AcceptanceIssueBatch,
+} from '../src/domain/human-acceptance.js';
 
 export interface BoardWire {
   chains: Chain[];
@@ -9,6 +15,18 @@ export interface BoardWire {
   auditWarnings: Array<{ chainId: string } & ChainAudit>;
   events: KanbanEvent[];
   lastSeq: number;
+  runtime?: RuntimeIndexWire;
+  /** Task 8A：链级人工验收索引（与对话入口同源）。 */
+  acceptances?: {
+    candidates: Array<[string, AcceptanceCandidate]>;
+    drafts: Array<[string, AcceptanceDraft]>;
+    acceptances: Array<[string, AcceptanceAcceptance]>;
+    batches: Array<[string, AcceptanceIssueBatch[]]>;
+    /** The confirmations the trusted human channel issued for a candidate. */
+    confirmations?: Array<{
+      chainId: string; round: number; candidateDigest: string; confirmation: string;
+    }>;
+  };
 }
 
 export interface EventSourceLike {
@@ -50,6 +68,17 @@ function hydrate(wire: BoardWire): BoardState {
     specCards: new Map(wire.specCards.map((value) => [value.id, value])),
     handoffs: new Map(wire.handoffs.map(({ id, ...value }) => [id, value])),
     auditWarnings: new Map(wire.auditWarnings.map(({ chainId, ...value }) => [chainId, value])),
+    runtime: wire.runtime ? runtimeIndexFromWire(wire.runtime) : emptyRuntimeIndex(),
+    acceptances: wire.acceptances ? {
+      candidates: new Map(wire.acceptances.candidates),
+      drafts: new Map(wire.acceptances.drafts),
+      acceptances: new Map(wire.acceptances.acceptances),
+      batches: new Map(wire.acceptances.batches),
+      confirmations: new Map(Object.entries((wire.acceptances.confirmations ?? []).reduce<Record<string, AcceptanceConfirmation[]>>((acc, entry) => {
+        (acc[entry.chainId] ??= []).push(entry);
+        return acc;
+      }, {}))),
+    } : undefined,
     events: wire.events,
   };
 }

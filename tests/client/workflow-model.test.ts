@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
+import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
 
 describe('workflow model', () => {
@@ -21,6 +22,17 @@ describe('workflow model', () => {
   it('exposes the blocked chain summary even when unrelated', () => {
     const view = deriveWorkflowBoard(workflowFixture(), { selectedTaskId: null, now: 10_000 });
     expect(view.find((item) => item.chain.id === 'ch_blocked')!.blockedSummary).toBe('kb-unreachable');
+  });
+
+  it('shows the board and the conversation the same runtime view of a card', () => {
+    const state = workflowFixture();
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
+    for (const chainView of view) {
+      for (const card of chainView.tasks) {
+        // The board card and the conversation tool read the same projection.
+        expect(card.runtime).toEqual(buildRuntimeView(state, card.task));
+      }
+    }
   });
 
   it('blockedSummary 状态驱动：历史阻塞恢复后不再显示（2026-09-15 修正）', () => {

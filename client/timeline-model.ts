@@ -27,6 +27,7 @@ export type TimelineStatus = 'neutral' | 'running' | 'success' | 'exception';
 /** 异常事件全集（红系高亮）。 */
 const EXCEPTION_KINDS: ReadonlySet<EventKind> = new Set<EventKind>([
   'task/blocked', 'task/failed', 'task/gate-failed', 'task/gate-skipped', 'review/failed', 'review/gave-up', 'chain/audit-warning',
+  'runtime/interrupted', 'runtime/retry-cancelled',
 ]);
 
 /** 四态状态映射：异常集优先，其余按成功/进行中/中性归类。 */
@@ -43,8 +44,16 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/checklist-legacy': 'neutral', // legacy 链兼容留痕（非状态转换注记）
   'chain/capability-missing': 'neutral', // 能力快照缺失留痕（按 local 继续）
   'chain/title-updated': 'neutral',
+  'chain/owner-session-bound': 'neutral',
   'chain/im-delivery-failed': 'exception', // IM 投递失败留痕（非状态转换注记）
   'chain/reopened': 'running', // 人工恢复（blocked → executing）
+  'acceptance/requested': 'running', // 等待人工验收（链进入待验收状态）
+  'acceptance/draft-saved': 'neutral', // 讨论/问题草稿：不推进状态
+  'acceptance/submitted': 'exception', // 显式提交问题批次：进入返工轮
+  'acceptance/passed': 'success', // 人工验收通过：放行 W3
+  'acceptance/batch-closed': 'neutral',
+  'acceptance/confirmation-granted': 'neutral', // 返工轮被再次接受：上一轮问题批次关闭
+  'acceptance/failed': 'exception', // 人工验收失败批次
   'review/waived': 'success', // 人工评审豁免（放行）
   'spec-card/created': 'neutral',
   'spec-card/edited': 'neutral',
@@ -57,6 +66,8 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'task/commented': 'neutral',
   'task/completed': 'success',
   'task/completion-rejected': 'exception',
+  'task/tdd-order-unproven': 'exception',
+  'task/tdd-order-assessed': 'neutral',
   'task/blocked': 'exception',
   'task/unblocked': 'neutral',
   'task/archived': 'neutral',
@@ -78,6 +89,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'contract/run-requested': 'neutral',
   'contract/run-checkpoint': 'neutral',
   'contract/run-recorded': 'neutral',
+  'contract/run-reconciled': 'neutral',
   'contract/run-assessed': 'neutral',
   'contract/failure-correction-approved': 'neutral',
   'contract/failure-ledger-recorded': 'neutral',
@@ -86,6 +98,29 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'contract/recovery-checkpoint': 'neutral',
   'contract/review-recorded': 'neutral',
   'contract/publication-recorded': 'neutral',
+  'runtime/adopted': 'neutral',
+  'runtime/delivery-anchor-bound': 'neutral',
+  'runtime/round-opened': 'running',
+  'runtime/phase-card-created': 'neutral',
+  'runtime/attempt-reserved': 'neutral',
+  'runtime/attempt-started': 'running',
+  'runtime/attempt-ended': 'neutral',
+  'runtime/retry-scheduled': 'running',
+  'runtime/retry-cancelled': 'exception',
+  'runtime/interrupted': 'exception',
+  'runtime/continue-requested': 'neutral',
+  'runtime/tool-used': 'neutral',
+  'runtime/tool-result': 'neutral',
+  'runtime/tool-finalized': 'neutral',
+  'runtime/launch-prepared': 'neutral',
+  'runtime/launch-observed': 'neutral',
+  'runtime/quality-extension-granted': 'neutral',
+  'runtime/quality-run-bound': 'neutral',
+  'runtime/dt-recheck-run-bound': 'neutral',
+  'runtime/rework-bound': 'neutral',
+  'runtime/completion-intent': 'neutral',
+  'runtime/finalization-pending': 'neutral',
+  'runtime/finalization-settled': 'neutral',
 };
 
 export function timelineStatusOf(kind: EventKind): TimelineStatus {
@@ -106,8 +141,16 @@ const KIND_LABEL: Record<EventKind, string> = {
   'chain/checklist-legacy': 'legacy 链兼容留痕',
   'chain/capability-missing': '能力快照缺失留痕',
   'chain/title-updated': '链路改名',
+  'chain/owner-session-bound': '主会话已关联',
   'chain/im-delivery-failed': 'IM 投递失败',
   'chain/reopened': '人工恢复链路',
+  'acceptance/requested': '等待人工验收',
+  'acceptance/draft-saved': '保存验收草稿',
+  'acceptance/submitted': '提交验收问题',
+  'acceptance/passed': '人工验收通过',
+  'acceptance/batch-closed': '问题批次已关闭',
+  'acceptance/confirmation-granted': '人工验收确认已签发',
+  'acceptance/failed': '人工验收失败',
   'spec-card/created': '规格卡创建',
   'spec-card/edited': '规格卡编辑',
   'spec-card/approved': '规格卡批准',
@@ -119,6 +162,8 @@ const KIND_LABEL: Record<EventKind, string> = {
   'task/commented': '评论',
   'task/completed': '任务完成',
   'task/completion-rejected': '提交被退回（可修正）',
+  'task/tdd-order-unproven': 'TDD 顺序未证实（交 DT 核查）',
+  'task/tdd-order-assessed': 'TDD 顺序核查记录',
   'task/blocked': '任务阻塞',
   'task/unblocked': '解除阻塞',
   'task/archived': '任务归档',
@@ -141,6 +186,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'contract/run-requested': '合同运行请求',
   'contract/run-checkpoint': '合同运行检查点',
   'contract/run-recorded': '合同运行记录',
+  'contract/run-reconciled': '合同运行补账',
   'contract/run-assessed': '合同运行评估',
   'contract/failure-correction-approved': '失败纠正批准',
   'contract/failure-ledger-recorded': '失败账本记录',
@@ -149,6 +195,29 @@ const KIND_LABEL: Record<EventKind, string> = {
   'contract/recovery-checkpoint': '恢复检查点',
   'contract/review-recorded': '合同评审记录',
   'contract/publication-recorded': '发布结果记录',
+  'runtime/adopted': '运行协议启用',
+  'runtime/delivery-anchor-bound': 'D 交付工作树已绑定',
+  'runtime/round-opened': '执行轮次打开',
+  'runtime/phase-card-created': '阶段任务获准创建',
+  'runtime/attempt-reserved': '执行预约',
+  'runtime/attempt-started': '执行开始',
+  'runtime/attempt-ended': '执行结束',
+  'runtime/retry-scheduled': '临时故障重试已排期',
+  'runtime/retry-cancelled': '重试已取消',
+  'runtime/interrupted': '执行中断',
+  'runtime/continue-requested': '收到继续请求',
+  'runtime/tool-used': '工具调用占额',
+  'runtime/tool-result': '工具执行结果',
+  'runtime/tool-finalized': '工具结果已结算',
+  'runtime/launch-prepared': '继续消息已准备',
+  'runtime/launch-observed': '继续消息投递状态',
+  'runtime/quality-extension-granted': '质量续跑窗口已授权',
+  'runtime/quality-run-bound': '验证运行绑定预算',
+  'runtime/dt-recheck-run-bound': '复验运行已绑定',
+  'runtime/rework-bound': '返工绑定质量窗口',
+  'runtime/completion-intent': '交付意图已记录',
+  'runtime/finalization-pending': '机械收尾待处理',
+  'runtime/finalization-settled': '机械收尾已结算',
 };
 
 /** author id → 友好名（复用 ROLE_NAME 语义，system/human 另映射）。 */
@@ -162,7 +231,11 @@ export function eventLabelOf(kind: EventKind): string {
 }
 
 export function isExceptionEvent(e: KanbanEvent): boolean {
-  return EXCEPTION_KINDS.has(e.kind);
+  if (EXCEPTION_KINDS.has(e.kind)) return true;
+  return (e.kind === 'runtime/attempt-ended' && e.payload['outcome'] === 'failure')
+    || (e.kind === 'runtime/tool-result' && e.payload['outcome'] === 'failure')
+    || (e.kind === 'runtime/launch-observed' && e.payload['status'] === 'rejected')
+    || (e.kind === 'runtime/finalization-settled' && e.payload['result'] === 'failed');
 }
 
 export function authorNameOf(author: string): string {
@@ -235,7 +308,8 @@ export function eventSummary(e: KanbanEvent): string {
     case 'task/commented':
       return truncate(strField(payload, 'body'));
     case 'task/renamed':
-    case 'chain/title-updated': {
+    case 'chain/title-updated':
+    case 'chain/owner-session-bound': {
       const from = strField(payload, 'from');
       const to = strField(payload, 'to');
       return from || to ? `${from} → ${to}` : '';
@@ -259,6 +333,11 @@ export function eventSummary(e: KanbanEvent): string {
         const s = String(r['state'] ?? '?'); acc[s] = (acc[s] ?? 0) + 1; return acc;
       }, {});
       return truncate(Object.entries(counts).map(([k, v]) => `${k}:${v}`).join(' · '));
+    }
+    case 'runtime/delivery-anchor-bound': {
+      const worktreeDir = strField(payload, 'worktreeDir');
+      const baseSha = strField(payload, 'baseSha');
+      return truncate(worktreeDir && baseSha ? `${worktreeDir} @ ${baseSha}` : worktreeDir || baseSha);
     }
     default:
       return '';

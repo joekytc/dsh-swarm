@@ -1,4 +1,5 @@
 import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 const chain = (id: string, status: Chain['status']): Chain => ({
   id,
@@ -38,6 +39,7 @@ export function workflowFixture(): BoardState {
     specCards: new Map(),
     handoffs: new Map(),
     auditWarnings: new Map(),
+    runtime: emptyRuntimeIndex(),
     events,
   };
 }

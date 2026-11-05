@@ -736,10 +736,27 @@ describe('KanbanBoard', () => {
     expect(screen.queryByText(/D GREEN失败：\d+\/5/)).toBeNull();
   });
 
+  it('仅首次展开第一条并在看板挂载期间记住每链状态', () => {
+    history.replaceState({}, '');
+    const props = { snapshot: snapshot(), postAction: async () => ({}) };
+    const first = render(<KanbanBoard {...props} />);
+    const titles = [...document.querySelectorAll<HTMLElement>('.dsh-kb-chain__title')];
+    expect(titles).toHaveLength(3);
+    expect(titles.map((title) => title.getAttribute('aria-expanded'))).toEqual(['true', 'false', 'false']);
+
+    fireEvent.click(titles[1]!);
+    expect(titles.map((title) => title.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'false']);
+    first.unmount();
+
+    render(<KanbanBoard {...props} />);
+    const remountedTitles = [...document.querySelectorAll<HTMLElement>('.dsh-kb-chain__title')];
+    expect(remountedTitles.map((title) => title.getAttribute('aria-expanded'))).toEqual(['true', 'false', 'false']);
+  });
+
   it('toggles chain expansion when the title is clicked again', () => {
     history.replaceState({}, '');
     render(<KanbanBoard snapshot={snapshot()} postAction={async () => ({})} />);
-    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    const title = document.querySelector<HTMLElement>('.dsh-kb-chain__title')!;
     expect(title.getAttribute('aria-expanded')).toBe('true');
     fireEvent.click(title);
     expect(title.getAttribute('aria-expanded')).toBe('false');

@@ -58,6 +58,19 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
       <span className="dsh-kb-task__meta">
         {view.phase} · {view.activityLabel}{!blocked && view.dependencyLabel ? ` · ${view.dependencyLabel}` : ''}
       </span>
+      {/* The real stop reason of the card, from the shared runtime view. A card
+          that waits for a blocked upstream shows that upstream card instead of
+          pretending to be blocked itself. The card's own stop reason always
+          wins: the derived wait never replaces it. */}
+      {view.runtime.stop ? (
+        <span className="dsh-kb-task__warn">
+          <span>{view.runtime.stop.detail}</span>
+        </span>
+      ) : view.runtime.waitingFor ? (
+        <span className="dsh-kb-task__warn">
+          <span>等待上游 {view.runtime.waitingFor.taskId}{view.runtime.waitingFor.stop ? `：${view.runtime.waitingFor.stop.detail}` : ''}</span>
+        </span>
+      ) : null}
       {blocked && (
         <span className="dsh-kb-task__warn">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">

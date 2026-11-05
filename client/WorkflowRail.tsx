@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CHAIN_FILTERS, CHAIN_FILTER_LABEL, type ChainFilter, type ChainWorkflowView } from './workflow-model.js';
 import { BoardCard } from './BoardCard.js';
 import { RenameModal } from './RenameModal.js';
+import { AcceptancePanel } from './AcceptancePanel.js';
+import { openSession, useSessionIds } from './session-bridge.js';
 
 function matches(view: ChainWorkflowView, query: string): boolean {
   const q = query.trim().toLowerCase();
@@ -10,11 +12,11 @@ function matches(view: ChainWorkflowView, query: string): boolean {
   return view.tasks.some((item) => item.task.title.toLowerCase().includes(q));
 }
 
-/** T26/T32：多链路垂直轨道。折叠面板默认全打开（collapsed 集合只含手动折叠链路）；阻塞链路折叠时仍露出警告摘要；搜索命中期间临时展开；“已完成”筛选切换归档视图。
- *  T7：链标题行右侧铅笔改名（div role=button 内嵌按钮，避免 button-in-button）。 */
+/** T26/T32：多链路垂直轨道。折叠状态由父组件按 chain ID 控制；阻塞链路折叠时仍露出警告摘要；搜索命中期间临时展开；“已完成”筛选切换归档视图。
+ *  链标题操作区包含会话跳转和可选的改名/恢复/验收动作（div role=button 内嵌按钮）。 */
 export function WorkflowRail(props: {
   chains: ChainWorkflowView[];
-  /** 用户手动折叠的链路集合；不在集合内即展开（默认全打开）。 */
+  /** 当前折叠链路 ID 集合；不在集合内即展开。 */
   collapsedChainIds: ReadonlySet<string>;
   query: string;
   /** 链路状态筛选（多选并集；空=默认视图）。 */
@@ -34,7 +36,61 @@ export function WorkflowRail(props: {
   onReopenChain?(chainId: string, reason: string): Promise<void>;
   /** 人工确认已完成的合入目标（POST /kanban/action {type:'confirm-merge', chainId, reason}）。 */
   onConfirmMerge?(chainId: string, reason: string): Promise<void>;
+  /** Task 8A：保存验收讨论草稿（不推进状态）。 */
+  onSaveAcceptanceDraft?(
+    chainId: string, round: number, candidateDigest: string, notes: string,
+    results?: { ref: string; status: string }[],
+    issues?: { ref: string; detail: string }[],
+  ): Promise<void>;
+  /** Task 8A：显式提交一批验收问题（建一组返工 D 与 DT 复审）。 */
+  onSubmitAcceptanceIssues?(
+    chainId: string, round: number, candidateDigest: string,
+    issues: { ref: string; detail: string }[],
+  ): Promise<void>;
+  /** Task 8A：记录全部必验项通过。 */
+  onAcceptDelivery?(
+    chainId: string, round: number, candidateDigest: string,
+    results?: { ref: string; status: string }[],
+  ): Promise<void>;
 }) {
+  const sessionIds = useSessionIds();
+  const [sessionToast, setSessionToast] = useState<string | null>(null);
+  const sessionToastTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (sessionToastTimer.current !== null) window.clearTimeout(sessionToastTimer.current);
+  }, []);
+  const clearSessionToast = () => {
+    if (sessionToastTimer.current !== null) window.clearTimeout(sessionToastTimer.current);
+    sessionToastTimer.current = null;
+    setSessionToast(null);
+  };
+  const showSessionToast = (message: string) => {
+    setSessionToast(message);
+    if (sessionToastTimer.current !== null) window.clearTimeout(sessionToastTimer.current);
+    sessionToastTimer.current = window.setTimeout(() => {
+      setSessionToast(null);
+      sessionToastTimer.current = null;
+    }, 3_500);
+  };
+  const navigateToSession = (sessionId: string) => {
+    try {
+      openSession(sessionId);
+      props.onOpenView?.('chat', sessionId);
+      clearSessionToast();
+      window.setTimeout(() => {
+        try { props.onOpenView?.('chat', sessionId); } catch { /* keep the successful Host navigation */ }
+      }, 500);
+    } catch {
+      showSessionToast('打开会话失败，请稍后重试');
+    }
+  };
+  const openChainSession = (ownerSessionId: string) => {
+    if (!sessionIds.has(ownerSessionId)) {
+      showSessionToast('没有可直接打开的主 Agent 会话 ID');
+      return;
+    }
+    navigateToSession(ownerSessionId);
+  };
   const searching = props.query.trim().length > 0;
   const visible = props.chains.filter((view) => matches(view, props.query));
   const [renamingChainId, setRenamingChainId] = useState<string | null>(null);
@@ -143,6 +199,11 @@ export function WorkflowRail(props: {
           const done = view.tasks.filter((item) => item.task.status === 'done' || item.task.status === 'archived').length;
           const blocked = view.tasks.some((item) => item.task.status === 'blocked' || item.task.status === 'failed');
           const summary = view.blockedSummary ?? (blocked ? '链路受阻' : `${done}/${view.tasks.length}`);
+          const chainId = view.chain.id;
+          const saveDraft = props.onSaveAcceptanceDraft;
+          const submitIssues = props.onSubmitAcceptanceIssues;
+          const acceptDelivery = props.onAcceptDelivery;
+          const acceptance = view.acceptance;
           return (
             <section key={view.chain.id} className={`dsh-kb-chain dsh-kb-chain--${view.chain.status}`}>
               <div
@@ -159,6 +220,22 @@ export function WorkflowRail(props: {
                 <span className="dsh-kb-chain__name">{view.chain.title}</span>
                 <span className="dsh-kb-chain__meta">{done}/{view.tasks.length}</span>
                 {view.chain.status === 'awaiting-merge-confirm' && <span className="dsh-kb-chain__status">待确认合入</span>}
+                {view.chain.status === 'awaiting-human-acceptance' && <span className="dsh-kb-chain__status">待人工验收</span>}
+                <button
+                  type="button"
+                  className="dsh-kb-chain__session"
+                  aria-label="会话"
+                  title={sessionIds.has(view.chain.ownerSessionId)
+                    ? '打开需求澄清主 Agent 会话'
+                    : '该链没有可直接打开的主 Agent 会话 ID'}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openChainSession(view.chain.ownerSessionId);
+                  }}
+                  onKeyDown={(event) => { event.stopPropagation(); }}
+                >
+                  会话
+                </button>
                 {props.onDeleteChain && (
                   <button
                     type="button"
@@ -233,10 +310,37 @@ export function WorkflowRail(props: {
                   ))}
                 </ol>
               )}
+              {/* Task 8A：DT 之后、W3 之前的链级人工验收步骤。 */}
+              {acceptance && acceptance.scenarios.length > 0 && (
+                <AcceptancePanel
+                  view={acceptance}
+                  onSaveDraft={saveDraft
+                    ? async (notes, results, issues) => {
+                      await saveDraft(chainId, acceptance.round, acceptance.candidateDigest, notes, results, issues);
+                    }
+                    : undefined}
+                  onSubmitIssues={submitIssues
+                    ? async (issues) => {
+                      await submitIssues(chainId, acceptance.round, acceptance.candidateDigest, issues);
+                    }
+                    : undefined}
+                  onAccept={acceptDelivery
+                    ? async (results) => {
+                      await acceptDelivery(chainId, acceptance.round, acceptance.candidateDigest, results);
+                    }
+                    : undefined}
+                />
+              )}
             </section>
           );
         })}
       </div>
+      {sessionToast && (
+        <div className="dsh-kb-toast" role="status" aria-live="polite" aria-atomic="true">
+          <span>{sessionToast}</span>
+          <button type="button" aria-label="关闭通知" onClick={clearSessionToast}>×</button>
+        </div>
+      )}
       {renamingChain && props.onRenameChain && (
         <RenameModal
           title="改链标题"

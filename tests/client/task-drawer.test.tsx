@@ -59,9 +59,9 @@ describe('TaskDrawer', () => {
     expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
   });
 
-  it('解除阻塞先选处置再填说明，成功后提交处置与说明并显示反馈', async () => {
+  it('解除阻塞先选处置再填说明，成功后提交 epoch 与 requestId 并显示反馈', async () => {
     const onAction = vi.fn().mockResolvedValue(undefined);
-    renderDetail({ task: { ...task, status: 'blocked' }, onAction });
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-1' }, onAction });
     fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
     expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
     expect((screen.getByLabelText('补充说明') as HTMLInputElement).disabled).toBe(true);
@@ -74,8 +74,49 @@ describe('TaskDrawer', () => {
     expect(screen.getByText('请填写补充说明（必填，用于审计留痕）')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '依赖服务已经恢复' } });
     fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
-    expect(onAction).toHaveBeenCalledWith({ type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复', disposition: 'external-fixed' });
+    expect(onAction).toHaveBeenCalledOnce();
+    const action = onAction.mock.calls[0]![0] as Record<string, unknown>;
+    expect(action).toMatchObject({
+      type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复', disposition: 'external-fixed',
+      expectedBlockEpochId: 'blocked-epoch-1',
+    });
+    expect(typeof action['requestId']).toBe('string');
     expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
+
+  it('解除请求失败后重试复用同一 requestId 和 block epoch', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('temporary network failure')).mockResolvedValueOnce(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-retry' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '继续处理已记录问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    const firstRequest = onAction.mock.calls[0]![0] as Record<string, unknown>;
+
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+    const secondRequest = onAction.mock.calls[1]![0] as Record<string, unknown>;
+    expect(secondRequest['requestId']).toBe(firstRequest['requestId']);
+    expect(secondRequest['expectedBlockEpochId']).toBe('blocked-epoch-retry');
+  });
+
+  it('失败后修改处置内容会生成新的幂等请求号', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('temporary network failure')).mockResolvedValueOnce(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-edited' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '第一条继续说明' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    const firstRequest = onAction.mock.calls[0]![0] as Record<string, unknown>;
+
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '修改后的继续说明' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+    const secondRequest = onAction.mock.calls[1]![0] as Record<string, unknown>;
+    expect(secondRequest['reason']).toBe('修改后的继续说明');
+    expect(secondRequest['requestId']).not.toBe(firstRequest['requestId']);
   });
 
   it('解除失败时显示错误且绝不显示成功，也不会关闭处置弹层', async () => {

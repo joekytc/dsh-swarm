@@ -1,10 +1,28 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { useState } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { WorkflowRail } from '../../client/WorkflowRail.js';
 import { deriveWorkflowBoard, type ChainFilter } from '../../client/workflow-model.js';
 import { workflowFixture } from './workflow-fixtures.js';
+import { setSessionsService } from '../../client/session-bridge.js';
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client';
+
+function fakeSessions(ids: string[], open: ReturnType<typeof vi.fn> = vi.fn()): ISessions {
+  const byId = Object.fromEntries(ids.map((id) => [id, { id, displayTitle: id, running: false, blank: false, updatedAt: 0 }]));
+  const search = vi.fn(async (_query: string, _signal: AbortSignal) => ({
+    ok: true as const,
+    value: { items: [], hasMore: false },
+  }));
+  return { open, list: { getSnapshot: () => ({ ids, byId, phase: 'ready' }), subscribe: () => () => {} }, search } as unknown as ISessions;
+}
+
+const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+beforeEach(() => { actEnvironment.IS_REACT_ACT_ENVIRONMENT = true; });
+afterEach(() => {
+  setSessionsService(null);
+  delete actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+});
 
 const views = () => deriveWorkflowBoard(workflowFixture(), { selectedTaskId: null, now: 10_000 });
 
@@ -16,6 +34,61 @@ function railProps(over: Partial<Parameters<typeof WorkflowRail>[0]> = {}) {
 }
 
 describe('WorkflowRail', () => {
+  it('主 Agent 会话入口打开需求澄清会话且不触发链折叠', () => {
+    const fixture = workflowFixture();
+    const chain = fixture.chains.get('ch_running')!;
+    chain.ownerSessionId = 'clarify-chain-session';
+    const onToggleChain = vi.fn();
+    const open = vi.fn();
+    setSessionsService(fakeSessions(['clarify-chain-session'], open));
+    const onOpenView = vi.fn();
+    const collapsedChainIds = new Set(['ch_running']);
+
+    render(<WorkflowRail {...railProps({
+      chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
+      collapsedChainIds, onToggleChain, onOpenView,
+    })} />);
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    expect(title.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect(open).toHaveBeenCalledWith('clarify-chain-session');
+    expect(onOpenView).toHaveBeenCalledWith('chat', 'clarify-chain-session');
+    expect(onToggleChain).not.toHaveBeenCalled();
+    expect(title.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('存量逻辑别名不猜测目标，也不弹窗，只提示无法直接跳转', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.ownerSessionId = 'session_main';
+    const open = vi.fn();
+    const sessions = fakeSessions(['main-session-1'], open);
+    setSessionsService(sessions);
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('没有可直接打开的主 Agent 会话 ID');
+    expect(open).not.toHaveBeenCalled();
+    expect(sessions.search).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: '选择主 Agent 会话' })).toBeNull();
+  });
+
+  it('宿主导航抛错时用 toast 提示', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.ownerSessionId = 'main-session-1';
+    const open = vi.fn(() => { throw new Error('navigation failed'); });
+    setSessionsService(fakeSessions(['main-session-1'], open));
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('打开会话失败');
+    expect(open).toHaveBeenCalledWith('main-session-1');
+  });
+
   it('expands the active chain and leaves a blocked warning visible when collapsed', () => {
     const fixture = workflowFixture();
     fixture.tasks.get('t_d')!.title = '实现认证中间件';

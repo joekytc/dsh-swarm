@@ -1,8 +1,10 @@
 import type { AuditEvidence, BoardState, Chain, Task } from '../src/domain/types.js';
 import { countTrueGreenFailures } from '../src/domain/contract-budget.js';
 import { canonicalDigest } from '../src/domain/execution-contract.js';
+import { acceptanceAppliesTo } from '../src/domain/human-acceptance.js';
 import type { GreenFailureEntry, Ref, RunAssessment, RunRecord } from '../src/domain/execution-contract.js';
 import { countReviewReworks, MAX_CONTRACT_REVIEW_REWORKS } from '../src/dispatcher/phase-model.js';
+import { buildRuntimeView, type RuntimeView } from '../src/dispatcher/runtime-view.js';
 import type { KanbanEvent } from '../src/domain/types.js';
 
 export type WorkflowLineState = 'complete' | 'active' | 'pending' | 'blocked';
@@ -37,7 +39,8 @@ export function chainFilterStateOf(chain: Chain, chainTasks: Task[]): ChainFilte
   const blocked = chain.status === 'blocked' || chainTasks.some((t) => t.status === 'blocked');
   const failed = chainTasks.some((t) => t.status === 'failed');
   return {
-    executing: chain.status === 'executing' && !blocked && !failed,
+    executing: (chain.status === 'executing' || chain.status === 'awaiting-human-acceptance')
+      && !blocked && !failed,
     awaitingMergeConfirm: chain.status === 'awaiting-merge-confirm',
     blocked,
     failed,
@@ -57,6 +60,14 @@ export interface TaskCardView {
   selected: boolean;
   related: boolean;
   blockInfo: BlockInfoView | null;
+  /**
+   * The shared runtime view of this card.
+   *
+   * The board and the conversation read the same projection, so the card on
+   * the board shows the same lifecycle, the same stop reason and the same
+   * available actions as the `kanban_show` / `kanban_chain` output.
+   */
+  runtime: RuntimeView;
 }
 
 export type BlockDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
@@ -683,8 +694,75 @@ export interface ChainWorkflowView {
   blockedSummary: string | null;
   /** D23：链完成验收核对视图（completed 链若存在未确认的 audit-warning，UI 阻塞最终汇报）。 */
   audit: { warned: boolean; confirmed: boolean; evidenceCount: number; evidence: AuditEvidence[] } | null;
+  /** Task 8A：链级人工验收视图；null=该链没有人工验收项。 */
+  acceptance: ChainAcceptanceView | null;
   sortRank: number;
   lastActivityAt: number;
+}
+
+export interface ChainAcceptanceView {
+  round: number;
+  candidateDigest: string;
+  finalDTaskId: string;
+  dtReviewTaskId: string;
+  scenarios: {
+    ref: string;
+    expected: string;
+    operation: string;
+    mandatory: boolean;
+    status: 'pending' | 'passed' | 'failed' | 'unverifiable';
+  }[];
+  /** The submitted issue batches of this chain. */
+  batches: { batchId: string; round: number; issues: { ref: string; detail: string }[] }[];
+  draft: { notes: string[]; issues: { ref: string; detail: string }[] };
+  /** The accepted record, when the human accepted the current candidate. */
+  accepted: { round: number; candidateDigest: string; acceptedAt: number } | null;
+}
+
+/**
+ * Build the chain-level human acceptance view.
+ *
+ * A draft never becomes a result: only the submitted per-scenario results and
+ * the recorded acceptance are shown. A chain without a requested candidate has
+ * no acceptance panel at all.
+ */
+function acceptanceViewOf(chainId: string, state: BoardState): ChainAcceptanceView | null {
+  const index = state.acceptances;
+  const candidate = index?.candidates.get(chainId);
+  if (!candidate) return null;
+  const savedDraft = index?.drafts.get(chainId);
+  const draft = savedDraft?.chainId === candidate.chainId
+    && savedDraft.round === candidate.round
+    && savedDraft.candidateDigest === candidate.candidateDigest ? savedDraft : undefined;
+  const savedAcceptance = index?.acceptances.get(chainId);
+  const accepted = savedAcceptance && acceptanceAppliesTo(savedAcceptance, candidate)
+    ? savedAcceptance : undefined;
+  const resultsByRef = new Map<string, { status: 'pending' | 'passed' | 'failed' | 'unverifiable' }>();
+  for (const result of draft?.results ?? []) resultsByRef.set(result.ref, { status: result.status });
+  for (const result of accepted?.results ?? []) resultsByRef.set(result.ref, { status: result.status });
+  const batches = (index?.batches.get(chainId) ?? []).map(batch => ({
+    batchId: batch.batchId,
+    round: batch.round,
+    issues: batch.issues.map(issue => ({ ref: issue.ref, detail: issue.detail })),
+  }));
+  return {
+    round: candidate.round,
+    candidateDigest: candidate.candidateDigest,
+    finalDTaskId: candidate.finalDTaskId,
+    dtReviewTaskId: candidate.dtReviewTaskId,
+    draft: { notes: [...(draft?.notes ?? [])], issues: [...(draft?.issues ?? [])] },
+    scenarios: candidate.scenarios.map(scenario => ({
+      ref: scenario.ref,
+      expected: scenario.expected,
+      operation: scenario.operation,
+      mandatory: scenario.mandatory,
+      status: resultsByRef.get(scenario.ref)?.status ?? 'pending',
+    })),
+    batches,
+    accepted: accepted
+      ? { round: accepted.round, candidateDigest: accepted.candidateDigest, acceptedAt: accepted.acceptedAt }
+      : null,
+  };
 }
 
 const STATUS_LABEL: Record<Task['status'], string> = {
@@ -692,6 +770,7 @@ const STATUS_LABEL: Record<Task['status'], string> = {
   todo: '待办',
   ready: '就绪',
   running: '执行中',
+  interrupted: '执行中断',
   blocked: '受阻',
   done: '完成',
   failed: '失败',
@@ -833,7 +912,7 @@ function relatedIds(state: BoardState, chainId: string, selectedTaskId: string):
 function sortRankOf(chain: Chain, tasks: Task[]): number {
   if (chain.status === 'blocked') return 0;
   if (tasks.some((t) => t.status === 'blocked' || t.status === 'failed')) return 0;
-  if (chain.status === 'executing') return 1;
+  if (chain.status === 'executing' || chain.status === 'awaiting-human-acceptance') return 1;
   if (chain.status === 'awaiting-merge-confirm') return 2;
   if (chain.status === 'planning') return 3;
   return 4;
@@ -882,6 +961,7 @@ export function deriveWorkflowBoard(
             evidence: auditRec.evidence,
           }
         : null,
+      acceptance: acceptanceViewOf(chain.id, state),
       tasks: ordered.map((task) => ({
         task,
         contractEvidence: contractEvidenceOf(task, chain, state.events),
@@ -896,6 +976,7 @@ export function deriveWorkflowBoard(
         selected: task.id === opts.selectedTaskId,
         related: opts.selectedTaskId === task.id || related.has(task.id),
         blockInfo: blockInfoOf(task, state.events),
+        runtime: buildRuntimeView(state, task),
       })),
     });
   }
