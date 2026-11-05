@@ -1,6 +1,7 @@
 export interface WorktreeBindingInput {
     targetRepoDir: string;
     worktreeDir: unknown;
+    signal?: AbortSignal;
 }
 export type WorktreeBindingResult = {
     kind: 'bound';

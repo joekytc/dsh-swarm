@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path';
 export interface WorktreeBindingInput {
   targetRepoDir: string;
   worktreeDir: unknown;
+  signal?: AbortSignal;
 }
 
 export type WorktreeBindingResult =
@@ -19,6 +20,7 @@ export type RegisteredWorktreeResult =
 
 /** Bind an execution directory to the declared repository, including linked worktrees. */
 export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise<WorktreeBindingResult> {
+  if (input.signal?.aborted) return { kind: 'alarm-skip', reason: 'worktree identity check cancelled; command not executed' };
   if (!input.targetRepoDir || !isAbsolute(input.targetRepoDir))
     return { kind: 'alarm-skip', reason: 'target repository unavailable; command not executed' };
   if (typeof input.worktreeDir === 'string' && input.worktreeDir !== input.worktreeDir.trim())
@@ -31,8 +33,9 @@ export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise
   if (workdir !== workdir.trim())
     return { kind: 'bounce', reason: 'invalid canonical worktree directory: leading/trailing whitespace; command not executed' };
   const [targetCommon, worktreeCommon] = await Promise.all([
-    gitCommonDir(input.targetRepoDir), gitCommonDir(workdir),
+    gitCommonDir(input.targetRepoDir, input.signal), gitCommonDir(workdir, input.signal),
   ]);
+  if (input.signal?.aborted) return { kind: 'alarm-skip', reason: 'worktree identity check cancelled; command not executed' };
   if (targetCommon === null || worktreeCommon === null)
     return { kind: 'alarm-skip', reason: 'Git identity unavailable; command not executed' };
   if (targetCommon !== worktreeCommon)
@@ -56,8 +59,10 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   }
 
   const listing = await readWorktreeList(input.targetRepoDir, input.signal);
+  if (input.signal?.aborted) return { kind: 'alarm-skip', reason: 'worktree registration check cancelled; bootstrap not run' };
   if (listing.error) return { kind: 'alarm-skip', reason: 'Git worktree list unavailable; bootstrap not run: ' + listing.error };
   const entry = await findWorktree(listing.stdout, binding.workdir);
+  if (input.signal?.aborted) return { kind: 'alarm-skip', reason: 'worktree registration check cancelled; bootstrap not run' };
   if (!entry) return { kind: 'bounce', reason: 'path is not a registered worktree of the approved target repository; bootstrap not run' };
   if (!entry.branch) return { kind: 'bounce', reason: 'detached worktree cannot be used for task bootstrap; bootstrap not run' };
   const targetBranch = input.targetBranch?.trim();
@@ -113,11 +118,11 @@ async function findWorktree(stdout: string, requestedPath: string): Promise<{ br
 }
 
 /** Bound both runtime and output; any probe or canonicalization failure means unknown identity. */
-async function gitCommonDir(dir: string): Promise<string | null> {
+async function gitCommonDir(dir: string, signal?: AbortSignal): Promise<string | null> {
   try {
     const commonDir = await new Promise<string | null>((resolve) => {
       execFile('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
-        encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024, killSignal: 'SIGKILL',
+        encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024, killSignal: 'SIGKILL', signal,
       }, (error, stdout) => resolve(error ? null : stdout.trim() || null));
     });
     return commonDir && isAbsolute(commonDir) ? await realpath(commonDir) : null;

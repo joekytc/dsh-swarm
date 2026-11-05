@@ -41,10 +41,43 @@ export declare class KanbanProvider extends Service {
     /** Build a production publication coordinator over the same persisted board and artifact store. */
     contractPublicationService(): ContractPublicationService;
     private installReviewCompletionPreflight;
-    /** Install the v2 execution tools into one D agent scope. */
+    /**
+     * Install the v2 execution tools into one D or DT agent scope.
+     *
+     * The DT needs the targeted re-verification tool for its independent review;
+     * every tool still refuses a caller that is not the bound role.
+     */
     installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
     private evaluateGateV2;
+    /** Task 7A: request lint on changed files and require verified coverage.
+     *  The repository manifest chooses the command; generic scripts cannot prove
+     *  that they respected the requested scope.
+     *
+     *  The scope itself is the trusted Git difference of this round: the diff
+     *  between the bound baseline and the bound commit in the bound worktree.
+     *  The model's own `changed_files` list is only a cross-check — a delivery
+     *  submitted `changed_files` list does not define this scope. */
+    private evaluateDeliveryLint;
     private contractFailureCount;
+    /**
+     * The trusted changed-file scope of this round.
+     *
+     * The scope is the final Git worktree difference from the round's baseline,
+     * including untracked files. It never comes from delivery metadata: a model
+     * cannot declare its own scope.
+     *
+     * New V2 deliveries use their persisted task worktree anchor; rework starts
+     * at the completed source D commit rather than the original policy baseline.
+     * A round that commits in two steps is linted over both steps.
+     *
+     * `null` means the difference could not be determined — the caller then
+     * refuses the delivery instead of assuming a scope.
+     */
+    private trustedChangedFiles;
+    /** The policy baseline remains the source of the approved lint script. */
+    private approvedLintBaseline;
+    /** Verify the durable worktree binding before deriving this D task's diff base. */
+    private lintDiffBase;
     /** 环境类放行留痕计数（F4，只观测不拦截）：数同 task 已发生的「环境类」`task/gate-skipped` 事件，
      *  把本次算作第 N 次拼进 reason（`环境类放行（本任务累计第 N 次）：<原因>`）——让"闸长期环境类放行、
      *  实际没在把关"这件事在事件流里可见。E5 不变：**不计 D 的账、不消耗 bounces**，也不改 verdict。

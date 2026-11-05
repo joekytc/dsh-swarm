@@ -69,6 +69,21 @@ export class FileContractArtifactStore implements ContractArtifactStore {
       if (!(await lstat(current)).isDirectory()) throw new Error('Invalid artifact directory');
     }
   }
+  /** Re-check that a directory is still the same real directory inside the artifact root.
+   *  A concurrent rename or symlink swap after `directory()` would otherwise let a
+   *  write escape the storage root. */
+  private async assertDirectoryIdentity(path: string): Promise<void> {
+    const absolute = resolve(path);
+    const relativeToRoot = relative(this.root, absolute);
+    if (relativeToRoot.startsWith('..') || isAbsolute(relativeToRoot)) {
+      throw new Error('Artifact directory escaped the storage root');
+    }
+    const stat = await lstat(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid artifact directory');
+    const real = realpathSync(absolute);
+    const realRoot = realpathSync(this.root);
+    if (relative(realRoot, real).startsWith('..')) throw new Error('Artifact directory escaped the storage root');
+  }
   private async bytes(path: string): Promise<Buffer> {
     await this.safe(path);
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -83,11 +98,13 @@ export class FileContractArtifactStore implements ContractArtifactStore {
   }
   private async save(path: string, bytes: Buffer): Promise<void> {
     await this.directory(dirname(path));
+    await this.assertDirectoryIdentity(dirname(path));
     const temp = join(dirname(path), '.' + randomUUID() + '.tmp');
     const file = await open(temp, 'wx', 0o600);
     let failure: unknown;
     try {
       await file.writeFile(bytes); await file.sync(); await file.close();
+      await this.assertDirectoryIdentity(dirname(path));
       try { await link(temp, path); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;

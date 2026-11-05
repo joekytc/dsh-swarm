@@ -17,6 +17,8 @@ import type {
 import { canonicalDigest } from '../domain/execution-contract.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
+import { runtimeAttemptKey } from '../domain/runtime-execution.js';
+import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
 import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
@@ -35,7 +37,7 @@ export interface ContractProductionInput {
   taskId: string;
   sessionId: string;
   agentCwd: string | null;
-  action: 'red-capture' | 'd-gate';
+  action: 'red-capture' | 'd-gate' | 'dt-recheck';
 }
 
 export interface ContractProductionDeps {
@@ -269,6 +271,25 @@ export async function createContractProductionExecution(deps: ContractProduction
   let branch: string | null = null;
   let commonGitDir: string | null = null;
 
+  const matchesDeliveryAnchor = async (state: BoardState, deliveryTask: Task, workdir: string, actualBranch: string): Promise<boolean> => {
+    if (state.runtime.adoptedChains.get(deliveryTask.chainId)?.deliveryAnchorVersion !== 1) return true;
+    const anchor = state.runtime.deliveryAnchors.get(deliveryTask.id);
+    if (!anchor || anchor.chainId !== deliveryTask.chainId || anchor.taskId !== deliveryTask.id
+      || anchor.identity.target.kind !== 'task' || anchor.identity.target.chainId !== deliveryTask.chainId
+      || anchor.identity.target.taskId !== deliveryTask.id || anchor.identity.sessionId !== deliveryTask.sessionId
+      || anchor.branch !== actualBranch) return false;
+    try {
+      const common = await runGit(workdir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.code !== 0 || !isAbsolute(common.stdout.trim())) return false;
+      const [actualWorkdir, expectedWorkdir, actualCommon, expectedCommon] = await Promise.all([
+        realpath(workdir), realpath(anchor.worktreeDir), realpath(common.stdout.trim()), realpath(anchor.commonGitDir),
+      ]);
+      return actualWorkdir === expectedWorkdir && actualCommon === expectedCommon;
+    } catch {
+      return false;
+    }
+  };
+
   const resolveCurrent = async (signal?: AbortSignal): Promise<
     | { ok: true; worktreeDir: string; repo: RepoBinding; plan: PlanBody; branch: string }
     | { ok: false; result: ReturnType<typeof fail> }
@@ -277,8 +298,15 @@ export async function createContractProductionExecution(deps: ContractProduction
     const currentTask = current.tasks.get(input.taskId);
     const currentChain = currentTask ? current.chains.get(currentTask.chainId) : undefined;
     if (!currentTask || !currentChain || currentChain.executionContractVersion !== 2
-      || currentTask.chainId !== task.chainId || currentTask.assignee !== 'd' || currentTask.mode !== 'execute') {
-      return { ok: false, result: fail('needs-evidence', 'task-binding-changed', ['taskId'], 'Restore the authenticated D task binding') };
+      || currentTask.chainId !== task.chainId
+      || (input.action === 'dt-recheck'
+        ? currentTask.assignee !== 'dt' || currentTask.mode !== 'review-impl'
+        : currentTask.assignee !== 'd' || currentTask.mode !== 'execute')) {
+      return { ok: false, result: fail('needs-evidence', 'task-binding-changed', ['taskId'], 'Restore the authenticated task binding') };
+    }
+    const deliveryTask = input.action === 'dt-recheck' ? resolveDtDeliveryTask(current, currentTask) : currentTask;
+    if (!deliveryTask) {
+      return { ok: false, result: fail('needs-evidence', 'review-delivery-unavailable', ['taskId'], 'Restore one completed same-chain D delivery for this DT') };
     }
     const index = current.contracts;
     const resolved = index ? resolveContract(index, task.chainId) : null;
@@ -287,13 +315,14 @@ export async function createContractProductionExecution(deps: ContractProduction
     }
     plan = resolved.value.plan.body;
     repoBinding = resolved.value.policy.body.repo;
-    const target = resolveTargetRepoDir(currentTask, current);
+    const target = resolveTargetRepoDir(deliveryTask, current);
     if (target.kind === 'rejected') {
       return { ok: false, result: fail('needs-evidence', 'target-repo-unavailable', ['taskId'], target.reason) };
     }
-    const handoffWorktree = current.handoffs.get(task.id)?.metadata?.['worktree_dir'];
+    const deliveryMetadata = current.handoffs.get(deliveryTask.id)?.metadata;
+    const handoffWorktree = deliveryMetadata?.['worktree_dir'];
     const candidateDir = typeof handoffWorktree === 'string' && handoffWorktree.trim()
-      ? handoffWorktree.trim() : input.agentCwd;
+      ? handoffWorktree.trim() : input.action === 'dt-recheck' ? null : input.agentCwd;
     if (!candidateDir || !isAbsolute(candidateDir)) {
       return { ok: false, result: fail('needs-evidence', 'worktree-unavailable', ['worktreeDir'], 'Create and register the task feature worktree before running the contract') };
     }
@@ -305,6 +334,22 @@ export async function createContractProductionExecution(deps: ContractProduction
     });
     if (checked.kind !== 'registered') {
       return { ok: false, result: fail('needs-evidence', 'worktree-binding-unverified', ['worktreeDir'], checked.reason) };
+    }
+    if (!await matchesDeliveryAnchor(current, deliveryTask, checked.workdir, checked.branch)) {
+      return { ok: false, result: fail('needs-evidence', 'delivery-anchor-mismatch', ['worktreeDir'], 'Restore the persisted D delivery worktree and branch') };
+    }
+    if (input.action === 'dt-recheck') {
+      const deliveredBranch = deliveryMetadata?.['branch'];
+      const deliveredCommit = deliveryMetadata?.['commit_hash'];
+      const [head, status] = await Promise.all([
+        runGit(checked.workdir, ['rev-parse', 'HEAD'], signal),
+        runGit(checked.workdir, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], signal),
+      ]);
+      if (typeof deliveredBranch !== 'string' || deliveredBranch !== checked.branch
+        || typeof deliveredCommit !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(deliveredCommit)
+        || head.code !== 0 || head.stdout.trim() !== deliveredCommit || status.code !== 0 || status.stdout.length !== 0) {
+        return { ok: false, result: fail('needs-evidence', 'review-delivery-changed', ['worktreeDir'], 'Restore the recorded D delivery branch and commit') };
+      }
     }
     const common = await runGit(checked.workdir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal);
     if (common.code !== 0 || !isAbsolute(common.stdout.trim())) {
@@ -401,14 +446,47 @@ export async function createContractProductionExecution(deps: ContractProduction
       if (!active
         || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
         || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
-      if (current.tasks.get(guard.taskId)?.status !== 'running') return false;
-      await deps.service.appendContractEvent(event, guard.taskId);
+      if (guard.runtimeIdentity) {
+        if (guard.runtimeIdentity.target.kind !== 'task' || guard.runtimeIdentity.target.chainId !== guard.chainId
+          || guard.runtimeIdentity.target.taskId !== guard.taskId) return false;
+        if (event.type === 'contract/run-requested') {
+          const identity = input.action === 'dt-recheck'
+            ? deps.service.currentDtRecheckRuntimeIdentityForTask(guard.taskId, guard.runtimeIdentity.sessionId)
+            : deps.service.currentRuntimeIdentityForTask(guard.taskId, guard.runtimeIdentity.sessionId);
+          if (!identity || runtimeAttemptKey(identity) !== runtimeAttemptKey(guard.runtimeIdentity)
+            || current.tasks.get(guard.taskId)?.status !== 'running') return false;
+        } else {
+          const binding = input.action === 'dt-recheck'
+            ? current.runtime.dtRecheckRunBindings.get(guard.requestId)
+            : current.runtime.qualityRunBindings.get(guard.requestId);
+          if (!binding || runtimeAttemptKey(binding.identity) !== runtimeAttemptKey(guard.runtimeIdentity)) return false;
+        }
+      } else if (current.tasks.get(guard.taskId)?.status !== 'running') return false;
+      await deps.service.appendContractEvent(event, guard.taskId, guard.runtimeIdentity ? {
+        identity: guard.runtimeIdentity,
+        requestId: guard.requestId,
+        ...(guard.budgetSnapshot ? { budgetSnapshot: guard.budgetSnapshot } : {}),
+      } : undefined);
       return true;
     },
-    trustedEntry: async (): Promise<ContractExecutionEntry> => ({
-      action: input.action,
-      caller: { taskId: task.id, sessionId: input.sessionId, role: input.action === 'red-capture' ? 'system' : 'd' },
-    }),
+    trustedEntry: async (): Promise<ContractExecutionEntry | null> => {
+      const state = deps.service.snapshotSync();
+      const adopted = state.runtime.adoptedChains.has(task.chainId);
+      const runtimeIdentity = adopted
+        ? input.action === 'dt-recheck'
+          ? deps.service.currentDtRecheckRuntimeIdentityForTask(task.id, input.sessionId)
+          : deps.service.currentRuntimeIdentityForTask(task.id, input.sessionId)
+        : null;
+      if (adopted && !runtimeIdentity) return null;
+      return {
+        action: input.action,
+        caller: {
+          taskId: task.id, sessionId: input.sessionId,
+          role: input.action === 'red-capture' ? 'system' : input.action === 'dt-recheck' ? 'dt' : 'd',
+          ...(runtimeIdentity ? { runtimeIdentity } : {}),
+        },
+      };
+    },
     resolveWorktree: async () => {
       const resolved = await resolveCurrent();
       return resolved.ok ? resolved.worktreeDir : null;
@@ -421,6 +499,10 @@ export async function createContractProductionExecution(deps: ContractProduction
           targetBranch: repo.targetBranch,
         });
         if (checked.kind !== 'registered') return false;
+        if (input.action === 'dt-recheck') {
+          const current = await resolveCurrent();
+          if (!current.ok || current.worktreeDir !== checked.workdir || current.branch !== checked.branch) return false;
+        }
         const common = await runGit(checked.workdir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
         if (common.code !== 0 || !isAbsolute(common.stdout.trim())) return false;
         const checkedCommon = resolve(common.stdout.trim());
@@ -441,6 +523,12 @@ export async function createContractProductionExecution(deps: ContractProduction
         : requested;
       if (item.selection.kind === 'files'
         && canonicalDigest(requested) !== canonicalDigest(item.selection.values)) return [];
+      if (input.action === 'dt-recheck'
+        && (item.selection.kind === 'patterns' || item.selection.kind === 'discovery')
+        && item.selection.values.length === 0) return [];
+      if ((item.selection.kind === 'patterns' || item.selection.kind === 'discovery')
+        && item.selection.values.length > 0
+        && selected.some(ref => !matchesTddTestPattern(ref, item.selection.values))) return [];
       for (const ref of selected) {
         if (!await regularFileInside(root, ref)) return [];
       }
@@ -454,6 +542,11 @@ export async function createContractProductionExecution(deps: ContractProduction
     exec: shellExecFrom(deps.ctx),
     artifacts,
     timeoutMs: async () => deps.timeoutMs(),
+    resolveRuntimeGreenBudget: async (_request, identity, obligationId) => {
+      const budget = deps.service.runtimeGreenBudgetForTask(task.id, identity.sessionId, obligationId);
+      if (!budget || runtimeAttemptKey(budget.identity) !== runtimeAttemptKey(identity)) return null;
+      return { count: budget.count, limit: budget.limit, reservedCount: budget.reservedCount };
+    },
     now: () => Date.now(),
     createId: () => `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
   });
@@ -517,7 +610,8 @@ export async function createContractProductionExecution(deps: ContractProduction
       });
       if (checked.kind !== 'registered'
         || checked.workdir !== run.before.worktreeDir
-        || checked.branch !== run.before.branch) return false;
+        || checked.branch !== run.before.branch
+        || !await matchesDeliveryAnchor(current, sourceTask, checked.workdir, checked.branch)) return false;
       const expectedPaths = new Set([
         ...requested.selectedFiles,
         ...currentPlan.body.items.flatMap(planItem => planItem.sourceRefs),

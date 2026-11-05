@@ -8,7 +8,10 @@ import {
   flippedChecklistRefs,
   parseOpenSpecChecklist,
   resolveChainChecklistContract,
+  validateOpenSpecChecklistContractV1,
 } from '../domain/openspec-checklist.js';
+import type { OpenSpecChecklistContractV1 } from '../domain/openspec-checklist.js';
+import { normalizeChecklistReferences } from '../domain/checklist-reference.js';
 import { semanticParentDeps } from '../domain/task-parents.js';
 import type { ChecklistLifecycleVerdict, ChecklistValidator, BoardState, Handoff, ReviewIssue, Task } from '../domain/types.js';
 import type { TddPlanV1 } from '../domain/tdd-plan.js';
@@ -34,10 +37,12 @@ export interface ChecklistLifecycleDeps {
   validateTasks?(input: { tasksPath: string; execDir: string }): Promise<OpenSpecCliResult | null> | OpenSpecCliResult | null;
 }
 
-type LifecycleStage = 'd' | 'dt' | 'w3';
+type LifecycleStage = 'p' | 'd' | 'dt' | 'w3';
 
-/** 阶段识别：d:execute=D、dt:review-impl=DT、w:kb 且语义父=D（D 已终态）=W3；其余（P/PT/W2）不适用。 */
+/** 阶段识别：p:openspec=P（任务7A 清单预校验）、d:execute=D、dt:review-impl=DT、
+ *  w:kb 且语义父=D（D 已终态）=W3；其余（PT/W2）不适用。 */
 export function checklistStageOf(task: Task, state: BoardState): LifecycleStage | null {
+  if (task.assignee === 'p' && task.mode === 'openspec') return 'p';
   if (task.assignee === 'd' && task.mode === 'execute') return 'd';
   if (task.assignee === 'dt') return 'dt';
   if (task.assignee === 'w' && task.mode === 'kb') {
@@ -62,6 +67,19 @@ const fail = (reason: string): ChecklistLifecycleVerdict => ({ ok: false, reason
 const legacySkip = (chainId: string): ChecklistLifecycleVerdict => ({
   legacy: true, warning: 'checklist lifecycle skipped: legacy chain ' + chainId + ' (no checklist contract)',
 });
+
+function containsExactReference(text: string, ref: string): boolean {
+  const referenceChar = (char: string | undefined): boolean => char !== undefined && /[\p{L}\p{N}_.-]/u.test(char);
+  let from = 0;
+  for (;;) {
+    const index = text.indexOf(ref, from);
+    if (index < 0) return false;
+    const before = index > 0 ? [...text.slice(0, index)].at(-1) : undefined;
+    const after = [...text.slice(index + ref.length)][0];
+    if (!referenceChar(before) && !referenceChar(after)) return true;
+    from = index + ref.length;
+  }
+}
 
 function reworkIssueRefs(task: Task, state: BoardState): string[] | null {
   if (!task.reworkOfTaskId || !task.reworkReviewTaskId) return null;
@@ -96,6 +114,15 @@ function changedFilesOf(handoff: Handoff): string[] | null {
   const paths = files.map((file) => (file as string).trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, ''));
   if (paths.some((file) => !file || isAbsolute(file) || /^[a-zA-Z]:\//.test(file) || file.split('/').includes('..'))) return null;
   return paths;
+}
+
+/** The P delivery owns the checklist contract it declares; read it from the
+ *  delivery metadata and validate its shape before anything else is checked. */
+function resolvePContract(handoff: Handoff): OpenSpecChecklistContractV1 | null {
+  const raw = handoff.metadata['checklist_contract'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const validated = validateOpenSpecChecklistContractV1(raw);
+  return validated.ok ? validated.value : null;
 }
 
 function hasImplementationFile(files: string[], tasksPath: string): boolean {
@@ -134,6 +161,53 @@ export async function evaluateChecklistLifecycle(
   const chain = state.chains.get(task.chainId);
   // 升级前旧链无版本标记 → legacy 兼容不阻断；合同存在但链未标记 v1 视为旧链
   if (!chain || chain.checklistContractVersion !== 1) return legacySkip(task.chainId);
+  if (stage === 'p') {
+    // The plan author is still running, so its own delivery is the contract
+    // under review. A chain-level contract is only resolved once P is done.
+    const pContract = resolvePContract(handoff);
+    if (!pContract) {
+      return fail('checklist-contract-invalid: the P delivery must declare checklist_contract with checklistContractVersion 1, artifactsPath and tasksPath');
+    }
+    if (!chain.workspaceDir || !isAbsolute(chain.workspaceDir)) {
+      return fail('[checklist-contract] chain workspaceDir missing — cannot locate tasks.md');
+    }
+    const rel = relative(chain.workspaceDir, pContract.tasksPath);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      return fail('[checklist-contract] tasksPath outside chain workspace: ' + pContract.tasksPath);
+    }
+    const pMarkdown = await deps.readText(pContract.tasksPath);
+    if (pMarkdown === null) {
+      return fail('checklist-tasks-unreadable: ' + pContract.tasksPath + ' — P must create the checklist file before completing the plan card');
+    }
+    const parsed = parseOpenSpecChecklist(pMarkdown);
+    if (!parsed.ok) return fail('checklist-tasks-invalid: ' + parsed.errors.join('; '));
+    if (parsed.value.length === 0) return fail('checklist-tasks-invalid: no dsh-task markers found');
+    const declared = handoff.metadata['execution_plan'];
+    const planItems = declared && typeof declared === 'object' && !Array.isArray(declared)
+      ? (declared as { items?: unknown }).items : undefined;
+    if (Array.isArray(planItems)) {
+      const targetIds = new Set<string>();
+      for (const raw of planItems) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const ids = (raw as { targetIds?: unknown }).targetIds;
+        if (!Array.isArray(ids)) continue;
+        for (const id of ids) if (typeof id === 'string' && id.trim()) targetIds.add(id.trim());
+      }
+      if (targetIds.size > 0) {
+        const covered = new Set<string>();
+        for (const item of parsed.value) {
+          for (const targetId of targetIds) {
+            if (containsExactReference(item.text, targetId)) covered.add(targetId);
+          }
+        }
+        const missing = [...targetIds].filter(targetId => !covered.has(targetId));
+        if (missing.length > 0) {
+          return fail('checklist-target-coverage-missing: the checklist does not name the plan targets ' + missing.join(', '));
+        }
+      }
+    }
+    return finishValidation(deps, pContract.tasksPath, chain.workspaceDir);
+  }
   const resolved = resolveChainChecklistContract(state, task.chainId);
   if (resolved.kind === 'legacy') return legacySkip(task.chainId);
   if (resolved.kind === 'invalid') return fail('checklist contract invalid: ' + resolved.errors.join('; '));
@@ -163,6 +237,22 @@ export async function evaluateChecklistLifecycle(
     }
     if (docsOnly && !skippedReason) {
       return fail('checklist-tdd-skipped-missing: docs-only TddPlan requires tdd.skipped.reason');
+    }
+    if (chain.executionContractVersion === 2) {
+      if (!validCommitHash(handoff)) return fail('checklist commit_hash missing or invalid — cannot verify bound commit');
+      const baselineMarkdown = await deps.readText(contract.tasksPath);
+      if (baselineMarkdown === null) return fail('checklist baseline unreadable: ' + contract.tasksPath);
+      const baseline = parseOpenSpecChecklist(baselineMarkdown);
+      if (!baseline.ok) return fail('checklist baseline invalid: ' + baseline.errors.join('; '));
+      const approvedRefs = new Set(baseline.value.map(item => item.ref));
+      const currentRefs = new Set(items.map(item => item.ref));
+      if (approvedRefs.size !== currentRefs.size || [...approvedRefs].some(ref => !currentRefs.has(ref))) {
+        return fail('checklist-scope-violation: checklist references differ from the approved baseline');
+      }
+      const approvedText = new Map(baseline.value.map(item => [item.ref, item.text]));
+      const changedText = items.find(item => approvedText.get(item.ref) !== item.text);
+      if (changedText) return fail(`checklist-scope-violation: text changed for ref ${changedText.ref}`);
+      return finishValidation(deps, worktreeTasksPath, execDir);
     }
     const changedFiles = changedFilesOf(handoff);
     if (changedFiles === null) {
@@ -233,7 +323,28 @@ export async function evaluateChecklistLifecycle(
     const unresolvedRefs = (evidence?.issues ?? [])
       .filter((issue) => issue.resolved !== true)
       .flatMap((issue) => issue.refs ?? []);
-    const unknown = [...new Set(unresolvedRefs)].filter((ref) => !known.has(ref));
+    // A ref may be a bare logical id or a `<trusted tasks path>#<ref>`
+    // reference. Both normalize to the same logical id; an external file with
+    // the same name, a path traversal, an unknown id and a malformed ref are
+    // all refused.
+    const normalized = normalizeChecklistReferences(unresolvedRefs, {
+      tasksPath: contract.tasksPath,
+      knownRefs: [...known],
+      workspaceDir: chain.workspaceDir ?? undefined,
+    });
+    if (!normalized.ok) {
+      // A bare ref that the current checklist does not declare is the
+      // "out of scope" case the reviewer already knows; a path, a traversal or
+      // a malformed ref is a different failure.
+      if (normalized.code === 'reference-unknown') {
+        const bare = unresolvedRefs[normalized.index];
+        if (typeof bare === 'string' && !bare.includes('#')) {
+          return fail('checklist-review-refs-out-of-scope: ' + bare.trim());
+        }
+      }
+      return fail('checklist-review-refs-invalid: ' + normalized.reason);
+    }
+    const unknown = [...new Set(normalized.refs)].filter((ref) => !known.has(ref));
     if (unknown.length > 0) return fail('checklist-review-refs-out-of-scope: ' + unknown.join(', '));
     if (target?.reworkReviewTaskId && evidence?.verdict === 'pass') {
       const refs = reworkIssueRefs(target, state);

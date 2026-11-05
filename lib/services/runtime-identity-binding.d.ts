@@ -1,0 +1,15 @@
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
+/** Bind one exact Agent incarnation to the currently reserved task attempt. */
+export declare function bindRuntimeIdentity(agent: object, identityInput: RuntimeIdentity): number;
+/** True once this Agent incarnation has used the identity-aware runner setup, including while quiesced. */
+export declare function hasRuntimeIdentityBinding(agent: object): boolean;
+/** Resolve the mutable identity for existing Agent hooks; null means the Agent is fenced. */
+export declare function runtimeIdentityForAgent(agent: object, fallback?: RuntimeIdentity): RuntimeIdentity | null;
+/** Called only after cancel + whenIdle + child/terminal checks succeed for this same Agent. */
+export declare function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeIdentity): boolean;
+/** An old run's finally block may clear only its own generation, never a later binding. */
+export declare function clearRuntimeIdentityForAgent(agent: object, identityInput: RuntimeIdentity, generation: number): boolean;
+/** Freeze call ownership at admission so late result events remain bound to the attempt that admitted them. */
+export declare function bindRuntimeToolCall(agent: object, callId: string, identityInput: RuntimeIdentity): void;
+export declare function runtimeIdentityForToolCall(agent: object, callId: string): RuntimeIdentity | null;
+export declare function clearRuntimeToolCall(agent: object, callId: string, identityInput: RuntimeIdentity): boolean;

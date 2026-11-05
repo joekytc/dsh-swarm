@@ -3,6 +3,7 @@ import { evaluateChecklistLifecycle, commitDiffProvesTransition, checklistStageO
 import type { BoardState, Chain, Handoff, KanbanEvent, Task } from '../../src/domain/types.js';
 import type { OpenSpecChecklistContractV1 } from '../../src/domain/openspec-checklist.js';
 import type { TddPlanV1 } from '../../src/domain/tdd-plan.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 const contract: OpenSpecChecklistContractV1 = {
   checklistContractVersion: 1,
@@ -67,6 +68,7 @@ function makeState(options: {
     specCards: new Map(),
     handoffs: new Map(Object.entries(options.handoffs ?? {})),
     auditWarnings: new Map(),
+    runtime: emptyRuntimeIndex(),
     events: [],
   };
 }
@@ -123,17 +125,90 @@ describe('checklistStageOf', () => {
     makeTask({ id: 'w3', assignee: 'w', mode: 'kb' }),
     makeTask({ id: 'w2', assignee: 'w', mode: 'kb', parents: ['p1'] }),
   ], { p1: pHandoff, d1: { summary: 'impl', metadata: {}, completedAt: 2 } });
-  it('d:execute=D、dt=DT、w:kb 语义父 D=W3；W2（父 P 语义）与 P/PT 不适用', () => {
+  it('p:openspec=P（清单预校验）、d:execute=D、dt=DT、w:kb 语义父 D=W3；W2（父 P 语义）与 PT 不适用', () => {
     expect(checklistStageOf(state.tasks.get('d1')!, state)).toBe('d');
     expect(checklistStageOf(makeTask({ id: 'dt1', assignee: 'dt', mode: 'review-impl' }), state)).toBe('dt');
     expect(checklistStageOf(state.tasks.get('w3')!, state)).toBe('w3');
     expect(checklistStageOf(state.tasks.get('w2')!, state)).toBe('w3');
-    expect(checklistStageOf(state.tasks.get('p1')!, state)).toBeNull();
+    expect(checklistStageOf(state.tasks.get('p1')!, state)).toBe('p');
     expect(checklistStageOf(makeTask({ id: 'pt1', assignee: 'pt', mode: 'review-plan' }), state)).toBeNull();
   });
 });
 
 describe('evaluateChecklistLifecycle', () => {
+  it('does not treat a longer plan target id as an exact checklist reference', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'i', targetIds: ['T-1', 'T-10'] }] } },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({
+      [contract.tasksPath]: '- [ ] Implement T-10 <!-- dsh-task:1.1 -->',
+    }));
+    expect(verdict).toEqual({ ok: false, reason: 'checklist-target-coverage-missing: the checklist does not name the plan targets T-1' });
+  });
+
+  it('v2 checklist preserves completion checks without requiring a new commit or checklist delta', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const state = v1State([d]);
+    state.chains.set('ch-1', { ...state.chains.get('ch-1')!, executionContractVersion: 2 });
+    const handoff = dHandoff({ changed_files: [], no_code_change: {
+      commit_hash: 'abc123', scenario_refs: ['target-1'], verification_refs: ['run-1'],
+    } });
+    expect(await evaluateChecklistLifecycle(d, handoff, state, baseDeps({
+      [contract.tasksPath]: checkedAll, [worktreeTasks]: checkedAll,
+    }))).toEqual({ ok: true, validator: 'local' });
+    expect(await evaluateChecklistLifecycle(d, handoff, state, baseDeps({
+      [contract.tasksPath]: checkedAll, [worktreeTasks]: partiallyChecked,
+    }))).toEqual({ ok: false, reason: 'checklist-incomplete: 1.2' });
+  });
+
+  it('V2 rejects changed checklist item text even when refs and checkboxes match', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const state = v1State([d]);
+    state.chains.set('ch-1', { ...state.chains.get('ch-1')!, executionContractVersion: 2 });
+    const handoff = dHandoff({ changed_files: [] });
+    await expect(evaluateChecklistLifecycle(d, handoff, state, baseDeps({
+      [contract.tasksPath]: checkedAll,
+      [worktreeTasks]: '- [x] Add unapproved behavior <!-- dsh-task:1.1 -->\n- [x] Add tests <!-- dsh-task:1.2 -->',
+    }))).resolves.toEqual({ ok: false, reason: 'checklist-scope-violation: text changed for ref 1.1' });
+  });
+
+  it('P v1：清单结构/引用非法时在 P 原卡报可修字段，不进入 D', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const state = makeState({ tasks: [p] });
+    const broken = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'item-a', targetIds: ['target-a'] }] } },
+      completedAt: 1,
+    }, state, baseDeps({ [contract.tasksPath]: '- [ ] Add model <!-- dsh-task:1.1 -->' }));
+    expect(broken).toMatchObject({ ok: false });
+    expect((broken as { reason: string }).reason).toContain('checklist-target-coverage-missing');
+
+    const malformed = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract },
+      completedAt: 1,
+    }, state, baseDeps({ [contract.tasksPath]: '- not a checklist item\n' }));
+    expect(malformed).toMatchObject({ ok: false });
+    expect((malformed as { reason: string }).reason).toContain('checklist-tasks-invalid');
+
+    const missingFile = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract },
+      completedAt: 1,
+    }, state, baseDeps({}));
+    expect(missingFile).toMatchObject({ ok: false });
+    expect((missingFile as { reason: string }).reason).toContain('checklist-tasks-unreadable');
+
+    const valid = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'item-a', targetIds: ['target-a'] }] } },
+      completedAt: 1,
+    }, state, baseDeps({ [contract.tasksPath]: '- [ ] Add model for target-a <!-- dsh-task:1.1 -->' }));
+    expect(valid).toMatchObject({ ok: true });
+  });
+
   it('D v1：进度差 >0 且翻转集合 ⊆ 本卡范围 → ok（validator=local）', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const state = v1State([d]);

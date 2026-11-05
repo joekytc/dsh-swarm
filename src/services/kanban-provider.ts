@@ -1,10 +1,11 @@
 import { Service, type Context } from '@deepseek-ai/cordis';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
-import { checkWorktreeBinding } from './worktree-binding.js';
+import { checkRegisteredWorktree, checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
 import { FileEventStore } from '../domain/event-store.js';
 import { PlanningScanJournal } from './planning-scan-journal.js';
@@ -19,8 +20,15 @@ import { collectSessionTreeEvents, defaultSessionsRoot, type LiveAgentLike } fro
 import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js';
 import { delegationT12TraceResults, delegationTraceResults } from '../domain/delegation.js';
 import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
+import {
+  judgeDeliveryLint,
+  lintableChangedFiles,
+  parseLintCounts,
+  type DeliveryLintResult,
+  type DeliveryLintScope,
+} from '../domain/delivery-lint-gate.js';
 import type { EvidenceCheckSummary, GateHookVerdict, GateV2HookContext, GateV2HookResult } from '../domain/kanban-service.js';
-import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
+import { greenBudgetDecision } from '../domain/contract-budget.js';
 import {
   canonicalDigest,
   type ContractArtifactStore,
@@ -232,7 +240,7 @@ export class KanbanProvider extends Service {
       // 执行器**惰性取**（同 gate hook 口径：构造期宿主服务可能未挂载）→ null 即 could-not-replay，不阻断
       exec: () => shellExecFrom(this.ctx),
     }));
-    this.service.setGateV2Hook(async (task, _handoff, context) => this.evaluateGateV2(task, context));
+    this.service.setGateV2Hook(async (task, handoff, context) => this.evaluateGateV2(task, context, handoff));
     this.service.setContractArtifactStore(this.runtimeContractArtifacts ?? null);
     this.service.setGreenFailureLimit(configProvider.getEffective().gates?.maxTrueGreenFailures ?? 5);
     this.installReviewCompletionPreflight();
@@ -413,14 +421,19 @@ export class KanbanProvider extends Service {
     });
   }
 
-  /** Install the v2 execution tools into one D agent scope. */
+  /**
+   * Install the v2 execution tools into one D or DT agent scope.
+   *
+   * The DT needs the targeted re-verification tool for its independent review;
+   * every tool still refuses a caller that is not the bound role.
+   */
   installContractToolsForAgent(
     role: Role,
     agentCtx: Context,
     taskId: string,
     getCaller: GetToolCaller,
   ): void {
-    if (role !== 'd') return;
+    if (role !== 'd' && role !== 'dt') return;
     const registry = (agentCtx as { tools?: { register(def: unknown): () => void } }).tools;
     if (!registry) throw new Error('required tool registry unavailable for contract tools');
     const contractTools = buildContractTools({
@@ -431,7 +444,11 @@ export class KanbanProvider extends Service {
     for (const tool of contractTools) registry.register(tool);
   }
 
-  private async evaluateGateV2(task: Task, context: GateV2HookContext): Promise<GateV2HookResult> {
+  private async evaluateGateV2(
+    task: Task,
+    context: GateV2HookContext,
+    handoff?: Handoff,
+  ): Promise<GateV2HookResult> {
     const state = this.service.snapshotSync();
     const contracts = state.contracts;
     const resolved = contracts ? resolveContract(contracts, task.chainId) : null;
@@ -469,22 +486,27 @@ export class KanbanProvider extends Service {
       let run = prior;
       if (!run) {
         for (const obligationId of item.obligationIds) {
-          const limit = contracts!.budgetLimits.get(`${task.chainId}:${obligationId}`);
-          if (limit === undefined || !Number.isSafeInteger(limit) || limit <= 0) {
+          const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
+          if (!budget) {
             return { run: null, outcome: {
               ok: false, kind: 'needs-evidence', code: 'green-failure-budget-unavailable',
               paths: ['budgetLimits'], evidenceRefs: [],
               nextAction: 'Restore the adopted per-obligation GREEN failure limit before another system run',
             } };
           }
-          const count = countTrueGreenFailures(
-            [...contracts!.failureLedger.values()], task.chainId, obligationId,
-          );
+          const { count, limit } = budget;
           if (greenBudgetDecision(count, limit) === 'human-decision-required') {
             return { run: null, outcome: {
               ok: false, kind: 'needs-approval', code: 'green-failure-budget-exhausted',
               paths: [obligationId], evidenceRefs: [],
               nextAction: 'Obtain an explicit human decision before another automatic D GREEN run',
+            } };
+          }
+          if (count + budget.reservedCount >= limit) {
+            return { run: null, outcome: {
+              ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved',
+              paths: [obligationId], evidenceRefs: [],
+              nextAction: 'Wait for or reconcile the already reserved GREEN run before starting another run for this obligation',
             } };
           }
         }
@@ -524,30 +546,23 @@ export class KanbanProvider extends Service {
         } };
       }
       if (assessment.category === 'true-test-failure') {
-        for (const obligationId of run.obligationIds) {
-          const admitted = await this.service.recordContractFailure(run.id, assessment.id, obligationId);
-          if (admitted.decision === 'human-decision-required') {
-            return { run, outcome: { kind: 'true-failure', runId: run.id, failures: [{
-              obligationId, count: admitted.count, limit: admitted.limit,
-            }] } };
-          }
-        }
+        const admissions = await this.service.recordContractFailures(run.id, assessment.id, run.obligationIds);
+        const failures = admissions.map(admitted => ({
+          obligationId: admitted.entry.obligationId, count: admitted.count, limit: admitted.limit,
+        }));
         return { run, outcome: { kind: 'true-failure', runId: run.id, failures: run.obligationIds.map(obligationId => ({
-          obligationId,
-          count: this.contractFailureCount(run!.chainId, obligationId),
-          limit: contracts!.budgetLimits.get(`${run!.chainId}:${obligationId}`)!,
+          ...failures.find(value => value.obligationId === obligationId)!,
         })) } };
       }
       if (assessment.category === 'stale' || assessment.category === 'infrastructure'
-        || assessment.category === 'zero-tests') {
+        || assessment.category === 'zero-tests' || assessment.category === 'unknown') {
         return { run, outcome: {
           ok: false, kind: 'needs-evidence', code: `green-${assessment.category}`,
           paths: ['run', 'assessment'], evidenceRefs: assessment.evidenceRefs.map(value => value.id),
-          nextAction: 'Correct the execution precondition and obtain a new verified GREEN run',
+          nextAction: assessment.category === 'unknown'
+            ? 'The runner report did not confirm any executed case. Obtain a verified GREEN run whose report shows the selected cases actually ran.'
+            : 'Correct the execution precondition and obtain a new verified GREEN run',
         } };
-      }
-      if (assessment.category === 'unknown' && !run.stdout.complete && !run.stderr.complete) {
-        semanticUnknowns.push(`${item.id}: incomplete raw output`);
       }
       const current = this.service.snapshotSync();
       const currentActive = current.contracts?.active.get(task.chainId);
@@ -572,8 +587,19 @@ export class KanbanProvider extends Service {
       runRefs.push(run.id);
       lastRun = run;
     }
+    const lint = await this.evaluateDeliveryLint(task, context);
+    if (lint.kind === 'fail') {
+      const coverageUnverified = lint.reason.includes('delivery-lint-coverage-unverified');
+      return { run: lastRun, outcome: {
+        ok: false, kind: 'correctable', code: coverageUnverified ? 'delivery-lint-coverage-unverified' : 'delivery-lint-not-clean',
+        paths: ['lint'], evidenceRefs: lint.evidenceRefs,
+        nextAction: coverageUnverified
+          ? 'Provide a verified lint runner with per-file coverage before resubmitting: ' + lint.reason
+          : 'Fix the reported lint errors/warnings on the changed files and resubmit the delivery: ' + lint.reason,
+      } };
+    }
     return { run: lastRun, outcome: {
-      kind: 'ready-for-dt', runRefs, semanticUnknowns,
+      kind: 'ready-for-dt', runRefs, semanticUnknowns, lintEvidenceRefs: lint.evidenceRefs,
       completionGuard: async guard => {
         const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
         if (runs.some(run => !run)) return false;
@@ -585,9 +611,278 @@ export class KanbanProvider extends Service {
     } };
   }
 
+  /** Task 7A: request lint on changed files and require verified coverage.
+   *  The repository manifest chooses the command; generic scripts cannot prove
+   *  that they respected the requested scope.
+   *
+   *  The scope itself is the trusted Git difference of this round: the diff
+   *  between the bound baseline and the bound commit in the bound worktree.
+   *  The model's own `changed_files` list is only a cross-check — a delivery
+   *  submitted `changed_files` list does not define this scope. */
+  private async evaluateDeliveryLint(
+    task: Task,
+    context: GateV2HookContext,
+  ): Promise<
+    | { kind: 'not-applicable'; evidenceRefs: readonly string[] }
+    | { kind: 'fail'; reason: string; evidenceRefs: readonly string[] }
+  > {
+    const binding = {
+      schema: 'dsh-delivery-lint/v1',
+      chainId: task.chainId,
+      taskId: task.id,
+      policyRef: context.policyRef,
+      planRef: context.planRef,
+      worktreeDir: context.worktreeDir,
+      branch: context.branch,
+      commitHash: context.commitHash,
+    };
+    let evidenceError = '';
+    let roundBaseSha: string | null = null;
+    const persist = async (record: Record<string, unknown>): Promise<readonly string[]> => {
+      try {
+        return [await this.service.archiveDeliveryLintEvidence({ ...binding, roundBaseSha, ...record })];
+      } catch (error) {
+        evidenceError = String(error);
+        return [];
+      }
+    };
+    const fail = async (
+      code: string, reason: string, record: Record<string, unknown> = {},
+    ): Promise<{ kind: 'fail'; reason: string; evidenceRefs: readonly string[] }> => ({
+      kind: 'fail', reason,
+      evidenceRefs: await persist({ decision: 'fail', code, reason, ...record }),
+    });
+    // The trusted scope: the Git difference of this round in the bound
+    // worktree. Without it there is no scope at all — the lint gate cannot be
+    // satisfied by a self-reported list.
+    const trustedScope = await this.trustedChangedFiles(task, context);
+    if (!trustedScope) {
+      const reason = 'delivery-lint-scope-unavailable: the trusted Git difference of this round could not be determined';
+      return fail('scope-unavailable', reason, { changedFiles: null, requestedFiles: null, command: null });
+    }
+    roundBaseSha = trustedScope.baseSha;
+    const trustedFiles = trustedScope.files;
+    if (!trustedFiles.length) {
+      const evidenceRefs = await persist({
+        decision: 'not-applicable', changedFiles: [], requestedFiles: [], command: [],
+        reason: 'no changed files between the round baseline and the final worktree',
+      });
+      return evidenceRefs.length ? { kind: 'not-applicable', evidenceRefs }
+        : fail('evidence-unavailable', 'delivery-lint-evidence-unavailable: lint scope result could not be persisted');
+    }
+    const changedFiles = trustedFiles;
+    const files = lintableChangedFiles(changedFiles);
+    if (!files.length) {
+      const evidenceRefs = await persist({
+        decision: 'not-applicable', changedFiles, requestedFiles: [], command: [],
+        reason: 'the trusted Git difference contains no source-like file requiring lint',
+      });
+      return evidenceRefs.length ? { kind: 'not-applicable', evidenceRefs }
+        : fail('evidence-unavailable', 'delivery-lint-evidence-unavailable: lint scope result could not be persisted', { changedFiles, requestedFiles: [] });
+    }
+    const scope: DeliveryLintScope = {
+      changedFiles: files,
+      command: ['npm', 'run', '--silent', 'lint', '--', ...files],
+      runner: 'npm-run-lint',
+    };
+    const unavailable = async (reason: string): Promise<{ kind: 'fail'; reason: string; evidenceRefs: readonly string[] }> => {
+      const verdict = judgeDeliveryLint(scope, {
+        exitCode: null,
+        errors: null,
+        warnings: null,
+        unavailable: true,
+        outputComplete: false,
+        outputTail: reason,
+      });
+      const failureReason = verdict.kind === 'fail'
+        ? verdict.reason : 'delivery-lint-unavailable: ' + reason;
+      return fail('unavailable', failureReason, {
+        changedFiles, requestedFiles: files, scope, result: {
+          coverage: 'unverified', exitCode: null, errors: null, warnings: null,
+          unavailable: true, outputComplete: false, output: reason,
+        },
+      });
+    };
+    const baselineSha = this.approvedLintBaseline(task, context);
+    if (!baselineSha) return unavailable('approved lint baseline is unavailable');
+    const approvedManifest = await probeGit(context.worktreeDir, ['show', `${baselineSha}:package.json`]);
+    if (approvedManifest.code !== 0) return unavailable('package.json was absent from the approved baseline');
+    const approvedLintScript = lintScriptFromManifest(approvedManifest.stdout);
+    if (!approvedLintScript) return unavailable('no lint script is declared by the approved baseline');
+    const manifestPath = join(context.worktreeDir, 'package.json');
+    const manifestStat = await lstat(manifestPath).catch(() => null);
+    if (!manifestStat?.isFile() || manifestStat.isSymbolicLink()) {
+      return unavailable('worktree package.json is missing, non-regular or symbolic');
+    }
+    const manifestText = await readFile(manifestPath, 'utf8').catch(() => null);
+    if (!manifestText) return unavailable('package.json could not be read for changed source files');
+    const lintScript = lintScriptFromManifest(manifestText);
+    if (!lintScript) return unavailable('no lint script is declared for changed source files');
+    if (lintScript !== approvedLintScript) {
+      return fail('script-unapproved', 'delivery-lint-script-unapproved: worktree lint script differs from the approved baseline', {
+        changedFiles, requestedFiles: files, scope, approvedLintScript, worktreeLintScript: lintScript,
+      });
+    }
+    const exec = shellExecFrom(this.ctx);
+    if (!exec) return unavailable('host shell runner is unavailable for changed source files');
+    const outcome = await runTddCommand(
+      { exec, timeoutMs: this.runtimeConfigProvider.getEffective().gates?.timeoutMs ?? 600_000, stdoutMaxBytes: 2 * 1024 * 1024 },
+      { command: scope.command.map(quoteShellArgument).join(' '), workdir: context.worktreeDir },
+    );
+    const manifestAfter = await readFile(manifestPath, 'utf8').catch(() => null);
+    if (manifestAfter !== manifestText) {
+      return fail('script-changed-during-run', 'delivery-lint-script-changed-during-run: package.json changed while lint was executing', {
+        changedFiles, requestedFiles: files, scope, approvedLintScript,
+        worktreeLintScript: lintScript, packageJsonUnchanged: false,
+      });
+    }
+    const outputComplete = !!outcome.stdout && !!outcome.stderr
+      && !outcome.stdout.truncated && !outcome.stderr.truncated;
+    const output = outputComplete
+      ? [outcome.stdout!.text, outcome.stderr!.text].filter(Boolean).join('\n')
+      : outcome.outputTail ?? '';
+    const counts = parseLintCounts(output);
+    const result: DeliveryLintResult = {
+      exitCode: outcome.exitCode, errors: counts.errors, warnings: counts.warnings,
+      unavailable: outcome.kind === 'env', outputComplete, outputTail: output,
+    };
+    const verdict = judgeDeliveryLint(scope, result);
+    const evidenceRefs = await persist({
+      decision: verdict.kind,
+      changedFiles,
+      requestedFiles: files,
+      scope,
+      baselineSha,
+      approvedLintScript,
+      worktreeLintScript: lintScript,
+      command: outcome.command,
+      result: {
+        coverage: 'unverified',
+        exitCode: outcome.exitCode,
+        signal: outcome.signal,
+        timedOut: outcome.timedOut,
+        aborted: outcome.aborted ?? false,
+        infrastructureError: outcome.infrastructureError ?? null,
+        errors: counts.errors,
+        warnings: counts.warnings,
+        outputComplete,
+        stdout: { text: outcome.stdout?.text ?? '', truncated: outcome.stdout?.truncated ?? true },
+        stderr: { text: outcome.stderr?.text ?? '', truncated: outcome.stderr?.truncated ?? true },
+        output,
+      },
+    });
+    if (!evidenceRefs.length) {
+      return fail('evidence-unavailable', 'delivery-lint-evidence-unavailable: lint result could not be persisted' + (evidenceError ? ': ' + evidenceError : ''), {
+        changedFiles, requestedFiles: files, scope,
+      });
+    }
+    if (verdict.kind === 'fail') return { kind: 'fail', reason: verdict.reason, evidenceRefs };
+    return { kind: 'not-applicable', evidenceRefs };
+  }
+
   private contractFailureCount(chainId: string, obligationId: string): number {
-    const entries = [...(this.service.snapshotSync().contracts?.failureLedger.values() ?? [])];
-    return countTrueGreenFailures(entries, chainId, obligationId);
+    return this.service.currentGreenFailureBudget(chainId, obligationId)?.count ?? 0;
+  }
+
+  /**
+   * The trusted changed-file scope of this round.
+   *
+   * The scope is the final Git worktree difference from the round's baseline,
+   * including untracked files. It never comes from delivery metadata: a model
+   * cannot declare its own scope.
+   *
+   * New V2 deliveries use their persisted task worktree anchor; rework starts
+   * at the completed source D commit rather than the original policy baseline.
+   * A round that commits in two steps is linted over both steps.
+   *
+   * `null` means the difference could not be determined — the caller then
+   * refuses the delivery instead of assuming a scope.
+   */
+  private async trustedChangedFiles(task: Task, context: GateV2HookContext): Promise<{ files: string[]; baseSha: string } | null> {
+    const worktree = context.worktreeDir?.trim();
+    if (!worktree) return null;
+    const commit = context.commitHash?.trim();
+    if (!commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit)) return null;
+    const base = await this.lintDiffBase(task, context);
+    if (!base) return null;
+    if (this.service.snapshotSync().runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1) {
+      // Both assume-unchanged and skip-worktree let Git hide real tracked edits.
+      // Do not treat a diff over such an index as complete evidence.
+      const index = await probeGit(worktree, ['ls-files', '--cached', '-v', '-z']);
+      if (index.code !== 0 || (index.stdout !== '' && !index.stdout.endsWith('\0'))
+        || index.stdout.split('\0').filter(Boolean).some(entry => !entry.startsWith('H '))) return null;
+    }
+    const head = await probeGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']);
+    if (head.code !== 0 || head.stdout.trim() !== commit) return null;
+    const ancestor = await probeGit(worktree, ['merge-base', '--is-ancestor', base, commit]);
+    if (ancestor.code !== 0) return null;
+    // Compare the final worktree to the round anchor, not a union of intermediate
+    // commits and status: a later revert must not lint an unchanged file.
+    const round = await probeGit(worktree, [
+      'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '--diff-filter=ACMRT', '-z', base, '--',
+    ]);
+    if (round.code !== 0) return null;
+    const files = new Set(round.stdout.split('\0').filter(Boolean));
+    const status = await probeGit(worktree, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']);
+    if (status.code !== 0) return null;
+    for (const entry of status.stdout.split('\0').filter(Boolean)) {
+      if (entry.length < 4 || entry[2] !== ' ') return null;
+      const flags = entry.slice(0, 2);
+      if (flags.includes('U') || flags === 'AA' || flags === 'DD') return null;
+      if (flags === '??') files.add(entry.slice(3));
+    }
+    return { files: [...files], baseSha: base };
+  }
+
+  /** The policy baseline remains the source of the approved lint script. */
+  private approvedLintBaseline(task: Task, context: GateV2HookContext): string | null {
+    const contracts = this.service.snapshotSync().contracts;
+    const active = contracts?.active.get(task.chainId);
+    if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(context.policyRef)) return null;
+    const policy = contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+    if (!policy || canonicalDigest(policy.ref) !== canonicalDigest(active.policyRef)) return null;
+    const baseline = policy.body.repo.baselineSha;
+    return baseline && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(baseline) ? baseline : null;
+  }
+
+  /** Verify the durable worktree binding before deriving this D task's diff base. */
+  private async lintDiffBase(task: Task, context: GateV2HookContext): Promise<string | null> {
+    const worktree = context.worktreeDir;
+    if (!worktree || worktree !== worktree.trim()) return null;
+    const state = this.service.snapshotSync();
+    const active = state.contracts?.active.get(task.chainId);
+    if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(context.policyRef)) return null;
+    const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+    if (!policy || canonicalDigest(policy.ref) !== canonicalDigest(active.policyRef)) return null;
+    if (state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion !== 1) {
+      return this.approvedLintBaseline(task, context);
+    }
+    const storedTask = state.tasks.get(task.id);
+    const anchor = state.runtime.deliveryAnchors.get(task.id);
+    if (!storedTask || storedTask.chainId !== task.chainId || storedTask.assignee !== 'd' || storedTask.mode !== 'execute'
+      || storedTask.sessionId !== task.sessionId || context.taskId !== task.id || context.taskChainId !== task.chainId
+      || context.sessionId !== storedTask.sessionId || !anchor || anchor.chainId !== task.chainId || anchor.taskId !== task.id
+      || anchor.identity.target.kind !== 'task' || anchor.identity.target.chainId !== task.chainId
+      || anchor.identity.target.taskId !== task.id || anchor.identity.sessionId !== storedTask.sessionId
+      || anchor.sourceTaskId !== (storedTask.reworkOfTaskId ?? null) || anchor.branch !== context.branch
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(anchor.baseSha)
+      || anchor.initialFiles.length !== 0
+      || anchor.initialStatusSha256 !== createHash('sha256').update('').digest('hex')) return null;
+    try {
+      const registered = await checkRegisteredWorktree({
+        targetRepoDir: policy.body.repo.repoDir, worktreeDir: worktree, targetBranch: policy.body.repo.targetBranch,
+      });
+      if (registered.kind !== 'registered' || registered.branch !== anchor.branch) return null;
+      const binding = await checkWorktreeBinding({ targetRepoDir: policy.body.repo.repoDir, worktreeDir: worktree });
+      if (binding.kind !== 'bound') return null;
+      const [expectedWorktree, expectedCommon, approvedRepo, anchoredRepo] = await Promise.all([
+        realpath(anchor.worktreeDir), realpath(anchor.commonGitDir), realpath(policy.body.repo.repoDir), realpath(anchor.repoDir),
+      ]);
+      if (registered.workdir !== expectedWorktree || binding.commonDir !== expectedCommon || approvedRepo !== anchoredRepo) return null;
+      return anchor.baseSha;
+    } catch {
+      return null;
+    }
   }
 
   /** 环境类放行留痕计数（F4，只观测不拦截）：数同 task 已发生的「环境类」`task/gate-skipped` 事件，
@@ -604,6 +899,20 @@ export class KanbanProvider extends Service {
       console.error('[dsh-swarm] env-skip tally failed (observability only): ' + String(error));
     }
     return `环境类放行（本任务累计第 ${prior + 1} 次）：${reason.replace(/^环境类：/, '')}`;
+  }
+}
+
+function quoteShellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function lintScriptFromManifest(source: string): string | null {
+  try {
+    const manifest = JSON.parse(source) as { scripts?: Record<string, unknown> };
+    const lintScript = manifest.scripts?.['lint'];
+    return typeof lintScript === 'string' && lintScript.trim() ? lintScript : null;
+  } catch {
+    return null;
   }
 }
 
@@ -638,7 +947,9 @@ function findCurrentRun(
       .filter(value => value.runId === run.id);
     if (assessments.some(assessment => assessment.category === 'stale')) continue;
     const assessment = assessments[0];
-    if (assessment && (assessment.category === 'unknown' || assessment.category === 'satisfied')) return run;
+    // Only a satisfied assessment is current GREEN evidence. An `unknown`
+    // assessment never confirmed an executed case, so it cannot be reused.
+    if (assessment && assessment.category === 'satisfied') return run;
   }
   return null;
 }
@@ -1165,7 +1476,20 @@ async function gitCurrentBranch(wt: string): Promise<string | null> {
 /** Resolve the default upstream branch when the declared diff base equals the feature branch. */
 async function gitDefaultBranch(wt: string): Promise<string | null> {
   const result = await probeGit(wt, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
-  return result.code === 0 ? result.stdout.trim() || null : null;
+  if (result.code === 0) {
+    const remote = result.stdout.trim();
+    if (remote) return remote;
+  }
+  // A repository without a remote still has a local default branch. The
+  // round's baseline has to be resolvable there too, otherwise the trusted
+  // change set of the round cannot be computed at all.
+  const local = await probeGit(wt, ['config', '--get', 'init.defaultBranch']);
+  if (local.code === 0 && local.stdout.trim()) return local.stdout.trim();
+  for (const candidate of ['main', 'master']) {
+    const exists = await probeGit(wt, ['rev-parse', '--verify', '--quiet', `refs/heads/${candidate}`]);
+    if (exists.code === 0) return candidate;
+  }
+  return null;
 }
 
 async function gitShowFileDiff(wt: string, commitHash: string, relativePath: string): Promise<string | null> {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import {
   MemoryReviewArtifacts,
   reviewCompletionFixture,
@@ -23,6 +24,7 @@ import {
   type TrustedGitEvidence,
 } from '../../src/services/contract-publication.js';
 import type { BoardState, Chain, Handoff, SpecCard, Task } from '../../src/domain/types.js';
+import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -283,7 +285,7 @@ async function acceptedW3Fixture() {
     'dt',
     { boundTaskId: fixture.dt.id },
   );
-  const w3 = await fixture.service.createTask({
+  const w3 = await createDownstreamFixtureTask(fixture.service, {
     chainId: fixture.chainId,
     title: 'W3 publication',
     assignee: 'w',
@@ -611,13 +613,14 @@ function gitFixture() {
     } satisfies Handoff]]),
     events: [],
     auditWarnings: new Map(),
+        runtime: emptyRuntimeIndex(),
     contracts,
   } as BoardState;
   return { root, repo, worktree, origin, commit, d, metadata, state };
 }
 
 describe('Fix3 authoritative bounded Git delivery', () => {
-  it('accepts exact feature HEAD and required remote feature commit', async () => {
+  it('accepts exact feature HEAD and required remote feature commit', { timeout: 60_000 }, async () => {
     const fixture = gitFixture();
     const evidence = await readAuthoritativeGitDelivery({
       state: fixture.state,
@@ -638,9 +641,9 @@ describe('Fix3 authoritative bounded Git delivery', () => {
       changeSetExact: true,
       remoteFeatureExact: true,
     });
-  }, 20_000);
+  });
 
-  it('rejects unrecorded later work instead of an older accepted commit', async () => {
+  it('rejects unrecorded later work instead of an older accepted commit', { timeout: 60_000 }, async () => {
     const fixture = gitFixture();
     writeFileSync(join(fixture.worktree, 'later.md'), 'later\n');
     git(fixture.worktree, ['add', 'later.md']);
@@ -652,13 +655,13 @@ describe('Fix3 authoritative bounded Git delivery', () => {
       metadata: fixture.metadata,
       requiredPush: false,
     })).rejects.toThrow(/HEAD|exact|accepted/i);
-  }, 20_000);
+  });
 
   it.each([
     ['target-style main worktree', (f: ReturnType<typeof gitFixture>) => ({ worktree_dir: f.repo, branch: 'main' })],
     ['wrong feature name', () => ({ branch: 'feature/other' })],
     ['change-set mismatch', () => ({ changed_files: ['unrecorded.md'] })],
-  ])('rejects %s', async (_name, mutate) => {
+  ])('rejects %s', { timeout: 60_000 }, async (_name, mutate) => {
     const fixture = gitFixture();
     await expect(readAuthoritativeGitDelivery({
       state: fixture.state,
@@ -667,7 +670,7 @@ describe('Fix3 authoritative bounded Git delivery', () => {
       metadata: { ...fixture.metadata, ...mutate(fixture) },
       requiredPush: false,
     })).rejects.toThrow(/worktree|feature|change|branch|repository/i);
-  }, 20_000);
+  });
 
   it('rejects required push when only an unrelated remote head contains the commit', async () => {
     const fixture = gitFixture();

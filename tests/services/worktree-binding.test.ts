@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkWorktreeBinding } from '../../src/services/worktree-binding.js';
+import { checkRegisteredWorktree, checkWorktreeBinding } from '../../src/services/worktree-binding.js';
 
 describe('checkWorktreeBinding', () => {
   let root: string;
@@ -29,6 +29,39 @@ describe('checkWorktreeBinding', () => {
     expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: worktree })).toEqual({
       kind: 'bound', workdir: realpathSync(worktree), commonDir: realpathSync(join(repo, '.git')),
     });
+  });
+
+  it('cancels running Git identity probes promptly and fails closed', async () => {
+    const bin = join(root, 'bin');
+    const marker = join(root, 'probe-started');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'git'), '#!/bin/sh\n: > "$DSH_WORKTREE_ABORT_MARKER"\nexec /bin/sleep 8\n', { mode: 0o755 });
+    const originalPath = process.env.PATH;
+    const originalMarker = process.env.DSH_WORKTREE_ABORT_MARKER;
+    process.env.PATH = `${bin}:${originalPath ?? ''}`;
+    process.env.DSH_WORKTREE_ABORT_MARKER = marker;
+    const controller = new AbortController();
+    try {
+      const preCancelled = new AbortController();
+      preCancelled.abort();
+      expect(await checkRegisteredWorktree({ targetRepoDir: repo, worktreeDir: worktree, signal: preCancelled.signal }))
+        .toMatchObject({ kind: 'alarm-skip' });
+      expect(existsSync(marker)).toBe(false);
+      const pending = checkRegisteredWorktree({ targetRepoDir: repo, worktreeDir: worktree, signal: controller.signal });
+      const deadline = Date.now() + 3000;
+      while (!existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      expect(existsSync(marker)).toBe(true);
+      controller.abort();
+      const result = await Promise.race([
+        pending,
+        new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 800)),
+      ]);
+      expect(result).toMatchObject({ kind: 'alarm-skip' });
+    } finally {
+      controller.abort();
+      if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
+      if (originalMarker === undefined) delete process.env.DSH_WORKTREE_ABORT_MARKER; else process.env.DSH_WORKTREE_ABORT_MARKER = originalMarker;
+    }
   });
 
   it('canonicalizes symlinked repository paths', async () => {

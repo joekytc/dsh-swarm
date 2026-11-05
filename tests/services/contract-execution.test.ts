@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { OperationResult, RepoBinding, RunRecord } from '../../src/domain/execution-contract.js';
+import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { codeState, createContractExecutionFixture, SELECTED_TEST_FILE } from '../helpers/contract-execution-fixture.js';
 
 async function createExecution(fixture: ReturnType<typeof createContractExecutionFixture>) {
@@ -87,6 +88,36 @@ describe('ContractExecution', () => {
     });
   });
 
+  it('does not debit quality failures for generic FAIL text with a nonzero exit', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({
+      exitCode: 1,
+      stdout: { text: 'FAIL service initialization failed\n', truncated: false },
+    });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it('does not treat generic FAIL text as a trusted RED assertion failure', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setTrustedEntry({
+      action: 'red-capture',
+      caller: { taskId: fixture.request.taskId, sessionId: 'system-session', role: 'system' },
+    });
+    fixture.setResult({ exitCode: 1, stdout: { text: 'FAIL dependency startup\n', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run({
+      ...fixture.request, requestId: 'request-red-generic-fail', origin: 'red-capture',
+    }));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+  });
+
   it('classifies an explicit assertion failure from trusted RED capture as expected-red', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setTrustedEntry({
@@ -112,6 +143,26 @@ describe('ContractExecution', () => {
       category: 'expected-red',
       failureObligationIds: [],
     });
+  });
+
+  it.each([
+    { label: 'explicit assertion', output: 'FAIL tests/a.test.ts\nAssertionError: expected 1 to equal 2' },
+    { label: 'parsed failure summary', output: 'Tests  1 failed | 2 passed (3)' },
+  ])('records $label RED without claiming unproven implementation chronology', async ({ output }) => {
+    const fixture = createContractExecutionFixture();
+    fixture.setTrustedEntry({
+      action: 'red-capture',
+      caller: { taskId: fixture.request.taskId, sessionId: 'system-session', role: 'system' },
+    });
+    fixture.setResult({ exitCode: 1, stdout: { text: output, truncated: false } });
+    const execution = await createExecution(fixture);
+    const record = runValue(await execution.run({
+      ...fixture.request, requestId: 'request-red-order-unproven', origin: 'red-capture',
+    }));
+    const assessment = assessmentFor(fixture, record.id);
+    expect(assessment).toMatchObject({ category: 'expected-red', failureObligationIds: [] });
+    expect(assessment?.explanation).toMatch(/order.*not proven/i);
+    expect(assessment?.explanation).not.toMatch(/failure before implementation/i);
   });
 
   it('先持久 run-requested 再启动；exit 0 无报告仍为 unknown，不声称通过', async () => {
@@ -140,6 +191,116 @@ describe('ContractExecution', () => {
     expect(record.process.exitCode).toBe(0);
   });
 
+  it('exit 0 但全部跳过时保持 unknown，不合成通过', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests  2 skipped (2)', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    const assessment = assessmentFor(fixture, record.id);
+    expect(assessment).toMatchObject({ category: 'unknown', producer: 'system-adapter' });
+    expect(assessment!.explanation).toMatch(/skipped/i);
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it.each([
+    'ok 1 - unavailable # SKIP dependency missing',
+    'ok 1 - pending # TODO implementation pending',
+    'not ok 1 - pending # TODO implementation pending',
+  ])('keeps an all-skipped TAP execution unknown: %s', async (line) => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: `TAP version 13\n${line}\n1..1\n# tests 1\n`, truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it('does not debit a nonzero TAP run whose only result is TODO', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({
+      exitCode: 1,
+      stdout: { text: 'TAP version 13\nnot ok 1 - pending # TODO implementation pending\n1..1\n# tests 1\n', truncated: false },
+    });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+  });
+
+  it('keeps a passing report with a nonzero process exit unknown', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ exitCode: 1, stdout: { text: 'Tests  1 passed (1)\n', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+    expect(assessmentFor(fixture, record.id)?.explanation).toMatch(/conflict|inconsistent|nonzero/i);
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it.each([
+    { exitCode: 1, output: 'Tests  1 failed | 2 passed (2)\n' },
+    { exitCode: 0, output: 'Tests  1 failed | 2 passed (3)\n' },
+  ])('keeps a conflicting failure report unknown and does not debit it: $output', async ({ exitCode, output }) => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ exitCode, stdout: { text: output, truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+    expect(assessmentFor(fixture, record.id)?.explanation).toMatch(/conflict|inconsistent/i);
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it('exit 0 且报告缺失时保持 unknown，不把普通 FAIL 文字当成结论', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({
+      stdout: { text: 'FAIL unrelated suite\nError: could not connect to the database\n', truncated: false },
+    });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown' });
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it('报告冲突时保持 unknown 并说明冲突，不记为质量失败', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests  3 passed | 2 total', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    const assessment = assessmentFor(fixture, record.id);
+    expect(assessment).toMatchObject({ category: 'unknown' });
+    expect(assessment!.explanation).toMatch(/conflict|inconsistent/i);
+    expect([...fixture.index.failureLedger.values()]).toHaveLength(0);
+  });
+
+  it('runner 汇总声明用例失败时记为真实质量失败并进入失败账', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({
+      exitCode: 1,
+      stdout: { text: 'Tests  1 failed | 2 passed (3)', truncated: false },
+    });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({
+      category: 'true-test-failure',
+      failureObligationIds: ['obligation-tests'],
+    });
+  });
+
   it('保留 127 为运行器基础设施事实，不登记实现失败', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setResult({ exitCode: 127, stdout: { text: 'command not found', truncated: false } });
@@ -166,6 +327,88 @@ describe('ContractExecution', () => {
     expect(result).toMatchObject({ ok: false, kind: 'needs-approval', code: 'green-failure-budget-exhausted' });
     expect(fifth.events).toHaveLength(0);
     expect(fifth.trace).not.toContain('execute');
+  });
+
+  it('uses the active V2 GREEN window after lifetime history reaches the original limit', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setFailureCount(5);
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+      roundId: 'round-b', attemptId: 'attempt-b', sessionId: 'session-d',
+    };
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: { ...fixture.caller, runtimeIdentity: identity },
+    });
+    fixture.setRuntimeGreenBudget({ count: 0, limit: 5 });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.run(fixture.request);
+
+    expect(result.ok).toBe(true);
+    expect(fixture.guards[0]).toMatchObject({
+      runtimeIdentity: identity,
+      budgetSnapshot: [{ obligationId: 'obligation-tests', limit: 5, count: 0, reservedCount: 0 }],
+    });
+    expect(fixture.trace).toContain('execute');
+  });
+
+  it('fails closed when an adopted runtime attempt has no current GREEN quality window', async () => {
+    const fixture = createContractExecutionFixture();
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+      roundId: 'round-b', attemptId: 'attempt-b', sessionId: 'session-d',
+    };
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: { ...fixture.caller, runtimeIdentity: identity },
+    });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.run(fixture.request);
+
+    expect(result).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'runtime-quality-window-unavailable' });
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.events).toHaveLength(0);
+  });
+
+  it('does not start a GREEN when the last window slot is reserved by another request', async () => {
+    const fixture = createContractExecutionFixture();
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+      roundId: 'round-b', attemptId: 'attempt-b', sessionId: 'session-d',
+    };
+    fixture.setTrustedEntry({ action: 'd-gate', caller: { ...fixture.caller, runtimeIdentity: identity } });
+    fixture.setRuntimeGreenBudget({ count: 4, limit: 5, reservedCount: 1 });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.run(fixture.request);
+
+    expect(result).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved' });
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.events).toHaveLength(0);
+  });
+
+  it('reports a slot reserved between preflight and commit as a recoverable runtime interruption', async () => {
+    const fixture = createContractExecutionFixture();
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+      roundId: 'round-b', attemptId: 'attempt-b', sessionId: 'session-d',
+    };
+    fixture.setTrustedEntry({ action: 'd-gate', caller: { ...fixture.caller, runtimeIdentity: identity } });
+    fixture.setRuntimeGreenBudget({ count: 4, limit: 5, reservedCount: 0 });
+    fixture.setRuntimeGreenBudgetAtNextRequest({ count: 4, limit: 5, reservedCount: 1 });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.run(fixture.request);
+
+    expect(result).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved' });
+    expect(fixture.guards).toMatchObject([{
+      runtimeIdentity: identity,
+      budgetSnapshot: [{ obligationId: 'obligation-tests', count: 4, limit: 5, reservedCount: 0 }],
+    }]);
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.events).toHaveLength(0);
   });
 
   it('rejects a retry while the fifth failure is unadmitted so it cannot execute a sixth time', async () => {
@@ -716,6 +959,81 @@ describe('ContractExecution', () => {
     expect(result).toMatchObject({ ok: false, kind: 'technical-fault', code: 'run-interrupted' });
     expect(fixture.index.pendingRuns.get(fixture.request.requestId)?.state).toBe('interrupted');
     expect(fixture.trace).not.toContain('execute');
+  });
+
+  it('reconciles an interrupted pending run through trusted host result facts without rerunning it', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-reconciled', attemptId: 'attempt-reconciled', sessionId: 'session-d',
+        },
+      },
+    });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.reconcileInterruptedRun(fixture.request, {
+      requestId: fixture.request.requestId,
+      runId: 'reconciled-run',
+      source: 'host-result',
+      observedAt: 140,
+      process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'custom checks finished', truncated: false },
+      stderr: { text: '', truncated: false },
+    });
+
+    if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    const run = result.value;
+    expect(run).not.toBeNull();
+    expect(fixture.index.runs.get('reconciled-run')).toEqual(run);
+    expect(fixture.index.pendingRuns.get(fixture.request.requestId)?.state).toBe('interrupted');
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.trace.filter(entry => entry === 'contract/run-reconciled')).toHaveLength(1);
+    expect(assessmentFor(fixture, 'reconciled-run')).toMatchObject({ category: 'unknown' });
+
+    const changed = await execution.reconcileInterruptedRun(fixture.request, {
+      requestId: fixture.request.requestId,
+      runId: 'reconciled-run',
+      source: 'host-result',
+      observedAt: 140,
+      process: { exitCode: 1, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'FAIL', truncated: false },
+      stderr: { text: '', truncated: false },
+    });
+    expect(changed).toMatchObject({ ok: false, kind: 'correctable', code: 'reconciliation-conflict' });
+  });
+
+  it('refuses an adopted runtime reconciliation without the original persisted identity', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: { taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd' },
+    });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.reconcileInterruptedRun(fixture.request, {
+      requestId: fixture.request.requestId,
+      runId: 'unbound-reconciled-run',
+      source: 'host-result',
+      observedAt: 140,
+      process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'custom checks finished', truncated: false },
+      stderr: { text: '', truncated: false },
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      kind: 'needs-evidence',
+      code: 'reconciliation-runtime-identity-unavailable',
+    });
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.trace).not.toContain('contract/run-reconciled');
+    expect(fixture.index.runs.has('unbound-reconciled-run')).toBe(false);
   });
 
   it('dispose 取消自有 AbortSignal、终止并等待当前宿主结果后再返回', async () => {

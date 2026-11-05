@@ -1,9 +1,11 @@
-import type { ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution, ContractIndex, PlanBody, PolicyBody, Ref, RunRequest, VerificationItem } from '../domain/execution-contract.js';
+import type { ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution, ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, RunRecord, RunRequest, VerificationItem } from '../domain/execution-contract.js';
 import type { ShellRunExec } from './shell-runner.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 export interface ContractExecutionCaller {
     taskId: string;
     sessionId: string;
     role: 'd' | 'dt' | 'system';
+    runtimeIdentity?: RuntimeIdentity;
 }
 export interface ContractExecutionEntry {
     action: RunRequest['origin'];
@@ -20,7 +22,10 @@ export interface ContractExecutionCommitGuard {
         obligationId: string;
         limit: number;
         count: number;
+        reservedCount: number;
     }[];
+    /** Attempt that owns this run; late results may settle only its persisted run binding. */
+    runtimeIdentity?: RuntimeIdentity;
 }
 export interface ContractExecutionDependencies {
     getIndex(): Promise<ContractIndex>;
@@ -54,6 +59,11 @@ export interface ContractExecutionDependencies {
     exec: ShellRunExec | null;
     artifacts: ContractArtifactStore;
     timeoutMs(item: VerificationItem): Promise<number>;
+    resolveRuntimeGreenBudget?(request: RunRequest, identity: RuntimeIdentity, obligationId: string): Promise<{
+        count: number;
+        limit: number;
+        reservedCount: number;
+    } | null>;
     now(): number;
     createId(): string;
 }
@@ -61,6 +71,24 @@ export interface ManagedContractExecution extends ContractExecution {
     /** Abort only executions owned by this service and await their result projections. */
     cancelTask(taskId: string): Promise<void>;
     dispose(): Promise<void>;
+    /** Settle a persisted interrupted pending run from trusted host result facts. */
+    reconcileInterruptedRun(request: RunRequest, observation: {
+        requestId: string;
+        runId: string;
+        source: 'host-result';
+        observedAt: number;
+        process: RunRecord['process'];
+        stdout: {
+            text: string;
+            truncated: boolean;
+            spillPath?: string;
+        };
+        stderr: {
+            text: string;
+            truncated: boolean;
+            spillPath?: string;
+        };
+    }): Promise<OperationResult<RunRecord>>;
 }
 export declare function codeStateInputDigest(state: Omit<CodeState, 'inputDigest'>): string;
 /** Serialize argv to the host's documented bash command string without exposing shell metacharacters. */

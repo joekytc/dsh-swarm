@@ -1,0 +1,27 @@
+import type { RuntimeTarget } from '../domain/runtime-execution.js';
+export interface RuntimeContinueCommand {
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    continuationNote?: string;
+}
+export interface RuntimeUserInputProof extends RuntimeContinueCommand {
+    sessionId: string;
+    rpcId: string;
+    messageId: string;
+    callId: string;
+    toolName: string;
+}
+/** Only a complete, explicit command in the current user RPC can authorize recovery. */
+export declare function parseRuntimeContinueCommand(text: string): RuntimeContinueCommand | null;
+/**
+ * Captures post-commit session events. Missing/raced events fail closed; tool
+ * arguments never supply the target, interruption, or authorization text.
+ */
+export declare class RuntimeUserInputEvidence {
+    private readonly users;
+    private readonly calls;
+    observe(sessionId: string, event: unknown): void;
+    resolve(sessionId: string, callId: string, toolName: string): RuntimeUserInputProof | null;
+    clear(sessionId: string): void;
+    clearAll(): void;
+}

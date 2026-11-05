@@ -12,6 +12,7 @@ import {
   type TrustedGitEvidence,
 } from '../../src/services/contract-publication.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { sha256Utf8 } from '../../src/domain/tdd-plan-fingerprint.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -26,6 +27,7 @@ import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import { buildCompletionMessage } from '../../src/domain/im-message.js';
 import type { PublicationRecord } from '../../src/domain/execution-contract.js';
+import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -62,7 +64,7 @@ async function acceptedW3Fixture(staleHistory = false, canonicalDParent = false)
     { boundTaskId: fixture.dt.id },
   );
   const service = fixture.service;
-  const task = await service.createTask({
+  const task = await createDownstreamFixtureTask(service, {
     chainId: fixture.chainId,
     title: 'W3 publication',
     assignee: 'w',
@@ -120,7 +122,7 @@ async function w2Fixture() {
     }) as Record<string, unknown>,
     completedAt: 20,
   }, 'p', { boundTaskId: plan.id });
-  const task = await fixture.service.createTask({
+  const task = await createDownstreamFixtureTask(fixture.service, {
     chainId: fixture.chainId,
     title: 'W2 publication',
     assignee: 'w',
@@ -383,7 +385,7 @@ describe('trusted v2 publication coordinator', () => {
     expect([...state.contracts!.planProposals.values()].filter(proposal =>
       proposal.chainId === fixture.chainId)).toHaveLength(1);
 
-    const task = await fixture.service.createTask({
+    const task = await createDownstreamFixtureTask(fixture.service, {
       chainId: fixture.chainId,
       title: 'W2 publication after replay',
       assignee: 'w',
@@ -743,6 +745,7 @@ describe('trusted v2 publication coordinator', () => {
         specCards: new Map(),
         handoffs: new Map(),
         auditWarnings: new Map(),
+        runtime: emptyRuntimeIndex(),
         events: [],
       },
       chainId: finalD.chainId,

@@ -4,7 +4,7 @@ export interface ContractProductionInput {
     taskId: string;
     sessionId: string;
     agentCwd: string | null;
-    action: 'red-capture' | 'd-gate';
+    action: 'red-capture' | 'd-gate' | 'dt-recheck';
 }
 export interface ContractProductionDeps {
     service: KanbanService;

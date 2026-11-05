@@ -21,8 +21,9 @@ export interface ChecklistLifecycleDeps {
         execDir: string;
     }): Promise<OpenSpecCliResult | null> | OpenSpecCliResult | null;
 }
-type LifecycleStage = 'd' | 'dt' | 'w3';
-/** 阶段识别：d:execute=D、dt:review-impl=DT、w:kb 且语义父=D（D 已终态）=W3；其余（P/PT/W2）不适用。 */
+type LifecycleStage = 'p' | 'd' | 'dt' | 'w3';
+/** 阶段识别：p:openspec=P（任务7A 清单预校验）、d:execute=D、dt:review-impl=DT、
+ *  w:kb 且语义父=D（D 已终态）=W3；其余（PT/W2）不适用。 */
 export declare function checklistStageOf(task: Task, state: BoardState): LifecycleStage | null;
 /** 绑定提交 diff 中某 ref 是否从 [ ] 变为 [x]（CRLF 已归一）。 */
 export declare function commitDiffProvesTransition(diff: string, ref: string): boolean;

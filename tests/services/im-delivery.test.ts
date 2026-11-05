@@ -9,6 +9,7 @@ import { wireImDelivery, resolveTarget, resolveTargetId, chooseBot, matchBotAnsw
 import type { ProbeResult } from '../../src/services/im-bot-probe.js';
 import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/types.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 function fakeCtx(dshIm: unknown) {
   return { get: (name: string) => (name === 'dshIm' ? dshIm : undefined) } as never;
@@ -386,7 +387,7 @@ function st(chains: Chain[], tasks: Task[], events: KanbanEvent[]): BoardState {
   return {
     chains: new Map(chains.map((c) => [c.id, c])),
     tasks: new Map(tasks.map((x) => [x.id, x])),
-    specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), events,
+    specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events,
   };
 }
 /** 合法 W3 收尾链：d(execute,done) + w3(kb,done)，最后完成事件 at=lastAt。 */
