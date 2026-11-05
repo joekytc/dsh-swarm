@@ -261,6 +261,20 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
     expect(guard({ name: 'bash', arguments: { command: 'git -C /ws/main log --oneline -5' } } as never)).toBeUndefined();
     expect(guard({ name: 'bash', arguments: { command: 'git show HEAD' } } as never)).toBeUndefined();
   });
+  it('P 允许显式 Git 查询形态，拒绝双用途子命令的写形态与未知 verb', () => {
+    for (const command of [
+      'git branch --show-current', 'git branch --list', 'git remote -v', 'git stash list',
+      'git worktree list', 'git tag -l', 'git config --get user.name',
+    ]) expect(guard({ name: 'bash', arguments: { command } } as never), command).toBeUndefined();
+    for (const command of [
+      'git branch feature', 'git branch -D feature', 'git tag v1', 'git tag -d v1',
+      'git remote add origin url', 'git remote set-url origin url', 'git stash pop',
+      'git worktree add ../wt', 'git config user.name Alice', 'git checkout main',
+      'git switch main', 'git merge main', 'git rebase main', 'git reset --hard',
+      'git push origin main', 'git mystery-action',
+    ]) expect(guard({ name: 'bash', arguments: { command } } as never) ?? 'allowed', command).toContain('git');
+    expect(guard({ name: 'bash', arguments: { command: 'git status && git branch feature' } } as never)).toContain('git');
+  });
   it('P 只读 Git 查询拒绝输出文件与 fsck lost-found 写参数', () => {
     for (const command of [
       'git diff --output=/ws/main/src/leak.ts HEAD',
@@ -1211,6 +1225,49 @@ describe('checklist runtime contract guards', () => {
   });
 });
 
+
+describe('PRD collection global execution guard', () => {
+  it('allows only web_fetch, skill, and the PRD child exact read-only MCP grant', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, unknown>;
+    const register = module['registerPrdCollectChild'] as ((id: string, mcpTools?: string[]) => void) | undefined;
+    const unregister = module['unregisterPrdCollectChild'] as ((id: string) => void) | undefined;
+    const registerParent = module['registerPrdCollectParent'] as ((id: string, mcpTools?: string[]) => void) | undefined;
+    const unregisterParent = module['unregisterPrdCollectParent'] as ((id: string) => void) | undefined;
+    const isChild = module['isPrdCollectChild'] as ((agent: unknown) => boolean) | undefined;
+    const guard = module['buildPrdCollectGuard'] as (() => (execution: { name?: string; agent?: unknown }) => string | undefined) | undefined;
+    expect(register).toBeTypeOf('function');
+    expect(unregister).toBeTypeOf('function');
+    expect(registerParent).toBeTypeOf('function');
+    expect(unregisterParent).toBeTypeOf('function');
+    expect(isChild).toBeTypeOf('function');
+    expect(guard).toBeTypeOf('function');
+    if (!register || !unregister || !registerParent || !unregisterParent || !isChild || !guard) return;
+
+    const child = { session: { header: { id: 'prd-child', parentSession: 'prd-parent', origin: 'subagent' } } };
+    const allowedMcp = ['mcp__huashu-chrome__read_text', 'mcp__gitlab__search_repositories'];
+    register('prd-child', allowedMcp);
+    try {
+      const check = guard();
+      expect(isChild(child)).toBe(true);
+      expect(check({ name: 'web_fetch', agent: child })).toBeUndefined();
+      expect(check({ name: 'skill', agent: child })).toBeUndefined();
+      expect(check({ name: 'mcp__huashu-chrome__read_text', agent: child })).toBeUndefined();
+      expect(check({ name: 'mcp__gitlab__search_repositories', agent: child })).toBeUndefined();
+      expect(check({ name: 'mcp__huashu-chrome__act', agent: child })).toContain('prd-collect');
+      expect(check({ name: 'mcp__gitlab__update_issue', agent: child })).toContain('prd-collect');
+      expect(check({ name: 'bash', agent: child })).toContain('prd-collect');
+      expect(check({ name: 'web_fetch', agent: { session: { header: { id: 'other', origin: 'subagent' } } } })).toBeUndefined();
+    } finally { unregister('prd-child'); }
+
+    const pendingChild = { session: { header: { id: 'pending', parentSession: 'prd-parent', origin: 'subagent' } } };
+    registerParent('prd-parent', allowedMcp);
+    try {
+      expect(guard()({ name: 'mcp__huashu-chrome__read_text', agent: pendingChild })).toBeUndefined();
+      expect(guard()({ name: 'mcp__huashu-chrome__act', agent: pendingChild })).toContain('prd-collect');
+    } finally { unregisterParent('prd-parent'); }
+    expect(guard()({ name: 'mcp__huashu-chrome__read_text', agent: pendingChild })).toBeUndefined();
+  });
+});
 
 describe('prefetch global execution guard', () => {
   const CHILD = 'prefetch-child-1';

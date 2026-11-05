@@ -4,6 +4,7 @@ import { type PresetCtxLike } from '../dispatcher/session-preset.js';
 export interface ToolExecContext {
     agent?: unknown;
     signal?: AbortSignal;
+    callId?: string;
 }
 export interface ToolCaller {
     actor: Actor;

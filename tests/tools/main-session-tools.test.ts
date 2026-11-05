@@ -596,7 +596,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
       });
       OPENSPEC_FIRST_CARD.timeoutMs = 20;
       OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const result = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceAlias } } } }) as { approved?: boolean; reason?: string };
+      const result = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-symlink-test', agentPreset: 'swarm', cwd: workspaceAlias } } } }) as { approved?: boolean; reason?: string };
       expect(result.reason).not.toBe('workspace-mismatch');
       expect(result.approved).toBe(true);
       const chain = [...(await svc.snapshot()).chains.values()][0];
@@ -621,7 +621,7 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
         checklist: validChecklist, checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-wm2-test', agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
       expect(res.kind).toBe('openspec');
       expect(res.reason).not.toBe('workspace-mismatch');
       // workspaceDir=null 不触发闸2；exec 无 headerCwd → 恢复补捕解析 null → 走 workspace-unknown fail-fast
@@ -667,7 +667,7 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
         checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; reason?: string; guidance?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-cap0-test', agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; reason?: string; guidance?: string };
       expect(res.approved).toBe(false);
       expect(res.reason).toBe('clarification-incomplete: capabilities');
       expect(res.guidance).toContain('/plan:');
@@ -694,7 +694,7 @@ describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
         }) as never, checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-cap1-test', agentPreset: 'swarm', cwd: workspaceDir } } } }) as { approved?: boolean; chainId?: string };
       expect(res.approved).toBe(true);
       expect((await svc.snapshot()).chains.get(res.chainId!)!.capabilities).toEqual(CAPABILITIES);
     } finally {
@@ -749,7 +749,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
         checklist: checklistWith(workspaceDir), checklistRef: 'projects/ws/checklists/session_main.md',
         checklistSource: 'kb', requirementName: '优化登录',
       });
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-recovery1-test', agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; approved?: boolean; reason?: string; chainId?: string };
       expect(planningBySession.get('session_main')?.workspaceDir).toBe(workspaceDir); // 补捕①回写 planningBySession
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(true); // 不再 workspace-unknown
@@ -776,7 +776,7 @@ describe('kanban_route /openspec: 恢复路径补捕 cwd', () => {
         checklistSource: 'kb', requirementName: '优化登录',
       });
       const before = (await svc.snapshot()).chains.size;
-      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string };
+      const res = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { id: 'session-main-recovery2-test', agentPreset: 'swarm' } } } }) as { kind: string; approved?: boolean; reason?: string };
       expect(res.kind).toBe('openspec');
       expect(res.reason).toBe('workspace-unknown');
       expect(res.approved).toBe(false);
@@ -1272,7 +1272,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       const { svc, registry } = setup(dir);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, cwd: workspaceDir } } } };
+      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, id: 'session-real-main-integration', cwd: workspaceDir } } } };
       // 1) intent:'plan' 捕获规划上下文（workspaceDir 指向现存测试目录）
       const plan = await route.execute({ message: '帮我做个登录页', intent: 'plan' }, exec) as { kind: string };
       expect(plan.kind).toBe('plan');
@@ -1295,6 +1295,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       const state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
       expect(state.chains.get(res.chainId!)!.status).toBe('executing');
+      expect(state.chains.get(res.chainId!)!.ownerSessionId).toBe('session-real-main-integration');
     } finally {
       planningBySession.delete('session_main');
       rmSync(workspaceDir, { recursive: true, force: true });
@@ -1431,6 +1432,75 @@ describe('sms_send 工具', () => {
 });
 
 describe('buildSpawnPrdCollect (采集子代理缝)', () => {
+  it('uses a late activation-only subagents runtime and preserves the PRD tool allowlist', async () => {
+    const services: Record<string, unknown> = {};
+    const handlers = new Map<string, (event: { agent: unknown }) => unknown>();
+    const visibleTools = [
+      'web_fetch', 'skill',
+      'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__navigate',
+      'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query',
+      'mcp__huashu-chrome__network', 'mcp__huashu-chrome__scroll',
+      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
+      'mcp__huashu-chrome__act', 'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch',
+      'mcp__gitlab__search_repositories', 'mcp__gitlab__get_merge_request', 'mcp__gitlab__get_commit',
+      'mcp__yapi-auto-mcp__yapi_global_search_apis', 'mcp__yapi-auto-mcp__yapi_save_api',
+      'mcp__gitlab__update_issue', 'mcp__other__get_or_delete_data', 'mcp__other__searchAndDelete',
+      'mcp__local__search_only', 'mcp_connector_policy',
+    ];
+    const schemas = vi.fn((scope?: object) => {
+      if (scope !== undefined) expect(scope).toBe(PARENT);
+      const names = scope ? visibleTools : visibleTools.filter((name) => name !== 'mcp__local__search_only');
+      return names.map((name) => ({ name, description: name, parameters: {} }));
+    });
+    services.tools = { schemas };
+    const ctx = {
+      get: (name: string) => services[name],
+      on: (event: string, listener: (event: { agent: unknown }) => unknown) => { handlers.set(event, listener); return () => {}; },
+    } as unknown as Context;
+    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, unknown>;
+    const registerScope = toolsets['registerPrdCollectToolScope'] as ((context: Context) => void) | undefined;
+    expect(registerScope).toBeTypeOf('function');
+    if (!registerScope) return;
+    registerScope(ctx);
+
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+    expect(spawn).toBeTypeOf('function');
+
+    const restrict = vi.fn();
+    const child = { session: { header: { id: 'prd-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas } } };
+    const activation = vi.fn(async (_spec: Record<string, unknown>) => {
+      handlers.get('agent/created')?.({ agent: child });
+      return {
+        childId: 'prd-child',
+        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'collected' }] }),
+        dispose: vi.fn(async () => undefined),
+      };
+    });
+    services.subagents = {
+      startActivation: activation,
+      getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }),
+    };
+
+    await expect(spawn!('collect', '/ws/repo', PARENT)).resolves.toBe('collected');
+    expect(activation).toHaveBeenCalledOnce();
+    expect(schemas).toHaveBeenCalledWith(PARENT);
+    const spec = activation.mock.calls[0]![0] as { provider: string; label: string; request: Record<string, unknown> };
+    expect(spec.provider).toBe('spawn');
+    expect(spec.label).toBe('prd-collect');
+    expect(spec.request.maxDepth).toBe(1);
+    expect((spec.request.prompt as Array<{ text: string }>)[0]!.text).toContain('huashu-chrome');
+    expect((spec.request.prompt as Array<{ text: string }>)[0]!.text).toContain('MCP 采集兜底');
+    expect(restrict).toHaveBeenCalledWith({ allow: [
+      'web_fetch', 'skill',
+      'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__navigate',
+      'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query',
+      'mcp__huashu-chrome__network', 'mcp__huashu-chrome__scroll',
+      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
+      'mcp__gitlab__search_repositories', 'mcp__gitlab__get_merge_request', 'mcp__gitlab__get_commit',
+      'mcp__yapi-auto-mcp__yapi_global_search_apis',
+    ] });
+  });
+
   it('buildSpawnPrdCollect: 白名单缝启动 + 技能目录枚举进 prompt', async () => {
     const start = vi.fn(async (_name: string, _request: Record<string, unknown>) => ({
       id: 'sub-1',
@@ -1439,7 +1509,7 @@ describe('buildSpawnPrdCollect (采集子代理缝)', () => {
     }));
     const ctx = { get: (k: string) => (k === 'subagents' ? { start } : undefined) } as unknown as Context;
     const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome', 'web-access'])!;
-    const out = await spawn('prompt-body', '/ws/repo', { id: 'agent-main' } as never, new AbortController().signal);
+    const out = await spawn('prompt-body', '/ws/repo', PARENT, new AbortController().signal);
     expect(out).toContain('blocked');
     const req = start.mock.calls[0]![1] as { label: string; prompt: Array<{ text: string }>; toolFilter: { allow: string[] } };
     expect(req.label).toBe('prd-collect');

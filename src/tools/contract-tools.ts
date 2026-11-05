@@ -17,7 +17,7 @@ export interface ContractExecutionFactoryInput {
   taskId: string;
   sessionId: string;
   agentCwd: string | null;
-  action: 'red-capture' | 'd-gate';
+  action: 'red-capture' | 'd-gate' | 'dt-recheck';
 }
 
 export interface ContractToolDeps {
@@ -336,6 +336,100 @@ function captureRedTool(deps: ContractToolDeps) {
   });
 }
 
+/**
+ * The DT's targeted re-verification.
+ *
+ * The approved rule is that the DT reviews the approved scenarios, the
+ * implementation call path, the assertions and the execution ownership, and
+ * re-verifies the doubts and risks it found — it does not repeat the whole
+ * suite instead of reviewing. This tool runs exactly one approved automated
+ * item on the current code and records it as a `dt-recheck` run, so the DT's
+ * own targeted verification is a first-class, persisted fact.
+ */
+function dtRecheckTool(deps: ContractToolDeps) {
+  return defineTool({
+    name: 'kanban_dt_recheck',
+    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, the exact concrete files and the doubt you are checking. The system fixes the caller, session, task, origin, argv, worktree and source evidence from persisted state; arbitrary commands are rejected.',
+    parameters: {
+      itemId: { type: 'string', required: true },
+      selectedFiles: { type: 'array', required: true, items: { type: 'string' } },
+      doubt: { type: 'string', required: true },
+    },
+    output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    async execute(args: {
+      itemId?: unknown;
+      selectedFiles?: unknown;
+      doubt?: unknown;
+    }, exec?: ToolExecContext) {
+      const json = (value: unknown): JsonValue => value as JsonValue;
+      const exact = exactArgs(args, ['itemId', 'selectedFiles', 'doubt']);
+      if (typeof exact['itemId'] !== 'string' || !exact['itemId'].trim()) {
+        throw new Error('itemId must be a non-empty string');
+      }
+      if (!Array.isArray(exact['selectedFiles']) || exact['selectedFiles'].length === 0
+        || exact['selectedFiles'].some(value => typeof value !== 'string' || !value.trim())) {
+        throw new Error('selectedFiles must be a non-empty array of strings');
+      }
+      if (typeof exact['doubt'] !== 'string' || !exact['doubt'].trim()) {
+        throw new Error('doubt must be a non-empty string');
+      }
+      const caller = deps.getCaller(exec);
+      if (caller.actor !== 'dt' || !caller.boundTaskId) {
+        throw new Error('permission denied: the targeted re-verification is reserved for the authenticated bound DT task');
+      }
+      const task = scopedTask(deps.kanban.snapshotSync(), caller);
+      const identity = sessionIdentity(exec, task.id);
+      const index = deps.kanban.snapshotSync().contracts;
+      const resolved = index ? resolveContract(index, task.chainId) : null;
+      if (!resolved?.ok || !resolved.value.plan) {
+        return json(typedFailure(
+          'needs-evidence',
+          'active-contract-unavailable',
+          ['policyRef', 'planRef'],
+          'Restore the approved policy and adopted plan before the targeted re-verification',
+        ));
+      }
+      const item = resolved.value.plan.body.items.find(value => value.id === exact['itemId']);
+      if (!item || item.method !== 'automated') {
+        return json(typedFailure(
+          'correctable',
+          'verification-item-not-executable',
+          ['itemId'],
+          'Select an automated item from the current adopted plan',
+        ));
+      }
+      if (!deps.executionFor) {
+        return json(typedFailure(
+          'needs-evidence',
+          'execution-capability-unavailable',
+          ['shell'],
+          'Restore the production contract execution adapter and host shell capability',
+        ));
+      }
+      const request: RunRequest = {
+        requestId: deps.createRequestId?.() ?? randomUUID(),
+        chainId: task.chainId,
+        taskId: task.id,
+        itemId: item.id,
+        origin: 'dt-recheck',
+        expectedPolicyRef: resolved.value.policy.ref,
+        expectedPlanRef: resolved.value.plan.ref,
+        selectedFiles: exact['selectedFiles'] as string[],
+      };
+      const execution = await deps.executionFor({
+        taskId: task.id,
+        sessionId: identity.sessionId,
+        agentCwd: identity.agentCwd,
+        action: 'dt-recheck',
+      });
+      const result = await execution.run(request, exec?.signal);
+      return json(result.ok
+        ? { ...result, doubt: exact['doubt'] }
+        : result);
+    },
+  });
+}
+
 export function buildContractTools(deps: ContractToolDeps) {
-  return [inspectOnlyReadTool(deps), captureRedTool(deps), requestRevisionTool(deps)];
+  return [inspectOnlyReadTool(deps), captureRedTool(deps), dtRecheckTool(deps), requestRevisionTool(deps)];
 }

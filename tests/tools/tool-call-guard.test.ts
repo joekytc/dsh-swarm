@@ -623,4 +623,25 @@ describe('guardToolDefinition', () => {
     expect(limitBlocks).toBe(1);
     vi.useRealTimers();
   });
+
+  it('defers runtime-identified V2 calls to the persisted per-round execution guard', async () => {
+    let executions = 0;
+    let legacyLimitCalls = 0;
+    const base = defineTool({
+      name: 'kanban_comment', description: 'Comment',
+      parameters: { body: { type: 'string', required: true } },
+      output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      async execute(args) { executions++; return args; },
+    });
+    const guarded = guardToolDefinition(base, {
+      taskId: 't_runtime-managed', runtimeManaged: true,
+      onLimit: async () => { legacyLimitCalls++; return { blocked: true, message: 'legacy limit' }; },
+    });
+    const exec = { agent: { session: { header: { id: 'runtime-managed-session' } } } } as never;
+
+    for (let index = 0; index < 12; index++) await guarded.execute({ body: `call-${index}` }, exec);
+
+    expect(executions).toBe(12);
+    expect(legacyLimitCalls).toBe(0);
+  });
 });

@@ -5,11 +5,12 @@ import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
 import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
+import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { canonicalizeAuthorizationPath } from '../../src/dispatcher/target-repo.js';
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import type { Actor } from '../../src/domain/permissions.js';
+import type { KanbanEvent, Task } from '../../src/domain/types.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,43 @@ describe('kanban tools', () => {
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')!;
     const def = create as unknown as { execute(args: unknown): Promise<unknown> };
     await expect(def.execute({ chainId, title: 'x', assignee: 'd', mode: 'align' })).rejects.toThrow(/denied/);
+  });
+  it('refuses a V2 stage create when runtime adoption is absent', async () => {
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'kb-tool-unadopted-')));
+    const chainId = 'v2-unadopted';
+    const at = Date.now();
+    await store.append({
+      chainId, taskId: null, kind: 'chain/created', author: 'system', at,
+      payload: {
+        id: chainId, title: 'v2', status: 'executing', rootTaskId: null, specCardId: null,
+        ownerSessionId: 'owner', workspaceDir: tmpdir(), checklistContractVersion: null,
+        executionContractVersion: 2, capabilities: null, createdAt: at,
+      },
+    });
+    const service = new KanbanService(store);
+    const create = buildKanbanTools(service, () => ({ actor: 'v' }))
+      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as {
+        execute(args: unknown, exec: { callId: string }): Promise<unknown>;
+      };
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({
+      chainId, title: 'P', assignee: 'p', mode: 'openspec',
+    }, { callId: 'real-tool-call' })).rejects.toThrow(/adopt|admission/i);
+
+    expect(service.snapshotSync().events).toHaveLength(before);
+    expect([...service.snapshotSync().tasks.values()]).toHaveLength(0);
+  });
+  it('keeps legacy tool creation available without an execution context', async () => {
+    const { service, chainId } = await fresh();
+    const create = buildKanbanTools(service, () => ({ actor: 'v' }))
+      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as {
+        execute(args: unknown): Promise<{ id: string; assignee: string }>;
+      };
+
+    const created = await create.execute({ chainId, title: 'legacy P', assignee: 'p', mode: 'openspec' });
+    expect(created.assignee).toBe('p');
+    expect(service.snapshotSync().tasks.get(created.id)?.title).toBe('legacy P');
   });
   it('bound complete works via closure', async () => {
     const { service, chainId } = await fresh();
@@ -376,6 +414,184 @@ describe('kanban_create assembles the D target bindings from the approved chain'
     }, 'human');
   }
 
+
+  /**
+   * The orchestration round a V stage card is created under.
+   *
+   * The d phase needs its canonical w2 parent to be a completed delivery, so
+   * the helper materializes that parent first.
+   */
+  async function prepareDPhase(service: KanbanService, chainId: string): Promise<void> {
+    const state = service.snapshotSync();
+    const active = state.contracts?.active.get(chainId);
+    if (active?.planRef) return;
+    if (!active) throw new Error('D phase fixture requires the approved V2 policy');
+    const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+    if (!policy) throw new Error('D phase fixture policy is unavailable');
+    const p: Task = {
+      id: 'p-d-phase', chainId, title: 'P', body: '', assignee: 'p', status: 'todo', mode: 'openspec',
+      priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+      sessionId: 'kbn-p-d-phase', reworkOfTaskId: null, resumeSessionId: null,
+      reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+    };
+    const store = (service as unknown as { store: FileEventStore<KanbanEvent> }).store;
+    const at = Date.now();
+    const item = {
+      id: 'item-a', obligationIds: ['obligation-a'], targetIds: ['target-a'], method: 'automated' as const,
+      layer: 'unit', runner: 'vitest', argv: ['npx', 'vitest', 'run', 'tests/a.test.ts'], cwd: '.',
+      sourceRefs: ['package.json#scripts.test'], selection: { kind: 'files' as const, values: ['tests/a.test.ts'] },
+      expectedAssertions: ['preserves behavior'], evidenceRequirements: ['stdout and stderr'], gapId: null,
+    };
+    const planBody: PlanBody = {
+      policyRef: active.policyRef, items: [item], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
+    };
+    const plan = { ref: { id: 'plan-d-phase', revision: 1, digest: canonicalDigest(planBody) },
+      body: planBody, previous: null, sourceRefs: ['package.json#scripts.test'] };
+    const w2: Task = {
+      id: 'w2-d-phase', chainId, title: 'W2', body: '', assignee: 'w', status: 'todo', mode: 'kb',
+      priority: 1, parents: [p.id], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+      sessionId: 'kbn-w2-d-phase', reworkOfTaskId: null, resumeSessionId: null,
+      reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+    };
+    await store.append({ chainId, taskId: p.id, kind: 'task/created', author: 'v', at, payload: { ...p } });
+    await store.append({ chainId, taskId: p.id, kind: 'task/claimed', author: 'system', at: at + 1, payload: {} });
+    await store.append({ chainId, taskId: p.id, kind: 'task/completed', author: 'p', at: at + 2,
+      payload: { summary: 'plan ready', metadata: { pt_decision: { needed: false } }, completedAt: at + 2 } });
+    await store.append({ chainId, taskId: p.id, kind: 'contract/plan-proposed', author: 'system', at: at + 3,
+      payload: { chainId, plan, producerTaskId: p.id } });
+    await store.append({ chainId, taskId: null, kind: 'contract/plan-adopted', author: 'system', at: at + 4,
+      payload: { chainId, planRef: plan.ref, expectedPolicyRef: active.policyRef, expectedPlanRef: null,
+        basisRefs: ['pt-not-needed'], budgetSnapshot: { 'obligation-a': 5 },
+        obligationBindings: [{ itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved-target'] }] } });
+    await store.append({ chainId, taskId: w2.id, kind: 'task/created', author: 'v', at: at + 5, payload: { ...w2 } });
+    await store.append({ chainId, taskId: w2.id, kind: 'task/claimed', author: 'system', at: at + 6, payload: {} });
+    await store.append({ chainId, taskId: w2.id, kind: 'task/completed', author: 'w', at: at + 7,
+      payload: { summary: 'plan published', metadata: { page_path: 'docs/plan.md' }, completedAt: at + 7 } });
+    await service.snapshot();
+  }
+
+  async function openPhaseRound(service: KanbanService, chainId: string, phase: 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3') {
+    if (phase === 'd') await prepareDPhase(service, chainId);
+    const target = { kind: 'orchestration' as const, chainId, phase };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    return identity;
+  }
+
+  function hostExec(identity: { sessionId: string }, callId: string) {
+    return { callId, agent: { session: { header: { id: identity.sessionId } } } };
+  }
+
+  async function pPhaseFixture() {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-p-phase-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const chain = await v2Chain(service, mkdtempSync(join(tmpdir(), 'kb-tool-p-repo-')));
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+    const identity = await openPhaseRound(service, chain.id, 'p');
+    const create = buildKanbanTools(service, () => ({ actor: 'v' }))
+      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as {
+        execute(args: unknown, exec?: { callId?: string; agent?: { session: { header: { id: string } } } }): Promise<{ id: string; body: string }>;
+      };
+    const exec = { callId: 'p-call', agent: { session: { header: { id: identity.sessionId } } } };
+    return { service, chainId: chain.id, identity, create, exec, dir };
+  }
+
+  it('keeps the requested P card body at the phase creation boundary', async () => {
+    const { chainId, create, exec } = await pPhaseFixture();
+    const card = await create.execute({ chainId, title: 'P', assignee: 'p', mode: 'openspec', body: 'plan this work' }, exec);
+    expect(card.body).toBe('plan this work');
+  });
+
+  it('returns the same P card on an exact tool replay', async () => {
+    const { service, chainId, create, exec } = await pPhaseFixture();
+    const args = { chainId, title: 'P', assignee: 'p', mode: 'openspec', body: 'plan this work' };
+
+    const first = await create.execute(args, exec);
+    const before = service.snapshotSync().events.length;
+    const replay = await create.execute(args, exec);
+
+    expect(replay.id).toBe(first.id);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('replays the original tool request after settlement and service reconstruction', async () => {
+    const { service, chainId, identity, create, exec, dir } = await pPhaseFixture();
+    const args = { chainId, title: 'P', assignee: 'p', mode: 'openspec', body: 'plan this work' };
+    const first = await create.execute(args, exec);
+    await service.settleRuntimeAttempt(identity, 'success');
+    const restarted = new KanbanService(new FileEventStore(dir));
+    const replayCreate = buildKanbanTools(restarted, () => ({ actor: 'v' }))
+      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as typeof create;
+    const before = restarted.snapshotSync().events.length;
+
+    const replay = await replayCreate.execute(args, exec);
+    expect(replay.id).toBe(first.id);
+    expect(restarted.snapshotSync().events).toHaveLength(before);
+  });
+
+  it.each([
+    { assignee: 'w', mode: 'kb' },
+    { assignee: 'p', mode: 'file' },
+    { assignee: 'p', mode: 'openspec', parents: ['foreign-parent'] },
+  ])('refuses a request that differs from the issued P stage: $assignee/$mode', async input => {
+    const { service, chainId, create, exec } = await pPhaseFixture();
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({ chainId, title: 'P', ...input }, exec)).rejects.toThrow(/phase|admission|parent/i);
+    expect(service.snapshotSync().events).toHaveLength(before);
+    expect([...service.snapshotSync().tasks.values()]).toHaveLength(0);
+  });
+
+  it('refuses a V call from a different session even when the requested chain is active', async () => {
+    const { service, chainId, create, exec } = await pPhaseFixture();
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({ chainId, title: 'P', assignee: 'p', mode: 'openspec' }, {
+      ...exec, agent: { session: { header: { id: 'kbn-v-another-chain' } } },
+    })).rejects.toThrow(/session|identity/i);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('refuses an active V2 phase when the host call identity is missing', async () => {
+    const { service, chainId, create, exec } = await pPhaseFixture();
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({ chainId, title: 'P', assignee: 'p', mode: 'openspec' }, {
+      agent: exec.agent,
+    })).rejects.toThrow(/callId|identity/i);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('refuses a new stage request after its orchestration attempt settled', async () => {
+    const { service, chainId, identity, create, exec } = await pPhaseFixture();
+    await service.settleRuntimeAttempt(identity, 'cancelled');
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({ chainId, title: 'P', assignee: 'p', mode: 'openspec' }, exec))
+      .rejects.toThrow(/session|round|active/i);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('refuses to infer a stage from multiple active orchestration phases', async () => {
+    const { service, chainId, create, exec } = await pPhaseFixture();
+    await openPhaseRound(service, chainId, 'd');
+    const before = service.snapshotSync().events.length;
+
+    await expect(create.execute({ chainId, title: 'P', assignee: 'p', mode: 'openspec' }, exec))
+      .rejects.toThrow(/ambiguous/i);
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
   it('writes TARGET_REPO and TARGET_BRANCH into a v2 D card instead of asking the model to copy them', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-tool-target-'));
     const service = new KanbanService(
@@ -395,11 +611,12 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     // The injected path is canonicalized exactly like the binding validation does.
@@ -429,12 +646,13 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
       body: 'TARGET_REPO=' + other,
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     // The body is not rewritten: the marker validation downstream decides whether
@@ -465,11 +683,12 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     expect(body).toContain('TARGET_BRANCH=main');
@@ -495,11 +714,12 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     // merge-gate consumes GREENFIELD=1 to establish the first merge baseline.
@@ -526,11 +746,12 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement the plan',
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     expect(body).not.toContain('GREENFIELD=1');
@@ -555,12 +776,13 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
+    const identity = await openPhaseRound(service, chain.id, 'd');
     const created = await create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
       body: `TARGET_REPO=${canonicalizeAuthorizationPath(repo)}`,
-    });
+    }, hostExec(identity, 'call-d-1'));
     const state = await service.snapshot();
     const body = state.tasks.get(created.id)!.body;
     // The approved greenfield fact must reach the D card even when the model
@@ -589,7 +811,7 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
     // The body marker conflicts with the only approved branch authority.
     await expect(create.execute({
@@ -624,7 +846,7 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
     await expect(create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',
@@ -653,7 +875,7 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
     // Two branch declarations: the first matches the approved branch, the second
     // conflicts. A single-match check would let the conflicting one survive.
@@ -684,7 +906,7 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
     // The branch declarations are checked even though the repository binding is
     // not resolved yet — an early return must not let them through.
@@ -715,7 +937,7 @@ describe('kanban_create assembles the D target bindings from the approved chain'
 
     const tools = buildKanbanTools(service, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create')! as unknown as {
-      execute(args: unknown): Promise<{ id: string }>;
+      execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
     };
     await expect(create.execute({
       chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute',

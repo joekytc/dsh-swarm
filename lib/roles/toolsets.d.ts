@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import type { Role } from '../domain/types.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { isRoleComposed } from '../dispatcher/session-identity.js';
 export { isRoleComposed };
@@ -53,6 +54,7 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
         enabled?: boolean;
         verifiedStacks?: string[];
     } | undefined;
+    runtimeIdentity?: RuntimeIdentity;
 }): Promise<void>;
 /** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
  *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */
@@ -92,10 +94,24 @@ export declare function unregisterPrefetchChild(childId: string): void;
 /** 预取子代理身份判定：仅 origin=subagent，且命中已登记 childId 或发起会话窗口。
  *  发起会话按引用计数，窗口期覆盖 childId 尚未登记的时段。 */
 export declare function isPrefetchChild(agent: unknown): boolean;
+/** Restrict MCP discovery to caller-visible query methods and the explicit logged-in page read surface. */
+export declare function isPrdCollectMcpToolName(name: string): boolean;
+export declare function registerPrdCollectParent(sessionId: string, mcpTools?: readonly string[]): symbol;
+export declare function unregisterPrdCollectParent(sessionId: string, token?: symbol): void;
+export declare function registerPrdCollectChild(childId: string, mcpTools?: readonly string[]): void;
+export declare function unregisterPrdCollectChild(childId: string): void;
+export declare function isPrdCollectChild(agent: unknown): boolean;
+/** Scope restriction runs on serial agent/created before the child's first request. */
+export declare function restrictPrdCollectTools(agent: unknown): void;
+export declare function registerPrdCollectToolScope(ctx: Context): void;
 /** 在子代理 scope 层裁剪工具面。restrict 只过滤 scope 继承面（global + ancestor），
  *  子代理自有层注册的 structured_output 天然豁免。失败不影响子代理创建：
  *  先按完整可见面裁，未知名字整体抛错时退到核心四件，仍失败则保留继承面并告警。 */
 export declare function restrictPrefetchTools(agent: unknown, warn?: (message: string) => void): void;
+export declare function buildPrdCollectGuard(): (execution: {
+    name?: string;
+    agent?: unknown;
+}) => string | undefined;
 export declare function buildPrefetchGuard(): (execution: {
     name?: string;
     arguments?: unknown;

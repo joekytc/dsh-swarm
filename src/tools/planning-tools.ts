@@ -592,7 +592,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         },
         policyCandidate: {
           type: 'object', additionalProperties: true,
-          description: 'Optional untrusted PolicyBody candidate from P/user. Strict shape and repo/checklist consistency are validated in the domain. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
+          description: 'Optional untrusted PolicyBody candidate from P/user. Strict shape and repo/checklist consistency are validated in the domain. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. Set `strictRedAudit: true` only when the user explicitly requires a persisted expected-RED run for every automated item; otherwise a missing RED is recorded for DT as unproven. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
         },
         runnerScanRef: {
           type: 'object', additionalProperties: false,

@@ -118,6 +118,43 @@ describe('role contract prompt matrix', () => {
     expect(other).not.toBe(describeDeliveryMount('metadata'));
   });
 
+  it('gives V2 P OpenSpec delta guidance and PT review criteria without adding a delivery field', async () => {
+    const module = await loadContractContext();
+    expect(module?.renderRoleContract).toBeTypeOf('function');
+    if (!module?.renderRoleContract) return;
+
+    const pView = fixture.matrix.find(item => item.role === 'p' && item.scenario === 'initial')!.view;
+    const ptView = fixture.matrix.find(item => item.role === 'pt' && item.scenario === 'initial')!.view;
+    const dView = fixture.matrix.find(item => item.role === 'd' && item.scenario === 'initial')!.view;
+    const pPrompt = module.renderRoleContract(pView);
+    const ptPrompt = module.renderRoleContract(ptView);
+    const dPrompt = module.renderRoleContract(dView);
+
+    expect(pPrompt).toContain('## Capabilities');
+    expect(pPrompt).toContain('specs/{capability-path}/spec.md');
+    expect(pPrompt).toContain('openspec/config.yaml');
+    expect(pPrompt).toContain('spec-driven');
+    expect(pPrompt).toContain('GIVEN / WHEN / THEN');
+    expect(pPrompt).toContain('正常场景');
+    expect(pPrompt).toContain('异常/边界');
+    expect(pPrompt).toContain('不得直接改全局 `openspec/specs/`');
+    expect(pPrompt).toContain('不新增 DSH handoff 字段');
+
+    expect(ptPrompt).toContain('OpenSpec 变更规格审查');
+    expect(ptPrompt).toContain('review_evidence');
+    expect(ptPrompt).toContain('验收场景');
+    expect(ptPrompt).toContain('不新增 P handoff 字段');
+    expect(ptPrompt).toContain('不增加独立的 spec.md 机器完成门禁');
+    expect(dPrompt).not.toContain('OpenSpec 变更规格审查');
+
+    const pSchema = describeRoleDelivery('p', pView.deliveryContext as never).schema as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+    };
+    expect(pSchema.properties).not.toHaveProperty('specs');
+    expect(pSchema.required).not.toContain('specs');
+  });
+
   it.each(fixture.matrix)('$role / $scenario renders current identity, basis and exact delivery shape', async ({ role, scenario, view }) => {
     const module = await loadContractContext();
     expect(module?.renderRoleContract).toBeTypeOf('function');

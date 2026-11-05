@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,9 +9,18 @@ import { INSTALL_GUIDANCE } from '../../src/services/ocr-cli.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { ConfigProvider } from '../../src/services/config-provider.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { humanAcceptanceScenariosOf } from '../../src/domain/human-acceptance.js';
+import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { bindRuntimeIdentity } from '../../src/services/runtime-identity-binding.js';
+import type { PlanningJournalEvent } from '../../src/domain/planning-journal.js';
 import type { KanbanProvider } from '../../src/services/kanban-provider.js';
 import type { LlmRuntimeLike } from '../../src/services/llm-catalog.js';
 import type { KanbanConfig } from '../../src/config.js';
+import type { KanbanEvent, Role, Task, TaskMode } from '../../src/domain/types.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const tempDirs: string[] = [];
@@ -44,6 +54,24 @@ function stubConfigProvider(storageDir?: string, wikiBaseUrl = 'http://10.0.0.1:
 
 function stubLlm(): LlmRuntimeLike {
   return { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) };
+}
+
+/** Seed phase facts for runtime-control tests; actual phase creation is tested through admission separately. */
+async function seedV2TaskFact(
+  service: KanbanService,
+  input: { chainId: string; id: string; title: string; assignee: Role; mode: TaskMode },
+): Promise<Task> {
+  const chain = service.snapshotSync().chains.get(input.chainId);
+  if (!chain || chain.executionContractVersion !== 2) throw new Error('fixture requires a V2 chain');
+  const task: Task = {
+    ...input, body: '', status: 'todo', priority: 1, parents: [], children: [], createdBy: 'v',
+    attempts: 0, heartbeats: [], sessionId: `kbn-${input.id}`, reworkOfTaskId: null,
+    resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required', capabilities: chain.capabilities ?? null,
+  };
+  await (service as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit({
+    chainId: task.chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: 'v', at: Date.now(),
+  });
+  return task;
 }
 
 /** 模拟宿主 webServer 的路由表：同路径重复注册即抛错（与 dsh-host-webserver 行为一致）。 */
@@ -110,11 +138,13 @@ async function routeFor(
   onChainDeleted?: (chainId: string) => Promise<void> | void,
   onMergeConfirmed?: (chainId: string) => Promise<'merged' | 'failed' | 'skipped'>,
   agents?: { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined },
+  connection?: { operator?: { id: string }; browserPeer?: { id: string }; admit(request: unknown): unknown },
+  runtimeServices?: { agents?: unknown; terminals?: unknown; subagents?: unknown },
 ) {
   const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj, agents });
+  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj, agents, connection, ...runtimeServices });
   registerKanbanHttp(fakeCtx, provider, stubConfigProvider(), stubLlm());
   return route!;
 }
@@ -123,6 +153,123 @@ async function postAction(route: { handler(req: IncomingMessage, res: ServerResp
   const { res, body } = mockRes();
   await route.handler(mockReq('POST', '/kanban/action', JSON.stringify(payload)), res);
   return { status: res.statusCode, body: JSON.parse(body()) };
+}
+
+async function humanAcceptanceRouteFixture() {
+  const dir = newTempDir('kb-http-human-acceptance-v2-');
+  const base = contractFixture();
+  const store = new FileEventStore(join(dir, 'events'));
+  const planningStore = new FileEventStore<PlanningJournalEvent>(join(dir, 'planning'));
+  const artifacts = new MemoryExecutionArtifacts();
+  let service = new KanbanService(store, undefined, planningStore, undefined, () => 'acceptance');
+  service.setContractArtifactStore(artifacts);
+  const policyBody = {
+    ...base.policy.body,
+    targets: [...base.policy.body.targets, { id: 'S-UI', text: 'The tab opens', mandatory: true }],
+    verificationRequirements: [
+      ...base.policy.body.verificationRequirements,
+      { targetId: 'S-UI', layer: 'ui', method: 'docs-only' as const, gapId: null },
+    ],
+  };
+  const policyRef = { ...base.policy.ref, digest: canonicalDigest(policyBody) };
+  const policy = { ...base.policy, ref: policyRef, body: policyBody };
+  const approval = {
+    ...base.index.approvals.get('approval-a')!, candidateDigest: policyRef.digest,
+    context: { kind: 'planning' as const, sessionId: 'owner', repoDir: policyBody.repo.repoDir },
+  };
+  const admitted = approvedPolicyAdmission(policy, approval);
+  await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
+  const chain = await service.createChain({
+    title: 'HTTP human acceptance', ownerSessionId: 'owner', workspaceDir: policyBody.repo.repoDir,
+    executionContractVersion: 2, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy,
+  }, 'human');
+  const card = await service.createSpecCard(chain.id, {
+    problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+  }, 'human');
+  await service.approveSpecCard(card.id, 'human');
+
+  const item = { ...base.plan.body.items[0]!, targetIds: ['target-a'] };
+  const manualItem = {
+    id: 'item-ui', obligationIds: ['obligation-ui'], targetIds: ['S-UI'],
+    method: 'docs-only' as const, layer: 'ui', runner: null, argv: [], cwd: '.',
+    sourceRefs: ['analysis/ui'], selection: { kind: 'files' as const, values: ['tests/a.test.ts'] },
+    expectedAssertions: ['The tab opens'], evidenceRequirements: ['human acceptance'], gapId: null,
+  };
+  const planBody = {
+    ...base.plan.body, policyRef, items: [item, manualItem],
+    constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
+  };
+  const planRef = { ...base.plan.ref, digest: canonicalDigest(planBody) };
+  const plan = { ...base.plan, ref: planRef, body: planBody, sourceRefs: ['analysis/plan'] };
+  const producer: Task = {
+    id: 'p-http-human', chainId: chain.id, title: 'P', body: '', assignee: 'p', status: 'todo', mode: 'openspec',
+    priority: 1, parents: [], children: [], createdBy: 'v', attempts: 1, heartbeats: [],
+    sessionId: 'kbn-p-http-human', reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+  };
+  await store.appendBatch([
+    { chainId: chain.id, taskId: producer.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...producer } },
+    { chainId: chain.id, taskId: producer.id, kind: 'task/claimed', author: 'system', at: Date.now(), payload: {} },
+    { chainId: chain.id, taskId: producer.id, kind: 'task/completed', author: 'p', at: Date.now(), payload: {
+      summary: 'approved plan', metadata: { pt_decision: { needed: false, reason: 'no review required' } }, completedAt: Date.now(),
+    } },
+  ]);
+  service = new KanbanService(store, undefined, planningStore, undefined, () => 'acceptance');
+  await service.appendContractEvent({
+    type: 'contract/plan-proposed', chainId: chain.id, plan, producerTaskId: producer.id,
+  }, producer.id);
+  await service.appendContractEvent({
+    type: 'contract/plan-adopted', chainId: chain.id, planRef,
+    expectedPolicyRef: policyRef, expectedPlanRef: null, basisRefs: ['pt-not-needed'],
+    budgetSnapshot: Object.fromEntries(planBody.items.map(value => [value.obligationIds[0]!, 5])),
+    obligationBindings: planBody.items.map(value => ({ itemId: value.id, obligationIds: value.obligationIds, basisRefs: ['approved'] })),
+  }, null);
+  const active = service.snapshotSync().contracts!.active.get(chain.id)!;
+  const codeDigest = 'c'.repeat(64);
+  const delivery: Task = {
+    id: 'd-http-human', chainId: chain.id, title: 'D', body: '', assignee: 'd', status: 'todo', mode: 'execute',
+    priority: 1, parents: [producer.id], children: [], createdBy: 'v', attempts: 1, heartbeats: [],
+    sessionId: 'kbn-d-http-human', reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'passed', capabilities: null,
+  };
+  const reviewer: Task = {
+    id: 'dt-http-human', chainId: chain.id, title: 'DT', body: '', assignee: 'dt', status: 'todo', mode: 'review-impl',
+    priority: 1, parents: [delivery.id], children: [], createdBy: 'v', attempts: 1, heartbeats: [],
+    sessionId: 'kbn-dt-http-human', reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+  };
+  await store.appendBatch([
+    { chainId: chain.id, taskId: delivery.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...delivery } },
+    { chainId: chain.id, taskId: delivery.id, kind: 'task/claimed', author: 'system', at: Date.now(), payload: {} },
+    { chainId: chain.id, taskId: delivery.id, kind: 'task/completed', author: 'd', at: Date.now(), payload: {
+      summary: 'delivery', metadata: { changed_files: ['src/a.ts'], commit_hash: 'a'.repeat(40) }, completedAt: Date.now(),
+    } },
+    { chainId: chain.id, taskId: reviewer.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...reviewer } },
+    { chainId: chain.id, taskId: reviewer.id, kind: 'task/claimed', author: 'system', at: Date.now(), payload: {} },
+  ]);
+  service = new KanbanService(store, undefined, planningStore, undefined, () => 'acceptance');
+  await service.appendContractEvent({
+    type: 'contract/review-recorded', chainId: chain.id,
+    review: {
+      reviewTaskId: reviewer.id,
+      target: { kind: 'delivery', taskId: delivery.id, policyRef: active.policyRef, planRef: active.planRef!, codeDigest },
+      result: { path: 'objects/dt-http.json', sha256: 'b'.repeat(64), mediaType: 'application/json', complete: true },
+      reasonKind: 'accepted',
+    },
+  }, reviewer.id);
+  const scenarios = humanAcceptanceScenariosOf({ policy, plan }).map(scenario => ({
+    ...scenario, operation: `按批准预期验证 ${scenario.ref}`, mandatory: true,
+  }));
+  const candidate = {
+    chainId: chain.id, round: 1, finalDTaskId: delivery.id, dtReviewTaskId: reviewer.id, codeDigest,
+    contractRefs: [active.policyRef.digest, active.planRef!.digest], scenarios,
+    candidateDigest: canonicalDigest({
+      finalDTaskId: delivery.id, dtReviewTaskId: reviewer.id, codeDigest,
+      policyRef: active.policyRef, planRef: active.planRef,
+    }),
+  };
+  await service.requestHumanAcceptance({ chainId: chain.id, candidate }, 'system');
+  return { service, chainId: chain.id, candidate };
 }
 
 async function awaitingMergeService(svc: KanbanService) {
@@ -139,6 +286,193 @@ async function awaitingMergeService(svc: KanbanService) {
 }
 
 describe('kanban HTTP bridge', () => {
+  it.each(['acceptance-submit', 'acceptance-pass'])(
+    'rejects an admitted peer that is not the authenticated operator for %s',
+    async type => {
+      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-confirm-')));
+      const before = svc.snapshotSync().events.length;
+      const route = await routeFor(svc, undefined, undefined, undefined, undefined,
+        { operator: { id: 'operator' }, admit: () => ({ peer: { id: 'other-peer' } }) });
+      const response = await postAction(route, {
+        type, chainId: 'chain-a', round: 1, candidateDigest: 'digest',
+      });
+      expect(response.status).toBe(403);
+      expect(svc.snapshotSync().events).toHaveLength(before);
+    },
+  );
+
+  it.each(['acceptance-submit', 'acceptance-pass'])(
+    'passes authenticated operator proof to the domain boundary for %s',
+    async type => {
+      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-domain-')));
+      const route = await routeFor(svc, undefined, undefined, undefined, undefined,
+        { operator: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }) });
+      const response = await postAction(route, {
+        type, chainId: 'chain-a', round: 1, candidateDigest: 'digest',
+      });
+      expect(response.status).toBe(409);
+      expect(response.body.error).toMatch(/candidate|acceptance/);
+      expect(svc.snapshotSync().events).toHaveLength(0);
+    },
+  );
+
+  it('persists the authenticated operator proof on an HTTP issue batch', async () => {
+    const { service, chainId, candidate } = await humanAcceptanceRouteFixture();
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      operator: { id: 'operator-1' }, admit: () => ({ peer: { id: 'operator-1' } }),
+    });
+    const result = await postAction(route, {
+      type: 'acceptance-submit', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest,
+      issues: [
+        { ref: 'S-UI', detail: 'the tab does not open' },
+        { ref: 'S-UI', detail: 'keyboard focus is lost when the tab opens' },
+      ],
+      reworkTitle: 'unbound D title', reworkBody: 'unconfirmed D instructions',
+      dtTitle: 'unbound DT title', dtBody: 'unconfirmed DT instructions',
+    });
+
+    expect(result.status).toBe(200);
+    const state = service.snapshotSync();
+    const batch = state.acceptances?.batches.get(chainId)?.[0];
+    expect(batch?.source).toMatchObject({
+      kind: 'host-connection', peerId: 'operator-1', actionDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(state.tasks.get(batch!.reworkTaskId)?.title).toBe('D 返工（人工验收问题）');
+    expect(state.tasks.get(batch!.reReviewTaskId)?.title).toBe('DT 复审（人工验收问题）');
+    expect(state.tasks.get(batch!.reworkTaskId)?.body).toContain('S-UI: the tab does not open');
+    expect(state.tasks.get(batch!.reworkTaskId)?.body).toContain('S-UI: keyboard focus is lost when the tab opens');
+    expect(state.tasks.get(batch!.reReviewTaskId)?.body).toContain('S-UI: the tab does not open');
+    expect(state.tasks.get(batch!.reReviewTaskId)?.body).toContain('S-UI: keyboard focus is lost when the tab opens');
+    expect(state.tasks.get(batch!.reworkTaskId)?.body).not.toContain('unconfirmed D instructions');
+    expect(state.tasks.get(batch!.reReviewTaskId)?.body).not.toContain('unconfirmed DT instructions');
+  });
+
+  it('accepts the admitted official browserPeer and persists its identity', async () => {
+    const { service, chainId, candidate } = await humanAcceptanceRouteFixture();
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
+    });
+    const results = candidate.scenarios.map(scenario => ({
+      ref: scenario.ref, status: 'passed', detail: 'verified by the browser owner',
+    }));
+    const result = await postAction(route, {
+      type: 'acceptance-pass', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest, results,
+    });
+    expect(result.status).toBe(200);
+    expect(service.snapshotSync().acceptances?.acceptances.get(chainId)?.source)
+      .toMatchObject({ kind: 'host-connection', peerId: 'owner-browser' });
+  });
+
+  it('does not let a legacy operator override a different official browserPeer', async () => {
+    const service = new KanbanService(new FileEventStore(newTempDir('kb-http-browser-peer-')));
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      browserPeer: { id: 'owner-browser' }, operator: { id: 'other-peer' },
+      admit: () => ({ peer: { id: 'other-peer' } }),
+    });
+    const before = service.snapshotSync().events;
+    const result = await postAction(route, {
+      type: 'acceptance-pass', chainId: 'chain-a', round: 1, candidateDigest: 'digest',
+    });
+    expect(result.status).toBe(403);
+    expect(service.snapshotSync().events).toEqual(before);
+  });
+
+  it('records HTTP pass only with the authenticated operator and exact scenario results', async () => {
+    const { service, chainId, candidate } = await humanAcceptanceRouteFixture();
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      operator: { id: 'operator-2' }, admit: () => ({ peer: { id: 'operator-2' } }),
+    });
+    const results = candidate.scenarios.map(scenario => ({
+      ref: scenario.ref, status: 'passed', detail: 'checked by the operator',
+    }));
+    const result = await postAction(route, {
+      type: 'acceptance-pass', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest, results,
+    });
+
+    expect(result.status).toBe(200);
+    const state = service.snapshotSync();
+    expect(state.acceptances?.acceptances.get(chainId)?.source).toMatchObject({
+      kind: 'host-connection', peerId: 'operator-2', actionDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    expect(state.events.some(event => event.kind === 'acceptance/confirmation-granted'
+      && event.payload['source'] && (event.payload['source'] as Record<string, unknown>)['peerId'] === 'operator-2')).toBe(true);
+  });
+
+  it('replays an identical authenticated HTTP pass without duplicating acceptance events', async () => {
+    const { service, chainId, candidate } = await humanAcceptanceRouteFixture();
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      operator: { id: 'operator-3' }, admit: () => ({ peer: { id: 'operator-3' } }),
+    });
+    const results = candidate.scenarios.map(scenario => ({
+      ref: scenario.ref, status: 'passed', detail: 'checked by the operator',
+    }));
+    const input = {
+      type: 'acceptance-pass', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest, results,
+    };
+    const first = await postAction(route, input);
+    expect(first.status).toBe(200);
+    const before = service.snapshotSync().events.length;
+
+    const replay = await postAction(route, input);
+
+    expect(replay.status).toBe(200);
+    const state = service.snapshotSync();
+    expect(state.events).toHaveLength(before);
+    expect(state.events.filter(event => event.kind === 'acceptance/confirmation-granted')).toHaveLength(1);
+    expect(state.events.filter(event => event.kind === 'acceptance/passed')).toHaveLength(1);
+  });
+
+  it('does not issue an HTTP pass confirmation while the submitted issue batch is open', async () => {
+    const { service, chainId, candidate } = await humanAcceptanceRouteFixture();
+    const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+      operator: { id: 'operator-4' }, admit: () => ({ peer: { id: 'operator-4' } }),
+    });
+    const issue = await postAction(route, {
+      type: 'acceptance-submit', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest,
+      issues: [{ ref: candidate.scenarios[0]!.ref, detail: 'the page does not work' }],
+    });
+    expect(issue.status).toBe(200);
+    const before = service.snapshotSync().events.length;
+    const results = candidate.scenarios.map(scenario => ({
+      ref: scenario.ref, status: 'passed', detail: 'checked by the operator',
+    }));
+
+    const pass = await postAction(route, {
+      type: 'acceptance-pass', chainId, round: candidate.round,
+      candidateDigest: candidate.candidateDigest, results,
+    });
+
+    expect(pass.status).toBe(409);
+    expect(pass.body.error).toMatch(/issue batch.*still open/i);
+    const state = service.snapshotSync();
+    expect(state.events).toHaveLength(before);
+    expect(state.events.some(event => event.kind === 'acceptance/confirmation-granted')).toBe(false);
+    expect(state.events.some(event => event.kind === 'acceptance/passed')).toBe(false);
+  });
+
+  it.each(['acceptance-draft', 'acceptance-submit', 'acceptance-pass'])(
+    'refuses %s without a host-authenticated operator',
+    async type => {
+      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-auth-')));
+      const before = svc.snapshotSync().events.length;
+      const body = { type, chainId: 'chain-a', round: 1, candidateDigest: 'digest' };
+      const missing = await postAction(await routeFor(svc), body);
+      expect(missing.status).toBe(503);
+      const denied = await postAction(await routeFor(svc, undefined, undefined, undefined, undefined,
+        { admit: () => ({ rejection: 401 }) }), body);
+      expect(denied.status).toBe(401);
+      const rejectedOrigin = await postAction(await routeFor(svc, undefined, undefined, undefined, undefined,
+        { admit: () => ({ rejection: 403 }) }), body);
+      expect(rejectedOrigin.status).toBe(403);
+      expect(svc.snapshotSync().events).toHaveLength(before);
+    },
+  );
+
   it('reopen-chain：blocked → 200；非 blocked → 409；缺 reason → 400（2026-09-15 恢复能力）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-reopen-'));
     try {
@@ -510,6 +844,398 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('authenticates new V2 board writes using the actual target chain before any mutation', async () => {
+    const dir = newTempDir('runtime-board-write-admission-');
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      let service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await service.createChain({
+        title: 'board writes', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      await store.appendBatch([{
+        chainId: chain.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now(),
+      }]);
+      service = new KanbanService(store);
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, id: 'board-write-task', title: 'worker', assignee: 'w', mode: 'execute',
+      });
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      const original = service.snapshotSync().events;
+      const payloads = [
+        { type: 'block', taskId: task.id, reason: 'stop' },
+        { type: 'block', taskId: task.id, chainId: 'unrelated-chain', reason: 'stop' },
+        { type: 'unblock', taskId: task.id, reason: 'fixed', disposition: 'continue' },
+        { type: 'waive-review', taskId: task.id, reason: 'requested' },
+        { type: 'retry', taskId: task.id },
+        { type: 'complete', taskId: task.id, summary: 'done' },
+        { type: 'archive', taskId: task.id },
+        { type: 'comment', taskId: task.id, body: 'note' },
+        { type: 'rename', taskId: task.id, title: 'renamed' },
+        { type: 'rename', taskId: [task.id], title: 'renamed' },
+        { type: 'rename', chainId: chain.id, title: 'renamed' },
+        { type: 'confirm-audit', chainId: chain.id },
+        { type: 'confirm-merge', chainId: chain.id, reason: 'approved' },
+        { type: 'reopen-chain', chainId: chain.id, reason: 'fixed' },
+        { type: 'delete', chainId: chain.id },
+        { type: 'delete', chainId: ` ${chain.id} ` },
+        { type: 'delete', chainId: [chain.id] },
+      ];
+      const cases = [
+        { connection: undefined, status: 503 },
+        { connection: { browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }, status: 401 },
+        { connection: { browserPeer: { id: 'owner' }, admit: () => ({ rejection: 403 }) }, status: 403 },
+        { connection: { browserPeer: { id: 'owner' }, admit: () => ({ peer: { id: 'other' } }) }, status: 403 },
+        { connection: { browserPeer: { id: 'owner' }, operator: { id: 'other' }, admit: () => ({ peer: { id: 'other' } }) }, status: 403 },
+        { connection: { browserPeer: { id: 'owner' }, admit: () => { throw new Error('unavailable'); } }, status: 503 },
+        { connection: { browserPeer: { id: 'owner' }, admit: () => ({ peer: { id: 'owner' }, rejection: 499 }) }, status: 503 },
+      ];
+      for (const testCase of cases) {
+        const route = await routeFor(service, undefined, undefined, undefined, undefined, testCase.connection);
+        for (const payload of payloads) {
+          const result = await postAction(route, payload);
+          expect(result.status, `${payload.type} should reject missing or incorrect admission`).toBe(testCase.status);
+          expect(service.snapshotSync().events).toEqual(original);
+        }
+      }
+      const authorized = await routeFor(service, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner' }, admit: () => ({ peer: { id: 'owner' } }),
+      });
+      expect((await postAction(authorized, payloads[0])).status).toBe(200);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+      const replayed = new KanbanService(new FileEventStore(join(dir, 'events'))).snapshotSync();
+      expect(replayed.tasks.get(task.id)?.status).toBe('blocked');
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('continues an epoch-bound V2 blocker through the admitted board disposition service', async () => {
+    const dir = newTempDir('runtime-board-unblock-');
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      let service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await service.createChain({
+        title: 'board blocked disposition', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      await store.appendBatch([{
+        chainId: chain.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now(),
+      }]);
+      service = new KanbanService(store);
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, id: 'board-unblock-task', title: 'worker', assignee: 'w', mode: 'execute',
+      });
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.blockRuntimeTask(identity, 'operator requested stop', 'environment-unavailable');
+      const blocked = service.snapshotSync().tasks.get(task.id)!;
+      expect(blocked.status).toBe('blocked');
+      expect(blocked.blockedEpochId).toEqual(expect.any(String));
+
+      const hostAgent = {
+        id: identity.sessionId,
+        status: 'running' as 'running' | 'idle',
+        cancel: vi.fn(() => { hostAgent.status = 'idle'; }),
+        whenIdle: vi.fn(async () => undefined),
+      };
+      bindRuntimeIdentity(hostAgent, identity);
+      const host = {
+        agents: {
+          get: vi.fn((id: string) => id === identity.sessionId ? hostAgent : undefined),
+          list: vi.fn(() => [hostAgent]),
+          isOwnedBy: vi.fn(() => false),
+        },
+        terminals: {
+          list: vi.fn(() => []),
+          hasOwnerActivity: vi.fn(() => false),
+          kill: vi.fn(async () => true),
+        },
+        subagents: {
+          waitForChildren: vi.fn(async () => true),
+          listDescendants: vi.fn(() => []),
+        },
+      };
+      const admit = vi.fn(() => ({ peer: { id: 'owner' } }));
+      const route = await routeFor(service, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner' }, admit,
+      }, host);
+      const request = {
+        type: 'unblock', taskId: task.id, reason: 'verified continuation', disposition: 'continue',
+        requestId: 'board-blocked-disposition-1', expectedBlockEpochId: blocked.blockedEpochId,
+      };
+
+      const missingBinding = await postAction(route, { ...request, requestId: '', expectedBlockEpochId: '' });
+      expect(missingBinding.status).toBe(400);
+      expect(hostAgent.cancel).not.toHaveBeenCalled();
+      const result = await postAction(route, request);
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ ok: true, disposition: 'continue' });
+      expect(admit).toHaveBeenCalledTimes(2);
+      expect(hostAgent.cancel).toHaveBeenCalledOnce();
+      const afterFirst = service.snapshotSync();
+      expect(afterFirst.tasks.get(task.id)?.status).toBe('ready');
+      expect(afterFirst.runtime.rounds.size).toBe(2);
+      expect(afterFirst.events.filter(event => event.kind === 'task/unblocked' && event.taskId === task.id)).toHaveLength(1);
+      expect(afterFirst.events.filter(event => event.kind === 'runtime/round-opened'
+        && event.payload['cause'] === 'blocked-disposition')).toHaveLength(1);
+      expect(afterFirst.events.find(event => event.kind === 'task/unblocked' && event.taskId === task.id)
+        ?.payload['runtimeDisposition']).toMatchObject({
+        requestId: request.requestId, blockEpochId: blocked.blockedEpochId, peerId: 'owner',
+      });
+
+      const replay = await postAction(route, request);
+      expect(replay.status).toBe(200);
+      expect(replay.body.roundId).toBe(result.body.roundId);
+      expect(hostAgent.cancel).toHaveBeenCalledOnce();
+      expect(service.snapshotSync().events).toHaveLength(afterFirst.events.length);
+      const reusedRequestId = await postAction(route, { ...request, reason: 'different body' });
+      expect(reusedRequestId.status).toBe(403);
+      const staleEpoch = await postAction(route, {
+        ...request, requestId: 'board-blocked-disposition-stale', expectedBlockEpochId: 'stale-epoch',
+      });
+      expect(staleEpoch.status).toBe(409);
+      expect(hostAgent.cancel).toHaveBeenCalledOnce();
+      expect(service.snapshotSync().events).toHaveLength(afterFirst.events.length);
+      const reopened = new KanbanService(new FileEventStore(join(dir, 'events'))).snapshotSync();
+      expect(reopened.tasks.get(task.id)?.status).toBe('ready');
+      expect(reopened.events.filter(event => event.kind === 'task/unblocked' && event.taskId === task.id)).toHaveLength(1);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('continues one interrupted V2 task once through the controlled board entry', async () => {
+    const dir = newTempDir('runtime-board-continue-');
+    const fixture = contractFixture();
+    const svc = new KanbanService(
+      new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open',
+    );
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', fixture.tempDir, ...args], { encoding: 'utf8' }).trim();
+      git('init', '--quiet', '-b', 'main');
+      git('config', 'user.name', 'test');
+      git('config', 'user.email', 'test@example.invalid');
+      fixture.write('baseline.txt', 'approved baseline\n');
+      git('add', 'baseline.txt');
+      git('commit', '--quiet', '-m', 'baseline');
+      const baseSha = git('rev-parse', 'HEAD');
+      const policyBody = { ...fixture.policy.body, repo: { ...fixture.policy.body.repo, baselineSha: baseSha } };
+      const policy = { ...fixture.policy, body: policyBody, ref: { ...fixture.policy.ref, digest: canonicalDigest(policyBody) } };
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!,
+        candidateDigest: policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admitted = approvedPolicyAdmission(policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'board continue', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        approvedPolicy: admitted.approvedPolicy,
+      }, 'human');
+      const card = await svc.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await seedV2TaskFact(svc, {
+        chainId: chain.id, id: 'continue-d-fixture', title: 'D', assignee: 'd', mode: 'execute',
+      });
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await svc.openRuntimeRound(target);
+      const identity = await svc.reserveRuntimeAttempt(target, round.id);
+      const anchor = await prepareDeliveryWorktree({
+        chainId: chain.id, taskId: task.id, repoDir: fixture.tempDir,
+        storageDir: join(dir, 'storage'), baseSha, sourceTaskId: null,
+      });
+      await svc.bindRuntimeDeliveryAnchor(identity, anchor);
+      await svc.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      const interruption = {
+        id: 'board-interruption', identity, target, code: 'user-cancelled' as const,
+        category: 'environment-unavailable' as const, source: 'host' as const,
+        confidence: 'verified' as const, detail: 'user cancelled', evidenceRefs: [],
+      };
+      await svc.interruptRuntime(identity, interruption);
+      const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
+      });
+      const snapshot = mockRes();
+      await route!.handler(mockReq('GET', '/kanban/board'), snapshot.res);
+      const wire = JSON.parse(snapshot.body());
+      expect(wire.runtime.adoptedChains).toContainEqual([chain.id, expect.any(Object)]);
+      expect(wire.runtime.interruptions).toContainEqual([interruption.id, interruption]);
+      const request = {
+        type: 'continue', requestId: 'board-request-1', target,
+        expectedInterruptionId: interruption.id, continuationNote: '',
+        actor: 'v',
+      };
+
+      const noAdmission = await routeFor(svc);
+      const deniedAdmission = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner-browser' }, admit: () => ({ rejection: 403 }),
+      });
+      const otherPeer = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'other-browser' } }),
+      });
+      expect((await postAction(noAdmission, { ...request, actor: 'human' })).status).toBe(503);
+      expect((await postAction(deniedAdmission, { ...request, actor: 'human' })).status).toBe(403);
+      expect((await postAction(otherPeer, { ...request, actor: 'human' })).status).toBe(403);
+      expect((await svc.snapshot()).runtime.rounds.size).toBe(1);
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('interrupted');
+      const results = await Promise.all(Array.from({ length: 10 }, () => postAction(route, request)));
+
+      expect(results.every(result => result.status === 200)).toBe(true);
+      expect(new Set(results.map(result => result.body.roundId)).size).toBe(1);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('ready');
+      expect(state.events.filter(event => event.kind === 'runtime/continue-requested'
+        && event.payload['expectedInterruptionId'] === interruption.id)).toHaveLength(1);
+      expect(state.events.filter(event => event.kind === 'runtime/round-opened'
+        && event.payload['previousRoundId'] === round.id)).toHaveLength(1);
+      expect(state.events.some(event => event.kind === 'task/unblocked' && event.taskId === task.id)).toBe(false);
+
+      const duplicateWithNewRequestId = await postAction(route, {
+        ...request, requestId: 'board-request-2',
+      });
+      expect(duplicateWithNewRequestId.status).toBe(409);
+      expect((await svc.snapshot()).runtime.rounds.size).toBe(2);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('does not let ordinary runtime continue bypass a real blocked task', async () => {
+    const dir = newTempDir('runtime-board-blocked-');
+    const fixture = contractFixture();
+    const svc = new KanbanService(
+      new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open',
+    );
+    try {
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!,
+        candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admitted = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'blocked V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        approvedPolicy: admitted.approvedPolicy,
+      }, 'human');
+      const card = await svc.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await seedV2TaskFact(svc, {
+        chainId: chain.id, id: 'blocked-d-fixture', title: 'Blocked D', assignee: 'd', mode: 'execute',
+      });
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'approval required', 'human');
+      const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
+      });
+
+      const result = await postAction(route, {
+        type: 'continue', requestId: 'blocked-continue', actor: 'human',
+        target: { kind: 'task', chainId: chain.id, taskId: task.id },
+        expectedInterruptionId: 'not-a-runtime-interruption',
+      });
+
+      expect(result.status).toBe(409);
+      expect(result.body).toMatchObject({ error: 'real-blocker' });
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      expect(state.runtime.rounds.size).toBe(0);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('keeps legacy targets read-only through the board continue action', async () => {
+    const dir = newTempDir('runtime-board-legacy-');
+    const svc = new KanbanService(new FileEventStore(join(dir, 'events')));
+    const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'owner' }, 'human');
+    const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
+      browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
+    });
+
+    const result = await postAction(route, {
+      type: 'continue', requestId: 'legacy-continue',
+      target: { kind: 'task', chainId: chain.id, taskId: 't_legacy' },
+      expectedInterruptionId: 'legacy-interruption',
+    });
+
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({ error: 'historical-target' });
+    expect((await svc.snapshot()).runtime.rounds.size).toBe(0);
+  });
+
+  it('does not reopen a completed V2 task through the board continue action', async () => {
+    const dir = newTempDir('runtime-board-done-');
+    const fixture = contractFixture();
+    const svc = new KanbanService(
+      new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open',
+    );
+    try {
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!,
+        candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admitted = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'done V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        approvedPolicy: admitted.approvedPolicy,
+      }, 'human');
+      const card = await svc.createSpecCard(chain.id, {
+        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+      }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'W external', assignee: 'w', mode: 'external' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      await svc.completeTask(task.id, { summary: 'done', metadata: {}, completedAt: Date.now() }, 'w', { boundTaskId: task.id });
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('done');
+      const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
+      });
+
+      const result = await postAction(route, {
+        type: 'continue', requestId: 'done-continue',
+        target: { kind: 'task', chainId: chain.id, taskId: task.id },
+        expectedInterruptionId: 'stale-interruption',
+      });
+
+      expect(result.status).toBe(409);
+      expect(result.body).toMatchObject({ error: 'terminal-target' });
+      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('done');
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
   it('does not register when webServer absent (CLI/headless)', () => {
     const fakeCtx = { get: () => undefined } as never; // 无 webServer 服务
     expect(() => registerKanbanHttp(fakeCtx, { service: {} } as unknown as KanbanProvider, stubConfigProvider(), stubLlm())).not.toThrow();
@@ -752,6 +1478,42 @@ describe('kanban HTTP bridge', () => {
       const retry = await postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'rechecked after repair' });
       expect(retry.status).toBe(200);
       expect(merge).toHaveBeenCalledTimes(2);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('binds a legacy chain owner SessionId only through admitted browser action', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-http-owner-session-bind-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')));
+      const chain = await svc.createChain({
+        title: '【需求】指定旧链', ownerSessionId: 'session_main',
+      }, 'human');
+      const browserPeer = { id: 'browser-peer' };
+      const admittedRoute = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer,
+        admit: () => ({ peer: browserPeer }),
+      });
+      const mismatchedRoute = await routeFor(svc, undefined, undefined, undefined, undefined, {
+        browserPeer,
+        admit: () => ({ peer: { id: 'different-peer' } }),
+      });
+      const payload = {
+        type: 'bind-owner-session',
+        chainId: chain.id,
+        expectedTitle: chain.title,
+        expectedOwnerSessionId: 'session_main',
+        sessionId: 'session-real-main',
+      };
+
+      const denied = await postAction(await routeFor(svc), payload);
+      expect(denied.status).toBe(503);
+      const mismatched = await postAction(mismatchedRoute, payload);
+      expect(mismatched.status).toBe(403);
+      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session_main');
+
+      const linked = await postAction(admittedRoute, payload);
+      expect(linked).toEqual({ status: 200, body: { ok: true } });
+      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session-real-main');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

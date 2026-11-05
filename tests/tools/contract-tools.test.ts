@@ -12,6 +12,7 @@ import { Config, type KanbanConfig } from '../../src/config.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { ConfigProvider } from '../../src/services/config-provider.js';
+import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
 import { KanbanProvider } from '../../src/services/kanban-provider.js';
 import { installRoleTools } from '../../src/roles/toolsets.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
@@ -28,6 +29,7 @@ import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import {
   admittedV2Service,
   approvedPolicyAdmission,
+  createDownstreamFixtureTask,
   persistFixtureAcceptanceDecision,
   seedControlledV2Chain,
 } from '../helpers/v2-admission-fixture.js';
@@ -46,6 +48,35 @@ function makeAgent(taskId: string) {
   return agent;
 }
 
+/** A V2 contract run is only admitted for the current active runtime attempt. */
+async function startV2D(service: KanbanService, taskId: string, storageDir: string): Promise<string> {
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId);
+  if (!task) throw new Error(`missing D task ${taskId}`);
+  const active = state.contracts?.active.get(task.chainId);
+  const policy = active && state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+  if (!policy?.body.repo.baselineSha) throw new Error('missing approved delivery baseline');
+  const target = { kind: 'task' as const, chainId: task.chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  const fields = await prepareDeliveryWorktree({
+    chainId: task.chainId,
+    taskId,
+    repoDir: policy.body.repo.repoDir,
+    storageDir,
+    baseSha: policy.body.repo.baselineSha,
+    sourceTaskId: task.reworkOfTaskId,
+  });
+  await service.bindRuntimeDeliveryAnchor(identity, fields);
+  expect(service.snapshotSync().runtime.deliveryAnchors.get(taskId)).toMatchObject({
+    identity, chainId: task.chainId, taskId, ...fields,
+  });
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
+  return fields.worktreeDir;
+}
+
 async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'contract-tools-'));
   const store = new FileEventStore(dir);
@@ -56,7 +87,7 @@ async function fixture() {
     workspaceDir: '/chain/workspace',
   });
   const service = admittedV2Service(store);
-  const task = await service.createTask({
+  const task = await createDownstreamFixtureTask(service, {
     chainId: chain.id,
     title: 'D execution',
     body: 'TARGET_REPO=/approved/repo\nTARGET_BRANCH=main',
@@ -132,7 +163,7 @@ describe('contract tools', () => {
       };
       const plan = base.plan;
       const planRef = plan.ref;
-      const proposalTask = await f.service.createTask({
+      const proposalTask = await createDownstreamFixtureTask(f.service, {
         chainId: f.chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await f.service.appendContractEvent({
@@ -362,7 +393,6 @@ describe('contract tools', () => {
   it('runs approved D red capture through the host shell and persists the RunRecord', { timeout: 20_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'contract-tools-e2e-')));
     const repo = join(root, 'repo');
-    const worktree = join(root, 'feature');
     mkdirSync(repo);
     const repoDir = realpathSync(repo);
     const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
@@ -376,7 +406,6 @@ describe('contract tools', () => {
     }, null, 2));
     git(repo, 'add', '.');
     git(repo, 'commit', '-m', 'initial');
-    git(repo, 'worktree', 'add', '-b', 'feature/contract', worktree);
 
     const ctx = new Context();
     const data = join(root, 'dsh');
@@ -451,14 +480,14 @@ describe('contract tools', () => {
         name: 'repository', kind: 'file-prefetch', ref: repoDir,
       }, 'v');
       await service.approveSpecCard(card.id, 'human');
-      const task = await service.createTask({
+      const task = await createDownstreamFixtureTask(service, {
         chainId: chain.id,
         title: 'D',
         body: `TARGET_REPO=${repoDir}\nTARGET_BRANCH=main`,
         assignee: 'd',
         mode: 'execute',
       }, 'v');
-      await service.claimTask(task.id, 'system');
+      const worktree = await startV2D(service, task.id, data);
 
       const sourceRef = 'analysis:red-test';
       const item: PlanBody['items'][number] = {
@@ -479,7 +508,7 @@ describe('contract tools', () => {
         ref: planRef, body: planBody, previous: null, sourceRefs: ['package.json'],
       } as const;
       expect(validatePlan(planBody, policy)).toEqual({ ok: true, value: planBody });
-    const proposalTask = await service.createTask({
+    const proposalTask = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
     }, 'v');
     await service.appendContractEvent({
@@ -548,7 +577,6 @@ describe('contract tools', () => {
   it('persists every source artifact once and marks a two-source snapshot complete', { timeout: 20_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'contract-tools-multi-source-')));
     const repo = join(root, 'repo');
-    const worktree = join(root, 'feature');
     mkdirSync(repo);
     const repoDir = realpathSync(repo);
     const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' });
@@ -565,7 +593,6 @@ describe('contract tools', () => {
     }, null, 2));
     git(repo, 'add', '.');
     git(repo, 'commit', '-m', 'initial');
-    git(repo, 'worktree', 'add', '-b', 'feature/contract', worktree);
 
     const ctx = new Context();
     const data = join(root, 'dsh');
@@ -632,11 +659,11 @@ describe('contract tools', () => {
         name: 'repository', kind: 'file-prefetch', ref: repoDir,
       }, 'v');
       await service.approveSpecCard(card.id, 'human');
-      const task = await service.createTask({
+      const task = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'D', body: `TARGET_REPO=${repoDir}\nTARGET_BRANCH=main`,
         assignee: 'd', mode: 'execute',
       }, 'v');
-      await service.claimTask(task.id, 'system');
+      const worktree = await startV2D(service, task.id, data);
       const item: PlanBody['items'][number] = {
         id: 'item-multi', obligationIds: ['obligation-multi'], targetIds: ['target-1'],
         method: 'automated', layer: 'unit', runner: 'npm',
@@ -658,7 +685,7 @@ describe('contract tools', () => {
       await service.appendContractEvent({
         type: 'contract/policy-approved', chainId: chain.id, policy, approval,
       }, null);
-      const producer = await service.createTask({
+      const producer = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.appendContractEvent({
@@ -747,7 +774,7 @@ describe('contract tools', () => {
     await f.service.appendContractEvent({
       type: 'contract/policy-approved', chainId: f.chain.id, policy: approvedPolicy, approval,
     }, null);
-    const producer = await f.service.createTask({
+    const producer = await createDownstreamFixtureTask(f.service, {
       chainId: f.chain.id, title: 'P producer', assignee: 'p', mode: 'openspec',
     }, 'v');
     await f.service.appendContractEvent({

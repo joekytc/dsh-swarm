@@ -134,6 +134,8 @@ export interface ToolCallLimitOutcome {
 }
 
 export interface ToolCallGuardOptions {
+  /** New V2 executions are counted by the persisted runtime round at tools/execute. */
+  runtimeManaged?: boolean;
   /** Blocks a still-running bound task after a call limit is exceeded. */
   taskId?: string;
   /** Reads the durable task recovery epoch so unblock resets budgets even while the session is idle. */
@@ -168,6 +170,10 @@ function canonicalJson(value: unknown, seen = new WeakSet<object>()): string {
 
 function signatureOf(args: unknown): string {
   return createHash('sha256').update(canonicalJson(args)).digest('hex');
+}
+
+export function toolArgsDigest(args: unknown): string {
+  return signatureOf(args);
 }
 
 function sessionCallsFor(sessionId: string): SessionCalls {
@@ -294,7 +300,7 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
       let sessionCalls: SessionCalls | undefined;
       let schemaFingerprint: string | undefined;
 
-      if (sessionId) {
+      if (sessionId && !options.runtimeManaged) {
         sessionCalls = sessionCallsFor(sessionId);
         const policy = limitPolicyFor(toolName);
         if (options.taskId && options.getTaskUnblockSeq) {

@@ -7,6 +7,7 @@ import { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanProvider } from '../services/kanban-provider.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import type { BoardState, Role, Task } from '../domain/types.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { isInsideKbRoot, ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import type { ConfigProvider } from '../services/config-provider.js';
@@ -263,7 +264,7 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
       const cmd = String(a['command'] ?? '');
       if (!cmd) return undefined;
       // Git command text uses the same verb + write-capable-option deny policy as PT/DT/W.
-      if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } })) return 'plan-guard: P 禁止 git 操作';
+      if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } }, allowPlanGitVerb)) return 'plan-guard: P 禁止 git 操作';
       // THEN 写意图：增强写标记（写动词 + 无空格重定向 + 解释器 -c/-e + 原地编辑器 -i）
       // 且不含 plan 路径 → 拒绝；含 plan 标记仍逐条校验实际写目标。
       if (GUARD_WRITE_INTENT_RE.test(cmd)) {
@@ -308,7 +309,7 @@ function safeKeys(ctx: unknown): string {
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
  *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
-export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; tddBootstrap?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined }): Promise<void> {
+export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; tddBootstrap?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined; runtimeIdentity?: RuntimeIdentity }): Promise<void> {
   const kbMode = deps.kbMode ?? 'remote';
   const getPagePrefix = deps.getPagePrefix ?? (() => 'projects/');
   console.error('[dsh-swarm][debug] installRoleTools role=' + role + ' task=' + deps.taskId);
@@ -355,6 +356,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     register(definition: unknown) {
       return resolvedRegistry.register(guardToolDefinition(definition as ToolDefinition, {
         taskId: deps.taskId,
+        runtimeManaged: Boolean(deps.runtimeIdentity),
         getTaskUnblockSeq: deps.taskId ? async () => {
           const state = await deps.kanban.snapshot();
           let unblockSeq = -1;
@@ -818,6 +820,17 @@ function allowPrefetchGitVerb(segment: string, verb: string, match: RegExpMatchA
   return false;
 }
 
+function allowPlanGitVerb(segment: string, verb: string, match: RegExpMatchArray): boolean {
+  const tail = segment.slice((match.index ?? 0) + match[0].length);
+  if (verb === 'branch') return isPrefetchReadOnlyBranchTail(tail);
+  if (verb === 'remote') return /^\s*(?:-v|--verbose)?\s*$/.test(tail) || /^\s*(?:show|get-url)\b/.test(tail);
+  if (verb === 'tag') return /^\s*(?:-l|--list|-n(?:\s+\d+)?|--contains(?:\s+\S+)?|--merged(?:\s+\S+)?|--no-merged(?:\s+\S+)?|--points-at\s+\S+|--sort(?:=\S+|\s+\S+)|--format(?:=\S+|\s+\S+))*\s*$/.test(tail);
+  if (verb === 'stash') return /^\s*(?:list|show)(?:\s+.*)?$/.test(tail);
+  if (verb === 'worktree') return /^\s*list(?:\s+.*)?$/.test(tail);
+  if (verb === 'config') return PREFETCH_GIT_CONFIG_READ_RE.test(tail) && !PREFETCH_GIT_CONFIG_WRITE_RE.test(tail);
+  return false;
+}
+
 // ── 预取子代理写护栏：按运行时登记的身份判定──────────────────────
 // 预取子代理继承调用方组合（引擎在子会话创建时 join 父 preset），不发布专用 preset
 // （agent preset 即用户可见的模式，不该为一次性子代理新增）。故身份锚只能是运行时事实：
@@ -850,6 +863,113 @@ export function isPrefetchChild(agent: unknown): boolean {
     || (parentId !== '' && (prefetchParentRefs.get(parentId) ?? 0) > 0);
 }
 
+const prdCollectChildTools = new Map<string, Set<string>>();
+const prdCollectParentScopes = new Map<string, Map<symbol, Set<string>>>();
+const prdCollectRestrictedAgents = new WeakSet<object>();
+const PRD_COLLECT_TOOL_NAMES = ['web_fetch', 'skill'] as const;
+const PRD_COLLECT_BROWSER_MCP_TOOLS = new Set([
+  'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
+  'mcp__huashu-chrome__query', 'mcp__huashu-chrome__network', 'mcp__huashu-chrome__scroll',
+  'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
+]);
+const PRD_COLLECT_MCP_READ_PREFIX = /^(?:get|list|search|query|read|show|find|count|describe|health|discover|check|inspect|view)(?:[_-]|$)/i;
+const PRD_COLLECT_MCP_WRITE_ACTION = '(?:add|activate|approve|archive|authorize|cancel|checkout|click|close|configure|connect|create|deactivate|delete|disable|disconnect|edit|enable|eval|execute|export|fill|import|key|login|move|order|patch|pay|post|purchase|put|reload|remove|rename|replace|reset|resolve|restore|revoke|save|send|set|submit|sync|type|update|upload|write)';
+const PRD_COLLECT_MCP_MUTATION_PREFIX = new RegExp(`^${PRD_COLLECT_MCP_WRITE_ACTION}(?:[_-]|$)`, 'i');
+const PRD_COLLECT_MCP_COMPOUND_MUTATION = new RegExp(
+  `^(?:get|list|search|query|read|show|find|count|describe|health|discover|check|inspect|view)(?:[_-]${PRD_COLLECT_MCP_WRITE_ACTION}(?:[_-]|$)|[_-](?:and|or|then|to|plus)[_-]${PRD_COLLECT_MCP_WRITE_ACTION}(?:[_-]|$))`, 'i');
+
+type PrdCollectToolsLike = {
+  restrict?(filter: { allow: string[] }): unknown;
+  schemas?(scope?: object): Array<{ name?: unknown }>;
+};
+
+/** Restrict MCP discovery to caller-visible query methods and the explicit logged-in page read surface. */
+export function isPrdCollectMcpToolName(name: string): boolean {
+  if (PRD_COLLECT_BROWSER_MCP_TOOLS.has(name)) return true;
+  const match = /^mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)$/.exec(name);
+  if (!match || match[1]!.toLowerCase() === 'connector' || match[1]!.toLowerCase() === 'mcp-connector') return false;
+  const method = match[2]!.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  const server = match[1]!.toLowerCase();
+  const yapiMethod = server.includes('yapi') ? method.replace(/^yapi_(?:global_)?/i, '') : method;
+  const readMethod = PRD_COLLECT_MCP_READ_PREFIX.test(method) || (server.includes('yapi') && PRD_COLLECT_MCP_READ_PREFIX.test(yapiMethod));
+  return readMethod && !PRD_COLLECT_MCP_MUTATION_PREFIX.test(method) && !PRD_COLLECT_MCP_COMPOUND_MUTATION.test(method);
+}
+
+function prdCollectMcpToolsForParent(sessionId: string): Set<string> {
+  const scopes = [...(prdCollectParentScopes.get(sessionId)?.values() ?? [])];
+  if (scopes.length === 0) return new Set();
+  const allowed = new Set(scopes[0]);
+  for (const name of allowed) if (scopes.some((scope) => !scope.has(name))) allowed.delete(name);
+  return allowed;
+}
+
+function prdCollectMcpToolsForAgent(agent: unknown): Set<string> {
+  const header = extractSessionHeader(agent);
+  if (!header || header.origin !== 'subagent') return new Set();
+  const childId = typeof header.id === 'string' ? header.id : '';
+  if (childId !== '' && prdCollectChildTools.has(childId)) return prdCollectChildTools.get(childId)!;
+  const parentId = typeof header.parentSession === 'string' ? header.parentSession : '';
+  return parentId !== '' ? prdCollectMcpToolsForParent(parentId) : new Set();
+}
+
+export function registerPrdCollectParent(sessionId: string, mcpTools: readonly string[] = []): symbol {
+  const token = Symbol('prd-collect-parent-run');
+  const scopes = prdCollectParentScopes.get(sessionId) ?? new Map<symbol, Set<string>>();
+  scopes.set(token, new Set(mcpTools));
+  prdCollectParentScopes.set(sessionId, scopes);
+  return token;
+}
+export function unregisterPrdCollectParent(sessionId: string, token?: symbol): void {
+  const scopes = prdCollectParentScopes.get(sessionId);
+  if (!scopes) return;
+  if (token) scopes.delete(token);
+  else {
+    const first = scopes.keys().next().value as symbol | undefined;
+    if (first) scopes.delete(first);
+  }
+  if (scopes.size === 0) prdCollectParentScopes.delete(sessionId);
+}
+export function registerPrdCollectChild(childId: string, mcpTools: readonly string[] = []): void {
+  prdCollectChildTools.set(childId, new Set(mcpTools));
+}
+export function unregisterPrdCollectChild(childId: string): void { prdCollectChildTools.delete(childId); }
+
+export function isPrdCollectChild(agent: unknown): boolean {
+  const header = extractSessionHeader(agent);
+  if (!header || header.origin !== 'subagent') return false;
+  const childId = typeof header.id === 'string' ? header.id : '';
+  const parentId = typeof header.parentSession === 'string' ? header.parentSession : '';
+  return (childId !== '' && prdCollectChildTools.has(childId))
+    || (parentId !== '' && (prdCollectParentScopes.get(parentId)?.size ?? 0) > 0);
+}
+
+/** Scope restriction runs on serial agent/created before the child's first request. */
+export function restrictPrdCollectTools(agent: unknown): void {
+  if (typeof agent !== 'object' || agent === null || prdCollectRestrictedAgents.has(agent)) return;
+  const agentCtx = (agent as { ctx?: { tools?: PrdCollectToolsLike; get?(name: string): unknown } }).ctx;
+  const tools = agentCtx?.tools ?? agentCtx?.get?.('tools') as PrdCollectToolsLike | undefined;
+  if (!tools?.restrict) throw new Error('prd-collect tool restriction unavailable: child tools scope is required');
+  const requestedMcp = prdCollectMcpToolsForAgent(agent);
+  const globalNames = new Set<string>();
+  if (requestedMcp.size > 0) {
+    if (typeof tools.schemas !== 'function') {
+      throw new Error('prd-collect MCP restriction unavailable: child global tool inventory is required');
+    }
+    for (const schema of tools.schemas()) if (typeof schema?.name === 'string') globalNames.add(schema.name);
+  }
+  const restrictableMcp = [...requestedMcp].filter((name) => globalNames.has(name));
+  tools.restrict({ allow: [...PRD_COLLECT_TOOL_NAMES, ...restrictableMcp] });
+  prdCollectRestrictedAgents.add(agent);
+}
+
+export function registerPrdCollectToolScope(ctx: Context): void {
+  if (typeof ctx.on !== 'function') return;
+  ctx.on('agent/created', ({ agent }) => {
+    if (isPrdCollectChild(agent)) restrictPrdCollectTools(agent);
+    return undefined;
+  });
+}
+
 /** 已裁剪过的 agent：agent/created 只处理一次，避免重复 restrict 覆盖返回值/重复告警。 */
 const prefetchRestrictedAgents = new WeakSet<object>();
 
@@ -876,6 +996,17 @@ export function restrictPrefetchTools(agent: unknown, warn: (message: string) =>
     }
   }
   prefetchRestrictedAgents.add(agent);
+}
+
+export function buildPrdCollectGuard(): (execution: { name?: string; agent?: unknown }) => string | undefined {
+  const allowed = new Set<string>(PRD_COLLECT_TOOL_NAMES);
+  return (execution) => {
+    if (!isPrdCollectChild(execution?.agent)) return undefined;
+    const name = execution.name ?? '';
+    return allowed.has(name) || prdCollectMcpToolsForAgent(execution.agent).has(name)
+      ? undefined
+      : 'prd-collect-tool-denied: collection child may only use web_fetch, skill, and its exact read-only MCP grant';
+  };
 }
 
 export function buildPrefetchGuard(): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {

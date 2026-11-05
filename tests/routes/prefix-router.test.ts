@@ -103,6 +103,25 @@ describe('prefix router', () => {
     expect(chain.checklistContractVersion).toBe(1);
   });
 
+  it('v2 admission: rejects a checklist without executionContract instead of creating a legacy chain', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-v2-required-'))));
+    OPENSPEC_FIRST_CARD.timeoutMs = 10;
+    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const result = await handleOpenspecRoute(
+      '/openspec: 确认', svc, cfg,
+      { workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/session_main.md' },
+      'session_main',
+      { v2Admission: { mode: 'acceptance' } },
+    );
+
+    expect(result).toMatchObject({ kind: 'openspec', approved: false, reason: 'execution-contract-v2-required' });
+    expect(result.guidance).toContain('executionContractMode=legacy');
+    const state = await svc.snapshot();
+    expect(state.chains.size).toBe(0);
+    expect(state.specCards.size).toBe(0);
+    expect(state.tasks.size).toBe(0);
+  });
+
   it('keeps a verified v2 policy closed by default and admits it atomically in controlled acceptance mode', async () => {
     OPENSPEC_FIRST_CARD.timeoutMs = 1;
     OPENSPEC_FIRST_CARD.pollIntervalMs = 1;

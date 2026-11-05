@@ -2,7 +2,7 @@ import type { Actor } from '../domain/permissions.js';
 import { activeSessionPresetOf, type PresetCtxLike } from '../dispatcher/session-preset.js';
 
 /** Narrow ToolRunContext surface; task binding belongs to the factory closure. */
-export interface ToolExecContext { agent?: unknown; signal?: AbortSignal }
+export interface ToolExecContext { agent?: unknown; signal?: AbortSignal; callId?: string }
 export interface ToolCaller { actor: Actor; boundTaskId?: string }
 export type GetToolCaller = (exec?: ToolExecContext) => ToolCaller;
 

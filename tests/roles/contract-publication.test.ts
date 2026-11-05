@@ -9,6 +9,7 @@ import * as deliveryContract from '../../src/domain/delivery-contract.js';
 import { contractW3PublicationBlockers } from '../../src/domain/review-target.js';
 import { validateV2RoleDelivery } from '../../src/domain/role-contract.js';
 import type { BoardState, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { contractDeliveryFixture } from '../helpers/contract-delivery-fixture.js';
@@ -85,7 +86,7 @@ function publicationScenario(options: {
   const state = {
     chains: new Map([[chainId, { id: chainId, executionContractVersion: 2, workspaceDir: '/repo' }]]),
     tasks: new Map(tasks.map(entry => [entry.id, entry])),
-    specCards: new Map(), handoffs, auditWarnings: new Map(),
+    specCards: new Map(), handoffs, auditWarnings: new Map(), runtime: emptyRuntimeIndex(),
     contracts: { reviews, publications }, events: [],
   } as unknown as BoardState;
   return { chainId, finalD, dtTasks, w3, state };
@@ -413,7 +414,7 @@ describe('T13 publication recovery', () => {
       chains: new Map([[w3.chainId, { id: w3.chainId, executionContractVersion: 2 }]]),
       tasks: new Map([[d.id, d], [dt.id, dt], [w3.id, w3]]),
       contracts: { reviews: new Map(), publications: new Map() },
-      events: [], handoffs: new Map(), specCards: new Map(), auditWarnings: new Map(),
+      events: [], handoffs: new Map(), specCards: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(),
     };
 
     expect(audit(state, w3.chainId)).toContainEqual(expect.objectContaining({

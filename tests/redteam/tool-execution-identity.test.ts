@@ -15,7 +15,7 @@ import { resolveCaller } from '../../src/tools/tool-caller.js';
 type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> };
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
 const execution = (preset = 'swarm') => ({ agent: { session: { header: { agentPreset: preset, cwd: '/repo' } } } });
-const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision'];
+const mainOnly = ['planning_checklist_save', 'planning_prefetch', 'planning_prd_collect', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain', 'kanban_continue', 'kanban_submit_acceptance', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision'];
 
 describe('tool execution identity authorization floor', () => {
   let dir: string;
