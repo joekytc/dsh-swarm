@@ -48,7 +48,7 @@ export interface ReviewModeEvidence {
     engineStatus: 'completed' | 'unavailable';
     evidenceRefs: readonly string[];
 }
-export type EvidenceRequirement = 'required' | 'not-applicable' | 'system-appended-after-gate';
+export type EvidenceRequirement = 'required' | 'optional' | 'not-applicable' | 'system-appended-after-gate';
 export interface DeliveryItemCoverage {
     itemId: string;
     method: VerificationItem['method'];

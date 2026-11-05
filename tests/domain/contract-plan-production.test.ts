@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import type { Task } from '../../src/domain/types.js';
 import { canonicalDigest, type PlanBody, type PolicyBody, type Ref, type RiskInput } from '../../src/domain/execution-contract.js';
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
@@ -44,6 +45,27 @@ function planBodyFor(policy: { ref: Ref; body: PolicyBody }, item: PlanBody['ite
     bootstrap: [],
     dependencies: [],
   };
+}
+
+async function createAdmittedPhaseTask(service: KanbanService, chainId: string, phase: 'p' | 'pt', title: string) {
+  const target = { kind: 'orchestration' as const, chainId, phase };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
+  const createRequestId = `phase-test:${chainId}:${phase}:${title}`;
+  const callId = `call:${createRequestId}`;
+  const admission = await service.issuePhaseCardAdmission({
+    chainId, phase, phaseRevision: 1, createRequestId, callId,
+  });
+  return service.createPhaseTask({
+    admission, chainId, title, createRequestId, callId,
+  }, 'v');
+}
+
+async function createAdmittedP(service: KanbanService, chainId: string, title: string) {
+  return createAdmittedPhaseTask(service, chainId, 'p', title);
 }
 
 describe('v2 P plan production', () => {
@@ -90,9 +112,7 @@ describe('v2 P plan production', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      const p = await createAdmittedP(service, chain.id, 'P');
       await service.claimTask(p.id, 'system');
 
       const item: PlanBody['items'][number] = {
@@ -206,9 +226,7 @@ describe('v2 P plan production', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      const p = await createAdmittedP(service, chain.id, 'P');
       await service.claimTask(p.id, 'system');
 
       const item: PlanBody['items'][number] = {
@@ -250,9 +268,7 @@ describe('v2 P plan production', () => {
       expect(proposed).toBeDefined();
       const proposalRef = proposed!.plan.ref;
 
-      const pt = await service.createTask({
-        chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id],
-      }, 'v');
+      const pt = await createAdmittedPhaseTask(service, chain.id, 'pt', 'PT');
       await service.claimTask(pt.id, 'system');
 
       const resultArtifact = await artifacts.putJson({
@@ -326,9 +342,7 @@ describe('v2 P plan production', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      const p = await createAdmittedP(service, chain.id, 'P');
       await service.claimTask(p.id, 'system');
 
       const item: PlanBody['items'][number] = {
@@ -367,9 +381,7 @@ describe('v2 P plan production', () => {
         .find(value => value.chainId === chain.id);
       expect(proposal).toBeDefined();
 
-      const pt = await service.createTask({
-        chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id],
-      }, 'v');
+      const pt = await createAdmittedPhaseTask(service, chain.id, 'pt', 'PT');
       await service.claimTask(pt.id, 'system');
       const resultArtifact = await artifacts.putJson({
         version: 1, kind: 'v2-contract-review-result',
@@ -435,9 +447,7 @@ describe('v2 P plan production', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      const p = await createAdmittedP(service, chain.id, 'P');
       await service.claimTask(p.id, 'system');
 
       const item: PlanBody['items'][number] = {
@@ -482,8 +492,9 @@ describe('v2 P plan production', () => {
 
   it('refuses a rework P that declares no PT after a PT card already exists on the chain', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v2-p-rework-pt-bypass-'));
-    const service = new KanbanService(
-      new FileEventStore(dir), undefined,
+    const eventStore = new FileEventStore(dir);
+    let service = new KanbanService(
+      eventStore, undefined,
       new FileEventStore<never>(join(dir, 'planning')),
       undefined, () => 'acceptance',
     );
@@ -518,14 +529,25 @@ describe('v2 P plan production', () => {
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
 
-      // A PT card already exists on this chain: the plan was routed to review.
-      await service.createTask({
-        chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan',
-      }, 'v');
-
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P rework', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      // Seed pre-existing chain facts; this test isolates the completion guard.
+      const seededTask = (id: string, title: string, assignee: 'p' | 'pt', mode: 'openspec' | 'review-plan'): Task => ({
+        id, chainId: chain.id, title, body: '', assignee, status: 'todo', mode, priority: 1,
+        parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-' + id,
+        reworkOfTaskId: assignee === 'p' ? 'previous-p' : null, resumeSessionId: null,
+        reviewAttempt: 1, reviewStatus: 'not-required',
+      });
+      const existingPt = seededTask('existing-pt', 'PT', 'pt', 'review-plan');
+      const p = seededTask('p-rework', 'P rework', 'p', 'openspec');
+      await eventStore.appendBatch([
+        { chainId: chain.id, taskId: existingPt.id, kind: 'task/created', payload: { ...existingPt }, author: 'v', at: Date.now() },
+        { chainId: chain.id, taskId: p.id, kind: 'task/created', payload: { ...p }, author: 'v', at: Date.now() },
+      ]);
+      service = new KanbanService(
+        eventStore, undefined,
+        new FileEventStore<never>(join(dir, 'planning')),
+        undefined, () => 'acceptance',
+      );
+      service.setContractArtifactStore(artifacts);
       await service.claimTask(p.id, 'system');
       const item: PlanBody['items'][number] = {
         id: 'item-a', obligationIds: ['obligation-a'], targetIds: ['target-a'],
@@ -618,9 +640,7 @@ describe('v2 P plan production', () => {
         tasksPath: join(artifactsPath, 'tasks.md'),
       };
       // First P: the shared-contract risk requires PT, so only a proposal lands.
-      const p = await service.createTask({
-        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      const p = await createAdmittedP(service, chain.id, 'P');
       await service.claimTask(p.id, 'system');
       // The service owns the plan reference; the risk declaration must match it.
       const planRef = { id: 'plan-' + p.id, revision: 1, digest: canonicalDigest(planBody) };
@@ -642,9 +662,7 @@ describe('v2 P plan production', () => {
       expect(service.snapshotSync().contracts?.active.get(chain.id)?.planRef).toBeNull();
 
       // The PT review fails; the system creates the P rework card.
-      const pt = await service.createTask({
-        chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id],
-      }, 'v');
+      const pt = await createAdmittedPhaseTask(service, chain.id, 'pt', 'PT');
       const failure = {
         verdict: 'fail' as const,
         issues: [{ severity: 'high' as const, title: 'plan gap', detail: 'missing step', resolved: false }],

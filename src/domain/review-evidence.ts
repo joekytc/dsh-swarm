@@ -107,7 +107,8 @@ export function validateReviewEvidence(
     const tcOk = ev.typecheck && typeof ev.typecheck === 'object';
     if (!buildOk && !tcOk) missing.push('review_evidence.build/typecheck');
     // PR1 对齐 build 口径（上方 buildOk/typecheckOk）：lint 必须为结构化对象；null/字符串/数字拒收（lint:null 曾溜闸）。
-    const lintOk = ev.lint && typeof ev.lint === 'object';
+    // 零 error/warning 属于 V2 新链的交付证据口径（任务7A），由真实 lint 入口核验，不在旧接收端强制。
+    const lintOk = !!ev.lint && typeof ev.lint === 'object';
     if (!lintOk) missing.push('review_evidence.lint');
     const diffOk = ev.diff && typeof ev.diff === 'object' && Object.keys(ev.diff).length > 0;
     if (!diffOk) missing.push('review_evidence.diff (non-empty)');

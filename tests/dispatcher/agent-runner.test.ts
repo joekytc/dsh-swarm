@@ -1323,8 +1323,10 @@ describe('AgentRunner', () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-'));
     const ws = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-ws-'));
     const externalParent = mkdtempSync(join(tmpdir(), 'runner-greenfield-outside-parent-'));
-    const target = join(externalParent, 'new project', 'repo');
+    const alias = join(dir, 'external-parent-alias');
+    const target = join(alias, 'new project', 'repo');
     try {
+      symlinkSync(externalParent, alias, 'dir');
       expect(existsSync(target)).toBe(false);
       const svc = new KanbanService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'greenfield', ownerSessionId: 's', workspaceDir: ws }, 'human');

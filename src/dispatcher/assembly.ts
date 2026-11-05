@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import type { PostToolDecision } from '@deepseek-ai/dsh-tools';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { KanbanProvider } from '../services/kanban-provider.js';
@@ -18,9 +18,9 @@ import { ChainAuditor } from './chain-auditor.js';
 import { sessionPresetOf } from './session-preset.js';
 import { mergeDAfterReview, reconcilePendingMerges, redactGitError } from './merge-gate.js';
 import { logToFile } from './dispatcher-log.js';
-import { collectExecutingChains, reconcileOrchestrations } from './reconcile.js';
+import { reconcileOrchestrations, startupRewakeExecutingChains } from './reconcile.js';
 import type { AgentModelOptions } from './model-candidates.js';
-import { buildPrefetchGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
+import { buildPrefetchGuard, buildPrdCollectGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
@@ -82,20 +82,21 @@ export function registerBashResultOffload(ctx: Context): () => void {
   };
 }
 
-/** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
- *  原实现仅 console.error，无控制台运行时零痕迹（排障最大障碍）。吞异常是为防 withTimeout
- *  超时后迟到的 rejection 变 unhandledRejection；onSettled（saveOrchs）无论成败都执行。 */
+/** Log wake failures and always settle; strict callers also receive wake failures. */
 export function makeWakeImpl(
   wakeV: (chainId: string) => Promise<void>,
   logFile: string,
   onSettled: () => void,
+  options?: { strict?: boolean },
 ): (chainId: string) => Promise<void> {
   return async (chainId: string) => {
     try { await wakeV(chainId); } catch (err) {
       console.error('[dsh-swarm][debug] wakeV error chain=' + chainId + ': ' + String(err));
       logToFile(logFile, '[wakeV] error chain=' + chainId + ': ' + String(err));
+      if (options?.strict) throw err;
+    } finally {
+      onSettled();
     }
-    onSettled();
   };
 }
 
@@ -144,8 +145,11 @@ export function buildDispatcherRuntime(
     const raw = JSON.parse(readFileSync(orchFile, 'utf8')) as Array<[string, ChainOrchestration]>;
     for (const [k, v] of raw) orchestrations.set(k, v);
   } catch { /* 首次启动无文件 */ }
+  const saveOrchsStrict = () => {
+    writeFileSync(orchFile, JSON.stringify([...orchestrations.entries()], null, 2));
+  };
   const saveOrchs = () => {
-    try { writeFileSync(orchFile, JSON.stringify([...orchestrations.entries()], null, 2)); } catch { /* 忽略写失败 */ }
+    try { saveOrchsStrict(); } catch { /* preserve historical best-effort persistence */ }
   };
   const vOrch = new VOrchestrator(ctx, kanban, agents as never, configProvider, orchestrations, wiki, defaultModel);
   // W3 执行收尾核对——合入请求前核对主会话是否越权写工作区产物；
@@ -159,7 +163,11 @@ export function buildDispatcherRuntime(
     readPreset: (agent) => sessionPresetOf(ctx, agent),
   });
   const waker = new EventWaker(ctx, config);
-  const runner = new AgentRunner(ctx, kanban, configProvider, wiki, defaultModel);
+  vOrch.onOrchChange = saveOrchs;
+  const wakeBestEffort = makeWakeImpl(vOrch.wakeV.bind(vOrch), logFile, saveOrchs);
+  const wakeAcceptance = makeWakeImpl(vOrch.wakeV.bind(vOrch), logFile, saveOrchsStrict, { strict: true });
+  waker.setWakeImpl((chainId, acceptance) => acceptance ? wakeAcceptance(chainId) : wakeBestEffort(chainId));
+  const runner = new AgentRunner(ctx, kanban, configProvider, wiki, defaultModel, { storageDir });
   const watchdog = new Watchdog(kanban, config.dispatcher);
   const dispatcher = new Dispatcher({
     kanban,
@@ -269,6 +277,7 @@ export function registerGlobalRoleGuards(
     const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
     try {
       registerGuard(buildPrefetchGuard());
+      registerGuard(buildPrdCollectGuard());
       const provider = ctx.get('kanban') as { contractPublicationService?: () => unknown } | undefined;
       registerGuard(buildCompletedRoleSessionGuard(kanban, {
         kbMode: configProvider.mode,
@@ -389,7 +398,7 @@ export async function startDispatcherAfterRolePresets<T>(
 }
 
 export function startDispatcher(ctx: Context, configProvider: ConfigProvider): void {
-  const storageDir = configProvider.getEffective().storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? process.cwd());
+  const storageDir = resolve(configProvider.getEffective().storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? homedir()));
   const logFile = join(storageDir, 'dispatcher.log');
   const provider = ctx.get('kanban') as KanbanProvider | undefined;
   const agents = ctx.get('agents');
@@ -424,7 +433,7 @@ function startDispatcherInner(
   agents: unknown,
 ): void {
   // ── 构造批：纯组件对象（无任何 start 类调用）──
-  const { kanban, wiki, orchestrations, saveOrchs, vOrch, auditor, runner, watchdog, dispatcher, waker } =
+  const { kanban, wiki, orchestrations, saveOrchs, vOrch, auditor, runner, watchdog, dispatcher } =
     buildDispatcherRuntime(ctx, configProvider, storageDir, logFile, provider, agents);
   // ── 装配批（逐条保序，顺序即契约）──
   kanban.setOnChainExecutionDone(async (chainId) => {
@@ -459,14 +468,37 @@ function startDispatcherInner(
       console.error('[dsh-swarm][debug] kb linkage failed task=' + taskId + ': ' + String(err));
     }
   });
-  vOrch.onOrchChange = saveOrchs; // stall re-wake 路径绕过 EventWaker，orch 变化自行落盘
-  waker.setWakeImpl(makeWakeImpl(vOrch.wakeV.bind(vOrch), logFile, saveOrchs));
   // Global guards, standalone reviewer tools, and post-execute handlers share the role runtime lifecycle.
   provider.runner = runner; // HTTP retry 复用同一执行器（failed→claim→spawn/resume）
   (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => { dispatcher.stop(); watchdog.stop(); vOrch.dispose(); });
   dispatcher.start(2000);
   watchdog.start(configProvider.getEffective().dispatcher.heartbeatIntervalSeconds * 1000);
   logToFile(logFile, '[startDispatcher] dispatcher started (tick=2000ms)');
+  // Restart worker: a process exit after the completion batch can leave the
+  // mechanical post-completion obligations pending. Only those obligations are
+  // settled here — the completion itself, the quality gates and the merge
+  // approval are never re-run.
+  void kanban.settlePendingFinalizations(async (obligation) => {
+    if (obligation.kind !== 'linkage' || obligation.target.kind !== 'task') {
+      return { result: 'unknown' as const, evidenceRefs: [] };
+    }
+    const taskId = obligation.target.taskId;
+    try {
+      const snap = await kanban.snapshot();
+      await syncKbLinks(wiki, snap, taskId, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/');
+      return { result: 'success' as const, evidenceRefs: [`task:${taskId}`] };
+    } catch (err) {
+      console.error('[dsh-swarm] pending kb linkage could not be settled task=' + taskId + ': ' + String(err));
+      return { result: 'failed' as const, evidenceRefs: [`task:${taskId}`] };
+    }
+  }).then((outcome) => {
+    if (outcome.settled || outcome.failed || outcome.unknown) {
+      logToFile(logFile, '[startDispatcher] pending finalizations settled=' + outcome.settled
+        + ' failed=' + outcome.failed + ' unknown=' + outcome.unknown);
+    }
+  }).catch((err) => {
+    console.error('[dsh-swarm] pending finalization worker failed: ' + String(err));
+  });
   void dispatcher.tick();
   // 整链硬删除联动：purge 收缩事件流后新事件 seq 可能低于运行中实例游标 → 游标同步钳回（不重启发跳过）；
   // V 编排 entry 同步剔除。kanban-http 的 delete 分支调用 provider.onChainDeleted。
@@ -489,12 +521,11 @@ function startDispatcherInner(
       // 的 wakeable 事件（如 PT completed）时编排轮被吞（历史事件不重放），executing 链静默停滞
       // （销服一体 V3.0 链实测：PT done 后 W2 永不建卡）。启动时对全部 executing 链补一次 wakeV
       // （幂等：wakeV 按 orchestration/链快照决策 + 在途合并；无可推进阶段时无害空转）。
-      for (const chainId of collectExecutingChains(snap)) {
-        logToFile(logFile, '[startup-rewake] executing chain=' + chainId);
-        void vOrch.wakeV(chainId).catch((err) => {
-          logToFile(logFile, '[startup-rewake] failed chain=' + chainId + ' ' + String(err));
-        });
-      }
+      await startupRewakeExecutingChains(
+        snap,
+        (chainId) => vOrch.wakeV(chainId),
+        (message) => logToFile(logFile, message),
+      );
       // 启动只重扫等待人工确认的链；不修补旧 completed 链，也不自动执行 merge。
       const awaitingMerge = await reconcilePendingMerges(kanban, snap, storageDir, logFile);
       if (awaitingMerge.length > 0) {

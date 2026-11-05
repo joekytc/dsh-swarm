@@ -7,6 +7,7 @@ import { reconcileOrphanRunningTasks } from './reconcile.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';
+import { runtimeAttemptKey, runtimeTargetKey, type RuntimeIdentity, type RuntimeTargetTask } from '../domain/runtime-execution.js';
 
 function parentsDone(task: Task, state: { tasks: Map<string, { status: string }> }): boolean {
   return task.parents.every((pid) => {
@@ -32,7 +33,7 @@ function consecutiveInfraFailures(taskId: string, events: readonly KanbanEvent[]
 
 export interface DispatcherDeps {
   kanban: KanbanService;
-  runner: { runTask(taskId: string): Promise<void> };
+  runner: { runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void> };
   waker: EventWaker;
   watchdog: Watchdog;
   maxRetries: number;
@@ -82,7 +83,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
  *  - inFlight 互斥，防止慢 tick 与下一轮并发重复派发同一任务。 */
 export class Dispatcher {
   private readonly kanban: KanbanService;
-  private readonly runner: { runTask(taskId: string): Promise<void> };
+  private readonly runner: { runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void> };
   private readonly waker: EventWaker;
   private readonly watchdog: Watchdog;
   private readonly maxRetries: number;
@@ -93,6 +94,8 @@ export class Dispatcher {
   private lastSeq: number | null = null; // null=尚未加载（首轮 tick 从状态文件/事件日志尾行恢复）
   private orphanReconciled = false; // 启动 reconcile 一次性闸：仅首轮 tick 执行孤儿收敛
   private inFlight = false;
+  private purgeGeneration = 0;
+  private purgesInFlight = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: DispatcherDeps) {
@@ -127,11 +130,14 @@ export class Dispatcher {
   }
 
   async tick(): Promise<void> {
-    if (this.inFlight) return; // 防重叠 tick 并发派发同一任务
+    if (this.inFlight || this.purgesInFlight) return; // 防重叠 tick 并发派发同一任务
     this.inFlight = true;
+    const generation = this.purgeGeneration;
     try {
       const state = await this.kanban.snapshot();
+      if (generation !== this.purgeGeneration) return;
       await this.ensureLastSeq(state);
+      if (generation !== this.purgeGeneration) return;
       // 启动 reconcile：仅首轮执行，位置在游标自愈之后、正常事件消费之前——
       // 游标 rewind 可能全量重放旧事件，必须先把上次进程遗留的 running 孤儿卡收敛为 blocked，
       // 消除「进程重启 → whenIdle 协程死亡 → 卡 running 悬挂到看门狗 4h」的口子。
@@ -139,20 +145,24 @@ export class Dispatcher {
         this.orphanReconciled = true;
         await reconcileOrphanRunningTasks(this.kanban, state.tasks.values(), this.logFile, this.agents);
       }
+      if (generation !== this.purgeGeneration) return;
       let advanced = false;
       for (const ev of state.events) {
         if (ev.seq > this.lastSeq!) {
-          this.lastSeq = ev.seq;
-          advanced = true;
           try {
             await withTimeout(this.waker.onEvent(ev), 60_000, 'wakeV ev=' + ev.seq + ' chain=' + ev.chainId);
           } catch (err) {
             logToFile(this.logFile, '[tick] wakeV failed ev=' + ev.seq + ' chain=' + ev.chainId + ': ' + String(err));
+            if (ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed') break;
           }
+          if (generation !== this.purgeGeneration) return;
+          this.lastSeq = ev.seq;
+          advanced = true;
         }
       }
       if (advanced) saveLastSeq(this.stateFile, this.lastSeq!);
       for (const t of state.tasks.values()) {
+        if (generation !== this.purgeGeneration) return;
         if (!parentsDone(t, state)) continue;
         if (t.status === 'failed' && state.chains.get(t.chainId)?.executionContractVersion === 2
           && consecutiveInfraFailures(t.id, state.events) >= this.maxRetries) {
@@ -160,7 +170,9 @@ export class Dispatcher {
           continue;
         }
         if (t.status === 'ready' || t.status === 'todo') {
-          await this.runner.runTask(t.id);
+          const chain = state.chains.get(t.chainId);
+          if (chain?.executionContractVersion === 2) await this.runV2Task(t.id);
+          else await this.runner.runTask(t.id);
         } else if (t.status === 'failed' && t.attempts < this.maxRetries) {
           // failed 重派——AgentRunner 内 claim→running + resume 同一会话
           await this.runner.runTask(t.id);
@@ -179,20 +191,57 @@ export class Dispatcher {
     }
   }
 
+  /** V2 task execution is scheduled only from a persisted round and reserved identity. */
+  private async runV2Task(taskId: string): Promise<void> {
+    let state = await this.kanban.snapshot();
+    const task = state.tasks.get(taskId);
+    if (!task || (task.status !== 'todo' && task.status !== 'ready')) return;
+    const target: RuntimeTargetTask = { kind: 'task', chainId: task.chainId, taskId };
+    const key = runtimeTargetKey(target);
+    let current = state.runtime.currentByTarget.get(key);
+    if (!current) {
+      await this.kanban.openRuntimeRound(target);
+      state = await this.kanban.snapshot();
+      current = state.runtime.currentByTarget.get(key);
+    }
+    if (!current || current.interruptionId) return;
+
+    let identity: RuntimeIdentity;
+    if (current.attemptId) {
+      const attempt = [...state.runtime.attempts.values()].find(value =>
+        runtimeAttemptKey(value.identity) === runtimeAttemptKey({
+          target, roundId: current!.roundId, attemptId: current!.attemptId!, sessionId: task.sessionId,
+        }));
+      if (!attempt || attempt.status === 'settled') {
+        logToFile(this.logFile, '[runtime-dispatch] task=' + taskId + ' retained: current attempt evidence is incomplete');
+        return;
+      }
+      if (attempt.status === 'active') return; // running activity is reconciled by the runtime lifecycle path.
+      identity = attempt.identity;
+    } else {
+      identity = await this.kanban.reserveRuntimeAttempt(target, current.roundId);
+    }
+    await this.runner.runTask(taskId, identity);
+  }
+
   start(intervalMs: number): void {
     this.stop();
     this.timer = setInterval(() => { void this.tick(); }, intervalMs);
   }
 
-  /** 整链硬删除联动：purge 清空/收缩事件流（保留 seq 空洞），删链后新事件 seq 可能低于
-   *  运行中实例内存游标，必须同步钳到当前 maxSeq，否则新建链的可唤醒事件被永久跳过——
-   *  启动时自愈覆盖不了运行中删链场景（2026-09-02 残留审计结论）。 */
+  /** Clamp the scanned cursor after a purge without skipping surviving events. */
   async onPurge(): Promise<void> {
-    const state = await this.kanban.snapshot();
-    const maxSeq = state.events.length > 0 ? state.events[state.events.length - 1]!.seq : -1;
-    this.lastSeq = maxSeq;
-    saveLastSeq(this.stateFile, maxSeq);
-    logToFile(this.logFile, '[onPurge] cursor synced to maxSeq=' + maxSeq);
+    this.purgeGeneration++;
+    this.purgesInFlight++;
+    try {
+      const state = await this.kanban.snapshot();
+      const maxSeq = state.events.length > 0 ? state.events[state.events.length - 1]!.seq : -1;
+      this.lastSeq = Math.min(this.lastSeq ?? loadLastSeq(this.stateFile) ?? -1, maxSeq);
+      saveLastSeq(this.stateFile, this.lastSeq);
+      logToFile(this.logFile, '[onPurge] cursor clamped to ' + this.lastSeq + ' (maxSeq=' + maxSeq + ')');
+    } finally {
+      this.purgesInFlight--;
+    }
   }
 
   stop(): void {

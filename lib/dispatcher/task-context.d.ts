@@ -4,6 +4,12 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
+/** A V2 contract refusal is a real blocker, not a transient runtime failure.
+ *  The dispatcher must record it as a block with its evidence instead of
+ *  interrupting the attempt, so the card stays visible to the human. */
+export declare class ContractContextUnavailableError extends Error {
+    constructor(message: string);
+}
 /** 组装派发上下文（原 AgentRunner 私有方法拆模块函数）：方法体与全部技术注释逐字随迁，
  *  唯一差异 this.configProvider → configProvider 显式传参。 */
 export declare function buildContext(configProvider: ConfigProvider, task: Task, state: Awaited<ReturnType<KanbanService['snapshot']>>, resume: boolean): string;

@@ -8,6 +8,7 @@ import { emptyContractIndex, applyContractEvent } from '../../src/domain/contrac
 import { countTrueGreenFailures } from '../../src/domain/contract-budget.js';
 import { shellExecFrom } from '../../src/services/shell-runner.js';
 import type { ContractExecutionCommitGuard } from '../../src/services/contract-execution.js';
+import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 const equal = (left: unknown, right: unknown): boolean => canonicalDigest(left) === canonicalDigest(right);
@@ -15,7 +16,7 @@ export const SELECTED_TEST_FILE = 'tests/odd name;$(touch forbidden).test.ts';
 
 type FakeExecutionEntry = {
   action: RunOrigin;
-  caller: { taskId: string; sessionId: string; role: 'd' | 'dt' | 'system' };
+  caller: { taskId: string; sessionId: string; role: 'd' | 'dt' | 'system'; runtimeIdentity?: RuntimeIdentity };
 };
 
 export interface FakeShellResult {
@@ -193,17 +194,28 @@ export function createContractExecutionFixture() {
   let currentCaller: typeof caller | null = caller;
   let currentEntry: FakeExecutionEntry | null = { action: 'd-gate', caller };
   let currentAction: RunOrigin = 'd-gate';
+  let runtimeGreenBudget: { count: number; limit: number; reservedCount: number } | null = null;
+  let runtimeGreenBudgetAtNextRequest: { count: number; limit: number; reservedCount: number } | null = null;
+  const guards: ContractExecutionCommitGuard[] = [];
   let snapshotHook: ((phase: 'before' | 'after') => void) | null = null;
   const dependencies = {
     getIndex: async () => index,
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
+      guards.push(structuredClone(guard));
+      if (event.type === 'contract/run-requested' && runtimeGreenBudgetAtNextRequest) {
+        runtimeGreenBudget = runtimeGreenBudgetAtNextRequest;
+        runtimeGreenBudgetAtNextRequest = null;
+      }
       const active = index.active.get(guard.chainId);
       if (!active || !equal(active.policyRef, guard.policyRef) || !equal(active.planRef, guard.planRef)) return false;
       if (guard.budgetSnapshot) {
         const actual = guard.budgetSnapshot.map(({ obligationId }) => ({
           obligationId,
-          limit: index.budgetLimits.get(`${guard.chainId}:${obligationId}`) ?? null,
-          count: countTrueGreenFailures([...index.failureLedger.values()], guard.chainId, obligationId),
+          limit: guard.runtimeIdentity ? runtimeGreenBudget?.limit ?? null
+            : index.budgetLimits.get(`${guard.chainId}:${obligationId}`) ?? null,
+          count: guard.runtimeIdentity ? runtimeGreenBudget?.count ?? null
+            : countTrueGreenFailures([...index.failureLedger.values()], guard.chainId, obligationId),
+          reservedCount: guard.runtimeIdentity ? runtimeGreenBudget?.reservedCount ?? null : 0,
         }));
         if (!equal(actual, guard.budgetSnapshot)) return false;
       }
@@ -225,12 +237,13 @@ export function createContractExecutionFixture() {
     exec: shellExecFrom({ get: () => shell })!,
     artifacts,
     timeoutMs: async () => 10_000,
+    resolveRuntimeGreenBudget: async () => runtimeGreenBudget,
     now: () => time++,
     createId: () => `run-${++idCounter}`,
   };
 
   return {
-    request, dependencies, caller, artifacts, shell, trace, events,
+    request, dependencies, caller, artifacts, shell, trace, events, guards,
     get index() { return index; },
     get lastResolve() { return lastResolve; },
     waitUntilExecuted: () => executed,
@@ -255,6 +268,12 @@ export function createContractExecutionFixture() {
       if (currentCaller) currentEntry = { action, caller: currentCaller };
     },
     setTrustedEntry(value: FakeExecutionEntry | null) { currentEntry = value; },
+    setRuntimeGreenBudget(value: { count: number; limit: number; reservedCount?: number } | null) {
+      runtimeGreenBudget = value ? { ...value, reservedCount: value.reservedCount ?? 0 } : null;
+    },
+    setRuntimeGreenBudgetAtNextRequest(value: { count: number; limit: number; reservedCount: number } | null) {
+      runtimeGreenBudgetAtNextRequest = value;
+    },
     setBudgetLimit(value: number | undefined) {
       if (value === undefined) index.budgetLimits.delete(`${chainId}:obligation-tests`);
       else index.budgetLimits.set(`${chainId}:obligation-tests`, value);

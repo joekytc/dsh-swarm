@@ -1,4 +1,5 @@
 import type { ReviewIssue } from './types.js';
+import type { RuntimeIdentity } from './runtime-execution.js';
 export type Ref = Readonly<{
     id: string;
     revision: number;
@@ -42,6 +43,8 @@ export type ApprovedGap = Readonly<{
 export type PolicyBody = Readonly<{
     repo: RepoBinding;
     targets: readonly AcceptanceTarget[];
+    /** Strict approved TDD auditing rejects automated items without a persisted expected-RED run. */
+    strictRedAudit?: boolean;
     runnerConstraints: readonly string[];
     dependencyGrants: readonly DependencyGrant[];
     environmentEffects: readonly string[];
@@ -274,6 +277,8 @@ export type GateV2Outcome = {
     kind: 'ready-for-dt';
     runRefs: readonly string[];
     semanticUnknowns: readonly string[];
+    /** Content-addressed lint report refs produced by the verified delivery gate. */
+    lintEvidenceRefs?: readonly string[];
     completionGuard?: GateV2CompletionGuard;
 } | {
     kind: 'true-failure';
@@ -359,6 +364,21 @@ export interface PendingRunRecord {
     requestedAt: number;
     effectiveTimeoutMs: number;
     state: 'requested' | 'running' | 'interrupted';
+}
+/** Trusted host-side settlement for a pending run whose original handle was lost.
+ *  The source proves the observed process facts; the model may never submit it. */
+export interface RunReconciliation {
+    requestId: string;
+    runtimeIdentity: RuntimeIdentity;
+    windowIds: readonly string[];
+    runId: string;
+    source: 'host-result';
+    evidence: readonly {
+        id: string;
+        kind: 'stdout' | 'stderr';
+        artifact: ArtifactRef;
+    }[];
+    observedAt: number;
 }
 export interface RevisionCandidateRecord {
     id: string;
@@ -498,6 +518,11 @@ export type ContractEvent = {
     type: 'contract/run-checkpoint';
     chainId: string;
     pending: PendingRunRecord;
+} | {
+    type: 'contract/run-reconciled';
+    chainId: string;
+    run: RunRecord;
+    reconciliation: RunReconciliation;
 } | {
     type: 'contract/run-recorded';
     chainId: string;

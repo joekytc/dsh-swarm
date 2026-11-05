@@ -6,6 +6,7 @@
  *  角色组合标记身份符号（WeakMap+两函数+marker 类型）与 runner 版 SetupAgent 已迁至
  *  session-identity.ts（c11 共享类型家），本文件经 import 消费 markRoleComposition/SetupAgent。 */
 import type { Context } from '@deepseek-ai/cordis';
+import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
@@ -17,6 +18,15 @@ import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installe
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
 import { markRoleComposition, type SetupAgent } from './session-identity.js';
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
+import { runtimeAttemptKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
+import {
+  bindRuntimeIdentity, bindRuntimeToolCall, clearRuntimeToolCall,
+  runtimeIdentityForAgent, runtimeIdentityForToolCall,
+} from '../services/runtime-identity-binding.js';
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
+import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+import { runtimeToolCounterClass } from '../domain/runtime-budget.js';
+import { toolArgsDigest } from '../tools/tool-call-guard.js';
 
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
@@ -25,6 +35,8 @@ export function createTaskSetup(
   deps: { ctx: Context; kanban: KanbanService; wiki: WikiVaultClient; configProvider: ConfigProvider },
   scope: {
     task: Task; taskId: string; isDExecute: boolean; dRepo: string | null | undefined; sessionCwd: string;
+    runtimeIdentity?: RuntimeIdentity;
+    getRuntimeActivationContext?: (messages: readonly unknown[]) => RuntimeActivationContext | null;
     /** 当前候选模型的思考等级（undefined = 模型不接受 effort，请求里不得出现该字段）。 */
     getReasoningEffort?: () => string | undefined;
   },
@@ -39,6 +51,11 @@ export function createTaskSetup(
     const configuredEffort = deps.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
     const scoped = agentCtx as unknown as {
       on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
+      on(event: 'agent/pre-step', listener: (payload: {
+        agent: Agent; turn: number; step: number; signal: AbortSignal; messages: readonly unknown[];
+      }, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): unknown;
+      on(event: 'tools/execute', listener: (exec: ToolDispatchExecution, next: () => Promise<ToolExecutionResult>) => Promise<ToolExecutionResult>): unknown;
+      on(event: 'session/event', listener: (session: { id: string }, event: unknown) => Promise<void>): unknown;
     };
     scoped.on('agent/request', async (_payload, next) => {
       // 异常不吞：await next() 失败原样向上抛
@@ -54,9 +71,132 @@ export function createTaskSetup(
     // PT/DT/V → workspace-write（评审/编排最小权限，PT/DT 只读护栏由 ToolGuard 独立保证）。
     // approval/sandbox 种子事件经 AgentSetup 第二参的 agent 显式直写（0.2.0 起 ctx.agent 挂载已移除）。
     const session = agent?.session;
+    if (scope.runtimeIdentity) {
+      if (!agent) throw new Error('runtime setup requires the Host Agent for identity binding');
+      bindRuntimeIdentity(agent as object, scope.runtimeIdentity);
+    }
     session?.append?.('approval/policy', { policy: 'never', source: 'delegation' });
     const fullAccess = isDExecute || task.assignee === 'p' || task.assignee === 'w';
     session?.append?.('sandbox/mode', fullAccess ? { mode: 'danger-full-access', source: 'delegation' } : { mode: 'workspace-write', source: 'delegation' });
+    if (scope.runtimeIdentity) {
+      const setupAgent = agent as object;
+      let runtimeContextDigest: string | null = null;
+      const runtimeCallIds = new Set<string>();
+      const runtimeCallOutcomes = new Map<string, { signatureDigest: string; result: Promise<ToolExecutionResult> }>();
+      const resolveRuntimeIdentity = (candidate?: object): RuntimeIdentity => {
+        const owner = candidate ?? setupAgent;
+        const identity = runtimeIdentityForAgent(owner);
+        if (!identity) throw new Error('runtime attempt identity binding is unavailable or quiesced');
+        return identity;
+      };
+      const stableCode = (result: Readonly<ToolExecutionResult>): string | null => result.isError
+        ? result.error.info?.code ?? null
+        : null;
+      const interruptToolProtocol = async (identity: RuntimeIdentity, callId: string, detail: string): Promise<void> => {
+        await deps.kanban.interruptRuntime(identity, {
+          id: randomUUID(), identity, target: identity.target,
+          code: 'activity-unknown', category: 'session-protocol', source: 'tool', confidence: 'verified', detail,
+          evidenceRefs: [`session:${identity.sessionId}:call:${callId}`],
+        });
+      };
+      scoped.on('agent/pre-step', async (payload, next) => {
+        const decision = await next();
+        if (decision.kind !== 'enter') return decision;
+        const sessionId = payload.agent.session.header.id;
+        if (sessionId !== scope.runtimeIdentity!.sessionId) throw new Error('runtime pre-step session identity mismatch');
+        const identity = resolveRuntimeIdentity(payload.agent);
+        if (sessionId !== identity.sessionId) throw new Error('runtime pre-step session identity mismatch');
+        const activation = scope.getRuntimeActivationContext?.(payload.messages);
+        if (!activation) throw new Error('runtime pre-step context evidence is unavailable');
+        runtimeContextDigest = activation.taskFactsDigest;
+        await deps.kanban.activateRuntimeAttempt(
+          identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
+        );
+        return decision;
+      });
+      scoped.on('tools/execute', async (execution, next) => {
+        const executionAgent = execution.agent as object | undefined;
+        const executionSessionId = execution.agent?.session.header.id;
+        if (!executionAgent || executionSessionId !== scope.runtimeIdentity!.sessionId) {
+          throw new Error('runtime tool execution identity mismatch');
+        }
+        const identity = resolveRuntimeIdentity(executionAgent);
+        if (executionSessionId !== identity.sessionId) throw new Error('runtime tool execution identity mismatch');
+        const callId = String(execution.callId);
+        const callKey = `${runtimeAttemptKey(identity)}:${callId}`;
+        const signatureDigest = toolArgsDigest(execution.arguments);
+        const priorCallIdentity = runtimeIdentityForToolCall(executionAgent, callId);
+        if (priorCallIdentity && runtimeAttemptKey(priorCallIdentity) !== runtimeAttemptKey(identity)) {
+          const detail = 'runtime callId is still bound to a different attempt';
+          await interruptToolProtocol(identity, callId, detail);
+          throw new Error(detail);
+        }
+        const existing = runtimeCallOutcomes.get(callKey);
+        if (existing) {
+          if (existing.signatureDigest !== signatureDigest) {
+            const detail = 'runtime duplicate callId has conflicting arguments';
+            await interruptToolProtocol(identity, callId, detail);
+            throw new Error(detail);
+          }
+          return existing.result;
+        }
+        const pending = (async () => {
+          if (execution.signal.aborted) throw new Error('runtime tool execution cancelled before accounting');
+          if (!runtimeContextDigest) throw new Error('runtime tool context digest is unavailable');
+          const admission = await deps.kanban.recordRuntimeToolUse(identity, {
+            callId,
+            tool: execution.name,
+            signatureDigest,
+            contextDigest: runtimeContextDigest,
+            counterClass: runtimeToolCounterClass(execution.name),
+          });
+          if (!admission.allowed) {
+            if (admission.code === 'duplicate-call') await interruptToolProtocol(identity, callId, admission.detail);
+            throw new Error(`[runtime:${admission.code}] ${admission.detail}`);
+          }
+          bindRuntimeToolCall(executionAgent, callId, identity);
+          runtimeCallIds.add(callId);
+          try {
+            const result = await next();
+            await deps.kanban.recordRuntimeToolResult(identity, callId, 'dispatch',
+              result.isError ? 'failure' : 'success', stableCode(result), [`session:${identity.sessionId}:call:${callId}:dispatch`]);
+            return result;
+          } catch (error) {
+            await deps.kanban.recordRuntimeToolResult(identity, callId, 'dispatch', 'failure',
+              typeof (error as { code?: unknown } | null)?.code === 'string' ? (error as { code: string }).code : null,
+              [`session:${identity.sessionId}:call:${callId}:dispatch`]);
+            throw error;
+          }
+        })();
+        runtimeCallOutcomes.set(callKey, { signatureDigest, result: pending });
+        while (runtimeCallOutcomes.size > 256) runtimeCallOutcomes.delete(runtimeCallOutcomes.keys().next().value as string);
+        return pending;
+      });
+      scoped.on('session/event', async (session, event) => {
+        if (session.id !== scope.runtimeIdentity!.sessionId || !event || typeof event !== 'object') return;
+        const row = event as { type?: unknown; seq?: unknown; data?: { message?: { toolCallId?: unknown; isError?: unknown }; error?: { code?: unknown } } };
+        if (row.type !== 'tool/result' || !row.data || typeof row.data.message?.toolCallId !== 'string') return;
+        const callId = row.data.message.toolCallId;
+        if (!runtimeCallIds.has(callId)) return;
+        const identity = runtimeIdentityForToolCall(setupAgent, callId);
+        if (!identity) {
+          console.error('[dsh-swarm][runtime-tool-result] missing admitted identity callId=' + callId);
+          return;
+        }
+        const failed = row.data.message.isError === true || row.data.error !== undefined;
+        const stable = failed && typeof row.data.error?.code === 'string' ? row.data.error.code : null;
+        try {
+          await deps.kanban.recordRuntimeToolResult(identity, callId, 'final',
+            failed ? 'failure' : 'success', stable,
+            [typeof row.seq === 'number' ? `session:${session.id}:seq:${row.seq}` : `session:${session.id}:call:${callId}:final`]);
+          runtimeCallIds.delete(callId);
+          clearRuntimeToolCall(setupAgent, callId, identity);
+        } catch (error) {
+          // Keep the call-to-attempt binding so a replayed Host result can be recorded against its original owner.
+          console.error('[dsh-swarm][runtime-tool-result] persistence failed callId=' + callId + ': ' + String(error));
+        }
+      });
+    }
     // 执行角色（P/W/D）先挂载裁剪 preset（kanban-p/w/d），把 shell/approval 等服务注入 agent scope；
     // 不再整包继承官方 code preset：bash/fs/fs-search 由裁剪组合装配，run_code/jobs/skill/
     // plan-mode/compaction/delegation/web/todo 按角色裁剪（组合文件随包分发 + 运行时安装到
@@ -83,6 +223,7 @@ export function createTaskSetup(
       kbMode: deps.configProvider.mode,
       getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
       tddBootstrap: () => deps.configProvider.getEffective().tddBootstrap,
+      runtimeIdentity: scope.runtimeIdentity,
     });
     const kanbanProvider = deps.ctx.get('kanban') as {
       installContractToolsForAgent?: (

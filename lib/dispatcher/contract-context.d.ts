@@ -8,5 +8,4 @@ import { type DeliveryMount, type RoleContractView } from '../domain/role-contra
  * 导出为纯函数，使「文案由 mount 决定」这一关系可被直接断言。
  */
 export declare function describeDeliveryMount(mount: DeliveryMount): string;
-/** Render a supplied, provenance-aware role view. This pure core does not install personas or assemble runtime services. */
 export declare function renderRoleContract(view: RoleContractView): string;

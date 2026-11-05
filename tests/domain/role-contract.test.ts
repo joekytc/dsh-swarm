@@ -98,7 +98,7 @@ describe('role delivery descriptor', () => {
         {
           itemId: 'item-a', method: 'automated', obligationIds: ['obligation-a'], targetIds: ['target-a'],
           evidence: {
-            redRunRef: 'required', greenRunRef: 'system-appended-after-gate',
+            redRunRef: 'optional', greenRunRef: 'system-appended-after-gate',
             analysisEvidenceRefs: 'required', approvedGapId: null, runRefsAllowed: true,
           },
         },
@@ -124,8 +124,11 @@ describe('role delivery descriptor', () => {
       expect(tddProperties['items'].maxItems).toBe(2);
       const automatedProperties = itemBranches[0].properties as Record<string, unknown>;
       const automatedRequired = itemBranches[0].required as string[];
-      expect(automatedRequired).toContain('redRunRef');
+      expect(automatedRequired).not.toContain('redRunRef');
       expect(automatedRequired).not.toContain('greenRunRef');
+      expect(automatedProperties['redRunRef']).toMatchObject({
+        description: expect.stringContaining('unproven'),
+      });
       expect(automatedProperties).toHaveProperty('greenRunRef');
       const gapProperties = itemBranches[1].properties as Record<string, unknown>;
       expect(gapProperties).not.toHaveProperty('redRunRef');
@@ -386,7 +389,9 @@ describe('role delivery descriptor', () => {
       const gapWithRun = { itemId: 'approved-gap-item', selectedFiles: ['src/b.md'], analysisEvidenceRefs: ['analysis-gap'], redRunRef: 'run-wrong' };
       const docsWithoutRun = { itemId: 'docs-item', selectedFiles: ['docs/a.md'], analysisEvidenceRefs: ['analysis-docs'] };
 
-      expect(module.validateV2RoleDelivery('d', envelope([autoMissingRed, gapWithoutRun, docsWithoutRun]), context)).toContain('tdd.items[0].redRunRef required for automated item item-a');
+      expect(module.validateV2RoleDelivery('d', envelope([autoMissingRed, gapWithoutRun, docsWithoutRun]), context)).toEqual([]);
+      expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: '' }, gapWithoutRun, docsWithoutRun]), context))
+        .toContain('delivery.tdd.items[0] must match exactly one allowed shape');
       expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: 'run-red-a' }, gapWithRun, docsWithoutRun]), context)).toContain('tdd.items[1] must not include run refs for approved-gap item approved-gap-item');
       expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: 'run-red-a' }, gapWithoutRun, { ...docsWithoutRun, greenRunRef: 'run-wrong' }]), context)).toContain('tdd.items[2] must not include run refs for docs-only item docs-item');
 

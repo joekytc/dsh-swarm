@@ -1,14 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
-import { extractPtPassSuggestions, nextContractAction, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
+import { extractPtPassSuggestions, nextContractAction, R20_PHASE_EXPECT, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
 import { reviewTask, taskCreatedEvent } from '../helpers/contract-review-flow-fixture.js';
-import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
+import { buildV2VContext } from '../../src/dispatcher/v-orchestrator.js';
 
 describe('T11 production PT review completion', () => {
     it('materializes a proposed-plan ReviewResult and adopts that exact plan with the accepted review', async () => {
@@ -66,10 +67,6 @@ describe('T11 production PT review completion', () => {
         payload: {},
       });
 
-      const w2 = reviewTask({ id: 'w2-production', chainId: base.chainId, assignee: 'w', mode: 'kb', parents: [p.id] });
-      await store.append(taskCreatedEvent(w2, 8));
-      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/claimed', author: 'system', at: 9, payload: {} });
-      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/completed', author: 'w', at: 10, payload: { summary: 'plan published', completedAt: 10, metadata: { page_path: 'projects/plan.md', kb_url: 'https://kb.example/plan' } } });
       await store.append({
         chainId: base.chainId,
         taskId: p.id,
@@ -142,6 +139,29 @@ describe('T11 production PT review completion', () => {
           reviewPage: 'reviews/pt-production.md',
         },
       }, 'pt', { boundTaskId: pt.id });
+      await store.append({ chainId: base.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 7,
+        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY } });
+      await service.snapshot();
+
+      const w2Target = { kind: 'orchestration' as const, chainId: base.chainId, phase: 'w2' as const };
+      const w2Round = await service.openRuntimeRound(w2Target);
+      const w2Identity = await service.reserveRuntimeAttempt(w2Target, w2Round.id);
+      await service.activateRuntimeAttempt(w2Identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      const w2Request = { chainId: base.chainId, phase: 'w2' as const, phaseRevision: 1,
+        createRequestId: 'create-w2-after-pt', callId: 'call-w2-after-pt' };
+      const w2Admission = await service.issuePhaseCardAdmission(w2Request);
+      const w2 = await service.createPhaseTask({
+        admission: w2Admission, chainId: base.chainId, title: 'W2 after PT',
+        createRequestId: w2Request.createRequestId, callId: w2Request.callId,
+      }, 'v');
+      expect(w2.parents).toEqual([p.id]);
+      await service.settleRuntimeAttempt(w2Identity, 'success');
+      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/claimed', author: 'system', at: 11, payload: {} });
+      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/completed', author: 'w', at: 12,
+        payload: { summary: 'plan published', completedAt: 12, metadata: { page_path: 'projects/plan.md', kb_url: 'https://kb.example/plan' } } });
+      await service.snapshot();
 
       const state = await service.snapshot();
       const recorded = state.events.filter(event =>
@@ -198,16 +218,14 @@ describe('T11 production PT review completion', () => {
         metadata: { ...handoff.metadata, review_evidence: { ...review, issues: [] } },
       });
       expect(extractPtPassSuggestions(altered, base.chainId)).toEqual([]);
-      const followup = vi.fn();
-      const agent = { followup, whenIdle: async () => {}, session: { events: [] } };
-      const agents = { create: async () => ({ agent }), resume: async () => ({ agent }) };
-      const ctx = { get: (name: string) => name === 'workspaceRegistry' ? { resolveByPath: async () => ({ id: 'ws', attachSession: async () => {} }) } : undefined };
       expect(nextContractAction({ board: state, cursor: { ...cursor, phase: 'd' } }, base.chainId)).toMatchObject({ kind: 'create', phase: 'd' });
-      const orchestrator = new VOrchestrator(ctx as never, service, agents as never, { getEffective: () => ({}) } as never,
-        new Map([[base.chainId, { chainId: base.chainId, phase: 'd', sessionId: null, waitingOn: 'task/completed' }]]), {} as never);
-      await orchestrator.wakeV(base.chainId);
-      expect(followup).toHaveBeenCalled();
-      const prompt = followup.mock.calls[0]![0].content.map((part: { text: string }) => part.text).join('\n');
+      const specCard = state.specCards.get('spec-pt') ?? null;
+      const prompt = buildV2VContext({
+        state, chainId: base.chainId, phase: 'd', expect: R20_PHASE_EXPECT.d!,
+        parents: [p.id], specCard, orch: { ...cursor, phase: 'd' },
+        configProvider: { getEffective: () => ({}) } as never,
+        ptReason: '', ptSuggestions: extractPtPassSuggestions(state, base.chainId),
+      });
       expect(prompt).toContain('Optional detail');
       expect(prompt).toContain('target-a');
       expect(prompt).not.toContain('Prior issue resolved');

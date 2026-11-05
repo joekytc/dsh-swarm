@@ -11,6 +11,9 @@ import type {
   ReviewResult,
 } from '../../src/domain/execution-contract.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
+import type { RuntimePhase } from '../../src/domain/runtime-execution.js';
+import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { contractFixture } from './contract-fixtures.js';
 import { taskCreatedEvent, reviewTask } from './contract-review-flow-fixture.js';
 
@@ -42,8 +45,40 @@ export class MemoryReviewArtifacts implements ContractArtifactStore {
   }
 }
 
+let runtimePhaseFixtureSequence = 0;
+
+async function createRuntimePhaseFixtureTask(
+  service: KanbanService,
+  chainId: string,
+  phase: RuntimePhase,
+  title: string,
+): Promise<ReturnType<typeof reviewTask>> {
+  const target = { kind: 'orchestration' as const, chainId, phase };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
+  const receipts = [...service.snapshotSync().runtime.phaseCards.values()]
+    .filter(receipt => receipt.target.chainId === chainId && receipt.target.phase === phase);
+  const phaseRevision = Math.max(0, ...receipts.map(receipt => receipt.phaseRevision)) + 1;
+  const sequence = ++runtimePhaseFixtureSequence;
+  const createRequestId = `review-fixture:${chainId}:${phase}:${sequence}`;
+  const callId = `review-fixture-call:${sequence}`;
+  const admission = await service.issuePhaseCardAdmission({
+    chainId, phase, phaseRevision, createRequestId, callId,
+  });
+  const task = await service.createPhaseTask({
+    admission, chainId, title, createRequestId, callId,
+  }, 'v');
+  await service.settleRuntimeAttempt(identity, 'success');
+  return task;
+}
+
 export interface ReviewCompletionFixture {
   chainId: string;
+  eventDir: string;
+  store: FileEventStore;
   d: ReturnType<typeof reviewTask>;
   dt: ReturnType<typeof reviewTask>;
   worktreeDir: string;
@@ -75,8 +110,16 @@ export interface ReviewCompletionFixture {
 export async function reviewCompletionFixture(options: {
   completeD?: boolean;
   artifactStore?: boolean;
+  /** Include approved specification and persisted P → W2 facts for service phase-admission tests. */
+  phaseReady?: boolean;
+  /** Build P/W2/D/DT cards through V2 phase admission for startup orchestration tests. */
+  runtimePhaseReceipts?: boolean;
+  /** Capability snapshot required by VOrchestrator for a V2 chain. */
+  capabilities?: CapabilitySnapshot;
   /** Leave the DT card in `todo` so a runner can dispatch it as a first card. */
   claimDt?: boolean;
+  /** Add one mandatory docs-only target for human acceptance gate tests. */
+  humanAcceptance?: boolean;
 } = {}): Promise<ReviewCompletionFixture> {
   const base = contractFixture();
   const codeCore = {
@@ -108,10 +151,15 @@ export async function reviewCompletionFixture(options: {
       remainingRisk: 'Manual review required',
       environment: ['unit'],
     }],
-    targets: [...base.policy.body.targets, { id: 'gap-target', text: 'Pending approved gap', mandatory: false }],
+    targets: [
+      ...base.policy.body.targets,
+      { id: 'gap-target', text: 'Pending approved gap', mandatory: false },
+      ...(options.humanAcceptance ? [{ id: 'human-target', text: 'The human workflow remains usable', mandatory: true }] : []),
+    ],
     verificationRequirements: [
       ...base.policy.body.verificationRequirements,
       { targetId: 'gap-target', layer: 'unit', method: 'approved-gap' as const, gapId: 'gap-approved' },
+      ...(options.humanAcceptance ? [{ targetId: 'human-target', layer: 'ui', method: 'docs-only' as const, gapId: null }] : []),
     ],
   };
   const policyRef = { ...base.policy.ref, digest: canonicalDigest(policyBody) };
@@ -136,21 +184,45 @@ export async function reviewCompletionFixture(options: {
         argv: [],
         gapId: 'gap-approved',
       },
+      ...(options.humanAcceptance ? [{
+        ...base.item,
+        id: 'item-human',
+        obligationIds: ['obligation-human'],
+        targetIds: ['human-target'],
+        method: 'docs-only' as const,
+        layer: 'ui',
+        runner: null,
+        argv: [],
+        cwd: '.',
+        sourceRefs: ['approval-a'],
+        selection: { kind: 'files' as const, values: ['tests/manual-acceptance.test.ts'] },
+        expectedAssertions: ['The human workflow remains usable'],
+        evidenceRequirements: ['A candidate-bound human acceptance'],
+        gapId: null,
+      }] : []),
     ],
   };
   const planRef = { ...base.plan.ref, digest: canonicalDigest(planBody) };
   const plan = { ...base.plan, ref: planRef, body: planBody };
   const dir = mkdtempSync(join(tmpdir(), 'contract-review-completion-'));
   const artifacts = new MemoryReviewArtifacts();
-  const d = reviewTask({
+  let p = options.phaseReady ? reviewTask({
+    id: 't_review_completion_p', chainId: base.chainId, assignee: 'p', mode: 'openspec',
+    parents: [], status: 'todo',
+  }) : null;
+  let w2 = p ? reviewTask({
+    id: 't_review_completion_w2', chainId: base.chainId, assignee: 'w', mode: 'kb',
+    parents: [p.id], status: 'todo',
+  }) : null;
+  let d = reviewTask({
     id: 't_review_completion_d',
     chainId: base.chainId,
     assignee: 'd',
     mode: 'execute',
-    parents: [],
+    parents: w2 ? [w2.id] : [],
     status: 'todo',
   });
-  const dt = reviewTask({
+  let dt = reviewTask({
     id: 't_review_completion_dt',
     chainId: base.chainId,
     assignee: 'dt',
@@ -169,52 +241,102 @@ export async function reviewCompletionFixture(options: {
       id: base.chainId,
       title: 'review completion',
       status: 'planning',
-      rootTaskId: d.id,
+      rootTaskId: options.runtimePhaseReceipts ? null : p?.id ?? d.id,
       specCardId: null,
       ownerSessionId: 'owner',
       workspaceDir: base.tempDir,
       checklistContractVersion: null,
       executionContractVersion: 2,
-      capabilities: null,
+      capabilities: options.capabilities ?? null,
       createdAt: 1,
     },
   });
-  await store.append(taskCreatedEvent(d, 2));
-  await store.append(taskCreatedEvent(dt, 3));
-  await store.append({ chainId: base.chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: 4 });
-  await store.append({
-    chainId: base.chainId,
-    taskId: null,
-    kind: 'contract/policy-approved',
-    author: 'system',
-    at: 5,
-    payload: {
+  let runtimePhaseService: KanbanService | null = null;
+  if (options.runtimePhaseReceipts && (options.phaseReady !== true || options.completeD === false)) {
+    throw new Error('runtime phase receipts require phaseReady and a completed D fixture');
+  }
+  if (options.phaseReady && p && w2) {
+    const specService = new KanbanService(store);
+    const spec = await specService.createSpecCard(base.chainId, {
+      problem: 'Review the approved delivery', solution: 'Preserve the delivered behavior',
+      user_stories: [], impl_decisions: [], testing: 'Verify approved requirements', out_of_scope: 'None',
+    }, 'human');
+    await specService.approveSpecCard(spec.id, 'human');
+    if (options.runtimePhaseReceipts) {
+      await store.append({
+        chainId: base.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 2,
+        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+      });
+      runtimePhaseService = new KanbanService(
+        new FileEventStore(dir), undefined, undefined,
+        (task, state) => resolveReviewDeliveryContext(state, task, 'dt'),
+      );
+      if (options.artifactStore !== false) runtimePhaseService.setContractArtifactStore(artifacts);
+      await runtimePhaseService.appendContractEvent({
+        type: 'contract/policy-approved', chainId: base.chainId, policy, approval,
+      }, null);
+      p = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'p', 'Plan ready');
+      await runtimePhaseService.claimTask(p.id, 'system');
+      await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/completed', payload: {
+        summary: 'Plan ready', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 4,
+      }, author: 'p', at: 4 });
+      await runtimePhaseService.snapshot();
+    } else {
+      await store.append(taskCreatedEvent(p, 2));
+      await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/claimed', payload: {}, author: 'system', at: 3 });
+      await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/completed', payload: {
+        summary: 'Plan ready', metadata: { pt_decision: { needed: false } }, completedAt: 4,
+      }, author: 'p', at: 4 });
+      await store.append(taskCreatedEvent(w2, 5));
+      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/claimed', payload: {}, author: 'system', at: 6 });
+      await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/completed', payload: {
+        summary: 'Plan published', metadata: { page_path: 'docs/plan.md' }, completedAt: 7,
+      }, author: 'w', at: 7 });
+    }
+  }
+  if (!options.runtimePhaseReceipts) {
+    await store.append(taskCreatedEvent(d, 8));
+    await store.append(taskCreatedEvent(dt, 9));
+    await store.append({ chainId: base.chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: 10 });
+  }
+  if (!runtimePhaseService) {
+    await store.append({
       chainId: base.chainId,
-      policy,
-      approval,
-    },
-  });
+      taskId: null,
+      kind: 'contract/policy-approved',
+      author: 'system',
+      at: 11,
+      payload: {
+        chainId: base.chainId,
+        policy,
+        approval,
+      },
+    });
+  }
   await store.append({
     chainId: base.chainId,
-    taskId: d.id,
+    taskId: p?.id ?? d.id,
     kind: 'contract/plan-proposed',
     author: 'system',
-    at: 6,
-    payload: { chainId: base.chainId, plan, producerTaskId: d.id },
+    at: 12,
+    payload: { chainId: base.chainId, plan, producerTaskId: p?.id ?? d.id },
   });
   await store.append({
     chainId: base.chainId,
     taskId: null,
     kind: 'contract/plan-adopted',
     author: 'system',
-    at: 7,
+    at: 13,
     payload: {
       chainId: base.chainId,
       planRef,
       expectedPolicyRef: policyRef,
       expectedPlanRef: null,
-      basisRefs: ['pt-pass'],
-      budgetSnapshot: { 'obligation-a': 5, 'obligation-gap': 5 },
+      basisRefs: ['pt-not-needed'],
+      budgetSnapshot: {
+        'obligation-a': 5, 'obligation-gap': 5,
+        ...(options.humanAcceptance ? { 'obligation-human': 5 } : {}),
+      },
       obligationBindings: [
         {
           itemId: base.item.id,
@@ -226,10 +348,24 @@ export async function reviewCompletionFixture(options: {
           obligationIds: ['obligation-gap'],
           basisRefs: ['approved-gap'],
         },
+        ...(options.humanAcceptance ? [{
+          itemId: 'item-human', obligationIds: ['obligation-human'], basisRefs: ['approved-human'],
+        }] : []),
       ],
     },
   });
-  let service = new KanbanService(
+  if (runtimePhaseService) {
+    await runtimePhaseService.snapshot();
+    w2 = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'w2', 'Plan published');
+    await runtimePhaseService.claimTask(w2.id, 'system');
+    await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/completed', payload: {
+      summary: 'Plan published', metadata: { page_path: 'docs/plan.md', kb_url: 'https://example.test/docs/plan' }, completedAt: 7,
+    }, author: 'w', at: 7 });
+    await runtimePhaseService.snapshot();
+    d = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'd', 'Implementation');
+    await runtimePhaseService.claimTask(d.id, 'system');
+  }
+  let service = runtimePhaseService ?? new KanbanService(
     new FileEventStore(dir),
     undefined,
     undefined,
@@ -444,11 +580,16 @@ export async function reviewCompletionFixture(options: {
       (task, state) => resolveReviewDeliveryContext(state, task, 'dt'),
     );
     if (options.artifactStore !== false) service.setContractArtifactStore(artifacts);
+    if (options.runtimePhaseReceipts) {
+      dt = await createRuntimePhaseFixtureTask(service, base.chainId, 'dt', 'Delivery review');
+    }
   }
   if (options.claimDt !== false) await service.claimTask(dt.id, 'system');
 
   return {
     chainId: base.chainId,
+    eventDir: dir,
+    store,
     d,
     dt,
     worktreeDir: code.worktreeDir,

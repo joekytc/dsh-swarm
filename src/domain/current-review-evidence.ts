@@ -3,7 +3,6 @@ import type { BoardState } from './types.js';
 
 const CURRENT_EVIDENCE_CATEGORIES = new Set<RunAssessment['category']>([
   'satisfied',
-  'unknown',
 ]);
 
 function sameRef(left: Ref, right: Ref): boolean {

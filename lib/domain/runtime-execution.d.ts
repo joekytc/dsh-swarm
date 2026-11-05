@@ -1,0 +1,391 @@
+import type { Role, TaskMode } from './types.js';
+export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
+export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
+export type RuntimeTaskStatus = 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'archived';
+export type RuntimePhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3';
+export type RuntimeFailureCategory = 'correctable-input' | 'contract-evidence-missing' | 'real-quality-failure' | 'environment-unavailable' | 'runtime-assembly' | 'session-protocol' | 'permission-denied' | 'unknown';
+export type RuntimeStopCode = 'user-cancelled' | 'host-interrupted' | 'model-unavailable' | 'runtime-unavailable' | 'configuration-invalid' | 'activity-unknown' | 'closeout-missing' | 'runtime-limit' | 'tool-limit' | 'green-limit' | 'rework-limit' | 'unknown';
+export interface RuntimeTargetTask {
+    kind: 'task';
+    chainId: string;
+    taskId: string;
+}
+export interface RuntimeTargetOrchestration {
+    kind: 'orchestration';
+    chainId: string;
+    phase: RuntimePhase;
+}
+export type RuntimeTarget = RuntimeTargetTask | RuntimeTargetOrchestration;
+export interface RuntimeIdentity {
+    target: RuntimeTarget;
+    roundId: string;
+    attemptId: string;
+    sessionId: string;
+}
+/** Pure receipt created by a trusted control adapter; never accepted from tool arguments. */
+export interface RuntimeControlReceipt {
+    controlId: string;
+    origin: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+    action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime';
+    ownerSessionId: string;
+    messageId: string;
+    rpcId?: string;
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    qualityScope: string[];
+}
+export interface RuntimeActivationContext {
+    roleContextDigest: string;
+    taskFactsDigest: string;
+    contractRefs: string[];
+}
+export interface RuntimePolicySnapshot {
+    /** Present only on chains adopted with the D worktree-anchor execution protocol. */
+    deliveryAnchorVersion?: 1;
+    /** Present only on chains whose blocked tasks use unique V2 disposition epochs. */
+    blockedDispositionVersion?: 1;
+    /** New chains require a persisted, blocker-specific resolution proof. */
+    blockedConditionVersion?: 1;
+    maxAttemptsPerRound: number;
+    maxCallsPerToolPerRound: number;
+    unchangedFailureLimit: number;
+    closeoutReminders: number;
+    maxTrueGreenFailures: number;
+    maxReworksPerRole: {
+        pt: number;
+        dt: number;
+    };
+    probeTimeoutMs: number;
+    launchTimeoutMs: number;
+    retryDelaysMs: number[];
+    heartbeat: {
+        minIntervalMs: number;
+        maxCountedCalls: number;
+        maxTotalCalls: number;
+    };
+}
+export interface PhaseCardAdmission {
+    admissionId: string;
+    identity: RuntimeIdentity;
+    expectedAssignee: Role | 'w';
+    expectedMode: TaskMode;
+    canonicalParentIds: string[];
+    phaseRevision: number;
+    acceptanceCandidateDigest: string | null;
+    acceptanceRound: number | null;
+}
+export interface RuntimeBlockEpoch {
+    id: string;
+    identity: RuntimeIdentity | null;
+    reasonDigest: string;
+}
+export type RuntimeBlockedDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
+export interface RuntimeHostQuiescenceEvidence {
+    sessionId: string;
+    agentId: string;
+    joinedProgressingChildren: boolean;
+    liveDescendantAgentIds: string[];
+    terminalSessionIds: string[];
+    inactiveOneShotDescendantIds: string[];
+}
+export type RuntimeBlockedDispositionQuiescence = {
+    kind: 'host-agent';
+    evidence: RuntimeHostQuiescenceEvidence;
+} | {
+    kind: 'never-launched';
+    sessionId: string;
+    attemptCount: 0;
+    launchCount: 0;
+};
+export interface RuntimeBlockedDispositionInput {
+    requestId: string;
+    taskId: string;
+    expectedBlockEpochId: string;
+    disposition: RuntimeBlockedDisposition;
+    reason: string;
+}
+/** Only RuntimeControlService can mint this object; KanbanService verifies object identity. */
+export interface RuntimeOcrCondition {
+    kind: 'ocr-preflight-available';
+    binding: {
+        identity: RuntimeIdentity;
+        endedSeq: number;
+        blockedSeq: number;
+        cwd: string;
+        factsDigest: string;
+    };
+    version: string;
+    binPath: string;
+    checkedAt: number;
+}
+export interface RuntimeBlockedDispositionControl extends RuntimeBlockedDispositionInput {
+    /** Absent only in historical disposition receipts predating condition proof. */
+    condition?: RuntimeOcrCondition;
+    target: RuntimeTargetTask;
+    blockEpochId: string;
+    previousIdentity: RuntimeIdentity | null;
+    ownerSessionId: string;
+    peerId: string;
+    controlRef: string;
+    actionDigest: string;
+    quiescence: RuntimeBlockedDispositionQuiescence;
+}
+export interface RuntimeBlockedDispositionReceipt extends RuntimeBlockedDispositionControl {
+    blockedSeq: number;
+    previousRoundId: string | null;
+    roundId: string;
+    reasonDigest: string;
+    quiescenceDigest: string;
+}
+export declare function runtimeBlockedDispositionActionDigest(input: Pick<RuntimeBlockedDispositionControl, 'requestId' | 'target' | 'blockEpochId' | 'disposition' | 'reason' | 'peerId'>): string;
+export declare function runtimeBlockedDispositionQuiescenceDigest(quiescence: RuntimeBlockedDispositionQuiescence): string;
+export type RuntimeBlockedDispositionResult = {
+    ok: true;
+    roundId: string;
+    disposition: RuntimeBlockedDisposition;
+} | {
+    ok: false;
+    code: 'stale-block' | 'activity-unknown' | 'condition-unverified' | 'unsupported-disposition' | 'unavailable' | 'permission-denied' | 'ambiguous-target';
+    detail: string;
+};
+export interface RuntimeInterruption {
+    id: string;
+    identity: RuntimeIdentity | null;
+    target: RuntimeTarget;
+    code: RuntimeStopCode;
+    category: RuntimeFailureCategory;
+    source: 'host' | 'gate' | 'tool' | 'role-report' | 'watchdog';
+    confidence: 'verified' | 'reported' | 'unknown';
+    detail: string;
+    evidenceRefs: string[];
+}
+export interface ContinueRuntimeInput {
+    requestId: string;
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    continuationNote?: string;
+}
+export type ContinueRuntimeResult = {
+    ok: true;
+    roundId: string;
+    delivery: 'dispatch' | 'adopt-live-input' | 'already-active';
+} | {
+    ok: false;
+    code: 'historical-target' | 'terminal-target' | 'real-blocker' | 'activity-unknown' | 'unavailable' | 'ambiguous-target' | 'permission-denied' | 'stale-interruption';
+    detail: string;
+};
+export interface RuntimeToolUse {
+    callId: string;
+    tool: string;
+    signatureDigest: string;
+    contextDigest: string;
+    counterClass: 'ordinary' | 'read-only' | 'heartbeat';
+}
+export interface RuntimeToolResult {
+    callId: string;
+    stage: 'dispatch' | 'final';
+    outcome: 'success' | 'failure' | 'cancelled' | 'unknown';
+    stableCode: string | null;
+    evidenceRefs: string[];
+}
+export type RuntimeToolUseAdmission = {
+    allowed: true;
+} | {
+    allowed: false;
+    code: 'duplicate-call' | 'stale-attempt' | 'tool-limit' | 'unchanged-failure-limit';
+    detail: string;
+};
+export interface RuntimeRound {
+    id: string;
+    target: RuntimeTarget;
+    previousRoundId: string | null;
+    cause: 'initial' | 'continue' | 'blocked-disposition';
+    controlRef: string;
+    policySnapshot: RuntimePolicySnapshot;
+    openedAt: number;
+}
+export interface RuntimeAttempt {
+    identity: RuntimeIdentity;
+    ordinal: number;
+    launchRequestId: string | null;
+    status: 'reserved' | 'active' | 'settled';
+    turn: number | null;
+    step: number | null;
+    outcome: 'success' | 'failure' | 'cancelled' | 'unknown' | null;
+    failure: Record<string, unknown> | null;
+    roleContextDigest?: string;
+    taskFactsDigest?: string;
+    contractRefs?: string[];
+}
+export interface RuntimeRetrySchedule {
+    target: RuntimeTarget;
+    roundId: string;
+    previousAttemptId: string;
+    nextOrdinal: number;
+    notBefore: number;
+    causeRefs: string[];
+    cancelled: boolean;
+}
+export interface RuntimeCurrentTarget {
+    target: RuntimeTarget;
+    roundId: string;
+    attemptId: string | null;
+    interruptionId: string | null;
+}
+export interface RuntimeContinueReceipt {
+    requestId: string;
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    controlRef: string;
+    sourceKind: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+    roundId: string | null;
+    qualityScope: string[];
+    continuationNote?: string;
+}
+export interface BoundRuntimeToolUse {
+    identity: RuntimeIdentity;
+    use: RuntimeToolUse;
+    recordedAt?: number;
+}
+export interface BoundRuntimeToolResult {
+    identity: RuntimeIdentity;
+    result: RuntimeToolResult;
+}
+export interface RuntimeLaunch {
+    identity: RuntimeIdentity;
+    launchRequestId: string;
+    messageId: string;
+    contentRef: string;
+    contentDigest: string;
+    notBefore: number;
+    status: 'prepared' | 'queued' | 'claimed' | 'activated' | 'rejected' | 'unknown';
+    evidenceRefs: string[];
+}
+export interface RuntimeQualityWindow {
+    id: string;
+    chainId: string;
+    scope: {
+        kind: 'green';
+        obligationId: string;
+    } | {
+        kind: 'rework';
+        role: 'pt' | 'dt';
+        reviewRootId: string;
+    };
+    grantRef: string;
+    policyRef: string;
+    planRef: string;
+    limit: number;
+    startingSeq: number;
+    createdByControlId: string;
+}
+export interface RuntimeQualityRunBinding {
+    runId: string;
+    windowIds: string[];
+    identity: RuntimeIdentity;
+}
+export interface RuntimeDtRecheckRunBinding {
+    runId: string;
+    deliveryTaskId: string;
+    identity: RuntimeIdentity;
+}
+export interface RuntimeReworkBinding {
+    reworkTaskId: string;
+    windowId: string;
+    reviewRootId: string;
+}
+export interface RuntimeCompletionIntent {
+    requestId: string;
+    identity: RuntimeIdentity;
+    actor: string;
+    contentRef: string;
+    digest: string;
+    contractRefs: string[];
+}
+export interface RuntimeFinalization {
+    operationKey: string;
+    completionRequestId: string;
+    kind: string;
+    target: RuntimeTarget;
+    evidenceRefs: string[];
+    result: 'pending' | 'success' | 'failed' | 'unknown';
+}
+export interface RuntimePhaseCardReceipt {
+    target: RuntimeTargetOrchestration;
+    admissionId: string;
+    phaseRevision: number;
+    createRequestId: string;
+    callId: string;
+    taskId: string;
+    assignee: string;
+    mode: string;
+    parentTaskIds: string[];
+    /** Candidate version used to admit W3; absent only on historical receipts. */
+    acceptanceCandidateDigest?: string | null;
+    /** Human acceptance epoch paired with the candidate; absent only historically. */
+    acceptanceRound?: number | null;
+}
+export interface RuntimeDeliveryAnchorInput {
+    path: string;
+    status: string;
+    sha256: string | null;
+}
+/** System-bound state captured before a newly adopted V2 D task can execute tools. */
+export interface RuntimeDeliveryAnchor {
+    identity: RuntimeIdentity;
+    chainId: string;
+    taskId: string;
+    repoDir: string;
+    commonGitDir: string;
+    worktreeDir: string;
+    branch: string;
+    baseSha: string;
+    sourceTaskId: string | null;
+    initialStatusSha256: string;
+    initialFiles: RuntimeDeliveryAnchorInput[];
+}
+export interface RuntimeIndex {
+    adoptedChains: Map<string, RuntimePolicySnapshot>;
+    rounds: Map<string, RuntimeRound>;
+    attempts: Map<string, RuntimeAttempt>;
+    retrySchedules: Map<string, RuntimeRetrySchedule>;
+    currentByTarget: Map<string, RuntimeCurrentTarget>;
+    interruptions: Map<string, RuntimeInterruption>;
+    continueReceipts: Map<string, RuntimeContinueReceipt>;
+    phaseCards: Map<string, RuntimePhaseCardReceipt>;
+    deliveryAnchors: Map<string, RuntimeDeliveryAnchor>;
+    toolUses: Map<string, BoundRuntimeToolUse>;
+    toolResults: Map<string, BoundRuntimeToolResult>;
+    launches: Map<string, RuntimeLaunch>;
+    qualityWindows: Map<string, RuntimeQualityWindow>;
+    qualityRunBindings: Map<string, RuntimeQualityRunBinding>;
+    dtRecheckRunBindings: Map<string, RuntimeDtRecheckRunBinding>;
+    reworkBindings: Map<string, RuntimeReworkBinding>;
+    completionIntents: Map<string, RuntimeCompletionIntent>;
+    finalization: Map<string, RuntimeFinalization>;
+}
+export type RuntimeIndexWire = {
+    [Key in keyof RuntimeIndex]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
+};
+export declare function emptyRuntimeIndex(): RuntimeIndex;
+export declare function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire;
+export declare function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex;
+export declare function isRuntimeEventKind(kind: unknown): kind is RuntimeEventKind;
+export declare function isPlainRecord(value: unknown): value is Record<string, unknown>;
+export declare function validateRuntimeTarget(value: unknown, label?: string): RuntimeTarget;
+export declare function validateRuntimeIdentity(value: unknown, label?: string): RuntimeIdentity;
+export declare function validateRuntimePolicySnapshot(value: unknown): RuntimePolicySnapshot;
+export interface RuntimeEventEnvelope {
+    kind: string;
+    chainId: string;
+    taskId: string | null;
+    payload: unknown;
+}
+export declare function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts envelope is RuntimeEventEnvelope & {
+    kind: RuntimeEventKind;
+    payload: Record<string, unknown>;
+};
+export declare function runtimeTargetKey(target: RuntimeTarget): string;
+export declare function runtimeAttemptKey(identity: RuntimeIdentity): string;
+export declare function runtimeToolUseKey(identity: RuntimeIdentity, callId: string): string;
+export declare function copyRuntimePolicy(policy: RuntimePolicySnapshot): RuntimePolicySnapshot;

@@ -10,7 +10,7 @@ import {
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { EventStore } from '../../src/domain/event-store.js';
 import { canonicalDigest, type ApprovalReceipt, type PolicyBody, type Versioned } from '../../src/domain/execution-contract.js';
-import type { Chain } from '../../src/domain/types.js';
+import type { Chain, Task } from '../../src/domain/types.js';
 import type { ApprovedPolicy } from '../../src/domain/kanban-service.js';
 import { MemoryExecutionArtifacts } from './contract-execution-fixture.js';
 
@@ -264,6 +264,70 @@ export function admittedV2Service(
   let currentMode = mode;
   const service = new KanbanService(store, undefined, undefined, undefined, () => currentMode);
   return service;
+}
+
+let historicalV2TaskSequence = 0;
+
+/**
+ * Seed task state for downstream service tests. This does not issue a phase
+ * admission or prove a production creation path; admission tests must use
+ * issuePhaseCardAdmission/createPhaseTask.
+ */
+export async function seedV2TaskStateForDownstreamTest(
+  service: KanbanService,
+  input: Parameters<KanbanService['createTask']>[0],
+  actor: 'v' | 'human' = 'v',
+): Promise<Task> {
+  const state = service.snapshotSync();
+  const chain = state.chains.get(input.chainId);
+  if (!chain || chain.executionContractVersion !== 2) {
+    throw new Error('seedV2TaskStateForDownstreamTest requires a V2 chain fixture');
+  }
+  const id = `t_v2_history_${++historicalV2TaskSequence}`;
+  if (state.tasks.has(id)) throw new Error('historical V2 fixture task id already exists: ' + id);
+  const task: Task = {
+    id,
+    chainId: input.chainId,
+    title: input.title,
+    body: input.body ?? '',
+    assignee: input.assignee,
+    status: 'todo',
+    mode: input.mode,
+    priority: 1,
+    parents: [...(input.parents ?? [])],
+    children: [],
+    createdBy: actor,
+    attempts: 0,
+    heartbeats: [],
+    sessionId: 'kbn-' + id,
+    reworkOfTaskId: null,
+    resumeSessionId: null,
+    reviewAttempt: 0,
+    reviewStatus: 'not-required',
+    capabilities: chain.capabilities,
+  };
+  const store = (service as unknown as { store: EventStore }).store;
+  await store.append({
+    chainId: input.chainId, taskId: id, kind: 'task/created',
+    payload: task as unknown as Record<string, unknown>, author: actor, at: Date.now(),
+  });
+  await service.snapshot();
+  return structuredClone(service.snapshotSync().tasks.get(id)!);
+}
+
+/**
+ * Keep legacy fixtures on the public creation path, but represent V2 cards as
+ * persisted historical facts unless the test is explicitly exercising stage
+ * admission. Adopted V2 chains must use the production phase-card boundary.
+ */
+export async function createDownstreamFixtureTask(
+  service: KanbanService,
+  input: Parameters<KanbanService['createTask']>[0],
+  actor: 'v' | 'human' = 'v',
+): Promise<Task> {
+  const chain = service.snapshotSync().chains.get(input.chainId);
+  if (chain?.executionContractVersion === 2) return seedV2TaskStateForDownstreamTest(service, input, actor);
+  return service.createTask(input, actor);
 }
 
 export { createV2AdmissionContext, decideV2Admission };

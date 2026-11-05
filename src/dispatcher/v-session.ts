@@ -1,6 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
 import type { KanbanService } from '../domain/kanban-service.js';
+import { canonicalDigest } from '../domain/execution-contract.js';
+import {
+  runtimeAttemptKey, runtimeTargetKey,
+  type RuntimeActivationContext, type RuntimeIdentity, type RuntimePhase, type RuntimeTargetOrchestration,
+} from '../domain/runtime-execution.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { installRoleTools } from '../roles/toolsets.js';
@@ -68,6 +74,9 @@ export async function getVAgent(
     // 取值随候选切换，模型不接受 effort 时整字段省略。
     const scoped = agentCtx as unknown as {
       on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
+      on(event: 'agent/pre-step', listener: (payload: {
+        agent: Agent; turn: number; step: number; signal: AbortSignal; messages: readonly UserMessage[];
+      }, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): unknown;
     };
     scoped.on('agent/request', async (_payload, next) => {
       // 异常不吞：await next() 失败原样向上抛
@@ -75,6 +84,84 @@ export async function getVAgent(
       if (activeEffort !== undefined) return { ...resolved, reasoningEffort: activeEffort };
       const { reasoningEffort: _stale, ...rest } = resolved;
       return rest;
+    });
+    // The orchestrator may open a round, but only the installed Host's
+    // admitted pre-step supplies the real session/turn/step/seq/signal facts
+    // that can activate its attempt and authorize a V2 phase-card request.
+    scoped.on('agent/pre-step', async (payload, next) => {
+      const decision = await next();
+      if (decision.kind !== 'enter') return decision;
+      const sessionId = payload.agent.session.header.id;
+      const expectedSessionId = orch.sessionId ?? `kbn-v-${orch.chainId}`;
+      if (sessionId !== expectedSessionId) {
+        throw new Error('orchestration pre-step session identity mismatch');
+      }
+      if (!Number.isSafeInteger(payload.turn) || payload.turn < 1
+        || !Number.isSafeInteger(payload.step) || payload.step < 1
+        || !Number.isSafeInteger(payload.agent.session.seq) || payload.agent.session.seq < 0) {
+        throw new Error('orchestration pre-step host position is invalid');
+      }
+      const target: RuntimeTargetOrchestration = {
+        kind: 'orchestration', chainId: orch.chainId, phase: orch.phase as RuntimePhase,
+      };
+      const key = runtimeTargetKey(target);
+      const state = await deps.kanban.snapshot();
+      const chain = state.chains.get(orch.chainId);
+      if (!chain) throw new Error('orchestration pre-step chain is unavailable');
+      if (chain.executionContractVersion !== 2) return decision;
+      if (!state.runtime.adoptedChains.has(chain.id)) {
+        throw new Error('orchestration pre-step activation requires an adopted V2 chain');
+      }
+      const current = state.runtime.currentByTarget.get(key);
+      if (!current || current.interruptionId) {
+        throw new Error('orchestration pre-step has no current, uninterrupted runtime round');
+      }
+      let identity: RuntimeIdentity;
+      if (current.attemptId) {
+        const existing = [...state.runtime.attempts.values()].find(attempt =>
+          attempt.identity.attemptId === current.attemptId
+          && attempt.identity.roundId === current.roundId
+          && runtimeTargetKey(attempt.identity.target) === key);
+        if (!existing || (existing.status !== 'reserved' && existing.status !== 'active')) {
+          throw new Error('orchestration pre-step points at a stale runtime attempt');
+        }
+        identity = existing.identity;
+      } else {
+        identity = await deps.kanban.reserveRuntimeAttempt(target, current.roundId);
+      }
+      if (identity.sessionId !== sessionId) {
+        throw new Error('orchestration runtime attempt belongs to a different host session');
+      }
+      const active = state.contracts?.active.get(chain.id);
+      const contractRefs = active ? [
+        `policy:${active.policyRef.id}@${active.policyRef.revision}:${active.policyRef.digest}`,
+        ...(active.planRef ? [`plan:${active.planRef.id}@${active.planRef.revision}:${active.planRef.digest}`] : []),
+      ] : [];
+      const messageFacts = decision.messages.map(message => ({
+        id: message.id,
+        role: message.role,
+        content: message.content,
+        ...(message.source === undefined ? {} : { source: message.source }),
+      }));
+      const taskFacts = [...state.tasks.values()]
+        .filter(task => task.chainId === chain.id)
+        .map(task => ({
+          id: task.id, assignee: task.assignee, mode: task.mode, status: task.status,
+          parents: [...task.parents], reviewStatus: task.reviewStatus,
+        }));
+      const activation: RuntimeActivationContext = {
+        roleContextDigest: canonicalDigest(messageFacts),
+        taskFactsDigest: canonicalDigest({
+          chainId: chain.id, phase: orch.phase, chainStatus: chain.status,
+          taskFacts, policyRef: active?.policyRef ?? null, planRef: active?.planRef ?? null,
+          lastEventSeq: state.events.at(-1)?.seq ?? -1,
+        }),
+        contractRefs,
+      };
+      await deps.kanban.activateRuntimeAttempt(
+        identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
+      );
+      return decision;
     });
     // approval/sandbox 种子事件经 AgentSetup 第二参的 agent 显式直写（0.2.0 起 ctx.agent 挂载已移除）。
     const session = agent?.session;

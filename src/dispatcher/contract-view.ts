@@ -384,11 +384,25 @@ function latestUnblocked(state: BoardState, taskId: string): KanbanEvent | undef
   return state.events.filter(event => event.taskId === taskId && event.kind === 'task/unblocked').at(-1);
 }
 
-function recoveries(state: BoardState, task: Task): readonly RoleContractRecovery[] {
+/**
+ * The recovery facts of one card.
+ *
+ * The recovery section of the role contract reads this one projection, so
+ * the prompt, the board and the conversation cannot disagree about what the
+ * recovery carried.
+ */
+export function resolveRecoveryFacts(state: BoardState, task: Task): readonly RoleContractRecovery[] {
   const contracts = persistedContractIndex(state);
   if (!contracts) return [];
   const checkpoint = contracts.recoveries.get(task.id)
     ?? [...contracts.recoveries.values()].find(value => value.taskId === task.id);
+  // The latest continuation request of this card carries the optional human
+  // note. It is a note, not an authorization: it stays separate from the
+  // system stop reason, the recovery checkpoint and the approved contract.
+  const continuation = [...state.runtime.continueReceipts.values()]
+    .filter(receipt => receipt.target.kind === 'task' && receipt.target.taskId === task.id)
+    .at(-1) ?? null;
+  const continuationNote = continuation?.continuationNote?.trim() ? continuation.continuationNote : null;
   const block = latestBlocked(state, task.id);
   const unblock = latestUnblocked(state, task.id);
   const replacementSource = task.replacementOfTaskId ? state.tasks.get(task.replacementOfTaskId) ?? null : null;
@@ -424,6 +438,9 @@ function recoveries(state: BoardState, task: Task): readonly RoleContractRecover
         : 'Inspect the current task state before repeating any action.',
     userComment: userText.length > 0 ? userText.join('\n') : block ? text(block.payload['reason'])
       : replacementArchive ? text(replacementArchive.payload['reason']) : null,
+    // The human continuation note is reported as its own field. It never
+    // replaces the user comment, the block reason or the approved contract.
+    continuationNote,
     blockReason: block ? text(block.payload['reason'])
       : replacementArchive ? text(replacementArchive.payload['blockReason']) : null,
     unblockReason: unblock ? text(unblock.payload['reason']) : null,
@@ -621,6 +638,34 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
     : null;
   if (acceptedDelivery && 'ok' in acceptedDelivery) return acceptedDelivery;
   const acceptedReviews = acceptedDelivery ? [artifactReviewEntry(acceptedDelivery.review)] : [];
+  const tddOrderAssessment = (() => {
+    if (role !== 'dt' || !reviewTarget || !('target' in reviewTarget)
+      || reviewTarget.target.kind !== 'delivery') return null;
+    const sourceTaskId = reviewTarget.target.taskId;
+    const handoff = state.handoffs.get(sourceTaskId);
+    const metadata = handoff?.metadata ?? {};
+    const commitHash = text(metadata['commit_hash']);
+    const branch = text(metadata['branch']);
+    const worktreeDir = text(metadata['worktree_dir']);
+    if (!commitHash || !branch || !worktreeDir) return null;
+    const assessment = state.events.filter(event => event.taskId === sourceTaskId
+      && event.kind === 'task/tdd-order-assessed').at(-1);
+    if (!assessment) return null;
+    const payload = assessment.payload;
+    const unprovenItemIds = payload['unprovenItemIds'];
+    if (!Array.isArray(unprovenItemIds) || !unprovenItemIds.every(value => typeof value === 'string')
+      || unprovenItemIds.length === 0
+      || payload['commitHash'] !== commitHash || payload['branch'] !== branch
+      || payload['worktreeDir'] !== worktreeDir
+      || !sameRef(payload['policyRef'], reviewTarget.target.policyRef)
+      || !sameRef(payload['planRef'], reviewTarget.target.planRef)) return null;
+    return entry(
+      `tdd-order-unproven:${sourceTaskId}:${commitHash}`,
+      `TDD顺序未证实：条目 ${JSON.stringify(unprovenItemIds)} 没有可信的预期 RED 运行记录；核查实际测试历史，不得把缺日志当成 RED 通过或事后补造证据。`,
+      [`event:${assessment.seq}`, `task:${sourceTaskId}`, `plan:${reviewTarget.target.planRef.id}`],
+      'system',
+    );
+  })();
   const bindings: RoleContractBinding[] = [
     { name: 'activePolicy', status: 'bound', value: `${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision}:${resolved.value.policy.ref.digest}` },
     { name: 'activePlan', status: resolved.value.plan ? 'bound' : 'missing', ...(resolved.value.plan ? { value: `${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision}:${resolved.value.plan.ref.digest}` } : {}) },
@@ -757,6 +802,7 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
           )]
           : []),
       ...greenfieldBasis,
+      ...(tddOrderAssessment ? [tddOrderAssessment] : []),
     ],
     delivery: role === 'w3' ? acceptedReviews : [],
     upstream: task.parents.flatMap(parentId => {
@@ -794,7 +840,7 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
         : []),
     ],
     recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
-      ? recoveries(state, task)[0] ?? null : null,
+      ? resolveRecoveryFacts(state, task)[0] ?? null : null,
     revisions: issuesAndRevisions.revisions,
     deliveryContext: context,
   };
@@ -856,7 +902,7 @@ export function resolveW3StopContractView(state: BoardState, task: Task): Contra
       ],
       errorRoutes: [{ condition: 'publication-blocked', action: '禁止 wiki_write；保持 blocked/uncertain，等待 accepted contract review 与 durable publication checkpoint' }],
     recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
-      ? recoveries(state, task)[0] ?? null : null,
+      ? resolveRecoveryFacts(state, task)[0] ?? null : null,
       revisions: { active: [], pending: [] },
       deliveryContext: context,
     },

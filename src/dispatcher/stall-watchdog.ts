@@ -24,7 +24,7 @@ export class ChainStallWatchdog {
    *  异常退出/挂起/未触发时失效——2026-09-04 mtmgp81q）。只看最终事实：
    *  executing 非 summary + 链上零非终态任务卡 + 无在途唤醒 + 本链无新看板事件，
    *  持续 STALL_WATCHDOG_TICKS 个 tick → 重唤醒（≤STALL_WATCHDOG_REWAKE_LIMIT 次）→
-   *  仍停滞 → [create-failed] 评论（有锚点卡时）+ blockChain 终态（人工恢复=删链重跑）。 */
+   *  仍停滞 → [create-failed] 评论（有锚点卡时）+ blockChain 终态（人工恢复=kanban_reopen_chain）。 */
   async tick(state: BoardState): Promise<void> {
     if (!this.stallProbe) return;
     for (const chain of state.chains.values()) {

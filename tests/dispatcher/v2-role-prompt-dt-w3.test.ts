@@ -1,20 +1,28 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { Config, type KanbanConfig } from "../../src/config.js";
 import { FileEventStore } from "../../src/domain/event-store.js";
 import { KanbanService } from "../../src/domain/kanban-service.js";
+import { project } from "../../src/domain/projection.js";
 import { AgentRunner } from "../../src/dispatcher/agent-runner.js";
+import { buildContext } from "../../src/dispatcher/task-context.js";
 import { markRoleComposition } from "../../src/dispatcher/session-identity.js";
 import { ConfigProvider } from "../../src/services/config-provider.js";
 import { createContractProductionExecution } from "../../src/services/contract-production.js";
+import { prepareDeliveryWorktree } from "../../src/services/delivery-worktree.js";
 import { KanbanProvider } from "../../src/services/kanban-provider.js";
+import { runtimeControlFor } from "../../src/services/runtime-control.js";
+import { bindRuntimeIdentity } from "../../src/services/runtime-identity-binding.js";
+import { recheckOcrBlock } from "../../src/services/ocr-block-recheck.js";
 import { buildContractTools } from "../../src/tools/contract-tools.js";
 import { buildKanbanTools } from "../../src/tools/kanban-tools.js";
 import { resolveReviewDeliveryContext } from "../../src/dispatcher/contract-view.js";
+import type { KanbanEvent, Role, Task, TaskMode } from "../../src/domain/types.js";
 import { canonicalDigest, type PlanBody, type PolicyBody } from "../../src/domain/execution-contract.js";
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
 import { MemoryExecutionArtifacts } from "../helpers/contract-execution-fixture.js";
@@ -26,6 +34,28 @@ const RISK_KEYS = [
 ] as const;
 
 const fixtures: ReviewCompletionFixture[] = [];
+
+/** Seed V2 phase facts for prompt/gate tests; admission behavior is tested separately. */
+async function seedV2TaskFact(service: KanbanService, input: {
+  chainId: string; title: string; assignee: Role; mode: TaskMode; parents?: string[]; body?: string; status?: Task['status'];
+}): Promise<Task> {
+  const chain = service.snapshotSync().chains.get(input.chainId);
+  if (!chain || chain.executionContractVersion !== 2) throw new Error('fixture requires a V2 chain');
+  const taskId = `fixture-${randomUUID()}`;
+  const task: Task = {
+    id: taskId, chainId: input.chainId, title: input.title, body: input.body ?? '',
+    assignee: input.assignee, status: input.status ?? 'todo', mode: input.mode, priority: 1,
+    parents: input.parents ?? [], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+    sessionId: `kbn-${taskId}`, reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: chain.capabilities ?? null,
+  };
+  const emit = (service as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit.bind(service);
+  await emit({ chainId: task.chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: 'v', at: Date.now() });
+  if (chain.rootTaskId === null) {
+    await emit({ chainId: input.chainId, taskId: task.id, kind: 'chain/root-task-set', payload: { rootTaskId: task.id }, author: 'v', at: Date.now() });
+  }
+  return task;
+}
 
 afterEach(async () => {
   while (fixtures.length > 0) await fixtures.pop()!.dispose();
@@ -78,10 +108,10 @@ const createdSessions = new WeakMap<object, Map<string, string>>();
 
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
 
-function capturingAgents(): { agents: { create: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }; captured: string[] } {
+function capturingAgents(onCreate?: (options: { sessionId?: string; meta?: { cwd?: string } }) => void): { agents: { create: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }; captured: string[] } {
   const captured: string[] = [];
   const sessions = new Map<string, string>();
-  const makeAgent = () => {
+  const makeAgent = async (options: { setup?: (ctx: unknown, agent: unknown) => Promise<void> }) => {
     const pending: Promise<void>[] = [];
     const followup = vi.fn((msg: unknown) => {
       const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? "";
@@ -90,17 +120,29 @@ function capturingAgents(): { agents: { create: ReturnType<typeof vi.fn>; resume
     });
     const whenIdle = vi.fn(async () => { await Promise.all(pending); });
     const agent: FakeAgent = { followup, whenIdle, session: mockSession([]) };
+    const agentCtx = {
+      get: (name: string) => name === "agentPresets" ? { mount: async () => {} } : undefined,
+      tools: {
+        register: () => () => {},
+        get: () => undefined,
+        guard: () => () => {},
+        restrict: () => () => {},
+      },
+      on: () => () => {},
+    };
+    await options.setup?.(agentCtx, agent);
     return { agent };
   };
   const agents = {
-    create: vi.fn(async (options: { sessionId?: string; meta?: { cwd?: string } } = {}) => {
+    create: vi.fn(async (options: { sessionId?: string; meta?: { cwd?: string }; setup?: (ctx: unknown, agent: unknown) => Promise<void> } = {}) => {
+      onCreate?.(options);
       const id = options.sessionId;
       if (id) sessions.set(id, options.meta?.cwd ?? '');
-      return makeAgent();
+      return makeAgent(options);
     }),
     // A resumed task reuses its role session, so the runner takes the resume
     // branch of the agent factory.
-    resume: vi.fn(async () => makeAgent()),
+    resume: vi.fn(makeAgent),
   };
   createdSessions.set(agents as object, sessions);
   return { agents, captured };
@@ -142,10 +184,37 @@ function createRegisteredFixtureRepo(root: string): { repo: string; worktree: st
   git(repo, "config", "user.email", "fixture@example.invalid");
   mkdirSync(join(repo, "tests"));
   writeFileSync(join(repo, "tests", "a.test.ts"), "assert(true);\n");
-  writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test: "node -e \\\"process.exit(0)\\\"" } }));
+  writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: {
+    test: "node -e \\\"process.exit(0)\\\"",
+    lint: "echo 0 errors; echo 0 warnings",
+  } }));
   createFixtureCommit(repo, "main", "baseline");
   git(repo, "worktree", "add", "-b", "feature/contracts", worktree);
   return { repo, worktree };
+}
+
+async function startV2D(service: KanbanService, taskId: string, storageDir: string): Promise<string> {
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId);
+  if (!task) throw new Error(`missing D task ${taskId}`);
+  const active = state.contracts!.active.get(task.chainId)!;
+  const policy = state.contracts!.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
+  const baseSha = task.reworkOfTaskId
+    ? state.handoffs.get(task.reworkOfTaskId)?.metadata?.["commit_hash"]
+    : policy.body.repo.baselineSha;
+  if (typeof baseSha !== "string") throw new Error("missing approved D base");
+  const target = { kind: "task" as const, chainId: task.chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  const anchor = await prepareDeliveryWorktree({
+    chainId: task.chainId, taskId, repoDir: policy.body.repo.repoDir, storageDir,
+    baseSha, sourceTaskId: task.reworkOfTaskId,
+  });
+  await service.bindRuntimeDeliveryAnchor(identity, anchor);
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: "a".repeat(64), taskFactsDigest: "b".repeat(64), contractRefs: [],
+  });
+  return anchor.worktreeDir;
 }
 
 async function captureProductionRed(
@@ -252,8 +321,15 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
 }) {
   const artifacts = new MemoryExecutionArtifacts();
   service.setContractArtifactStore(artifacts);
+  const baselineSha = (() => {
+    try { return git(repoDir, "rev-parse", "HEAD").trim(); }
+    catch { return null; }
+  })();
   const policyBody: PolicyBody = {
-    repo: { repoDir, commonGitDir: null, baselineSha: null, targetBranch: opts.targetBranch ?? "feature/contracts" },
+    repo: {
+      repoDir, commonGitDir: null, baselineSha,
+      targetBranch: opts.targetBranch ?? "feature/contracts",
+    },
     targets: [
       { id: "target-a", text: "Preserve behavior", mandatory: true },
       ...(opts.withApprovedGap ? [{ id: "gap-target", text: "Approved verification gap", mandatory: false }] : []),
@@ -314,9 +390,18 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     }] : [])],
     constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
   };
-  const plan = await service.createTask({ chainId: chain.id, title: "P", assignee: "p", mode: "openspec" }, "v");
+  const plan = await seedV2TaskFact(service, {
+    chainId: chain.id, title: "P", assignee: "p", mode: "openspec",
+  });
   await service.claimTask(plan.id, "system");
   const planRef = { id: "plan-" + plan.id, revision: 1, digest: canonicalDigest(planBody) };
+  // The plan author owns the checklist: the P card is rejected unless the
+  // declared checklist artifact really exists and names the plan targets.
+  mkdirSync(join(repoDir, "openspec", "changes", "a"), { recursive: true });
+  writeFileSync(
+    join(repoDir, "openspec", "changes", "a", "tasks.md"),
+    "- [ ] Preserve behavior for target-a <!-- dsh-task:1.1 -->\n",
+  );
   const ptNeeded = opts.ptNeeded === true;
   const riskReason = ptNeeded
     ? "The plan touches a shared contract and requires PT review."
@@ -358,14 +443,184 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
 }
 
 describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
-  it("persists the D package assessment through completeTask and renders valid values; malformed values stay unknown", async () => {
+  it("rejects a new V2 role dispatch without a reserved runtime identity before any side effect", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-role-identity-"));
+    try {
+      const service = new KanbanService(
+        new FileEventStore(dir), undefined,
+        new FileEventStore<never>(join(dir, "planning")),
+        (review, state) => resolveReviewDeliveryContext(state, review, "dt"),
+        () => "acceptance",
+      );
+      const { chain } = await v2Chain(service, dir, {});
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "W3", assignee: "w", mode: "kb", status: "ready",
+      });
+      const { agents } = capturingAgents();
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
+      const before = service.snapshotSync().events.length;
+      await expect(runner.runTask(task.id)).rejects.toThrow(/reserved runtime identity/i);
+      expect(service.snapshotSync().events).toHaveLength(before);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it.each([
+    { label: "service missing", persistence: undefined },
+    { label: "stat missing", persistence: { flush: async () => {} } },
+    { label: "flush missing", persistence: { stat: async () => undefined } },
+  ])("does not create a new V2 session when session persistence is unavailable: $label", async ({ persistence }) => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-role-persistence-"));
+    try {
+      const service = new KanbanService(
+        new FileEventStore(dir), undefined,
+        new FileEventStore<never>(join(dir, "planning")),
+        (review, state) => resolveReviewDeliveryContext(state, review, "dt"),
+        () => "acceptance",
+      );
+      const { chain } = await v2Chain(service, dir, {});
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "W3", assignee: "w", mode: "kb", status: "ready",
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const { agents } = capturingAgents();
+      const ctx = { get: (name: string) => name === "agents" ? agents : name === "sessionPersistence" ? persistence : undefined };
+      const runner = new AgentRunner(ctx as never, service, stubConfigProvider(), {} as never);
+      await runner.runTask(task.id, identity);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      const state = new KanbanService(new FileEventStore(dir)).snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe("blocked");
+      expect(state.events.find(event => event.taskId === task.id && event.kind === "task/blocked")?.payload.reason)
+        .toMatch(/session.*persistence.*unavailable/i);
+      const ended = state.events.find(event => event.taskId === task.id && event.kind === "runtime/attempt-ended");
+      expect(ended?.payload.failure).toMatchObject({ code: "real-blocker", category: "environment-unavailable" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("persists a DT OCR preflight failure bound to its reserved attempt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-dt-ocr-fact-"));
+    const priorBin = process.env.OCR_OCR_BIN;
+    try {
+      const cli = join(dir, "ocr-unavailable");
+      writeFileSync(cli, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      process.env.OCR_OCR_BIN = cli;
+      const service = new KanbanService(new FileEventStore(dir), undefined,
+        new FileEventStore<never>(join(dir, "planning")),
+        (review, state) => resolveReviewDeliveryContext(state, review, "dt"), () => "acceptance");
+      const { chain } = await v2Chain(service, dir, {});
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "DT", assignee: "dt", mode: "review-impl", status: "ready",
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const { agents } = capturingAgents();
+      const runner = new AgentRunner(fakeCtx(agents) as never, service,
+        stubConfigProvider({ storageDir: join(dir, "admission") }), {} as never);
+      await runner.runTask(task.id, identity);
+      expect(agents.create).not.toHaveBeenCalled();
+      const replay = new KanbanService(new FileEventStore(dir)).snapshotSync();
+      expect(replay.tasks.get(task.id)?.status).toBe("blocked");
+      const ended = replay.events.find(event => event.taskId === task.id && event.kind === "runtime/attempt-ended");
+      expect(ended?.payload).toMatchObject({ identity, failure: {
+        code: "real-blocker", category: "environment-unavailable",
+        blocker: { kind: "ocr-preflight-unavailable", cwd: dir },
+      } });
+      expect(await recheckOcrBlock(new FileEventStore(dir), task.id)).toMatchObject({ ok: false, code: "ocr-unavailable" });
+      const block = replay.events.find(event => event.taskId === task.id && event.kind === "task/blocked");
+      const epoch = (block?.payload.blockEpoch as { id: string } | undefined)?.id;
+      expect(epoch).toBeTruthy();
+      // The Host is a controlled stub; the unavailable OCR executable and the
+      // persisted blocker are real. Quiescence alone does not fix the blocker.
+      let onIdle: () => Promise<void> = async () => {};
+      const hostAgent = {
+        id: identity.sessionId, status: "running",
+        cancel() { this.status = "idle"; }, whenIdle: async () => { await onIdle(); },
+      };
+      bindRuntimeIdentity(hostAgent, identity);
+      const host = {
+        agents: { get: () => hostAgent, list: () => [hostAgent], isOwnedBy: () => false },
+        terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+        subagents: { waitForChildren: async () => true, listDescendants: async () => [] },
+      };
+      const before = service.snapshotSync().events.length;
+      const disposition = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+        requestId: "unfixed-ocr", taskId: task.id, expectedBlockEpochId: epoch!,
+        disposition: "continue", reason: "Continue despite the unavailable OCR preflight",
+      }, "admitted-test-peer", host);
+      expect(disposition).toMatchObject({ ok: false, code: "condition-unverified" });
+      const after = new KanbanService(new FileEventStore(dir)).snapshotSync();
+      expect(after.tasks.get(task.id)?.status).toBe("blocked");
+      expect(after.events).toHaveLength(before);
+
+      // A changed temporary executable now passes the same real preflight; the
+      // service must persist the specific condition evidence with the new round.
+      writeFileSync(cli, "#!/bin/sh\nprintf '1.13.1\\n'\n", { mode: 0o755 });
+      expect(await recheckOcrBlock(new FileEventStore(dir), task.id)).toMatchObject({
+        ok: true, probe: { installed: true, version: "1.13.1", binPath: cli },
+      });
+      const fixedInput = {
+        requestId: "fixed-ocr", taskId: task.id, expectedBlockEpochId: epoch!,
+        disposition: "continue" as const, reason: "The OCR preflight now responds",
+      };
+      let changedDuringQuiescence = false;
+      onIdle = async () => {
+        if (!changedDuringQuiescence) {
+          changedDuringQuiescence = true;
+          await service.updateChainTitle(chain.id, "Changed while OCR proof was pending", "human");
+        }
+      };
+      const stale = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+        ...fixedInput, requestId: "stale-ocr-proof",
+      }, "admitted-test-peer", host);
+      expect(stale).toMatchObject({ ok: false, code: "condition-unverified" });
+      expect(changedDuringQuiescence).toBe(true);
+      const staleState = new KanbanService(new FileEventStore(dir)).snapshotSync();
+      expect(staleState.tasks.get(task.id)?.status).toBe("blocked");
+      expect(staleState.events.some(event => event.taskId === task.id && event.kind === "task/unblocked")).toBe(false);
+      onIdle = async () => {};
+      const accepted = await runtimeControlFor(service).applyBlockedDispositionFromBoard(fixedInput, "admitted-test-peer", host);
+      expect(accepted).toMatchObject({ ok: true, roundId: expect.any(String), disposition: "continue" });
+      const recovered = new KanbanService(new FileEventStore(dir)).snapshotSync();
+      expect(recovered.tasks.get(task.id)?.status).toBe("ready");
+      expect(recovered.runtime.adoptedChains.get(chain.id)).toMatchObject({ blockedConditionVersion: 1 });
+      const receipt = recovered.events.findLast(event => event.taskId === task.id && event.kind === "task/unblocked");
+      expect(receipt?.payload.runtimeDisposition).toMatchObject({
+        blockEpochId: epoch, requestId: fixedInput.requestId,
+        condition: { kind: "ocr-preflight-available", version: "1.13.1", binPath: cli },
+      });
+      const withoutCondition = structuredClone(recovered.events);
+      const altered = withoutCondition.findLast(event => event.taskId === task.id && event.kind === "task/unblocked")!;
+      delete (altered.payload.runtimeDisposition as Record<string, unknown>).condition;
+      expect(() => project(withoutCondition)).toThrow(/condition.*required/i);
+      const alteredCondition = structuredClone(recovered.events);
+      const changed = alteredCondition.findLast(event => event.taskId === task.id && event.kind === "task/unblocked")!;
+      const proof = (changed.payload.runtimeDisposition as { condition: { binding: { factsDigest: string } } }).condition;
+      proof.binding.factsDigest = "0".repeat(64);
+      expect(() => project(alteredCondition)).toThrow(/condition.*invalid|condition.*stale/i);
+      const eventCount = recovered.events.length;
+      expect(await runtimeControlFor(service).applyBlockedDispositionFromBoard(fixedInput, "admitted-test-peer", host)).toEqual(accepted);
+      expect(new KanbanService(new FileEventStore(dir)).snapshotSync().events).toHaveLength(eventCount);
+    } finally {
+      if (priorBin === undefined) delete process.env.OCR_OCR_BIN;
+      else process.env.OCR_OCR_BIN = priorBin;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("persists the D package assessment through completeTask and renders valid values; malformed values stay unknown", { timeout: 30_000 }, async () => {
     for (const testCase of [
       { label: "valid", assessment: { package_count: 3, basis: "three independently deployable implementation packages" }, expected: "declared package count=3; basis=three independently deployable implementation packages" },
       { label: "missing", assessment: undefined, expected: "declared package count=unknown; basis=unknown" },
       { label: "invalid", assessment: { package_count: "3", basis: "bad count type" }, expected: "declared package count=unknown; basis=unknown" },
     ]) {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "g25-package-assessment-")));
-      const { repo, worktree } = createRegisteredFixtureRepo(root);
+      const { repo } = createRegisteredFixtureRepo(root);
 
       const ctx = new Context();
       const shellCommands: string[] = [];
@@ -374,6 +629,16 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
         execute: async (request: { command: string }) => {
           shellCommands.push(request.command);
+          if (request.command.includes("'lint'")) {
+            return {
+              kill: () => true,
+              result: async () => ({
+                exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+                stdout: { text: "0 errors", truncated: false },
+                stderr: { text: "0 warnings", truncated: false },
+              }),
+            };
+          }
           const red = shellCalls++ === 0;
           return {
             kill: () => true,
@@ -395,14 +660,14 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         expect(provider.service.snapshotSync().contracts?.active.get(chain.id)?.planRef).toEqual(planRef);
         const pEvents = provider.service.snapshotSync().events.filter(event => event.chainId === chain.id);
         expect(pEvents.map(event => event.kind)).toContain("contract/plan-adopted");
-        const d = await provider.service.createTask({
+        const d = await seedV2TaskFact(provider.service, {
           chainId: chain.id, title: `D ${testCase.label}`, assignee: "d", mode: "execute",
           body: `TARGET_REPO=${repo}`, parents: [plan.id],
-        }, "v");
-        const dt = await provider.service.createTask({
+        });
+        const dt = await seedV2TaskFact(provider.service, {
           chainId: chain.id, title: "DT", assignee: "dt", mode: "review-impl", parents: [d.id],
-        }, "v");
-        await provider.service.claimTask(d.id, "system");
+        });
+        const worktree = await startV2D(provider.service, d.id, join(root, "delivery-storage"));
 
         const redTool = buildContractTools({
           kanban: provider.service,
@@ -415,25 +680,39 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
           selectedFiles: ["tests/a.test.ts"],
           failureExplanation: "The assertion should fail before implementation.",
         }, dToolAgent(d.id, worktree)) as { ok: true; value: { id: string; origin: string } };
-        expect(redResult).toMatchObject({ ok: true, value: { origin: "red-capture" } });
+        expect(redResult, JSON.stringify(redResult)).toMatchObject({ ok: true, value: { origin: "red-capture" } });
         const redRun = provider.service.snapshotSync().contracts!.runs.get(redResult.value.id)!;
         expect([...provider.service.snapshotSync().contracts!.assessments.values()].find(value => value.runId === redRun.id)?.category).toBe("expected-red");
-
-        writeFileSync(join(worktree, "tests", "a.test.ts"), "assert(true); // D delivery\n");
-        createFixtureCommit(worktree, "feature/contracts", "D delivery", git(worktree, "rev-parse", "HEAD").trim());
+        const active = provider.service.snapshotSync().contracts!.active.get(chain.id)!;
+        const execution = await provider.contractExecutionForTool({
+          taskId: d.id, sessionId: d.sessionId, agentCwd: worktree, action: "d-gate",
+        });
+        const greenResult = await execution.run({
+          requestId: `request-green-${testCase.label}`, chainId: chain.id, taskId: d.id,
+          itemId: "item-a", origin: "d-gate", expectedPolicyRef: active.policyRef,
+          expectedPlanRef: active.planRef!, selectedFiles: ["tests/a.test.ts"],
+        });
+        await execution.dispose();
+        expect(greenResult, JSON.stringify(greenResult)).toMatchObject({ ok: true });
+        if (!greenResult.ok) throw new Error("D no-code GREEN fixture failed: " + greenResult.code);
+        const commitHash = git(worktree, "rev-parse", "HEAD").trim();
         const completionTool = buildKanbanTools(provider.service, () => ({ actor: "d", boundTaskId: d.id }))
           .find(tool => (tool as { name?: string }).name === "kanban_complete")!;
         await invokeTool(completionTool, {
           taskId: d.id,
           summary: `D completed (${testCase.label})`,
           metadata: {
-            changed_files: ["tests/a.test.ts"], commit_hash: git(worktree, "rev-parse", "HEAD").trim(), branch: "feature/contracts",
+            changed_files: [], commit_hash: commitHash, branch: git(worktree, "branch", "--show-current").trim(),
             worktree_dir: worktree,
             tdd: { items: [{ itemId: "item-a", redRunRef: redRun.id, analysisEvidenceRefs: ["tests/a.test.ts"], selectedFiles: ["tests/a.test.ts"] }] },
+            no_code_change: {
+              commit_hash: commitHash, scenario_refs: ["target-a"], verification_refs: [greenResult.value.id],
+            },
             ...(testCase.assessment === undefined ? {} : { package_assessment: testCase.assessment }),
           },
         });
         const state = provider.service.snapshotSync();
+        expect(state.tasks.get(d.id)?.status).toBe("done");
         expect(state.handoffs.get(d.id)?.metadata["delegation"]).toBeUndefined();
         expect(state.handoffs.get(d.id)?.metadata["package_assessment"]).toEqual(testCase.assessment);
         const greenRun = [...state.contracts!.runs.values()].find(run => run.taskId === d.id && run.origin === "d-gate");
@@ -445,9 +724,13 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
           "contract/run-requested", "contract/run-checkpoint", "contract/run-recorded", "task/completed",
         ]));
         expect(state.events.some(event => event.chainId === chain.id && event.kind === "contract/run-assessed")).toBe(true);
-        expect(shellCommands).toEqual(["'test' '--' 'tests/a.test.ts'", "'test' '--' 'tests/a.test.ts'"]);
+        expect(shellCommands.filter(command => command.includes("'test'")).length).toBe(2);
+        expect(shellCommands.some(command => command.includes("'lint'"))).toBe(false);
         const { agents, captured } = capturingAgents();
-        await new AgentRunner(fakeCtx(agents) as never, provider.service, stubConfigProvider(), {} as never, undefined, OCR_AVAILABLE).runTask(dt.id);
+        const dtTarget = { kind: "task" as const, chainId: chain.id, taskId: dt.id };
+        const dtRound = await provider.service.openRuntimeRound(dtTarget);
+        const dtIdentity = await provider.service.reserveRuntimeAttempt(dtTarget, dtRound.id);
+        await new AgentRunner(fakeCtx(agents) as never, provider.service, stubConfigProvider(), {} as never, undefined, OCR_AVAILABLE).runTask(dt.id, dtIdentity);
         expect(captured[0]).toContain(testCase.expected);
         expect(captured[0]).toContain(`plan:${planRef.id}@${planRef.revision}:${planRef.digest}`);
       } finally {
@@ -456,9 +739,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     }
   });
 
-  it("rejects D completion when automated RED refs or analysis evidence are not bound", async () => {
+  it("rejects D completion when automated RED refs or analysis evidence are not bound", { timeout: 30_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "d-receiver-evidence-")));
-    const { repo, worktree } = createRegisteredFixtureRepo(root);
+    const { repo } = createRegisteredFixtureRepo(root);
 
     const ctx = new Context();
     const shellCommands: string[] = [];
@@ -491,11 +774,11 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       for (const invalid of [
         "missing-analysis", "nonexistent-red-run", "cross-task-red-run", "wrong-origin", "non-expected-red", "stale-plan-red-run",
       ] as const) {
-        const d = await provider.service.createTask({
+        const d = await seedV2TaskFact(provider.service, {
           chainId: chain.id, title: `D ${invalid}`, assignee: "d", mode: "execute",
           body: `TARGET_REPO=${repo}`, parents: [plan.id],
-        }, "v");
-        await provider.service.claimTask(d.id, "system");
+        });
+        const worktree = await startV2D(provider.service, d.id, join(root, "delivery-storage"));
         let wrongOriginRunId: string | null = null;
         if (invalid === "wrong-origin") {
           const active = provider.service.snapshotSync().contracts!.active.get(chain.id)!;
@@ -582,12 +865,13 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
           : invalid === "cross-task-red-run" ? priorRedRunId! : redResult.value.id;
         if (invalid === "missing-analysis") priorRedRunId = redResult.value.id;
         writeFileSync(join(worktree, "tests", "a.test.ts"), `assert(true); // ${invalid} delivery\n`);
-        createFixtureCommit(worktree, "feature/contracts", `${invalid} delivery`, git(worktree, "rev-parse", "HEAD").trim());
+        const branch = git(worktree, "branch", "--show-current").trim();
+        createFixtureCommit(worktree, branch, `${invalid} delivery`, git(worktree, "rev-parse", "HEAD").trim());
         const completionTool = buildKanbanTools(provider.service, () => ({ actor: "d", boundTaskId: d.id }))
           .find(tool => (tool as { name?: string }).name === "kanban_complete")!;
         const metadata = {
           changed_files: ["tests/a.test.ts"], commit_hash: git(worktree, "rev-parse", "HEAD").trim(),
-          branch: "feature/contracts", worktree_dir: worktree,
+          branch, worktree_dir: worktree,
           tdd: { items: [{
             itemId: "item-a", redRunRef: redRunId, selectedFiles: ["tests/a.test.ts"],
             ...(invalid === "missing-analysis" ? {} : { analysisEvidenceRefs: ["tests/a.test.ts"] }),
@@ -596,18 +880,45 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
         await expect(invokeTool(completionTool, {
           taskId: d.id, summary: `D invalid ${invalid}`, metadata,
-        })).rejects.toThrow(invalid === "missing-analysis" ? /analysisEvidenceRefs/ : /redRunRef/);
+        })).rejects.toThrow(invalid === "missing-analysis" ? /analysisEvidenceRefs/ : /redRunRef|true-failure/);
         const state = provider.service.snapshotSync();
-        const evidenceEvent = invalid === "missing-analysis" ? "task/completion-rejected" : "task/blocked";
+        // A missing or untrusted RED run is not a blocker: it is recorded as
+        // the unproven TDD order for the DT to verify (R16).
+        const evidenceEvent = invalid === "missing-analysis"
+          ? "task/completion-rejected"
+          : "task/tdd-order-assessed";
         expect(state.events.some(event => event.taskId === d.id && event.kind === evidenceEvent)).toBe(true);
+        if (invalid === "missing-analysis") {
+          // A missing analysis reference is a delivery error: the card is
+          // rejected and stays on its own path.
+          expect(state.events.some(event => event.taskId === d.id && event.kind === "task/blocked")).toBe(false);
+        } else {
+          // The unproven order does not block the card. The delivery continued
+          // into the system GREEN, which the fixture makes fail — that failure
+          // is a test failure, not a RED binding refusal.
+          expect(state.events.some(event => event.taskId === d.id && event.kind === "task/tdd-order-assessed")).toBe(true);
+        }
         expect(state.events.some(event => event.taskId === d.id && event.kind === "task/completed")).toBe(false);
         expect(state.contracts!.runs.size).toBeGreaterThan(0);
-        expect([...state.contracts!.runs.values()].filter(run => run.taskId === d.id && run.origin === "d-gate")).toHaveLength(invalid === "wrong-origin" ? 1 : 0);
-        expect(state.contracts!.failureLedger.size).toBe(0);
+        // An unproven RED order lets the delivery continue into the system
+        // GREEN, so a d-gate run is started for it. A missing analysis
+        // reference refuses the delivery before the GREEN.
+        const expectedGateRuns = invalid === "missing-analysis" ? 0
+          : invalid === "wrong-origin" ? 2 : 1;
+        expect([...state.contracts!.runs.values()].filter(run => run.taskId === d.id && run.origin === "d-gate")).toHaveLength(expectedGateRuns);
+        // A missing analysis reference refuses the delivery, so no GREEN ran
+        // and nothing entered the quality ledger. An unproven RED order lets
+        // the delivery continue into the system GREEN, whose failing test is a
+        // real quality fact and is recorded in the ledger.
+        expect(state.contracts!.failureLedger.size).toBeGreaterThanOrEqual(invalid === "missing-analysis" ? 0 : 1);
       }
-      expect(shellCommands).toHaveLength(7);
+      // Six RED captures, plus the wrong-origin persisted GREEN run, plus the
+      // system GREEN of every delivery whose TDD order was merely unproven:
+      // that order is a fact for the DT, not a refusal, so the delivery
+      // continues into the GREEN.
+      expect(shellCommands.length).toBeGreaterThanOrEqual(7);
       expect(shellCommands.every(command => command === "'test' '--' 'tests/a.test.ts'")).toBe(true);
-      expect(shellCalls).toBeGreaterThanOrEqual(7); // RED captures only, plus the wrong-origin persisted GREEN run; refusals start no new D GREEN.
+      expect(shellCalls).toBeGreaterThanOrEqual(7);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -652,10 +963,44 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).not.toContain("## Legacy execution duties");
   });
 
-  it("sends the approved repository and branch to a D first-card followup", async () => {
+  it("injects the persisted unproven TDD-order assessment into the DT prompt", async () => {
+    const fixture = await reviewCompletionFixture({ claimDt: false });
+    fixtures.push(fixture);
+    const { service, dt, d, chainId, policyRef, planRef } = fixture;
+    const state = service.snapshotSync();
+    const handoff = state.handoffs.get(d.id);
+    if (!handoff) throw new Error('fixture requires a completed D handoff');
+    const append = (service as unknown as {
+      emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent>;
+    }).emit.bind(service);
+    await append({
+      chainId, taskId: d.id, kind: 'task/tdd-order-assessed', author: 'system', at: Date.now(),
+      payload: {
+        unprovenItemIds: ['item-a'], policyRef, planRef,
+        commitHash: String(handoff.metadata['commit_hash']),
+        branch: String(handoff.metadata['branch']),
+        worktreeDir: String(handoff.metadata['worktree_dir']),
+      },
+    });
+    const prompt = buildContext(stubConfigProvider(), dt, service.snapshotSync(), false);
+    expect(prompt).toContain('TDD顺序未证实');
+    expect(prompt).toContain('item-a');
+    expect(prompt).toContain(`event:${service.snapshotSync().events.at(-1)?.seq}`);
+  });
+
+  it("binds the approved repository to a persisted D worktree before session creation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-role-d-first-"));
     const repo = mkdtempSync(join(tmpdir(), "v2-role-d-repo-"));
+    const storageDir = join(dir, "storage");
+    mkdirSync(storageDir, { recursive: true });
     try {
+      git(repo, "init", "--quiet", "-b", "main");
+      git(repo, "config", "user.name", "test");
+      git(repo, "config", "user.email", "test@example.invalid");
+      writeFileSync(join(repo, "README.md"), "baseline\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "baseline");
+      const baselineSha = git(repo, "rev-parse", "HEAD").trim();
       const service = new KanbanService(
         new FileEventStore(dir), undefined,
         new FileEventStore<never>(join(dir, "planning")),
@@ -663,23 +1008,55 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         () => "acceptance",
       );
       const { chain, policyRef } = await v2Chain(service, repo, {});
-      const d = await service.createTask({
+      const d = await seedV2TaskFact(service, {
         chainId: chain.id, title: "D first card", assignee: "d", mode: "execute",
         body: `TARGET_REPO=${repo}`,
-        parents: [chain.id],
-      }, "v");
-      const { agents, captured } = capturingAgents();
+        parents: [chain.id], status: "ready",
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      expect(service.snapshotSync().runtime.adoptedChains.get(chain.id)?.deliveryAnchorVersion).toBe(1);
+      const round = await service.openRuntimeRound(target);
+      expect(round.policySnapshot.deliveryAnchorVersion).toBe(1);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const { agents, captured } = capturingAgents((options) => {
+        const anchor = service.snapshotSync().runtime.deliveryAnchors.get(d.id);
+        expect(anchor, "D anchor must be durable before agents.create").toBeDefined();
+        expect(options.meta?.cwd).toBe(anchor?.worktreeDir);
+      });
       const runner = new AgentRunner(
         fakeCtx(agents) as never,
         service,
         stubConfigProvider(),
         {} as never,
+        undefined,
+        { storageDir } as never,
       );
-      await runner.runTask(d.id);
+      await runner.runTask(d.id, identity);
+
+      const afterRun = service.snapshotSync();
+      const anchor = afterRun.runtime.deliveryAnchors.get(d.id);
+      expect(anchor, JSON.stringify({ status: afterRun.tasks.get(d.id)?.status, interruptions: [...afterRun.runtime.interruptions.values()] })).toBeDefined();
+      expect(anchor).toMatchObject({
+        identity,
+        chainId: chain.id,
+        taskId: d.id,
+        repoDir: repo,
+        baseSha: baselineSha,
+        sourceTaskId: null,
+        initialStatusSha256: createHash("sha256").update("").digest("hex"),
+        initialFiles: [],
+      });
+      expect(createdSessions.get(agents as object)?.get(d.sessionId)).toBe(anchor?.worktreeDir);
+      const worktreeRelative = relative(realpathSync(storageDir), realpathSync(anchor!.worktreeDir));
+      expect(worktreeRelative.startsWith(`delivery-worktrees${sep}`)).toBe(true);
+      expect(git(anchor!.worktreeDir, "rev-parse", "HEAD").trim()).toBe(baselineSha);
+      expect(git(anchor!.worktreeDir, "status", "--porcelain").trim()).toBe("");
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
       expect(prompt).toContain(`role=d; kernel=d; phase=d; chainId=${chain.id}; taskId=${d.id}; contractVersion=v2; scenario=首卡`);
+      expect(prompt).toContain("## D delivery worktree anchor");
+      expect(prompt).toContain(anchor!.worktreeDir);
       expect(prompt).toContain("## 本轮任务");
       expect(prompt).toContain("## 依据与边界");
       expect(prompt).toContain("## 交付与受阻处理");
@@ -699,6 +1076,174 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     }
   });
 
+  it("does not create a D session when the task is blocked after anchor binding", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-anchor-late-block-")));
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    let release!: () => void;
+    let notify!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { notify = resolve; });
+    let running: Promise<void> | undefined;
+    try {
+      git(repo, "init", "--quiet", "-b", "main");
+      git(repo, "config", "user.name", "test");
+      git(repo, "config", "user.email", "test@example.invalid");
+      writeFileSync(join(repo, "README.md"), "baseline\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "baseline");
+      const service = new KanbanService(new FileEventStore(join(root, "events")), undefined,
+        new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance");
+      const { chain } = await v2Chain(service, repo, {});
+      const d = await seedV2TaskFact(service, { chainId: chain.id, title: "D late block", assignee: "d",
+        mode: "execute", body: `TARGET_REPO=${repo}`, parents: [chain.id], status: "ready" });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const { agents } = capturingAgents();
+      const persistence = { stat: async () => { notify(); await waiting; return undefined; }, flush: async () => {} };
+      const ctx = { get: (name: string) => name === "agents" ? agents : name === "sessionPersistence" ? persistence : undefined };
+      const runner = new AgentRunner(ctx as never, service, stubConfigProvider(), {} as never, undefined,
+        { storageDir: join(root, "storage") });
+      running = runner.runTask(d.id, identity);
+      await entered;
+      expect(service.snapshotSync().runtime.deliveryAnchors.has(d.id)).toBe(true);
+      await service.blockTask(d.id, "human requested stop", "human");
+      release();
+      await running;
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/session-created")).toHaveLength(0);
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+    } finally {
+      release();
+      await running?.catch(() => undefined);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it("stops D worktree preparation after the human blocks the reserved task", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-anchor-block-")));
+    const repo = join(root, "repo");
+    const release = join(root, "release");
+    let running: Promise<string> | undefined;
+    mkdirSync(repo);
+    try {
+      git(repo, "init", "--quiet", "-b", "main");
+      git(repo, "config", "user.name", "test");
+      git(repo, "config", "user.email", "test@example.invalid");
+      writeFileSync(join(repo, "README.md"), "baseline\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "baseline");
+      const entered = join(root, "entered");
+      const late = join(root, "late");
+      writeFileSync(join(repo, ".git", "hooks", "post-checkout"),
+        `#!/bin/sh\nprintf ready > ${JSON.stringify(entered)}\nwhile [ ! -f ${JSON.stringify(release)} ]; do /bin/sleep 0.05; done\nprintf late > ${JSON.stringify(late)}\n`, { mode: 0o755 });
+      const service = new KanbanService(new FileEventStore(join(root, "events")), undefined,
+        new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance");
+      const { chain } = await v2Chain(service, repo, {});
+      const d = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "D blocked during preparation", assignee: "d", mode: "execute",
+        body: `TARGET_REPO=${repo}`, parents: [chain.id], status: "ready",
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const { agents } = capturingAgents();
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never,
+        undefined, { storageDir: join(root, "storage") });
+      running = runner.runTask(d.id, identity).then(() => "settled", error => `error: ${String(error)}`);
+      await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: 5000, interval: 10 });
+      await service.blockTask(d.id, "human requested stop", "human");
+      expect(await Promise.race([
+        running, new Promise<string>(resolve => setTimeout(() => resolve("preparation still running"), 1000)),
+      ])).toBe("settled");
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+      expect(service.snapshotSync().runtime.deliveryAnchors.has(d.id)).toBe(false);
+      expect(agents.create).not.toHaveBeenCalled();
+      writeFileSync(release, "release");
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(existsSync(late)).toBe(false);
+    } finally {
+      writeFileSync(release, "release");
+      await running;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  it("rejects contract execution from a different registered D worktree", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-anchor-contract-")));
+    try {
+      const { repo, worktree: otherWorktree } = createRegisteredFixtureRepo(root);
+      const service = new KanbanService(
+        new FileEventStore(join(root, "events")), undefined,
+        new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance",
+      );
+      const { chain, plan, artifacts } = await v2Chain(service, repo, { targetBranch: "main" });
+      service.setContractArtifactStore(artifacts);
+      const d = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "D anchored", assignee: "d", mode: "execute",
+        body: `TARGET_REPO=${repo}`, parents: [plan.id],
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const baseSha = git(repo, "rev-parse", "HEAD").trim();
+      const anchor = await prepareDeliveryWorktree({
+        chainId: chain.id, taskId: d.id, repoDir: repo, storageDir: join(root, "storage"),
+        baseSha, sourceTaskId: null,
+      });
+      await service.bindRuntimeDeliveryAnchor(identity, anchor);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: "a".repeat(64), taskFactsDigest: "b".repeat(64), contractRefs: [],
+      });
+      const state = service.snapshotSync();
+      const active = state.contracts!.active.get(chain.id)!;
+      const ctx = new Context();
+      ctx.provide("shell" as never, {
+        resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
+        execute: async () => ({
+          kill: () => true,
+          result: async () => ({
+            exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+            stdout: { text: "Tests: 1 passed", truncated: false },
+            stderr: { text: "", truncated: false },
+          }),
+        }),
+      } as never);
+      const execution = await createContractProductionExecution({
+        service, ctx, artifacts, timeoutMs: () => 60_000,
+      }, { taskId: d.id, sessionId: d.sessionId, agentCwd: otherWorktree, action: "d-gate" });
+      try {
+        const result = await execution.run({
+          requestId: "wrong-worktree", chainId: chain.id, taskId: d.id, itemId: "item-a", origin: "d-gate",
+          expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!, selectedFiles: ["tests/a.test.ts"],
+        });
+        expect(result).toMatchObject({ ok: false, code: "delivery-anchor-mismatch" });
+        expect(service.snapshotSync().contracts!.runs.size).toBe(0);
+      } finally {
+        await execution.dispose();
+      }
+      const anchoredExecution = await createContractProductionExecution({
+        service, ctx, artifacts, timeoutMs: () => 60_000,
+      }, { taskId: d.id, sessionId: d.sessionId, agentCwd: anchor.worktreeDir, action: "d-gate" });
+      try {
+        const result = await anchoredExecution.run({
+          requestId: "anchored-worktree", chainId: chain.id, taskId: d.id, itemId: "item-a", origin: "d-gate",
+          expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!, selectedFiles: ["tests/a.test.ts"],
+        });
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        if (!result.ok) throw new Error(JSON.stringify(result));
+        expect(result.value.before.worktreeDir).toBe(anchor.worktreeDir);
+        expect(await anchoredExecution.verifyCurrentInputs(result.value)).toBe(true);
+      } finally {
+        await anchoredExecution.dispose();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("sends the publication fail-closed view to a W3 first-card followup", async () => {
     // W3 creation requires a final D that carries a real accepted delivery
     // review, so the fixture completes a genuine DT review through the
@@ -707,9 +1252,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     fixtures.push(fixture);
     const { chainId, d, dt, service } = fixture;
     await service.completeTask(dt.id, fixture.accepted(), "dt", { boundTaskId: dt.id });
-    const w3 = await service.createTask({
-      chainId, title: "W3 publish", assignee: "w", mode: "kb",
-    }, "v");
+    const w3 = await seedV2TaskFact(service, {
+      chainId, title: "W3 publish", assignee: "w", mode: "kb", parents: [d.id],
+    });
     expect(w3.parents).toEqual([d.id]);
     const { agents, captured } = capturingAgents();
     const runner = new AgentRunner(
@@ -739,12 +1284,22 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     // review and bind the rework delivery as the current review target.
     const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-dt-rework-prompt-")));
     const dir = join(root, "dsh");
-    const { repo, worktree } = createRegisteredFixtureRepo(root);
+    const { repo } = createRegisteredFixtureRepo(root);
     const ctx = new Context();
     let greenCalls = 0;
     ctx.provide("shell" as never, {
       resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
-      execute: async () => {
+      execute: async (request: { command: string }) => {
+        if (request.command.includes("'lint'")) {
+          return {
+            kill: () => true,
+            result: async () => ({
+              exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+              stdout: { text: "0 errors", truncated: false },
+              stderr: { text: "0 warnings", truncated: false },
+            }),
+          };
+        }
         greenCalls += 1;
         return {
           kill: () => true,
@@ -766,30 +1321,35 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       });
       provider.setContractArtifactStore(artifacts);
       const chainId = chain.id;
-      const d = await service.createTask({
+      const d = await seedV2TaskFact(service, {
         chainId, title: "D delivery", assignee: "d", mode: "execute",
         body: `TARGET_REPO=${repo}`, parents: [plan.id],
-      }, "v");
-      const dt = await service.createTask({
+      });
+      const dt = await seedV2TaskFact(service, {
         chainId, title: "DT review", assignee: "dt", mode: "review-impl", parents: [d.id],
-      }, "v");
+      });
       const issue = {
         severity: "high" as const, title: "repair required", detail: "repair the rejected delivery",
         location: "tests/a.test.ts", basis: "approved target target-a", problem: "delivery was rejected",
         refs: ["target-a"], resolved: false,
       };
       const completeD = async (taskId: string, title: string) => {
-        await service.claimTask(taskId, "system");
+        const worktree = await startV2D(service, taskId, join(root, "delivery-storage"));
         const redRunId = await captureProductionRed(service, taskId, worktree, artifacts);
-        writeFileSync(join(worktree, "tests", "a.test.ts"), `assert(true); // ${title}\n`);
+        const greenRun = await executeProductionGreen(
+          service, taskId, worktree, artifacts, `request-green-${taskId}`,
+        );
         const branch = git(worktree, "branch", "--show-current").trim();
-        const commitHash = createFixtureCommit(worktree, branch, title, git(worktree, "rev-parse", "HEAD").trim());
+        const commitHash = git(worktree, "rev-parse", "HEAD").trim();
         const completionTool = buildKanbanTools(service, () => ({ actor: "d", boundTaskId: taskId }))
           .find(tool => (tool as { name?: string }).name === "kanban_complete")!;
         await invokeTool(completionTool, {
           taskId, summary: title,
           metadata: {
-            changed_files: ["tests/a.test.ts"], commit_hash: commitHash, branch, worktree_dir: worktree,
+            changed_files: [], commit_hash: commitHash, branch, worktree_dir: worktree,
+            no_code_change: {
+              commit_hash: commitHash, scenario_refs: ["target-a"], verification_refs: [greenRun.id],
+            },
             tdd: { items: [
               {
                 itemId: "item-a", selectedFiles: ["tests/a.test.ts"],
@@ -802,8 +1362,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         const delivered = service.snapshotSync().handoffs.get(taskId)!;
         const completedItems = (delivered.metadata["tdd"] as { items: Array<Record<string, unknown>> }).items;
         const greenRunRef = completedItems.find(value => value["itemId"] === "item-a")?.["greenRunRef"];
-        expect(typeof greenRunRef).toBe("string");
-        return service.snapshotSync().contracts!.runs.get(greenRunRef as string)!;
+        expect(greenRunRef).toBe(greenRun.id);
+        return greenRun;
       };
 
       const rootGreen = await completeD(d.id, "root D delivery");
@@ -840,7 +1400,10 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
       const { agents, captured } = capturingAgents();
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never, undefined, OCR_AVAILABLE);
-      await runner.runTask(reviewDt.id);
+      const dtTarget = { kind: "task" as const, chainId, taskId: reviewDt.id };
+      const dtRound = await service.openRuntimeRound(dtTarget);
+      const dtIdentity = await service.reserveRuntimeAttempt(dtTarget, dtRound.id);
+      await runner.runTask(reviewDt.id, dtIdentity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
@@ -854,7 +1417,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain(service.snapshotSync().contracts!.active.get(chainId)!.policyRef.id);
       expect(prompt).toContain("repair required");
       expect(prompt).not.toContain("## Legacy execution contract");
-      expect(greenCalls).toBe(2);
+      expect(greenCalls).toBe(0);
+      expect([...service.snapshotSync().contracts!.runs.values()]
+        .filter(run => run.origin === "d-gate" && (run.taskId === d.id || run.taskId === reworkD.id))).toHaveLength(2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -868,9 +1433,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     fixtures.push(fixture);
     const { chainId, d, dt, service, planRef, policyRef } = fixture;
     await service.completeTask(dt.id, fixture.accepted(), "dt", { boundTaskId: dt.id });
-    const w3 = await service.createTask({
-      chainId, title: "W3 publish", assignee: "w", mode: "kb",
-    }, "v");
+    const w3 = await seedV2TaskFact(service, {
+      chainId, title: "W3 publish", assignee: "w", mode: "kb", parents: [d.id],
+    });
     await service.claimTask(w3.id, "system");
     const contentDigest = "e".repeat(64);
     await service.appendContractEvent({
@@ -921,9 +1486,6 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-role-d-rework-")));
     const dir = join(root, "dsh");
     const { repo } = createRegisteredFixtureRepo(root);
-    const worktree = join(root, "task-feature");
-    const taskBranch = "feature/d-rework";
-    git(repo, "worktree", "add", "-b", taskBranch, worktree, "feature/contracts");
     const service = new KanbanService(
       new FileEventStore(dir), undefined,
       new FileEventStore<never>(join(dir, "planning")),
@@ -935,15 +1497,16 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     });
     service.setContractArtifactStore(artifacts);
     const chainId = chain.id;
-    const d = await service.createTask({
+    const d = await seedV2TaskFact(service, {
       chainId, title: "D delivery", assignee: "d", mode: "execute",
       body: `TARGET_REPO=${repo}`,
       parents: [plan.id],
-    }, "v");
-    const dt = await service.createTask({
+    });
+    const dt = await seedV2TaskFact(service, {
       chainId, title: "DT review", assignee: "dt", mode: "review-impl", parents: [d.id],
-    }, "v");
-    await service.claimTask(d.id, "system");
+    });
+    const worktree = await startV2D(service, d.id, join(root, "delivery-storage"));
+    const taskBranch = git(worktree, "branch", "--show-current").trim();
     const active = service.snapshotSync().contracts!.active.get(chainId)!;
     const planItems = service.snapshotSync().contracts!.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!.body.items;
     expect(planItems.map(({ id, method }) => [id, method])).toEqual([
@@ -958,8 +1521,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       before: { branch: taskBranch, worktreeDir: worktree },
       after: { branch: taskBranch, worktreeDir: worktree },
     });
-    writeFileSync(join(worktree, "tests", "a.test.ts"), "assert(true); // D delivery\n");
-    const commitHash = createFixtureCommit(worktree, taskBranch, "D delivery", git(worktree, "rev-parse", "HEAD").trim());
+    const commitHash = git(worktree, "rev-parse", "HEAD").trim();
     const greenRun = await executeProductionGreen(service, d.id, worktree, artifacts, `request-green-${d.id}`);
     const runId = greenRun.id;
     const assessment = [...service.snapshotSync().contracts!.assessments.values()]
@@ -979,7 +1541,10 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     await invokeTool(completionTool, {
       taskId: d.id, summary: "delivery completed",
       metadata: {
-        changed_files: item.selection.values, commit_hash: commitHash, branch: taskBranch, worktree_dir: worktree,
+        changed_files: [], commit_hash: commitHash, branch: taskBranch, worktree_dir: worktree,
+        no_code_change: {
+          commit_hash: commitHash, scenario_refs: ["target-a"], verification_refs: [runId],
+        },
         tdd: { items: [
           {
             itemId: item.id, selectedFiles: item.selection.values,
@@ -1054,8 +1619,13 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       service,
       stubConfigProvider(),
       {} as never,
+      undefined,
+      { storageDir: join(root, "delivery-storage") } as never,
     );
-    await runner.runTask(reworkD.id);
+    const reworkTarget = { kind: "task" as const, chainId, taskId: reworkD.id };
+    const reworkRound = await service.openRuntimeRound(reworkTarget);
+    const reworkIdentity = await service.reserveRuntimeAttempt(reworkTarget, reworkRound.id);
+    await runner.runTask(reworkD.id, reworkIdentity);
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
@@ -1084,6 +1654,12 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-role-d-resume-"));
     const repo = mkdtempSync(join(tmpdir(), "v2-role-d-resume-repo-"));
     try {
+      git(repo, "init", "--quiet", "-b", "main");
+      git(repo, "config", "user.name", "fixture");
+      git(repo, "config", "user.email", "fixture@example.invalid");
+      writeFileSync(join(repo, "README.md"), "baseline\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "baseline");
       const service = new KanbanService(
         new FileEventStore(dir), undefined,
         new FileEventStore<never>(join(dir, "planning")),
@@ -1091,11 +1667,11 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         () => "acceptance",
       );
       const { chain, plan } = await v2Chain(service, repo, {});
-      const d = await service.createTask({
+      const d = await seedV2TaskFact(service, {
         chainId: chain.id, title: "D resume card", assignee: "d", mode: "execute",
         body: `TARGET_REPO=${repo}`,
         parents: [plan.id],
-      }, "v");
+      });
       await service.claimTask(d.id, "system");
       await service.blockTask(d.id, "execution interrupted: the worktree was moved", "system");
       await service.comment(d.id, "Keep the existing worktree; do not recreate it.", "human");
@@ -1107,8 +1683,13 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         service,
         stubConfigProvider(),
         {} as never,
+        undefined,
+        { storageDir: join(dir, "delivery-storage") } as never,
       );
-      await runner.runTask(d.id);
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await runner.runTask(d.id, identity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;

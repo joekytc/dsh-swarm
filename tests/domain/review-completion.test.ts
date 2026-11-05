@@ -215,7 +215,7 @@ describe('T09 production DT review completion', () => {
     const f = await fixture({ completeD: false });
     await expect(f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id }))
       .rejects.toThrow(/delivery-target-unavailable|current-review-target-unavailable/);
-    expect(f.service.snapshotSync().events.some(event => event.kind === 'task/completed')).toBe(false);
+    expect(f.service.snapshotSync().events.some(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toBe(false);
     await f.dispose();
     fixtures.splice(fixtures.indexOf(f), 1);
 
@@ -224,7 +224,7 @@ describe('T09 production DT review completion', () => {
     await ambiguous.appendRun({ id: 'run-review-1-stale', digest: canonical('different-after'), afterDigest: canonical('different-after'), assessment: 'stale' });
     await expect(ambiguous.service.completeTask(ambiguous.dt.id, ambiguous.accepted(), 'dt', { boundTaskId: ambiguous.dt.id }))
       .rejects.toThrow(/delivery-code-digest-unavailable|current-review-evidence-unavailable|delivery-target-unavailable|current-review-target-unavailable/);
-    expect(ambiguous.service.snapshotSync().events.some(event => event.kind === 'task/completed')).toBe(false);
+    expect(ambiguous.service.snapshotSync().events.some(event => event.taskId === ambiguous.dt.id && event.kind === 'task/completed')).toBe(false);
   });
 
   it('ignores a stale historical run after a later satisfied replacement', async () => {

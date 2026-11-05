@@ -224,7 +224,7 @@ describe('per-item contract delivery coverage', () => {
         {
           itemId: 'item-a', method: 'automated', obligationIds: ['obligation-a'], targetIds: ['target-a'],
           evidence: {
-            redRunRef: 'required', greenRunRef: 'system-appended-after-gate',
+            redRunRef: 'optional', greenRunRef: 'system-appended-after-gate',
             analysisEvidenceRefs: 'required', approvedGapId: null, runRefsAllowed: true,
           },
         },

@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { FileEventStore } from "../../src/domain/event-store.js";
 import { KanbanService } from "../../src/domain/kanban-service.js";
 import { canonicalDigest, type PlanBody, type PolicyBody } from "../../src/domain/execution-contract.js";
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
 import { MemoryExecutionArtifacts } from "../helpers/contract-execution-fixture.js";
 
 const RISK_KEYS = [
@@ -99,7 +99,7 @@ async function v2Chain(service: KanbanService, dir: string) {
     items: [item("item-a", "target-a"), item("item-b", "target-a")],
     constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
   };
-  const plan = await service.createTask({ chainId: chain.id, title: "P", assignee: "p", mode: "openspec" }, "v");
+  const plan = await createDownstreamFixtureTask(service, { chainId: chain.id, title: "P", assignee: "p", mode: "openspec" }, "v");
   await service.claimTask(plan.id, "system");
   const planRef = { id: "plan-" + plan.id, revision: 1, digest: canonicalDigest(planBody) };
   await service.completeTask(plan.id, {
@@ -199,7 +199,7 @@ describe("D completion delegation shape follows the chain contract version", () 
         title: "v1 legacy delegation", ownerSessionId: "owner", workspaceDir: dir,
       }, "human");
       expect(chain.executionContractVersion).toBeNull();
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
       }, "v");
       await service.claimTask(d.id, "system");
@@ -235,7 +235,7 @@ describe("v2 D completion consumes the shared delegation contract", () => {
     try {
       const { chain, planBody } = await v2Chain(service, dir);
       const planTask = [...service.snapshotSync().tasks.values()].find(t => t.assignee === "p")!;
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute", parents: [planTask.id],
       }, "v");
       await service.claimTask(d.id, "system");
@@ -283,7 +283,7 @@ describe("v2 D completion consumes the shared delegation contract", () => {
     try {
       const { chain } = await v2Chain(service, dir);
       const planTask = [...service.snapshotSync().tasks.values()].find(t => t.assignee === "p")!;
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute", parents: [planTask.id],
       }, "v");
       await service.claimTask(d.id, "system");

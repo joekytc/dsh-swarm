@@ -82,6 +82,25 @@ export async function handleReviewCompletion(
   if (!lastReview) await deps.kanban.recordReview(reviewTask.id, root.id, evidence, 'system');
   const maxR = deps.configProvider.getEffective().dispatcher?.maxReworksPerRole?.[role] ?? 3;
   if ((currentTarget.reviewAttempt ?? 0) >= maxR) {
+    if (state.runtime.adoptedChains.has(chainId)) {
+      // A V2 chain never ends the review lineage with a terminal gave-up. The finite
+      // rework budget is exhausted, so the live attempt is interrupted and a trusted
+      // continuation grants the next finite window. The lineage history stays intact.
+      await deps.kanban.interruptReworkLimit({
+        chainId,
+        taskId: reviewTask.id,
+        role,
+        reviewRootId: root.id,
+        detail: 'rework-limit: review ' + role.toUpperCase() + ' lineage ' + root.id
+          + ' used ' + maxR + ' reworks; a trusted continuation grants the next finite window',
+      });
+      await deps.kanban.comment(reviewTask.id, [
+        '[review-final-pending] V2 rework budget exhausted; the live attempt interruption has been requested.',
+        'If the runtime interruption failed, keep this card stopped and use a trusted continuation or human disposition.',
+        `Lineage=${root.id} Role=${role} Budget=${maxR}`,
+      ].join('\n'), 'system');
+      return 'gave-up';
+    }
     await deps.kanban.reviewGaveUp(reviewTask.id, root.id, 'exceeded max reworks (' + maxR + ')', 'system');
     // [review-final] 证据链：评审时间线 + 最终原因（system 确定性写入）
     const timeline = state.events
@@ -96,9 +115,9 @@ export async function handleReviewCompletion(
     ].join('\n'), 'system');
     return 'gave-up';
   }
-  // 未超限：createReworkTask（原任务保持 done）+ 新建复审卡（parents=rework，reviewAttempt=rework.reviewAttempt）。
-  // 2026-09-03 P/PT 定位决议铁律：复审卡 body 确定性注入上一轮 issues 对账输入——复审卡原为空 body，
-  // 对账纯靠模型自觉（ch_1_mtjuukv2 三轮空转的结构根因之一）；输入直接取作用域内 evidence，不查事件。
+  // The service owns the lineage budget atomically with card creation. A rejection
+  // is the same terminal-quality boundary as reviewAttempt exhaustion: preserve the
+  // failed review and route the live attempt through a trusted continuation.
   const reconcileBody = [
     role === 'pt' ? '## PT 复审任务体要求（计划评审，只读）' : '## DT 复审任务体要求（实现校验+评审，只读护栏）',
     role === 'pt'
@@ -108,17 +127,38 @@ export async function handleReviewCompletion(
     formatIssues(evidence.issues) || '  -（无）',
     '对账规则：每条旧 issue 给出三态结论——已修复（resolved=true）/未修复（resolved=false，problem/detail 原样沿用）/部分修复（resolved=false，problem/detail 注明剩余部分）；保留原 suggestion/fix、refs、legacy；未修复旧 issue 必须原样保留，禁止跳过对账只提新问题。',
   ].join('\n');
-  const cycle = await deps.kanban.createReworkCycle({
-    sourceTaskId: currentTarget.id,
-    reviewTaskId: reviewTask.id,
-    reason: 'review failed',
-    issues: evidence.issues,
-    followup: {
-      title: role === 'pt' ? '计划复审' : '实现复审',
-      assignee: role,
-      mode: role === 'pt' ? 'review-plan' : 'review-impl',
-      body: reconcileBody,
-    },
-  }, 'system');
-  return cycle ? 'rework' : 'advanced';
+  try {
+    const cycle = await deps.kanban.createReworkCycle({
+      sourceTaskId: currentTarget.id,
+      reviewTaskId: reviewTask.id,
+      reason: 'review failed',
+      issues: evidence.issues,
+      followup: {
+        title: role === 'pt' ? '计划复审' : '实现复审',
+        assignee: role,
+        mode: role === 'pt' ? 'review-plan' : 'review-impl',
+        body: reconcileBody,
+      },
+    }, 'system');
+    return cycle ? 'rework' : 'advanced';
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.startsWith('rework-limit:')) throw error;
+    if (state.runtime.adoptedChains.has(chainId)) {
+      await deps.kanban.interruptReworkLimit({
+        chainId,
+        taskId: reviewTask.id,
+        role,
+        reviewRootId: root.id,
+        detail: error.message + '; a trusted continuation grants the next finite window',
+      });
+      await deps.kanban.comment(reviewTask.id, [
+        '[review-final-pending] V2 rework budget exhausted; the live attempt interruption has been requested.',
+        'If the runtime interruption failed, keep this card stopped and use a trusted continuation or human disposition.',
+        `Lineage=${root.id} Role=${role} Budget=${maxR}`,
+      ].join('\n'), 'system');
+      return 'gave-up';
+    }
+    await deps.kanban.reviewGaveUp(reviewTask.id, root.id, error.message, 'system');
+    return 'gave-up';
+  }
 }

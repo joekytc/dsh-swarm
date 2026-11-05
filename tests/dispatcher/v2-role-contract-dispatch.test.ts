@@ -8,7 +8,7 @@ import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 
 const RISK_KEYS = [
@@ -47,8 +47,85 @@ function mockSession(events: unknown[]) {
   };
 }
 
+/** Session cwd per created agent session, keyed by the agents façade object. */
+const createdSessions = new WeakMap<object, Map<string, string>>();
+
+/** Minimal session persistence: the runner verifies the created session id and cwd. */
+function fakeSessionPersistence(agents: unknown) {
+  return {
+    async stat(id: string) {
+      const cwd = createdSessions.get(agents as object)?.get(id);
+      return cwd === undefined ? undefined : { header: { id, cwd } };
+    },
+    async flush() {},
+  };
+}
+
 function fakeCtx(agents: unknown) {
-  return { get: (name: string) => (name === 'agents' ? agents : undefined) };
+  return {
+    get: (name: string) => (name === 'agents'
+      ? agents
+      : name === 'sessionPersistence' ? fakeSessionPersistence(agents) : undefined),
+  };
+}
+
+/** Reserve a real runtime attempt for a task through the KanbanService. */
+async function reserveAttempt(service: KanbanService, chainId: string, taskId: string) {
+  const target = { kind: 'task' as const, chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  return service.reserveRuntimeAttempt(target, round.id);
+}
+
+/**
+ * Agent façade for v2 dispatch: every attempt gets a fresh agent object, the
+ * real setup closure runs against it (so the runtime identity binds to the very
+ * object the runner reuses) and the created session cwd is recorded for the
+ * session-persistence fake.
+ */
+function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>) {
+  const sessions = new Map<string, string>();
+  const makeAgent = async (options: unknown) => {
+    const opts = options as {
+      sessionId?: string;
+      meta?: { cwd?: string };
+      setup?: (ctx: unknown, agent: unknown) => Promise<void>;
+    };
+    if (opts.sessionId) sessions.set(opts.sessionId, opts.meta?.cwd ?? '');
+    const pending: Promise<void>[] = [];
+    const followup = followupFactory
+      ? followupFactory()
+      : vi.fn((msg: unknown) => {
+        const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
+        captured.push(text);
+        pending.push(Promise.resolve());
+      });
+    const agent = {
+      followup,
+      whenIdle: vi.fn(async () => { await Promise.all(pending); }),
+      session: mockSession([]),
+    };
+    const agentCtx = {
+      get(name: string) {
+        return name === 'agentPresets' ? { mount: async () => {} } : undefined;
+      },
+      tools: {
+        register() { return () => {}; },
+        get() { return undefined; },
+        guard() { return () => {}; },
+        restrict: () => () => {},
+      },
+      on: () => () => {},
+    };
+    await opts.setup?.(agentCtx, agent);
+    return { agent };
+  };
+  const agents = {
+    create: vi.fn(makeAgent),
+    resume: vi.fn(makeAgent),
+    get: vi.fn(() => undefined),
+  };
+  createdSessions.set(agents as object, sessions);
+  return { agents };
 }
 
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
@@ -95,7 +172,7 @@ async function v2Chain(service: KanbanService, dir: string, ptNeeded = false) {
   const planBody: PlanBody = {
     policyRef, items: [item], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
   };
-  const plan = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+  const plan = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
   await service.claimTask(plan.id, 'system');
   const planRef = { id: 'plan-' + plan.id, revision: 1, digest: canonicalDigest(planBody) };
   const ptRisk = ptNeeded ? {
@@ -145,18 +222,18 @@ describe('v2 role contract reaches the real model prompt', () => {
       new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
     try {
       const { chain, plan } = await v2Chain(service, dir, true);
-      const w2 = await service.createTask({
+      const w2 = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'W2 awaiting adoption', assignee: 'w', mode: 'kb', parents: [plan.id],
       }, 'v');
+      const captured: string[] = [];
       const followup = vi.fn();
-      const agents = { create: async () => ({ agent: {
-        followup, whenIdle: vi.fn(async () => {}), session: mockSession([]),
-      } }) };
+      const { agents } = v2Agents(captured, () => followup);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(w2.id);
+      const identity = await reserveAttempt(service, chain.id, w2.id);
+      await runner.runTask(w2.id, identity);
 
       expect(followup).not.toHaveBeenCalled();
-      expect(service.snapshotSync().tasks.get(w2.id)?.status).toBe('failed');
+      expect(service.snapshotSync().tasks.get(w2.id)?.status).toBe('blocked');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -166,12 +243,13 @@ describe('v2 role contract reaches the real model prompt', () => {
       new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
     try {
       const { chain, plan } = await v2Chain(service, dir);
-      const dt = await service.createTask({ chainId: chain.id, title: 'DT preflight', assignee: 'dt', mode: 'review-impl', parents: [plan.id] }, 'v');
+      const dt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'DT preflight', assignee: 'dt', mode: 'review-impl', parents: [plan.id] }, 'v');
       const create = vi.fn();
       const resume = vi.fn();
       const runner = new AgentRunner(fakeCtx({ create, resume }) as never, service, stubConfigProvider(), {} as never,
         undefined, { probeOcrFn: async () => ({ installed: false, version: '', binPath: null }) });
-      await runner.runTask(dt.id);
+      const identity = await reserveAttempt(service, chain.id, dt.id);
+      await runner.runTask(dt.id, identity);
       expect(create).toHaveBeenCalledTimes(0);
       expect(resume).toHaveBeenCalledTimes(0);
       const state = new KanbanService(new FileEventStore(dir)).snapshotSync();
@@ -191,32 +269,21 @@ describe('v2 role contract reaches the real model prompt', () => {
     );
     try {
       const { chain, planBody } = await v2Chain(service, dir);
-      const w2 = await service.createTask({
+      const w2 = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb', parents: [chain.id],
       }, 'v');
       // Re-parent to the real P task so the contract view can resolve the plan.
       const planTask = [...service.snapshotSync().tasks.values()].find(t => t.assignee === 'p')!;
-      const w2Task = await service.createTask({
+      const w2Task = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb', parents: [planTask.id],
       }, 'v');
       void w2;
 
       const captured: string[] = [];
-      const agents = {
-        create: async () => {
-          const events: unknown[] = [];
-          const pending: Promise<void>[] = [];
-          const followup = vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-            pending.push(Promise.resolve());
-          });
-          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession(events) } };
-        },
-      };
+      const { agents } = v2Agents(captured);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(w2Task.id);
+      const identity = await reserveAttempt(service, chain.id, w2Task.id);
+      await runner.runTask(w2Task.id, identity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
@@ -251,24 +318,14 @@ describe('v2 role contract reaches the real model prompt', () => {
     );
     try {
       const { chain, plan, policyRef, planRef, planBody } = await v2Chain(service, dir, true);
-      const pt = await service.createTask({
+      const pt = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'PT first-card review', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
       }, 'v');
       const captured: string[] = [];
-      const agents = {
-        create: async () => {
-          const pending: Promise<void>[] = [];
-          const followup = vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-            pending.push(Promise.resolve());
-          });
-          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
-        },
-      };
+      const { agents } = v2Agents(captured);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(pt.id);
+      const identity = await reserveAttempt(service, chain.id, pt.id);
+      await runner.runTask(pt.id, identity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
@@ -305,24 +362,14 @@ describe('v2 role contract reaches the real model prompt', () => {
       // A fresh P card for the same chain: the first P card already delivered a
       // plan, so this P card has to be a new card rather than the completed one.
       const plan = [...service.snapshotSync().tasks.values()].find(task => task.assignee === 'p')!;
-      const pCard = await service.createTask({
+      const pCard = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P first card', assignee: 'p', mode: 'openspec', parents: [plan.id],
       }, 'v');
       const captured: string[] = [];
-      const agents = {
-        create: async () => {
-          const pending: Promise<void>[] = [];
-          const followup = vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-            pending.push(Promise.resolve());
-          });
-          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
-        },
-      };
+      const { agents } = v2Agents(captured);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(pCard.id);
+      const identity = await reserveAttempt(service, chain.id, pCard.id);
+      await runner.runTask(pCard.id, identity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
@@ -355,28 +402,14 @@ describe('v2 role contract reaches the real model prompt', () => {
     );
     try {
       const { chain, plan, artifacts } = await v2Chain(service, dir);
-      const w2 = await service.createTask({
+      const w2 = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'W2 resume', assignee: 'w', mode: 'kb', parents: [plan.id],
       }, 'v');
       const captured: string[] = [];
-      const pending: Promise<void>[] = [];
-      const followup = vi.fn((msg: unknown) => {
-        const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-        captured.push(text);
-        pending.push(Promise.resolve());
-      });
-      const agent = {
-        followup,
-        whenIdle: vi.fn(async () => { await Promise.all(pending); }),
-        session: mockSession([]),
-      };
-      const agents = {
-        create: vi.fn(async () => ({ agent })),
-        get: vi.fn(() => undefined),
-        resume: vi.fn(async () => ({ agent })),
-      };
+      const { agents } = v2Agents(captured);
       const firstRunner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await firstRunner.runTask(w2.id);
+      const firstIdentity = await reserveAttempt(service, chain.id, w2.id);
+      await firstRunner.runTask(w2.id, firstIdentity);
       const blockedState = await service.snapshot();
       expect(blockedState.tasks.get(w2.id)?.status).toBe('blocked');
 
@@ -389,7 +422,8 @@ describe('v2 role contract reaches the real model prompt', () => {
       );
       resumedService.setContractArtifactStore(artifacts);
       const resumedRunner = new AgentRunner(fakeCtx(agents) as never, resumedService, stubConfigProvider(), {} as never);
-      await resumedRunner.runTask(w2.id);
+      const resumedIdentity = await reserveAttempt(resumedService, chain.id, w2.id);
+      await resumedRunner.runTask(w2.id, resumedIdentity);
 
       expect(captured).toHaveLength(2);
       expect(agents.resume).toHaveBeenCalledOnce();
@@ -421,7 +455,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       // The v2 P delivery gate refuses to complete a P card without a persisted
       // proposal, so the broken state is produced through the event log: a
       // claimed and completed P card that never emitted contract/plan-proposed.
-      const orphanP = await service.createTask({
+      const orphanP = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P without proposal', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(orphanP.id, 'system');
@@ -444,30 +478,25 @@ describe('v2 role contract reaches the real model prompt', () => {
         (review, state) => resolveReviewDeliveryContext(state, review, 'pt'),
         () => 'acceptance',
       );
-      const pt = await service.createTask({
+      const pt = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'PT without proposal', assignee: 'pt', mode: 'review-plan', parents: [orphanP.id],
       }, 'v');
 
       const captured: string[] = [];
-      const create = vi.fn(async () => ({
-        agent: {
-          followup: vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-          }),
-          whenIdle: vi.fn(async () => {}),
-          session: mockSession([]),
-        },
-      }));
-      const runner = new AgentRunner(fakeCtx({ create }) as never, brokenService, stubConfigProvider(), {} as never);
-      await runner.runTask(pt.id);
+      const { agents } = v2Agents(captured);
+      const runner = new AgentRunner(fakeCtx(agents) as never, brokenService, stubConfigProvider(), {} as never);
+      // The reconstructed service must re-read the event log before it can reserve
+      // a runtime attempt for the card the live service created afterwards.
+      await brokenService.snapshot();
+      const identity = await reserveAttempt(brokenService, chain.id, pt.id);
+      await runner.runTask(pt.id, identity);
 
       expect(captured).toEqual([]);
       const state = await brokenService.snapshot();
-      expect(state.tasks.get(pt.id)?.status).toBe('failed');
-      const failure = state.events.find(event => event.taskId === pt.id && event.kind === 'task/failed');
-      expect(String(failure?.payload['reason'] ?? '')).toContain('active-plan-adoption-required');
-      expect(String(failure?.payload['reason'] ?? '')).toContain('refusing legacy prompt fallback');
+      expect(state.tasks.get(pt.id)?.status).toBe('blocked');
+      const blocker = state.events.find(event => event.taskId === pt.id && event.kind === 'task/blocked');
+      expect(String(blocker?.payload['reason'] ?? '')).toContain('active-plan-adoption-required');
+      expect(String(blocker?.payload['reason'] ?? '')).toContain('refusing legacy prompt fallback');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -485,32 +514,24 @@ describe('v2 role contract reaches the real model prompt', () => {
       // needed=false makes P adopt its own plan, so the chain has an active plan.
       const { chain, plan } = await v2Chain(service, dir, false);
       // Another P card in the same chain, without a proposal of its own.
-      const otherP = await service.createTask({
+      const otherP = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec',
       }, 'v');
-      const pt = await service.createTask({
+      const pt = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'PT on the wrong parent', assignee: 'pt', mode: 'review-plan', parents: [otherP.id],
       }, 'v');
 
       const captured: string[] = [];
-      const create = vi.fn(async () => ({
-        agent: {
-          followup: vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-          }),
-          whenIdle: vi.fn(async () => {}),
-          session: mockSession([]),
-        },
-      }));
-      const runner = new AgentRunner(fakeCtx({ create }) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(pt.id);
+      const { agents } = v2Agents(captured);
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
+      const identity = await reserveAttempt(service, chain.id, pt.id);
+      await runner.runTask(pt.id, identity);
 
       expect(captured).toEqual([]);
       const state = await service.snapshot();
-      expect(state.tasks.get(pt.id)?.status).toBe('failed');
-      const failure = state.events.find(event => event.taskId === pt.id && event.kind === 'task/failed');
-      const reason = String(failure?.payload['reason'] ?? '');
+      expect(state.tasks.get(pt.id)?.status).toBe('blocked');
+      const blocker = state.events.find(event => event.taskId === pt.id && event.kind === 'task/blocked');
+      const reason = String(blocker?.payload['reason'] ?? '');
       expect(reason).toContain('plan-producer-mismatch');
       expect(reason).toContain('refusing legacy prompt fallback');
       expect(reason).not.toContain(plan.id);
@@ -529,7 +550,7 @@ describe('v2 role contract reaches the real model prompt', () => {
     );
     try {
       const { chain, plan, policyRef, planRef } = await v2Chain(service, dir, true);
-      const pt = await service.createTask({
+      const pt = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'PT plan review', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
       }, 'v');
       await service.claimTask(pt.id, 'system');
@@ -572,20 +593,10 @@ describe('v2 role contract reaches the real model prompt', () => {
       const state = await service.snapshot();
       const pRework = [...state.tasks.values()].find(task => task.reworkReviewTaskId === pt.id)!;
       const captured: string[] = [];
-      const agents = {
-        create: async () => {
-          const pending: Promise<void>[] = [];
-          const followup = vi.fn((msg: unknown) => {
-            const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-            captured.push(text);
-            pending.push(Promise.resolve());
-          });
-          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
-        },
-      };
+      const { agents } = v2Agents(captured);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
-      await runner.runTask(pRework.id);
+      const identity = await reserveAttempt(service, chain.id, pRework.id);
+      await runner.runTask(pRework.id, identity);
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;

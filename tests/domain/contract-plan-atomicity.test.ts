@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest, type PlanBody, type PolicyBody, type Ref } from '../../src/domain/execution-contract.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import type { KanbanEvent } from '../../src/domain/types.js';
 
@@ -105,7 +105,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -156,7 +156,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await recovered.completeTask(p.id, delivery, 'p', { boundTaskId: p.id });
       await expect(recovered.completeTask(p.id, delivery, 'p', { boundTaskId: p.id })).resolves.toMatchObject({ status: 'done' });
       await expect(recovered.completeTask(p.id, { ...delivery, summary: 'changed delivery' }, 'p', { boundTaskId: p.id })).rejects.toThrow();
-      const another = await recovered.createTask({ chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
+      const another = await createDownstreamFixtureTask(recovered, { chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
       await recovered.claimTask(another.id, 'system');
       await expect(recovered.completeTask(another.id, delivery, 'p', { boundTaskId: another.id })).rejects.toThrow();
 
@@ -214,7 +214,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -260,9 +260,20 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       const firstBatch = store.batches.find(batch => batch.some(event => event.kind === 'contract/plan-proposed'));
       expect(firstBatch?.map(event => event.kind)).toEqual(expect.arrayContaining(['contract/plan-proposed', 'task/completed']));
       expect(firstBatch?.some(event => event.kind === 'contract/plan-adopted')).toBe(false);
-      const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       await service.recordReview(pt.id, p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'Fix plan', detail: 'Missing detail', resolved: false }] }, 'system');
-      const rework = await service.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pt.id, reason: 'Fix plan' }, 'system');
+      const cycle = await service.createReworkCycle({
+        sourceTaskId: p.id,
+        reviewTaskId: pt.id,
+        reason: 'Fix plan',
+        issues: [{ severity: 'high', title: 'Fix plan', detail: 'Missing detail', resolved: false }],
+        followup: {
+          title: 'PT re-review', assignee: 'pt', mode: 'review-plan',
+          body: 'Review the revised plan against the persisted failed-review issue.',
+        },
+      }, 'system');
+      expect(cycle).not.toBeNull();
+      const rework = cycle!.rework;
       await service.claimTask(rework.id, 'system');
       await expect(service.completeTask(rework.id, delivery, 'p', { boundTaskId: rework.id })).rejects.toThrow(/re-review/);
       expect(service.snapshotSync().contracts?.active.get(chain.id)?.planRef).toBeNull();
@@ -309,7 +320,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -391,7 +402,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -475,7 +486,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -560,7 +571,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -600,9 +611,9 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       };
       const first = { ...delivery, metadata: { ...delivery.metadata, pt_decision: { needed: true, reason: 'Needs PT' }, pt_risk: { ...delivery.metadata.pt_risk, items: delivery.metadata.pt_risk.items.map((item, index) => index === 0 ? { ...item, status: 'hit' } : item) } } };
       await service.completeTask(p.id, first, 'p', { boundTaskId: p.id });
-      const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
+      const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       await service.recordReview(pt.id, p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'Fix', detail: 'Missing', resolved: false }] }, 'system');
-      const another = await service.createTask({ chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
+      const another = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
       await service.claimTask(another.id, 'system');
       await expect(service.completeTask(another.id, delivery, 'p', { boundTaskId: another.id })).rejects.toThrow();
       expect(service.snapshotSync().contracts?.active.get(chain.id)?.planRef).toBeNull();
@@ -649,7 +660,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -691,7 +702,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await service.completeTask(p.id, first, 'p', { boundTaskId: p.id });
       const recovered = new KanbanService(store, undefined, new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
       recovered.setContractArtifactStore(artifacts);
-      const another = await recovered.createTask({ chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
+      const another = await createDownstreamFixtureTask(recovered, { chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
       await recovered.claimTask(another.id, 'system');
       await expect(recovered.completeTask(another.id, delivery, 'p', { boundTaskId: another.id })).rejects.toThrow(/existing PT re-review/);
       const state = recovered.snapshotSync();
@@ -742,7 +753,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
         testing: 't', out_of_scope: 'o',
       }, 'human');
       await service.approveSpecCard(card.id, 'human');
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -785,7 +796,7 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       const recovered = new KanbanService(store, undefined, new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
       recovered.setContractArtifactStore(artifacts);
       expect([...recovered.snapshotSync().tasks.values()].some(task => task.assignee === 'pt')).toBe(false);
-      const another = await recovered.createTask({ chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
+      const another = await createDownstreamFixtureTask(recovered, { chainId: chain.id, title: 'other P', assignee: 'p', mode: 'openspec' }, 'v');
       await recovered.claimTask(another.id, 'system');
       await expect(recovered.completeTask(another.id, delivery, 'p', { boundTaskId: another.id })).rejects.toThrow(/existing PT re-review/);
       const state = recovered.snapshotSync();

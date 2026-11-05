@@ -6,9 +6,23 @@ import { transitionChain, transitionSpecCard, transitionTask } from './state-mac
 import type { TddPlanV1 } from './tdd-plan.js';
 import { tddPlanSha256 } from './tdd-plan-fingerprint.js';
 import { executionContractModeOf, isV2AcceptanceBinding } from './execution-contract-version.js';
+import { applyRuntimeEvent } from './runtime-projection.js';
+import {
+  emptyRuntimeIndex, isRuntimeEventKind, runtimeAttemptKey, runtimeBlockedDispositionActionDigest,
+  runtimeBlockedDispositionQuiescenceDigest, runtimeTargetKey, validateRuntimeIdentity,
+  type RuntimeBlockedDispositionReceipt, type RuntimeBlockedDispositionQuiescence,
+} from './runtime-execution.js';
+import { applyAcceptanceEvent } from './acceptance-projection.js';
+import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 
 function empty(): BoardState {
-  return { chains: new Map(), tasks: new Map(), specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), events: [] };
+  return {
+    chains: new Map(), tasks: new Map(), specCards: new Map(), handoffs: new Map(),
+    auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [],
+    acceptances: {
+      candidates: new Map(), drafts: new Map(), acceptances: new Map(), batches: new Map(),
+    },
+  };
 }
 
 function isTddPlanEnvelope(value: unknown): value is TddPlanV1 {
@@ -138,6 +152,16 @@ function assertContractTaskBindings(state: BoardState, ev: KanbanEvent, event: C
       requireContractEnvelopeTask(ev, taskId, 'run-recorded');
       break;
     }
+    case 'contract/run-reconciled': {
+      const taskId = requireContractTask(state, ev.chainId, event.run.taskId, 'run-reconciled subject');
+      requireContractEnvelopeTask(ev, taskId, 'run-reconciled');
+      if (event.reconciliation.runtimeIdentity.target.kind !== 'task'
+        || event.reconciliation.runtimeIdentity.target.taskId !== taskId
+        || event.reconciliation.runtimeIdentity.target.chainId !== ev.chainId) {
+        throw new Error('projection: run-reconciled runtime identity task mismatch');
+      }
+      break;
+    }
     case 'contract/technical-recovery-recorded': {
       const taskId = requireContractTask(state, ev.chainId, event.recovery.taskId, 'technical-recovery');
       requireContractEnvelopeTask(ev, taskId, 'technical-recovery');
@@ -204,6 +228,130 @@ function assertContractTaskBindings(state: BoardState, ev: KanbanEvent, event: C
   }
 }
 
+const RUNTIME_BLOCKED_DISPOSITION_RECEIPT_KEYS = [
+  'requestId', 'taskId', 'expectedBlockEpochId', 'disposition', 'reason', 'target', 'blockEpochId',
+  'previousIdentity', 'ownerSessionId', 'peerId', 'controlRef', 'actionDigest', 'quiescence',
+  'blockedSeq', 'previousRoundId', 'roundId', 'reasonDigest', 'quiescenceDigest',
+] as const;
+
+function requireNonEmptyText(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`projection: blocked disposition ${label} is required`);
+}
+
+function requireTextList(value: unknown, label: string): asserts value is string[] {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())
+    || new Set(value).size !== value.length) {
+    throw new Error(`projection: blocked disposition ${label} is invalid`);
+  }
+}
+
+function validateBlockedDispositionReceipt(
+  state: BoardState,
+  event: KanbanEvent,
+  task: Task,
+  blockEvent: KanbanEvent,
+): RuntimeBlockedDispositionReceipt {
+  const chain = state.chains.get(task.chainId);
+  const policy = state.runtime.adoptedChains.get(task.chainId);
+  const raw = event.payload['runtimeDisposition'];
+  const keys = isRecord(raw) && Object.hasOwn(raw, 'condition')
+    ? [...RUNTIME_BLOCKED_DISPOSITION_RECEIPT_KEYS, 'condition'] : [...RUNTIME_BLOCKED_DISPOSITION_RECEIPT_KEYS];
+  if (!chain || policy?.blockedDispositionVersion !== 1 || event.author !== 'system'
+    || !isRecord(raw) || Object.keys(raw).sort().join(',') !== keys.sort().join(',')) {
+    throw new Error('projection: epoch-bound V2 unblock requires a system disposition receipt');
+  }
+  const receipt = raw as unknown as RuntimeBlockedDispositionReceipt;
+  requireNonEmptyText(receipt.requestId, 'requestId');
+  requireNonEmptyText(receipt.taskId, 'taskId');
+  requireNonEmptyText(receipt.expectedBlockEpochId, 'expectedBlockEpochId');
+  requireNonEmptyText(receipt.blockEpochId, 'blockEpochId');
+  requireNonEmptyText(receipt.ownerSessionId, 'ownerSessionId');
+  requireNonEmptyText(receipt.peerId, 'peerId');
+  requireNonEmptyText(receipt.controlRef, 'controlRef');
+  requireNonEmptyText(receipt.roundId, 'roundId');
+  if (receipt.disposition !== 'continue') {
+    throw new Error('projection: this V2 unblock disposition requires additional verified condition evidence');
+  }
+  if (receipt.taskId !== task.id || event.taskId !== task.id || receipt.target.kind !== 'task'
+    || receipt.target.chainId !== task.chainId || receipt.target.taskId !== task.id
+    || receipt.ownerSessionId !== chain.ownerSessionId || receipt.controlRef !== `blocked-disposition:${receipt.requestId}`) {
+    throw new Error('projection: blocked disposition target or owner binding mismatch');
+  }
+  const blockEpoch = isRecord(blockEvent.payload) && isRecord(blockEvent.payload['blockEpoch'])
+    ? blockEvent.payload['blockEpoch'] : null;
+  if (!blockEpoch || blockEvent.seq !== receipt.blockedSeq || blockEpoch['id'] !== receipt.blockEpochId
+    || receipt.expectedBlockEpochId !== receipt.blockEpochId || event.payload['blockedSeq'] !== blockEvent.seq
+    || event.payload['blockEpochId'] !== receipt.blockEpochId) {
+    throw new Error('projection: blocked disposition does not match the current block epoch');
+  }
+  const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
+  if ((receipt.previousIdentity === null) !== (previousIdentity === null)
+    || (previousIdentity && (!receipt.previousIdentity
+      || canonicalDigest(receipt.previousIdentity) !== canonicalDigest(previousIdentity)))) {
+    throw new Error('projection: blocked disposition previous identity mismatch');
+  }
+  const reason = event.payload['reason'];
+  if (typeof reason !== 'string' || reason.trim().length === 0 || reason !== receipt.reason
+    || receipt.reasonDigest !== canonicalDigest(reason)) {
+    throw new Error('projection: blocked disposition reason digest mismatch');
+  }
+  if (receipt.actionDigest !== runtimeBlockedDispositionActionDigest({
+    requestId: receipt.requestId, target: receipt.target, blockEpochId: receipt.blockEpochId,
+    disposition: receipt.disposition, reason, peerId: receipt.peerId,
+  })) throw new Error('projection: blocked disposition action digest mismatch');
+  if (receipt.quiescenceDigest !== runtimeBlockedDispositionQuiescenceDigest(receipt.quiescence)) {
+    throw new Error('projection: blocked disposition quiescence digest mismatch');
+  }
+  if (receipt.quiescence?.kind === 'host-agent') {
+    const evidence = receipt.quiescence.evidence;
+    if (!previousIdentity || !isRecord(evidence)
+      || Object.keys(evidence).sort().join(',') !== 'agentId,inactiveOneShotDescendantIds,joinedProgressingChildren,liveDescendantAgentIds,sessionId,terminalSessionIds'
+      || evidence.sessionId !== previousIdentity.sessionId || evidence.agentId !== previousIdentity.sessionId
+      || typeof evidence.joinedProgressingChildren !== 'boolean') {
+      throw new Error('projection: blocked disposition Host evidence is not bound to the stopped Agent');
+    }
+    requireTextList(evidence.liveDescendantAgentIds, 'liveDescendantAgentIds');
+    requireTextList(evidence.terminalSessionIds, 'terminalSessionIds');
+    requireTextList(evidence.inactiveOneShotDescendantIds, 'inactiveOneShotDescendantIds');
+    if (evidence.liveDescendantAgentIds.length > 0) throw new Error('projection: blocked disposition still has live descendants');
+  } else if (receipt.quiescence?.kind === 'never-launched') {
+    const proof = receipt.quiescence as unknown as Record<string, unknown>;
+    if (Object.keys(proof).sort().join(',') !== 'attemptCount,kind,launchCount,sessionId'
+      || previousIdentity !== null || proof['sessionId'] !== task.sessionId
+      || proof['attemptCount'] !== 0 || proof['launchCount'] !== 0) {
+      throw new Error('projection: never-launched proof does not match the task history');
+    }
+    const targetKey = runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id });
+    if ([...state.runtime.attempts.values()].some(attempt => runtimeTargetKey(attempt.identity.target) === targetKey)
+      || [...state.runtime.launches.values()].some(launch => runtimeTargetKey(launch.identity.target) === targetKey)
+      || state.events.some(prior => prior.taskId === task.id && prior.kind === 'task/session-created')) {
+      throw new Error('projection: never-launched proof conflicts with persisted runtime history');
+    }
+  } else {
+    throw new Error('projection: blocked disposition quiescence proof is unavailable');
+  }
+  const current = state.runtime.currentByTarget.get(runtimeTargetKey(receipt.target));
+  if (receipt.previousRoundId !== (current?.roundId ?? null)) {
+    throw new Error('projection: blocked disposition previous round is stale');
+  }
+  if (previousIdentity) {
+    const attempt = state.runtime.attempts.get(runtimeAttemptKey(previousIdentity));
+    if (!current || current.roundId !== previousIdentity.roundId || current.attemptId !== previousIdentity.attemptId
+      || !attempt || attempt.status !== 'settled') {
+      throw new Error('projection: blocked disposition owner attempt was not settled');
+    }
+  } else if (current?.attemptId) {
+    throw new Error('projection: blocked disposition has an unbound current runtime attempt');
+  }
+  if (policy.blockedConditionVersion === 1 && !Object.hasOwn(raw, 'condition')) {
+    throw new Error('projection: blocked disposition condition evidence is required');
+  }
+  if (Object.hasOwn(raw, 'condition') && !matchesPersistedOcrCondition(state, task, blockEvent, receipt.condition!)) {
+    throw new Error('projection: blocked disposition condition evidence is invalid or stale');
+  }
+  return receipt;
+}
+
 export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
   const next = { ...state, events: [...state.events, ev] };
   const kind = (ev as { kind: unknown }).kind;
@@ -244,6 +392,10 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     next.contracts = contracts;
     return next;
   }
+  if (isRuntimeEventKind(kind)) {
+    const runtimeState = applyRuntimeEvent(state, ev);
+    return { ...runtimeState, events: next.events };
+  }
   switch (ev.kind) {
     case 'chain/created': {
       const p = ev.payload as unknown as Chain;
@@ -276,6 +428,32 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       const c = state.chains.get(ev.chainId);
       if (!c) throw new Error('projection: unknown chain ' + ev.chainId);
       next.chains = new Map(state.chains).set(ev.chainId, { ...c, status: transitionChain(c.status, ev.kind) });
+      break;
+    }
+    case 'acceptance/requested':
+    case 'acceptance/draft-saved':
+    case 'acceptance/submitted':
+    case 'acceptance/passed':
+    case 'acceptance/failed': {
+      const c = state.chains.get(ev.chainId);
+      if (!c) throw new Error('projection: unknown chain ' + ev.chainId);
+      if (c.executionContractVersion !== 2) {
+        throw new Error('projection: human acceptance requires an execution-contract-v2 chain');
+      }
+      next.chains = new Map(state.chains).set(ev.chainId, { ...c, status: transitionChain(c.status, ev.kind) });
+      next.acceptances = applyAcceptanceEvent(state.acceptances, ev);
+      break;
+    }
+    // The batch close and the human confirmation are facts about the
+    // acceptance; they do not change the chain's lifecycle.
+    case 'acceptance/batch-closed':
+    case 'acceptance/confirmation-granted': {
+      const c = state.chains.get(ev.chainId);
+      if (!c) throw new Error('projection: unknown chain ' + ev.chainId);
+      if (c.executionContractVersion !== 2) {
+        throw new Error('projection: human acceptance requires an execution-contract-v2 chain');
+      }
+      next.acceptances = applyAcceptanceEvent(state.acceptances, ev);
       break;
     }
     // Confirmation reason is an audit record; chain remains awaiting until merge success.
@@ -323,6 +501,25 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       });
       break;
     }
+    case 'chain/owner-session-bound': {
+      const chain = state.chains.get(ev.chainId);
+      if (!chain) throw new Error('projection: unknown chain ' + ev.chainId);
+      const from = ev.payload['from'];
+      const to = ev.payload['to'];
+      const expectedTitle = ev.payload['expectedTitle'];
+      const peerId = ev.payload['peerId'];
+      if (ev.author !== 'human' || chain.executionContractVersion === 2 || state.runtime.adoptedChains.has(ev.chainId)
+        || chain.ownerSessionId !== 'session_main' || from !== 'session_main'
+        || typeof to !== 'string' || !to.trim() || to === 'session_main' || to.trim() !== to || to.length > 256
+        || /[\u0000-\u001f\u007f]/.test(to)
+        || typeof expectedTitle !== 'string' || !expectedTitle.trim() || chain.title !== expectedTitle
+        || typeof peerId !== 'string' || !peerId.trim() || peerId.trim() !== peerId || peerId.length > 256
+        || /[\u0000-\u001f\u007f]/.test(peerId)) {
+        throw new Error('projection: invalid legacy owner-session binding');
+      }
+      next.chains = new Map(state.chains).set(ev.chainId, { ...chain, ownerSessionId: to });
+      break;
+    }
     // 链标题改名（非状态转换，只更新 title；快照重放可见）
     case 'chain/title-updated': {
       const c = state.chains.get(ev.chainId);
@@ -340,6 +537,8 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     }
     case 'task/created': {
       const p = ev.payload as unknown as Task;
+      const taskPayload = { ...p } as Task & { phaseCardCommit?: unknown };
+      delete taskPayload.phaseCardCommit;
       if (!p.id || !p.assignee) throw new Error('projection: malformed task/created');
       if (p.chainId !== ev.chainId) throw new Error('projection: task/created chainId mismatch');
       if (ev.taskId !== p.id) throw new Error('projection: task/created taskId mismatch');
@@ -352,7 +551,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       }
       // 归一化缺省字段，使最小 payload 的事件日志可回放（回放为权威）
       const normalized: Task = {
-        ...p,
+        ...taskPayload,
         status: p.status ?? 'todo',
         parents: p.parents ?? [],
         children: p.children ?? [],
@@ -370,6 +569,43 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       next.tasks = new Map(state.tasks).set(p.id, normalized);
       break;
     }
+    case 'task/session-created': {
+      const payload = ev.payload;
+      if (isRecord(payload) && payload['runtimeIdentity'] === undefined
+        && state.runtime.adoptedChains.get(ev.chainId)?.deliveryAnchorVersion !== 1) break;
+      if (!ev.taskId) throw new Error('projection: session creation receipt without taskId');
+      const task = state.tasks.get(ev.taskId);
+      const chain = task ? state.chains.get(task.chainId) : undefined;
+      if (!task || task.chainId !== ev.chainId || chain?.executionContractVersion !== 2
+        || ev.author !== 'system' || !isRecord(payload)
+        || Object.keys(payload).some(key => key !== 'sessionId' && key !== 'runtimeIdentity')
+        || payload['sessionId'] !== task.sessionId || task.resumeSessionId !== null
+        || state.events.some(prior => prior.taskId === ev.taskId && prior.kind === 'task/session-created')) {
+        throw new Error('projection: invalid or duplicate V2 session creation receipt');
+      }
+      const runtimeIdentityValue = payload['runtimeIdentity'];
+      if (runtimeIdentityValue === undefined) {
+        throw new Error('projection: V2 runtime session creation receipt requires an identity');
+      } else {
+        const identity = validateRuntimeIdentity(runtimeIdentityValue);
+        const target = identity.target;
+        const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+        const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
+        const anchorRequired = state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1
+          && task.assignee === 'd' && task.mode === 'execute';
+        const anchor = anchorRequired ? state.runtime.deliveryAnchors.get(task.id) : undefined;
+        if (target.kind !== 'task' || target.chainId !== task.chainId || target.taskId !== task.id
+          || identity.sessionId !== payload['sessionId'] || task.status !== 'ready'
+          || current?.roundId !== identity.roundId || current.attemptId !== identity.attemptId
+          || attempt?.status !== 'reserved'
+          || (anchorRequired && (!anchor || anchor.identity.target.kind !== 'task'
+            || runtimeTargetKey(anchor.identity.target) !== runtimeTargetKey(target)
+            || anchor.identity.sessionId !== identity.sessionId))) {
+          throw new Error('projection: V2 runtime session creation receipt is not bound to the reserved attempt');
+        }
+      }
+      break;
+    }
     case 'task/claimed':
     case 'task/heartbeat':
     case 'task/completed':
@@ -380,11 +616,59 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       if (!ev.taskId) throw new Error('projection: event without taskId');
       const t = state.tasks.get(ev.taskId);
       if (!t) throw new Error('projection: unknown task ' + ev.taskId);
+      if (ev.kind === 'task/failed' && state.runtime.adoptedChains.has(ev.chainId)) {
+        throw new Error('projection: adopted V2 runtime tasks cannot return to task/failed');
+      }
+      if (ev.kind === 'task/blocked'
+        && state.runtime.adoptedChains.get(t.chainId)?.blockedDispositionVersion === 1) {
+        const epoch = ev.payload['blockEpoch'];
+        if (!isRecord(epoch) || Object.keys(epoch).sort().join(',') !== 'id,identity,reasonDigest'
+          || typeof epoch['id'] !== 'string'
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(epoch['id'])
+          || typeof epoch['reasonDigest'] !== 'string' || !/^[0-9a-f]{64}$/i.test(epoch['reasonDigest'])
+          || typeof ev.payload['reason'] !== 'string'
+          || canonicalDigest(ev.payload['reason']) !== epoch['reasonDigest']) {
+          throw new Error('projection: new V2 task block requires a valid disposition epoch');
+        }
+        if (state.events.some(prior => prior.kind === 'task/blocked' && isRecord(prior.payload)
+          && isRecord(prior.payload['blockEpoch']) && prior.payload['blockEpoch']['id'] === epoch['id'])) {
+          throw new Error('projection: block epoch id is already in use');
+        }
+        const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
+        const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+        const epochIdentity = epoch['identity'] === null ? null : validateRuntimeIdentity(epoch['identity']);
+        if (epochIdentity && runtimeTargetKey(epochIdentity.target) !== runtimeTargetKey(target)) {
+          throw new Error('projection: block epoch identity targets a different task');
+        }
+        if (current?.attemptId) {
+          if (!epochIdentity || current.roundId !== epochIdentity.roundId || current.attemptId !== epochIdentity.attemptId
+            || !state.runtime.attempts.has(runtimeAttemptKey(epochIdentity))) {
+            throw new Error('projection: block epoch must bind the current runtime owner');
+          }
+        } else if (epochIdentity) {
+          throw new Error('projection: block epoch identity has no current runtime owner');
+        }
+      }
       const updated: Task = { ...t, status: transitionTask(t.status, ev.kind) };
+      if (ev.kind === 'task/blocked') {
+        const epoch = isRecord(ev.payload['blockEpoch']) ? ev.payload['blockEpoch'] : null;
+        updated.blockedEpochId = typeof epoch?.['id'] === 'string' ? epoch['id'] : null;
+      }
       if (ev.kind === 'task/heartbeat') updated.heartbeats = [...t.heartbeats, ev.at];
       // infra 失败不计入 attempts（瞬时基础设施错误不烧重试预算）；任务质量失败正常 +1
       if (ev.kind === 'task/failed' && !ev.payload['infra']) updated.attempts = t.attempts + 1;
-      if (ev.kind === 'task/unblocked') updated.attempts = 0; // 人工解除阻塞 → 重试预算重置
+      if (ev.kind === 'task/unblocked') {
+        const currentBlock = [...state.events].reverse().find(prior => prior.taskId === ev.taskId && prior.kind === 'task/blocked');
+        if (currentBlock && isRecord(currentBlock.payload) && isRecord(currentBlock.payload['blockEpoch'])) {
+          validateBlockedDispositionReceipt(state, ev, t, currentBlock);
+          updated.blockedEpochId = null;
+          // New V2 recovery opens a fresh runtime round, but does not reset the task's quality budget.
+          updated.attempts = t.attempts;
+        } else {
+          updated.blockedEpochId = null;
+          updated.attempts = 0; // Historical unblock retains its legacy budget behavior.
+        }
+      }
       if (ev.kind === 'task/archived' && typeof ev.payload['replacedByTaskId'] === 'string') {
         updated.replacedByTaskId = ev.payload['replacedByTaskId'];
       }
@@ -397,6 +681,19 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     }
     case 'task/completion-rejected': {
       if (!ev.taskId || !state.tasks.has(ev.taskId)) throw new Error('projection: completion rejection references unknown task');
+      break;
+    }
+    case 'task/tdd-order-unproven': {
+      // A recorded fact for the DT to verify: the TDD order of the listed
+      // plan items is not proven by a persisted RED run. It never changes the
+      // task's lifecycle.
+      if (!ev.taskId || !state.tasks.has(ev.taskId)) throw new Error('projection: tdd order fact references unknown task');
+      break;
+    }
+    case 'task/tdd-order-assessed': {
+      // Current V2 RED-order assessment; the event is prompt evidence only
+      // and does not change the D task's lifecycle.
+      if (!ev.taskId || !state.tasks.has(ev.taskId)) throw new Error('projection: tdd order assessment references unknown task');
       break;
     }
     // 评审事件（交付质量链）：非状态转换——按 payload.targetTaskId 更新被评审任务 reviewStatus

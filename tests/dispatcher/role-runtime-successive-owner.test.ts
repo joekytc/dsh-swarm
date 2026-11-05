@@ -6,6 +6,9 @@ import {
 } from '../../src/dispatcher/assembly.js';
 import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js';
 
+/** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应。 */
+const GLOBAL_ROLE_GUARD_COUNT = 8;
+
 it('allows successive fresh owners after each completed recovery and generation', async () => {
   const root = new Context();
   const guards = new Set<unknown>();
@@ -57,7 +60,7 @@ it('allows successive fresh owners after each completed recovery and generation'
       guards: guards.size,
       tools: tools.size,
       cleanupAttempts: blockedPresetCleanupAttempts,
-    }).toEqual({ guards: 7, tools: 0, cleanupAttempts: 1 });
+    }).toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 0, cleanupAttempts: 1 });
 
     blocked = false;
     const recoveryFiber = root.plugin(async (ctx) => {
@@ -101,10 +104,10 @@ it('allows successive fresh owners after each completed recovery and generation'
       toolRegistrations,
       cleanupAttempts: blockedPresetCleanupAttempts,
     }).toEqual({
-      guards: 7,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
       tools: 4,
       presetInstallations: 3,
-      guardRegistrations: 21,
+      guardRegistrations: 3 * GLOBAL_ROLE_GUARD_COUNT,
       toolRegistrations: 12,
       cleanupAttempts: 3,
     });

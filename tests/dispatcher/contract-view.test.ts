@@ -6,6 +6,7 @@ import { applyContractEvent, emptyContractIndex } from '../../src/domain/contrac
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import type { ContractIndex, PlanBody, PolicyBody } from '../../src/domain/execution-contract.js';
 import type { BoardState, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { resolveReviewDeliveryContext, resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
@@ -85,6 +86,7 @@ function stateWith(index: ContractIndex, tasks: Task[], pTaskId: string): BoardS
     specCards: new Map(),
     handoffs: new Map(),
     auditWarnings: new Map(),
+    runtime: emptyRuntimeIndex(),
     events: [
       {
         seq: 1,

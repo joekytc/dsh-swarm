@@ -19,7 +19,14 @@ export const DT_ACCEPTANCE_VERDICTS = {
   'method-revision-required': null,
 } as const;
 
+// `historical_failures` records the trusted baseline failures the DT
+// reproduced. It is optional, but when it is present it has to be a real
+// entry list: a claimed historical failure names its case identity, the
+// input it ran against and the baseline record it came from.
 const REVIEW_RESULT_KEYS = ['target', 'verdict', 'acceptance', 'evidenceRefs', 'gaps', 'issues'];
+// `historical_failures` is optional: a review that reports no baseline failure
+// omits it. When it is present it is still an exact key set of its own.
+const REVIEW_RESULT_OPTIONAL_KEYS = ['historical_failures'];
 const PLAN_REVIEW_RESULT_KEYS = ['target', 'verdict', 'evidenceRefs', 'gaps', 'issues'];
 const REVIEW_ISSUE_KEYS = [
   'severity', 'title', 'detail', 'location', 'resolved', 'basis', 'problem', 'fix',
@@ -42,6 +49,19 @@ function hasExactKeys(value: Record<string, unknown>, expected: readonly string[
   const keys = Reflect.ownKeys(value);
   return keys.length === expected.length
     && keys.every(key => typeof key === 'string' && expected.includes(key));
+}
+
+/** The required key set plus the optional ones the review may carry. */
+function hasExactKeysWithOptional(
+  value: Record<string, unknown>,
+  expected: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const keys = Reflect.ownKeys(value);
+  if (!keys.every(key => typeof key === 'string'
+    && (expected.includes(key) || optional.includes(key)))) return false;
+  const present = keys.filter(key => typeof key === 'string' && expected.includes(key));
+  return present.length === expected.length;
 }
 
 function isNonBlankString(value: unknown): value is string {
@@ -204,11 +224,30 @@ export function validateContractReviewResult(
   candidate: unknown,
   expectedTarget: DeliveryReviewTarget,
 ): OperationResult<ReviewResult> {
-  if (!isPlainRecord(candidate) || !hasExactKeys(candidate, REVIEW_RESULT_KEYS)) {
+  if (!isPlainRecord(candidate)
+    || !hasExactKeysWithOptional(candidate, REVIEW_RESULT_KEYS, REVIEW_RESULT_OPTIONAL_KEYS)) {
     return invalidReviewResult(['review_evidence must contain exactly target, verdict, acceptance, evidenceRefs, gaps, and issues']);
   }
-
   const errors = validateDeliveryReviewTarget(candidate['target'], expectedTarget);
+  const historicalFailures = candidate['historical_failures'];
+  if (historicalFailures !== undefined) {
+    if (!Array.isArray(historicalFailures)) {
+      errors.push('review_evidence.historical_failures must be an array');
+    } else {
+      historicalFailures.forEach((entry, index) => {
+        if (!isPlainRecord(entry)
+          || !hasExactKeys(entry, ['case_id', 'input_digest', 'baseline_ref'])) {
+          errors.push(`review_evidence.historical_failures[${index}] must contain exactly case_id, input_digest, and baseline_ref`);
+          return;
+        }
+        if (!isNonBlankString(entry['case_id'])
+          || !isNonBlankString(entry['input_digest'])
+          || !isNonBlankString(entry['baseline_ref'])) {
+          errors.push(`review_evidence.historical_failures[${index}] needs a non-empty case_id, input_digest and baseline_ref`);
+        }
+      });
+    }
+  }
   if (candidate['verdict'] !== 'pass' && candidate['verdict'] !== 'fail' && candidate['verdict'] !== null) {
     errors.push('review_evidence.verdict is invalid');
   }

@@ -1,5 +1,5 @@
 import type { ReviewTarget } from '../domain/execution-contract.js';
-import type { RoleContractView, RoleDeliveryContext } from '../domain/role-contract.js';
+import type { RoleContractRecovery, RoleContractView, RoleDeliveryContext } from '../domain/role-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
 export interface ContractViewFailure {
     ok: false;
@@ -27,6 +27,14 @@ export declare function resolveCurrentReviewTarget(state: BoardState, task: Task
     target: ReviewTarget;
     refs: readonly string[];
 } | ContractViewFailure;
+/**
+ * The recovery facts of one card.
+ *
+ * The recovery section of the role contract reads this one projection, so
+ * the prompt, the board and the conversation cannot disagree about what the
+ * recovery carried.
+ */
+export declare function resolveRecoveryFacts(state: BoardState, task: Task): readonly RoleContractRecovery[];
 /** Resolve a role view from persisted state. All accepted facts are read from ContractIndex. */
 export declare function resolveRoleContractView(state: BoardState, task: Task): ContractViewResult;
 /**

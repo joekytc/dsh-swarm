@@ -15,10 +15,10 @@ import { Dispatcher } from './dispatcher.js';
 export declare function resolveDefaultModel(ctx: Context): AgentModelOptions | undefined;
 /** 注册 bash 大输出落盘策略（宿主 bash 工具，按 exec.name 限定）。 */
 export declare function registerBashResultOffload(ctx: Context): () => void;
-/** wakeImpl 装配（防线②，2026-09-04 mtmgp81q 死法教训）：wakeV 异常必须落盘 dispatcher.log——
- *  原实现仅 console.error，无控制台运行时零痕迹（排障最大障碍）。吞异常是为防 withTimeout
- *  超时后迟到的 rejection 变 unhandledRejection；onSettled（saveOrchs）无论成败都执行。 */
-export declare function makeWakeImpl(wakeV: (chainId: string) => Promise<void>, logFile: string, onSettled: () => void): (chainId: string) => Promise<void>;
+/** Log wake failures and always settle; strict callers also receive wake failures. */
+export declare function makeWakeImpl(wakeV: (chainId: string) => Promise<void>, logFile: string, onSettled: () => void, options?: {
+    strict?: boolean;
+}): (chainId: string) => Promise<void>;
 /** 调度层运行时组件纯对象（design.md D4）：恰好 13 个组件依赖。钩子注册、guard 注册、
  *  provider 注入、dispose、start、IIFE 等副作用装配一律不进 runtime（注册即副作用、
  *  随 dispose 清理，副作用非组件依赖），全部留在 startDispatcherInner 装配批。 */

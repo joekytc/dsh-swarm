@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js';
-import { registerPrefetchChild, unregisterPrefetchChild } from '../../src/roles/toolsets.js';
+import { registerPrdCollectChild, registerPrefetchChild, unregisterPrefetchChild, unregisterPrdCollectChild } from '../../src/roles/toolsets.js';
+
+/** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应
+ *  （预取护栏、prd-collect 护栏、完成态角色会话护栏、子代理树护栏、蜂群主会话护栏、
+ *  独立 W / PT / DT 护栏）。护栏按注册顺序编号，销毁时逆序执行。 */
+const GLOBAL_ROLE_GUARD_COUNT = 8;
 
 function makeContext(
   get: (name: string) => unknown,
@@ -41,8 +46,29 @@ describe('role guard startup barrier', () => {
       }
     });
 
-    expect(observedGuardCount).toBe(7);
-    expect(guards).toHaveLength(7);
+    expect(observedGuardCount).toBe(GLOBAL_ROLE_GUARD_COUNT);
+    expect(guards).toHaveLength(GLOBAL_ROLE_GUARD_COUNT);
+  });
+
+  it('installs the prd-collect execution guard as the second global guard', async () => {
+    const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');
+    const guards: unknown[] = [];
+    const ctx = makeContext((name) => name === 'tools' ? { guard: (guard: unknown) => { guards.push(guard); return () => {}; } } : undefined);
+
+    installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {});
+
+    // 第 2 个注册的全局护栏是 prd-collect 采集护栏：只放行 web_fetch 与 skill。
+    const prdCollectGuard = guards[1] as (execution: unknown) => string | undefined;
+    expect(prdCollectGuard).toBeTypeOf('function');
+    const child = { name: 'write', agent: { session: { header: { id: 'startup-prd-child', parentSession: 'session_main', origin: 'subagent' } } } };
+    registerPrdCollectChild('startup-prd-child');
+    try {
+      expect(prdCollectGuard(child)).toContain('prd-collect-tool-denied');
+      expect(prdCollectGuard({ name: 'web_fetch', agent: child.agent })).toBeUndefined();
+      expect(prdCollectGuard({ name: 'skill', agent: child.agent })).toBeUndefined();
+    } finally {
+      unregisterPrdCollectChild('startup-prd-child');
+    }
   });
 
   it('skips preset installation if a required global guard cannot be installed', async () => {
@@ -108,7 +134,10 @@ describe('role guard startup barrier', () => {
     finishInstallation();
     await disposing;
 
-    expect(order).toEqual(['preset', 'guard-7', 'guard-6', 'guard-5', 'guard-4', 'guard-3', 'guard-2', 'guard-1']);
+    expect(order).toEqual(['preset', ...Array.from(
+      { length: GLOBAL_ROLE_GUARD_COUNT },
+      (_, index) => `guard-${GLOBAL_ROLE_GUARD_COUNT - index}`,
+    )]);
   });
 
   it('retains global guards if any runtime preset disposer fails', async () => {
@@ -132,9 +161,9 @@ describe('role guard startup barrier', () => {
       registerRoleRuntimeCleanup(pluginCtx as never, async () => {});
     });
 
-    expect(guards.size).toBe(7);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     await Promise.allSettled(pluginEffects.map((dispose) => dispose())); // Cordis unload starts sibling effects concurrently.
-    expect(guards.size).toBe(7);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
 
     await Promise.all(rootEffects.map((dispose) => dispose()));
     expect(guards.size).toBe(0);
@@ -187,12 +216,12 @@ describe('role guard startup barrier', () => {
     await Promise.resolve();
     expect(disposePreset).toHaveBeenCalledTimes(1);
     expect(installPreset).not.toHaveBeenCalled();
-    expect(guards.size).toBe(7);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     finishCleanup();
     await Promise.all([firstDisposal, repeatedDisposal, recovery]);
     expect(disposePreset).toHaveBeenCalledTimes(1);
     expect(installPreset).toHaveBeenCalledTimes(1);
-    expect(guards.size).toBe(7);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     await freshEffects[0]!();
     expect(guards.size).toBe(0);
   });
@@ -240,7 +269,7 @@ describe('role guard startup barrier', () => {
     const rejected = expect(installation).rejects.toThrow('installation failed');
     const disposing = effects[0]!();
     await Promise.all([rejected, disposing]);
-    expect(order).toEqual(['preset', ...Array(7).fill('guard')]);
+    expect(order).toEqual(['preset', ...Array(GLOBAL_ROLE_GUARD_COUNT).fill('guard')]);
     expect(() => installRolePresetsAfterGuards(ctx as never, {} as never, {} as never, vi.fn())).toThrow(/inactive Context/);
   });
 
@@ -264,20 +293,23 @@ describe('role guard startup barrier', () => {
     const install = (context = ctx) => installRolePresetsAfterGuards(context as never, { getEffective: () => ({}) } as never, {} as never, () => {});
     install();
     install();
-    expect(guards.size).toBe(7);
-    expect(registrations).toBe(7);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
+    expect(registrations).toBe(GLOBAL_ROLE_GUARD_COUNT);
     await expect(disposers[0]!()).rejects.toThrow('dispose failed');
-    expect(disposed).toEqual([7, 6, 5, 4, 3, 2, 1]);
+    expect(disposed).toEqual(Array.from(
+      { length: GLOBAL_ROLE_GUARD_COUNT },
+      (_, index) => GLOBAL_ROLE_GUARD_COUNT - index,
+    ));
     expect(guards.size).toBe(1);
     expect(() => install()).toThrow(/inactive Context/);
-    expect(registrations).toBe(7);
+    expect(registrations).toBe(GLOBAL_ROLE_GUARD_COUNT);
     const freshDisposers: Array<() => Promise<void>> = [];
     const fresh = makeContext(ctx.get, freshDisposers);
     fresh.root = ctx.root;
     await install(fresh);
     await install(fresh);
-    expect(guards.size).toBe(7);
-    expect(registrations).toBe(14);
+    expect(guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
+    expect(registrations).toBe(GLOBAL_ROLE_GUARD_COUNT * 2);
     expect(() => install()).toThrow(/inactive Context/);
     await freshDisposers[0]!();
     expect(guards.size).toBe(0);

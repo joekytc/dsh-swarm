@@ -1,18 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KanbanService } from "../../src/domain/kanban-service.js";
 import { FileEventStore } from "../../src/domain/event-store.js";
 import { canonicalDigest, type PolicyBody } from "../../src/domain/execution-contract.js";
 import { extractPtPassSuggestions, formatIssues } from "../../src/dispatcher/phase-model.js";
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
 import { MemoryExecutionArtifacts } from "../helpers/contract-execution-fixture.js";
 import { contractFixture } from "../helpers/contract-fixtures.js";
 import { Context } from "@deepseek-ai/cordis";
 import { markRoleComposition } from "../../src/dispatcher/session-identity.js";
 import { createContractProductionExecution } from "../../src/services/contract-production.js";
+import { prepareDeliveryWorktree } from "../../src/services/delivery-worktree.js";
 import { buildContractTools } from "../../src/tools/contract-tools.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -48,7 +49,7 @@ const ADVICE_ISSUES = [{
 async function adviceChain(withAdvice: boolean) {
   const dir = mkdtempSync(join(tmpdir(), "advice-transfer-production-"));
   const repo = join(dir, "repo");
-  const worktreePath = join(dir, "feature");
+  const anchorStorage = join(dir, "anchor-storage");
   mkdirSync(repo);
   git(repo, "init", "-b", "main");
   git(repo, "config", "user.name", "fixture");
@@ -58,8 +59,6 @@ async function adviceChain(withAdvice: boolean) {
   writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { test: "node -e \"process.exit(1)\"" } }));
   git(repo, "add", ".");
   git(repo, "commit", "-m", "baseline");
-  git(repo, "worktree", "add", "-b", "feature/contracts", worktreePath);
-  const worktree = realpathSync(worktreePath);
   const service = new KanbanService(
     new FileEventStore(dir), undefined,
     new FileEventStore<never>(join(dir, "planning")),
@@ -70,7 +69,12 @@ async function adviceChain(withAdvice: boolean) {
   const base = contractFixture();
   const policyBody: PolicyBody = {
     ...base.policy.body,
-    repo: { ...base.policy.body.repo, repoDir: repo, targetBranch: "main" },
+    repo: {
+      ...base.policy.body.repo,
+      repoDir: repo,
+      baselineSha: git(repo, "rev-parse", "HEAD"),
+      targetBranch: "main",
+    },
   };
   const policyRef = { ...base.policy.ref, digest: canonicalDigest(policyBody) };
   const policy = { ...base.policy, ref: policyRef, body: policyBody };
@@ -101,7 +105,7 @@ async function adviceChain(withAdvice: boolean) {
   await service.appendContractEvent({
     type: "contract/policy-approved", chainId: chain.id, policy: approvedPolicy, approval,
   }, null);
-  const p = await service.createTask({
+  const p = await createDownstreamFixtureTask(service, {
     chainId: chain.id, title: "P", assignee: "p", mode: "openspec",
   }, "v");
   await service.appendContractEvent({
@@ -123,7 +127,7 @@ async function adviceChain(withAdvice: boolean) {
       gaps: [],
       issues: ADVICE_ISSUES,
     };
-    const pt = await service.createTask({
+    const pt = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: "PT", assignee: "pt", mode: "review-plan", parents: [p.id],
     }, "v");
     await service.claimTask(pt.id, "system");
@@ -136,11 +140,16 @@ async function adviceChain(withAdvice: boolean) {
     const advice = extractPtPassSuggestions(service.snapshotSync(), chain.id);
     adviceLines = formatIssues(advice).split("\n").map(line => line.trim()).filter(Boolean);
   }
-  return { dir, repo, worktree, service, chain, p, base, adviceLines, artifacts };
+  return { dir, repo, anchorStorage, service, chain, p, base, adviceLines, artifacts };
 }
 
-async function dHandoff(fixture: Awaited<ReturnType<typeof adviceChain>>, taskId: string) {
-  const { service, worktree, artifacts, base } = fixture;
+async function dHandoff(
+  fixture: Awaited<ReturnType<typeof adviceChain>>,
+  taskId: string,
+  delivery: DeliveryAnchorInfo,
+) {
+  const { service, artifacts, base } = fixture;
+  const worktree = delivery.worktreeDir;
   const ctx = redShell();
   const redTool = buildContractTools({
     kanban: service,
@@ -162,7 +171,7 @@ async function dHandoff(fixture: Awaited<ReturnType<typeof adviceChain>>, taskId
     summary: "implemented",
     metadata: {
       changed_files: ["tests/a.test.ts"], commit_hash: git(worktree, "rev-parse", "HEAD"),
-      branch: "feature/contracts", worktree_dir: worktree,
+      branch: delivery.branch, worktree_dir: worktree,
       tdd: { items: [{
         itemId: base.item.id,
         selectedFiles: base.item.selection.values,
@@ -174,59 +183,111 @@ async function dHandoff(fixture: Awaited<ReturnType<typeof adviceChain>>, taskId
   };
 }
 
+type DeliveryAnchorInfo = { worktreeDir: string; branch: string };
+
+/**
+ * Opens a V2 runtime attempt. A D execute task must own a persisted delivery
+ * worktree anchor before the attempt can start, so the anchor is prepared and
+ * bound while the attempt is still reserved.
+ */
+async function startV2D(
+  service: KanbanService,
+  taskId: string,
+  storageDir: string,
+): Promise<DeliveryAnchorInfo | null> {
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId);
+  if (!task) throw new Error(`missing D task ${taskId}`);
+  const target = { kind: "task" as const, chainId: task.chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  let delivery: DeliveryAnchorInfo | null = null;
+  if (task.assignee === "d" && task.mode === "execute") {
+    const active = state.contracts?.active.get(task.chainId);
+    const policy = active
+      ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)
+      : undefined;
+    if (!policy) throw new Error(`missing approved policy for ${taskId}`);
+    const baseSha = task.reworkOfTaskId
+      ? state.handoffs.get(task.reworkOfTaskId)?.metadata?.["commit_hash"]
+      : policy.body.repo.baselineSha;
+    if (typeof baseSha !== "string") throw new Error("missing approved D base");
+    const anchor = await prepareDeliveryWorktree({
+      chainId: task.chainId,
+      taskId,
+      repoDir: policy.body.repo.repoDir,
+      storageDir,
+      baseSha,
+      sourceTaskId: task.reworkOfTaskId,
+    });
+    await service.bindRuntimeDeliveryAnchor(identity, anchor);
+    delivery = { worktreeDir: anchor.worktreeDir, branch: anchor.branch };
+  }
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: "a".repeat(64), taskFactsDigest: "b".repeat(64), contractRefs: [],
+  });
+  return delivery;
+}
+
 describe("PT pass advice reaches the D delivery receiver", () => {
   it("rejects a v2 D delivery whose body omits the PT pass advice section", async () => {
     const fixture = await adviceChain(true);
-    const { dir, repo, service, chain, p, adviceLines } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p, adviceLines } = fixture;
     try {
       expect(adviceLines.length).toBeGreaterThan(0);
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: "TARGET_REPO=" + repo, parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
-      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }))
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(/advice-not-transferred/);
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("rejects a v2 D delivery whose body rewrites the advice", async () => {
     const fixture = await adviceChain(true);
-    const { dir, repo, service, chain, p, adviceLines } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p, adviceLines } = fixture;
     try {
       expect(adviceLines.length).toBeGreaterThan(0);
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: ["TARGET_REPO=" + repo, "## 评审遗留建议", adviceLines[0]!.replace("缺少空输入的处理", "已自行处理")].join("\n"),
         parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
-      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }))
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(/advice-not-transferred/);
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("rejects a v2 D delivery that adds advice absent from the accepted PT output", async () => {
     const fixture = await adviceChain(true);
-    const { dir, repo, service, chain, p, adviceLines } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p, adviceLines } = fixture;
     try {
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: ["TARGET_REPO=" + repo, "## 评审遗留建议", ...adviceLines, "- [low] 新增建议 — 无 PT 来源"].join("\n"),
         parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
-      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }))
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(/advice-not-transferred/);
       expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/blocked"))
         .toContainEqual(expect.objectContaining({
           payload: expect.objectContaining({ reason: expect.stringMatching(/advice-not-transferred/) }),
         }));
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -244,59 +305,65 @@ describe("PT pass advice reaches the D delivery receiver", () => {
     ].join("\n"), /advice-not-transferred/],
   ] as const)("blocks and records a delivery that $0", async (_name, makeBody, expectedError) => {
     const fixture = await adviceChain(true);
-    const { dir, repo, service, chain, p, adviceLines } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p, adviceLines } = fixture;
     try {
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: makeBody(repo, adviceLines[0]!), parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
-      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }))
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(expectedError);
       expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/blocked"))
         .toContainEqual(expect.objectContaining({
           payload: expect.objectContaining({ reason: expect.stringMatching(expectedError) }),
         }));
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("accepts a v2 D delivery whose body carries the advice verbatim", async () => {
     const fixture = await adviceChain(true);
-    const { dir, repo, service, chain, p, adviceLines } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p, adviceLines } = fixture;
     try {
       expect(adviceLines.length).toBeGreaterThan(0);
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: ["TARGET_REPO=" + repo, "## 评审遗留建议", ...adviceLines].join("\n"),
         parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
       let failure: unknown = null;
-      try { await service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }); }
+      try { await service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }); }
       catch (error) { failure = error; }
       const message = failure instanceof Error ? failure.message : String(failure);
       expect(message).not.toContain("advice-not-transferred");
       expect(message).not.toContain("advice-not-expected");
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("rejects a v2 D delivery that carries an advice section when the chain has no advice", async () => {
     const fixture = await adviceChain(false);
-    const { dir, repo, service, chain, p } = fixture;
+    const { dir, repo, anchorStorage, service, chain, p } = fixture;
     try {
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: "D", assignee: "d", mode: "execute",
         body: ["TARGET_REPO=" + repo, "## 评审遗留建议", "- [medium] 无来源建议"].join("\n"),
         parents: [p.id],
       }, "v");
-      await service.claimTask(d.id, "system");
-      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id), "d", { boundTaskId: d.id }))
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(/advice-not-expected/);
     } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);

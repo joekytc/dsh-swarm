@@ -1,6 +1,7 @@
 import type { Chain, Handoff, KanbanEvent, Role, Task, TaskMode, TaskStatus, BoardState } from '../../src/domain/types.js';
 import type { ChainOrchestration, VPhase } from '../../src/dispatcher/phase-model.js';
 import type { ContractReviewRecord, ReviewTarget } from '../../src/domain/execution-contract.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 const REF = { id: 'plan-a', revision: 1, digest: 'a'.repeat(64) };
 
@@ -162,6 +163,7 @@ export function reviewFlowFixture(): ContractReviewFlowFixture {
     specCards: new Map(),
     handoffs: new Map(),
     auditWarnings: new Map(),
+    runtime: emptyRuntimeIndex(),
     events: [],
   };
   const cursor: ChainOrchestration = { chainId, phase: 'p', sessionId: null, waitingOn: null };

@@ -41,6 +41,14 @@ describe('task state machine', () => {
       expect(String(error)).toContain('先 claim 进入 running 再 complete');
     }
   });
+  it('runtime interruption and retry keep V2 recovery transitions explicit', () => {
+    expect(transitionTask('running', 'runtime/interrupted')).toBe('interrupted');
+    expect(transitionTask('ready', 'runtime/interrupted')).toBe('interrupted');
+    expect(transitionTask('interrupted', 'runtime/round-opened')).toBe('ready');
+    expect(transitionTask('running', 'runtime/retry-scheduled')).toBe('ready');
+    expect(() => transitionTask('done', 'runtime/interrupted')).toThrow(/illegal transition/);
+    expect(() => transitionTask('blocked', 'runtime/round-opened')).toThrow(/illegal transition/);
+  });
 });
 
 describe('chain and spec card machines', () => {

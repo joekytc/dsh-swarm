@@ -11,6 +11,12 @@ export declare function collectExecutingChains(snap: {
         status: string;
     }>;
 }): string[];
+/** Await startup re-wakes so reconciliation reports only after every executing chain was attempted. */
+export declare function startupRewakeExecutingChains(snap: {
+    chains: Map<string, {
+        status: string;
+    }>;
+}, wakeV: (chainId: string) => Promise<void>, log: (message: string) => void): Promise<void>;
 /** 启动 reconcile：进程重启会杀死 runner 的 whenIdle 协程，上次遗留的 running 卡无人收尾，
  *  看门狗默认 4h（staleTimeoutSeconds=14400）才回收——重启后立即把 running 孤儿卡收敛为 blocked
  *  （system comment + blockTask），中断显形且可重派续跑（重派将 resume 同一会话，进度保留）。

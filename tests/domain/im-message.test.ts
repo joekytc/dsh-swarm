@@ -321,7 +321,10 @@ describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
       { id: 't3', chainId: 'cOther', title: '他链卡', status: 'blocked' },
     ] as unknown as Task[];
     expect(latestBlockedTasks(events, tasks, 'c9')).toEqual([{ id: 't1', title: '卡一', reason: '最新原因' }]);
-    expect(suggestionsFor('未知原因 xyz')).toContain('GUI 打开该链逐卡核对状态；人工恢复 = 删链重跑');
+    // The guidance names the real recovery entries: the chain-level reopen and
+    // the four card-level dispositions. Deleting the chain is not a recovery.
+    expect(suggestionsFor('未知原因 xyz')).toContain('GUI 打开该链逐卡核对状态；链级恢复 = kanban_reopen_chain，卡级恢复 = 对该卡的四项处置');
+    expect(suggestionsFor('未知原因 xyz').join('\n')).not.toContain('删链重跑');
     expect(suggestionsFor('... [stall-watchdog] ...').length).toBeGreaterThan(0);
   });
 });

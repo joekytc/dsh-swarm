@@ -13,7 +13,7 @@ import {
 } from '../../src/domain/role-contract.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 
 type ArtifactLocation = 'artifacts_path' | 'review_evidence.reviewPage' | 'reviewPage';
@@ -64,7 +64,7 @@ async function legacyCompletion(location: ArtifactLocation): Promise<{ ok: true 
   const dir = tempDir(`pt-reviewpage-legacy-${location.replaceAll('.', '-')}-`);
   const service = new KanbanService(new FileEventStore(dir));
   const chain = await service.createChain({ title: 'PT review page location', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-  const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
+  const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
   await service.claimTask(pt.id, 'system');
   try {
     const metadata = ptReview(location);
@@ -128,7 +128,7 @@ async function v2ReviewFixture(location: ArtifactLocation): Promise<V2ReviewFixt
     expectedAssertions: ['Preserves behavior'], evidenceRequirements: ['Complete report'], gapId: null,
   };
   const planBody: PlanBody = { policyRef, items: [item], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [] };
-  const plan = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+  const plan = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
   const planRef = { id: `plan-${plan.id}`, revision: 1, digest: canonicalDigest(planBody) };
   await service.claimTask(plan.id, 'system');
   await service.completeTask(plan.id, {
@@ -158,7 +158,7 @@ async function v2ReviewFixture(location: ArtifactLocation): Promise<V2ReviewFixt
     completedAt: Date.now(),
   }, 'p', { boundTaskId: plan.id });
 
-  const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [plan.id] }, 'v');
+  const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [plan.id] }, 'v');
   await service.claimTask(pt.id, 'system');
   const review: Record<string, unknown> = {
     target: { kind: 'plan', taskId: plan.id, policyRef, planRef },
@@ -272,7 +272,7 @@ describe('PT reviewPage single source through production completion', () => {
     const dir = tempDir('pt-reviewpage-prompt-');
     const service = new KanbanService(new FileEventStore(dir));
     const chain = await service.createChain({ title: 'prompt', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-    const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
+    const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
     const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, pt, await service.snapshot(), true);
 
     for (const location of AUTHORITATIVE_LOCATIONS) expect(prompt).toContain(location);
@@ -292,7 +292,7 @@ describe('PT reviewPage single source through production completion', () => {
     const dir = tempDir('pt-reviewpage-invalid-');
     const service = new KanbanService(new FileEventStore(dir));
     const chain = await service.createChain({ title: 'invalid review locator', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-    const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
+    const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
     await service.claimTask(pt.id, 'system');
     await expect(service.completeTask(
       pt.id,

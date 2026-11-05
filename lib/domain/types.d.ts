@@ -2,10 +2,12 @@ import type { CapabilitySnapshot } from './capability.js';
 import type { ContractEvent, ContractIndex } from './execution-contract.js';
 import type { V2AcceptanceBinding } from './execution-contract-version.js';
 import type { TddPlanV1 } from './tdd-plan.js';
+import type { RuntimeEventKind, RuntimeIndex } from './runtime-execution.js';
+import type { AcceptanceAcceptance, AcceptanceCandidate, AcceptanceDraft, AcceptanceHumanSource, AcceptanceIssueBatch } from './human-acceptance.js';
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'align' | 'execute' | 'review-plan' | 'review-impl';
-export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'blocked' | 'done' | 'failed' | 'archived';
-export type ChainStatus = 'planning' | 'executing' | 'awaiting-merge-confirm' | 'blocked' | 'completed' | 'aborted';
+export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'failed' | 'archived';
+export type ChainStatus = 'planning' | 'executing' | 'awaiting-human-acceptance' | 'awaiting-merge-confirm' | 'blocked' | 'completed' | 'aborted';
 export type SpecCardStatus = 'draft' | 'approved';
 /** 评审状态（交付质量链）：not-required 普通卡 / pending 等待评审 / passed 通过 / failed 失败待返工 / gave-up 超限放弃 / waived 人工豁免。 */
 export type ReviewStatus = 'not-required' | 'pending' | 'passed' | 'failed' | 'gave-up' | 'waived';
@@ -64,7 +66,7 @@ export interface ReviewEvidence {
     openCodeReview?: Record<string, unknown>;
     reviewPage?: PtReviewPageEvidence;
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/owner-session-bound' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | RuntimeEventKind | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'acceptance/requested' | 'acceptance/draft-saved' | 'acceptance/confirmation-granted' | 'acceptance/batch-closed' | 'acceptance/submitted' | 'acceptance/passed' | 'acceptance/failed' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -163,6 +165,8 @@ export interface Task {
     replacementOfTaskId?: string | null;
     /** 此卡被人工放弃并重建后，新卡 id。 */
     replacedByTaskId?: string | null;
+    /** Current V2 blocked epoch, null while unblocked; historical tasks may omit it. */
+    blockedEpochId?: string | null;
 }
 export interface Handoff {
     summary: string;
@@ -185,6 +189,38 @@ export interface ChainAudit {
     confirmedBy: string | null;
     confirmedSeq: number | null;
 }
+/**
+ * Chain-level human acceptance index, projected from the acceptance events.
+ *
+ * The index is the single source of truth for both the board view and the
+ * conversation control tools: a draft never appears as a result, and an
+ * acceptance is always bound to one candidate digest.
+ */
+export interface HumanAcceptanceIndex {
+    /** chainId → the current acceptance candidate. */
+    candidates: Map<string, AcceptanceCandidate>;
+    /** chainId → the last saved draft. */
+    drafts: Map<string, AcceptanceDraft>;
+    /** chainId → the accepted record, bound to one candidate. */
+    acceptances: Map<string, AcceptanceAcceptance>;
+    /** chainId → the submitted issue batches. */
+    batches: Map<string, AcceptanceIssueBatch[]>;
+    /**
+     * The human confirmations the trusted channel issued, keyed by chainId.
+     *
+     * A confirmation is the human proof for one exact candidate: the board has
+     * to present it back when it records the acceptance.
+     */
+    confirmations?: Map<string, AcceptanceConfirmation[]>;
+}
+/** A human confirmation the trusted channel issued for one exact candidate. */
+export interface AcceptanceConfirmation {
+    chainId: string;
+    round: number;
+    candidateDigest: string;
+    confirmation: string;
+    source?: AcceptanceHumanSource;
+}
 /** 审计事件不是状态转换（不改变 Chain 状态，见 state-machine.ts）。 */
 export declare const isAuditEventKind: (kind: EventKind) => boolean;
 export interface KanbanEvent {
@@ -203,5 +239,9 @@ export interface BoardState {
     handoffs: Map<string, Handoff>;
     auditWarnings: Map<string, ChainAudit>;
     contracts?: ContractIndex;
+    /** Event-projected execution state for newly adopted V2 chains only. */
+    runtime: RuntimeIndex;
+    /** Event-projected chain-level human acceptance state (V2 only). */
+    acceptances?: HumanAcceptanceIndex;
     events: KanbanEvent[];
 }

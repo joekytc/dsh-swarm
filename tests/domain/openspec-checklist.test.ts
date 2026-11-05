@@ -11,6 +11,7 @@ import {
   type ChecklistItem,
   type OpenSpecChecklistContractV1,
 } from '../../src/domain/openspec-checklist.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 const contract: OpenSpecChecklistContractV1 = {
   checklistContractVersion: 1,
@@ -99,7 +100,7 @@ describe('OpenSpec checklist contract v1', () => {
         ['old', { summary: 'old', metadata: { checklist_contract: contract }, completedAt: 1 }],
         ['latest', { summary: 'bad', metadata: {}, completedAt: 2 }],
       ]),
-      auditWarnings: new Map(), events: [],
+      auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [],
     };
     expect(resolveChainChecklistContract(state, 'ch-1').kind).toBe('invalid');
     expect(resolveChainChecklistContract({ ...state, tasks: new Map([['latest', task('latest')]]), handoffs: new Map() }, 'ch-1').kind).toBe('invalid');
@@ -134,7 +135,7 @@ describe('OpenSpec checklist contract v1', () => {
       };
       return {
         chains: new Map([['ch-1', chain]]), tasks: new Map(), specCards: new Map(),
-        handoffs: new Map(), auditWarnings: new Map(), events: [],
+        handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [],
       };
     };
 

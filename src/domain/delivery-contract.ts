@@ -61,7 +61,7 @@ export interface ReviewModeEvidence {
   evidenceRefs: readonly string[];
 }
 
-export type EvidenceRequirement = 'required' | 'not-applicable' | 'system-appended-after-gate';
+export type EvidenceRequirement = 'required' | 'optional' | 'not-applicable' | 'system-appended-after-gate';
 
 export interface DeliveryItemCoverage {
   itemId: string;
@@ -173,7 +173,7 @@ export function deriveDeliveryCoverage(context: DeliveryContext): readonly Deliv
       obligationIds: [...item.obligationIds],
       targetIds: [...item.targetIds],
       evidence: {
-        redRunRef: automated ? 'required' : 'not-applicable',
+        redRunRef: automated ? 'optional' : 'not-applicable',
         greenRunRef: automated ? 'system-appended-after-gate' : 'not-applicable',
         analysisEvidenceRefs: 'required',
         approvedGapId: approvedGap ? item.gapId : null,

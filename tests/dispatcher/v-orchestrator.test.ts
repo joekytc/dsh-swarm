@@ -1,7 +1,10 @@
 import { LEGACY_PHASE_INSTRUCTIONS } from '../../src/dispatcher/legacy-role-instructions.js';
 import { describe, it, expect, vi } from 'vitest';
 import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
-import { extractPtReason, formatIssues, PHASE_INSTRUCTIONS, buildPhaseInstruction, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
+import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
+import { startupRewakeExecutingChains } from '../../src/dispatcher/reconcile.js';
+import { getVAgent } from '../../src/dispatcher/v-session.js';
+import { extractPtReason, formatIssues, PHASE_INSTRUCTIONS, R20_PHASE_EXPECT, buildPhaseInstruction, type ChainOrchestration, type VPhase } from '../../src/dispatcher/phase-model.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { resolveCapabilities } from '../../src/domain/capability.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
@@ -16,8 +19,14 @@ import { reviewTask, taskCreatedEvent } from '../helpers/contract-review-flow-fi
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { nextContractAction } from '../../src/dispatcher/phase-model.js';
 import { project } from '../../src/domain/projection.js';
-import type { BoardState, KanbanEvent } from '../../src/domain/types.js';
+import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { acceptancePassActionDigest, humanAcceptanceScenariosOf } from '../../src/domain/human-acceptance.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
+import type { RuntimePhase } from '../../src/domain/runtime-execution.js';
+import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
+import { buildV2VContext } from '../../src/dispatcher/v-orchestrator.js';
+import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 
 /** Task 7：stub ConfigProvider——getEffective() 返回传入基线配置（机械适配 VOrchestrator 构造签名）。 */
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
@@ -44,7 +53,7 @@ function fakeWsCtx() {
 
 /** 假 V agent：从注入上下文解析"下一步期望"，真实调用 svc.createTask 建卡（模拟 V 经 kanban_create 工具派单），
  *  并在会话事件中记录调用（供驱动校验）。resume 返回同一会话（事件日志共享，符合 V 会话延续语义）。 */
-function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-assignee' | 'no-create' | 'double-create' | 'throw' | 'from-cache') {
+function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-assignee' | 'no-create' | 'double-create' | 'throw' | 'from-cache' | 'capture-only') {
   const events: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
   const pending: Promise<void>[] = [];
   const followup = vi.fn((msg: { content: { text: string }[] }) => {
@@ -56,6 +65,13 @@ function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-as
       const expectAssignee = m[1];
       const mode = m[2];
       const assignee = failMode === 'wrong-assignee' ? (expectAssignee === 'w' ? 'd' : 'w') : expectAssignee;
+      fakeV.lastRequested = { assignee, mode };
+      if (failMode === 'capture-only') {
+        // Prompt-construction tests observe the requested action but do not
+        // pretend the unadopted fixture created a task or receipt.
+        events.push({ name: 'kanban_create', arguments: { assignee, mode } });
+        return;
+      }
       const task = await svc.createTask(
         { chainId, title: `phase-${mode}`, assignee: assignee as never, mode: mode as never },
         'v',
@@ -90,6 +106,7 @@ function fakeV(svc: KanbanService, chainId: string, failMode: 'none' | 'wrong-as
   };
 }
 fakeV.lastCreated = { assignee: '', mode: '', taskId: '' };
+fakeV.lastRequested = { assignee: '', mode: '' };
 fakeV.lastContext = '';
 
 /** 假 V agent（阻塞复核版）：从注入上下文提取"阻塞任务 id 列表"，对每个任务真实调用 svc.comment
@@ -576,18 +593,22 @@ function addFullChainContext(
  * detach contract run/assessment facts from the task identities they were recorded under. */
 function addPersistedChainContext(projected: BoardState, chainId: string, worktreeDir: string): BoardState {
   const chain = projected.chains.get(chainId)!;
-  const p = reviewTask({
+  const existingP = [...projected.tasks.values()].find(task => task.chainId === chainId
+    && task.assignee === 'p' && task.mode === 'openspec');
+  const existingW2 = existingP ? [...projected.tasks.values()].find(task => task.chainId === chainId
+    && task.assignee === 'w' && task.mode === 'kb' && task.parents.includes(existingP.id)) : undefined;
+  const p = existingP ?? reviewTask({
     id: 'p-persisted-rework-authority', chainId,
     assignee: 'p', mode: 'openspec', status: 'done',
   });
-  const w2 = reviewTask({
+  const w2 = existingW2 ?? reviewTask({
     id: 'w2-persisted-rework-authority', chainId,
     assignee: 'w', mode: 'kb', status: 'done', parents: [p.id],
   });
   const synthetic: KanbanEvent[] = [
     {
       seq: 0, chainId, taskId: null, kind: 'chain/created',
-      payload: { ...chain, specCardId: 'spec-persisted-rework-authority', capabilities: contractCapabilitySnapshot },
+      payload: { ...chain, status: 'planning', specCardId: 'spec-persisted-rework-authority', capabilities: contractCapabilitySnapshot },
       author: 'human', at: 0,
     },
     {
@@ -646,8 +667,12 @@ function addPersistedChainContext(projected: BoardState, chainId: string, worktr
     },
   ];
   const combinedEvents = [
-    ...synthetic,
-    ...projected.events.filter(event => event.kind !== 'chain/created'),
+    ...synthetic.filter(event => !(existingP && event.taskId === p.id)
+      && !(existingW2 && event.taskId === w2.id)),
+    ...projected.events.filter(event => event.kind !== 'chain/created'
+      && event.kind !== 'chain/executing'
+      && event.kind !== 'spec-card/created'
+      && event.kind !== 'spec-card/approved'),
   ].map((event, seq) => ({
     ...event,
     seq,
@@ -849,6 +874,131 @@ async function appendV2Policy(svc: KanbanService, chainId: string, fixture: Retu
   }, null);
 }
 
+async function adoptV2Runtime(svc: KanbanService, store: FileEventStore, chainId: string): Promise<void> {
+  if (svc.snapshotSync().runtime.adoptedChains.has(chainId)) return;
+  await store.append({
+    chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+    payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+  });
+  await svc.snapshot();
+}
+
+let v2FixturePhaseSequence = 0;
+async function createV2FixturePhaseCard(
+  svc: KanbanService,
+  chainId: string,
+  phase: RuntimePhase,
+  title: string,
+): Promise<Task> {
+  const target = { kind: 'orchestration' as const, chainId, phase };
+  const round = await svc.openRuntimeRound(target);
+  const identity = await svc.reserveRuntimeAttempt(target, round.id);
+  await svc.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
+  const revision = Math.max(0, ...[...svc.snapshotSync().runtime.phaseCards.values()]
+    .filter(receipt => receipt.target.chainId === chainId && receipt.target.phase === phase)
+    .map(receipt => receipt.phaseRevision)) + 1;
+  const createRequestId = `fixture:${chainId}:${phase}:${++v2FixturePhaseSequence}`;
+  const callId = `fixture-call:${v2FixturePhaseSequence}`;
+  const admission = await svc.issuePhaseCardAdmission({ chainId, phase, phaseRevision: revision, createRequestId, callId });
+  const task = await svc.createPhaseTask({ admission, chainId, title, createRequestId, callId }, 'v');
+  await svc.settleRuntimeAttempt(identity, 'success');
+  return task;
+}
+
+async function prepareReviewFixtureForV2PhaseAdmission(
+  fixture: ReviewCompletionFixture,
+  newDeliveryProtocol = false,
+): Promise<void> {
+  const state = await fixture.service.snapshot();
+  const chain = state.chains.get(fixture.chainId);
+  if (!chain) throw new Error('review fixture chain is unavailable');
+  if (!chain.specCardId) {
+    const card = await fixture.service.createSpecCard(fixture.chainId, {
+      problem: 'Review the approved delivery', solution: 'Preserve the delivered behavior',
+      user_stories: [], impl_decisions: [], testing: 'Verify approved requirements', out_of_scope: 'None',
+    }, 'human');
+    await fixture.service.approveSpecCard(card.id, 'human');
+  } else if (state.specCards.get(chain.specCardId)?.status !== 'approved') {
+    await fixture.service.approveSpecCard(chain.specCardId, 'human');
+  }
+  if (!fixture.service.snapshotSync().runtime.adoptedChains.has(fixture.chainId)) {
+    await fixture.store.append({
+      chainId: fixture.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+      payload: {
+        version: 1,
+        policySnapshot: newDeliveryProtocol
+          ? { ...DEFAULT_RUNTIME_POLICY, deliveryAnchorVersion: 1 }
+          : DEFAULT_RUNTIME_POLICY,
+      },
+    });
+    await fixture.service.snapshot();
+  }
+}
+
+async function addAcceptedDeliveryReview(
+  fixture: ReviewCompletionFixture,
+  reviewTaskId: string,
+  target: Task,
+): Promise<Task> {
+  const review = reviewTask({
+    id: reviewTaskId, chainId: fixture.chainId, assignee: 'dt', mode: 'review-impl',
+    parents: [target.id], status: 'todo',
+  });
+  await fixture.store.append(taskCreatedEvent(review, Date.now()));
+  await fixture.service.snapshot();
+  await fixture.service.claimTask(review.id, 'system');
+  await fixture.service.completeTask(review.id, fixture.accepted({ target: {
+    kind: 'delivery', taskId: target.id, policyRef: fixture.policyRef,
+    planRef: fixture.planRef, codeDigest: fixture.codeDigest,
+  } }), 'dt', { boundTaskId: review.id });
+  return review;
+}
+
+/** Seed card facts only for V2 read/guard fixtures; never use this for phase-admission tests. */
+let seededV2ContextTaskSequence = 0;
+async function seedV2ContextTask(
+  svc: KanbanService,
+  store: FileEventStore,
+  chainId: string,
+  input: { title: string; assignee: Task['assignee']; mode: Task['mode']; parents?: string[] },
+): Promise<Task> {
+  const task: Task = {
+    id: `t_v2_context_${++seededV2ContextTaskSequence}`, chainId, title: input.title, body: '',
+    assignee: input.assignee, status: 'todo', mode: input.mode, priority: 1,
+    parents: [...(input.parents ?? [])], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+    sessionId: `kbn-t_v2_context_${seededV2ContextTaskSequence}`,
+    reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0,
+    reviewStatus: 'not-required', capabilities: null,
+  };
+  await store.append({
+    chainId, taskId: task.id, kind: 'task/created', payload: { ...task }, author: 'v', at: Date.now(),
+  });
+  await svc.snapshot();
+  return svc.snapshotSync().tasks.get(task.id)!;
+}
+
+function renderV2Context(
+  svc: KanbanService,
+  chainId: string,
+  phase: VPhase,
+  orch: ChainOrchestration,
+  parents: readonly string[] = [],
+  blockedTasks?: readonly Task[],
+): string {
+  const state = svc.snapshotSync();
+  const expect = R20_PHASE_EXPECT[phase];
+  if (!expect) throw new Error(`fixture has no V2 task expectation for phase ${phase}`);
+  const chain = state.chains.get(chainId);
+  const specCard = chain?.specCardId ? state.specCards.get(chain.specCardId) ?? null : null;
+  return buildV2VContext({
+    state, chainId, phase, expect, parents, specCard, orch,
+    configProvider: stubConfigProvider(), ptReason: phase === 'pt' ? extractPtReason(state, chainId) : '',
+    ptSuggestions: [], ...(blockedTasks ? { blockedTasks } : {}),
+  });
+}
+
 async function appendV2AdoptedPlan(
   svc: KanbanService,
   chainId: string,
@@ -899,30 +1049,207 @@ function expectV2RoleSections(text: string) {
   ]);
 }
 
-describe('V v2 actual injected input', () => {
+describe('adopted V2 phase creation receipts', () => {
+  async function setup(adopted = true) {
+    const contract = contractFixture();
+    const chain = await freshContractV2Chain(contract.code.worktreeDir);
+    await appendV2Policy(chain.svc, chain.chain.id, contract);
+    if (adopted) {
+      await chain.store.append({
+        chainId: chain.chain.id, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+      });
+    }
+    await chain.svc.snapshot();
+    return { ...chain, contract };
+  }
+
+  function agentsFor(action: () => Promise<void>, events: Array<Record<string, unknown>>) {
+    const agent = { followup: vi.fn(), whenIdle: vi.fn(action), session: { events } };
+    return {
+      create: vi.fn(async (options: { setup?: (context: unknown) => void }) => {
+        options.setup?.(fakeVSetupCtx() as never);
+        return { agent };
+      }),
+      resume: vi.fn(async () => ({ agent })),
+    };
+  }
+
+  async function phaseCard(service: KanbanService, chainId: string) {
+    // The execution identity is a controlled unit-test fixture, not host evidence.
+    const target = { kind: 'orchestration' as const, chainId, phase: 'p' as const };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const request = { chainId, phase: 'p' as const, phaseRevision: 1, createRequestId: 'p-request', callId: 'p-call' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    return service.createPhaseTask({ admission, chainId, title: 'P', createRequestId: request.createRequestId, callId: request.callId }, 'v');
+  }
+
+  it('does not advance when a matching create call has no persisted receipt', async () => {
+    const fixture = await setup();
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } },
+      { type: 'tool/result', data: { name: 'kanban_create', error: 'rejected' } }];
+    const agents = agentsFor(async () => {}, events);
+    const cursors = new Map<string, ChainOrchestration>();
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(0);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', stallCount: 1 });
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('fails closed without advancing a V2 chain that has not adopted the runtime protocol', async () => {
+    const fixture = await setup(false);
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } }];
+    const agents = agentsFor(async () => {}, events);
+    const cursors = new Map<string, ChainOrchestration>();
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p' });
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(fixture.svc.snapshotSync().chains.get(fixture.chain.id)?.status).toBe('blocked');
+      expect(fixture.svc.snapshotSync().events.some(event => event.kind === 'chain/blocked'
+        && String(event.payload['reason'] ?? '').includes('runtime-adoption-required'))).toBe(true);
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(0);
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('advances after a persisted receipt even when the tool result is lost', async () => {
+    const fixture = await setup();
+    const cursors = new Map<string, ChainOrchestration>();
+    const agents = agentsFor(async () => { await phaseCard(fixture.svc, fixture.chain.id); }, []);
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await orchestrator.wakeV(fixture.chain.id);
+      const state = await fixture.svc.snapshot();
+      expect(state.runtime.phaseCards.get('p-request')?.target).toMatchObject({ chainId: fixture.chain.id, phase: 'p' });
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'pt', waitingOn: 'task/completed', stallCount: 0 });
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('rebuilds a lost cursor from the persisted receipt without creating a duplicate', async () => {
+    const fixture = await setup();
+    const cursors = new Map<string, ChainOrchestration>();
+    const agents = agentsFor(async () => {}, []);
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      const created = await phaseCard(fixture.svc, fixture.chain.id);
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'pt', waitingOn: 'task/completed' });
+      expect([...fixture.svc.snapshotSync().runtime.phaseCards.values()].map(receipt => receipt.taskId)).toEqual([created.id]);
+      expect(agents.create).not.toHaveBeenCalled();
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('does not trust a saved cursor that skipped a stage without a receipt', async () => {
+    const fixture = await setup();
+    const cursors = new Map<string, ChainOrchestration>([[fixture.chain.id, {
+      chainId: fixture.chain.id, phase: 'pt', sessionId: null, waitingOn: 'task/completed',
+    }]]);
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } }];
+    const agents = agentsFor(async () => {}, events);
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      await expect(orchestrator.wakeV(fixture.chain.id)).resolves.toBeUndefined();
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', stallCount: 1 });
+      expect(fixture.svc.snapshotSync().runtime.phaseCards.size).toBe(0);
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+});
+
+describe('V2 orchestration prompt construction from persisted stage facts', () => {
+  it('activates an admitted new-V2 W2 without requiring W3 acceptance', async () => {
+    const base = contractFixture();
+    const policyBody = { ...base.policy.body, verificationRequirements: [
+      { targetId: 'target-a', layer: 'ui', method: 'docs-only' as const, gapId: null },
+    ] };
+    const policy = { ...base.policy, body: policyBody, ref: { ...base.policy.ref, digest: canonicalDigest(policyBody) } };
+    const item = { ...base.item, method: 'docs-only' as const, layer: 'ui', runner: null, argv: [] };
+    const planBody = { ...base.plan.body, policyRef: policy.ref, items: [item] };
+    const plan = { ...base.plan, body: planBody, ref: { ...base.plan.ref, digest: canonicalDigest(planBody) } };
+    const approval = { ...base.index.approvals.get('approval-a')!, candidateDigest: policy.ref.digest };
+    const contract = { ...base, policy, plan, item, index: { ...base.index, approvals: new Map([['approval-a', approval]]) } };
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await store.append({
+        chainId: chain.id, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+        payload: { version: 1, policySnapshot: { ...DEFAULT_RUNTIME_POLICY, deliveryAnchorVersion: 1 } },
+      });
+      await svc.snapshot();
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'Approved plan source');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'The declared low-risk conditions are satisfied' },
+      }, 1);
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'Published plan source');
+      expect(svc.snapshotSync().runtime.adoptedChains.get(chain.id)?.deliveryAnchorVersion).toBe(1);
+      expect([...svc.snapshotSync().runtime.phaseCards.values()].find(receipt => receipt.taskId === w2.id)?.target.phase).toBe('w2');
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: w2.id };
+      const round = await svc.openRuntimeRound(target);
+      const identity = await svc.reserveRuntimeAttempt(target, round.id);
+      expect(svc.runtimeW3AdmissionBlocker(w2.id)).toBeNull();
+      await svc.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      expect(svc.snapshotSync().tasks.get(w2.id)?.status).toBe('running');
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sends a first D task prompt with real chain, active policy, plan and accepted W2 handoff', async () => {
     const contract = contractFixture();
     const { svc, store, dir, chain, card } = await freshContractV2Chain(contract.code.worktreeDir);
+    let orchestrator: VOrchestrator | undefined;
     try {
       await appendV2Policy(svc, chain.id, contract);
-      const p = await svc.createTask({ chainId: chain.id, title: 'Approved plan source', assignee: 'p', mode: 'openspec' }, 'v');
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'Approved plan source');
       await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
       await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted for the approved request', {
         artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
         pt_decision: { needed: false, reason: 'The declared low-risk conditions are satisfied' },
       }, 1);
-      const w2 = await svc.createTask({ chainId: chain.id, title: 'Published plan source', assignee: 'w', mode: 'kb' }, 'v');
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'Published plan source');
       await persistV2Handoff(svc, store, w2.id, 'w', 'Approved plan published', {
         kb_url: 'https://kb.example/ch_contract_v2_review/plan',
         page_path: 'projects/repo/ch_contract_v2_review/plan.md',
       }, 2);
 
-      const agents = fakeV(svc, chain.id, 'none');
+      const agents = fakeV(svc, chain.id, 'capture-only');
       const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
         chainId: chain.id, phase: 'd', sessionId: null, waitingOn: 'task/completed', stallCount: 1,
       }]]);
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
+      orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
+      await orchestrator.wakeV(chain.id);
 
       const text = fakeV.lastContext as string;
       expectV2RoleSections(text);
@@ -949,11 +1276,13 @@ describe('V v2 actual injected input', () => {
       const stage = text.split('按本轮 D 角色合同实施当前生效计划并交付。');
       expect(stage).toHaveLength(2);
       expect(text).not.toContain('body 第一行写');
-      expect(fakeV.lastCreated).toMatchObject({ assignee: 'd', mode: 'execute' });
+      expect(fakeV.lastRequested).toMatchObject({ assignee: 'd', mode: 'execute' });
+      expect([...svc.snapshotSync().runtime.phaseCards.values()].some(receipt => receipt.target.phase === 'd')).toBe(false);
       const submitted = agents.followup.mock.calls[0]?.[0] as unknown as Record<string, unknown>;
       expect(submitted).toMatchObject({ role: 'user', source: { kind: 'user' } });
       expect(submitted).not.toHaveProperty('taskId');
     } finally {
+      orchestrator?.dispose();
       await contract.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -962,20 +1291,22 @@ describe('V v2 actual injected input', () => {
   it('sends only W2 stage intent through V followup while retaining the active plan binding', async () => {
     const contract = contractFixture();
     const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    let orchestrator: VOrchestrator | undefined;
     try {
       await appendV2Policy(svc, chain.id, contract);
-      const p = await svc.createTask({ chainId: chain.id, title: 'Approved plan', assignee: 'p', mode: 'openspec' }, 'v');
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'Approved plan');
       await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
       await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
         artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
         pt_decision: { needed: false, reason: 'Declared risks are clear' },
       }, 1);
-      const agents = fakeV(svc, chain.id, 'none');
+      const agents = fakeV(svc, chain.id, 'capture-only');
       const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
         chainId: chain.id, phase: 'w2', sessionId: null, waitingOn: 'task/completed',
       }]]);
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as WikiVaultClient);
-      await orch.wakeV(chain.id);
+      orchestrator = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as WikiVaultClient);
+      await orchestrator.wakeV(chain.id);
       const message = agents.followup.mock.calls[0]![0];
       const text = message.content.map(block => block.text).join('\n');
       expectV2RoleSections(text);
@@ -983,13 +1314,15 @@ describe('V v2 actual injected input', () => {
       expect(text).toContain(`PARENT_DEPS=["${p.id}"]`);
       const stageLine = text.split('\n').find(line => line.endsWith('(id=stage-delivery)'));
       expect(stageLine).toBe('- [current; producer=system] ## W2 阶段任务 按本轮 W 角色合同发布当前计划。 (id=stage-delivery)');
-      expect(fakeV.lastCreated).toMatchObject({ assignee: 'w', mode: 'kb' });
-    } finally { await contract.dispose(); rmSync(dir, { recursive: true, force: true }); }
+      expect(fakeV.lastRequested).toMatchObject({ assignee: 'w', mode: 'kb' });
+      expect([...svc.snapshotSync().runtime.phaseCards.values()].some(receipt => receipt.target.phase === 'w2')).toBe(false);
+    } finally { orchestrator?.dispose(); await contract.dispose(); rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('fails closed before followup when the v2 active policy binding is absent', async () => {
-    const { svc, dir, chain } = await freshContractV2Chain();
+    const { svc, store, dir, chain } = await freshContractV2Chain();
     try {
+      await adoptV2Runtime(svc, store, chain.id);
       const agents = fakeV(svc, chain.id, 'none');
       const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map(), {} as unknown as WikiVaultClient);
 
@@ -1001,9 +1334,12 @@ describe('V v2 actual injected input', () => {
   });
 
   it('fails closed before blocked-review followup when the v2 active policy binding is absent', async () => {
-    const { svc, dir, chain } = await freshContractV2Chain();
+    const { svc, store, dir, chain } = await freshContractV2Chain();
     try {
-      const blocked = await svc.createTask({ chainId: chain.id, title: 'Blocked P', assignee: 'p', mode: 'openspec' }, 'v');
+      await adoptV2Runtime(svc, store, chain.id);
+      const blocked = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'Blocked P', assignee: 'p', mode: 'openspec',
+      });
       await svc.claimTask(blocked.id, 'system');
       await svc.blockTask(blocked.id, 'approved policy binding is unavailable', 'p', { boundTaskId: blocked.id });
       const agents = fakeV(svc, chain.id, 'no-create');
@@ -1018,10 +1354,13 @@ describe('V v2 actual injected input', () => {
 
   it('fails closed before blocked-review followup when a downstream v2 plan binding is absent', async () => {
     const contract = contractFixture();
-    const { svc, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
     try {
       await appendV2Policy(svc, chain.id, contract);
-      const blocked = await svc.createTask({ chainId: chain.id, title: 'Blocked D', assignee: 'd', mode: 'execute' }, 'v');
+      await adoptV2Runtime(svc, store, chain.id);
+      const blocked = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'Blocked D', assignee: 'd', mode: 'execute',
+      });
       await svc.claimTask(blocked.id, 'system');
       await svc.blockTask(blocked.id, 'approved plan binding is unavailable', 'd', { boundTaskId: blocked.id });
       const agents = fakeV(svc, chain.id, 'no-create');
@@ -1042,12 +1381,17 @@ describe('V v2 actual injected input', () => {
     const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
     try {
       await appendV2Policy(svc, chain.id, contract);
-      const originalPlan = await svc.createTask({ chainId: chain.id, title: 'P original', assignee: 'p', mode: 'openspec' }, 'v');
+      await adoptV2Runtime(svc, store, chain.id);
+      const originalPlan = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'P original', assignee: 'p', mode: 'openspec',
+      });
       await persistV2Handoff(svc, store, originalPlan.id, 'p', 'Initial plan', {
         artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
         pt_decision: { needed: true, reason: 'A shared state transition needs review' },
       }, 1);
-      const firstReview = await svc.createTask({ chainId: chain.id, title: 'PT first review', assignee: 'pt', mode: 'review-plan' }, 'v');
+      const firstReview = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'PT first review', assignee: 'pt', mode: 'review-plan', parents: [originalPlan.id],
+      });
       const issue = {
         severity: 'high' as const,
         title: 'Missing approved state transition',
@@ -1074,15 +1418,10 @@ describe('V v2 actual injected input', () => {
       await svc.blockTask(rework.id, 'waiting for the approved target clarification', 'p', { boundTaskId: rework.id });
       await svc.comment(rework.id, 'Continue only after the target clarification is recorded.', 'human');
 
-      const agents = fakeV(svc, chain.id, 'no-create');
       const beforeCount = (await svc.snapshot()).tasks.size;
-      const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
+      const text = renderV2Context(svc, chain.id, 'p', {
         chainId: chain.id, phase: 'p', sessionId: null, waitingOn: 'task/blocked',
-      }]]);
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
-
-      const text = fakeV.lastContext as string;
+      }, [], [rework]);
       expectV2RoleSections(text);
       expect(text).toContain('contractVersion=v2; scenario=返工');
       expect(text).toContain(`chainId=${chain.id}`);
@@ -1095,7 +1434,6 @@ describe('V v2 actual injected input', () => {
       expect(text).toContain(`system-recorded review/failed event seq=${reviewFailure.seq}`);
       expect(text).toContain(`event:${reviewFailure.seq}`);
       expect(text).toContain('create=false');
-      expect(agents.followup).toHaveBeenCalledTimes(1);
       expect((await svc.snapshot()).tasks.size).toBe(beforeCount);
     } finally {
       await contract.dispose();
@@ -1105,11 +1443,11 @@ describe('V v2 actual injected input', () => {
 
   it('uses the current v2 proposal risk evaluator reason in the PT followup', async () => {
     const fixture = contractFixture();
-    const { svc, dir, chain } = await freshContractV2Chain(fixture.code.worktreeDir);
+    const { svc, store, dir, chain } = await freshContractV2Chain(fixture.code.worktreeDir);
     try {
       await appendV2Policy(svc, chain.id, fixture);
       const completeProposal = async (title: string, marker: string) => {
-        const p = await svc.createTask({ chainId: chain.id, title, assignee: 'p', mode: 'openspec' }, 'v');
+        const p = await seedV2ContextTask(svc, store, chain.id, { title, assignee: 'p', mode: 'openspec' });
         await svc.claimTask(p.id, 'system');
         const planBody = {
           ...fixture.plan.body,
@@ -1154,13 +1492,9 @@ describe('V v2 actual injected input', () => {
       const expectedReason = extractPtReason(await svc.snapshot(), chain.id);
       expect(expectedReason).toContain('P2 system risk basis');
       expect(expectedReason).not.toContain('MODEL ECHO');
-      const agents = fakeV(svc, chain.id, 'no-create');
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(),
-        new Map([[chain.id, { chainId: chain.id, phase: 'pt', sessionId: null, waitingOn: 'task/completed' }]]),
-        {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
-      const text = agents.followup.mock.calls.at(-1)?.[0].content.map((block) => block.text).join('\n') ?? '';
-      expect(agents.followup).toHaveBeenCalledTimes(1);
+      const text = renderV2Context(svc, chain.id, 'pt', {
+        chainId: chain.id, phase: 'pt', sessionId: null, waitingOn: 'task/completed',
+      }, [p2.id]);
       expect(text).toContain(expectedReason);
       expect(text).not.toContain('P1 MODEL ECHO MUST NOT APPEAR');
       expect(text).not.toContain('P2 MODEL ECHO MUST NOT APPEAR');
@@ -1175,12 +1509,14 @@ describe('V v2 actual injected input', () => {
     const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
     try {
       await appendV2Policy(svc, chain.id, contract);
-      const source = await svc.createTask({ chainId: chain.id, title: 'P source', assignee: 'p', mode: 'openspec' }, 'v');
+      const source = await seedV2ContextTask(svc, store, chain.id, { title: 'P source', assignee: 'p', mode: 'openspec' });
       await persistV2Handoff(svc, store, source.id, 'p', 'Source plan', {
         artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
         pt_decision: { needed: true, reason: 'Review is required' },
       }, 1);
-      const review = await svc.createTask({ chainId: chain.id, title: 'PT handoff only', assignee: 'pt', mode: 'review-plan' }, 'v');
+      const review = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'PT handoff only', assignee: 'pt', mode: 'review-plan', parents: [source.id],
+      });
       await persistV2Handoff(svc, store, review.id, 'pt', 'Unverified historical handoff', {
         artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
         review_evidence: { verdict: 'fail', issues: [{
@@ -1213,13 +1549,9 @@ describe('V v2 actual injected input', () => {
       await svc.claimTask(rework.id, 'system');
       await svc.blockTask(rework.id, 'waiting for current evidence', 'p', { boundTaskId: rework.id });
 
-      const agents = fakeV(svc, chain.id, 'no-create');
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map([[chain.id, {
+      const text = renderV2Context(svc, chain.id, 'p', {
         chainId: chain.id, phase: 'p', sessionId: null, waitingOn: 'task/blocked',
-      }]]), {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
-
-      const text = fakeV.lastContext as string;
+      }, [], [rework]);
       expectV2RoleSections(text);
       expect(text).toContain('contractVersion=v2; scenario=返工');
       expect(text).toContain('issue ref=old-resolved-ref status=unknown');
@@ -1241,15 +1573,10 @@ describe('V v2 actual injected input', () => {
       await appendV2Policy(svc, chain.id, contract);
       await svc.blockChain(chain.id, 'stall-watchdog: persisted V checkpoint needs human recovery');
       const reopened = await svc.reopenChain(chain.id, 'Human approved resuming from the saved P phase.', 'human');
-
-      const agents = fakeV(svc, chain.id, 'none');
-      const orchMap = new Map<string, ChainOrchestration>([[chain.id, {
+      const text = renderV2Context(svc, chain.id, 'p', {
         chainId: chain.id, phase: 'p', sessionId: null, waitingOn: 'chain/reopened',
-      }]]);
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
-
-      const text = fakeV.lastContext as string;
+        reopenConsumedSeq: reopened.seq,
+      });
       expectV2RoleSections(text);
       expect(text).toContain('contractVersion=v2; scenario=续跑');
       expect(text).toContain('chain.status=executing');
@@ -1258,7 +1585,6 @@ describe('V v2 actual injected input', () => {
       expect(text).toContain(`event:${reopened.seq}`);
       expect(text).toContain('Human approved resuming from the saved P phase.');
       expect(text).toContain('NEXT_TASK_ASSIGNEE=p MODE=openspec');
-      expect(fakeV.lastCreated).toMatchObject({ assignee: 'p', mode: 'openspec' });
     } finally {
       await contract.dispose();
       rmSync(dir, { recursive: true, force: true });
@@ -1299,271 +1625,391 @@ async function completePWithPtDecision(svc: KanbanService, needed: boolean, reas
 
 describe('VOrchestrator (R20 v2 phase sequence)', () => {
   describe('production persisted-review authority', () => {
-    it('adopts the reviewed proposal with the accepted review and then permits W2', async () => {
+    it('adopts the reviewed proposal and selects W2 as the next phase', async () => {
       const proposed = await proposedPlanProductionState();
-      const orchestrations = new Map<string, ChainOrchestration>([[
-        proposed.base.chainId,
-        {
-          chainId: proposed.base.chainId,
-          phase: 'pt',
-          sessionId: null,
-          waitingOn: 'task/completed',
-        },
-      ]]);
-      const created: Array<{ assignee: string; mode: string }> = [];
-      const agents = authorityAgents(created);
-      const orchestrator = contractOrchestrator(proposed.service, agents as never, orchestrations);
       try {
-        await orchestrator.wakeV(proposed.base.chainId);
-        expect(agents.followup).toHaveBeenCalled();
-        expect(created).toContainEqual({ assignee: 'w', mode: 'kb' });
-        const adopted = proposed.service.snapshotSync().contracts?.active.get(proposed.base.chainId)?.planRef;
-        expect(adopted).toEqual(proposed.base.plan.ref);
+        const state = await proposed.service.snapshot();
+        expect(state.contracts?.active.get(proposed.base.chainId)?.planRef).toEqual(proposed.base.plan.ref);
+        expect(state.contracts?.reviews.get(proposed.pt.id)?.reasonKind).toBe('accepted');
+        expect(nextContractAction({
+          board: state,
+          cursor: { chainId: proposed.base.chainId, phase: 'pt', sessionId: null, waitingOn: 'task/completed' },
+        }, proposed.base.chainId)).toMatchObject({
+          kind: 'coordinate', phase: 'pt', reason: 'review-accepted', nextPhase: 'w2',
+        });
       } finally {
-        orchestrator.dispose();
         await proposed.base.dispose();
       }
     });
 
     it('does not create W3 from a completed DT card without a persisted accepted contract review', async () => {
-      const fixture = await reviewCompletionFixture();
-      const base = contractFixture();
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       try {
-        const projected = await fixture.service.snapshot();
-        const state = addFullChainContext(projected, fixture, base);
-        state.chains.set(fixture.chainId, {
-          ...state.chains.get(fixture.chainId)!,
-          capabilities: contractCapabilitySnapshot,
+        const handoff = fixture.accepted();
+        await fixture.store.append({
+          chainId: fixture.chainId, taskId: fixture.dt.id, kind: 'task/completed',
+          payload: { summary: handoff.summary, metadata: handoff.metadata, completedAt: handoff.completedAt },
+          author: 'dt', at: handoff.completedAt,
         });
-        state.events = state.events.map(event =>
-          event.kind === 'chain/created'
-            ? { ...event, payload: { ...event.payload, capabilities: contractCapabilitySnapshot } }
-            : event);
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          {
-            chainId: fixture.chainId,
-            phase: 'dt',
-            sessionId: null,
-            waitingOn: 'task/completed',
-          },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(orchestrations.get(fixture.chainId)?.phase).toBe('dt');
-          expect(created).not.toContainEqual({ assignee: 'w', mode: 'kb' });
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await fixture.service.snapshot();
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+
+        await expect(createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3'))
+          .rejects.toThrow(/no expected card|phase/i);
+        expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].some(receipt =>
+          receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toBe(false);
       } finally {
         await fixture.dispose();
-        await base.dispose();
       }
     });
 
     it('keeps DT and creates no W3 when multiple accepted current reviews exist', async () => {
-      const fixture = await reviewCompletionFixture();
-      const base = contractFixture();
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       try {
         await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
-        const projected = await fixture.service.snapshot();
-        const first = projected.contracts!.reviews.get(fixture.dt.id)!;
-        projected.contracts!.reviews.set('dt-v-authority-second', {
-          ...first,
-          reviewTaskId: 'dt-v-authority-second',
-          result: {
-            ...first.result,
-            path: 'objects/dt-v-authority-second.json',
-          },
+        const secondReview = reviewTask({
+          id: 'dt-v-authority-second', chainId: fixture.chainId, assignee: 'dt',
+          mode: 'review-impl', parents: [fixture.d.id], status: 'todo',
         });
-        projected.tasks.set('dt-v-authority-second', reviewTask({
-          id: 'dt-v-authority-second',
-          chainId: fixture.chainId,
-          assignee: 'dt',
-          mode: 'review-impl',
-          parents: [fixture.d.id],
-          status: 'done',
-        }));
-        const state = addFullChainContext(projected, fixture, base);
-        state.chains.set(fixture.chainId, {
-          ...state.chains.get(fixture.chainId)!,
-          capabilities: contractCapabilitySnapshot,
-        });
-        state.tasks.set('dt-v-authority-second', {
-          ...projected.tasks.get('dt-v-authority-second')!,
-          status: 'done',
-        });
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          {
-            chainId: fixture.chainId,
-            phase: 'dt',
-            sessionId: null,
-            waitingOn: 'task/completed',
-          },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(orchestrations.get(fixture.chainId)?.phase).toBe('dt');
-          expect(created).not.toContainEqual({ assignee: 'w', mode: 'kb' });
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await fixture.store.append(taskCreatedEvent(secondReview, 1));
+        await fixture.service.snapshot();
+        await fixture.service.claimTask(secondReview.id, 'system');
+        await fixture.service.completeTask(secondReview.id, fixture.accepted(), 'dt', { boundTaskId: secondReview.id });
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+
+        await expect(createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3'))
+          .rejects.toThrow(/no expected card|phase/i);
+        expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].filter(receipt =>
+          receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toHaveLength(0);
       } finally {
         await fixture.dispose();
-        await base.dispose();
       }
     });
 
     it('creates W3 only after exactly one persisted accepted current DT review', async () => {
-      const fixture = await reviewCompletionFixture();
-      const base = contractFixture();
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       try {
         await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
-        const projected = await fixture.service.snapshot();
-        const state = addFullChainContext(projected, fixture, base);
-        state.chains.set(fixture.chainId, {
-          ...state.chains.get(fixture.chainId)!,
-          capabilities: contractCapabilitySnapshot,
-        });
-        state.tasks.set(fixture.dt.id, {
-          ...state.tasks.get(fixture.dt.id)!,
-          status: 'done',
-        });
-        state.events.push({
-          seq: state.events.at(-1)!.seq + 1,
-          chainId: fixture.chainId,
-          taskId: fixture.dt.id,
-          kind: 'review/passed',
-          payload: {
-            reviewTaskId: fixture.dt.id,
-            targetTaskId: fixture.d.id,
-          },
-          author: 'system',
-          at: Date.now(),
-        });
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          {
-            chainId: fixture.chainId,
-            phase: 'dt',
-            sessionId: null,
-            waitingOn: 'task/completed',
-          },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        const action = nextContractAction({
-          board: state,
-          cursor: {
-            chainId: fixture.chainId,
-            phase: 'dt',
-            sessionId: null,
-            waitingOn: 'task/completed',
-          },
-        }, fixture.chainId);
-        expect(action).toMatchObject({
-          kind: 'coordinate',
-          phase: 'dt',
-          reason: 'review-accepted',
-        });
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(orchestrations.get(fixture.chainId)?.phase).toBe('w3');
-          expect(agents.followup).toHaveBeenCalled();
-          const submitted = agents.followup.mock.calls.at(-1)?.[0] as { content?: Array<{ text?: string }> } | undefined;
-          expect(submitted?.content?.map(block => block.text ?? '').join('\n')).toContain('NEXT_TASK_ASSIGNEE=w MODE=kb');
-          expect(created).toContainEqual({ assignee: 'w', mode: 'kb' });
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        const w3 = await createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3');
+        expect(w3).toMatchObject({ assignee: 'w', mode: 'kb', parents: [fixture.d.id] });
+        expect([...fixture.service.snapshotSync().runtime.phaseCards.values()]
+          .find(receipt => receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')?.taskId)
+          .toBe(w3.id);
       } finally {
         await fixture.dispose();
-        await base.dispose();
+      }
+    });
+
+    it.each(['reserved', 'active'] as const)('binds W3 admission to the accepted round for a %s attempt', async (attemptState) => {
+      const fixture = await reviewCompletionFixture({ phaseReady: true, humanAcceptance: true });
+      try {
+        await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
+        await prepareReviewFixtureForV2PhaseAdmission(fixture, true);
+        const state = fixture.service.snapshotSync();
+        const active = state.contracts?.active.get(fixture.chainId);
+        if (!active?.planRef) throw new Error('fixture requires active contract refs');
+        const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+        const plan = state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
+        if (!policy || !plan) throw new Error('fixture requires approved policy and plan');
+        const scenarios = humanAcceptanceScenariosOf({ policy, plan }).map(scenario => ({
+          ...scenario, operation: `按批准预期验证 ${scenario.ref}`, mandatory: true,
+        }));
+        const candidate = {
+          chainId: fixture.chainId, round: 1,
+          finalDTaskId: fixture.d.id, dtReviewTaskId: fixture.dt.id,
+          codeDigest: fixture.codeDigest,
+          candidateDigest: canonicalDigest({
+            finalDTaskId: fixture.d.id, dtReviewTaskId: fixture.dt.id,
+            codeDigest: fixture.codeDigest, policyRef: active.policyRef, planRef: active.planRef,
+          }),
+          contractRefs: [`policy:${active.policyRef.id}:${active.policyRef.revision}`, `plan:${active.planRef.id}:${active.planRef.revision}`],
+          scenarios,
+        };
+        await fixture.service.requestHumanAcceptance({ chainId: fixture.chainId, candidate }, 'system');
+        const passInput = {
+          chainId: fixture.chainId, round: candidate.round, candidateDigest: candidate.candidateDigest,
+          results: scenarios.map(scenario => ({
+            ref: scenario.ref, status: 'passed' as const, detail: 'synthetic service acceptance', evidenceRefs: [], updatedAt: 1,
+          })),
+        };
+        const confirmation = await fixture.service.grantAcceptanceConfirmation({
+          ...passInput,
+          source: {
+            kind: 'userQuestions', questionId: 'human-acceptance-pass', selected: '确认通过',
+            actionDigest: acceptancePassActionDigest(passInput),
+          },
+        }, 'human');
+        await fixture.service.recordHumanAcceptance({ ...passInput, confirmation }, 'human');
+
+        const target = { kind: 'orchestration' as const, chainId: fixture.chainId, phase: 'w3' as const };
+        const runtimeRound = await fixture.service.openRuntimeRound(target);
+        const identity = await fixture.service.reserveRuntimeAttempt(target, runtimeRound.id);
+        await fixture.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+          roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+        });
+        const staleRequest = {
+          chainId: fixture.chainId, phase: 'w3' as const, phaseRevision: 1,
+          createRequestId: 'w3-stale-acceptance-admission', callId: 'w3-stale-acceptance-call',
+        };
+        const staleAdmission = await fixture.service.issuePhaseCardAdmission(staleRequest);
+
+        // A second acceptance request has the same code digest but a newer
+        // acceptance round. Digest-only binding would incorrectly admit it.
+        const secondCandidate = { ...candidate, round: 2 };
+        await fixture.service.requestHumanAcceptance({ chainId: fixture.chainId, candidate: secondCandidate }, 'system');
+        const secondPassInput = {
+          chainId: fixture.chainId, round: secondCandidate.round, candidateDigest: secondCandidate.candidateDigest,
+          results: scenarios.map(scenario => ({
+            ref: scenario.ref, status: 'passed' as const, detail: 'synthetic second acceptance', evidenceRefs: [], updatedAt: 2,
+          })),
+        };
+        const secondConfirmation = await fixture.service.grantAcceptanceConfirmation({
+          ...secondPassInput,
+          source: {
+            kind: 'userQuestions', questionId: 'human-acceptance-pass', selected: '确认通过',
+            actionDigest: acceptancePassActionDigest(secondPassInput),
+          },
+        }, 'human');
+        await fixture.service.recordHumanAcceptance({ ...secondPassInput, confirmation: secondConfirmation }, 'human');
+
+        const beforeStaleCreate = fixture.service.snapshotSync().events.length;
+        await expect(fixture.service.createPhaseTask({
+          admission: staleAdmission,
+          chainId: fixture.chainId,
+          title: 'W3 stale acceptance',
+          createRequestId: staleRequest.createRequestId,
+          callId: staleRequest.callId,
+        }, 'v')).rejects.toThrow(/accepted candidate changed after W3 admission/i);
+        expect(fixture.service.snapshotSync().events).toHaveLength(beforeStaleCreate);
+
+        const currentRequest = {
+          chainId: fixture.chainId, phase: 'w3' as const, phaseRevision: 1,
+          createRequestId: 'w3-current-acceptance-admission', callId: 'w3-current-acceptance-call',
+        };
+        const currentAdmission = await fixture.service.issuePhaseCardAdmission(currentRequest);
+        const w3 = await fixture.service.createPhaseTask({
+          admission: currentAdmission, chainId: fixture.chainId, title: 'W3 current candidate',
+          createRequestId: currentRequest.createRequestId, callId: currentRequest.callId,
+        }, 'v');
+        await fixture.service.settleRuntimeAttempt(identity, 'success');
+        expect(w3.parents).toEqual([fixture.d.id]);
+        const receipt = [...fixture.service.snapshotSync().runtime.phaseCards.values()].find(value => value.taskId === w3.id);
+        expect(receipt).toMatchObject({
+          target,
+          acceptanceCandidateDigest: secondCandidate.candidateDigest,
+          acceptanceRound: secondCandidate.round,
+        });
+
+        const w3Target = { kind: 'task' as const, chainId: fixture.chainId, taskId: w3.id };
+        const w3Round = await fixture.service.openRuntimeRound(w3Target);
+        const w3Identity = await fixture.service.reserveRuntimeAttempt(w3Target, w3Round.id);
+        if (attemptState === 'active') {
+          await fixture.service.activateRuntimeAttempt(w3Identity, 1, 1, 0, new AbortController().signal, {
+            roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+          });
+        }
+        // A later acceptance round cannot authorize a W3 card created for round 2,
+        // even when its delivery digest is unchanged.
+        const thirdCandidate = { ...candidate, round: 3 };
+        await fixture.service.requestHumanAcceptance({ chainId: fixture.chainId, candidate: thirdCandidate }, 'system');
+        const thirdPassInput = { ...secondPassInput, round: thirdCandidate.round };
+        const thirdConfirmation = await fixture.service.grantAcceptanceConfirmation({
+          ...thirdPassInput,
+          source: {
+            kind: 'userQuestions', questionId: 'human-acceptance-pass', selected: '确认通过',
+            actionDigest: acceptancePassActionDigest(thirdPassInput),
+          },
+        }, 'human');
+        await fixture.service.recordHumanAcceptance({ ...thirdPassInput, confirmation: thirdConfirmation }, 'human');
+        if (attemptState === 'active') {
+          const before = fixture.service.snapshotSync().events.length;
+          const result = await fixture.service.recordRuntimeToolUse(w3Identity, {
+            callId: 'w3-stale-round-call', tool: 'kanban_complete', signatureDigest: 'c'.repeat(64),
+            contextDigest: 'b'.repeat(64), counterClass: 'ordinary',
+          });
+          expect(result).toMatchObject({ allowed: false, code: 'stale-attempt', detail: expect.stringMatching(/acceptance.*changed/i) });
+          expect(fixture.service.snapshotSync().events).toHaveLength(before);
+          return;
+        }
+        const create = vi.fn(async () => { throw new Error('stale W3 unexpectedly reached create'); });
+        const resume = vi.fn(async () => { throw new Error('stale W3 unexpectedly reached resume'); });
+        const persistence = { stat: vi.fn(async () => undefined), flush: vi.fn(async () => {}) };
+        const ctx = { get: (name: string) => name === 'agents'
+          ? { create, resume, get: () => undefined }
+          : name === 'sessionPersistence' ? persistence : undefined };
+        const gate = vi.spyOn(fixture.service, 'runtimeW3AdmissionBlocker');
+        const eventsBeforeDispatch = fixture.service.snapshotSync().events.length;
+        const runner = new AgentRunner(ctx as never, fixture.service,
+          stubConfigProvider({ storageDir: fixture.eventDir }), {} as never);
+        await runner.runTask(w3.id, w3Identity);
+        expect(gate).toHaveBeenCalledWith(w3.id);
+        expect(create).not.toHaveBeenCalled();
+        expect(resume).not.toHaveBeenCalled();
+        expect(fixture.service.runtimeW3AdmissionBlocker(w3.id)).toMatch(/acceptance.*(changed|stale)/i);
+        await expect(fixture.service.activateRuntimeAttempt(w3Identity, 1, 1, 0, new AbortController().signal, {
+          roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+        })).rejects.toThrow(/acceptance.*(changed|stale)/i);
+        expect(persistence.stat).toHaveBeenCalled();
+        expect(persistence.flush).not.toHaveBeenCalled();
+        expect(fixture.service.snapshotSync().events).toHaveLength(eventsBeforeDispatch);
+        const replay = new KanbanService(new FileEventStore(fixture.eventDir)).snapshotSync();
+        expect(replay.tasks.get(w3.id)?.status).toBe('ready');
+        expect([...replay.runtime.attempts.values()].find(attempt =>
+          attempt.identity.attemptId === w3Identity.attemptId)?.status).toBe('reserved');
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it('startup re-wake runs VOrchestrator to create one persisted W3 for the current accepted candidate', async () => {
+      const fixture = await reviewCompletionFixture({
+        phaseReady: true,
+        humanAcceptance: true,
+        runtimePhaseReceipts: true,
+        capabilities: contractCapabilitySnapshot,
+      });
+      try {
+        await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        const state = fixture.service.snapshotSync();
+        const active = state.contracts?.active.get(fixture.chainId);
+        if (!active?.planRef) throw new Error('fixture requires active contract refs');
+        const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+        const plan = state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
+        if (!policy || !plan) throw new Error('fixture requires approved policy and plan');
+        const scenarios = humanAcceptanceScenariosOf({ policy, plan }).map(scenario => ({
+          ...scenario, operation: `按批准预期验证 ${scenario.ref}`, mandatory: true,
+        }));
+        const candidate = {
+          chainId: fixture.chainId, round: 1,
+          finalDTaskId: fixture.d.id, dtReviewTaskId: fixture.dt.id,
+          codeDigest: fixture.codeDigest,
+          candidateDigest: canonicalDigest({
+            finalDTaskId: fixture.d.id, dtReviewTaskId: fixture.dt.id,
+            codeDigest: fixture.codeDigest, policyRef: active.policyRef, planRef: active.planRef,
+          }),
+          contractRefs: [`policy:${active.policyRef.id}:${active.policyRef.revision}`, `plan:${active.planRef.id}:${active.planRef.revision}`],
+          scenarios,
+        };
+        await fixture.service.requestHumanAcceptance({ chainId: fixture.chainId, candidate }, 'system');
+        const passInput = {
+          chainId: fixture.chainId, round: candidate.round, candidateDigest: candidate.candidateDigest,
+          results: scenarios.map(scenario => ({
+            ref: scenario.ref, status: 'passed' as const, detail: 'synthetic service acceptance', evidenceRefs: [], updatedAt: 1,
+          })),
+        };
+        const confirmation = await fixture.service.grantAcceptanceConfirmation({
+          ...passInput,
+          source: {
+            kind: 'userQuestions', questionId: 'human-acceptance-pass', selected: '确认通过',
+            actionDigest: acceptancePassActionDigest(passInput),
+          },
+        }, 'human');
+        await fixture.service.recordHumanAcceptance({ ...passInput, confirmation }, 'human');
+
+        const toolEvents: Array<{ name: string; arguments?: Record<string, unknown> }> = [];
+        const pending: Promise<void>[] = [];
+        const agent = {
+          session: { events: toolEvents },
+          followup: vi.fn(() => {
+            pending.push((async () => {
+              // This fixture activates a synthetic orchestration attempt; the test
+              // exercises service admission, not a live Host pre-step.
+              await createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3 after startup recovery');
+              toolEvents.push({ name: 'kanban_create', arguments: { assignee: 'w', mode: 'kb' } });
+            })());
+          }),
+          whenIdle: vi.fn(async () => { await Promise.all(pending); }),
+        };
+        const agents = {
+          create: vi.fn(async (options: unknown) => {
+            const setup = (options as { setup?: (ctx: never, agent: never) => Promise<void> }).setup;
+            await setup?.(fakeVSetupCtx() as never, agent as never);
+            return { agent };
+          }),
+          resume: vi.fn(async () => ({ agent })),
+        };
+        const orchestrations = new Map<string, ChainOrchestration>([[fixture.chainId, {
+          chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed',
+        }]]);
+        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
+        const startupLogs: string[] = [];
+        await startupRewakeExecutingChains(
+          await fixture.service.snapshot(),
+          chainId => orchestrator.wakeV(chainId),
+          line => startupLogs.push(line),
+        );
+
+        const replayed = new KanbanService(
+          new FileEventStore(fixture.eventDir), undefined, undefined,
+          (task, replayState) => resolveReviewDeliveryContext(replayState, task, 'dt'),
+        );
+        replayed.setContractArtifactStore(fixture.artifacts);
+        const restoredCursor = new Map<string, ChainOrchestration>([[fixture.chainId, {
+          chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed',
+        }]]);
+        const restartedOrchestrator = contractOrchestrator(replayed, agents as never, restoredCursor);
+        await startupRewakeExecutingChains(
+          await replayed.snapshot(),
+          chainId => restartedOrchestrator.wakeV(chainId),
+          line => startupLogs.push(line),
+        );
+        expect(agents.create).toHaveBeenCalledTimes(1);
+        const finalReplay = new KanbanService(
+          new FileEventStore(fixture.eventDir), undefined, undefined,
+          (task, replayState) => resolveReviewDeliveryContext(replayState, task, 'dt'),
+        );
+        finalReplay.setContractArtifactStore(fixture.artifacts);
+        const replayedState = await finalReplay.snapshot();
+        const w3Receipts = [...replayedState.runtime.phaseCards.values()].filter(receipt =>
+          receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3');
+        expect(startupLogs).toContain('[startup-rewake] executing chain=' + fixture.chainId);
+        expect(agents.create).toHaveBeenCalledTimes(1);
+        expect(w3Receipts).toHaveLength(1);
+        expect(w3Receipts[0]).toMatchObject({
+          taskId: replayedState.tasks.get(w3Receipts[0]!.taskId)?.id,
+          acceptanceCandidateDigest: candidate.candidateDigest,
+          acceptanceRound: candidate.round,
+        });
+        expect(replayedState.tasks.get(w3Receipts[0]!.taskId)?.parents).toEqual([fixture.d.id]);
+        expect(replayedState.events.some(event => event.kind === 'task/created'
+          && event.taskId === w3Receipts[0]!.taskId
+          && typeof event.payload['phaseCardCommit'] === 'object')).toBe(true);
+      } finally {
+        await fixture.dispose();
       }
     });
 
     it('creates no W3 when no D parent has an accepted delivery review', async () => {
-      const fixture = await reviewCompletionFixture();
-      const base = contractFixture();
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       try {
-        const projected = await fixture.service.snapshot();
-        const state = addFullChainContext(projected, fixture, base);
-        state.chains.set(fixture.chainId, {
-          ...state.chains.get(fixture.chainId)!,
-          capabilities: contractCapabilitySnapshot,
-        });
-        state.tasks.set(fixture.dt.id, { ...state.tasks.get(fixture.dt.id)!, status: 'done' });
-        const reworkD = {
-          ...state.tasks.get(fixture.d.id)!,
-          id: 'd-v-rework-no-review',
-          parents: ['w2-v-dt-authority'],
-          reworkOfTaskId: fixture.d.id,
-          status: 'done' as const,
-        };
-        state.tasks.set(reworkD.id, reworkD);
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          { chainId: fixture.chainId, phase: 'w3', sessionId: null, waitingOn: 'task/completed' },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(created).not.toContainEqual({ assignee: 'w', mode: 'kb' });
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        await expect(createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3'))
+          .rejects.toThrow(/no expected card|phase/i);
+        expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].some(receipt =>
+          receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toBe(false);
       } finally {
         await fixture.dispose();
-        await base.dispose();
       }
     });
 
     it('creates no W3 while the D is still running even if the saved V cursor is w3', async () => {
-      const fixture = await reviewCompletionFixture({ completeD: false });
+      const fixture = await reviewCompletionFixture({ completeD: false, phaseReady: true });
       try {
-        const state = addPersistedChainContext(await fixture.service.snapshot(), fixture.chainId, fixture.worktreeDir);
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          { chainId: fixture.chainId, phase: 'w3', sessionId: null, waitingOn: 'task/completed' },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(state.tasks.get(fixture.d.id)?.status).toBe('running');
-          expect(created).not.toContainEqual({ assignee: 'w', mode: 'kb' });
-          expect(agents.followup).not.toHaveBeenCalled();
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        expect(fixture.service.snapshotSync().tasks.get(fixture.d.id)?.status).toBe('running');
+        await expect(createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3'))
+          .rejects.toThrow(/no expected card|phase|parent/i);
+        expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].some(receipt =>
+          receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toBe(false);
       } finally {
         await fixture.dispose();
       }
     });
 
     it('creates W3 from the accepted rework D after the real persisted D completion gate', async () => {
-      const fixture = await reviewCompletionFixture();
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       const base = contractFixture();
       try {
         const { reworkD, reviewDt, reviewRecord, state } = await completePersistedRework(fixture, base);
@@ -1571,136 +2017,37 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
         expect(state.tasks.get(reworkD.id)?.parents).toEqual([fixture.d.id]);
         expect(state.tasks.get(reviewDt.id)?.status).toBe('done');
         expect(state.tasks.get(reworkD.id)?.status).toBe('done');
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          { chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed' },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(created).toContainEqual({ assignee: 'w', mode: 'kb' });
-          const submitted = agents.followup.mock.calls.at(-1)?.[0] as { content?: Array<{ text?: string }> } | undefined;
-          const text = submitted?.content?.map(block => block.text ?? '').join('\n') ?? '';
-          expect(text).toContain(`PARENT_DEPS=["${reworkD.id}"]`);
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        const w3 = await createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3 after accepted rework');
+        expect(w3.parents).toEqual([reworkD.id]);
       } finally {
         await fixture.dispose();
         await base.dispose();
       }
     });
 
-    it('creates no W3 when both the root D and rework D have accepted delivery reviews', async () => {
-      const fixture = await reviewCompletionFixture();
+    it('creates W3 from the accepted rework when the replaced root D also has a historical accepted review', async () => {
+      const fixture = await reviewCompletionFixture({ phaseReady: true });
       const base = contractFixture();
       try {
-        await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
-        const projected = await fixture.service.snapshot();
-        const reworkD = reviewTask({
-          id: 'd-both-accepted-rework', chainId: fixture.chainId, assignee: 'd', mode: 'execute',
-          parents: ['w2-v-dt-authority'], reworkOfTaskId: fixture.d.id, status: 'done',
+        const { reworkD } = await completePersistedRework(fixture, base);
+        const secondReview = reviewTask({
+          id: 'dt-root-also-accepted', chainId: fixture.chainId, assignee: 'dt',
+          mode: 'review-impl', parents: [fixture.d.id], status: 'todo',
         });
-        const firstReview = projected.contracts!.reviews.get(fixture.dt.id)!;
-        projected.contracts!.reviews.set('dt-both-accepted-rework', {
-          ...firstReview,
-          reviewTaskId: 'dt-both-accepted-rework',
-          target: { ...firstReview.target, taskId: reworkD.id },
-          result: { ...firstReview.result, path: 'objects/dt-both-accepted-rework.json' },
-        });
-        projected.tasks.set(reworkD.id, reworkD);
-        projected.tasks.set('dt-both-accepted-rework', reviewTask({
-          id: 'dt-both-accepted-rework', chainId: fixture.chainId, assignee: 'dt', mode: 'review-impl',
-          parents: [reworkD.id], status: 'done',
-        }));
-        const secondReviewTask = projected.tasks.get('dt-both-accepted-rework')!;
-        projected.events.push(
-          taskCreatedEvent(reworkD, projected.events.at(-1)!.seq + 1),
-          {
-            seq: projected.events.at(-1)!.seq + 2,
-            chainId: fixture.chainId,
-            taskId: reworkD.id,
-            kind: 'task/claimed',
-            payload: {},
-            author: 'system',
-            at: 21,
-          },
-          {
-            seq: projected.events.at(-1)!.seq + 3,
-            chainId: fixture.chainId,
-            taskId: reworkD.id,
-            kind: 'task/completed',
-            payload: {
-              summary: 'synthetic competing rework delivery',
-              completedAt: 22,
-              metadata: {
-                changed_files: ['a.ts'], commit_hash: 'd'.repeat(40),
-                branch: base.code.branch, worktree_dir: base.code.worktreeDir,
-                tdd: { items: [] },
-              },
-            },
-            author: 'd',
-            at: 22,
-          },
-          taskCreatedEvent(secondReviewTask, projected.events.at(-1)!.seq + 4),
-          {
-            seq: projected.events.at(-1)!.seq + 5,
-            chainId: fixture.chainId,
-            taskId: 'dt-both-accepted-rework',
-            kind: 'task/claimed',
-            payload: {},
-            author: 'system',
-            at: 23,
-          },
-          {
-            seq: projected.events.at(-1)!.seq + 6,
-            chainId: fixture.chainId,
-            taskId: 'dt-both-accepted-rework',
-            kind: 'task/completed',
-            payload: { summary: 'synthetic competing review', completedAt: 24, metadata: {} },
-            author: 'dt',
-            at: 24,
-          },
-          {
-            seq: projected.events.at(-1)!.seq + 7,
-            chainId: fixture.chainId,
-            taskId: secondReviewTask.id,
-            kind: 'contract/review-recorded',
-            payload: {
-              chainId: fixture.chainId,
-              review: projected.contracts!.reviews.get('dt-both-accepted-rework'),
-            },
-            author: 'system',
-            at: 25,
-          },
-        );
-        const state = addPersistedChainContext(projected, fixture.chainId, fixture.worktreeDir);
-        state.chains.set(fixture.chainId, { ...state.chains.get(fixture.chainId)!, capabilities: contractCapabilitySnapshot });
-        expect([...state.contracts!.reviews.values()].filter(review => review.reasonKind === 'accepted'
-          && review.target.kind === 'delivery')).toHaveLength(2);
-        const chainDIds = [...state.tasks.values()]
-          .filter(task => task.chainId === fixture.chainId && task.assignee === 'd' && task.mode === 'execute')
-          .map(task => task.id);
-        const orchestrations = new Map<string, ChainOrchestration>([[
-          fixture.chainId,
-          { chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed' },
-        ]]);
-        const created: Array<{ assignee: string; mode: string }> = [];
-        const agents = authorityAgents(created);
-        const orchestrator = contractOrchestrator(fixture.service, agents as never, orchestrations);
-        const snapshot = vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
-        try {
-          await orchestrator.wakeV(fixture.chainId);
-          expect(chainDIds).toHaveLength(2);
-          expect(created).not.toContainEqual({ assignee: 'w', mode: 'kb' });
-        } finally {
-          snapshot.mockRestore();
-          orchestrator.dispose();
-        }
+        await fixture.store.append(taskCreatedEvent(secondReview, 100));
+        await fixture.service.snapshot();
+        await fixture.service.claimTask(secondReview.id, 'system');
+        const rootReview = fixture.accepted({ target: {
+          kind: 'delivery', taskId: fixture.d.id, policyRef: fixture.policyRef,
+          planRef: fixture.planRef, codeDigest: fixture.codeDigest,
+        } });
+        await fixture.service.completeTask(secondReview.id, rootReview, 'dt', { boundTaskId: secondReview.id });
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+
+        const w3 = await createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3 from accepted rework');
+        expect(w3.parents).toEqual([reworkD.id]);
+        expect(fixture.service.snapshotSync().tasks.get(reworkD.id)?.status).toBe('done');
       } finally {
         await fixture.dispose();
         await base.dispose();
@@ -2248,12 +2595,16 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
         });
         await svc.snapshot();
       };
-      const originalPlan = await svc.createTask({ chainId: chain.id, title: 'P original', assignee: 'p', mode: 'openspec' }, 'v');
+      const originalPlan = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'P original', assignee: 'p', mode: 'openspec',
+      });
       await persistCompletedHandoff(originalPlan.id, 'p', 'plan', {
         artifacts_path: '/ws/plan.md', pt_decision: { needed: true, reason: 'cross-module contract' },
       }, 1);
 
-      const firstReview = await svc.createTask({ chainId: chain.id, title: 'PT first review', assignee: 'pt', mode: 'review-plan' }, 'v');
+      const firstReview = await seedV2ContextTask(svc, store, chain.id, {
+        title: 'PT first review', assignee: 'pt', mode: 'review-plan', parents: [originalPlan.id],
+      });
       await persistCompletedHandoff(firstReview.id, 'pt', 'first PT result', {
         artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'initial issue', detail: 'missing plan detail', resolved: false }] },
       }, 2);
@@ -2287,22 +2638,19 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
         artifacts_path: '/ws/plan-v2.md', review_evidence: { verdict: 'fail', issues: legacyAndNewHighIssues },
       }, 4);
 
-      const agents = fakeV(svc, chain.id, 'no-create');
-      const orchMap = new Map<string, ChainOrchestration>([[chain.id, { chainId: chain.id, phase: 'pt', sessionId: null, waitingOn: 'task/completed' }]]);
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      await orch.wakeV(chain.id);
-
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'pt', sessionId: null, waitingOn: 'task/completed' };
+      const stateBefore = await svc.snapshot();
+      await expect(handleReviewCompletion({ kanban: svc, configProvider: stubConfigProvider() }, chain.id,
+        orch, secondReview, stateBefore)).resolves.toBe('gave-up');
       const state = await svc.snapshot();
       const secondReviewEvents = state.events.filter(event => event.chainId === chain.id && event.taskId === secondReview.id
         && (event.kind === 'review/failed' || event.kind === 'review/passed'));
       expect(secondReviewEvents).toEqual([]);
       expect(state.tasks.get(originalPlan.id)?.reviewStatus).toBe('failed');
-      expect(orchMap.get(chain.id)?.phase).toBe('pt');
       expect([...state.tasks.values()].some(task => task.reworkReviewTaskId === secondReview.id && task.assignee === 'p')).toBe(false);
       expect([...state.tasks.values()].some(task => task.assignee === 'w' && task.mode === 'kb')).toBe(false);
       expect(state.events.some(event => event.chainId === chain.id && event.kind === 'task/commented'
         && String(event.payload['body'] ?? '').includes('[review-final] 收敛闸'))).toBe(false);
-      expect(agents.followup).not.toHaveBeenCalled();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -2439,11 +2787,11 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     const { svc, dir, chain, card } = await freshChain();
     try {
       // 仿宿主 installModelSelection：fake agentCtx.on('agent/request', ...) 捕获 waterfall 监听器
-      const listeners: Array<(payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>> = [];
+      const listeners = new Map<string, unknown>();
       const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } };
       const agents = {
         create: vi.fn(async (opts: { setup?: (c: unknown) => Promise<void> }) => {
-          await opts.setup?.(fakeVSetupCtx((_e: string, l: unknown) => { listeners.push(l as never); return () => {}; }) as never);
+          await opts.setup?.(fakeVSetupCtx((event: string, listener: unknown) => { listeners.set(event, listener); return () => {}; }) as never);
           return { agent };
         }),
         resume: vi.fn(async () => ({ agent })),
@@ -2453,11 +2801,153 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       await svc.approveSpecCard(card.id, 'human');
       await orch.wakeV(chain.id); // p 阶段触发 getVAgent → create 带 setup
       // setup 被调用 → waterfall 已注册（fake agents 未调用 setup 时此断言失败）
-      expect(listeners).toHaveLength(1);
-      const resolved = await listeners[0]({}, async () => ({ provider: 'x', model: 'y' }));
+      expect([...listeners.keys()].sort()).toEqual(['agent/pre-step', 'agent/request']);
+      const requestListener = listeners.get('agent/request') as (
+        payload: unknown, next: () => Promise<Record<string, unknown>>,
+      ) => Promise<Record<string, unknown>>;
+      const resolved = await requestListener({}, async () => ({ provider: 'x', model: 'y' }));
       expect(resolved.reasoningEffort).toBe('high');
       expect(resolved.provider).toBe('x'); // 其余字段保留
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('activates an adopted V orchestration attempt only from the admitted host pre-step facts', async () => {
+    const contract = contractFixture();
+    const fixture = await freshContractV2Chain(contract.code.worktreeDir);
+    const { svc, chain } = fixture;
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await fixture.store.append({
+        chainId: chain.id, taskId: null, kind: 'runtime/adopted', author: 'system', at: Date.now(),
+        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+      });
+      await svc.snapshot();
+      const target = { kind: 'orchestration' as const, chainId: chain.id, phase: 'p' as const };
+      await svc.openRuntimeRound(target);
+      const handlers = new Map<string, unknown>();
+      const sessionId = `kbn-v-${chain.id}`;
+      const agent = {
+        followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+        session: { header: { id: sessionId }, seq: 23, events: [], append: vi.fn() },
+      };
+      const agents = {
+        create: vi.fn(async (options: { setup?: (context: unknown, agent?: unknown) => Promise<void> }) => {
+          await options.setup?.(fakeVSetupCtx((event, listener) => {
+            handlers.set(event, listener);
+            return () => handlers.delete(event);
+          }) as never, agent as never);
+          return { agent };
+        }),
+        resume: vi.fn(async () => ({ agent })),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: '', waitingOn: null };
+      await getVAgent({
+        ctx: fakeWsCtx() as never,
+        kanban: svc,
+        agents: agents as never,
+        configProvider: stubConfigProvider(),
+        defaultModel: undefined,
+        wiki: {} as never,
+      }, orch);
+
+      const preStep = handlers.get('agent/pre-step') as ((
+        payload: {
+          agent: { session: { header: { id: string }; seq: number } };
+          turn: number; step: number; signal: AbortSignal; messages: unknown[];
+        },
+        next: () => Promise<{ kind: 'reject' } | { kind: 'enter'; messages: unknown[] }>,
+      ) => Promise<unknown>) | undefined;
+      expect(preStep).toBeTypeOf('function');
+      const signal = new AbortController().signal;
+      const payload = {
+        agent: { session: { header: { id: sessionId }, seq: 23 } },
+        turn: 7, step: 3, signal,
+        messages: [{ id: 'v-message', role: 'user', content: [{ type: 'text', text: 'create the next stage card' }], source: { kind: 'user' } }],
+      };
+      await expect(preStep!(payload, async () => ({ kind: 'reject' }))).resolves.toEqual({ kind: 'reject' });
+      expect([...svc.snapshotSync().runtime.attempts.values()].filter(value =>
+        value.identity.target.kind === 'orchestration' && value.identity.target.chainId === chain.id
+        && value.status === 'active')).toHaveLength(0);
+
+      await preStep!(payload, async () => ({ kind: 'enter', messages: payload.messages }));
+      const active = [...svc.snapshotSync().runtime.attempts.values()].find(value =>
+        value.identity.target.kind === 'orchestration' && value.identity.target.chainId === chain.id);
+      expect(active).toMatchObject({ status: 'active', turn: 7, step: 3, identity: { sessionId } });
+
+      const createTool = buildKanbanTools(svc, () => ({ actor: 'v' }))
+        .find(tool => tool.name === 'kanban_create');
+      expect(createTool).toBeDefined();
+      const created = await createTool!.execute({
+        chainId: chain.id, title: 'P from admitted V host turn', assignee: 'p', mode: 'openspec',
+      }, { agent, callId: 'host-call-v-p-1', signal } as never);
+      expect(created).toMatchObject({ chainId: chain.id, assignee: 'p', mode: 'openspec' });
+      const afterCreate = svc.snapshotSync();
+      const phaseReceipt = [...afterCreate.runtime.phaseCards.values()].find(receipt =>
+        receipt.target.chainId === chain.id && receipt.callId === 'host-call-v-p-1');
+      expect(phaseReceipt).toMatchObject({
+        target: { chainId: chain.id, phase: 'p' },
+        callId: 'host-call-v-p-1', assignee: 'p', mode: 'openspec',
+        taskId: (created as { id: string }).id,
+      });
+      expect(active).toMatchObject({ status: 'active', turn: 7, step: 3, identity: { sessionId } });
+      const activationEvent = afterCreate.events.find(event => event.kind === 'runtime/attempt-started'
+        && event.chainId === chain.id);
+      expect(activationEvent?.payload).toMatchObject({
+        turn: 7, step: 3, sessionStartSeq: 23, identity: { sessionId },
+        roleContextDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        taskFactsDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    } finally {
+      await contract.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves legacy V host pre-step behavior on the existing path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'legacy-v-prestep-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    const chain = await svc.createChain({
+      title: 'legacy V pre-step', ownerSessionId: 'owner', workspaceDir: '/ws/main',
+    }, 'human');
+    const handlers = new Map<string, unknown>();
+    const sessionId = `kbn-v-${chain.id}`;
+    const agent = {
+      followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+      session: { header: { id: sessionId }, seq: 3, events: [], append: vi.fn() },
+    };
+    const agents = {
+      create: vi.fn(async (options: { setup?: (context: unknown, agent?: unknown) => Promise<void> }) => {
+        await options.setup?.(fakeVSetupCtx((event, listener) => {
+          handlers.set(event, listener);
+          return () => handlers.delete(event);
+        }) as never, agent as never);
+        return { agent };
+      }),
+      resume: vi.fn(async () => ({ agent })),
+    };
+    const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: '', waitingOn: null };
+    try {
+      await getVAgent({
+        ctx: fakeWsCtx() as never, kanban: svc, agents: agents as never,
+        configProvider: stubConfigProvider(), defaultModel: undefined, wiki: {} as never,
+      }, orch);
+      const preStep = handlers.get('agent/pre-step') as ((
+        payload: {
+          agent: { session: { header: { id: string }; seq: number } };
+          turn: number; step: number; signal: AbortSignal; messages: unknown[];
+        },
+        next: () => Promise<{ kind: 'reject' } | { kind: 'enter'; messages: unknown[] }>,
+      ) => Promise<unknown>) | undefined;
+      expect(preStep).toBeTypeOf('function');
+      const messages = [{ id: 'legacy-message', role: 'user', content: [{ type: 'text', text: 'continue' }] }];
+      await expect(preStep!({
+        agent: { session: { header: { id: sessionId }, seq: 3 } },
+        turn: 1, step: 1, signal: new AbortController().signal, messages,
+      }, async () => ({ kind: 'enter', messages }))).resolves.toMatchObject({ kind: 'enter' });
+      expect([...svc.snapshotSync().runtime.attempts.values()]).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('attaches V session to chain workspace after create', async () => {

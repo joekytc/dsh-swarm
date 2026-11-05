@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest, type PlanBody, type PolicyBody, type Ref, type RunRecord } from '../../src/domain/execution-contract.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { nextContractAction } from '../../src/dispatcher/phase-model.js';
 import type { ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
@@ -106,7 +106,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
       };
       const artifactsPath = join(dir, 'openspec', 'changes', 'a');
 
-      const p = await service.createTask({
+      const p = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
       }, 'v');
       await service.claimTask(p.id, 'system');
@@ -138,7 +138,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
 
       // The D delivery needs a persisted GREEN run for the DT review target to
       // resolve a current code digest.
-      const w2 = await service.createTask({
+      const w2 = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb', parents: [p.id],
       }, 'v');
       await service.claimTask(w2.id, 'system');
@@ -182,7 +182,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
         completedAt: Date.now(),
       }, 'w', { boundTaskId: w2.id });
 
-      const d = await service.createTask({
+      const d = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', parents: [w2.id],
       }, 'v');
       await service.claimTask(d.id, 'system');
@@ -417,7 +417,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
         completedAt: Date.now(),
       }, 'd', { boundTaskId: d.id });
 
-      const dt = await service.createTask({
+      const dt = await createDownstreamFixtureTask(service, {
         chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id],
       }, 'v');
       await service.claimTask(dt.id, 'system');

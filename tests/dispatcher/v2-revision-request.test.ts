@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { FileEventStore } from "../../src/domain/event-store.js";
 import { KanbanService } from "../../src/domain/kanban-service.js";
 import { canonicalDigest, type PlanBody, type PolicyBody, type RevisionCandidateRecord } from "../../src/domain/execution-contract.js";
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
 import { MemoryExecutionArtifacts } from "../helpers/contract-execution-fixture.js";
 import { createContractRecovery } from "../../src/services/contract-recovery.js";
 import { createContractRecoveryPorts } from "../../src/services/contract-recovery-ports.js";
@@ -13,6 +13,7 @@ import { FileContractArtifactStore } from "../../src/services/contract-artifacts
 import { registerMainSessionTools } from "../../src/tools/main-session-tools.js";
 import { DEFAULT_PREFIX_ROUTES } from "../../src/config.js";
 import { AgentRunner } from "../../src/dispatcher/agent-runner.js";
+import { tddPlanSha256 } from "../../src/domain/tdd-plan.js";
 
 const RISK_KEYS = [
   "security-data", "shared-contract", "state-concurrency",
@@ -39,6 +40,7 @@ async function v2Chain(
   dir: string,
   artifacts: MemoryExecutionArtifacts = new MemoryExecutionArtifacts(),
   withRepoAttachment = false,
+  claimDelivery = true,
 ) {
   service.setContractArtifactStore(artifacts);
   const policyBody: PolicyBody = {
@@ -83,7 +85,7 @@ async function v2Chain(
     }],
     constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
   };
-  const plan = await service.createTask({ chainId: chain.id, title: "P", assignee: "p", mode: "openspec" }, "v");
+  const plan = await createDownstreamFixtureTask(service, { chainId: chain.id, title: "P", assignee: "p", mode: "openspec" }, "v");
   await service.claimTask(plan.id, "system");
   const planRef = { id: "plan-" + plan.id, revision: 1, digest: canonicalDigest(planBody) };
   await service.completeTask(plan.id, {
@@ -101,15 +103,45 @@ async function v2Chain(
     },
     completedAt: Date.now(),
   }, "p", { boundTaskId: plan.id });
-  const d = await service.createTask({
+  const d = await createDownstreamFixtureTask(service, {
     chainId: chain.id, title: "D", assignee: "d", mode: "execute", parents: [plan.id],
     ...(withRepoAttachment ? { body: `TARGET_REPO=${dir}` } : {}),
   }, "v");
-  await service.claimTask(d.id, "system");
+  if (claimDelivery) await service.claimTask(d.id, "system");
   return { chain, plan, d, planBody, planRef, policyRef, policyBody, artifacts };
 }
 
 describe("v2 D method revision request (T08 D-1)", () => {
+  it.each(["tdd-plan-review-required: scope changed", "gave_up: gate bounced 3 times"]) (
+    "does not recover an adopted V2 blocker through TDD amendment: %s",
+    async reason => {
+      const dir = mkdtempSync(join(tmpdir(), "v2-tdd-amend-blocked-"));
+      const service = new KanbanService(new FileEventStore(dir), undefined, new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance");
+      try {
+        const { chain, d } = await v2Chain(service, dir, undefined, false, false);
+        const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+        const round = await service.openRuntimeRound(target);
+        const identity = await service.reserveRuntimeAttempt(target, round.id);
+        await service.blockRuntimeTask(identity, reason);
+        const before = service.snapshotSync();
+        const card = before.specCards.get(before.chains.get(chain.id)!.specCardId!)!;
+        const plan = { version: 1 as const, mode: "unavailable" as const, unavailable: { reason: "confirmed changed scope", evidence: ["policy"] } };
+        const approval = { source: "userQuestions" as const, chainId: chain.id, specCardId: card.id, revision: card.tddPlanRevision ?? 0, planSha256: tddPlanSha256(plan) };
+        await expect(service.amendSpecCardTddPlan(card.id, card.tddPlanRevision ?? 0, plan, "confirmed", "human", { resumeTaskId: d.id, approval }))
+          .rejects.toThrow(/verified V2 blocked disposition/i);
+        const after = service.snapshotSync();
+        expect(after.events).toEqual(before.events);
+        expect(after.specCards.get(card.id)).toEqual(card);
+        expect(after.tasks.get(d.id)?.status).toBe("blocked");
+        const replayed = new KanbanService(new FileEventStore(dir)).snapshotSync();
+        expect(replayed.events).toEqual(before.events);
+        expect(replayed.tasks.get(d.id)?.status).toBe("blocked");
+        const amended = await service.amendSpecCardTddPlan(card.id, card.tddPlanRevision ?? 0, plan, "confirmed", "human", { approval });
+        expect(amended.tddPlanRevision).toBe(1);
+        expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    },
+  );
   it("persists the revision request and the task/blocked in one batch", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-revision-request-"));
     const service = new KanbanService(
@@ -164,6 +196,52 @@ describe("v2 D method revision request (T08 D-1)", () => {
       const active = state.contracts!.active.get(chain.id)!;
       expect(canonicalDigest(active.policyRef)).toBe(canonicalDigest(policyRef));
       expect(canonicalDigest(active.planRef)).toBe(canonicalDigest(planRef));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps new runtime revision blocks unchanged until verified recovery is available", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-blocked-control-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const { chain, d, artifacts, policyRef, planRef, planBody, policyBody } = await v2Chain(service, dir);
+      expect(service.snapshotSync().runtime.adoptedChains.get(chain.id)?.deliveryAnchorVersion).toBe(1);
+      const candidate: RevisionCandidateRecord = {
+        id: "rev-blocked-control",
+        ref: { id: "rev-blocked-control", revision: 1, digest: canonicalDigest("blocked-control") },
+        artifact: await artifacts.putJson({ candidate: "narrower method" }),
+        requestingTaskId: d.id, policyRef, planRef, codeDigest: "a".repeat(64),
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
+      const body: PlanBody = {
+        ...planBody, items: [{ ...planBody.items[0]!, argv: ["test", "--", "item-a.test.ts", "--narrow"] }],
+      };
+      const approval = {
+        id: "approval-blocked-control", requestId: "approval-request-blocked-control",
+        candidateDigest: candidate.ref.digest,
+        context: { kind: "amendment" as const, chainId: chain.id, taskId: d.id, policyRef, planRef, codeDigest: candidate.codeDigest },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      const before = structuredClone(service.snapshotSync().events);
+      const active = structuredClone(service.snapshotSync().contracts!.active.get(chain.id));
+      await expect(service.approveRevision({
+        candidateId: candidate.id, approval,
+        policy: { ref: policyRef, body: policyBody, previous: null, sourceRefs: ["approval-a"] } as never,
+        plan: { ref: { id: planRef.id, revision: planRef.revision + 1, digest: canonicalDigest(body) }, body, previous: planRef, sourceRefs: ["analysis-a"] },
+      })).rejects.toThrow(/verified V2 blocked disposition control is unavailable/);
+      const state = service.snapshotSync();
+      expect(state.events).toEqual(before);
+      expect(state.tasks.get(d.id)?.status).toBe("blocked");
+      expect(state.contracts!.active.get(chain.id)).toEqual(active);
+      expect(state.contracts!.consumedApprovals.has(approval.id)).toBe(false);
+      expect(state.contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("requested");
+      const restarted = new KanbanService(new FileEventStore(dir), undefined, new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance");
+      expect(restarted.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+      expect(restarted.snapshotSync().events).toEqual(before);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

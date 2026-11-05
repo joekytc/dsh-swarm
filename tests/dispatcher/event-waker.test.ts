@@ -35,6 +35,66 @@ describe('EventWaker', () => {
     expect(wakes).toEqual(['ch_1']);
   });
 
+  it('coalesces concurrent acceptance outcomes per chain while another chain wakes independently', async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const wakes: string[] = [];
+    const acceptanceRounds: boolean[] = [];
+    const waker = new EventWaker({}, {} as never);
+    waker.setWakeImpl(async (chainId, acceptance) => {
+      wakes.push(chainId);
+      acceptanceRounds.push(acceptance);
+      if (wakes.length === 1) await gate;
+    });
+
+    const active = waker.onEvent(ev(1, 'task/completed', 'ch_1'));
+    const passed = waker.onEvent(ev(2, 'acceptance/passed', 'ch_1'));
+    const failed = waker.onEvent(ev(3, 'acceptance/failed', 'ch_1'));
+    await waker.onEvent(ev(4, 'task/completed', 'ch_2'));
+    expect(wakes).toEqual(['ch_1', 'ch_2']);
+    release();
+    await Promise.all([active, passed, failed]);
+    expect(wakes).toEqual(['ch_1', 'ch_2', 'ch_1']);
+    expect(acceptanceRounds).toEqual([false, false, true]);
+  });
+
+  it('keeps acceptance pending until its own follow-up round completes', async () => {
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let calls = 0;
+    const waker = new EventWaker({}, {} as never);
+    waker.setWakeImpl(async () => { calls++; await (calls === 1 ? firstGate : secondGate); });
+    const first = waker.onEvent(ev(1, 'task/completed', 'ch_1'));
+    let accepted = false;
+    const acceptance = waker.onEvent(ev(2, 'acceptance/passed', 'ch_1')).then(() => { accepted = true; });
+    await Promise.resolve();
+    expect(accepted).toBe(false);
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(calls).toBe(2);
+    expect(accepted).toBe(false);
+    releaseSecond();
+    await Promise.all([first, acceptance]);
+    expect(accepted).toBe(true);
+  });
+
+  it('reports a follow-up failure to the matching acceptance caller', async () => {
+    let release!: () => void;
+    const firstGate = new Promise<void>((resolve) => { release = resolve; });
+    const failure = new Error('follow-up failed');
+    let calls = 0;
+    const waker = new EventWaker({}, {} as never);
+    waker.setWakeImpl(async () => { if (++calls === 1) await firstGate; else throw failure; });
+    const first = waker.onEvent(ev(1, 'task/completed', 'ch_1'));
+    const firstResult = expect(first).rejects.toBe(failure);
+    const acceptance = waker.onEvent(ev(2, 'acceptance/failed', 'ch_1'));
+    const acceptanceResult = expect(acceptance).rejects.toBe(failure);
+    release();
+    await Promise.all([firstResult, acceptanceResult]);
+  });
+
   it('replays a waiver wake that arrives while the chain wake is in flight', async () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => { release = resolve; });

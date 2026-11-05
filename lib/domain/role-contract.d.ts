@@ -53,6 +53,16 @@ export interface RoleContractRecovery {
     checkpoint: string | null;
     nextAction: string;
     userComment: string | null;
+    /**
+     * The human continuation note of the recovery request, if the user wrote
+     * one.
+     *
+     * It is a **note**, not an authorization and not a stop reason: it is kept
+     * separate from the system stop reason, the recovery checkpoint and the
+     * approved contract, and it never replaces any of them. An empty note is
+     * the normal case — a continuation may carry no note at all.
+     */
+    continuationNote?: string | null;
     /** Why the task was blocked. This is the block reason, not the unblock
      *  decision — the two are separate persisted facts. */
     blockReason?: string | null;

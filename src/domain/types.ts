@@ -3,12 +3,16 @@ import type { CapabilitySnapshot } from './capability.js';
 import type { ContractEvent, ContractIndex } from './execution-contract.js';
 import type { V2AcceptanceBinding } from './execution-contract-version.js';
 import type { TddPlanV1 } from './tdd-plan.js';
+import type { RuntimeEventKind, RuntimeIndex } from './runtime-execution.js';
+import type {
+  AcceptanceAcceptance, AcceptanceCandidate, AcceptanceDraft, AcceptanceHumanSource, AcceptanceIssueBatch,
+} from './human-acceptance.js';
 export type Role = 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt';
 // 'execute'：D 阶段=执行者（实际写代码/git 提交推送）；'align' 保留兼容旧链路（只读对齐/校验语义已废弃）。
 // 'review-plan'：PT 计划评审卡；'review-impl'：DT 实现评审卡。
 export type TaskMode = 'file' | 'external' | 'kb' | 'openspec' | 'align' | 'execute' | 'review-plan' | 'review-impl';
-export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'blocked' | 'done' | 'failed' | 'archived';
-export type ChainStatus = 'planning' | 'executing' | 'awaiting-merge-confirm' | 'blocked' | 'completed' | 'aborted';
+export type TaskStatus = 'triage' | 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'failed' | 'archived';
+export type ChainStatus = 'planning' | 'executing' | 'awaiting-human-acceptance' | 'awaiting-merge-confirm' | 'blocked' | 'completed' | 'aborted';
 export type SpecCardStatus = 'draft' | 'approved';
 
 /** 评审状态（交付质量链）：not-required 普通卡 / pending 等待评审 / passed 通过 / failed 失败待返工 / gave-up 超限放弃 / waived 人工豁免。 */
@@ -74,19 +78,28 @@ export type EventKind =
   | 'chain/checklist-legacy'
   | 'chain/capability-missing' // 链缺能力快照的机械留痕（旧链/手工建链，按 local 继续）
   | 'chain/title-updated' // 链标题改名（GUI human only）
+  | 'chain/owner-session-bound' // 人工一次性将旧链的逻辑主会话别名绑定到明确提供的 Host SessionId
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | ContractEvent['type']
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended'
   | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented'
-  | 'task/completed' | 'task/completion-rejected' | 'task/blocked' | 'task/unblocked' | 'task/archived'
+  | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived'
   | 'task/gate-passed' | 'task/gate-failed' // 实测闸：completeTask 实测执行结果（gateHook 装配层注入，human 无豁免）
   | 'task/gate-skipped' // 实测闸"本该跑却没跑"警报（PR1 互证：④声明跳过-纯文档放行留痕）
   | 'task/checklist-validated' // OpenSpec tasks.md 校验来源（local 本地解析 / cli 严格校验）
   | 'task/failed'
   | 'task/renamed' // 任务标题改名（GUI human only）
+  | RuntimeEventKind
   | 'review/passed' | 'review/failed' | 'review/gave-up'
   | 'review/waived' // 人工评审豁免（仅 human；目标 reviewStatus → waived）
   | 'review/evidence-check' // 评审证据三级核验汇总（PR2，非阻塞留痕：matches/differs/could-not-replay/not-provided）
+  | 'acceptance/requested' // DT 之后、有人工必验项：链进入等待人工验收（仅 v2）
+  | 'acceptance/draft-saved' // 讨论/问题草稿：只留痕，不推进状态
+  | 'acceptance/confirmation-granted' // 人工通道为当前候选签发的确认（验收的真实凭据）
+  | 'acceptance/batch-closed' // 返工轮被人工再次接受：上一轮的问题批次就此关闭
+  | 'acceptance/submitted' // 显式提交一批问题：原子建一组返工 D 与 DT 复审
+  | 'acceptance/passed' // 全部必验项通过且候选有效：回 executing 并放行 W3
+  | 'acceptance/failed' // 人工问题批次失败：回 executing 进入返工轮
   | 'chain/reopened'; // 人工恢复被 blocked 的链（仅 human；blocked → executing）
 
 export interface SpecCardSections {
@@ -187,6 +200,8 @@ export interface Task {
   replacementOfTaskId?: string | null;
   /** 此卡被人工放弃并重建后，新卡 id。 */
   replacedByTaskId?: string | null;
+  /** Current V2 blocked epoch, null while unblocked; historical tasks may omit it. */
+  blockedEpochId?: string | null;
 }
 
 export interface Handoff {
@@ -213,6 +228,40 @@ export interface ChainAudit {
   confirmedSeq: number | null;
 }
 
+/**
+ * Chain-level human acceptance index, projected from the acceptance events.
+ *
+ * The index is the single source of truth for both the board view and the
+ * conversation control tools: a draft never appears as a result, and an
+ * acceptance is always bound to one candidate digest.
+ */
+export interface HumanAcceptanceIndex {
+  /** chainId → the current acceptance candidate. */
+  candidates: Map<string, AcceptanceCandidate>;
+  /** chainId → the last saved draft. */
+  drafts: Map<string, AcceptanceDraft>;
+  /** chainId → the accepted record, bound to one candidate. */
+  acceptances: Map<string, AcceptanceAcceptance>;
+  /** chainId → the submitted issue batches. */
+  batches: Map<string, AcceptanceIssueBatch[]>;
+  /**
+   * The human confirmations the trusted channel issued, keyed by chainId.
+   *
+   * A confirmation is the human proof for one exact candidate: the board has
+   * to present it back when it records the acceptance.
+   */
+  confirmations?: Map<string, AcceptanceConfirmation[]>;
+}
+
+/** A human confirmation the trusted channel issued for one exact candidate. */
+export interface AcceptanceConfirmation {
+  chainId: string;
+  round: number;
+  candidateDigest: string;
+  confirmation: string;
+  source?: AcceptanceHumanSource;
+}
+
 /** 审计事件不是状态转换（不改变 Chain 状态，见 state-machine.ts）。 */
 export const isAuditEventKind = (kind: EventKind): boolean =>
   kind === 'chain/audit-warning' || kind === 'chain/audit-confirmed' || kind === 'chain/merge-confirmed';
@@ -234,5 +283,9 @@ export interface BoardState {
   handoffs: Map<string, Handoff>; // taskId → 完成交接
   auditWarnings: Map<string, ChainAudit>; // chainId → 验收核对视图
   contracts?: ContractIndex;
+  /** Event-projected execution state for newly adopted V2 chains only. */
+  runtime: RuntimeIndex;
+  /** Event-projected chain-level human acceptance state (V2 only). */
+  acceptances?: HumanAcceptanceIndex;
   events: KanbanEvent[];
 }

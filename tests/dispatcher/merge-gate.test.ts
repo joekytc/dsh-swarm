@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
@@ -21,7 +22,7 @@ function stateWith(d: Task, metadata: Record<string, unknown>, events: Array<{ t
     attachments: [{ name: 'approved repository', kind: 'file-prefetch' as const, ref: approvedRepo }],
     targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
   }]]) : new Map();
-  return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), events: events as KanbanEvent[] };
+  return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: events as KanbanEvent[] };
 }
 
 /** Give a v2 chain its approved policy branch (the only target-branch authority). */

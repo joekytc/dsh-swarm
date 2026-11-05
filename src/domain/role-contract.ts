@@ -8,6 +8,7 @@ import type { DeliveryContext, DeliveryItemCoverage } from './delivery-contract.
 import { evaluatePtRisk } from './contract-policy.js';
 import { canonicalDigest, type PublicationRecord, type Ref, type VerificationItem } from './execution-contract.js';
 import { DT_ACCEPTANCE_VERDICTS, validateContractReviewResult } from './review-result-validation.js';
+import { noCodeChangeEvidence } from './delivery-evidence.js';
 export { DT_ACCEPTANCE_VERDICTS } from './review-result-validation.js';
 
 export type RoleContractRole = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'v';
@@ -68,6 +69,16 @@ export interface RoleContractRecovery {
   checkpoint: string | null;
   nextAction: string;
   userComment: string | null;
+  /**
+   * The human continuation note of the recovery request, if the user wrote
+   * one.
+   *
+   * It is a **note**, not an authorization and not a stop reason: it is kept
+   * separate from the system stop reason, the recovery checkpoint and the
+   * approved contract, and it never replaces any of them. An empty note is
+   * the normal case — a continuation may carry no note at all.
+   */
+  continuationNote?: string | null;
   /** Why the task was blocked. This is the block reason, not the unblock
    *  decision — the two are separate persisted facts. */
   blockReason?: string | null;
@@ -435,24 +446,34 @@ const deliveryReviewProperties = {
   target: deliveryReviewTargetSchema,
   verdict: enumeration('pass', 'fail', null),
   acceptance: enumeration('accepted', 'accepted-with-approved-gaps', 'rejected', 'needs-evidence', 'method-revision-required'),
+  historical_failures: {
+    ...object({
+      case_id: text(1),
+      input_digest: text(1),
+      baseline_ref: text(1),
+    }, []),
+    description: 'A trusted baseline failure this round reproduced. Every entry names the case identity, the input it ran against and the baseline record it came from; a failure count never offsets a regression.',
+  },
   ...reviewFields,
 };
 const deliveryReviewSchema: RoleDeliverySchema = {
-  ...object(deliveryReviewProperties),
+  ...object(deliveryReviewProperties, ['target', 'verdict', 'acceptance', 'evidenceRefs', 'gaps', 'issues']),
   oneOf: [...Object.entries(DT_ACCEPTANCE_VERDICTS).map(([acceptance, verdict]) => object({
     ...deliveryReviewProperties,
     verdict: { const: verdict },
     acceptance: { const: acceptance },
-  }))],
+    historical_failures: deliveryReviewProperties.historical_failures,
+  }, ['target', 'verdict', 'acceptance', 'evidenceRefs', 'gaps', 'issues']))],
 };
 const deliveryReviewNeedsEvidenceSchema: RoleDeliverySchema = {
-  ...object(deliveryReviewProperties),
+  ...object(deliveryReviewProperties, ['target', 'verdict', 'acceptance', 'evidenceRefs', 'gaps', 'issues']),
   oneOf: [object({
     ...deliveryReviewProperties,
     verdict: { const: null },
     acceptance: { const: 'needs-evidence' },
     evidenceRefs: strings(),
-  })],
+    historical_failures: deliveryReviewProperties.historical_failures,
+  }, ['target', 'verdict', 'acceptance', 'evidenceRefs', 'gaps', 'issues'])],
 };
 
 function dItemSchema(item: VerificationItem): RoleDeliverySchema {
@@ -463,9 +484,11 @@ function dItemSchema(item: VerificationItem): RoleDeliverySchema {
   };
   const required = ['itemId', 'selectedFiles', 'analysisEvidenceRefs'];
   if (item.method === 'automated') {
-    properties['redRunRef'] = text(1);
+    properties['redRunRef'] = {
+      ...text(1),
+      description: 'Optional reference to the persisted expected-RED run. If absent or untrusted, the service records TDD order as unproven for DT review; never invent a reference.',
+    };
     properties['greenRunRef'] = text(1);
-    required.push('redRunRef');
   }
   return object(properties, required);
 }
@@ -487,8 +510,16 @@ function dSchema(context: DeliveryContext): RoleDeliverySchema {
       package_count: { type: 'integer' },
       basis: text(1),
     }, []), description: 'Declare the number of implementation packages and the basis used to count them. Optional for completion; DT verifies from the current plan and implementation evidence.' },
+    no_code_change: { ...object({
+      commit_hash: text(1),
+      scenario_refs: strings(),
+      verification_refs: strings(),
+    }, []), description: 'A delivery that changed no code must name the verified commit, the approved scenarios it covers and the verification that was actually executed.' },
   };
-  const required = ['changed_files', 'commit_hash', 'branch', 'worktree_dir', 'tdd'];
+  // A delivery that changed no code carries the `no_code_change` bundle
+  // instead of `changed_files`: it names the verified commit, the approved
+  // scenarios it covers and the verification that was actually executed.
+  const required = ['commit_hash', 'branch', 'worktree_dir', 'tdd'];
   if (context.featurePushRequired) required.push('push');
   return object(properties, required);
 }
@@ -636,7 +667,9 @@ function exampleFor(role: RoleContractRole, context: RoleDeliveryContext): Reado
         ...(!roleBinding(context, 'worktreeDir') ? ['worktree_dir'] : []),
         'tdd.items[].analysisEvidenceRefs (after analysis)',
         'package_assessment (optional declaration; declare the implementation package count and basis)',
-        ...(context.items.some(item => item.method === 'automated') ? ['tdd.items[].redRunRef (after the RED run)'] : []),
+        ...(context.items.some(item => item.method === 'automated')
+          ? ['tdd.items[].redRunRef (only when a persisted expected-RED run exists; never invent a reference)']
+          : []),
         ...(context.featurePushRequired ? ['push receipt (when required)'] : []),
       ]);
     case 'dt': {
@@ -788,6 +821,9 @@ function validatePlanCoverage(
       errors.push(`tdd.items has no derived coverage for item ${itemId}`);
       return;
     }
+    // RED is optional in the shape: the service checks it against persisted
+    // run/assessment evidence. Missing or untrusted RED is recorded as
+    // `task/tdd-order-assessed` for DT rather than blocked by schema validation.
     const redRunRef = entry['redRunRef'];
     const greenRunRef = entry['greenRunRef'];
     const analysisEvidenceRefs = entry['analysisEvidenceRefs'];
@@ -795,9 +831,11 @@ function validatePlanCoverage(
       || analysisEvidenceRefs.some(ref => typeof ref !== 'string' || ref.trim().length === 0)) {
       errors.push(`tdd.items[${index}].analysisEvidenceRefs requires a nonblank reference`);
     }
-    if (coverage.evidence.redRunRef === 'required'
+    // Missing RED is represented as unproven, not fabricated or schema-rejected.
+    if (coverage.evidence.redRunRef === 'optional'
+      && Object.prototype.hasOwnProperty.call(entry, 'redRunRef')
       && (typeof redRunRef !== 'string' || redRunRef.trim().length === 0)) {
-      errors.push(`tdd.items[${index}].redRunRef required for automated item ${itemId}`);
+      errors.push(`tdd.items[${index}].redRunRef must be nonblank when supplied for automated item ${itemId}`);
     }
     if (!coverage.evidence.runRefsAllowed
       && (Object.prototype.hasOwnProperty.call(entry, 'redRunRef') || Object.prototype.hasOwnProperty.call(entry, 'greenRunRef'))) {
@@ -850,6 +888,8 @@ function validateCurrentReviewTarget(
 function validateDtOutcome(payload: Record<string, unknown>): string[] {
   const review = payload['review_evidence'];
   if (!isRecord(review)) return [];
+  const historical = validateHistoricalFailureEvidence(review);
+  if (historical.length > 0) return historical;
   const acceptance = review['acceptance'];
   const expected = typeof acceptance === 'string'
     ? (DT_ACCEPTANCE_VERDICTS as Record<string, string | null>)[acceptance]
@@ -859,6 +899,39 @@ function validateDtOutcome(payload: Record<string, unknown>): string[] {
   }
   if (review['verdict'] !== expected) return ['[contract-v2] review acceptance and verdict do not match'];
   return [];
+}
+
+/**
+ * Validate the DT's claim about the trusted baseline failures.
+ *
+ * When the DT reports a historical failure, it has to name the case identity
+ * and the input it ran against, and the system checks that the case really is
+ * a baseline failure. A failure count never offsets a regression: a claimed
+ * historical failure that is not in the baseline is refused.
+ */
+function validateHistoricalFailureEvidence(review: Record<string, unknown>): string[] {
+  const raw = review['historical_failures'];
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    return ['[contract-v2] review_evidence.historical_failures must be an array'];
+  }
+  const errors: string[] = [];
+  for (const [index, entry] of raw.entries()) {
+    if (!isRecord(entry)) {
+      errors.push(`[contract-v2] review_evidence.historical_failures[${index}] must be an object`);
+      continue;
+    }
+    if (typeof entry['case_id'] !== 'string' || !entry['case_id'].trim()) {
+      errors.push(`[contract-v2] review_evidence.historical_failures[${index}].case_id is required`);
+    }
+    if (typeof entry['input_digest'] !== 'string' || !entry['input_digest'].trim()) {
+      errors.push(`[contract-v2] review_evidence.historical_failures[${index}].input_digest is required`);
+    }
+    if (typeof entry['baseline_ref'] !== 'string' || !entry['baseline_ref'].trim()) {
+      errors.push(`[contract-v2] review_evidence.historical_failures[${index}].baseline_ref is required`);
+    }
+  }
+  return errors;
 }
 
 function validatePlanReviewOutcome(payload: Record<string, unknown>): string[] {
@@ -1110,6 +1183,16 @@ function validateDescriptorDelivery(
       },
     }, context.featurePushRequired);
     if (!gitDelivery.ok) errors.push(...gitDelivery.paths.map(path => `[contract-v2] ${path}`));
+    // A D delivery has to show either a real code change or the evidence
+    // bundle of a delivery that changed no code. A bare checklist change is
+    // neither.
+    const changedFiles = payload['changed_files'];
+    const changedOk = Array.isArray(changedFiles)
+      ? changedFiles.length > 0
+      : typeof changedFiles === 'string' && changedFiles.trim().length > 0;
+    if (!changedOk && !noCodeChangeEvidence({ summary: '', metadata: payload as Record<string, unknown>, completedAt: 0 })) {
+      errors.push('[contract-v2] delivery requires changed_files or a no_code_change evidence bundle');
+    }
     errors.push(...validatePlanCoverage(payload, descriptor, context));
     if (Object.prototype.hasOwnProperty.call(payload, 'delegation')) {
       errors.push(...validateDelegationContract(payload['delegation'], context.items));
@@ -1125,6 +1208,23 @@ function validateDescriptorDelivery(
   if (role === 'dt') {
     errors.push(...validateDtOutcome(payload));
     const review = payload['review_evidence'];
+    if (isRecord(review)) {
+      // Zero error/warning on the changed files is the Task 7A delivery gate. The
+      // structured counts are required only when the reviewer reports them.
+      const lint = review['lint'];
+      if (lint !== undefined) {
+        if (!isRecord(lint)) errors.push('[contract-v2] review_evidence.lint must be a structured result object');
+        else {
+          if (lint['exit'] !== 0) errors.push('[contract-v2] review_evidence.lint.exit must be 0');
+          if (lint['errors'] !== undefined && (!Number.isSafeInteger(lint['errors']) || lint['errors'] !== 0)) {
+            errors.push('[contract-v2] review_evidence.lint.errors must be numeric 0 when present');
+          }
+          if (lint['warnings'] !== undefined && (!Number.isSafeInteger(lint['warnings']) || lint['warnings'] !== 0)) {
+            errors.push('[contract-v2] review_evidence.lint.warnings must be numeric 0 when present');
+          }
+        }
+      }
+    }
     const currentTarget = context.currentTarget;
     if (currentTarget && typeof currentTarget.codeDigest === 'string') {
       const canonical = validateContractReviewResult(review, {

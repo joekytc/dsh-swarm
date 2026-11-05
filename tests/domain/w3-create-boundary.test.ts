@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { reviewCompletionFixture } from '../helpers/contract-review-completion-fixture.js';
+import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 describe('v2 W3 creation boundary', () => {
-  it('persists exactly the accepted final D when parents are omitted', async () => {
+  it('rejects direct W3 creation even when an accepted final D exists', async () => {
     const f = await reviewCompletionFixture();
     try {
       await f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id });
-      const w = await f.service.createTask({ chainId: f.chainId, title: 'W3', assignee: 'w', mode: 'kb' }, 'v');
-      expect(w.parents).toEqual([f.d.id]);
-      expect(f.service.snapshotSync().tasks.get(w.id)?.parents).toEqual([f.d.id]);
+      await expect(f.service.createTask({ chainId: f.chainId, title: 'W3', assignee: 'w', mode: 'kb' }, 'v'))
+        .rejects.toThrow(/server-issued admission/);
     } finally { await f.dispose(); }
   });
 
@@ -24,7 +24,9 @@ describe('v2 W3 creation boundary', () => {
     const f = await reviewCompletionFixture();
     try {
       await f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id });
-      const another = await f.service.createTask({ chainId: f.chainId, title: 'rework', assignee: 'd', mode: 'execute', parents: [f.d.id] }, 'v');
+      const another = await createDownstreamFixtureTask(f.service, {
+        chainId: f.chainId, title: 'rework', assignee: 'd', mode: 'execute', parents: [f.d.id],
+      }, 'v');
       await f.service.claimTask(another.id, 'system');
       await expect(f.service.createTask({ chainId: f.chainId, title: 'W3', assignee: 'w', mode: 'kb', parents: [f.d.id] }, 'v')).rejects.toThrow();
     } finally { await f.dispose(); }

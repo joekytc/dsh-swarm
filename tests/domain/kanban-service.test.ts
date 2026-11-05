@@ -55,6 +55,57 @@ function dtFailHandoff(issue: Record<string, unknown>) {
 }
 
 describe('KanbanService', () => {
+  it('binds an explicitly supplied main SessionId to one legacy chain and replays the binding', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'session_main' }, 'human');
+      const input = {
+        chainId: chain.id,
+        expectedTitle: chain.title,
+        expectedOwnerSessionId: 'session_main',
+        sessionId: 'session-real-main',
+        peerId: 'human-peer',
+      };
+
+      const linked = await svc.bindLegacyChainSession(input, 'human');
+      expect(linked.ownerSessionId).toBe(input.sessionId);
+      expect(linked.status).toBe(chain.status);
+      const events = (await svc.snapshot()).events.filter(event => event.chainId === chain.id);
+      expect(events.filter(event => event.kind === 'chain/owner-session-bound')).toHaveLength(1);
+      expect(events.at(-1)?.payload).toEqual({
+        from: 'session_main', to: input.sessionId, expectedTitle: chain.title, peerId: input.peerId,
+      });
+
+      const replayed = await new KanbanService(new FileEventStore(dir)).snapshot();
+      expect(replayed.chains.get(chain.id)?.ownerSessionId).toBe(input.sessionId);
+      await svc.bindLegacyChainSession(input, 'human');
+      expect((await svc.snapshot()).events.filter(event => event.chainId === chain.id && event.kind === 'chain/owner-session-bound')).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects owner-session binding without human authority or when the legacy target changed', async () => {
+    const { svc, dir } = await fresh();
+    try {
+      const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'session_main' }, 'human');
+      const input = {
+        chainId: chain.id,
+        expectedTitle: chain.title,
+        expectedOwnerSessionId: 'session_main',
+        sessionId: 'session-real-main',
+        peerId: 'human-peer',
+      };
+      const before = (await svc.snapshot()).events.length;
+      await expect(svc.bindLegacyChainSession(input, 'v')).rejects.toThrow(/permission denied/i);
+      await expect(svc.bindLegacyChainSession({ ...input, expectedTitle: 'different chain' }, 'human')).rejects.toThrow(/title changed/i);
+      await expect(svc.bindLegacyChainSession({ ...input, expectedOwnerSessionId: 'other-owner' }, 'human')).rejects.toThrow(/owner session changed/i);
+      await expect(svc.bindLegacyChainSession({ ...input, sessionId: 'session_main' }, 'human')).rejects.toThrow(/valid Host SessionId/i);
+      await expect(svc.bindLegacyChainSession({ ...input, sessionId: 'bad\nid' }, 'human')).rejects.toThrow(/valid Host SessionId/i);
+      await expect(svc.bindLegacyChainSession({ ...input, peerId: 'bad\npeer' }, 'human')).rejects.toThrow(/authenticated peerId/i);
+      expect((await svc.snapshot()).events).toHaveLength(before);
+      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session_main');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it.each([
     ['missing', undefined],
     ['relative', 'worktrees/feature'],

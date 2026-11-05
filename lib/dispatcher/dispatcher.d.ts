@@ -1,10 +1,11 @@
 import { EventWaker } from './event-waker.js';
 import { Watchdog } from './watchdog.js';
 import type { KanbanService } from '../domain/kanban-service.js';
+import { type RuntimeIdentity } from '../domain/runtime-execution.js';
 export interface DispatcherDeps {
     kanban: KanbanService;
     runner: {
-        runTask(taskId: string): Promise<void>;
+        runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void>;
     };
     waker: EventWaker;
     watchdog: Watchdog;
@@ -43,14 +44,16 @@ export declare class Dispatcher {
     private lastSeq;
     private orphanReconciled;
     private inFlight;
+    private purgeGeneration;
+    private purgesInFlight;
     private timer;
     constructor(deps: DispatcherDeps);
     private ensureLastSeq;
     tick(): Promise<void>;
+    /** V2 task execution is scheduled only from a persisted round and reserved identity. */
+    private runV2Task;
     start(intervalMs: number): void;
-    /** 整链硬删除联动：purge 清空/收缩事件流（保留 seq 空洞），删链后新事件 seq 可能低于
-     *  运行中实例内存游标，必须同步钳到当前 maxSeq，否则新建链的可唤醒事件被永久跳过——
-     *  启动时自愈覆盖不了运行中删链场景（2026-09-02 残留审计结论）。 */
+    /** Clamp the scanned cursor after a purge without skipping surviving events. */
     onPurge(): Promise<void>;
     stop(): void;
 }

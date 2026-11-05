@@ -6,6 +6,7 @@ import {
   type ReviewCompletionFixture,
 } from '../helpers/contract-review-completion-fixture.js';
 import { selectFinalDParent, w3ParentsWithFinalD } from '../../src/domain/w3-parent-selection.js';
+import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 const fixtures: ReviewCompletionFixture[] = [];
 let reviewSequence = 0;
@@ -15,7 +16,7 @@ afterEach(async () => {
 });
 
 async function fixture(): Promise<ReviewCompletionFixture> {
-  const value = await reviewCompletionFixture();
+  const value = await reviewCompletionFixture({ phaseReady: true });
   fixtures.push(value);
   return value;
 }
@@ -182,7 +183,7 @@ async function completePersistedDelivery(
 
   const reviewTask = existingReviewTaskId
     ? f.service.snapshotSync().tasks.get(existingReviewTaskId)!
-    : await f.service.createTask({
+    : await createDownstreamFixtureTask(f.service, {
         chainId: f.chainId,
         title: `DT accepted review ${sequence}`,
         assignee: 'dt',
@@ -332,7 +333,7 @@ describe('W3 final D selection', () => {
       'dt',
       { boundTaskId: f.dt.id },
     );
-    const competing = await f.service.createTask({
+    const competing = await createDownstreamFixtureTask(f.service, {
       chainId: f.chainId,
       title: 'Independent competing delivery',
       assignee: 'd',

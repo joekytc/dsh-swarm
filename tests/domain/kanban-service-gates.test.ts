@@ -1,11 +1,12 @@
 import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { KanbanService, resolveDeclaredRunner } from '../../src/domain/kanban-service.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import type { Handoff, Task } from '../../src/domain/types.js';
@@ -13,6 +14,8 @@ import type { Actor } from '../../src/domain/permissions.js';
 import { runTddCommand, type ShellRunExec } from '../../src/services/shell-runner.js';
 import { evaluateTddGate } from '../../src/domain/gate-policy.js';
 import { createContractProductionExecution } from '../../src/services/contract-production.js';
+import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { evaluateChecklistLifecycle } from '../../src/services/checklist-lifecycle.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { canonicalDigest, type PlanBody, type PolicyBody, type RunRecord } from '../../src/domain/execution-contract.js';
@@ -146,14 +149,18 @@ function fixtureGit(cwd: string, ...args: string[]): string {
 }
 
 function fixtureCommit(cwd: string, branch: string, message: string, parent?: string): string {
-  const blobs = ['package.json', 'tests/a.test.ts', 'tests/second.test.ts']
+  const blobs = ['package.json', 'tests/a.test.ts', 'tests/second.test.ts', 'src/unused.ts']
     .map(path => [path, fixtureGit(cwd, 'hash-object', '-w', path).trim()] as const);
   const testsTree = execFileSync('git', ['mktree'], {
     cwd, encoding: 'utf8', input: blobs.slice(1)
+      .filter(([path]) => path.startsWith('tests/'))
       .map(([path, blob]) => `100644 blob ${blob}\t${path.split('/').at(-1)}\n`).join(''),
   }).trim();
+  const srcTree = execFileSync('git', ['mktree'], {
+    cwd, encoding: 'utf8', input: `100644 blob ${blobs[3]![1]}\tunused.ts\n`,
+  }).trim();
   const rootTree = execFileSync('git', ['mktree'], {
-    cwd, encoding: 'utf8', input: `100644 blob ${blobs[0]![1]}\tpackage.json\n040000 tree ${testsTree}\ttests\n`,
+    cwd, encoding: 'utf8', input: `100644 blob ${blobs[0]![1]}\tpackage.json\n040000 tree ${testsTree}\ttests\n040000 tree ${srcTree}\tsrc\n`,
   }).trim();
   const commit = fixtureGit(cwd, 'commit-tree', rootTree,
     ...(parent ? ['-p', parent] : []), '-m', message).trim();
@@ -178,23 +185,28 @@ function fixtureShell(exitCode: number): Context {
   return ctx;
 }
 
-async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
+async function realV2DGateFixture(
+  itemCount: 1 | 2 = 1, humanCreated = false, withChecklist = false,
+  noCodeBaseline = false, strictRedAudit = false,
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'kanban-v2-real-gate-')));
   const repo = join(root, 'repo');
-  const worktree = join(root, 'feature');
   mkdirSync(repo);
   fixtureGit(repo, 'init', '-b', 'main');
   fixtureGit(repo, 'config', 'user.name', 'fixture');
   fixtureGit(repo, 'config', 'user.email', 'fixture@example.invalid');
   mkdirSync(join(repo, 'tests'));
-  for (const name of ['a', 'second']) writeFileSync(join(repo, 'tests', `${name}.test.ts`), 'assert(false);\n');
+  mkdirSync(join(repo, 'src'));
+  writeFileSync(join(repo, 'src', 'unused.ts'), 'export const retained = true;\n');
+  for (const name of ['a', 'second']) writeFileSync(join(repo, 'tests', `${name}.test.ts`), noCodeBaseline ? 'assert(true);\n' : 'assert(false);\n');
   writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }));
   fixtureCommit(repo, 'main', 'baseline');
-  fixtureGit(repo, 'worktree', 'add', '-b', 'feature/contracts', worktree);
+  const baselineSha = fixtureGit(repo, 'rev-parse', 'HEAD').trim();
 
   const files = itemCount === 1 ? ['tests/a.test.ts'] : ['tests/a.test.ts', 'tests/second.test.ts'];
   const policyBody: PolicyBody = {
-    repo: { repoDir: repo, commonGitDir: null, baselineSha: null, targetBranch: 'main' },
+    repo: { repoDir: repo, commonGitDir: null, baselineSha, targetBranch: 'main' },
+    strictRedAudit,
     targets: files.map((_, i) => ({ id: `target-${i}`, text: `Behavior ${i}`, mandatory: true })),
     runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
     verificationRequirements: files.map((_, i) => ({ targetId: `target-${i}`, layer: 'unit', method: 'automated', gapId: null })),
@@ -209,8 +221,9 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
   const policy = { ref: policyRef, body: policyBody, previous: null, sourceRefs: [approval.id] };
   const admitted = approvedPolicyAdmission(policy, approval);
   const artifacts = new MemoryExecutionArtifacts();
+  const eventStore = new FileEventStore(join(root, 'dsh'));
   const svc = new KanbanService(
-    new FileEventStore(join(root, 'dsh')), undefined,
+    eventStore, undefined,
     new FileEventStore(join(root, 'planning')), undefined, () => 'acceptance',
   );
   svc.setContractArtifactStore(artifacts);
@@ -218,6 +231,7 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
   const chain = await svc.createChain({
     title: 'v2 gate', ownerSessionId: 'owner', workspaceDir: repo,
     executionContractVersion: 2, v2Admission: admitted.v2Admission,
+    ...(withChecklist ? { checklistContractVersion: 1 as const } : {}),
     approvedPolicy: admitted.approvedPolicy,
   }, 'human');
   const card = await svc.createSpecCard(chain.id, {
@@ -238,7 +252,15 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
     constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
   };
   const planRef = { id: 'plan-gate', revision: 1, digest: canonicalDigest(planBody) };
-  const p = await svc.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+  const p: Task = {
+    id: 'p-gate-fixture', chainId: chain.id, title: 'P', body: '', assignee: 'p', status: 'todo', mode: 'openspec',
+    priority: 1, parents: [], children: [], createdBy: humanCreated ? 'human' : 'v', attempts: 0, heartbeats: [],
+    sessionId: 'kbn-p-gate-fixture', reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+  };
+  await eventStore.append({ chainId: chain.id, taskId: p.id, kind: 'task/created', author: p.createdBy,
+    at: Date.now(), payload: { ...p } });
+  await svc.snapshot();
   await svc.appendContractEvent({
     type: 'contract/plan-proposed', chainId: chain.id,
     plan: { ref: planRef, body: planBody, previous: null, sourceRefs: files }, producerTaskId: p.id,
@@ -251,10 +273,62 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
       itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved-obligation'],
     })),
   }, null);
-  const task = await svc.createTask({
-    chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}`,
-  }, 'v');
-  await svc.claimTask(task.id, 'system');
+  if (withChecklist) {
+    const artifactsPath = join(repo, 'openspec');
+    mkdirSync(artifactsPath);
+    const pending = '- [ ] Complete the approved task <!-- dsh-task:1.1 -->\n';
+    writeFileSync(join(artifactsPath, 'tasks.md'), pending);
+    await svc.claimTask(p.id, 'system');
+    await svc.completeTask(p.id, {
+      summary: 'plan', completedAt: Date.now(),
+      metadata: {
+        artifacts_path: artifactsPath,
+        checklist_contract: {
+          checklistContractVersion: 1, artifactsPath, tasksPath: join(artifactsPath, 'tasks.md'),
+        },
+        execution_plan: planBody,
+        pt_decision: { needed: false, reason: 'The plan is localized.' },
+        pt_risk: {
+          items: ['security-data', 'shared-contract', 'state-concurrency', 'runtime-impact', 'unit-coupling', 'verification']
+            .map(key => ({ key, status: 'clear', materialUnknown: false, basisRefs: ['plan'], reason: 'Reviewed.' })),
+          lowRisk: {
+            goalClear: true, localized: true, noSharedImpact: true,
+            verificationSufficient: true, noImportantUnknown: true, reason: 'Reviewed.',
+          },
+        },
+      },
+    }, 'p', { boundTaskId: p.id });
+  }
+  const task: Task = {
+    id: 'd-gate-fixture', chainId: chain.id, title: 'D', body: `TARGET_REPO=${repo}`,
+    assignee: 'd', status: 'todo', mode: 'execute', priority: 1,
+    parents: [p.id], children: [], createdBy: humanCreated ? 'human' : 'v', attempts: 0, heartbeats: [],
+    sessionId: 'kbn-d-gate-fixture', reworkOfTaskId: null, resumeSessionId: null,
+    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+  };
+  await eventStore.append({ chainId: chain.id, taskId: task.id, kind: 'task/created', author: task.createdBy,
+    at: Date.now(), payload: { ...task } });
+  await svc.snapshot();
+  const runtimeTarget = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+  const runtimeRound = await svc.openRuntimeRound(runtimeTarget);
+  const runtimeIdentity = await svc.reserveRuntimeAttempt(runtimeTarget, runtimeRound.id);
+  const anchor = await prepareDeliveryWorktree({
+    chainId: chain.id, taskId: task.id, repoDir: repo, storageDir: join(root, 'delivery'),
+    baseSha: baselineSha, sourceTaskId: null,
+  });
+  await svc.bindRuntimeDeliveryAnchor(runtimeIdentity, anchor);
+  expect(svc.snapshotSync().runtime.deliveryAnchors.get(task.id)).toMatchObject({
+    ...anchor, chainId: chain.id, taskId: task.id, identity: runtimeIdentity,
+  });
+  const { worktreeDir: worktree, branch } = anchor;
+  if (withChecklist) {
+    mkdirSync(join(worktree, 'openspec'));
+    writeFileSync(join(worktree, 'openspec', 'tasks.md'),
+      '- [ ] Complete the approved task <!-- dsh-task:1.1 -->\n');
+  }
+  await svc.activateRuntimeAttempt(runtimeIdentity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
   const redCtx = fixtureShell(1);
   let redRequestIndex = 0;
   const redTool = buildContractTools({
@@ -278,8 +352,10 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
     redRuns.push(result.value);
   }
   for (const file of files) writeFileSync(join(worktree, file), 'assert(true);\n');
-  const branch = 'feature/contracts';
-  const commitHash = fixtureCommit(worktree, branch, 'implementation', fixtureGit(worktree, 'rev-parse', 'HEAD').trim());
+  const unchanged = fixtureGit(worktree, 'status', '--porcelain').trim() === '';
+  const commitHash = unchanged
+    ? fixtureGit(worktree, 'rev-parse', 'HEAD').trim()
+    : fixtureCommit(worktree, branch, 'implementation', fixtureGit(worktree, 'rev-parse', 'HEAD').trim());
   const greenCtx = fixtureShell(0);
   let greenRequestIndex = 0;
   const produceGreen = async (item: PlanBody['items'][number]): Promise<RunRecord> => {
@@ -313,12 +389,344 @@ async function realV2DGateFixture(itemCount: 1 | 2 = 1) {
       })) },
     },
   };
-  return { svc, root, task, chain, policyRef, planRef, planBody, redRuns, greenRuns, handoff,
+  return { svc, root, repo, worktree, task, chain, policyRef, planRef, planBody, redRuns, greenRuns, handoff,
     produceGreen: (itemIndex: number) => produceGreen(planBody.items[itemIndex]!),
     dispose: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 describe('completeTask concurrency', () => {
+  it('v2 validates a no-code claim even when changed_files is nonempty', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, true);
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const mixed: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata, changed_files: ['invented.ts'], no_code_change: {
+          commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: ['invented-run'],
+        },
+      } };
+      await expect(svc.completeTask(task.id, mixed, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery evidence required/);
+      const rejected = svc.snapshotSync();
+      expect(rejected.tasks.get(task.id)?.status).toBe('running');
+      expect(rejected.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(rejected.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected')).toHaveLength(1);
+
+      const contradictory: Handoff = { ...mixed, metadata: { ...mixed.metadata, no_code_change: {
+        commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: [green.id],
+      } } };
+      await expect(svc.completeTask(task.id, contradictory, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery-evidence-invalid|delivery evidence required/);
+      expect(svc.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+
+      const corrected: Handoff = { ...mixed, metadata: { ...mixed.metadata, no_code_change: {
+        commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: [green.id],
+      }, changed_files: [] } };
+      expect((await svc.completeTask(task.id, corrected, 'd', { boundTaskId: task.id })).status).toBe('done');
+    } finally { fixture.dispose(); }
+  });
+
+  it('v2 incomplete checklist keeps D running and permits correction on the same card', async () => {
+    const fixture = await realV2DGateFixture(1, true, true);
+    const { svc, task, handoff, greenRuns, worktree } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      svc.setChecklistLifecycleHook((currentTask, currentHandoff, state) => evaluateChecklistLifecycle(
+        currentTask, currentHandoff, state, {
+          resolveExecutionDir: () => worktree,
+          readText: path => {
+            try { return readFileSync(path, 'utf8'); } catch { return null; }
+          },
+          readCommitDiff: () => null,
+        },
+      ));
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/checklist-incomplete: 1\.1/);
+      const rejected = svc.snapshotSync();
+      expect(rejected.tasks.get(task.id)?.status).toBe('running');
+      expect(rejected.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect(rejected.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(rejected.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected'))
+        .toMatchObject([{ payload: { code: 'checklist-incomplete', fields: ['1.1'] } }]);
+
+      writeFileSync(join(worktree, 'openspec', 'tasks.md'),
+        '- [x] Complete the approved task <!-- dsh-task:1.1 -->\n');
+      expect((await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id })).status).toBe('done');
+    } finally { fixture.dispose(); }
+  });
+
+  it('v2 no-code delivery accepts verified GREEN and rejects an invented verification reference on the same task', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, true);
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const noCode: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata, changed_files: [], no_code_change: {
+          commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: ['invented-run'],
+        },
+      } };
+      await expect(svc.completeTask(task.id, noCode, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery evidence required/);
+      expect(svc.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+      const valid: Handoff = { ...noCode, metadata: { ...noCode.metadata, no_code_change: {
+        commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: [green.id],
+      } } };
+      expect((await svc.completeTask(task.id, valid, 'd', { boundTaskId: task.id })).status).toBe('done');
+    } finally { fixture.dispose(); }
+  });
+
+  it('accepts missing RED as unproven for DT review instead of requiring a placeholder ref', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const tdd = handoff.metadata['tdd'] as { items: Array<Record<string, unknown>> };
+      const tddWithoutRed = {
+        items: tdd.items.map(({ redRunRef: _redRunRef, ...item }) => item),
+      };
+      const missingRed: Handoff = { ...handoff, metadata: { ...handoff.metadata, tdd: tddWithoutRed } };
+      expect((await svc.completeTask(task.id, missingRed, 'd', { boundTaskId: task.id })).status).toBe('done');
+      const state = svc.snapshotSync();
+      expect(state.events.find(event => event.taskId === task.id && event.kind === 'task/tdd-order-assessed'))
+        .toMatchObject({ payload: { unprovenItemIds: ['item-0'], commitHash: handoff.metadata['commit_hash'] } });
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+    } finally { fixture.dispose(); }
+  });
+
+  it('keeps an explicitly strict RED audit from silently degrading', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, false, true);
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const tdd = handoff.metadata['tdd'] as { items: Array<Record<string, unknown>> };
+      const missingRed: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata,
+        tdd: { items: tdd.items.map(({ redRunRef: _redRunRef, ...item }) => item) },
+      } };
+      await expect(svc.completeTask(task.id, missingRed, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/strict-red-audit/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected')).toHaveLength(1);
+    } finally { fixture.dispose(); }
+  });
+
+  it('rejects strict RED audit when the run exists but its order is not established', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, false, true);
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      // The persisted RED fixture proves its binding, but has no trusted
+      // pre-edit snapshot proving that it preceded implementation changes.
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/strict-red-audit/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completion-rejected')).toHaveLength(1);
+    } finally { fixture.dispose(); }
+  });
+
+  it('records unproven RED order for DT when an ordinary policy has a bound RED run', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      expect((await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id })).status).toBe('done');
+      expect(svc.snapshotSync().events.find(event => event.taskId === task.id && event.kind === 'task/tdd-order-assessed'))
+        .toMatchObject({ payload: { unprovenItemIds: ['item-0'], commitHash: handoff.metadata['commit_hash'] } });
+    } finally { fixture.dispose(); }
+  });
+
+  it('refuses V2 completion when the completion intent artifact store is unavailable', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      svc.setContractArtifactStore(null);
+
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/completion intent artifact store/i);
+
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'runtime/completion-intent')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'runtime/attempt-ended'))
+        .toMatchObject([{ payload: { outcome: 'failure', failure: { code: 'runtime-unavailable', category: 'runtime-assembly' } } }]);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'runtime/interrupted'))
+        .toMatchObject([{ payload: { code: 'runtime-unavailable', category: 'runtime-assembly', confidence: 'verified' } }]);
+    } finally { fixture.dispose(); }
+  });
+
+  it('reuses a persisted completion intent if the artifact store disappears before replay', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const attempt = [...svc.snapshotSync().runtime.attempts.values()].find(value =>
+        value.identity.target.kind === 'task' && value.identity.target.taskId === task.id && value.status === 'active');
+      expect(attempt).toBeDefined();
+      const contentRef = await svc.archiveCompletionIntent({ summary: handoff.summary, metadata: handoff.metadata ?? {} });
+      await svc.recordCompletionIntent({
+        requestId: `completion:${task.id}:${attempt!.identity.attemptId}`,
+        identity: attempt!.identity, actor: 'd', contentRef, digest: canonicalDigest(contentRef), contractRefs: [],
+      });
+      svc.setContractArtifactStore(null);
+
+      expect((await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id })).status).toBe('done');
+      const state = svc.snapshotSync();
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'runtime/completion-intent')).toHaveLength(1);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'runtime/attempt-ended'))
+        .toMatchObject([{ payload: { outcome: 'success' } }]);
+    } finally { fixture.dispose(); }
+  });
+
+  it('persists the provider lint evidence reference with the D gate pass', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      const lintEvidenceRefs = ['objects/lint-result.json@' + 'a'.repeat(64)];
+      const outcome = {
+        kind: 'ready-for-dt' as const, runRefs: [green.id], semanticUnknowns: [], lintEvidenceRefs,
+        completionGuard: async () => true,
+      };
+      svc.setGateV2Hook(async () => ({ run: green, outcome }));
+      await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id });
+      const gatePassed = svc.snapshotSync().events.find(event => event.taskId === task.id && event.kind === 'task/gate-passed');
+      expect(gatePassed?.payload['lintEvidenceRefs']).toEqual(lintEvidenceRefs);
+      const closeout = svc.snapshotSync().events.filter(event => event.taskId === task.id
+        && (event.kind === 'runtime/completion-intent' || event.kind === 'runtime/attempt-ended' || event.kind === 'task/completed'));
+      expect(closeout.map(event => event.kind)).toEqual([
+        'runtime/completion-intent', 'runtime/attempt-ended', 'task/completed',
+      ]);
+      expect(closeout[1]!.seq).toBe(closeout[0]!.seq + 1);
+      expect(closeout[2]!.seq).toBe(closeout[1]!.seq + 1);
+      expect([...svc.snapshotSync().runtime.attempts.values()].filter(attempt =>
+        attempt.identity.target.kind === 'task' && attempt.identity.target.taskId === task.id))
+        .toMatchObject([{ status: 'settled', outcome: 'success' }]);
+    } finally { fixture.dispose(); }
+  });
+
+  it('persists failed lint evidence references on the correctable completion event', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      const lintEvidenceRefs = ['objects/lint-failure.json@' + 'b'.repeat(64)];
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        ok: false, kind: 'correctable', code: 'delivery-lint-not-clean', paths: ['lint'],
+        evidenceRefs: lintEvidenceRefs, nextAction: 'fix lint',
+      } }));
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery-lint-not-clean/);
+      const rejected = svc.snapshotSync().events.find(event => event.taskId === task.id && event.kind === 'task/completion-rejected');
+      expect(rejected?.payload['evidenceRefs']).toEqual(lintEvidenceRefs);
+      expect(svc.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+    } finally { fixture.dispose(); }
+  });
+
+  it('v2 no-code delivery rejects an uncommitted source deletion after the bound GREEN', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, true);
+    const { svc, task, handoff, greenRuns, worktree } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      unlinkSync(join(worktree, 'src', 'unused.ts'));
+      const noCode: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata, changed_files: [], no_code_change: {
+          commit_hash: handoff.metadata['commit_hash'], scenario_refs: ['target-0'], verification_refs: [green.id],
+        },
+      } };
+      await expect(svc.completeTask(task.id, noCode, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery evidence required/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+    } finally { fixture.dispose(); }
+  });
+
+  it('v2 no-code delivery rejects a committed source deletion after a fresh GREEN', async () => {
+    const fixture = await realV2DGateFixture(1, true, false, true);
+    const { svc, task, handoff, worktree, greenRuns } = fixture;
+    try {
+      const baselineGreen = greenRuns[0]!;
+      unlinkSync(join(worktree, 'src', 'unused.ts'));
+      fixtureGit(worktree, 'add', '-A');
+      fixtureGit(worktree, 'commit', '-m', 'remove source file');
+      const deletionHead = fixtureGit(worktree, 'rev-parse', 'HEAD').trim();
+      const freshGreen = await fixture.produceGreen(0);
+      svc.setGateV2Hook(async () => ({ run: freshGreen, outcome: {
+        kind: 'ready-for-dt', runRefs: [freshGreen.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      expect(freshGreen.id).not.toBe(baselineGreen.id);
+      const noCode: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata, changed_files: [], commit_hash: deletionHead,
+        no_code_change: {
+          commit_hash: deletionHead, scenario_refs: ['target-0'], verification_refs: [freshGreen.id],
+        },
+      } };
+      await expect(svc.completeTask(task.id, noCode, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery evidence required/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+    } finally { fixture.dispose(); }
+  });
+
+  it.each(['scenario', 'head', 'red', 'source'])('v2 no-code delivery refuses invalid %s evidence', async invalid => {
+    const fixture = await realV2DGateFixture(1, true, false, invalid !== 'source');
+    const { svc, task, handoff, greenRuns, redRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const noCode: Handoff = { ...handoff, metadata: {
+        ...handoff.metadata, changed_files: [], no_code_change: {
+          commit_hash: invalid === 'head' ? 'deadbeef' : handoff.metadata['commit_hash'],
+          scenario_refs: [invalid === 'scenario' ? 'not-approved' : 'target-0'],
+          verification_refs: [invalid === 'red' ? redRuns[0]!.id : green.id],
+        },
+      } };
+      await expect(svc.completeTask(task.id, noCode, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/delivery evidence required/);
+      expect(svc.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+    } finally { fixture.dispose(); }
+  });
+
   it('rejects expired acceptance bindings for the current request', () => {
     const context = {
       mode: 'acceptance',
@@ -497,7 +905,13 @@ describe('completeTask concurrency', () => {
       expect(chainEvents.map(event => event.kind)).toEqual([
         'chain/created',
         'contract/policy-approved',
+        'runtime/adopted',
       ]);
+      expect(state.runtime.adoptedChains.get(chain.id)).toEqual({
+        ...DEFAULT_RUNTIME_POLICY,
+        deliveryAnchorVersion: 1,
+        blockedDispositionVersion: 1,
+      });
       expect(state.contracts?.active.get(chain.id)?.policyRef).toEqual(
         admittedPolicy.policy.ref,
       );
@@ -732,6 +1146,26 @@ describe('completeTask gateHook（实测闸）', () => {
     } finally {
       fixture.dispose();
     }
+  });
+
+  it('interrupts an adopted V2 D attempt when GREEN capacity is reserved elsewhere, without blocking the task', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff } = fixture;
+    try {
+      svc.setGateV2Hook(async () => ({ run: null, outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'runtime-green-run-slots-reserved',
+        paths: ['obligation-0'], evidenceRefs: ['request:pending'],
+        nextAction: 'Wait for or reconcile the already reserved GREEN run',
+      } }));
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(/runtime-green-run-slots-reserved/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect([...state.runtime.interruptions.values()]).toMatchObject([{
+        code: 'runtime-unavailable', category: 'runtime-assembly', source: 'gate', confidence: 'verified',
+      }]);
+    } finally { fixture.dispose(); }
   });
 
   it('v2 gate blocks final completion when the active plan changes while checklist validation is pending', async () => {
@@ -1108,9 +1542,15 @@ describe('completeTask contract-v2 gate boundary', () => {
   it('does not route a targetless legacy-valid review through legacy validation on a v2 chain, even for human', async () => {
     const { svc, dir, taskId: dTaskId, chainId } = await freshWithContractV2DTask();
     try {
-      const dt = await svc.createTask({
-        chainId, title: 'contract DT', assignee: 'dt', mode: 'review-impl', parents: [dTaskId],
-      }, 'v');
+      const store = new FileEventStore(dir);
+      const dt: Task = {
+        id: 'contract-dt-review', chainId, title: 'contract DT', body: '', assignee: 'dt', status: 'todo', mode: 'review-impl',
+        priority: 1, parents: [dTaskId], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+        sessionId: 'kbn-contract-dt-review', reworkOfTaskId: null, resumeSessionId: null,
+        reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+      };
+      await store.append({ chainId, taskId: dt.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...dt } });
+      await svc.snapshot();
       await svc.claimTask(dt.id, 'system');
       const before = await svc.snapshot();
 
@@ -1131,10 +1571,14 @@ describe('completeTask contract-v2 gate boundary', () => {
     const { svc, dir, taskId: dTaskId, chainId } = await freshWithContractV2DTask();
     const store = new FileEventStore(dir);
     try {
-      const reviewTask = await svc.createTask({
-        chainId, title: assignee + ' review', assignee, mode,
-        parents: assignee === 'dt' ? [dTaskId] : [],
-      }, 'v');
+      const reviewTask: Task = {
+        id: `contract-${assignee}-review`, chainId, title: assignee + ' review', body: '', assignee, status: 'todo', mode,
+        priority: 1, parents: assignee === 'dt' ? [dTaskId] : [], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+        sessionId: `kbn-contract-${assignee}-review`, reworkOfTaskId: null, resumeSessionId: null,
+        reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+      };
+      await store.append({ chainId, taskId: reviewTask.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...reviewTask } });
+      await svc.snapshot();
       await svc.claimTask(reviewTask.id, 'system');
       await store.append({
         chainId, taskId: null, kind: 'chain/created', author: 'system', at: Date.now(),
@@ -1356,6 +1800,80 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
       const done = await svc2.completeTask(taskId2, handoffWithTdd(), 'd', { boundTaskId: taskId2 });
       expect(done.status).toBe('done');
     } finally { rmSync(dir2, { recursive: true, force: true }); }
+  });
+
+  it('P 清单预校验失败在 P 原卡报可修字段，卡保持 running，不写 blocked/completed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-p-preflight-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({
+        title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
+      }, 'human');
+      const p = await svc.createTask({
+        chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec',
+      }, 'v');
+      await svc.claimTask(p.id, 'system');
+      svc.setChecklistLifecycleHook(async () => ({
+        ok: false,
+        reason: 'checklist-tasks-invalid: no dsh-task markers found',
+      }));
+
+      const handoff = {
+        summary: 'plan',
+        metadata: {
+          artifacts_path: '/repo/openspec/changes/add-tab',
+          pt_decision: { needed: false },
+          checklist_contract: {
+            checklistContractVersion: 1,
+            artifactsPath: '/repo/openspec/changes/add-tab',
+            tasksPath: '/repo/openspec/changes/add-tab/tasks.md',
+          },
+        },
+        completedAt: Date.now(),
+      };
+      await expect(svc.completeTask(p.id, handoff, 'p', { boundTaskId: p.id }))
+        .rejects.toThrow(/checklist-tasks-invalid/);
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)!.status).toBe('running');
+      expect(state.events.some((e) => e.kind === 'task/completed' && e.taskId === p.id)).toBe(false);
+      expect(state.events.some((e) => e.kind === 'task/blocked' && e.taskId === p.id)).toBe(false);
+      const rejected = state.events.find((e) => e.kind === 'task/completion-rejected' && e.taskId === p.id);
+      expect(rejected?.payload['code']).toBe('checklist-preflight-invalid');
+
+      svc.setChecklistLifecycleHook(async () => ({
+        ok: false, reason: '[checklist-contract] tasksPath outside chain workspace: /outside/tasks.md',
+      }));
+      await expect(svc.completeTask(p.id, handoff, 'p', { boundTaskId: p.id }))
+        .rejects.toThrow(/outside chain workspace/);
+      expect(svc.snapshotSync().tasks.get(p.id)?.status).toBe('running');
+      expect(svc.snapshotSync().events.some(event => event.taskId === p.id && event.kind === 'task/blocked')).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('P checklist path outside chain workspace is a correctable same-card rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-p-path-preflight-'));
+    const svc = new KanbanService(new FileEventStore(dir));
+    try {
+      const chain = await svc.createChain({
+        title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
+      }, 'human');
+      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(p.id, 'system');
+      svc.setChecklistLifecycleHook(async () => ({
+        ok: false, reason: '[checklist-contract] tasksPath outside chain workspace: /outside/tasks.md',
+      }));
+      await expect(svc.completeTask(p.id, {
+        summary: 'plan', metadata: {
+          artifacts_path: '/repo/openspec/changes/x', pt_decision: { needed: false },
+          checklist_contract: { checklistContractVersion: 1, artifactsPath: '/outside', tasksPath: '/outside/tasks.md' },
+        }, completedAt: Date.now(),
+      }, 'p', { boundTaskId: p.id })).rejects.toThrow(/outside chain workspace/);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(p.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === p.id && event.kind === 'task/completion-rejected')).toBe(true);
+      expect(state.events.some(event => event.taskId === p.id && event.kind === 'task/blocked')).toBe(false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

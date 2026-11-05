@@ -10,7 +10,7 @@ import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domai
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { ReviewIssue, Task } from '../../src/domain/types.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 
 const temporaryDirs: string[] = [];
 
@@ -118,12 +118,34 @@ async function deliverPlan(
   return planRef;
 }
 
+/** Session cwd per created agent session, keyed by the agents façade object. */
+const createdSessions = new WeakMap<object, Map<string, string>>();
+
+function fakeSessionPersistence(agents: unknown) {
+  return {
+    async stat(id: string) {
+      const cwd = createdSessions.get(agents as object)?.get(id);
+      return cwd === undefined ? undefined : { header: { id, cwd } };
+    },
+    async flush() {},
+  };
+}
+
+async function reserveAttempt(service: KanbanService, chainId: string, taskId: string) {
+  const target = { kind: 'task' as const, chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  return service.reserveRuntimeAttempt(target, round.id);
+}
+
 function capturingAgents() {
   const captured: string[] = [];
   const mounted: string[] = [];
   const registered: string[] = [];
   const guards: unknown[] = [];
+  const sessions = new Map<string, string>();
   const makeAgent = async (options: unknown) => {
+    const spawn = options as { sessionId?: string; meta?: { cwd?: string } };
+    if (spawn.sessionId) sessions.set(spawn.sessionId, spawn.meta?.cwd ?? '');
     const tools = new Map<string, unknown>();
     const agent = {
       followup: vi.fn((message: unknown) => {
@@ -160,19 +182,26 @@ function capturingAgents() {
     await (options as { setup: (ctx: unknown, agent: unknown) => Promise<void> }).setup(agentCtx, agent);
     return { agent };
   };
+  const agents = {
+    create: vi.fn(makeAgent),
+    resume: vi.fn(makeAgent),
+    get: vi.fn(() => undefined),
+  };
+  createdSessions.set(agents as object, sessions);
   return {
-    captured, mounted, registered, guards,
-    agents: {
-      create: vi.fn(makeAgent),
-      resume: vi.fn(makeAgent),
-      get: vi.fn(() => undefined),
-    },
+    captured, mounted, registered, guards, agents,
   };
 }
 
 function runner(service: KanbanService, agents: unknown) {
   return new AgentRunner(
-    { get: (name: string) => name === 'agents' ? agents : undefined } as never,
+    {
+      get: (name: string) => name === 'agents'
+        ? agents
+        : name === 'sessionPersistence'
+          ? fakeSessionPersistence(agents)
+          : undefined,
+    } as never,
     service,
     { mode: 'remote', getEffective: () => ({}) } as never,
     {} as never,
@@ -189,9 +218,9 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
   it('dispatches a new PT re-review card with the revised plan and only open issue details', async () => {
     const fixture = await board();
     const { service, chain, policyRef } = fixture;
-    const p = await service.createTask({ chainId: chain.id, title: 'P initial plan', assignee: 'p', mode: 'openspec' }, 'v');
+    const p = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P initial plan', assignee: 'p', mode: 'openspec' }, 'v');
     const firstPlanRef = await deliverPlan(fixture, p, fixture.planBody);
-    const pt = await service.createTask({
+    const pt = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'PT first review', assignee: 'pt', mode: 'review-plan', parents: [p.id],
     }, 'v');
     const open: ReviewIssue = {
@@ -243,7 +272,8 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     };
     const revisedPlanRef = await deliverPlan(fixture, reworkP, revisedBody);
     const capture = capturingAgents();
-    await runner(service, capture.agents).runTask(reviewPt.id);
+    const identity = await reserveAttempt(service, chain.id, reviewPt.id);
+    await runner(service, capture.agents).runTask(reviewPt.id, identity);
 
     expect(capture.agents.create).toHaveBeenCalledOnce();
     assertProductionSetup(capture, 'pt');
@@ -279,9 +309,9 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
   it('resumes the same PT card with the comment, block and unblock facts and current plan target', async () => {
     const fixture = await board();
     const { service, chain, policyRef } = fixture;
-    const p = await service.createTask({ chainId: chain.id, title: 'P initial plan', assignee: 'p', mode: 'openspec' }, 'v');
+    const p = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P initial plan', assignee: 'p', mode: 'openspec' }, 'v');
     const planRef = await deliverPlan(fixture, p, fixture.planBody);
-    const pt = await service.createTask({
+    const pt = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'PT paused review', assignee: 'pt', mode: 'review-plan', parents: [p.id],
     }, 'v');
     await service.claimTask(pt.id, 'system');
@@ -317,11 +347,11 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
   it('resumes P with user recovery and its delivery duties without adopting a proposed plan', async () => {
     const fixture = await board();
     const { service, chain, policyRef } = fixture;
-    const producer = await service.createTask({ chainId: chain.id, title: 'P proposed plan', assignee: 'p', mode: 'openspec' }, 'v');
+    const producer = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P proposed plan', assignee: 'p', mode: 'openspec' }, 'v');
     const unadoptedPlanRef = await deliverPlan(fixture, producer, fixture.planBody);
     expect(service.snapshotSync().contracts!.active.get(chain.id)?.planRef).toBeNull();
 
-    const p = await service.createTask({
+    const p = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'P pending plan followup', assignee: 'p', mode: 'openspec', parents: [producer.id],
     }, 'v');
     await service.claimTask(p.id, 'system');

@@ -4,6 +4,7 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
 import { type AgentModelOptions } from './model-candidates.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 /** turn 级错误分类（环境中止 ≠ 角色不收敛）：config（模型/effort/模板变量，重派必撞 → block 等人工修）/
  *  transient（配额、限流、网络类 → failTask(infra)）/ unknown（计入 attempts 有界重试）。
  *  三种去向都不写 protocol_violation、不烧 PV 护栏预算——环境错误不是角色协议违规。 */
@@ -18,11 +19,14 @@ export declare class AgentRunner {
     private readonly wiki;
     private readonly defaultModel;
     private readonly probeOcrFn;
+    private readonly storageDir?;
     constructor(ctx: Context, kanban: KanbanService, configProvider: ConfigProvider, wiki: WikiVaultClient, defaultModel?: AgentModelOptions, deps?: {
         probeOcrFn?: typeof probeOcr;
+        storageDir?: string;
     });
     private persistRevisionActivationAfterSpawn;
-    runTask(taskId: string): Promise<void>;
+    runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void>;
+    private stopRuntimeForError;
     /**
      * 在真正创建会话前复核跨实例准入。
      *

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { classifyPathContainment, isPathInside, resolveTargetRepoDir } from '../../src/dispatcher/target-repo.js';
 import type { BoardState, SpecCard, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 function task(body: string, chainId = 'ch_1'): Task {
   return { id: 't_1', chainId, title: 'd', body, assignee: 'd', status: 'ready', mode: 'execute', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_1', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' };
@@ -11,7 +12,7 @@ function task(body: string, chainId = 'ch_1'): Task {
 function stateWithCard(card: SpecCard | null, chainId = 'ch_1'): BoardState {
   const chains = new Map([['ch_1', { id: chainId, title: 'c', status: 'executing' as const, rootTaskId: null, specCardId: card ? 'sc_1' : null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
   const specCards = card ? new Map([['sc_1', card]]) : new Map();
-  return { chains, tasks: new Map(), specCards, handoffs: new Map(), auditWarnings: new Map(), events: [] };
+  return { chains, tasks: new Map(), specCards, handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [] };
 }
 function specCard(repo: string, opts: { status?: 'draft' | 'approved'; refs?: string[] } = {}): SpecCard {
   return {

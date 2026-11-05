@@ -682,6 +682,16 @@ function resumeDelta(task: Task, state: BoardState, configProvider: ConfigProvid
   return parts.join('\n\n');
 }
 
+/** A V2 contract refusal is a real blocker, not a transient runtime failure.
+ *  The dispatcher must record it as a block with its evidence instead of
+ *  interrupting the attempt, so the card stays visible to the human. */
+export class ContractContextUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ContractContextUnavailableError';
+  }
+}
+
 /** 组装派发上下文（原 AgentRunner 私有方法拆模块函数）：方法体与全部技术注释逐字随迁，
  *  唯一差异 this.configProvider → configProvider 显式传参。 */
 export function buildContext(
@@ -697,9 +707,26 @@ export function buildContext(
       resolved = resolveW3StopContractView(state, task);
     }
     if (!resolved.ok) {
-      throw new Error(`execution-contract-v2 contract context unavailable: ${resolved.code}: ${resolved.message}; refusing legacy prompt fallback`);
+      throw new ContractContextUnavailableError(
+        `execution-contract-v2 contract context unavailable: ${resolved.code}: ${resolved.message}; refusing legacy prompt fallback`);
     }
-    return renderRoleContract(resolved.view);
+    const contract = renderRoleContract(resolved.view);
+    const anchorRequired = task.assignee === 'd' && task.mode === 'execute'
+      && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1;
+    if (!anchorRequired) return contract;
+    const anchor = state.runtime.deliveryAnchors.get(task.id);
+    if (!anchor) throw new Error('delivery-anchor-unavailable: refusing V2 D prompt without a persisted worktree anchor');
+    return [contract, [
+      '## D delivery worktree anchor',
+      `- approved repository: ${anchor.repoDir}`,
+      `- bound worktree: ${anchor.worktreeDir}`,
+      `- branch: ${anchor.branch}`,
+      `- base commit: ${anchor.baseSha}`,
+      `- source D task: ${anchor.sourceTaskId ?? 'initial approved baseline'}`,
+      `- initial status sha256: ${anchor.initialStatusSha256}`,
+      `- initial files: ${anchor.initialFiles.length === 0 ? 'none' : anchor.initialFiles.map(file => `${file.status} ${file.path}`).join(', ')}`,
+      '- execute all edits, tests, and Git operations in the bound worktree; do not create, select, or report another worktree.',
+    ].join('\n')].join('\n\n');
   }
   if (resume) return resumeDelta(task, state, configProvider);
   const parts: string[] = [`# Task ${task.id}: ${task.title}`, protocolHeader(state, task), `assignee=${task.assignee} mode=${task.mode}`];

@@ -8,6 +8,7 @@ import type { ArtifactRef, ContractReviewRecord, Ref, ReviewTarget } from '../do
 import { canonicalDigest } from '../domain/execution-contract.js';
 import { evaluatePtRisk } from '../domain/contract-policy.js';
 import { validatePlanReviewResult } from '../domain/review-result-validation.js';
+import { acceptanceAppliesTo, humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
 
 export type VPhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'summary';
 
@@ -296,6 +297,42 @@ function phaseAfter(phase: VPhase): VPhase {
   return R20_PHASE_ORDER[Math.min(index + 1, R20_PHASE_ORDER.length - 1)]!;
 }
 
+/**
+ * Report why W3 may not be created yet.
+ *
+ * A chain without mandatory human scenarios is admitted by the approved
+ * contract alone. A chain with scenarios needs a recorded acceptance that
+ * still applies to the current candidate.
+ */
+function humanAcceptanceGate(state: ContractActionState, chainId: string): string | null {
+  const index = state.board.acceptances;
+  const candidate = index?.candidates.get(chainId);
+  // The gate is driven by the approved contract, not by whether a candidate
+  // has already been opened. A contract with mandatory human work blocks W3
+  // even before the candidate exists.
+  if (!contractHumanAcceptanceScenariosOf(state, chainId).length) return null;
+  if (!candidate) return 'awaiting-human-acceptance';
+  const acceptance = index?.acceptances.get(chainId);
+  if (!acceptance) return 'awaiting-human-acceptance';
+  if (!acceptanceAppliesTo(acceptance, candidate)) return 'human-acceptance-candidate-changed';
+  return null;
+}
+
+/** The approved mandatory targets that no automated verification covers. */
+function contractHumanAcceptanceScenariosOf(
+  state: ContractActionState,
+  chainId: string,
+): readonly { ref: string; expected: string }[] {
+  const chain = state.board.chains.get(chainId);
+  if (!chain || chain.executionContractVersion !== 2) return [];
+  const active = state.board.contracts?.active.get(chainId);
+  if (!active || !active.planRef) return [];
+  const policy = state.board.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+  const plan = state.board.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
+  if (!policy || !plan) return [];
+  return humanAcceptanceScenariosOf({ policy, plan });
+}
+
 function decisionOf(state: ContractActionState, chainId: string): { task: Task; needed: boolean } | null {
   const task = latestTask(state, chainId, 'p', 'openspec');
   if (!task || task.status !== 'done') return null;
@@ -436,6 +473,11 @@ export function nextContractAction(state: ContractActionState, chainId: string):
         || accepted.record.target.kind !== 'delivery') {
         return wait(dt, 'dt-approval-required');
       }
+      // A chain with mandatory human acceptance scenarios waits for the human
+      // before W3 is created. A recorded acceptance that no longer applies to
+      // the current candidate is not a pass either.
+      const acceptanceGate = humanAcceptanceGate(state, chainId);
+      if (acceptanceGate) return coordinate(acceptanceGate);
     }
   }
 

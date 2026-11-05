@@ -7,6 +7,11 @@ import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js
 import { registerStandaloneReviewerTools } from '../../src/roles/toolsets.js';
 import { contractCompositionFixture } from '../helpers/contract-composition-fixture.js';
 
+/** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应
+ *  （预取写护栏、prd-collect 采集护栏、完成态角色会话护栏、子代理树护栏、蜂群主会话护栏、
+ *  独立 W / PT / DT 护栏）。护栏按注册顺序编号，销毁时逆序执行。 */
+const GLOBAL_ROLE_GUARD_COUNT = 8;
+
 const fixtures: Array<{ dispose: () => Promise<void> }> = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.dispose();
@@ -343,7 +348,7 @@ describe('contract publication composition guard', () => {
     await fiber.dispose();
     h.removeToolsService();
 
-    expect(installed).toEqual({ toolDefinitions: 4, registerCalls: 4, guards: 7, postExecuteHandlers: 1 });
+    expect(installed).toEqual({ toolDefinitions: 4, registerCalls: 4, guards: GLOBAL_ROLE_GUARD_COUNT, postExecuteHandlers: 1 });
     expect(disposed).toEqual({ toolDefinitions: 0, guards: 0, postExecuteHandlers: 0 });
     expect(disposedContextError).toBeInstanceOf(Error);
     expect(String(disposedContextError)).toMatch(/inactive context/i);
@@ -351,7 +356,7 @@ describe('contract publication composition guard', () => {
       toolDefinitions: 0,
       registerCalls: 4,
       guards: 0,
-      guardRegisterCalls: 7,
+      guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT,
       postExecuteHandlers: 0,
       presetInstallCalls: 2,
       disposedContextPresetCalls: 0,
@@ -390,7 +395,7 @@ describe('contract publication composition guard', () => {
     expect(failedState).toEqual({
       lingeringWikiWrite: true,
       toolDefinitions: 1,
-      guards: 7,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
       standaloneWriteDenied: true,
       postExecuteHandlers: 0,
     });
@@ -439,7 +444,7 @@ describe('contract publication composition guard', () => {
     expect(failedCleanupState).toEqual({
       toolDefinitions: 1,
       lingeringWikiWrite: true,
-      guards: 7,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
       standaloneWriteDenied: true,
       postExecuteHandlers: 0,
       failedDisposalAttempts: 1,
@@ -447,7 +452,7 @@ describe('contract publication composition guard', () => {
     });
     expect(retryError).toBeInstanceOf(Error);
     expect(String(retryError)).toMatch(/inactive Context/i);
-    expect(retryState).toEqual({ registerCalls: 4, toolDefinitions: 1, guards: 7, retryPresetInstallCalls: 0 });
+    expect(retryState).toEqual({ registerCalls: 4, toolDefinitions: 1, guards: GLOBAL_ROLE_GUARD_COUNT, retryPresetInstallCalls: 0 });
   });
 
   it('rejects an already-disposed Context before starting pending recovery and allows a legal fresh owner to recover', async () => {
@@ -484,14 +489,14 @@ describe('contract publication composition guard', () => {
     // Let any accidentally detached continuation run; Vitest must report no unhandled rejection.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect({ cleanupCalls, presetResources, guards: h.guards.size, tools: h.definitions.size, guardCalls: h.guardRegisterCalls, toolCalls: h.registerCalls })
-      .toEqual({ cleanupCalls: 1, presetResources: 1, guards: 7, tools: 0, guardCalls: 7, toolCalls: 4 });
+      .toEqual({ cleanupCalls: 1, presetResources: 1, guards: GLOBAL_ROLE_GUARD_COUNT, tools: 0, guardCalls: GLOBAL_ROLE_GUARD_COUNT, toolCalls: 4 });
     expect(globalGuardsStillBlockStandaloneWrite(h.guards)).toBe(true);
     expect(() => install(oldContext)).toThrow(/inactive Context/);
 
     const freshFiber = h.root.plugin(async (ctx) => { await install(h.trackPostExecute(ctx)); });
     await freshFiber;
     expect({ cleanupCalls, presetResources, guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers, guardCalls: h.guardRegisterCalls, toolCalls: h.registerCalls })
-      .toEqual({ cleanupCalls: 2, presetResources: 1, guards: 7, tools: 4, posts: 1, guardCalls: 14, toolCalls: 8 });
+      .toEqual({ cleanupCalls: 2, presetResources: 1, guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, posts: 1, guardCalls: GLOBAL_ROLE_GUARD_COUNT * 2, toolCalls: 8 });
     await freshFiber.dispose();
     expect({ cleanupCalls, presetResources, guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
       .toEqual({ cleanupCalls: 3, presetResources: 0, guards: 0, tools: 0, posts: 0 });
@@ -529,7 +534,7 @@ describe('contract publication composition guard', () => {
     await oldFiber;
     await oldFiber.dispose();
     expect(presets.size).toBe(1);
-    expect(h.guards.size).toBe(7);
+    expect(h.guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     let retryError: unknown;
     const retryFiber = h.root.plugin(async (ctx) => {
       try { await install(h.trackPostExecute(ctx)); } catch (error) { retryError = error; }
@@ -538,14 +543,14 @@ describe('contract publication composition guard', () => {
     await retryFiber.dispose();
     expect(retryError).toBeInstanceOf(Error);
     expect(registrations).toBe(1);
-    expect(h.guardRegisterCalls).toBe(7);
+    expect(h.guardRegisterCalls).toBe(GLOBAL_ROLE_GUARD_COUNT);
     cleanupBlocked = false;
     const freshFiber = h.root.plugin(async (ctx) => { await install(h.trackPostExecute(ctx)); });
     await freshFiber;
     expect(presets.size).toBe(7);
     expect(registrations).toBe(8);
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
-      .toEqual({ guards: 7, tools: 4, posts: 1 });
+      .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, posts: 1 });
     await freshFiber.dispose();
     expect(presets.size).toBe(0);
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
@@ -584,7 +589,7 @@ describe('contract publication composition guard', () => {
     await oldFiber;
     expect(String(installationError)).toMatch(/readiness rejected.*cleanup failed/);
     await oldFiber.dispose();
-    expect(h.guards.size).toBe(7);
+    expect(h.guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     expect([...presets.keys()]).toEqual(['kanban-v', 'kanban-w']);
     expect(presets.get('kanban-v')).toBe(preexisting);
     expect(() => install(oldContext)).toThrow(/inactive Context/);
@@ -597,14 +602,14 @@ describe('contract publication composition guard', () => {
     await retryFiber.dispose();
     expect(retryError).toBeInstanceOf(Error);
     expect(registrations).toBe(firstRegistrations);
-    expect(h.guardRegisterCalls).toBe(7);
+    expect(h.guardRegisterCalls).toBe(GLOBAL_ROLE_GUARD_COUNT);
     cleanupBlocked = false;
     presets.delete('kanban-v'); // Remove the separately owned incompatible registry definition.
     const freshFiber = h.root.plugin(async (ctx) => { await install(h.trackPostExecute(ctx)); });
     await freshFiber;
     expect(presets.size).toBe(7);
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
-      .toEqual({ guards: 7, tools: 4, posts: 1 });
+      .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, posts: 1 });
     await freshFiber.dispose();
     expect(presets.size).toBe(0);
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
@@ -648,7 +653,7 @@ describe('contract publication composition guard', () => {
     await oldFiber.dispose();
     expect([...presets.keys()]).toEqual(['kanban-w']);
     expect(cleanups).toHaveLength(installed - 1);
-    expect(h.guards.size).toBe(7);
+    expect(h.guards.size).toBe(GLOBAL_ROLE_GUARD_COUNT);
     expect(() => install(oldContext)).toThrow(/inactive Context/);
     let retryError: unknown;
     const retryFiber = h.root.plugin(async (ctx) => {
@@ -659,7 +664,7 @@ describe('contract publication composition guard', () => {
     expect(retryError).toBeInstanceOf(Error);
     expect([...presets.keys()]).toEqual(['kanban-w']);
     expect(presetRegistrations).toBe(installed);
-    expect(h.guardRegisterCalls).toBe(7);
+    expect(h.guardRegisterCalls).toBe(GLOBAL_ROLE_GUARD_COUNT);
     expect(cleanups).toHaveLength(installed - 1);
     cleanupBlocked = false;
     let dispatcherStarts = 0;
@@ -668,7 +673,7 @@ describe('contract publication composition guard', () => {
       const installation = Promise.resolve(install(h.trackPostExecute(ctx)));
       await startDispatcherAfterRolePresets(installation, () => {
         expect({ guards: h.guards.size, tools: h.definitions.size, presets: presets.size })
-          .toEqual({ guards: 7, tools: 4, presets: installed });
+          .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, presets: installed });
         dispatcherStarts += 1;
       });
     });
@@ -678,7 +683,7 @@ describe('contract publication composition guard', () => {
     expect(presetRegistrations).toBe(installed * 2);
     expect(cleanups).toHaveLength(installed);
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers })
-      .toEqual({ guards: 7, tools: 4, posts: 1 });
+      .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, posts: 1 });
     await freshFiber.dispose();
     expect(presets.size).toBe(0);
     expect(cleanups).toHaveLength(installed * 2);
@@ -728,7 +733,7 @@ describe('contract publication composition guard', () => {
     expect(afterRetry).toEqual(beforeRetry);
     expect(oldError).toBeInstanceOf(Error);
     expect(String(oldError)).toMatch(/inactive Context/);
-    expect(retained).toEqual({ guards: 7, tools: resource === 'preset' ? 0 : 1, presetResources: resource === 'preset' ? 1 : 0, denied: true });
+    expect(retained).toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: resource === 'preset' ? 0 : 1, presetResources: resource === 'preset' ? 1 : 0, denied: true });
     cleanupBlocked = false;
     let freshContext!: Context;
     const freshFiber = h.root.plugin(async (ctx) => {
@@ -738,8 +743,8 @@ describe('contract publication composition guard', () => {
     });
     await freshFiber;
     expect({ guards: h.guards.size, tools: h.definitions.size, posts: h.activePostExecuteHandlers, presetResources })
-      .toEqual({ guards: 7, tools: 4, posts: 1, presetResources: 1 });
-    expect({ guards: h.guardRegisterCalls, tools: h.registerCalls }).toEqual({ guards: 14, tools: 8 });
+      .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, tools: 4, posts: 1, presetResources: 1 });
+    expect({ guards: h.guardRegisterCalls, tools: h.registerCalls }).toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT * 2, tools: 8 });
     expect(() => install(oldContext)).toThrow(/inactive Context/);
     expect(globalGuardsStillBlockStandaloneWrite(h.guards)).toBe(true);
     await freshFiber.dispose();
@@ -760,7 +765,7 @@ describe('contract publication composition guard', () => {
 
     await firstFiber;
     expect({ guards: h.guards.size, guardRegisterCalls: h.guardRegisterCalls, toolDefinitions: h.definitions.size, registerCalls: h.registerCalls, postExecuteHandlers: h.activePostExecuteHandlers })
-      .toEqual({ guards: 7, guardRegisterCalls: 7, toolDefinitions: 4, registerCalls: 4, postExecuteHandlers: 1 });
+      .toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT, toolDefinitions: 4, registerCalls: 4, postExecuteHandlers: 1 });
     await firstFiber.dispose();
     const failedCleanup = {
       guards: h.guards.size,
@@ -818,14 +823,14 @@ describe('contract publication composition guard', () => {
     const afterFinalDispose = { guards: h.guards.size, toolDefinitions: h.definitions.size, postExecuteHandlers: h.activePostExecuteHandlers };
     h.removeToolsService();
 
-    expect(failedCleanup).toEqual({ guards: 1, guardRegisterCalls: 7, lingeringGuardFailures: 1, toolDefinitions: 0, postExecuteHandlers: 0 });
+    expect(failedCleanup).toEqual({ guards: 1, guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT, lingeringGuardFailures: 1, toolDefinitions: 0, postExecuteHandlers: 0 });
     expect(disposedContextError).toBeInstanceOf(Error);
     expect(String(disposedContextError)).toMatch(/inactive context|fresh context/i);
-    expect(afterDisposedContextAttempt).toEqual({ guards: 1, guardRegisterCalls: 7, toolDefinitions: 0, registerCalls: 4 });
+    expect(afterDisposedContextAttempt).toEqual({ guards: 1, guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT, toolDefinitions: 0, registerCalls: 4 });
     expect(pendingRetryError).toBeInstanceOf(Error);
     expect(String(pendingRetryError)).toMatch(/global role guard cleanup pending/i);
-    expect(stillPending).toEqual({ guards: 1, guardRegisterCalls: 7, toolDefinitions: 0, registerCalls: 4, postExecuteHandlers: 0, pendingPresetCalls: 0 });
-    expect(reinstalled).toEqual({ guards: 7, guardRegisterCalls: 14, standaloneWriteDenied: true, toolDefinitions: 4, registerCalls: 8, postExecuteHandlers: 1 });
+    expect(stillPending).toEqual({ guards: 1, guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT, toolDefinitions: 0, registerCalls: 4, postExecuteHandlers: 0, pendingPresetCalls: 0 });
+    expect(reinstalled).toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, guardRegisterCalls: GLOBAL_ROLE_GUARD_COUNT * 2, standaloneWriteDenied: true, toolDefinitions: 4, registerCalls: 8, postExecuteHandlers: 1 });
     expect(afterFinalDispose).toEqual({ guards: 0, toolDefinitions: 0, postExecuteHandlers: 0 });
   });
 
@@ -899,12 +904,12 @@ describe('contract publication composition guard', () => {
     expect(String(initialError)).toContain('fixture global guard registration failed');
     expect(partialFailure).toEqual({ guards: 1, guardRegisterCalls: 4, retainedGuardFailures: 1, toolDefinitions: 0 });
     expect(recoveryError).toBeUndefined();
-    expect(reinstalled).toEqual({ guards: 7, guardRegisterCalls: 11, standaloneWriteDenied: true, toolDefinitions: 4, registerCalls: 4, postExecuteHandlers: 1 });
+    expect(reinstalled).toEqual({ guards: GLOBAL_ROLE_GUARD_COUNT, guardRegisterCalls: 4 + GLOBAL_ROLE_GUARD_COUNT, standaloneWriteDenied: true, toolDefinitions: 4, registerCalls: 4, postExecuteHandlers: 1 });
     expect(disposedContextError).toBeInstanceOf(Error);
     expect(String(disposedContextError)).toMatch(/inactive context/i);
     expect(afterDisposedContextAttempt).toEqual({
-      guards: 7,
-      guardRegisterCalls: 11,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
+      guardRegisterCalls: 4 + GLOBAL_ROLE_GUARD_COUNT,
       toolDefinitions: 4,
       registerCalls: 4,
       postExecuteHandlers: 1,
@@ -958,7 +963,7 @@ describe('contract publication composition guard', () => {
 
     expect(caught).toBeInstanceOf(Error);
     expect(String(caught)).toContain('fixture registry registration failed');
-    expect(failedState).toEqual({ toolDefinitions: 0, guards: 7, standaloneWriteDenied: true, postExecuteHandlers: 0, presetInstallCalls: 0 });
+    expect(failedState).toEqual({ toolDefinitions: 0, guards: GLOBAL_ROLE_GUARD_COUNT, standaloneWriteDenied: true, postExecuteHandlers: 0, presetInstallCalls: 0 });
   });
 
   it('retains global guards when partial reviewer rollback keeps failing through Cordis fiber disposal', async () => {
@@ -1007,7 +1012,7 @@ describe('contract publication composition guard', () => {
       toolDefinitions: 1,
       lingeringOcrReview: true,
       registerCalls: 3,
-      guards: 7,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
       standaloneWriteDenied: true,
       postExecuteHandlers: 0,
       failedDisposalAttempts: 2,
@@ -1016,7 +1021,7 @@ describe('contract publication composition guard', () => {
     expect(afterDispose).toEqual({
       toolDefinitions: 1,
       lingeringOcrReview: true,
-      guards: 7,
+      guards: GLOBAL_ROLE_GUARD_COUNT,
       standaloneWriteDenied: true,
       postExecuteHandlers: 0,
       failedDisposalAttempts: 3,
@@ -1057,7 +1062,7 @@ describe('contract publication composition guard', () => {
     expect(initialError).toBeInstanceOf(Error);
     expect(retryError).toBeInstanceOf(Error);
     expect(String(retryError)).toMatch(/reviewer tool cleanup pending/i);
-    expect(pendingState).toEqual({ toolDefinitions: 1, registerCalls: 3, guards: 7, presetInstallCalls: 0 });
+    expect(pendingState).toEqual({ toolDefinitions: 1, registerCalls: 3, guards: GLOBAL_ROLE_GUARD_COUNT, presetInstallCalls: 0 });
   });
 
   it('disposes the first standalone tool when the second registry registration fails', async () => {
@@ -1116,7 +1121,7 @@ describe('contract publication composition guard', () => {
     expect(caught).toBeInstanceOf(Error);
     expect(String(caught)).toContain('standalone reviewer tool registry unavailable');
     expect(presetInstallCalls).toBe(0);
-    expect(guardCountAfterRegistrationFailure).toBe(7);
+    expect(guardCountAfterRegistrationFailure).toBe(GLOBAL_ROLE_GUARD_COUNT);
     expect(standaloneWriteDenied).toBe(true);
   });
 });
