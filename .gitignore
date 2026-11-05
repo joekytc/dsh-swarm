@@ -4,6 +4,7 @@ node_modules/
 .history
 .learnings
 docs/reviews/
+workspace/
 
 # build artifacts / tool caches
 *.tgz
