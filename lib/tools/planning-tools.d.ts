@@ -13,6 +13,7 @@ import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import { type PrefetchCacheState } from './prefetch-cache.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
+import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
 /** 工具运行时上下文（dsh-tools ToolRunContext 窄型）：agent loop 注入调用者 Agent 与取消信号，
  *  planning_prefetch 经官方子代理缝启动时需透传（parent + signal）。 */
 export interface PrefetchExecContext {
@@ -76,6 +77,8 @@ export interface PlanningToolDeps {
     }>;
     /** Explicitly injected persistence seam. Missing T03a-safe production assembly keeps v2 planning approval unavailable. */
     contractArtifactStore?: ContractArtifactStore;
+    /** Effective contracts.v2Admission; non-closed modes require a verified EC before checklist persistence. */
+    v2AdmissionMode?: () => V2AdmissionMode;
     /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
      *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
     flowMode?: () => 'swarm' | 'prefix' | null;

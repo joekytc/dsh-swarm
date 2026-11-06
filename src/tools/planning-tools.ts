@@ -25,6 +25,7 @@ import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import { cachePrefetchFinding, findReusablePrefetchFinding, normalizePrefetchFact, type PrefetchCacheState } from './prefetch-cache.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
+import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
 
 /** 工具运行时上下文（dsh-tools ToolRunContext 窄型）：agent loop 注入调用者 Agent 与取消信号，
  *  planning_prefetch 经官方子代理缝启动时需透传（parent + signal）。 */
@@ -116,6 +117,8 @@ export interface PlanningToolDeps {
   }>;
   /** Explicitly injected persistence seam. Missing T03a-safe production assembly keeps v2 planning approval unavailable. */
   contractArtifactStore?: ContractArtifactStore;
+  /** Effective contracts.v2Admission; non-closed modes require a verified EC before checklist persistence. */
+  v2AdmissionMode?: () => V2AdmissionMode;
   /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
    *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
   flowMode?: () => 'swarm' | 'prefix' | null;
@@ -349,7 +352,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     withChecklistDiagnostics(defineTool({
       name: 'planning_checklist_save',
-      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Optional policyCandidate is an untrusted P/user proposal, not approval: it must match the checklist repository, confirmed target branch, user stories, TDD dependencies and cited source files; the top-level human session must explicitly approve the exact candidate through userQuestions and the injected ContractArtifactStore must persist/read back the receipt before any checklist write. Never provide executionContract directly. If store/UI is unavailable, or confirmation is cancelled, timed out, malformed or changed, nothing is saved. restoreRef (optional) = existing KB page path to overwrite in place; a stored matching approval is verified and reused without asking again. A verified v2 contract remains blocked from /openspec admission until T16. On schema/domain errors, correct every reported field path; never retry unchanged payload. Example is only for a docs-only task with no PRD and no source; replace every placeholder with actual facts and use the correct TDD branch for the real task.\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
+      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Optional policyCandidate is an untrusted P/user proposal, not approval: it must match the checklist repository, confirmed target branch, user stories, TDD dependencies and cited source files; the top-level human session must explicitly approve the exact candidate through userQuestions and the injected ContractArtifactStore must persist/read back the receipt before any checklist write. When contracts.v2Admission is acceptance/open, provide this candidate unless the checklist already carries a verified executionContract; otherwise the save is rejected. Never provide executionContract directly. If store/UI is unavailable, or confirmation is cancelled, timed out, malformed or changed, nothing is saved. restoreRef (optional) = existing KB page path to overwrite in place; a stored matching approval is verified and reused without asking again. A verified v2 contract remains blocked from /openspec admission until T16. On schema/domain errors, correct every reported field path; never retry unchanged payload. Example is only for a docs-only task with no PRD and no source; replace every placeholder with actual facts and use the correct TDD branch for the real task.\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
@@ -591,8 +594,73 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           },
         },
         policyCandidate: {
-          type: 'object', additionalProperties: true,
-          description: 'Optional untrusted PolicyBody candidate from P/user. Strict shape and repo/checklist consistency are validated in the domain. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. Set `strictRedAudit: true` only when the user explicitly requires a persisted expected-RED run for every automated item; otherwise a missing RED is recorded for DT as unproven. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
+          type: 'object', additionalProperties: false,
+          description: 'Optional untrusted PolicyBody candidate from P/user. Exact shape only; every listed field except strictRedAudit is required and additional fields are rejected. When contracts.v2Admission is acceptance/open, provide this candidate unless the checklist already carries a verified executionContract. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. Set strictRedAudit=true only when the user explicitly requires a persisted expected-RED run for every automated item; otherwise a missing RED is recorded for DT as unproven. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
+          properties: {
+            repo: {
+              type: 'object', required: true, additionalProperties: false,
+              properties: {
+                repoDir: { type: 'string', required: true },
+                commonGitDir: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+                baselineSha: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+                targetBranch: { type: 'string', required: true },
+              },
+            },
+            targets: {
+              type: 'array', required: true,
+              items: {
+                type: 'object', additionalProperties: false,
+                properties: {
+                  id: { type: 'string', required: true },
+                  text: { type: 'string', required: true },
+                  mandatory: { type: 'boolean', required: true },
+                },
+              },
+            },
+            strictRedAudit: { type: 'boolean', description: 'Optional; true requires a persisted expected-RED run for every automated item.' },
+            runnerConstraints: { type: 'array', required: true, items: { type: 'string' } },
+            dependencyGrants: {
+              type: 'array', required: true,
+              items: {
+                type: 'object', additionalProperties: false,
+                properties: {
+                  name: { type: 'string', required: true },
+                  requestedRange: { type: 'string', required: true },
+                  scope: { type: 'string', required: true, enum: ['project-dev', 'project-prod'] },
+                  installDir: { type: 'string', required: true },
+                },
+              },
+            },
+            environmentEffects: { type: 'array', required: true, items: { type: 'string' } },
+            verificationRequirements: {
+              type: 'array', required: true,
+              items: {
+                type: 'object', additionalProperties: false,
+                properties: {
+                  targetId: { type: 'string', required: true },
+                  layer: { type: 'string', required: true },
+                  method: { type: 'string', required: true, enum: ['automated', 'docs-only', 'approved-gap'] },
+                  gapId: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
+                },
+              },
+            },
+            exactFiles: { type: 'array', required: true, items: { type: 'string' } },
+            gaps: {
+              type: 'array', required: true,
+              items: {
+                type: 'object', additionalProperties: false,
+                properties: {
+                  id: { type: 'string', required: true },
+                  targetIds: { type: 'array', required: true, items: { type: 'string' } },
+                  reason: { type: 'string', required: true },
+                  alternatives: { type: 'array', required: true, items: { type: 'string' } },
+                  remainingRisk: { type: 'string', required: true },
+                  environment: { type: 'array', required: true, items: { type: 'string' } },
+                },
+              },
+            },
+            featurePushRequired: { type: 'boolean', required: true },
+          },
         },
         runnerScanRef: {
           type: 'object', additionalProperties: false,
@@ -832,6 +900,10 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             if (recheckErrors.length > 0) throw new Error('[policy-candidate-stale] ' + recheckErrors.join('; ') + '. Nothing was saved.');
             executionContract = { version: 2, policy: approved.policy, approvalRef: approved.approvalRef };
           }
+        }
+        const admissionMode = deps.v2AdmissionMode?.() ?? 'closed';
+        if (admissionMode !== 'closed' && !executionContract) {
+          throw new Error(`[execution-contract-v2-required] contracts.v2Admission=${admissionMode} requires an approved, readable executionContract before a checklist can be saved. Provide an exact PolicyBody policyCandidate for explicit user approval or restore a checklist with its approved contract. This checklist was not saved.`);
         }
         let frozen: PlanningChecklist = {
           ...checklist, requirementName: checklist.requirementName ?? null, risks: checklist.risks ?? [],

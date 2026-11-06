@@ -909,6 +909,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     tddPlanPreflight: preflightTddPlan,
     userQuestions,
     contractArtifactStore: deps.contractArtifactStore,
+    v2AdmissionMode: () => configProvider.getEffective().contracts?.v2Admission ?? 'closed',
     ownerSessionId: 'session_main',
     onChecklistSaved({ ref, source, checklist }) {
       const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };

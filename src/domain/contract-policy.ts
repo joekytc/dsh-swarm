@@ -1,21 +1,54 @@
 import { canonicalDigest } from './execution-contract.js';
 import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, Ref, RiskInput, PtDecision, RiskKey } from './execution-contract.js';
 
-type Check = (value: unknown) => boolean;
+type Check = ((value: unknown) => boolean) & { pathOf?: (value: unknown, path: string) => string | null };
+function withPath(check: (value: unknown) => boolean, pathOf: (value: unknown, path: string) => string | null): Check {
+  return Object.assign(check, { pathOf });
+}
+const fieldPath = (path: string, key: string) => path ? `${path}.${key}` : key;
 const text: Check = value => typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
 const bool: Check = value => typeof value === 'boolean';
-const nullable = (check: Check): Check => value => value === null || check(value);
-const list = (check: Check): Check => value => Array.isArray(value) && value.every(check);
+const nullable = (check: Check): Check => withPath(
+  value => value === null || check(value),
+  (value, path) => value === null || check(value) ? null : check.pathOf?.(value, path) ?? path,
+);
+const list = (check: Check): Check => withPath(
+  value => Array.isArray(value) && value.every(check),
+  (value, path) => {
+    if (!Array.isArray(value)) return path || '$';
+    for (let i = 0; i < value.length; i++) {
+      if (!check(value[i])) {
+        const itemPath = `${path}[${i}]`;
+        return check.pathOf?.(value[i], itemPath) ?? itemPath;
+      }
+    }
+    return null;
+  },
+);
 const strings = list(text);
 const relative: Check = value => text(value) && typeof value === 'string' && !value.startsWith('/') && !value.includes('\\') && !/^[a-zA-Z]:/.test(value) && value.split('/').every(part => part !== '..' && part !== '');
 const file: Check = value => relative(value) && value !== '.' && typeof value === 'string' && !value.split('/').includes('.');
 const absolute: Check = value => text(value) && typeof value === 'string' && value.startsWith('/');
 function shape(fields: Record<string, Check>): Check {
-  return value => {
+  return withPath(value => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     const record = value as Record<string, unknown>;
     return Object.keys(record).length === Object.keys(fields).length && Object.entries(fields).every(([key, check]) => Object.hasOwn(record, key) && check(record[key]));
-  };
+  }, (value, path) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return path || '$';
+    const record = value as Record<string, unknown>;
+    const extra = Object.keys(record).find(key => !Object.hasOwn(fields, key));
+    if (extra !== undefined) return fieldPath(path, extra);
+    const missing = Object.keys(fields).find(key => !Object.hasOwn(record, key));
+    if (missing !== undefined) return fieldPath(path, missing);
+    for (const [key, check] of Object.entries(fields)) {
+      if (!check(record[key])) {
+        const childPath = fieldPath(path, key);
+        return check.pathOf?.(record[key], childPath) ?? childPath;
+      }
+    }
+    return null;
+  });
 }
 const method: Check = value => typeof value === 'string' && ['automated', 'docs-only', 'approved-gap'].includes(value);
 const grant = shape({ name: text, requestedRange: text, scope: value => value === 'project-dev' || value === 'project-prod', installDir: relative });
@@ -27,20 +60,24 @@ const policyFields = {
   exactFiles: list(file), gaps: list(shape({ id: text, targetIds: strings, reason: text, alternatives: strings, remainingRisk: text, environment: strings })),
   featurePushRequired: bool,
 };
-const policyShape: Check = value => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+function policyShapeErrorPath(value: unknown): string | null {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return '$';
   const record = value as Record<string, unknown>;
-  return Object.hasOwn(record, 'strictRedAudit')
-    ? shape({ ...policyFields, strictRedAudit: bool })(value)
-    : shape(policyFields)(value);
-};
+  const fields = Object.hasOwn(record, 'strictRedAudit')
+    ? { ...policyFields, strictRedAudit: bool }
+    : policyFields;
+  const check = shape(fields);
+  if (check(value)) return null;
+  return check.pathOf?.(value, '') ?? '$';
+}
 function invalid(path: string): OperationResult<never> {
   return { ok: false, kind: 'correctable', code: 'invalid-policy', paths: [path], evidenceRefs: [], nextAction: 'Correct the policy structure or explicit references' };
 }
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
   try { canonicalDigest(raw); } catch { return invalid('$'); }
-  if (!policyShape(raw)) return invalid('$');
+  const shapeErrorPath = policyShapeErrorPath(raw);
+  if (shapeErrorPath !== null) return invalid(shapeErrorPath);
   const policy = raw as PolicyBody;
   const targets = new Set(policy.targets.map(target => target.id));
   if (!targets.size || targets.size !== policy.targets.length) return invalid('targets');
