@@ -8,20 +8,25 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { PlanningScanJournal } from "../../src/services/planning-scan-journal.js";
 import { FileContractArtifactStore } from "../../src/services/contract-artifacts.js";
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { extractChecklistJson, formatChecklistBody, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
+import { collectPlanningSourceRefs, extractChecklistJson, formatChecklistBody, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
 import type { CapabilityInput, CapabilityInstaller, CapabilityProbe } from '../../src/domain/capability.js';
 import { LocalWikiClient, LocalKbPageNotFoundError } from '../../src/wiki/local-kb-client.js';
 import { WikiError, WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { Config, DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { createPrefetchCacheState } from '../../src/tools/prefetch-cache.js';
-import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
+import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
 import { planningFixture } from '../helpers/contract-planning-fixture.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, readFileSync, unlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-const planningExec = { agent: { session: { id: "planning-root", header: { origin: "user", delegationDepth: 0 } }, ctx: { get: (name: string) => name === "tools" ? { schemas: () => [] } : name === "agentPresets" ? { list: async () => [] } : undefined } }, signal: new AbortController().signal };
+const planningExec = { callId: 'planning-save-call', agent: { session: { id: "planning-root", header: { id: 'planning-root', origin: "user", delegationDepth: 0 } }, ctx: { get: (name: string) => name === "tools" ? { schemas: () => [] } : name === "agentPresets" ? { list: async () => [] } : undefined } }, signal: new AbortController().signal };
+const successfulPreflight = () => ({
+  ok: true as const, baseline: null, scope: null,
+  source: { ok: true as const, path: null, anchor: null },
+});
 function buildPlanningTools(input: Parameters<typeof buildActualPlanningTools>[0]) {
   return buildActualPlanningTools(input).map(tool => {
     if (tool.name !== "planning_checklist_save") return tool;
@@ -74,8 +79,28 @@ function deps(over: Partial<Parameters<typeof buildPlanningTools>[0]> = {}) {
   return {
     service: svc, wiki, getCaller: () => ({ actor: 'human' as const }),
     tempDir: () => '/tmp/checklists', prefixRoutes: DEFAULT_PREFIX_ROUTES,
-    resolveWorkspaceDir: () => TEST_REPO, probe: fakeProbe(), ...over,
+    resolveWorkspaceDir: () => TEST_REPO, probe: fakeProbe(),
+    runtimeUserInput: { resolveMessage: (sessionId: string, callId: string, toolName: string) => ({
+      sessionId, callId, toolName, rpcId: 'rpc-planning-test', messageId: 'message-planning-test',
+      text: '普通用户请求', userSeq: 1, callSeq: 2,
+    }) },
+    policyApprovalContinuations: new PlanningPolicyApprovalContinuationStore(),
+    ...over,
   };
+}
+
+function makeMemoryWiki(baseUrl = 'https://kb.example/') {
+  const pages = new Map<string, string>();
+  const wiki = {
+    baseUrl,
+    write: vi.fn(async (path: string, body: string) => { pages.set(path, body); return { path }; }),
+    read: vi.fn(async (path: string) => {
+      const rawMd = pages.get(path);
+      if (rawMd === undefined) throw new WikiError('kb-rejected', 404, `page not found: ${path}`);
+      return { path, rawMd };
+    }),
+  } as unknown as WikiVaultClient;
+  return { wiki, pages };
 }
 
 function planningArtifactStore() {
@@ -130,7 +155,7 @@ function pendingRunnerScanHarness() {
     scan, evidence: ['package.json#scripts.test', 'scripts/check-ask.mjs'],
     customScriptFacts: [{ source: 'package.json#scripts.test', command: 'node scripts/check-ask.mjs', localTargets: ['scripts/check-ask.mjs'] }],
   };
-  const tddPlanPreflight = vi.fn().mockResolvedValueOnce(unavailable).mockResolvedValue({ ok: true as const, baseline: null });
+  const tddPlanPreflight = vi.fn().mockResolvedValueOnce(unavailable).mockResolvedValue(successfulPreflight());
   const ask = vi.fn(async (_request?: { signal?: AbortSignal }) => ({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] }));
   const saved: Array<{ checklist: PlanningChecklist; ref: string; source: 'kb' | 'temp' }> = [];
   const agent = { session: { id: 'planning-root', header: { origin: 'user', delegationDepth: 0 } }, ctx: { get: (name: string) => name === 'tools'
@@ -479,13 +504,36 @@ describe('planning tools', () => {
     vi.useFakeTimers();
     try {
       const operation = h.makeSave().execute({ checklist: { ...h.checklist, tddPlan: baseChecklist.tddPlan }, policyCandidate: h.policyCandidate }, h.exec);
-      const rejected = expect(operation).rejects.toThrow(/timeout/);
+      const rejected = expect(operation).rejects.toThrow(/approval timed out/i);
       await vi.waitFor(() => expect(h.ask).toHaveBeenCalledTimes(1));
-      await vi.advanceTimersByTimeAsync(120_001);
+      await vi.advanceTimersByTimeAsync(300_001);
       await rejected;
       expect(await h.pending()).toMatchObject({ approval: null, savedRef: null });
       expect(h.wikiWrite).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('does not save a checklist when cancellation arrives during the post-approval preflight recheck', async () => {
+    const h = pendingRunnerScanHarness();
+    const caller = new AbortController();
+    h.exec.signal = caller.signal;
+    try {
+      await expect(h.makeSave().execute({ checklist: h.checklist }, h.exec)).rejects.toThrow(/scan-incomplete/);
+      h.wikiWrite.mockClear();
+      const recheck = vi.fn()
+        .mockResolvedValueOnce(successfulPreflight())
+        .mockImplementationOnce(async () => {
+          caller.abort(new Error('cancelled during post-approval recheck'));
+          return successfulPreflight();
+        });
+      await expect(h.makeSave({ tddPlanPreflight: recheck }).execute({
+        checklist: { ...h.checklist, tddPlan: baseChecklist.tddPlan }, policyCandidate: h.policyCandidate,
+      }, h.exec)).rejects.toThrow(/cancel|aborted/i);
+      expect(recheck).toHaveBeenCalledTimes(2);
+      expect(h.wikiWrite).not.toHaveBeenCalled();
+      expect(h.saved).toHaveLength(0);
+      expect(await h.pending()).toMatchObject({ approval: null, savedRef: null });
+    } finally { rmSync(h.root, { recursive: true, force: true }); }
   });
 
   it('recovers the server-persisted RunnerScan ref after tool recreation when a TDD candidate omits the caller ref', async () => {
@@ -621,7 +669,7 @@ describe('planning tools', () => {
       scan, evidence: ['package.json#scripts.test', 'scripts/check-ask.mjs'],
       customScriptFacts: [{ source: 'package.json#scripts.test', command: 'node scripts/check-ask.mjs', localTargets: ['scripts/check-ask.mjs'] }],
     };
-    const ok = { ok: true as const, baseline: null };
+    const ok = successfulPreflight();
     const tddPlanPreflight = vi.fn().mockResolvedValueOnce(unavailable).mockResolvedValue(ok);
     const ask = vi.fn(async (request: { questions: Array<{ detail?: string }> }) => ({
       answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }],
@@ -669,13 +717,16 @@ describe('planning tools', () => {
     expect(result.executionContract).toMatchObject({ policy: { sourceRefs: expect.arrayContaining([
       `runnerScan:${runnerScanRef.sha256}`, 'package.json#scripts.test', 'scripts/check-ask.mjs',
     ]) } });
-    const detail = JSON.parse(ask.mock.calls[0]![0].questions[0]!.detail ?? '{}') as Record<string, unknown>;
-    expect(detail.impact).toMatchObject({ runnerScanArtifact: { ref: runnerScanRef, record: {
-      scan, customScriptFacts: [{ source: 'package.json#scripts.test', command: 'node scripts/check-ask.mjs', localTargets: ['scripts/check-ask.mjs'] }],
-    } } });
+    const detailText = ask.mock.calls[0]![0].questions[0]!.detail ?? '';
+    expect(detailText).toContain('自动化测试工具检查：扫描不完整');
+    expect(detailText).toContain(runnerScanRef.sha256);
+    expect(detailText).toContain('package\\.json');
+    expect(detailText).toContain('node scripts\\/check\\-ask\\.mjs');
+    expect(detailText).not.toContain('runnerScanArtifact');
+    expect(detailText).not.toContain('```json');
     const approvalRef = JSON.parse((result.executionContract as { approvalRef: string }).approvalRef) as { path: string };
     expect(objects.get(approvalRef.path)).toMatchObject({
-      version: 1, kind: 'planning-policy-approval', runnerScanRef, runnerScanDigest: runnerScanRef.sha256,
+      version: 2, kind: 'planning-policy-delta-approval', runnerScanRef, runnerScanDigest: runnerScanRef.sha256,
     });
 
     const checklistPage = pageBodies.get(String(result.ref));
@@ -692,7 +743,7 @@ describe('planning tools', () => {
     const approvalArtifact = objects.get(approvalRef.path) as Record<string, unknown>;
     objects.set(approvalRef.path, { ...approvalArtifact, runnerScanDigest: '0'.repeat(64) });
     wikiWrite.mockClear();
-    await expect(save.execute({ checklist: restoredChecklist, restoreRef: String(result.ref) }, exec)).rejects.toThrow(/policy-invalid-contract/i);
+    await expect(save.execute({ checklist: restoredChecklist, restoreRef: String(result.ref) }, exec)).rejects.toThrow(/policy-baseline-invalid-contract/i);
     expect(wikiWrite).not.toHaveBeenCalled();
   });
 
@@ -709,9 +760,9 @@ describe('planning tools', () => {
     if (failure === 'modified') objects.set(ref.path, { ...original, scan: { complete: false, outcomes: [{ path: 'Makefile', status: 'absent' }], errors: [] } });
     const wikiWrite = vi.fn(async (path: string) => ({ path }));
     const save = buildPlanningTools(deps({
-      wiki: { write: wikiWrite } as unknown as WikiVaultClient,
+      wiki: { write: wikiWrite, read: async (path: string) => ({ path, rawMd: formatChecklistBody(baseChecklist) }) } as unknown as WikiVaultClient,
       contractArtifactStore: store as never,
-      tddPlanPreflight: async () => ({ ok: true as const, baseline: null }),
+      tddPlanPreflight: async () => (successfulPreflight()),
     })).find(tool => tool.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
 
     await expect(save.execute({
@@ -730,6 +781,28 @@ describe('planning tools', () => {
       expect(restored.policyRef).toEqual(approved.policyRef);
       expect(f.questions.askCount).toBe(1);
     } finally { await f.dispose(); }
+  });
+
+  it('shows a safe policy field path and repair action before requesting approval', async () => {
+    const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] }));
+    const wiki = { write: vi.fn(async () => ({ path: 'projects/repo/checklists/s.md' })) } as unknown as WikiVaultClient;
+    const { store } = planningArtifactStore();
+    const policyCandidate = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: '', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
+      dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-1', layer: 'unit', method: 'automated', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const save = buildPlanningTools(deps({ wiki, userQuestions: { ask }, contractArtifactStore: store as never, tddPlanPreflight: async () => successfulPreflight() }))
+      .find(tool => tool.name === 'planning_checklist_save')! as unknown as { execute(args: unknown, exec?: typeof planningExec): Promise<unknown> };
+
+    await expect(save.execute({
+      checklist: { ...baseChecklist, targetBranch: 'feature/contracts' }, policyCandidate,
+    }, planningExec)).rejects.toThrow(/targets\[0\]\.text.*Correct the policy structure or explicit references/i);
+    expect(ask).not.toHaveBeenCalled();
+    expect(wiki.write).not.toHaveBeenCalled();
   });
 
   it('approves and stores an explicit policy candidate before saving the contract checklist', async () => {
@@ -762,7 +835,7 @@ describe('planning tools', () => {
     const d = deps({
       wiki: { write } as unknown as WikiVaultClient,
       userQuestions: { ask },
-      tddPlanPreflight: async () => ({ ok: true, baseline: null }),
+      tddPlanPreflight: async () => successfulPreflight(),
       ownerSessionId: 'session_main',
       contractArtifactStore: artifactStore,
     } as unknown as Partial<Parameters<typeof buildPlanningTools>[0]>);
@@ -777,8 +850,12 @@ describe('planning tools', () => {
     expect(ask).toHaveBeenCalledTimes(1);
     expect(approvalRequest?.agent).toBe(agent);
     expect(approvalRequest?.signal).toBeInstanceOf(AbortSignal);
-    expect(approvalRequest?.questions[0]?.detail).toContain('"candidateDigest"');
-    expect(JSON.parse(approvalRequest?.questions[0]?.detail ?? '{}').policyCandidate.runnerConstraints).toEqual(policyCandidate.runnerConstraints);
+    const approvalDetail = approvalRequest?.questions[0]?.detail ?? '';
+    expect(approvalDetail).toContain('策略指纹（完整 SHA-256');
+    expect(approvalDetail).toContain(canonicalDigest(policyCandidate));
+    expect(approvalDetail).toContain('环境复检：通过');
+    expect(approvalDetail).not.toContain('tddPreflight');
+    expect(approvalDetail).not.toContain('```json');
     expect(result).toMatchObject({ ok: true, executionContract: {
       version: 2, policy: { ref: { digest: canonicalDigest(policyCandidate) }, body: policyCandidate }, approvalRef: expect.any(String),
     } });
@@ -799,7 +876,7 @@ describe('planning tools', () => {
       if (request.agent !== agent || !request.signal) throw new Error('confirmation lost execution identity or cancellation');
       return { answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'] }] };
     });
-    const d = deps({ wiki: { write } as unknown as WikiVaultClient, tddPlanPreflight: async () => preflight, userQuestions: { ask } });
+    const d = deps({ wiki: { write, read: async (path: string) => ({ path, rawMd: formatChecklistBody(baseChecklist) }) } as unknown as WikiVaultClient, tddPlanPreflight: async () => preflight, userQuestions: { ask } });
     const tool = buildPlanningTools(d).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown, exec: { agent: unknown; signal: AbortSignal }): Promise<{ ok: boolean; source: string; ref: string; tddPreflight: unknown }> };
     const restoreRef = 'projects/repo/checklists/confirmed.md';
     await expect(tool.execute({ checklist: { ...baseChecklist, tddPlan: plan }, ...(storage === 'kb-restore' ? { restoreRef } : {}) }, { agent, signal: new AbortController().signal }))
@@ -1034,7 +1111,12 @@ describe('planning tools', () => {
     await expect(save.execute({ checklist })).rejects.toThrow(/not backed by the prefetch manifest/);
   });
   it('planning_prefetch: facts 逐条写入 prompt，要求每点回一条 findings 证据', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify(baseChecklist.manifest));
+    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({
+      ...baseChecklist.manifest,
+      findings: ['状态枚举在哪定义', '是否有现成 hook'].map(question => ({
+        question, conclusion: '已从仓库源码核实。', evidence: [{ path: 'src/login.ts', lines: '1', excerpt: 'export const loginState = {};' }],
+      })),
+    }));
     const tools = buildPlanningTools(deps({ spawnPrefetch }));
     const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
     await t.execute({ scope: '登录模块', facts: ['状态枚举在哪定义', '是否有现成 hook'], repoPath: TEST_REPO });
@@ -1044,7 +1126,10 @@ describe('planning tools', () => {
     expect(prompt).toContain('待查证事实点（逐条必须回一条 findings）');
   });
   it('planning_prefetch: prompt 只含任务体，不重复规则/证据/输出契约（单源在 PREFETCH_PERSONA）', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify(baseChecklist.manifest));
+    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({
+      ...baseChecklist.manifest,
+      findings: [{ question: '状态枚举在哪定义', conclusion: '已从仓库源码核实。', evidence: [{ path: 'src/login.ts', lines: '1', excerpt: 'export const loginState = {};' }] }],
+    }));
     const tools = buildPlanningTools(deps({ spawnPrefetch }));
     const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
     await t.execute({ scope: '登录模块', facts: ['状态枚举在哪定义'], repoPath: TEST_REPO });
@@ -1064,10 +1149,11 @@ describe('planning tools', () => {
     const spawnPrefetch = vi.fn(async (prompt: string) => {
       const scope = /scope: (.+)/.exec(prompt)?.[1]?.trim() ?? '';
       const path = scope === '后端' ? 'src/a.ts' : 'src/b.ts';
+      const question = scope === '后端' ? '枚举在哪' : scope;
       return JSON.stringify({
         repo: { localPath: TEST_REPO, dirtyFiles: [] },
         files: [{ path, expected: 'exists' }],
-        findings: [{ question: scope, conclusion: `${scope} 结论`, evidence: [{ path, lines: '1-2', excerpt: 'x' }] }],
+        findings: [{ question, conclusion: `${scope} 结论`, evidence: [{ path, lines: '1-2', excerpt: 'x' }] }],
       });
     });
     const tools = buildPlanningTools(deps({ spawnPrefetch }));
@@ -1079,10 +1165,10 @@ describe('planning tools', () => {
     };
     expect(spawnPrefetch).toHaveBeenCalledTimes(2);
     expect(res.manifest.files.map((f) => f.path)).toEqual(['src/a.ts', 'src/b.ts']);
-    expect(res.manifest.findings.map((f) => f.question)).toEqual(['后端', '前端']);
+    expect(res.manifest.findings.map((f) => f.question)).toEqual(['枚举在哪', '前端']);
     expect(res.tasks).toHaveLength(2);
   });
-  it('planning_prefetch: 单个子代理自纠后仍失败 → 其余结果照常返回（partial + failedTasks）', async () => {
+  it('planning_prefetch: 子代理提供方失败不重试，其他 task 仍返回 partial + failedTasks', async () => {
     const spawnPrefetch = vi.fn(async (prompt: string) => {
       if (prompt.includes('scope: 前端')) throw new Error('child crashed');
       return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
@@ -1091,10 +1177,9 @@ describe('planning tools', () => {
     const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
     const res = await t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] });
     expect(res.partial).toBe(true);
-    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 2 })]);
+    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 1, error: expect.stringContaining('provider invocation failed: child crashed') })]);
     expect((res.tasks as unknown[])).toHaveLength(1);
-    // 后端 1 次 + 前端 2 次（含一次自纠重试）
-    expect(spawnPrefetch).toHaveBeenCalledTimes(3);
+    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
   });
   it('planning_prefetch: 格式失败触发一次自纠重试，重试 prompt 带校验错误原文', async () => {
     let frontAttempts = 0;
@@ -1115,11 +1200,75 @@ describe('planning tools', () => {
     expect((res.tasks as unknown[])).toHaveLength(2);
     expect(frontAttempts).toBe(2);
   });
-  it('planning_prefetch: 全部 task 自纠后仍失败 → AggregateError 点名每个 scope', async () => {
-    const spawnPrefetch = vi.fn(async () => { throw new Error('child crashed'); });
+  it('planning_prefetch: cancelled child failure stops before self-correction retry', async () => {
+    const controller = new AbortController();
+    const spawnPrefetch = vi.fn(async () => {
+      controller.abort(new Error('caller cancelled after first child error'));
+      throw new Error('child stopped after cancellation');
+    });
+    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
+      execute(args: unknown, exec?: typeof planningExec): Promise<unknown>;
+    };
+    await expect(t.execute({ scope: '登录入口', facts: ['登录字段在哪里'], repoPath: TEST_REPO }, {
+      ...planningExec, signal: controller.signal,
+    })).rejects.toThrow('caller cancelled after first child error');
+    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
+  });
+  it('planning_prefetch: provider capability failures are reported without a validation retry', async () => {
+    const spawnPrefetch = vi.fn(async () => { throw new Error('host-tools-pending: no child tools registered'); });
+    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
+      execute(args: unknown): Promise<unknown>;
+    };
+    const error = await t.execute({ scope: '知识库索引', facts: ['索引入口在哪里'], repoPath: TEST_REPO }).then(
+      () => undefined, value => value as AggregateError,
+    );
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error?.errors[0]).toContain('scope="知识库索引"');
+    expect(error?.errors[0]).toContain('host-tools-pending: no child tools registered');
+    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
+  });
+  it('planning_prefetch: requested facts get one repair then remain explicitly partial when still missing', async () => {
+    let frontendAttempts = 0;
+    const prompts: string[] = [];
+    const spawnPrefetch = vi.fn(async (prompt: string) => {
+      prompts.push(prompt);
+      if (prompt.includes('scope: 后端')) return JSON.stringify({
+        repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [{ path: 'src/backend.ts', expected: 'exists' }],
+        findings: [{ question: '后端路由注册在哪里', conclusion: '在 router.ts 注册。', evidence: [{ path: 'src/backend.ts', lines: '1', excerpt: 'router.register' }] }],
+      });
+      frontendAttempts += 1;
+      return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
+    });
+    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
+      execute(args: unknown): Promise<Record<string, unknown>>;
+    };
+    const result = await t.execute({ tasks: [
+      { scope: '后端', facts: ['后端路由注册在哪里'] },
+      { scope: '前端', facts: ['表单字段从哪里读取'] },
+    ] });
+    expect(frontendAttempts).toBe(2);
+    expect(prompts[2]).toContain('Retry after validation failure');
+    expect(result).toMatchObject({ partial: true, failedTasks: [expect.objectContaining({
+      scope: '前端', attempts: 2, error: expect.stringContaining('requested facts[0]'),
+    })] });
+    expect((result.tasks as Array<{ scope: string }>).map(task => task.scope)).toEqual(['后端']);
+    expect((result.manifest as { findings: Array<{ question: string }> }).findings.map(item => item.question)).toEqual(['后端路由注册在哪里']);
+  });
+  it('planning_prefetch: 两次格式校验失败后 AggregateError 点名每个 scope 与原因', async () => {
+    const spawnPrefetch = vi.fn(async () => 'not JSON');
     const tools = buildPlanningTools(deps({ spawnPrefetch }));
     const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await expect(t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] })).rejects.toThrow(/all 2 read-only sub-agents failed/);
+    const error = await t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] }).then(
+      () => undefined, value => value as AggregateError,
+    );
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error?.message).toContain('Inspect the scope-specific causes');
+    expect(error?.message).toContain('tasks[0] scope="后端"');
+    expect(error?.message).toContain('manifest validation failed');
+    expect(error?.message).toContain('tasks[1] scope="前端"');
+    expect(error?.errors.join('\n')).toContain('tasks[0] scope="后端"');
+    expect(error?.errors.join('\n')).toContain('tasks[1] scope="前端"');
+    expect(error?.errors.join('\n')).toContain('manifest validation failed');
     expect(spawnPrefetch).toHaveBeenCalledTimes(4);
   });
   it('planning_prefetch: tasks[] 指向不同目录 → 按捕获目标拒绝且不派发', async () => {
@@ -1226,7 +1375,7 @@ describe('planning tools', () => {
     expect(call[3]).toBe(signal);
   });
   it('planning_checklist_save: restoreRef（前缀内）覆盖原页，不产生重复页', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+    const wiki = { write: vi.fn(async (p: string) => ({ path: p })), read: async (path: string) => ({ path, rawMd: formatChecklistBody(baseChecklist) }) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ wiki }));
     const t = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
     const res = await t.execute({ checklist: baseChecklist, restoreRef: 'projects/repo/checklists/session_main-old.md' }) as { ok: true; ref: string; source: string };
@@ -1234,6 +1383,15 @@ describe('planning tools', () => {
     expect(res.source).toBe('kb');
     expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(1); // 仅一次写入（无重复页）
     expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toBe('projects/repo/checklists/session_main-old.md');
+  });
+  it('does not overwrite a restored page without machine-readable approval history', async () => {
+    const write = vi.fn(async (path: string) => ({ path }));
+    const wiki = { write, read: async (path: string) => ({ path, rawMd: '# Existing checklist without metadata' }) } as unknown as WikiVaultClient;
+    const save = buildPlanningTools(deps({ wiki })).find(tool => tool.name === 'planning_checklist_save')!;
+    const oldRef = 'projects/repo/checklists/session_main-old.md';
+    const result = await (save.execute as Function)({ checklist: baseChecklist, restoreRef: oldRef }) as { ref: string };
+    expect(result.ref).not.toBe(oldRef);
+    expect(write).not.toHaveBeenCalledWith(oldRef, expect.anything(), expect.anything());
   });
   it('planning_checklist_save: restoreRef 在前缀外 → 忽略（新建页，slug 命名）', async () => {
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
@@ -1244,13 +1402,13 @@ describe('planning tools', () => {
     expect(res.ref).toMatch(/^projects\/repo\/checklists\/p-[0-9a-z]+\.md$/);
     expect(res.ref).not.toBe('evil/outside.md');
   });
-  it('planning_checklist_save: restoreRef + KB 不可达 → 兜底临时目录', async () => {
-    const wiki = { write: vi.fn(async () => { const e = new Error('kb-unreachable'); (e as { code?: string }).code = 'kb-unreachable'; throw e; }) } as unknown as WikiVaultClient;
+  it('planning_checklist_save: restoreRef + KB 不可达 → 拒绝覆盖未知的原审批', async () => {
+    const write = vi.fn();
+    const wiki = { write, read: async () => { throw new Error('kb-unreachable'); } } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ wiki }));
     const t = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ checklist: baseChecklist, restoreRef: 'projects/repo/checklists/session_main-old.md' }) as { ok: true; ref: string; source: string };
-    expect(res.source).toBe('temp');
-    expect(res.ref).toContain('/tmp/checklists/');
+    await expect(t.execute({ checklist: baseChecklist, restoreRef: 'projects/repo/checklists/session_main-old.md' })).rejects.toThrow('kb-unreachable');
+    expect(write).not.toHaveBeenCalled();
   });
   it('planning_checklist_save: localPath 与 /plan: 工作区不一致 → [workspace-mismatch] 阻断（不可跳过）', async () => {
     const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => OTHER_TEST_REPO }));
@@ -1547,18 +1705,275 @@ describe('planning tools', () => {
     screenshots: [{ name: 'login.png', base64: 'aGVsbG8=' }],
   });
 
-  it('planning_prd_collect: collected → 切片写 source-docs 页并返回 pages', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+  it('planning_prd_collect: same-origin authorized KB page uses native read and saves readable slices', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const sourcePath = 'projects/repo/source-docs/spec.md';
+    pages.set(sourcePath, '# Product spec\nNative KB body');
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
+    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: `https://kb.example/#/page/${sourcePath}` }) as { status: string; url: string; summary: string; pages: string[] };
+
+    expect(result.status).toBe('collected');
+    expect(result.url).toBe(`https://kb.example/#/page/${sourcePath}`);
+    expect(result.summary).toContain(sourcePath);
+    expect(spawnPrdCollect).not.toHaveBeenCalled();
+    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toBe(sourcePath);
+    expect(result.pages.length).toBeGreaterThan(0);
+    expect(result.pages.every(path => pages.has(path))).toBe(true);
+    expect(result.pages.map(path => pages.get(path)).join('\n')).toContain('Native KB body');
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toContain('manifest');
+  });
+
+  it('planning_prd_collect: external URL with the same path remains on the external collector', async () => {
+    const { wiki } = makeMemoryWiki();
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
+    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: 'https://foreign.example/#/page/projects/repo/source-docs/spec.md' }) as { status: string };
+
+    expect(result.status).toBe('collected');
+    expect(spawnPrdCollect).toHaveBeenCalledTimes(1);
+    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => path === 'projects/repo/source-docs/spec.md')).toBe(false);
+  });
+
+  it.each([
+    ['sibling repository', 'https://kb.example/#/page/projects/dsh-dashboard-copy/checklists/spec.md'],
+    ['encoded traversal', 'https://kb.example/#/page/projects/repo/source-docs/%2e%2e%2fsecrets.md'],
+    ['invalid encoding', 'https://kb.example/#/page/projects/repo/source-docs/%ZZ.md'],
+    ['extra route query', 'https://kb.example/#/page/projects/repo/source-docs/spec.md?next=/page/other'],
+  ])('planning_prd_collect: rejects same-origin %s without external fallback', async (_name, url) => {
+    const { wiki } = makeMemoryWiki();
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
+    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    await expect(tool.execute({ url })).rejects.toThrow(/kb-rejected/);
+    expect(spawnPrdCollect).not.toHaveBeenCalled();
+    expect(wiki.read).not.toHaveBeenCalled();
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: empty native KB content fails closed', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const sourcePath = 'projects/repo/checklists/empty.md';
+    pages.set(sourcePath, ' \n\t');
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/kb-rejected/);
+    expect(spawnPrdCollect).not.toHaveBeenCalled();
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: malformed or NUL-bearing native read fails closed', async () => {
+    const { wiki } = makeMemoryWiki();
+    const sourcePath = 'projects/repo/source-docs/malformed.md';
+    (wiki.read as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ path: sourcePath, content: '# wrong response shape' });
+    const tool = buildPlanningTools(deps({ wiki })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/malformed source page read/);
+    expect(wiki.write).not.toHaveBeenCalled();
+
+    (wiki.read as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ path: sourcePath, rawMd: `invalid${String.fromCharCode(0)}markdown` });
+    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/malformed source page read/);
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: external collector rejects actual NUL bytes in Markdown', async () => {
+    const { wiki } = makeMemoryWiki();
+    const spawnPrdCollect = vi.fn(async () => JSON.stringify({
+      status: 'collected', summary: 's', markdown: `# Spec${String.fromCharCode(0)}invalid`,
+    }));
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
+
+    await expect(tool.execute({ url: 'https://modao.cc/app/nul-markdown' })).rejects.toThrow(/non-empty Markdown/);
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: native source read failure returns blocked with the storage error', async () => {
+    const { wiki } = makeMemoryWiki();
+    (wiki.read as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new WikiError('kb-unreachable', 503, 'native page unavailable'));
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: 'https://kb.example/#/page/projects/repo/source-docs/unavailable.md' }) as { status: string; summary: string; pages?: string[] };
+
+    expect(result.status).toBe('blocked');
+    expect(result.summary).toContain('native page unavailable');
+    expect(result.pages).toEqual([]);
+    expect(spawnPrdCollect).not.toHaveBeenCalled();
+    expect(wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: cancellation during native read prevents all writes', async () => {
+    const { wiki } = makeMemoryWiki();
+    let resolveRead!: (value: { path: string; rawMd: string }) => void;
+    (wiki.read as ReturnType<typeof vi.fn>).mockImplementation(() => new Promise(resolve => { resolveRead = resolve; }));
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+    const controller = new AbortController();
+    const pending = tool.execute({ url: 'https://kb.example/#/page/projects/repo/source-docs/spec.md' }, { signal: controller.signal });
+
+    await Promise.resolve();
+    controller.abort(new Error('planning collection cancelled'));
+
+    await expect(pending).rejects.toThrow('planning collection cancelled');
+    resolveRead({ path: 'projects/repo/source-docs/spec.md', rawMd: '# Spec\nbody' });
+    expect(wiki.write).not.toHaveBeenCalled();
+    expect(spawnPrdCollect).not.toHaveBeenCalled();
+  });
+
+  it('planning_prd_collect: cancellation during an in-flight slice write stops promptly without a manifest', async () => {
+    const { wiki } = makeMemoryWiki();
+    let resolveWrite!: (value: { path: string }) => void;
+    let signalWriteStarted!: () => void;
+    const writeStarted = new Promise<void>(resolve => { signalWriteStarted = resolve; });
+    (wiki.write as ReturnType<typeof vi.fn>).mockImplementationOnce((path: string) => {
+      signalWriteStarted();
+      return new Promise(resolve => { resolveWrite = resolve; });
+    });
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+    const controller = new AbortController();
+    const pending = tool.execute({ url: 'https://modao.cc/app/cancel-write' }, { signal: controller.signal });
+
+    await writeStarted;
+    controller.abort(new Error('planning collection cancelled'));
+    const cancelledBeforeWriteSettled = await Promise.race([
+      pending.then(() => true, () => true),
+      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 0)),
+    ]);
+    resolveWrite({ path: String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]) });
+
+    await expect(pending).rejects.toThrow('planning collection cancelled');
+    expect(cancelledBeforeWriteSettled).toBe(true);
+    expect(wiki.write).toHaveBeenCalledTimes(1);
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
+  });
+
+  it('planning_prd_collect: URL prefix collisions and retries use distinct paths without overwriting history', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+    const urlA = `https://modao.cc/app/${'a'.repeat(48)}/one`;
+    const urlB = `https://modao.cc/app/${'a'.repeat(48)}/two`;
+    const first = await tool.execute({ url: urlA }) as { pages: string[] };
+    const retry = await tool.execute({ url: urlA }) as { pages: string[] };
+    const collision = await tool.execute({ url: urlB }) as { pages: string[] };
+    const allPages = [...first.pages, ...retry.pages, ...collision.pages];
+
+    expect(new Set(allPages).size).toBe(allPages.length);
+    expect(first.pages.every(path => pages.has(path))).toBe(true);
+    expect(retry.pages.some(path => first.pages.includes(path))).toBe(false);
+    expect(collision.pages.some(path => first.pages.includes(path) || retry.pages.includes(path))).toBe(false);
+  });
+
+  it('planning_prd_collect: reconciles a committed slice when its write response is lost', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    let persistedPath = '';
+    (wiki.write as ReturnType<typeof vi.fn>).mockImplementationOnce(async (path: string, content: string) => {
+      persistedPath = path;
+      pages.set(path, content);
+      throw new WikiError('kb-unreachable', 503, 'response lost after server commit');
+    });
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: 'https://modao.cc/app/commit-then-error' }) as { status: string; pages?: string[]; summary: string };
+
+    expect(result.status).toBe('collected');
+    expect(result.pages).toContain(persistedPath);
+    expect(pages.has(persistedPath)).toBe(true);
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.filter(([path]) => path === persistedPath)).toHaveLength(1);
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(true);
+  });
+
+  it('planning_prd_collect: later slice write failure reports written pages and error; retry is isolated', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const body = `# First\n${'a'.repeat(40_000)}\n# Second\n${'b'.repeat(40_000)}`;
+    const spawnPrdCollect = vi.fn(async () => JSON.stringify({ status: 'collected', summary: 'large spec', markdown: body }));
+    let writeCount = 0;
+    (wiki.write as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, content: string) => {
+      writeCount += 1;
+      if (writeCount === 2) throw new WikiError('kb-unreachable', 503, 'second slice write failed');
+      pages.set(path, content);
+      return { path };
+    });
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const failed = await tool.execute({ url: 'https://modao.cc/app/large-spec' }) as { status: string; pages?: string[]; summary: string };
+    expect(failed.status).toBe('blocked');
+    expect(failed.pages).toHaveLength(1);
+    expect(failed.summary).toContain('second slice write failed');
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
+    const oldPartialPath = failed.pages![0]!;
+    const oldPartialBody = pages.get(oldPartialPath);
+
+    (wiki.write as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, content: string) => {
+      pages.set(path, content);
+      return { path };
+    });
+    const retried = await tool.execute({ url: 'https://modao.cc/app/large-spec' }) as { status: string; pages: string[] };
+
+    expect(retried.status).toBe('collected');
+    expect(retried.pages).toHaveLength(2);
+    expect(retried.pages).not.toContain(oldPartialPath);
+    expect(pages.get(oldPartialPath)).toBe(oldPartialBody);
+  });
+
+  it('planning_prd_collect: mismatched slice readback blocks collection before completion manifest', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    (wiki.read as ReturnType<typeof vi.fn>).mockImplementationOnce(async (path: string) => ({ path, rawMd: 'tampered readback' }));
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: 'https://modao.cc/app/verify' }) as { status: string; pages?: string[]; summary: string };
+
+    expect(result.status).toBe('blocked');
+    expect(result.pages).toEqual([]);
+    expect(result.summary).toMatch(/readback|回读/i);
+    expect(result.summary).toContain('写入状态不确定的页面：');
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
+    expect(pages.size).toBe(1);
+  });
+
+  it('planning_prd_collect: manifest readback mismatch blocks collected status', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    (wiki.read as ReturnType<typeof vi.fn>).mockImplementation(async (path: string) => {
+      const rawMd = pages.get(path);
+      if (rawMd === undefined) throw new WikiError('kb-rejected', 404, `page not found: ${path}`);
+      return { path, rawMd: path.endsWith('-manifest.md') ? `${rawMd}tampered` : rawMd };
+    });
+    const spawnPrdCollect = vi.fn(async () => collectedOutput);
+    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
+
+    const result = await tool.execute({ url: 'https://modao.cc/app/manifest-verify' }) as { status: string; pages?: string[]; summary: string };
+
+    expect(result.status).toBe('blocked');
+    expect(result.pages!.length).toBeGreaterThan(0);
+    expect(result.pages!.every(path => !path.endsWith('-manifest.md'))).toBe(true);
+    expect(result.summary).toContain('manifest readback mismatch');
+    expect(result.summary).toContain('写入状态不确定的页面：');
+    expect([...pages.keys()].some(path => path.endsWith('-manifest.md'))).toBe(true);
+  });
+
+  it('planning_prd_collect: collected → 切片写入并回读 source-docs 页', async () => {
+    const { wiki } = makeMemoryWiki();
     const spawnPrdCollect = vi.fn(async () => collectedOutput);
     const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
     const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
     const res = await t.execute({ url: 'https://modao.cc/app/x' }, { agent: { id: 'm' }, signal: new AbortController().signal }) as { ok: true; status: string; pages: string[] };
     expect(res.status).toBe('collected');
+    expect((spawnPrdCollect.mock.calls[0] as unknown as unknown[])[2]).toBe('https://modao.cc/app/x');
     expect(res.pages.length).toBeGreaterThanOrEqual(1);
     expect(res.pages[0]).toMatch(/^projects\/repo\/source-docs\/.+\.md$/);
     const writes = (wiki.write as ReturnType<typeof vi.fn>).mock.calls;
     expect(String(writes[0]?.[1] ?? '')).toContain('https://modao.cc/app/x'); // 溯源（每片头部均带）
-    expect(String(writes[writes.length - 1]?.[1] ?? '')).toContain('data:image/png;base64,aGVsbG8='); // 截图内嵌（仅末片）
+    expect(String(writes[writes.length - 2]?.[1] ?? '')).toContain('data:image/png;base64,aGVsbG8='); // 截图内嵌（末片）
+    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(res.pages.length);
   });
   it('planning_prd_collect: blocked（登录态）→ 返回分类引导，不写 KB', async () => {
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
@@ -1573,7 +1988,7 @@ describe('planning tools', () => {
   });
   it('planning_prd_collect: 截图 >5MB → degraded 留痕，页仍写入', async () => {
     const big = 'A'.repeat(5 * 1024 * 1024 * 1.1); // base64 超 5MB
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
+    const { wiki } = makeMemoryWiki();
     const spawnPrdCollect = vi.fn(async () => JSON.stringify({ status: 'collected', summary: 's', markdown: '# A\nx', screenshots: [{ name: 'big.png', base64: big }] }));
     const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
     const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
@@ -1606,7 +2021,7 @@ describe('planning tools', () => {
     expect(res.status).toBe('blocked');
     expect(res.blockedReason).toBe('其他');
     expect(res.guidance).toContain('知识库不可达');
-    expect(res.pages).toBeUndefined(); // 不返回半截 pages
+    expect(res.pages).toEqual([]); // 不返回半截片段，但显式报告已写入集合为空
   });
   it('planning_prd_collect: 缝未注入（spawnPrdCollect 缺失）→ not wired 硬失败', async () => {
     const tools = buildPlanningTools(deps());
@@ -1774,7 +2189,7 @@ describe('planning_prefetch: 结果体积预算与 evidence 去重', () => {
     const res = await runPrefetch(tools, { tasks: [{ scope: '后端' }, { scope: '前端' }] });
     expect(res.truncated).toBeDefined();
     expect(res.partial).toBe(true);
-    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 2 })]);
+    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 1, error: expect.stringContaining('provider invocation failed') })]);
     expect(res.tasks[0]).toEqual({ scope: '后端', files: 0, findings: 6, reusedFindings: 0 });
   });
 
@@ -1788,6 +2203,28 @@ describe('planning_prefetch: 结果体积预算与 evidence 去重', () => {
     // 没写出页面就不能让主 agent 按 pagePath 去找全文，notice 必须改写。
     expect(res.truncated!.notice).toContain('KB write failed');
     expect(res.truncated!.notice).not.toContain('wiki_read');
+  });
+
+  it('oversized result write observes cancellation and cannot report success afterward', async () => {
+    const controller = new AbortController();
+    let finishWrite!: (result: { path: string }) => void;
+    const wiki = {
+      write: vi.fn((_path: string, _body: string, _signal?: AbortSignal) => new Promise<{ path: string }>(resolve => {
+        finishWrite = resolve;
+      })),
+    } as unknown as WikiVaultClient;
+    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(14, 6, 600, 200), wiki }));
+    const tool = tools.find(item => item.name === 'planning_prefetch')! as unknown as {
+      execute(args: unknown, exec?: typeof planningExec): Promise<unknown>;
+    };
+    const pending = tool.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] }, {
+      ...planningExec, signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(wiki.write).toHaveBeenCalledOnce());
+    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[2]).toBe(controller.signal);
+    controller.abort(new Error('caller cancelled during overflow page write'));
+    finishWrite({ path: String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]) });
+    await expect(pending).rejects.toThrow('caller cancelled during overflow page write');
   });
 
   it('evidence 去重：同一 finding 内 path+lines 相同只留第一条（excerpt 不同也算重复）', async () => {
@@ -2240,7 +2677,7 @@ describe('planning_prefetch: current-plan finding reuse', () => {
     expect(spawnPrefetch).toHaveBeenCalledTimes(1);
   });
 
-  it('returns paraphrased findings but does not reuse them for the requested fact', async () => {
+  it('rejects paraphrased findings for an explicit fact and never caches them', async () => {
     const repo = makeTarget();
     writeEvidence(repo, 'src/hook.ts');
     const cache = createPrefetchCacheState();
@@ -2249,11 +2686,13 @@ describe('planning_prefetch: current-plan finding reuse', () => {
     const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
     const run = prefetchTool(tools);
 
-    const first = await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] });
-    const second = await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] });
+    const error = await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] }).then(
+      () => undefined, value => value as AggregateError,
+    );
 
-    expect(first.manifest.findings).toEqual([paraphrase]);
-    expect(second.manifest.findings).toEqual([paraphrase]);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error?.errors.join('\\n')).toContain('requested facts[0]');
+    expect(error?.errors.join('\\n')).toContain('expected 1 finding(s); received 0');
     expect(cache.findings.size).toBe(0);
     expect(spawnPrefetch).toHaveBeenCalledTimes(2);
   });
@@ -2431,5 +2870,362 @@ describe('planning_prefetch: current-plan finding reuse', () => {
     expect(mismatch).toMatchObject({ ok: false, code: 'workspace-mismatch' });
     expect(lookup).not.toHaveBeenCalled();
     expect(spawnPrefetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects checklist differences that render as identical text', () => {
+    const before = { ...baseChecklist, spec: { ...baseChecklist.spec, solution: '保留旧数据\n删除账户' } };
+    const after = { ...baseChecklist, spec: { ...baseChecklist.spec, solution: '保留旧数据 ↵ 删除账户' } };
+    expect(() => diffPlanningChecklistSupplements(before, after)).toThrow(/checklist-delta-ambiguous/);
+  });
+
+  it('includes a changed user story in checklist supplements', () => {
+    const after = structuredClone(baseChecklist);
+    after.spec.user_stories.push('A new outcome');
+    expect(diffPlanningChecklistSupplements(baseChecklist, after)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'added', section: '业务目标', after: 'A new outcome' }),
+    ]));
+  });
+
+  it('preserves duplicate checklist rows when calculating approval deltas', () => {
+    const before = { ...baseChecklist, prdCollection: [
+      { url: 'https://example.invalid/spec', status: 'collected' as const, summary: 'First capture' },
+      { url: 'https://example.invalid/spec', status: 'collected' as const, summary: 'Second capture' },
+    ] };
+    const after = structuredClone(before);
+    after.prdCollection[0]!.summary = 'Changed first capture';
+    expect(diffPlanningChecklistSupplements(before, after)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'changed', section: '产品文档采集', before: expect.stringContaining('First capture'), after: expect.stringContaining('Changed first capture') }),
+    ]));
+  });
+
+  it('includes changed research conclusions in checklist supplements', () => {
+    const before = { ...baseChecklist, manifest: { ...baseChecklist.manifest, findings: [{ question: 'Existing behavior?', conclusion: 'Old result', evidence: [{ path: 'src/a.ts', lines: '1', excerpt: 'old' }] }] } };
+    const after = structuredClone(before);
+    after.manifest.findings[0].conclusion = 'New result';
+    expect(diffPlanningChecklistSupplements(before, after)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'changed', section: '调查发现', before: expect.stringContaining('Old result'), after: expect.stringContaining('New result') }),
+    ]));
+  });
+
+  it('asks only about a new checklist clarification when the approved policy is unchanged', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store, objects } = planningArtifactStore();
+    const details: string[] = [];
+    let capabilitiesChanged = false;
+    const ask = vi.fn(async (request: { questions: Array<{ detail?: string }> }) => {
+      details.push(request.questions[0]?.detail ?? '');
+      return { answers: [{ id: 'planning-policy-approval', selected: [details.length === 1 ? '批准该执行策略' : '批准本次策略变化'] }] };
+    });
+    const save = buildPlanningTools(deps({
+      wiki, contractArtifactStore: store as never, userQuestions: { ask }, tddPlanPreflight: async () => successfulPreflight(),
+      probe: { probe: async () => capabilityInput({ installedSkills: capabilitiesChanged ? ['llm-wiki-skill', 'new-skill'] : ['llm-wiki-skill'] }) },
+    })).find(tool => tool.name === 'planning_checklist_save')!;
+    const policyCandidate: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: 'u', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'], dependencyGrants: [],
+      environmentEffects: [], verificationRequirements: [{ targetId: 'story-1', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const checklist = { ...baseChecklist, requirementName: 'Baseline requirements', targetBranch: 'feature/contracts' };
+    const first = await (save.execute as Function)({ checklist, policyCandidate }, planningExec) as Record<string, unknown>;
+    expect(details[0]).toContain('Baseline requirements');
+    expect(details[0]).toContain('完整决策正文：采用方案 A');
+    const firstArtifact = JSON.parse(String((first.executionContract as { approvalRef: string }).approvalRef)) as { path: string };
+    expect(objects.get(firstArtifact.path)).toMatchObject({ version: 2, kind: 'planning-policy-delta-approval' });
+    const restoreRef = String(first.ref);
+    const saved = extractChecklistJson(pages.get(restoreRef)!)!;
+    const { executionContract: _modelOmittedContract, ...withoutContract } = saved;
+    const supplemented = {
+      ...withoutContract,
+      clarifications: [...saved.clarifications, { q: '补充字段说明', a: '保存 tag_name，用于显示并随请求提交' }],
+    };
+    capabilitiesChanged = true;
+
+    const second = await (save.execute as Function)({ checklist: supplemented, restoreRef }, planningExec) as Record<string, unknown>;
+
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(details[1]).toContain('本次新增需求补充');
+    expect(details[1]).toContain('补充字段说明');
+    expect(details[1]).toContain('保存 tag\\_name，用于显示并随请求提交');
+    expect(details[1]).not.toContain('目标：story-1');
+    expect(details[1]).not.toContain('完整 JSON');
+    expect(details[1]).not.toContain('预检、RunnerScan');
+    expect((second.executionContract as { policy: { ref: { digest: string } } }).policy.ref.digest)
+      .toBe((first.executionContract as { policy: { ref: { digest: string } } }).policy.ref.digest);
+    expect((second.executionContract as { policy: { ref: { id: string } } }).policy.ref.id)
+      .not.toBe((first.executionContract as { policy: { ref: { id: string } } }).policy.ref.id);
+    const artifactRef = JSON.parse(String((second.executionContract as { approvalRef: string }).approvalRef)) as { path: string };
+    expect(objects.get(artifactRef.path)).toMatchObject({ version: 2, kind: 'planning-policy-delta-approval' });
+    expect(wiki.read).toHaveBeenCalledWith(restoreRef, expect.any(AbortSignal));
+    expect(extractChecklistJson(pages.get(restoreRef)!)?.clarifications).toContainEqual(supplemented.clarifications[1]);
+    const tampered = extractChecklistJson(pages.get(restoreRef)!)!;
+    tampered.risks = [{ description: 'Unapproved change', source: 'Q1', mitigation: 'none' }];
+    pages.set(restoreRef, formatChecklistBody(tampered));
+    await expect((save.execute as Function)({ checklist: tampered, policyCandidate, restoreRef }, planningExec))
+      .rejects.toThrow(/policy-baseline/);
+    expect(ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires one full current-checklist approval when restoring an unbound legacy v1 receipt', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store } = planningArtifactStore();
+    const details: string[] = [];
+    let askCount = 0;
+    const ask = vi.fn(async (request: { questions: Array<{ detail?: string }> }) => {
+      details.push(request.questions[0]?.detail ?? '');
+      return { answers: [{ id: 'planning-policy-approval', selected: [askCount++ === 0 ? '批准该执行策略' : '批准本次策略变化'] }] };
+    });
+    const save = buildPlanningTools(deps({ wiki, contractArtifactStore: store as never, userQuestions: { ask }, tddPlanPreflight: async () => successfulPreflight() }))
+      .find(tool => tool.name === 'planning_checklist_save')!;
+    const policyCandidate: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-legacy', text: 'u', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
+      dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-legacy', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const checklist = { ...baseChecklist, requirementName: 'Legacy requirements', targetBranch: 'feature/contracts' };
+    const first = await (save.execute as Function)({ checklist, policyCandidate }, planningExec) as Record<string, unknown>;
+    const restoreRef = String(first.ref);
+    const saved = extractChecklistJson(pages.get(restoreRef)!)!;
+    const contract = first.executionContract as { policy: { ref: { id: string; revision: number; digest: string }; body: PolicyBody; previous: null; sourceRefs: string[] } };
+    const receipt = { id: 'legacy-v1-receipt', requestId: 'legacy-request', candidateDigest: contract.policy.ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'planning-root', repoDir: TEST_REPO }, decision: 'approved' as const,
+      source: 'userQuestions' as const, answeredAt: 1 };
+    const sourceRefs = [...new Set([...collectPlanningSourceRefs(saved), receipt.id])].sort();
+    const policy = { ...contract.policy, sourceRefs };
+    const receiptRef = await store.putJson({ version: 1, kind: 'planning-policy-approval', receipt, runnerScanRef: null, runnerScanDigest: null });
+    saved.executionContract = { version: 2, policy, approvalRef: JSON.stringify(receiptRef) } as never;
+    pages.set(restoreRef, formatChecklistBody(saved));
+    const { executionContract: _omitted, ...withoutContract } = saved;
+
+    const resaved = await (save.execute as Function)({ checklist: withoutContract, restoreRef }, planningExec) as Record<string, unknown>;
+
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(details[1]).toContain('Legacy requirements');
+    expect(details[1]).toContain('当前完整需求清单');
+    expect(details[1]).toContain('策略正文保持不变');
+    expect(details[1]).not.toContain('目标：story-legacy');
+    expect((resaved.executionContract as { policy: { ref: { digest: string } } }).policy.ref.digest).toBe(contract.policy.ref.digest);
+    expect((resaved.executionContract as { approvalRef: string }).approvalRef).not.toBe(JSON.stringify(receiptRef));
+    const newReceiptRef = JSON.parse(String((resaved.executionContract as { approvalRef: string }).approvalRef)) as { path: string };
+    expect((await store.readJson(newReceiptRef) as { version?: unknown }).version).toBe(2);
+  });
+
+  it('continues the legacy checklist rebind after timeout from the exact later same-session phrase', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store } = planningArtifactStore();
+    let askCount = 0;
+    let proofText = 'ordinary user request';
+    let proofSeq = 1;
+    const runtimeUserInput = { resolveMessage: (sessionId: string, callId: string, toolName: string) => ({
+      sessionId, callId, toolName, rpcId: `rpc-${callId}`, messageId: `message-${proofSeq}`,
+      text: proofText, userSeq: proofSeq, callSeq: proofSeq + 1,
+    }) };
+    const policyApprovalContinuations = new PlanningPolicyApprovalContinuationStore();
+    const ask = vi.fn((request: { signal?: AbortSignal }) => {
+      askCount += 1;
+      if (askCount === 1) return Promise.resolve({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] });
+      return new Promise<{ answers: { id: string; selected: string[] }[] }>((_resolve, reject) => {
+        request.signal?.addEventListener('abort', () => reject(new Error('question aborted')), { once: true });
+      });
+    });
+    const save = buildPlanningTools(deps({ wiki, contractArtifactStore: store as never, userQuestions: { ask },
+      runtimeUserInput, policyApprovalContinuations, tddPlanPreflight: async () => successfulPreflight() }))
+      .find(tool => tool.name === 'planning_checklist_save')!;
+    const policyCandidate: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-legacy', text: 'u', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
+      dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-legacy', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const checklist = { ...baseChecklist, requirementName: 'Legacy requirements', targetBranch: 'feature/contracts' };
+    const first = await (save.execute as Function)({ checklist, policyCandidate }, planningExec) as Record<string, unknown>;
+    const restoreRef = String(first.ref);
+    const saved = extractChecklistJson(pages.get(restoreRef)!)!;
+    const contract = first.executionContract as { policy: { ref: { id: string; revision: number; digest: string }; body: PolicyBody; previous: null; sourceRefs: string[] } };
+    const receipt = { id: 'legacy-v1-chat-receipt', requestId: 'legacy-chat-request', candidateDigest: contract.policy.ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'planning-root', repoDir: TEST_REPO }, decision: 'approved' as const,
+      source: 'userQuestions' as const, answeredAt: 1 };
+    const sourceRefs = [...new Set([...collectPlanningSourceRefs(saved), receipt.id])].sort();
+    const policy = { ...contract.policy, sourceRefs };
+    const receiptRef = await store.putJson({ version: 1, kind: 'planning-policy-approval', receipt, runnerScanRef: null, runnerScanDigest: null });
+    saved.executionContract = { version: 2, policy, approvalRef: JSON.stringify(receiptRef) } as never;
+    pages.set(restoreRef, formatChecklistBody(saved));
+    const { executionContract: _omitted, ...withoutContract } = saved;
+    vi.useFakeTimers();
+    try {
+      const pendingOperation = (save.execute as Function)({ checklist: withoutContract, restoreRef },
+        { ...planningExec, callId: 'legacy-bind-timeout' }) as Promise<Record<string, unknown>>;
+      await vi.waitFor(() => expect(askCount).toBe(2));
+      await vi.advanceTimersByTimeAsync(300_001);
+      const pending = await pendingOperation;
+      expect(pending).toMatchObject({ code: 'policy-approval-pending', confirmationPhrase: '确认本次策略补充' });
+      expect(wiki.write).toHaveBeenCalledTimes(1);
+
+      proofText = '确认本次策略补充';
+      proofSeq = 3;
+      const resaved = await (save.execute as Function)({ checklist: withoutContract, restoreRef },
+        { ...planningExec, callId: 'legacy-bind-resume' }) as Record<string, unknown>;
+      expect(askCount).toBe(2);
+      expect((resaved.executionContract as { policy: { ref: { digest: string } } }).policy.ref.digest).toBe(contract.policy.ref.digest);
+      const newReceiptRef = JSON.parse(String((resaved.executionContract as { approvalRef: string }).approvalRef)) as { path: string };
+      expect((await store.readJson(newReceiptRef) as { version?: unknown }).version).toBe(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('verifies more than twelve separately approved checklist supplements', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store } = planningArtifactStore();
+    let askCount = 0;
+    const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: [askCount++ === 0 ? '批准该执行策略' : '批准本次策略变化'] }] }));
+    const save = buildPlanningTools(deps({ wiki, contractArtifactStore: store as never, userQuestions: { ask }, tddPlanPreflight: async () => successfulPreflight() }))
+      .find(tool => tool.name === 'planning_checklist_save')!;
+    const policyCandidate: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: 'u', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
+      dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-1', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    let current = await (save.execute as Function)({ checklist: { ...baseChecklist, requirementName: 'Repeated supplements', targetBranch: 'feature/contracts' }, policyCandidate }, planningExec) as Record<string, unknown>;
+    for (let index = 1; index <= 13; index += 1) {
+      const restoreRef = String(current.ref);
+      const saved = extractChecklistJson(pages.get(restoreRef)!)!;
+      const { executionContract: _omitted, ...withoutContract } = saved;
+      const checklist = { ...withoutContract, clarifications: [...saved.clarifications, { q: `Supplement ${index}`, a: `Approved addition ${index}` }] };
+      current = await (save.execute as Function)({ checklist, policyCandidate, restoreRef }, planningExec) as Record<string, unknown>;
+    }
+    expect(ask).toHaveBeenCalledTimes(14);
+    expect(current.executionContract).toBeTruthy();
+  });
+
+  it.each([false, true])('binds timeout chat confirmation to preflight facts (changed=%s)', async (changed) => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store } = planningArtifactStore();
+    let proofText = '普通需求';
+    let proofSeq = 1;
+    const runtimeUserInput = { resolveMessage: vi.fn((sessionId: string, callId: string, toolName: string) => ({
+      sessionId, callId, toolName, rpcId: `rpc-${callId}`, messageId: `message-${proofSeq}`,
+      text: proofText, userSeq: proofSeq, callSeq: proofSeq + 1,
+    })) };
+    const policyApprovalContinuations = new PlanningPolicyApprovalContinuationStore();
+    let preflightChanged = false;
+    const ask = vi.fn((request: { signal?: AbortSignal }) => {
+      if (preflightChanged) return Promise.resolve({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] });
+      return new Promise<{ answers: { id: string; selected: string[] }[] }>((_resolve, reject) => {
+        request.signal?.addEventListener('abort', () => reject(new Error('question aborted')), { once: true });
+      });
+    });
+    const save = buildPlanningTools(deps({
+      wiki, contractArtifactStore: store as never, userQuestions: { ask }, runtimeUserInput,
+      policyApprovalContinuations, tddPlanPreflight: async () => ({ ...successfulPreflight(), source: { ok: true as const, path: null, anchor: preflightChanged ? 'different-evidence' : null } }),
+    })).find(tool => tool.name === 'planning_checklist_save')!;
+    const policyCandidate: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: 'u', mandatory: true }],
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
+      dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'story-1', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const checklist = { ...baseChecklist, requirementName: 'Baseline requirements', targetBranch: 'feature/contracts' };
+    const firstExec = { ...planningExec, callId: 'timeout-call-1' };
+    vi.useFakeTimers();
+    try {
+      const firstOperation = (save.execute as Function)({ checklist, policyCandidate }, firstExec) as Promise<Record<string, unknown>>;
+      await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(300_001);
+      const pending = await firstOperation;
+      expect(pending).toMatchObject({ code: 'policy-approval-pending', pending: true, confirmationPhrase: '确认本次策略' });
+      expect(String(pending.message)).toContain('尚未批准，也未写入审批收据或需求清单');
+      expect(wiki.write).not.toHaveBeenCalled();
+
+      proofText = '确认本次策略\n';
+      proofSeq = 3;
+      preflightChanged = changed;
+      const secondExec = { ...planningExec, callId: 'timeout-call-2' };
+      const saved = await (save.execute as Function)({ checklist, policyCandidate }, secondExec) as Record<string, unknown>;
+      expect(ask).toHaveBeenCalledTimes(changed ? 2 : 1);
+      expect(saved.executionContract).toBeTruthy();
+      const verified = await verifyPlanningPolicyApproval(store as never, saved.executionContract, {
+        sessionId: 'planning-root', repoDir: TEST_REPO,
+      }, new Set(collectPlanningSourceRefs(checklist)), undefined, 0, extractChecklistJson(pages.get(String(saved.ref))!)!);
+      expect(verified).toMatchObject({ ok: true, approvalVersion: 2, receipt: { source: changed ? 'userQuestions' : 'userMessage' } });
+      if (!verified.ok) throw new Error(`Continuation receipt verification failed: ${verified.reason}`);
+      if (!changed) expect(verified.deltaDigest).toMatch(/^[a-f0-9]{64}$/);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('asks only about deterministic policy additions when a restored checklist adds a new requirement', async () => {
+    const { wiki, pages } = makeMemoryWiki();
+    const { store, objects } = planningArtifactStore();
+    const details: string[] = [];
+    const ask = vi.fn(async (request: { questions: Array<{ detail?: string }> }) => {
+      details.push(request.questions[0]?.detail ?? '');
+      const selected = details.length === 1 ? '批准该执行策略' : '批准本次策略变化';
+      return { answers: [{ id: 'planning-policy-approval', selected: [selected] }] };
+    });
+    const save = buildPlanningTools(deps({
+      wiki, contractArtifactStore: store as never, userQuestions: { ask }, tddPlanPreflight: async () => successfulPreflight(),
+    })).find(tool => tool.name === 'planning_checklist_save')!;
+    const runnerConstraint = 'runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]';
+    const firstPolicy: PolicyBody = {
+      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      targets: [{ id: 'story-1', text: 'Existing customer sync flow', mandatory: true }], runnerConstraints: [runnerConstraint], dependencyGrants: [],
+      environmentEffects: [], verificationRequirements: [{ targetId: 'story-1', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: [], gaps: [], featurePushRequired: false,
+    };
+    const firstChecklist = { ...baseChecklist, sources: [...baseChecklist.sources, { type: 'TAPD' as const, url: 'https://tapd.cn/456', note: '补充来源' }], requirementName: 'Customer sync', targetBranch: 'feature/contracts', spec: {
+      ...baseChecklist.spec, user_stories: ['Existing customer sync flow'],
+    } };
+    const first = await (save.execute as Function)({ checklist: firstChecklist, policyCandidate: firstPolicy }, planningExec) as Record<string, unknown>;
+    const restoreRef = String(first.ref);
+    const saved = extractChecklistJson(pages.get(restoreRef)!)!;
+    const { executionContract: _modelOmittedContract, ...withoutContract } = saved;
+    const newStory = 'Display returned tag name';
+    const updatedChecklist = {
+      ...withoutContract,
+      sources: saved.sources.slice(0, 1),
+      spec: { ...saved.spec, user_stories: [...saved.spec.user_stories, newStory] },
+      clarifications: [...saved.clarifications, { q: '补充字段说明', a: '保存 tag_name，用于显示并随请求提交' }],
+    };
+    const changedPolicy: PolicyBody = {
+      ...firstPolicy,
+      targets: [...firstPolicy.targets, { id: 'story-2', text: newStory, mandatory: true }],
+      verificationRequirements: [...firstPolicy.verificationRequirements,
+        { targetId: 'story-2', layer: 'docs', method: 'docs-only', gapId: null }],
+    };
+
+    const second = await (save.execute as Function)({ checklist: updatedChecklist, policyCandidate: changedPolicy, restoreRef }, planningExec) as Record<string, unknown>;
+
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(details[1]).toContain('本次新增');
+    expect(details[1]).toContain(newStory);
+    expect(details[1]).not.toContain('Existing customer sync flow');
+    expect(details[1]).not.toContain('"targets"');
+    const contract = second.executionContract as { policy: { ref: { digest: string } }; approvalRef: string };
+    expect(contract.policy.ref.digest).toBe(canonicalDigest(changedPolicy));
+    const artifactRef = JSON.parse(contract.approvalRef) as { path: string };
+    expect(objects.get(artifactRef.path)).toMatchObject({ version: 2, kind: 'planning-policy-delta-approval' });
+    const verified = await verifyPlanningPolicyApproval(store as never, contract, {
+      sessionId: 'planning-root', repoDir: TEST_REPO,
+    }, new Set(collectPlanningSourceRefs(updatedChecklist)), undefined, 0, extractChecklistJson(pages.get(restoreRef)!)!);
+    expect(verified).toMatchObject({ ok: true, approvalVersion: 2, receipt: { source: 'userQuestions' } });
+    if (!verified.ok) throw new Error(`Delta receipt verification failed: ${verified.reason}`);
+    expect(verified.deltaDigest).toMatch(/^[a-f0-9]{64}$/);
+    const secondSaved = extractChecklistJson(pages.get(restoreRef)!)!;
+    const { executionContract: _secondContract, ...thirdChecklist } = secondSaved;
+    const third = await (save.execute as Function)({
+      checklist: { ...thirdChecklist, clarifications: [...thirdChecklist.clarifications, { q: '后续补充', a: '说明' }] },
+      policyCandidate: changedPolicy, restoreRef,
+    }, planningExec) as Record<string, unknown>;
+    expect(third.executionContract).toBeTruthy();
+    expect(ask).toHaveBeenCalledTimes(3);
   });
 });

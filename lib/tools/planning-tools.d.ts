@@ -1,4 +1,5 @@
-import { type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
+import { PlanningPolicyApprovalContinuationStore, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
+import type { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
 import { type CustomScriptFact, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { type ContractArtifactStore } from '../domain/execution-contract.js';
 import { type ToolDefinition } from '@deepseek-ai/dsh-tools';
@@ -19,6 +20,7 @@ import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
 export interface PrefetchExecContext {
     agent?: Agent;
     signal?: AbortSignal;
+    callId?: string;
 }
 /** Resolve persistence ownership from the executing top-level agent, after caller authorization. */
 export declare function planningSessionPrincipal(exec?: {
@@ -33,9 +35,8 @@ export interface PlanningToolDeps {
     /** 真实实现：经官方子代理缝（ctx.subagents.start）启动只读预取子代理并返回其文本输出；测试注入 stub。
      *  parentAgent = 发起调用的主 agent（血缘/模型继承源），由 planning_prefetch 的 exec.agent 透传。 */
     spawnPrefetch?(prompt: string, workspaceDir: string, parentAgent?: Agent, signal?: AbortSignal): Promise<string>;
-    /** 采集子代理缝（白名单工具面）：启动 PRD 采集子代理并返回其文本输出；测试注入 stub。
-     *  parentAgent = 发起调用的主 agent（血缘/模型继承源），由 planning_prd_collect 的 exec.agent 透传。 */
-    spawnPrdCollect?(prompt: string, workspaceDir: string, parentAgent?: Agent, signal?: AbortSignal): Promise<string>;
+    /** 采集子代理缝：sourceUrl 是 planning_prd_collect 已 canonicalize 的唯一来源 URL；身份与取消信号来自 exec。 */
+    spawnPrdCollect?(prompt: string, workspaceDir: string, sourceUrl: string, parentAgent?: Agent, signal?: AbortSignal): Promise<string>;
     tempDir(): string;
     pagePrefix?: string;
     /** KB 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/），缺省 remote。 */
@@ -58,6 +59,10 @@ export interface PlanningToolDeps {
     resolvePrefetchCache?: () => PrefetchCacheState | null;
     /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
     userQuestions?: UserQuestionsLike;
+    /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */
+    runtimeUserInput?: Pick<RuntimeUserInputEvidence, 'resolveMessage'>;
+    /** Session-scoped timeout continuation state; cleared when its main session is disposed. */
+    policyApprovalContinuations?: PlanningPolicyApprovalContinuationStore;
     tddPlanPreflight?: (repoDir: string, targetBranch: string | null, plan: unknown) => Promise<{
         ok: boolean;
         code?: string;
