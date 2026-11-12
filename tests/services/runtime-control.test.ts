@@ -192,6 +192,38 @@ describe('KanbanService runtime lifecycle', () => {
     expect(state.runtime.continueReceipts.get(proof!.rpcId)).toMatchObject({ sourceKind: 'main-user' });
   });
 
+  it('exposes raw user text only for the exact latest user message and matching tool call', () => {
+    const events = new RuntimeUserInputEvidence();
+    const resolveMessage = (events as unknown as { resolveMessage?: (sessionId: string, callId: string, toolName: string) => unknown }).resolveMessage;
+    expect(resolveMessage).toBeTypeOf('function');
+    events.observe('owner', {
+      type: 'user/message', seq: 30,
+      data: { id: 'approval-message-30', role: 'user', source: { kind: 'user', rpcId: 'rpc-30' },
+        content: [{ type: 'text', text: '确认本次策略补充' }] },
+    });
+    events.observe('owner', {
+      type: 'tool/call', seq: 31,
+      data: { callId: 'save-31', name: 'planning_checklist_save', arguments: '{}' },
+    });
+    expect(resolveMessage?.call(events, 'owner', 'save-31', 'planning_checklist_save')).toEqual({
+      sessionId: 'owner', rpcId: 'rpc-30', messageId: 'approval-message-30', callId: 'save-31',
+      toolName: 'planning_checklist_save', userSeq: 30, callSeq: 31, text: '确认本次策略补充',
+    });
+    expect(resolveMessage?.call(events, 'other-session', 'save-31', 'planning_checklist_save')).toBeNull();
+    expect(resolveMessage?.call(events, 'owner', 'save-31', 'planning_prefetch')).toBeNull();
+
+    events.observe('owner', {
+      type: 'user/message', seq: 32,
+      data: { id: 'question-reply-32', role: 'user', source: { kind: 'user-question-reply', callId: 'old-question' },
+        content: [{ type: 'text', text: '确认本次策略补充' }] },
+    });
+    events.observe('owner', {
+      type: 'tool/call', seq: 33,
+      data: { callId: 'save-33', name: 'planning_checklist_save', arguments: '{}' },
+    });
+    expect(resolveMessage?.call(events, 'owner', 'save-33', 'planning_checklist_save')).toBeNull();
+  });
+
   it('binds a new board disposition round to the exact blocked epoch and persisted host quiescence', async () => {
     const { service, store, eventDir, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

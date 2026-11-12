@@ -9,7 +9,7 @@ import {
 } from '../../src/domain/execution-contract-version.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { EventStore } from '../../src/domain/event-store.js';
-import { canonicalDigest, type ApprovalReceipt, type PolicyBody, type Versioned } from '../../src/domain/execution-contract.js';
+import { canonicalDigest, type ApprovalReceipt, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../../src/domain/execution-contract.js';
 import type { Chain, Task } from '../../src/domain/types.js';
 import type { ApprovedPolicy } from '../../src/domain/kanban-service.js';
 import { MemoryExecutionArtifacts } from './contract-execution-fixture.js';
@@ -123,7 +123,7 @@ export function controlledReadinessContext(
 
 export function approvedPolicyAdmission(
   policy: Versioned<PolicyBody>,
-  approval: ApprovalReceipt,
+  approval: ApprovalReceipt | Extract<PlanningPolicyReceipt, { source: 'userMessage' }>,
   mode: 'acceptance' | 'open' = 'acceptance',
   approvalRef = `planning/${approval.id}.json`,
 ): { approvedPolicy: ApprovedPolicy; v2Admission: V2AdmissionContext } {
@@ -132,7 +132,9 @@ export function approvedPolicyAdmission(
   const approvalDigest = canonicalDigest(approval);
   const artifactIdentity = canonicalDigest({ approvalRef, policyRef: policy.ref });
   const now = Date.now();
-  const approvedPolicy: ApprovedPolicy = { policy, approval, approvalRef, artifactIdentity };
+  const approvedPolicy: ApprovedPolicy = approval.source === 'userMessage'
+    ? { policy, approval, approvalRef, artifactIdentity, deltaDigest: 'd'.repeat(64) }
+    : { policy, approval, approvalRef, artifactIdentity };
   const requestBinding: V2AcceptanceRequestBinding = {
     sessionId: approval.context.sessionId,
     repoDir,

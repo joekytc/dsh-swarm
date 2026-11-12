@@ -126,6 +126,10 @@ export type ApprovalReceipt = Readonly<{
     source: 'userQuestions';
     answeredAt: number;
 }>;
+/** Planning-only v2 receipt source; legacy receipts and all other approval domains stay userQuestions-only. */
+export type PlanningPolicyReceipt = ApprovalReceipt | Readonly<Omit<ApprovalReceipt, 'source'> & {
+    source: 'userMessage';
+}>;
 export type GreenFailureEntry = Readonly<{
     id: string;
     chainId: string;
@@ -245,6 +249,10 @@ export interface ContractIndex {
     policies: Map<string, Versioned<PolicyBody>>;
     plans: Map<string, Versioned<PlanBody>>;
     approvals: Map<string, ApprovalReceipt>;
+    /** Planning-only chat confirmations stay separate from globally consumed approvals. */
+    policyApprovals: Map<string, Extract<ContractEvent, {
+        type: 'contract/policy-delta-approved';
+    }>>;
     active: Map<string, {
         policyRef: Ref;
         planRef: Ref | null;
@@ -472,6 +480,20 @@ export type ContractEvent = {
     chainId: string;
     policy: Versioned<PolicyBody>;
     approval: ApprovalReceipt;
+} | {
+    type: 'contract/policy-delta-approved';
+    chainId: string;
+    policy: Versioned<PolicyBody>;
+    approval: PlanningPolicyReceipt;
+    approvalRef: string;
+    deltaDigest: string;
+} | {
+    type: 'contract/policy-delta-approved';
+    chainId: string;
+    policy: Versioned<PolicyBody>;
+    approval: PlanningPolicyReceipt;
+    approvalRef: string;
+    deltaDigest: string;
 } | {
     type: 'contract/plan-proposed';
     chainId: string;

@@ -71,6 +71,8 @@ export type ApprovalReceipt = Readonly<{
   context: ApprovalContext; decision: 'approved';
   source: 'userQuestions'; answeredAt: number;
 }>;
+/** Planning-only v2 receipt source; legacy receipts and all other approval domains stay userQuestions-only. */
+export type PlanningPolicyReceipt = ApprovalReceipt | Readonly<Omit<ApprovalReceipt, 'source'> & { source: 'userMessage' }>;
 export type GreenFailureEntry = Readonly<{
   id: string; chainId: string; obligationId: string; runId: string;
   action: 'debit' | 'void'; debitId: string | null;
@@ -146,6 +148,8 @@ export interface ContractIndex {
   policies: Map<string, Versioned<PolicyBody>>;
   plans: Map<string, Versioned<PlanBody>>;
   approvals: Map<string, ApprovalReceipt>;
+  /** Planning-only chat confirmations stay separate from globally consumed approvals. */
+  policyApprovals: Map<string, Extract<ContractEvent, { type: 'contract/policy-delta-approved' }>>;
   active: Map<string, { policyRef: Ref; planRef: Ref | null }>;
   runs: Map<string, RunRecord>;
   assessments: Map<string, RunAssessment>;
@@ -349,6 +353,7 @@ export function canonicalDigest(value: unknown): string {
 
 export type ContractEvent =
   | { type: 'contract/policy-approved'; chainId: string; policy: Versioned<PolicyBody>; approval: ApprovalReceipt }
+  | { type: 'contract/policy-delta-approved'; chainId: string; policy: Versioned<PolicyBody>; approval: PlanningPolicyReceipt; approvalRef: string; deltaDigest: string }
   | { type: 'contract/plan-proposed'; chainId: string; plan: Versioned<PlanBody>; producerTaskId: string }
   | { type: 'contract/plan-adopted'; chainId: string; planRef: Ref; expectedPolicyRef: Ref; expectedPlanRef: Ref | null; basisRefs: readonly string[]; budgetSnapshot: Readonly<Record<string, number>>; obligationBindings: readonly { itemId: string; obligationIds: readonly string[]; basisRefs: readonly string[] }[] }
   | { type: 'contract/revision-requested'; chainId: string; taskId: string; candidate: RevisionCandidateRecord; oldRefs: { policyRef: Ref; planRef: Ref }; codeDigest: string }

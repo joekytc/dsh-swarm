@@ -207,6 +207,9 @@ function assertContractTaskBindings(state: BoardState, ev: KanbanEvent, event: C
       requireMainSessionEnvelope(ev, 'policy-approved');
       requireAmendmentContextTask(state, ev.chainId, event.approval, 'policy');
       break;
+    case 'contract/policy-delta-approved':
+      requireMainSessionEnvelope(ev, 'policy-delta-approved');
+      break;
     case 'contract/revision-approved': {
       requireMainSessionEnvelope(ev, 'revision-approved');
       requireAmendmentContextTask(state, ev.chainId, event.approval, 'revision');
@@ -377,7 +380,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       throw new Error('projection: contract event chainId mismatch');
     }
     const contractEvent = { ...payload, type: kind } as unknown as ContractEvent;
-    if (contractEvent.type === 'contract/policy-approved' && chain.v2Acceptance) {
+    if ((contractEvent.type === 'contract/policy-approved' || contractEvent.type === 'contract/policy-delta-approved') && chain.v2Acceptance) {
       if (canonicalDigest(contractEvent.policy.ref) !== canonicalDigest(chain.v2Acceptance.policyRef)
         || canonicalDigest(contractEvent.approval) !== chain.v2Acceptance.approvalDigest
         || contractEvent.approval.context.kind !== 'planning'
@@ -786,7 +789,8 @@ export function project(events: KanbanEvent[]): BoardState {
   const state = events.reduce(applyTo, empty());
   for (const chain of state.chains.values()) {
     if (!chain.v2Acceptance) continue;
-    const policyApproval = state.events.find(event => event.chainId === chain.id && event.kind === 'contract/policy-approved');
+    const policyApproval = state.events.find(event => event.chainId === chain.id
+      && (event.kind === 'contract/policy-approved' || event.kind === 'contract/policy-delta-approved'));
     if (!policyApproval) throw new Error('projection: acceptance chain is missing its atomic policy approval');
   }
   return state;

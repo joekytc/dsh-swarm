@@ -70,13 +70,62 @@ function policyShapeErrorPath(value: unknown): string | null {
   if (check(value)) return null;
   return check.pathOf?.(value, '') ?? '$';
 }
-function invalid(path: string): OperationResult<never> {
-  return { ok: false, kind: 'correctable', code: 'invalid-policy', paths: [path], evidenceRefs: [], nextAction: 'Correct the policy structure or explicit references' };
+function invalid(path: string, nextAction = 'Correct the policy structure or explicit references'): OperationResult<never> {
+  return { ok: false, kind: 'correctable', code: 'invalid-policy', paths: [path], evidenceRefs: [], nextAction };
+}
+type CanonicalJsonIssue = { path: string; reason: string };
+function canonicalJsonIssue(value: unknown, path = '', ancestors = new Set<object>()): CanonicalJsonIssue | null {
+  const at = path || '$';
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? null : { path: at, reason: 'Non-finite number is not a JSON value' };
+  if (typeof value !== 'object') {
+    const kind = value === undefined ? 'Undefined' : typeof value === 'function' ? 'Function'
+      : typeof value === 'symbol' ? 'Symbol' : typeof value === 'bigint' ? 'BigInt' : 'Value';
+    return { path: at, reason: `${kind} is not a JSON value` };
+  }
+  try {
+    if (ancestors.has(value)) return { path: at, reason: 'Cyclic JSON value' };
+    const array = Array.isArray(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (!array && prototype !== Object.prototype && prototype !== null) return { path: at, reason: 'Expected a plain JSON object' };
+    ancestors.add(value);
+    try {
+      const keys = Reflect.ownKeys(value);
+      if (array) {
+        const items = value as unknown[];
+        if (keys.length !== items.length + 1) return { path: at, reason: 'Invalid JSON array properties' };
+        for (let index = 0; index < items.length; index++) {
+          const itemPath = `${path}[${index}]`;
+          if (!Object.hasOwn(items, index)) return { path: itemPath, reason: 'Sparse JSON array' };
+          const descriptor = Object.getOwnPropertyDescriptor(items, String(index));
+          if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) return { path: itemPath, reason: 'Invalid JSON property' };
+          const nested = canonicalJsonIssue(descriptor.value, itemPath, ancestors);
+          if (nested) return nested;
+        }
+        return null;
+      }
+      if (keys.some(key => typeof key !== 'string')) return { path: at, reason: 'Invalid JSON object key' };
+      for (const key of (keys as string[]).sort()) {
+        const childPath = path ? `${path}.${key}` : key;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (!descriptor || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) return { path: childPath, reason: 'Invalid JSON property' };
+        const nested = canonicalJsonIssue(descriptor.value, childPath, ancestors);
+        if (nested) return nested;
+      }
+      return null;
+    } finally { ancestors.delete(value); }
+  } catch {
+    return { path: at, reason: 'Could not inspect JSON structure safely' };
+  }
 }
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
-  try { canonicalDigest(raw); } catch { return invalid('$'); }
-  const shapeErrorPath = policyShapeErrorPath(raw);
+  const jsonIssue = canonicalJsonIssue(raw);
+  if (jsonIssue) return invalid(jsonIssue.path, `${jsonIssue.reason} at ${jsonIssue.path}; replace it with a plain JSON value.`);
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return invalid('$', 'Expected a plain PolicyBody object at $; provide an object with the required policy fields.');
+  try { canonicalDigest(raw); } catch { return invalid('$', 'Policy cannot be canonicalized safely at $; provide plain JSON fields only.'); }
+  let shapeErrorPath: string | null;
+  try { shapeErrorPath = policyShapeErrorPath(raw); } catch { return invalid('$', 'Policy fields could not be inspected safely at $.'); }
   if (shapeErrorPath !== null) return invalid(shapeErrorPath);
   const policy = raw as PolicyBody;
   const targets = new Set(policy.targets.map(target => target.id));
@@ -158,12 +207,21 @@ export function resolveContract(index: ContractIndex, chainId: string): Operatio
  if (!policy || !refShape(policy.ref) || canonicalDigest(policy.body) !== policy.ref.digest) return planError('policyRef', 'needs-evidence');
  if (!validatePolicy(policy.body).ok) return planError('policy');
  // Policy sources reference consumed approval IDs, whose candidate digest binds the policy body.
- const approved = policy.sourceRefs.some(id => {
-  const receipt = index.approvals.get(id);
-  if (!receipt || receipt.id !== id || index.consumedApprovals.get(id) !== canonicalDigest(receipt) || receipt.source !== 'userQuestions' || receipt.decision !== 'approved' || receipt.candidateDigest !== policy.ref.digest) return false;
-  if (receipt.context.kind === 'planning') return receipt.context.repoDir === policy.body.repo.repoDir;
-  return false;
- });
+  const approved = policy.sourceRefs.some(id => {
+   const receipt = index.approvals.get(id);
+   if (receipt && receipt.id === id && index.consumedApprovals.get(id) === canonicalDigest(receipt)
+     && receipt.source === 'userQuestions' && receipt.decision === 'approved'
+     && receipt.candidateDigest === policy.ref.digest && receipt.context.kind === 'planning'
+     && receipt.context.repoDir === policy.body.repo.repoDir) return true;
+   const chatEvidence = index.policyApprovals.get(id);
+   return !!chatEvidence && chatEvidence.approval.id === id
+    && canonicalDigest(chatEvidence.policy.ref) === canonicalDigest(policy.ref)
+    && canonicalDigest(chatEvidence.policy.body) === canonicalDigest(policy.body)
+    && chatEvidence.approval.candidateDigest === policy.ref.digest
+    && chatEvidence.approval.context.kind === 'planning'
+    && chatEvidence.approval.context.repoDir === policy.body.repo.repoDir
+    && chatEvidence.approval.source === 'userMessage' && chatEvidence.approval.decision === 'approved';
+  });
  const revisionApproved = [...index.revisionApprovals.values()].some(binding => {
   if (binding.chainId !== chainId || !active.planRef || !sameRef(binding.newPolicyRef, active.policyRef) || !sameRef(binding.newPlanRef, active.planRef)) return false;
   const receipt = index.approvals.get(binding.approvalId);

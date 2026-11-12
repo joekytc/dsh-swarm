@@ -82,6 +82,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'review/gave-up': 'exception',
   'review/evidence-check': 'neutral', // PR2 证据核验汇总（differs 详情在 summary，事件本体中立）
   'contract/policy-approved': 'neutral',
+  'contract/policy-delta-approved': 'neutral',
   'contract/plan-proposed': 'neutral',
   'contract/plan-adopted': 'neutral',
   'contract/revision-requested': 'neutral',
@@ -179,6 +180,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'review/waived': '评审豁免',
   'review/evidence-check': '证据核验（重放）',
   'contract/policy-approved': '合同策略批准',
+  'contract/policy-delta-approved': '策略补充确认',
   'contract/plan-proposed': '合同计划候选',
   'contract/plan-adopted': '合同计划采纳',
   'contract/revision-requested': '合同修订申请',

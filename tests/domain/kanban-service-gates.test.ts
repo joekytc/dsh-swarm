@@ -867,6 +867,44 @@ describe('completeTask concurrency', () => {
     }
   });
 
+  it('persists a chat-confirmed planning policy as separate policy evidence', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-v2-chat-policy-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<PlanningJournalEvent>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const f = contractFixture();
+    const policy = { ...f.policy, sourceRefs: ['chat-approval'] };
+    const approval = {
+      id: 'chat-approval', requestId: 'chat-request', candidateDigest: policy.ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: f.tempDir },
+      decision: 'approved' as const, source: 'userMessage' as const, answeredAt: 2,
+    };
+    const approvalRef = JSON.stringify({ path: 'planning/chat-policy.json', sha256: 'f'.repeat(64), mediaType: 'application/json', complete: true });
+    const atomicAdmission = approvedPolicyAdmission(policy, approval, 'acceptance', approvalRef);
+    const admission = atomicAdmission.v2Admission;
+    try {
+      await persistAcceptance(svc, admission);
+      const chain = await svc.createChain({
+        title: 'chat-confirmed policy', ownerSessionId: admission.ownerSessionId,
+        workspaceDir: admission.expectedRepoDir, executionContractVersion: 2,
+        v2Admission: admission, approvedPolicy: atomicAdmission.approvedPolicy,
+      }, 'human');
+      const state = svc.snapshotSync();
+      expect(state.events.filter(event => event.chainId === chain.id).map(event => event.kind)).toEqual([
+        'chain/created', 'contract/policy-delta-approved', 'runtime/adopted',
+      ]);
+      expect(state.contracts?.approvals.has(approval.id)).toBe(false);
+      expect(state.contracts?.consumedApprovals.has(approval.id)).toBe(false);
+      expect(state.contracts?.policyApprovals.get(approval.id)?.deltaDigest).toBe('d'.repeat(64));
+      expect(state.contracts?.active.get(chain.id)?.policyRef).toEqual(policy.ref);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await f.dispose();
+    }
+  });
+
   it('persists chain creation and approved policy atomically for a newly admitted v2 chain', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kanban-v2-atomic-policy-'));
     const svc = new KanbanService(
@@ -911,12 +949,14 @@ describe('completeTask concurrency', () => {
         ...DEFAULT_RUNTIME_POLICY,
         deliveryAnchorVersion: 1,
         blockedDispositionVersion: 1,
+        blockedConditionVersion: 1,
       });
       expect(state.contracts?.active.get(chain.id)?.policyRef).toEqual(
         admittedPolicy.policy.ref,
       );
       expect(state.contracts?.approvals.get(approval.id)).toEqual(approval);
 
+      if (admittedPolicy.approval.source !== 'userQuestions') throw new Error('Expected legacy userQuestions approval in this test');
       await svc.appendContractEvent({
         type: 'contract/policy-approved', chainId: chain.id,
         policy: admittedPolicy.policy, approval: admittedPolicy.approval,
@@ -933,8 +973,10 @@ describe('completeTask concurrency', () => {
         executionContractVersion: 2,
         v2Admission: admission,
         approvedPolicy: {
-          ...admittedPolicy,
+          policy: admittedPolicy.policy,
           approval: { ...approval, candidateDigest: 'f'.repeat(64) },
+          approvalRef: admittedPolicy.approvalRef,
+          artifactIdentity: admittedPolicy.artifactIdentity,
         },
       }, 'human')).rejects.toThrow(/policy approval/i);
       expect((await svc.snapshot()).chains.has(chain.id)).toBe(true);
@@ -1140,7 +1182,10 @@ describe('completeTask gateHook（实测闸）', () => {
       await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
         .rejects.toThrow(/needs-evidence.*green-source-changed.*Refresh sources/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      // S2: an unverified needs-evidence outcome is a runtime/supply fault,
+      // not a requirement-side block. The attempt is interrupted on the same card.
+      expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/gate-skipped')).toHaveLength(0);
     } finally {
@@ -1294,7 +1339,11 @@ describe('completeTask gateHook（实测闸）', () => {
       await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
         .rejects.toThrow(/GREEN runs or TDD items do not cover the active plan/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      // S2: a missing plan-coverage binding is re-submittable input evidence.
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+      const rejection = state.events.findLast(event => event.taskId === task.id && event.kind === 'task/completion-rejected');
+      expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
     } finally {
       fixture.dispose();
@@ -1319,7 +1368,12 @@ describe('completeTask gateHook（实测闸）', () => {
       await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
         .rejects.toThrow(/GREEN run set is not bound one-to-one to active automated items/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      // S2: a re-submittable evidence-binding fault is a correctable input,
+      // not a requirement-side block. The card keeps its running work.
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+      const rejection = state.events.findLast(event => event.taskId === task.id && event.kind === 'task/completion-rejected');
+      expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
     } finally {
       fixture.dispose();
@@ -1344,7 +1398,11 @@ describe('completeTask gateHook（实测闸）', () => {
       await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
         .rejects.toThrow(/GREEN run set repeats a run reference/);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('blocked');
+      // S2: a duplicate GREEN run reference is a re-submittable input fault.
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+      const rejection = state.events.findLast(event => event.taskId === task.id && event.kind === 'task/completion-rejected');
+      expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
       expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
     } finally {
       fixture.dispose();
@@ -1533,7 +1591,10 @@ describe('completeTask contract-v2 gate boundary', () => {
         .rejects.toThrow(/contract-v2 gate/i);
 
       const state = await svc.snapshot();
-      expect(state.tasks.get(taskId)?.status).toBe('blocked');
+      // S2: a gate that is not wired is a plugin supply fault; the card is
+      // interrupted with its work intact, never marked blocked.
+      expect(state.tasks.get(taskId)?.status).toBe('interrupted');
+      expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/completed')).toHaveLength(0);
       expect(state.events.filter((event) => event.taskId === taskId && event.kind.startsWith('task/gate-'))).toHaveLength(0);
     } finally { fixture.dispose(); }

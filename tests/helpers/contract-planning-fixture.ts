@@ -55,7 +55,7 @@ export async function planningFixture() {
   const service = new KanbanService(new FileEventStore(join(root, 'kanban')), undefined, new PlanningScanJournal(join(root, 'planning')));
   const wiki = {
     async write(path: string, body: string) { pages.set(path, body); return { path }; },
-    async read(path: string) { const rawMd = pages.get(path); if (rawMd === undefined) throw new Error('page not found'); return { rawMd }; },
+    async read(path: string) { const rawMd = pages.get(path); if (rawMd === undefined) throw new Error('page not found'); return { path, rawMd }; },
   } as unknown as WikiVaultClient;
   const checklist: PlanningChecklist = {
     requirementName: 'contract planning fixture',
@@ -82,7 +82,9 @@ export async function planningFixture() {
       prefixRoutes: DEFAULT_PREFIX_ROUTES, resolveWorkspaceDir: () => repoDir,
       ownerSessionId: 'session_main', requiredPresets: [], probe,
       runtimeCapabilities: async () => ({ mcpServers: [], registeredPresets: [], failedPresets: [] }),
-      tddPlanPreflight: async () => ({ ok: true, baseline: null }),
+      tddPlanPreflight: async () => ({
+        ok: true, baseline: null, scope: null, source: { ok: true, path: null, anchor: null },
+      }),
       userQuestions: { ask: request => questions.ask(request) }, contractArtifactStore: artifactStore,
       onChecklistSaved(value) { saved = value; },
     });

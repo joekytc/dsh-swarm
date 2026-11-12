@@ -15,6 +15,7 @@ import {
 } from './delivery-evidence.js';
 import { lintableChangedFiles } from './delivery-lint-gate.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
+import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { validateDelegation } from './delegation.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js';
@@ -28,7 +29,7 @@ import { resolveDeliveryContractContext, resolveReviewDeliveryContext } from '..
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
-import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
+import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import { prepareContractReviewCompletion, type PreparedReviewCompletion } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
 import { evaluatePtRisk, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
@@ -352,12 +353,19 @@ export interface ContractFailureAdmission {
   decision: 'continue' | 'human-decision-required';
 }
 
-export interface ApprovedPolicy {
+export type ApprovedPolicy = {
   policy: Versioned<PolicyBody>;
   approval: ApprovalReceipt;
   approvalRef: string;
   artifactIdentity: string;
-}
+  deltaDigest?: never;
+} | {
+  policy: Versioned<PolicyBody>;
+  approval: Extract<PlanningPolicyReceipt, { source: 'userMessage' }>;
+  approvalRef: string;
+  artifactIdentity: string;
+  deltaDigest: string;
+};
 
 function storedContractEvent(event: ContractEvent, taskId: string | null): Omit<KanbanEvent, 'seq'> {
   const { type, ...payload } = event;
@@ -449,6 +457,16 @@ function blockFailureFact(reason: string, author: Actor): FailureFact {
   return roleReported ? normalizeRoleReportedFact(fact) : fact;
 }
 
+/** Build a correction reason carrying field path, expectation, received value and fix for each missing delivery key. */
+export function formatDeliveryRequiredReason(missing: readonly string[], metadata: Readonly<Record<string, unknown>>): string {
+  const details = missing.map(key => {
+    const value = metadata[key];
+    const received = value === undefined ? 'missing' : typeof value === 'string' && value.length === 0 ? 'empty string' : typeof value;
+    return 'metadata.' + key + ': expected required non-empty value; received ' + received + '; fix: add metadata.' + key + ' as a handoff.metadata top-level key and call kanban_complete again';
+  });
+  return 'delivery required: ' + missing.join(', ') + ' | ' + details.join(' | ');
+}
+
 /**
  * Classify one completion rejection into a failure fact.
  *
@@ -489,7 +507,9 @@ function completionFailureFact(
     detail: reason,
     owner,
     supplyAt: fields.length > 0 ? fields.join(', ') : 'the completion request',
-    nextAction: 'Correct the listed fields and call kanban_complete again on this same task.',
+    nextAction: fields.length > 0
+      ? 'Correct metadata.' + fields.join(', metadata.') + ' and call kanban_complete again on this same task.'
+      : 'Correct the listed fields and call kanban_complete again on this same task.',
   };
   return fact;
 }
@@ -962,7 +982,9 @@ export class KanbanService {
       payload: {
         code, fields: [...fields], reason, attempt: priorRejections + 1,
         evidenceRefs: [...evidenceRefs],
-        nextAction: 'Correct the listed fields and call kanban_complete again on this same task.',
+        nextAction: fields.length > 0
+          ? 'Correct metadata.' + fields.join(', metadata.') + ' and call kanban_complete again on this same task.'
+          : 'Correct the listed fields and call kanban_complete again on this same task.',
         failureFact: fact,
       },
       author: 'system', at: Date.now(),
@@ -1112,7 +1134,13 @@ export class KanbanService {
     task: Task,
     reason: string,
     author: Actor = 'system',
+    signedFact?: FailureFact,
   ): Omit<KanbanEvent, 'seq'> {
+    // An explicitly signed fact must be allowed to write a real block. The
+    // implicit legacy path keeps its historical classification until each
+    // write site is migrated with its own signed fact.
+    if (signedFact) assertRealBlock(signedFact);
+    const fact = signedFact ?? blockFailureFact(reason, author);
     const policy = this.state.runtime.adoptedChains.get(task.chainId);
     let blockEpoch: RuntimeBlockEpoch | undefined;
     if (policy?.blockedDispositionVersion === 1) {
@@ -1135,7 +1163,7 @@ export class KanbanService {
         // The block records the failure fact with its source and confidence.
         // A role that blocked its own card never presents itself as a
         // machine-proven fact.
-        failureFact: blockFailureFact(reason, author),
+        failureFact: fact,
       },
       author, at: Date.now(),
     };
@@ -2942,7 +2970,9 @@ export class KanbanService {
         || artifactIdentity !== expectedIdentity
         || artifactIdentity !== input.v2Admission.expectedArtifactIdentity
         || !policy.sourceRefs.includes(approval.id)
-        || policy.body.repo.repoDir !== input.v2Admission.expectedRepoDir) {
+        || (approval.source === 'userMessage' && !/^[a-f0-9]{64}$/.test(input.approvedPolicy.deltaDigest ?? ''))
+         || (approval.source === 'userQuestions' && input.approvedPolicy.deltaDigest !== undefined)
+         || policy.body.repo.repoDir !== input.v2Admission.expectedRepoDir) {
         throw new Error('execution-contract-v2 policy approval does not match the trusted admission context');
       }
       const acceptance = input.v2Admission.acceptance;
@@ -3027,17 +3057,15 @@ export class KanbanService {
             return null;
           }
         }
+        const policyApprovalEvent: ContractEvent = approval.source === 'userMessage'
+          ? { type: 'contract/policy-delta-approved', chainId: chain.id, policy, approval, approvalRef: input.approvedPolicy!.approvalRef, deltaDigest: input.approvedPolicy!.deltaDigest! }
+          : { type: 'contract/policy-approved', chainId: chain.id, policy, approval };
         const events: Array<Omit<KanbanEvent, 'seq'>> = [
           {
             chainId: chain.id, taskId: null, kind: 'chain/created',
             payload: { ...chain }, author: actor, at: Date.now(),
           },
-          storedContractEvent({
-            type: 'contract/policy-approved',
-            chainId: chain.id,
-            policy,
-            approval,
-          }, null),
+          storedContractEvent(policyApprovalEvent, null),
         ];
         if (runtimePolicySnapshot) {
           events.push({
@@ -4666,7 +4694,7 @@ export class KanbanService {
       const adviceErrors = adviceTransferErrors({ expectedLines: adviceLines, body: t.body ?? '' });
       if (adviceErrors.length > 0) {
         const reason = 'PT pass advice not transferred: ' + adviceErrors.join('; ');
-        await this.emit(this.blockedEvent(t, reason));
+        await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'pt-pass-advice-not-transferred', reason) });
         throw new Error(reason);
       }
     }
@@ -4679,7 +4707,7 @@ export class KanbanService {
         const resolved = resolveChainChecklistContract(this.state, t.chainId);
         if (resolved.kind === 'invalid') {
           const reason = 'checklist contract invalid: ' + resolved.errors.join('; ');
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'checklist-contract-invalid', reason) });
           throw new Error(reason);
         }
       }
@@ -4776,7 +4804,7 @@ export class KanbanService {
     {
       const missing = missingDeliveryKeys(t.assignee, t.mode, handoff, this.getKbUrlBase?.() ?? undefined);
       if (missing.length > 0) {
-        await this.rejectCompletion(t, 'delivery-required', missing, 'delivery required: ' + missing.join(', '));
+        await this.rejectCompletion(t, 'delivery-required', missing, formatDeliveryRequiredReason(missing, handoff.metadata ?? {}));
       }
     }
     if (executionContractMode === 'v2' && t.assignee === 'w' && t.mode === 'kb') {
@@ -4785,7 +4813,7 @@ export class KanbanService {
       const errors = validatePublicationDeliveryAgainstDescriptor(phase, handoff.metadata ?? {}, publication, taskId);
       if (errors.length > 0) {
         const reason = 'publication receipt invalid: ' + errors.join('; ');
-        await this.emit(this.blockedEvent(t, reason));
+        await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'publication-receipt-invalid', reason) });
         throw new Error(reason);
       }
     }
@@ -4823,14 +4851,14 @@ export class KanbanService {
           const reason = gateV2Hook
             ? 'contract-v2 D completion lacks the adopted plan or verified worktree delivery binding'
             : 'contract-v2 gate unavailable: verified v2 gate integration is not wired';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-gate-unavailable', reason) });
           throw new Error(reason);
         }
       }
       if (t.assignee === 'd') {
         if (!gateV2Hook) {
           const reason = 'contract-v2 gate unavailable: verified v2 gate integration is not wired';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-gate-unavailable', reason) });
           throw new Error(reason);
         }
         const worktreeDir = String((handoff.metadata ?? {})['worktree_dir'] ?? '');
@@ -4892,7 +4920,7 @@ export class KanbanService {
             });
             throw new Error(reason);
           }
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-needs-evidence-unverified', reason) });
           throw new Error(reason);
         }
         if (result.outcome.kind === 'true-failure') {
@@ -4920,7 +4948,7 @@ export class KanbanService {
         const runRefs = [...new Set(rawRunRefs)];
         if (runRefs.length !== rawRunRefs.length) {
           const reason = 'contract-v2 GREEN run set repeats a run reference';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-repeats', reason) });
           throw new Error(reason);
         }
         if (!result.run || runRefs.length === 0
@@ -4965,7 +4993,7 @@ export class KanbanService {
             || canonicalDigest(run.planRef) !== canonicalDigest(active.planRef)
             || runsByItem.has(run.itemId)) {
             const reason = 'contract-v2 GREEN run set is not bound one-to-one to active automated items';
-            await this.emit(this.blockedEvent(t, reason));
+            await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-not-bound', reason) });
             throw new Error(reason);
           }
           runsByItem.set(run.itemId, runRef);
@@ -4980,7 +5008,7 @@ export class KanbanService {
           || [...planItemIds].some(itemId => !tddItemIds.has(itemId))
           || [...tddItemIds].some(itemId => !planItemIds.has(itemId))) {
           const reason = 'contract-v2 GREEN runs or TDD items do not cover the active plan';
-          await this.emit(this.blockedEvent(t, reason));
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-not-cover', reason) });
           throw new Error(reason);
         }
         if (requiresNoCodeVerification(handoff) && !this.verifiedNoCodeChangeDelivery(handoff, t, runRefs)) {
@@ -5464,12 +5492,53 @@ export class KanbanService {
     return { ...task, title: next };
   }
 
-  async blockTask(taskId: string, reason: string, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<Task> {
+  async blockTask(
+    taskId: string, reason: string, actor: Actor,
+    opts: { boundTaskId?: string; fact?: FailureFact } = {},
+  ): Promise<Task> {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('block', actor, t, opts)) throw new Error('permission denied');
     if (!reason.trim()) throw new Error('block reason required');
-    await this.emit(this.blockedEvent(t, reason, actor));
+    // Without a signed fact the historical write path is preserved unchanged.
+    // S2 migrates each write site to pass its own fact; nothing is backfilled.
+    if (!opts.fact) {
+      await this.emit(this.blockedEvent(t, reason, actor));
+      return this.state.tasks.get(taskId)!;
+    }
+    const fact = opts.fact;
+    const kind = failureEventKind(fact);
+    // Legacy chains keep their historical write path: the new authority is
+    // only wired into V2 adopted chains, and historical events are never
+    // rewritten.
+    if (kind === 'task/blocked'
+      || (kind === 'runtime/interrupted' && !this.state.runtime.adoptedChains.has(t.chainId))) {
+      await this.emit(this.blockedEvent(t, reason, actor, fact));
+    } else if (kind === 'task/completion-rejected') {
+      await this.emit({
+        chainId: t.chainId, taskId, kind: 'task/completion-rejected',
+        payload: {
+          code: fact.code, fields: [], reason, attempt: 0, evidenceRefs: [],
+          nextAction: fact.nextAction || 'Correct the listed fields and call kanban_complete again on this same task.',
+          failureFact: fact,
+        },
+        author: actor, at: Date.now(),
+      });
+    } else {
+      const target = { kind: 'task' as const, chainId: t.chainId, taskId };
+      const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
+      const identity = current?.attemptId
+        ? [...this.state.runtime.attempts.values()].find(value => value.identity.attemptId === current.attemptId
+          && value.identity.roundId === current.roundId
+          && runtimeTargetKey(value.identity.target) === runtimeTargetKey(target))?.identity ?? null
+        : null;
+      await this.interruptRuntime(identity, {
+        id: randomUUID(), identity, target,
+        code: interruptionCodeOf(fact), category: fact.category,
+        source: interruptionSourceOf(fact), confidence: fact.confidence,
+        detail: reason, evidenceRefs: [],
+      });
+    }
     return this.state.tasks.get(taskId)!;
   }
 

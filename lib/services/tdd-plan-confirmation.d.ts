@@ -1,6 +1,8 @@
 import { type TddPlanV1 } from '../domain/tdd-plan.js';
-import { type ApprovalReceipt, type ArtifactRef, type ContractArtifactStore, type PolicyBody, type Versioned } from '../domain/execution-contract.js';
+import { type ApprovalReceipt, type ArtifactRef, type ContractArtifactStore, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../domain/execution-contract.js';
+import { type PlanningChecklist } from '../domain/planning-checklist.js';
 import { type RunnerScanArtifactRecord } from './tdd-plan-preflight.js';
+import type { RuntimeUserMessageProof } from './runtime-user-input.js';
 export type TddPlanConfirmationContext = {
     kind: 'checklist';
     sessionId: string;
@@ -47,6 +49,70 @@ export type UserQuestionsLike = {
         }>;
     }>;
 };
+export interface PlanningPolicyDeltaEntry {
+    kind: 'added' | 'removed' | 'changed';
+    section: string;
+    item: string;
+    before?: string;
+    after?: string;
+}
+export type PlanningChecklistSupplementEntry = PlanningPolicyDeltaEntry;
+export interface PlanningPolicyBaseline {
+    /** Set only after planning_checklist_save readback and v2 receipt/checklist verification. */
+    verified: true;
+    checklistRef: string;
+    checklist: PlanningChecklist;
+    executionContract: {
+        version: 2;
+        policy: Versioned<PolicyBody>;
+        approvalRef: string;
+    };
+    receiptId: string;
+    runnerScanRef?: ArtifactRef;
+    runnerScanSourceRefs?: string[];
+}
+/** A v1 policy receipt is trusted for PolicyBody only; it has no checklist snapshot to reuse as an approved baseline. */
+export interface PlanningPolicyLegacyBaseline {
+    verified: true;
+    executionContract: {
+        version: 2;
+        policy: Versioned<PolicyBody>;
+        approvalRef: string;
+    };
+    receiptId: string;
+    sourceRefs: string[];
+    runnerScan?: {
+        ref: ArtifactRef;
+        targetBranch: string | null;
+        baselineSha: string | null;
+        sourceRefs: string[];
+    };
+}
+export interface PendingPlanningPolicyApproval {
+    sessionId: string;
+    requestDigest: string;
+    candidateDigest: string;
+    confirmationPhrase: string;
+    displayText: string;
+    callSeq: number;
+    expiresAt: number;
+    basePolicyDigest?: string;
+    deltaDigest?: string;
+    checklistDigest?: string;
+    checklistDeltaDigest?: string;
+}
+/** In-memory, session-scoped continuation. Expiry fails closed and session teardown clears it. */
+export declare class PlanningPolicyApprovalContinuationStore {
+    private readonly pending;
+    private readonly ttlMs;
+    private readonly maxEntries;
+    constructor(ttlMs?: number, maxEntries?: number);
+    put(record: PendingPlanningPolicyApproval): void;
+    get(sessionId: string, now?: number): PendingPlanningPolicyApproval | null;
+    take(sessionId: string, now?: number): PendingPlanningPolicyApproval | null;
+    delete(sessionId: string): void;
+    clear(): void;
+}
 export interface PlanningPolicyApprovalRequest {
     userQuestions?: UserQuestionsLike;
     artifactStore?: ContractArtifactStore;
@@ -60,22 +126,65 @@ export interface PlanningPolicyApprovalRequest {
     sourceRefs: readonly string[];
     /** Optional read-back-verified RunnerScan artifact; its ref is included in the stored approval bundle. */
     runnerScanRef?: ArtifactRef;
-    /** Impact facts shown with the exact candidate; they do not change the candidate digest. */
+    /** Full server-generated impact snapshot; approval fails closed if absent, incomplete, or non-JSON. */
     impact?: unknown;
+    /** Trusted saved baseline and deterministic policy delta, loaded by the server from restoreRef. */
+    baseline?: PlanningPolicyBaseline;
+    legacyBaseline?: PlanningPolicyLegacyBaseline;
+    delta?: readonly PlanningPolicyDeltaEntry[];
+    candidateChecklist?: PlanningChecklist;
+    checklistDelta?: readonly PlanningChecklistSupplementEntry[];
+    legacyChecklistRebind?: boolean;
+    /** Exact raw user message proof bound to a subsequent tool call; never model-authored approval metadata. */
+    continuation?: {
+        proof: RuntimeUserMessageProof;
+        pendingCallSeq: number;
+        confirmationPhrase: string;
+        candidateDigest: string;
+        checklistDigest?: string;
+        checklistDeltaDigest?: string;
+    };
     execution?: {
         agent?: unknown;
         signal?: AbortSignal;
+        callId?: string;
     };
 }
 export type PlanningPolicyApprovalResult = {
     ok: true;
     policy: Versioned<PolicyBody>;
-    receipt: ApprovalReceipt;
+    receipt: PlanningPolicyReceipt;
     approvalRef: string;
 } | {
     ok: false;
-    reason: 'service-unavailable' | 'artifact-store-unavailable' | 'caller-unresolved' | 'invalid-candidate' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' | 'store-failed';
+    reason: 'pending';
+    continuation: {
+        candidateDigest: string;
+        confirmationPhrase: string;
+        displayText: string;
+        checklistDigest?: string;
+        checklistDeltaDigest?: string;
+    };
+} | {
+    ok: false;
+    reason: 'invalid-candidate';
+    diagnostic: {
+        paths: string[];
+        nextAction: string;
+    };
+} | {
+    ok: false;
+    reason: 'invalid-impact';
+    diagnostic: {
+        paths: string[];
+        nextAction: string;
+    };
+} | {
+    ok: false;
+    reason: 'service-unavailable' | 'artifact-store-unavailable' | 'caller-unresolved' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' | 'store-failed' | 'invalid-continuation';
 };
+export declare function diffPlanningPolicies(base: PolicyBody | undefined, candidate: PolicyBody): PlanningPolicyDeltaEntry[];
+export declare function diffPlanningChecklistSupplements(base: PlanningChecklist | undefined, candidate: PlanningChecklist): PlanningChecklistSupplementEntry[];
 /** Creates a planning receipt only after the injected question service returns the exact affirmative answer.
  * The approval ref is an opaque serialization of the injected store's ArtifactRef; no filesystem layout is assumed. */
 export declare function requestPlanningPolicyApproval(request: PlanningPolicyApprovalRequest): Promise<PlanningPolicyApprovalResult>;
@@ -90,10 +199,24 @@ export declare function verifyPlanningPolicyApproval(artifactStore: ContractArti
         targetBranch?: string | null;
         baselineSha?: string | null;
     };
-}): Promise<{
+}, depth?: number, expectedChecklist?: PlanningChecklist): Promise<{
     ok: true;
     policy: Versioned<PolicyBody>;
     receipt: ApprovalReceipt;
+    approvalVersion: 1 | 2;
+    deltaDigest?: string;
+    runnerScanArtifact?: {
+        ref: ArtifactRef;
+        record: RunnerScanArtifactRecord;
+    };
+} | {
+    ok: true;
+    policy: Versioned<PolicyBody>;
+    receipt: Extract<PlanningPolicyReceipt, {
+        source: 'userMessage';
+    }>;
+    approvalVersion: 2;
+    deltaDigest: string;
     runnerScanArtifact?: {
         ref: ArtifactRef;
         record: RunnerScanArtifactRecord;

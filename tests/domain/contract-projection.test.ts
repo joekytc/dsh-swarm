@@ -215,10 +215,30 @@ function approvedSamePolicyPlanIndex(f: ReturnType<typeof contractFixture>, prod
 describe('contract projection', () => {
  it('creates independent complete indexes', () => {
   const a = emptyContractIndex(); const b = emptyContractIndex();
-  expect(Object.keys(a)).toHaveLength(21);
+  expect(Object.keys(a)).toHaveLength(22);
   a.consumedApprovals.set('x', 'receipt-digest'); expect(b.consumedApprovals.size).toBe(0);
  });
- it('projects a bound root approval immutably and rejects tampering', async () => {
+ it('projects a chat-confirmed policy delta as policy-only approval evidence', async () => {
+  const f = contractFixture();
+  try {
+   const id = 'chat-approval-a';
+   const policy = { ...f.policy, sourceRefs: [id] };
+   const approval = {
+    id, requestId: 'planning-delta-request-a', candidateDigest: policy.ref.digest,
+    context: { kind: 'planning' as const, sessionId: 'session-a', repoDir: policy.body.repo.repoDir },
+    decision: 'approved' as const, source: 'userMessage' as const, answeredAt: 2,
+   };
+   const approvalRef = JSON.stringify({ path: 'objects/policy-delta.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true });
+   const event = { type: 'contract/policy-delta-approved' as const, chainId: f.chainId, policy, approval, approvalRef, deltaDigest: 'e'.repeat(64) };
+   const next = applyContractEvent(emptyContractIndex(), event);
+   expect(next.policyApprovals.get(id)).toEqual(event);
+   expect(next.approvals.has(id)).toBe(false);
+   expect(next.active.get(f.chainId)?.policyRef).toEqual(policy.ref);
+   expect(resolveContract(next, f.chainId)).toMatchObject({ ok: true, value: { policy } });
+   expect(applyContractEvent(next, event)).toEqual(next);
+  } finally { await f.dispose(); }
+  });
+it('projects a bound root approval immutably and rejects tampering', async () => {
   const f = contractFixture();
   try {
    const old = emptyContractIndex();

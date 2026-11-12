@@ -3,8 +3,9 @@ import type { EventStore } from './event-store.js';
 import { type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import type { CapabilitySnapshot } from './capability.js';
+import { type FailureFact } from './failure-fact.js';
 import { type TddPlanV1 } from './tdd-plan.js';
-import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
+import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
 import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
 import { type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
 import { type PlanningPrefetchFacts } from './planning-facts.js';
@@ -62,12 +63,23 @@ export interface ContractFailureAdmission {
     limit: number;
     decision: 'continue' | 'human-decision-required';
 }
-export interface ApprovedPolicy {
+export type ApprovedPolicy = {
     policy: Versioned<PolicyBody>;
     approval: ApprovalReceipt;
     approvalRef: string;
     artifactIdentity: string;
-}
+    deltaDigest?: never;
+} | {
+    policy: Versioned<PolicyBody>;
+    approval: Extract<PlanningPolicyReceipt, {
+        source: 'userMessage';
+    }>;
+    approvalRef: string;
+    artifactIdentity: string;
+    deltaDigest: string;
+};
+/** Build a correction reason carrying field path, expectation, received value and fix for each missing delivery key. */
+export declare function formatDeliveryRequiredReason(missing: readonly string[], metadata: Readonly<Record<string, unknown>>): string;
 /** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
  * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
  * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
@@ -597,6 +609,7 @@ export declare class KanbanService {
     renameTask(taskId: string, title: string, actor: Actor): Promise<Task>;
     blockTask(taskId: string, reason: string, actor: Actor, opts?: {
         boundTaskId?: string;
+        fact?: FailureFact;
     }): Promise<Task>;
     /** Apply one authenticated blocked-task disposition after exact Host quiescence. */
     applyBlockedDisposition(input: RuntimeBlockedDispositionInput, authority: RuntimeBlockedDispositionControl): Promise<RuntimeBlockedDispositionResult>;

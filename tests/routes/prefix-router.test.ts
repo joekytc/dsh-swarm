@@ -162,7 +162,9 @@ describe('prefix router', () => {
     const approval = await requestPlanningPolicyApproval({
       userQuestions: { ask: async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] }) },
       artifactStore, policyCandidate: body, context: { sessionId: 'session_main', repoDir: '/ws/repo' },
-      sourceRefs: collectPlanningSourceRefs(checklist), execution: { agent: { session: { id: 'live-main' } } },
+      sourceRefs: collectPlanningSourceRefs(checklist),
+      impact: { tddPlan: checklist.tddPlan ?? null, tddPreflight: null, runnerScanArtifact: null, capabilities: capabilitySnapshot(), capabilityActions: [], targetBranch: 'feature/contracts' },
+      execution: { agent: { session: { id: 'live-main' } } },
     });
     expect(approval.ok).toBe(true);
     if (!approval.ok) return;

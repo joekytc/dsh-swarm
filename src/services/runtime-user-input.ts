@@ -15,6 +15,18 @@ export interface RuntimeUserInputProof extends RuntimeContinueCommand {
   toolName: string;
 }
 
+/** Exact raw user RPC evidence bound to the following host-recorded tool call. */
+export interface RuntimeUserMessageProof {
+  sessionId: string;
+  rpcId: string;
+  messageId: string;
+  callId: string;
+  toolName: string;
+  userSeq: number;
+  callSeq: number;
+  text: string;
+}
+
 const PHASES = new Set<RuntimePhase>(['p', 'pt', 'w2', 'd', 'dt', 'w3']);
 
 /** Only a complete, explicit command in the current user RPC can authorize recovery. */
@@ -89,15 +101,25 @@ export class RuntimeUserInputEvidence {
     while (this.calls.size > 256) this.calls.delete(this.calls.keys().next().value as string);
   }
 
-  resolve(sessionId: string, callId: string, toolName: string): RuntimeUserInputProof | null {
+  resolveMessage(sessionId: string, callId: string, toolName: string): RuntimeUserMessageProof | null {
     const call = this.calls.get(`${sessionId}\0${callId}`);
     const user = this.users.get(sessionId);
-    if (!call || !user || call.userSeq !== user.seq || call.callId !== callId || call.name !== toolName) return null;
-    const command = parseRuntimeContinueCommand(user.text);
-    if (!command) return null;
+    if (!call || !user || call.userSeq !== user.seq || call.callId !== callId || call.name !== toolName
+      || call.userSeq >= call.seq) return null;
     return {
       sessionId, rpcId: user.rpcId, messageId: user.messageId, callId, toolName,
-      ...command,
+      userSeq: user.seq, callSeq: call.seq, text: user.text,
+    };
+  }
+
+  resolve(sessionId: string, callId: string, toolName: string): RuntimeUserInputProof | null {
+    const proof = this.resolveMessage(sessionId, callId, toolName);
+    if (!proof) return null;
+    const command = parseRuntimeContinueCommand(proof.text);
+    if (!command) return null;
+    return {
+      sessionId: proof.sessionId, rpcId: proof.rpcId, messageId: proof.messageId,
+      callId: proof.callId, toolName: proof.toolName, ...command,
     };
   }
 
