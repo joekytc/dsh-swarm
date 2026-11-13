@@ -299,7 +299,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     // A resolved issue may only be referenced, never expanded anywhere.
     expect(prompt).not.toContain(resolved.problem);
     expect(prompt).not.toContain(resolved.title);
-    expect(prompt).toContain('- exact output schema:');
+    expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
     // The plan review target must not be polluted by a delivery code digest,
     // and the receiver schema must not accept one either.
     expect(prompt).not.toMatch(/currentTarget\.codeDigest=[0-9a-f]{64}/);

@@ -710,7 +710,7 @@ export function buildContext(
       throw new ContractContextUnavailableError(
         `execution-contract-v2 contract context unavailable: ${resolved.code}: ${resolved.message}; refusing legacy prompt fallback`);
     }
-    const contract = renderRoleContract(resolved.view);
+    const contract = renderRoleContract(resolved.view, { resume });
     const anchorRequired = task.assignee === 'd' && task.mode === 'execute'
       && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1;
     if (!anchorRequired) return contract;

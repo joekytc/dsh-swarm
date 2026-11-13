@@ -819,24 +819,30 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
     issues: issuesAndRevisions.issues,
     bindings,
     errorRoutes: [
-      { condition: 'missing-binding', action: 'kanban_block(reason=contract-context-unavailable); correct the persisted contract binding before retrying' },
-      { condition: 'stale-target', action: 'kanban_block(reason=review-target-stale); re-read the current plan and delivery binding' },
+      { condition: 'missing-binding', reasonCode: 'contract-context-unavailable', owner: 'system', machineCheck: 'bindings.noneMissing', nextAction: '如实报告当前缺失的绑定事实，不要自行决定状态；状态由服务端判定' },
+      { condition: 'stale-target', reasonCode: 'review-target-stale', owner: 'system', machineCheck: 'reviewTarget.current', nextAction: '重读当前计划与交付绑定，如实报告当前事实，不要自行决定状态；状态由服务端判定' },
       // 执行事实只由系统闸记录证明：合同里的 runs/assessments 是唯一执行证据来源，
       // 角色自报的退出码、测试数或 handoff 摘要都不是命令已运行的证明。
       ...((role === 'd' || role === 'dt')
         ? [{
             condition: 'execution-evidence-unavailable',
-            action: 'kanban_block(reason=execution-evidence-unavailable); 只有系统闸记录（contract runs/assessments）能证明命令已运行；不得以自报退出码、测试数或 handoff 摘要充当执行证明，也不得重跑任意命令',
+            reasonCode: 'execution-evidence-unavailable',
+            owner: 'system' as const,
+            machineCheck: 'contractRunsOrAssessments.recorded',
+            nextAction: '只有系统闸记录（contract runs/assessments）能证明命令已运行；如实报告当前事实，不要自行决定状态；不以自报退出码、测试数或 handoff 摘要充当执行证明',
           }]
         : []),
       ...(role === 'dt'
         ? [{
             condition: 'target-branch-unresolved',
-            action: 'kanban_block(reason=target-branch-unresolved); 当前目标未解析出已批准分支时禁止执行评审工具，先请求补充分支，不得猜测',
+            reasonCode: 'target-branch-unresolved',
+            owner: 'human-decision' as const,
+            machineCheck: 'approvedTargetBranch.bound',
+            nextAction: '当前目标未解析出已批准分支，如实报告并请求人工补充分支，不要自行决定状态；不得猜测',
           }]
         : []),
       ...(role === 'w3'
-        ? [{ condition: 'publication-blocked', action: '禁止 wiki_write；缺 accepted contract D/DT review 或 durable publication checkpoint 时保留 W3 blocked/uncertain' }]
+        ? [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system' as const, machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '缺 accepted contract D/DT review 或 durable publication checkpoint 时如实报告当前事实，不要自行决定状态；状态由服务端判定' }]
         : []),
     ],
     recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
@@ -900,7 +906,7 @@ export function resolveW3StopContractView(state: BoardState, task: Task): Contra
         { name: 'acceptedReview', status: 'missing' },
         { name: 'publicationCheckpoint', status: 'missing' },
       ],
-      errorRoutes: [{ condition: 'publication-blocked', action: '禁止 wiki_write；保持 blocked/uncertain，等待 accepted contract review 与 durable publication checkpoint' }],
+      errorRoutes: [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system', machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '保持当前事实，等待 accepted contract review 与 durable publication checkpoint；状态由服务端判定' }],
     recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
       ? resolveRecoveryFacts(state, task)[0] ?? null : null,
       revisions: { active: [], pending: [] },

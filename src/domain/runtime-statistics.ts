@@ -16,7 +16,7 @@
  * comparison.
  */
 import type { BoardState } from './types.js';
-import type { RuntimeFailureCategory, RuntimeTarget } from './runtime-execution.js';
+import type { RuntimeFailureCategory, RuntimePhase, RuntimeTarget } from './runtime-execution.js';
 import { runtimeTargetKey } from './runtime-execution.js';
 
 /** One metric with an explicit denominator. */
@@ -91,14 +91,19 @@ function rangeOf(refs: readonly string[]): { fromSeq: number; toSeq: number } {
 
 function targetOf(raw: unknown): RuntimeTarget | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const candidate = raw as { kind?: unknown; chainId?: unknown; taskId?: unknown };
+  const candidate = raw as { kind?: unknown; chainId?: unknown; taskId?: unknown; phase?: unknown };
   if (candidate.kind !== 'task' && candidate.kind !== 'orchestration') return null;
   if (typeof candidate.chainId !== 'string') return null;
-  return {
-    kind: candidate.kind,
-    chainId: candidate.chainId,
-    ...(candidate.kind === 'task' ? { taskId: String(candidate.taskId ?? '') } : {}),
-  } as RuntimeTarget;
+  if (candidate.kind === 'task') {
+    return { kind: 'task', chainId: candidate.chainId, taskId: String(candidate.taskId ?? '') };
+  }
+  // An orchestration target is keyed by (chainId, phase). Reconstructing it
+  // without phase produced a phase-less RuntimeTarget that runtimeTargetKey
+  // then rejected with "runtime schema: target is missing phase", aborting
+  // the whole kanban_chain read for otherwise valid persisted events.
+  const phase = String(candidate.phase);
+  if (!['p', 'pt', 'w2', 'd', 'dt', 'w3'].includes(phase)) return null;
+  return { kind: 'orchestration', chainId: candidate.chainId, phase: phase as RuntimePhase };
 }
 
 /**

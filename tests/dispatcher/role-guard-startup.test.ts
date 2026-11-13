@@ -57,15 +57,19 @@ describe('role guard startup barrier', () => {
 
     installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {});
 
-    // 第 2 个注册的全局护栏是 prd-collect 采集护栏：只放行 web_fetch 与 skill。
+    // 第 2 个注册的全局护栏是 PRD 采集护栏：web_fetch 不在参数级白名单内。
     const prdCollectGuard = guards[1] as (execution: unknown) => string | undefined;
     expect(prdCollectGuard).toBeTypeOf('function');
     const child = { name: 'write', agent: { session: { header: { id: 'startup-prd-child', parentSession: 'session_main', origin: 'subagent' } } } };
-    registerPrdCollectChild('startup-prd-child');
+    registerPrdCollectChild('startup-prd-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text', 'skill'], {
+      sourceUrl: 'https://example.invalid/prd',
+      taskLabel: 'prd-collect-startup',
+      skills: [],
+    });
     try {
       expect(prdCollectGuard(child)).toContain('prd-collect-tool-denied');
-      expect(prdCollectGuard({ name: 'web_fetch', agent: child.agent })).toBeUndefined();
-      expect(prdCollectGuard({ name: 'skill', agent: child.agent })).toBeUndefined();
+      expect(prdCollectGuard({ name: 'web_fetch', arguments: { url: 'https://example.invalid/prd' }, agent: child.agent })).toContain('prd-collect-tool-denied');
+      expect(prdCollectGuard({ name: 'skill', arguments: { name: 'unlisted' }, agent: child.agent })).toContain('prd-collect-tool-denied');
     } finally {
       unregisterPrdCollectChild('startup-prd-child');
     }

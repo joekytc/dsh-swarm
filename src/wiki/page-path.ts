@@ -44,6 +44,75 @@ export function isAllowedRepoEvidencePagePath(pagePath: string, repoSlug: string
   return !normalized.startsWith('projects/global/memories/');
 }
 
+export interface TrustedPlanningKbPageUrl {
+  canonicalUrl: string;
+  pagePath: string;
+}
+
+/**
+ * Resolve only the exact KB page route on the configured origin and within
+ * planning_memory_recall's current-repository checklist/source-docs scope.
+ * A different origin is an ordinary external URL; a same-origin malformed or
+ * out-of-scope route is rejected so it cannot fall through to browser access.
+ */
+export function parseTrustedPlanningKbPageUrl(
+  rawUrl: string,
+  config: { baseUrl: string; repoSlug: string; pagePrefix?: string },
+): TrustedPlanningKbPageUrl | null {
+  let candidate: URL;
+  let configured: URL;
+  try {
+    candidate = new URL(rawUrl);
+    configured = new URL(config.baseUrl);
+  } catch {
+    return null;
+  }
+  if (candidate.origin !== configured.origin) return null;
+
+  const reject = (reason: string): never => {
+    throw new WikiError('kb-rejected', undefined, `kb-rejected: ${reason}`);
+  };
+  if (!['http:', 'https:'].includes(candidate.protocol)
+    || candidate.username || candidate.password
+    || candidate.search
+    || candidate.pathname !== configured.pathname) {
+    return reject('same-origin planning KB URL has an unexpected route or authority');
+  }
+  if (!candidate.hash.startsWith('#/page/')) {
+    return reject('same-origin planning KB URL must use #/page/<path>');
+  }
+
+  const encodedPath = candidate.hash.slice('#/page/'.length);
+  if (!encodedPath || /[?#]/.test(encodedPath)) return reject('same-origin planning KB URL has an extra route');
+  let pagePath: string;
+  try {
+    pagePath = decodeURIComponent(encodedPath);
+  } catch {
+    return reject('same-origin planning KB URL contains invalid path encoding');
+  }
+  if (pagePath.includes('%') || pagePath.normalize('NFC') !== pagePath
+    || pagePath.includes('\\') || /[\u0000-\u001f\u007f?#]/.test(pagePath)) {
+    return reject('same-origin planning KB URL contains a non-canonical path');
+  }
+
+  const pagePrefix = config.pagePrefix ?? 'projects/';
+  const repoPathPrefix = `${pagePrefix}${config.repoSlug}/`;
+  if (!isAllowedRepoEvidencePagePath(pagePath, config.repoSlug, pagePrefix)
+    || !pagePath.startsWith(repoPathPrefix)) {
+    return reject('same-origin planning KB page is outside the current repository');
+  }
+  const relative = pagePath.slice(repoPathPrefix.length);
+  const namespace = relative.startsWith('checklists/') ? 'checklists/'
+    : relative.startsWith('source-docs/') ? 'source-docs/' : null;
+  const leaf = namespace ? relative.slice(namespace.length) : '';
+  if (!namespace || !leaf
+    || leaf.split('/').some(segment => !segment || segment === '.' || segment === '..')) {
+    return reject('same-origin planning KB page is outside checklist/source-docs pages');
+  }
+
+  return { canonicalUrl: candidate.href, pagePath };
+}
+
 /** learnings 路径谓词：项目级 / 需求级（均在 repoSlug 下）。 */
 export function isLearningsPath(pagePath: string): boolean {
   return /^projects\/[a-z0-9-]+\/(?:learnings\/|ch_[0-9a-z_]+\/learnings\/)/.test(pagePath);

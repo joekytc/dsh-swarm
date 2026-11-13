@@ -35,6 +35,26 @@ describe('WikiVaultClient', () => {
     const client = new WikiVaultClient(() => cfg);
     await expect(client.read('projects/x')).rejects.toMatchObject({ code: 'kb-unreachable' });
   });
+  it('aborts an in-flight write when the caller signal is cancelled', async () => {
+    const controller = new AbortController();
+    let requestSignal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      requestSignal = init?.signal as AbortSignal | undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        requestSignal?.addEventListener('abort', () => reject(requestSignal?.reason), { once: true });
+      });
+    }));
+    const client = new WikiVaultClient(() => cfg);
+    const pending = client.write('projects/x', 'content', controller.signal);
+    controller.abort(new Error('write cancelled'));
+    const outcome = await Promise.race([
+      pending.then(() => 'resolved', error => `rejected:${error instanceof Error ? error.message : String(error)}`),
+      new Promise<string>(resolve => setTimeout(() => resolve('pending'), 0)),
+    ]);
+
+    expect(outcome).toBe('rejected:write cancelled');
+    expect(requestSignal?.aborted).toBe(true);
+  });
   it('search surfaces mtime', async () => {
     mockFetch(200, { query: 'q', results: [{ path: 'p', title: 't', score: 1, mtime: 1700000000000 }] });
     const client = new WikiVaultClient(() => cfg);

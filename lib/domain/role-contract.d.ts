@@ -44,9 +44,17 @@ export interface RoleContractBinding {
     status: 'bound' | 'unknown' | 'missing';
     value?: string;
 }
+/** Machine-checkable facts about a blocked-condition route.
+ * `action` was removed: a free-form tool-call imperative in the role prompt
+ * let the model write `task/blocked` itself. State writes belong to the
+ * server-side FailureFact gate; the prompt states facts only. `machineCheck`
+ * is a server-side decision identifier, not prose for the model. */
 export interface RoleContractErrorRoute {
     condition: string;
-    action: string;
+    reasonCode: string;
+    owner: 'system' | 'human-decision' | 'human-env' | 'agent';
+    machineCheck: string;
+    nextAction: string;
 }
 export interface RoleContractRecovery {
     status: string;

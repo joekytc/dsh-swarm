@@ -42,6 +42,16 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('清单声明 greenfield:true');
   });
 
+  it('permits one authorized read-only repair and reports blockers instead of guessing', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).not.toContain('禁止自行探索浪费时间');
+    expect(guidance).toContain('既有授权的只读通道');
+    expect(guidance).toContain('最多修正一次');
+    expect(guidance).toContain('相同错误不再重试');
+    expect(guidance).toContain('已尝试通道');
+    expect(guidance).toContain('来源不可信');
+  });
+
   it('guidance 软指引：按域拆预取任务，同一批文件的问题合并', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
     expect(guidance).toContain('按事实域');

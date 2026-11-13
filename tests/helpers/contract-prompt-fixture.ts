@@ -1,7 +1,9 @@
+import type { RoleContractView } from '../../src/domain/role-contract.js';
+
 const roles = ['p', 'pt', 'w2', 'd', 'dt', 'w3', 'v'] as const;
 const scenarios = ['initial', 'rework', 'resume'] as const;
 
-const item = {
+const item: RoleContractView['deliveryContext']['items'][number] = {
   id: 'verification-current',
   obligationIds: ['obligation-current'],
   targetIds: ['target-current'],
@@ -26,9 +28,9 @@ function currentTarget(role: typeof roles[number]) {
   };
 }
 
-function makeView(role: typeof roles[number], scenario: typeof scenarios[number]) {
+function makeView(role: typeof roles[number], scenario: typeof scenarios[number]): RoleContractView {
   const taskId = role === 'v' ? null : `task-${role}-current`;
-  const roleBindings = role === 'p'
+  const roleBindings: RoleContractView['bindings'] = role === 'p'
     ? [
       { name: 'artifactsPath', status: 'bound', value: '/repo/openspec/changes/current' },
       { name: 'tasksPath', status: 'bound', value: '/repo/openspec/changes/current/tasks.md' },
@@ -57,7 +59,7 @@ function makeView(role: typeof roles[number], scenario: typeof scenarios[number]
     scenario,
     chainId: 'chain-current',
     taskId,
-    contractVersion: scenario === 'initial' ? 'v2' : scenario === 'rework' ? 'v1' : 'unknown',
+    contractVersion: (scenario === 'initial' ? 'v2' : scenario === 'rework' ? 'v1' : 'unknown') as 'v1' | 'v2' | 'unknown',
     task: [{
       id: `task:${role}:${scenario}`,
       text: `CURRENT_TASK_${role}_${scenario}`,
@@ -115,8 +117,8 @@ function makeView(role: typeof roles[number], scenario: typeof scenarios[number]
       ...roleBindings,
     ],
     errorRoutes: [
-      { condition: 'missing-binding', action: 'kanban_block(reason=contract-context-unavailable)' },
-      { condition: 'invalid-delivery', action: 'kanban_block(reason=delivery-contract-invalid)' },
+      { condition: 'missing-binding', reasonCode: 'contract-context-unavailable', owner: 'system', machineCheck: 'bindings.noneMissing', nextAction: '如实报告当前事实，状态由服务端判定' },
+      { condition: 'invalid-delivery', reasonCode: 'delivery-contract-invalid', owner: 'system', machineCheck: 'delivery.valid', nextAction: '如实报告当前事实，状态由服务端判定' },
     ],
     recovery: scenario === 'resume' ? {
       status: 'blocked',

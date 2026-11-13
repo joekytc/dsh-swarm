@@ -113,6 +113,7 @@ describe('session admission recovery', () => {
     const dir = isolatedDir('admission-repair-force-');
     try {
       const held = acquireCreationAdmission(dir, 't_unknown');
+      expect(held.acquired, `initial admission failed: ${JSON.stringify(held)}`).toBe(true);
       const leaseName = admissionFiles(dir).find(name => name.includes('.lease.'))!;
       const token = leaseName.split('.lease.')[1]!;
       const ticketName = `t_unknown.ticket.${token}`;

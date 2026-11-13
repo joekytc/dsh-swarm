@@ -140,7 +140,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
 
       const result = await route.execute(
         { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { approved?: boolean; reason?: string };
 
       expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
@@ -172,7 +172,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
 
       const result = await route.execute(
         { message: '/openspec: 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { approved?: boolean; reason?: string };
 
       expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
@@ -293,7 +293,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
 
       const result = await route.execute(
         { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { kind: string; approved?: boolean; chainId?: string; specCardId?: string };
 
       expect(wiki.read).toHaveBeenCalledWith(wrongPath);
@@ -339,7 +339,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       const route = registry.find(item => item.name === 'kanban_route')!;
       const result = await route.execute(
         { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { approved?: boolean; chainId?: string; specCardId?: string; reason?: string };
 
       expect(result).toMatchObject({ kind: 'openspec', approved: true });
@@ -376,7 +376,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       const route = registry.find(item => item.name === 'kanban_route')!;
       const result = await route.execute(
         { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { approved?: boolean; reason?: string; specCardId?: string };
 
       expect(result).toMatchObject({ approved: false, reason: 'checklist-confirmation-conflict' });
@@ -406,7 +406,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
 
       const result = await route.execute(
         { message: '/openspec: 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { kind: string; approved?: boolean; reason?: string; checklistCandidates?: string[]; guidance?: string };
 
       expect(result).toMatchObject({ kind: 'openspec', approved: false, reason: 'checklist-ambiguous' });
@@ -548,7 +548,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       const route = registry.find(item => item.name === 'kanban_route')!;
       const result = await route.execute(
         { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { chainId?: string; specCardId?: string };
       const card = new KanbanService(new FileEventStore(dataDir)).snapshotSync().specCards.get(result.specCardId!)!;
       expect(card.targetBranch).toBe('release/login');

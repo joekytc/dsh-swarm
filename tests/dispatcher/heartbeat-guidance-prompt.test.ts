@@ -10,22 +10,25 @@ const asView = (view: unknown): RoleContractView => view as RoleContractView;
 describe('heartbeat guidance in role prompts', () => {
   const fixture = promptFixture();
 
-  it('renders the heartbeat guidance on the v2 contract path for every task role', () => {
-    const renderedByRole = new Map<string, string>();
-    for (const entry of fixture.matrix) {
-      const rendered = renderRoleContract(asView(entry.view));
-      renderedByRole.set(entry.role, rendered);
-    }
-
+  it('renders heartbeat guidance for task roles on initial and rework prompts, but omits it on resume', () => {
     for (const role of ['p', 'pt', 'w2', 'd', 'dt', 'w3']) {
-      const rendered = renderedByRole.get(role)!;
-      expect(rendered, role).toContain(HEARTBEAT_MARK);
-      expect(rendered, role).toContain('心跳是幂等的保活动作');
-      expect(rendered, role).toContain('不要用反复发心跳来重试失败操作');
+      for (const scenario of ['initial', 'rework', 'resume']) {
+        const entry = fixture.matrix.find(row => row.role === role && row.scenario === scenario)!;
+        expect(entry, `${role}/${scenario}`).toBeDefined();
+        const rendered = renderRoleContract(asView(entry.view));
+        if (scenario === 'resume') {
+          expect(rendered, role).not.toContain(HEARTBEAT_MARK);
+        } else {
+          expect(rendered, role).toContain(HEARTBEAT_MARK);
+          expect(rendered, role).toContain('心跳是幂等的保活动作');
+          expect(rendered, role).toContain('不要用反复发心跳来重试失败操作');
+        }
+      }
     }
 
-    // V is a session, not a task, and it never renders a task contract.
-    expect(renderedByRole.get('v')).not.toContain(HEARTBEAT_MARK);
+    for (const entry of fixture.matrix.filter(row => row.role === 'v')) {
+      expect(renderRoleContract(asView(entry.view))).not.toContain(HEARTBEAT_MARK);
+    }
   });
 
   it('renders the heartbeat guidance on the legacy path for the task roles', () => {

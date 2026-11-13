@@ -12,7 +12,7 @@ import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { describe, expect, it } from 'vitest';
 import { describeRoleDelivery, validateV2RoleDelivery } from '../../src/domain/role-contract.js';
 import type { RoleDeliveryContext } from '../../src/domain/role-contract.js';
-import { describeDeliveryMount } from '../../src/dispatcher/contract-context.js';
+import { describeDeliveryKeys, describeDeliveryMount } from '../../src/dispatcher/contract-context.js';
 import {
   installRolePresets,
   packagePresetsDir,
@@ -168,20 +168,34 @@ describe('role contract prompt matrix', () => {
     expect(rendered).toContain(`contractVersion=${view.contractVersion}`);
     expect(rendered).toContain(`taskId=${role === 'v' ? 'null' : `task-${role}-current`}`);
     expect(rendered).toContain(`CURRENT_TASK_${role}_${scenario}`);
-    expect(rendered).toContain(`CURRENT_BASIS_${role}_${scenario}`);
     expect(rendered).toContain(`CURRENT_DELIVERY_${role}_${scenario}`);
-    expect(rendered).toContain('CURRENT_UPSTREAM_APPROVED_PLAN');
-    expect(rendered).toContain('ref:policy-current');
-    expect(rendered).toContain('ref:plan-current');
+    if (scenario === 'resume') {
+      // A continuation delta carries only this round's state; the first
+      // card's stable basis/upstream facts and reference table are not replayed.
+      expect(rendered).not.toContain(`CURRENT_BASIS_${role}_${scenario}`);
+      expect(rendered).not.toContain('CURRENT_UPSTREAM_APPROVED_PLAN');
+      expect(rendered).not.toContain('ref:policy-current');
+      expect(rendered).toContain('本次恢复');
+    } else {
+      expect(rendered).toContain(`CURRENT_BASIS_${role}_${scenario}`);
+      expect(rendered).toContain('CURRENT_UPSTREAM_APPROVED_PLAN');
+      expect(rendered).toContain('ref:policy-current');
+      expect(rendered).toContain('ref:plan-current');
+    }
     expect(rendered).toContain('targetBranch=release/qa');
     expect(rendered).toContain('environment=unknown');
-    expect(rendered).toContain('kanban_block(reason=contract-context-unavailable)');
-    expect(rendered.match(/ref:policy-current/g)).toHaveLength(1);
-    expect(rendered.match(/ref:plan-current/g)).toHaveLength(1);
+    expect(rendered).not.toContain('kanban_block(');
+    expect(rendered).toContain('reasonCode=contract-context-unavailable');
+    const expectedRefCount = scenario === 'resume' ? 0 : 1;
+    expect(rendered.match(/ref:policy-current/g) ?? []).toHaveLength(expectedRefCount);
+    expect(rendered.match(/ref:plan-current/g) ?? []).toHaveLength(expectedRefCount);
     expect(rendered).not.toContain(fixture.resolvedFullText);
 
     const descriptor = describeRoleDelivery(role, view.deliveryContext as never);
-    expect(rendered).toContain(JSON.stringify(descriptor.schema));
+    // The authoritative JSON schema lives in the kanban_complete tool
+    // description; the prompt carries only descriptor-derived key names.
+    expect(rendered).toContain(describeDeliveryKeys(descriptor.schema));
+    expect(rendered).not.toContain(JSON.stringify(descriptor.schema));
     // 交付对象的挂载位置必须是系统事实并出现在每格提示词里 —— 否则模型只能猜层级，
     // 猜错时报出与真因不符的「缺键」错误（2026-10-29 t_7_mvsg59r7 实测事故）。
     expect(descriptor.mount).toBe('metadata');
@@ -234,8 +248,9 @@ describe('role contract prompt matrix', () => {
       expect(rendered).toContain('checkpoint-current');
       expect(rendered).toContain('inspect the latest bound receipt');
       expect(rendered).toContain('status=blocked');
-      expect(rendered).toContain('ref:user-comment-current');
-      expect(rendered).toContain('ref:block-current');
+      // Recovery source refs belong to the first-card reference table; a
+      // continuation keeps the recovery facts, not a replay of that table.
+      expect(rendered).not.toContain('有效引用（去重）：');
       expect(rendered).toContain('contractVersion=unknown');
       const currentIssueRefs = new Set(view.recovery?.currentIssueRefs ?? []);
       for (const issue of issues) {
@@ -282,8 +297,8 @@ describe('role contract prompt matrix', () => {
     const currentIssueRefs = new Set(view.recovery?.currentIssueRefs ?? []);
     const currentIssue = view.issues.find(issue => issue.status === 'open'
       && (scenario !== 'resume' || currentIssueRefs.has(issue.ref)))!;
-    const staleSourceRef = unknownIssue.sourceRefs[0]!;
-    const currentSourceRef = currentIssue.sourceRefs[0]!;
+    const staleSourceRef = unknownIssue.sourceRefs?.[0]!;
+    const currentSourceRef = currentIssue.sourceRefs?.[0]!;
     const generalReference = 'ref:general-current';
     const rendered = module.renderRoleContract({
       ...view,
@@ -298,15 +313,19 @@ describe('role contract prompt matrix', () => {
     });
     const referenceSection = rendered.split('有效引用（去重）：\n')[1]?.split('\n当前问题：')[0] ?? '';
 
-    expect(referenceSection).toContain('ref:policy-current');
-    expect(referenceSection).toContain('ref:plan-current');
-    expect(referenceSection).toContain(generalReference);
-    expect(referenceSection).toContain(currentIssue.ref);
-    expect(referenceSection).toContain(currentSourceRef);
     if (scenario === 'resume') {
-      expect(referenceSection).not.toContain(unknownIssue.ref);
-      expect(referenceSection).not.toContain(staleSourceRef);
+      // Reference filtering is a first-card concern: a continuation delta
+      // does not replay the deduplicated reference table at all.
+      expect(referenceSection).toBe('');
+      expect(rendered).not.toContain('有效引用（去重）：');
+      expect(rendered).not.toContain(staleSourceRef);
+      expect(rendered).not.toContain(unknownIssue.ref);
     } else {
+      expect(referenceSection).toContain('ref:policy-current');
+      expect(referenceSection).toContain('ref:plan-current');
+      expect(referenceSection).toContain(generalReference);
+      expect(referenceSection).toContain(currentIssue.ref);
+      expect(referenceSection).toContain(currentSourceRef);
       expect(referenceSection).toContain(unknownIssue.ref);
       expect(referenceSection).toContain(staleSourceRef);
     }
@@ -326,7 +345,7 @@ describe('role contract prompt matrix', () => {
       ? { ...taskEntry, sourceRefs: [...taskEntry.sourceRefs, entrySharedRef] }
       : taskEntry);
     const issues = view.issues.map(issue => issue.ref === staleIssue.ref
-      ? { ...issue, sourceRefs: [...issue.sourceRefs, activeMissingRef, entrySharedRef, recoverySharedRef] }
+      ? { ...issue, sourceRefs: [...(issue.sourceRefs ?? []), activeMissingRef, entrySharedRef, recoverySharedRef] }
       : issue);
     const recovery = {
       ...view.recovery!,
@@ -338,20 +357,18 @@ describe('role contract prompt matrix', () => {
       task,
       issues,
       recovery,
-      references: [...view.references, staleIssue.ref, ...staleIssue.sourceRefs, activeMissingRef, entrySharedRef, recoverySharedRef],
+      references: [...view.references, staleIssue.ref, ...(staleIssue.sourceRefs ?? []), activeMissingRef, entrySharedRef, recoverySharedRef],
     });
     const referenceSection = rendered.split('有效引用（去重）：\n')[1]?.split('\n当前问题：')[0] ?? '';
     const issueSection = rendered.split('当前问题：\n')[1]?.split('\n绑定：')[0] ?? '';
 
-    expect(referenceSection).toContain(activeMissingRef);
-    expect(referenceSection).toContain(entrySharedRef);
-    expect(referenceSection).toContain(recoverySharedRef);
-    expect(referenceSection).toContain('ref:request-current');
-    expect(referenceSection).toContain('ref:user-comment-current');
-    expect(referenceSection).toContain('ref:issue-open-current');
-    expect(referenceSection).not.toContain(staleIssue.ref);
-    for (const staleSourceRef of staleIssue.sourceRefs) {
-      expect(referenceSection).not.toContain(staleSourceRef);
+    // A resumed card is a delta: the reference table and stale issue
+    // sources are not replayed, but the current issue set still reaches
+    // the model through the issue section.
+    expect(rendered).not.toContain('有效引用（去重）：');
+    expect(rendered).not.toContain(staleIssue.ref);
+    for (const staleSourceRef of staleIssue.sourceRefs ?? []) {
+      expect(rendered).not.toContain(staleSourceRef);
     }
     expect(issueSection).toContain(`- issue ref=${activeMissingRef} status=unknown`);
     expect(issueSection).not.toContain(staleIssue.text);
@@ -416,7 +433,8 @@ describe('role contract prompt matrix', () => {
     };
     const rendered = module.renderRoleContract(missingBinding);
     expect(rendered).toContain('targetBranch=missing');
-    expect(rendered).toContain('kanban_block(reason=contract-context-unavailable)');
+    expect(rendered).not.toContain('kanban_block(');
+    expect(rendered).toContain('reasonCode=contract-context-unavailable');
     expect(rendered).not.toMatch(/guess|系统将提供|system will provide/i);
   });
 

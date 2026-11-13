@@ -188,7 +188,7 @@ export async function getVAgent(
     } catch (err) {
       throw new Error(V_SESSION_PRESET_ID + ' preset mount failed for ' + vSessionId + ': ' + String(err));
     }
-    await installRoleTools(agentCtx, 'v', { kanban: deps.kanban, wiki: deps.wiki });
+    await installRoleTools(agentCtx, 'v', { kanban: deps.kanban, wiki: deps.wiki, chainId: orch.chainId });
     // setup 完整成功（mount + 工具面）后写身份标记——live 复用校验依据（同 agent-runner 组合标记机制）。
     // 键 = AgentSetup 第二参的 Agent 实例（与发布后 agents.get(id) 返回同一实例）。
     if (agent) markSessionComposition(agent as object, V_SESSION_PRESET_ID);

@@ -23,7 +23,7 @@ function mainExecution(cwd: string) {
     tools: { schemas: () => [] },
     agentPresets: { list: async () => ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm'].map((id) => ({ id })) },
   };
-  return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { agentPreset: 'swarm', cwd } } } };
+  return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { id: 'planning-route-main', origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd } } } };
 }
 
 describe('main-session planning route (v2)', () => {
@@ -55,7 +55,7 @@ describe('main-session planning route (v2)', () => {
       await save.execute({ checklist }, mainExecution(workspaceDir));
       // /openspec: 建链（防线D：建链成功后同步等首卡，本用例无 V 建卡 → 注入短超时走 {pending:true}）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const open = await route.execute({ message: '/openspec: 确认' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string; chainId?: string };
+      const open = await route.execute({ message: '/openspec: 确认' }, mainExecution(workspaceDir)) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
       state = await svc.snapshot();
       expect(state.chains.size).toBe(1);

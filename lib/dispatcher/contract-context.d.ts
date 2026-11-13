@@ -1,4 +1,5 @@
-import { type DeliveryMount, type RoleContractView } from '../domain/role-contract.js';
+import { type DeliveryMount, type RoleDeliverySchema, type RoleContractView } from '../domain/role-contract.js';
+import { type LineKind } from './injection-template.js';
 /**
  * 交付对象的挂载说明（由 descriptor.mount 决定，不写死字符串）。
  *
@@ -8,4 +9,22 @@ import { type DeliveryMount, type RoleContractView } from '../domain/role-contra
  * 导出为纯函数，使「文案由 mount 决定」这一关系可被直接断言。
  */
 export declare function describeDeliveryMount(mount: DeliveryMount): string;
-export declare function renderRoleContract(view: RoleContractView): string;
+/**
+ * Delivery key names are derived from the same descriptor the receiver
+ * validates against. Printing the whole schema JSON into the prompt made a
+ * second, drifting copy of the authority: the design puts the expected
+ * format in the tool schema description and error text, not in prose.
+ */
+export declare function describeDeliveryKeys(schema: RoleDeliverySchema): string;
+export interface RoleContractRenderOptions {
+    /** True for a followup round on the same card: stable blocks are not replayed. */
+    resume?: boolean;
+}
+export interface RoleContractRenderResult {
+    readonly text: string;
+    readonly emittedKinds: readonly LineKind[];
+    readonly droppedKinds: readonly LineKind[];
+    readonly duplicates: readonly LineKind[];
+}
+export declare function renderRoleContractDetailed(view: RoleContractView, options?: RoleContractRenderOptions): RoleContractRenderResult;
+export declare function renderRoleContract(view: RoleContractView, options?: RoleContractRenderOptions): string;

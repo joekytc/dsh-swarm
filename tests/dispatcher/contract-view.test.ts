@@ -282,7 +282,9 @@ describe('production role contract view resolver', () => {
     const rendered = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, w3, state, false);
     expect(rendered).toContain('contractVersion=v2');
     expect(rendered).toContain('accepted contract D/DT review');
-    expect(rendered).toContain('禁止 wiki_write');
+    expect(rendered).toContain('reasonCode=publication-blocked');
+    expect(rendered).toContain('### W3 publication fail-closed');
+    expect(rendered).not.toContain('kanban_block(');
   });
 
   it('rejects a history-identified W3 that has no final D parent', () => {

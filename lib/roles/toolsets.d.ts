@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import type { Role } from '../domain/types.js';
+import type { RoleContractRole } from '../domain/role-contract.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { isRoleComposed } from '../dispatcher/session-identity.js';
@@ -41,6 +42,7 @@ export declare function buildPlanWriteGuard(workspaceRoot: string): (execution: 
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
+export declare function roleDescriptorKey(role: Role): RoleContractRole | undefined;
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
  *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
@@ -48,6 +50,7 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     kanban: KanbanService;
     wiki: WikiVaultClient;
     taskId?: string;
+    chainId?: string;
     kbMode?: 'remote' | 'local';
     getPagePrefix?: () => string;
     tddBootstrap?: () => {
@@ -94,22 +97,30 @@ export declare function unregisterPrefetchChild(childId: string): void;
 /** 预取子代理身份判定：仅 origin=subagent，且命中已登记 childId 或发起会话窗口。
  *  发起会话按引用计数，窗口期覆盖 childId 尚未登记的时段。 */
 export declare function isPrefetchChild(agent: unknown): boolean;
-/** Restrict MCP discovery to caller-visible query methods and the explicit logged-in page read surface. */
+export interface PrdCollectTaskBinding {
+    sourceUrl: string;
+    taskLabel: string;
+    skills?: readonly string[];
+}
+/** Only explicitly reviewed Huashu methods can be considered; method-name prefixes grant nothing. */
 export declare function isPrdCollectMcpToolName(name: string): boolean;
-export declare function registerPrdCollectParent(sessionId: string, mcpTools?: readonly string[]): symbol;
+export declare function canRegisterPrdCollectParent(sessionId: string): boolean;
+export declare function registerPrdCollectParent(sessionId: string, mcpTools?: readonly string[], binding?: PrdCollectTaskBinding): symbol;
 export declare function unregisterPrdCollectParent(sessionId: string, token?: symbol): void;
-export declare function registerPrdCollectChild(childId: string, mcpTools?: readonly string[]): void;
+export declare function registerPrdCollectChild(childId: string, mcpTools?: readonly string[], binding?: PrdCollectTaskBinding): void;
 export declare function unregisterPrdCollectChild(childId: string): void;
 export declare function isPrdCollectChild(agent: unknown): boolean;
 /** Scope restriction runs on serial agent/created before the child's first request. */
 export declare function restrictPrdCollectTools(agent: unknown): void;
-export declare function registerPrdCollectToolScope(ctx: Context): void;
+/** Registers the task-scoped inventory and records tabs.new ownership from its normalized JSON result. */
+export declare function registerPrdCollectToolScope(ctx: Context): () => void;
 /** 在子代理 scope 层裁剪工具面。restrict 只过滤 scope 继承面（global + ancestor），
  *  子代理自有层注册的 structured_output 天然豁免。失败不影响子代理创建：
  *  先按完整可见面裁，未知名字整体抛错时退到核心四件，仍失败则保留继承面并告警。 */
 export declare function restrictPrefetchTools(agent: unknown, warn?: (message: string) => void): void;
 export declare function buildPrdCollectGuard(): (execution: {
     name?: string;
+    arguments?: unknown;
     agent?: unknown;
 }) => string | undefined;
 export declare function buildPrefetchGuard(): (execution: {

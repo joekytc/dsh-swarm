@@ -235,8 +235,13 @@ describe('PT reviewPage single source through production completion', () => {
       fixture.service.snapshotSync(),
       false,
     );
-    expect(prompt).toContain('顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage');
-    expect(prompt).toContain('- exact output schema:');
+    // V2 stays compact: the alias authority is a machine criterion owned by
+    // the descriptor schema (and the kanban_complete tool description), not
+    // prose repeated into every round of the prompt body.
+    expect(prompt).not.toContain('顶层 reviewPage 是兼容别名');
+    expect(JSON.stringify(describeRoleDelivery('pt', fixture.context).schema))
+      .toContain('顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage');
+    expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
   });
 
   it('binds the schema and prompt location set to receiver-proven facts', async () => {

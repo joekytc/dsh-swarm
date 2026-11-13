@@ -282,9 +282,14 @@ describe("PT pass advice reaches the D delivery receiver", () => {
       if (!delivery) throw new Error("missing D delivery anchor");
       await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(/advice-not-transferred/);
-      expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/blocked"))
+      // S2: missing PT advice is a re-submittable input fault, not a block.
+      expect(service.snapshotSync().events.some(event => event.taskId === d.id && event.kind === "task/blocked")).toBe(false);
+      expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/completion-rejected"))
         .toContainEqual(expect.objectContaining({
-          payload: expect.objectContaining({ reason: expect.stringMatching(/advice-not-transferred/) }),
+          payload: expect.objectContaining({
+            reason: expect.stringMatching(/advice-not-transferred/),
+            failureFact: expect.objectContaining({ disposition: "correctable", category: "correctable-input" }),
+          }),
         }));
     } finally {
       rmSync(anchorStorage, { recursive: true, force: true });
@@ -315,9 +320,14 @@ describe("PT pass advice reaches the D delivery receiver", () => {
       if (!delivery) throw new Error("missing D delivery anchor");
       await expect(service.completeTask(d.id, await dHandoff(fixture, d.id, delivery), "d", { boundTaskId: d.id }))
         .rejects.toThrow(expectedError);
-      expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/blocked"))
+      // S2: advice-format errors are re-submittable input faults, not blocks.
+      expect(service.snapshotSync().events.some(event => event.taskId === d.id && event.kind === "task/blocked")).toBe(false);
+      expect(service.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === "task/completion-rejected"))
         .toContainEqual(expect.objectContaining({
-          payload: expect.objectContaining({ reason: expect.stringMatching(expectedError) }),
+          payload: expect.objectContaining({
+            reason: expect.stringMatching(expectedError),
+            failureFact: expect.objectContaining({ disposition: "correctable", category: "correctable-input" }),
+          }),
         }));
     } finally {
       rmSync(anchorStorage, { recursive: true, force: true });

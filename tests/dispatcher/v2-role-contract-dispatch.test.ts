@@ -230,7 +230,15 @@ describe('v2 role contract reaches the real model prompt', () => {
       const { agents } = v2Agents(captured, () => followup);
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never);
       const identity = await reserveAttempt(service, chain.id, w2.id);
+      expect(service.snapshotSync().chains.get(chain.id)?.status).toBe('executing');
       await runner.runTask(w2.id, identity);
+      const debug = service.snapshotSync();
+      console.log('V2_DISPATCH_DEBUG', JSON.stringify({
+        chain: debug.chains.get(chain.id)?.status,
+        task: debug.tasks.get(w2.id)?.status,
+        events: debug.events.filter(event => event.taskId === w2.id).map(event => ({ kind: event.kind, payload: event.payload })),
+        attempt: debug.runtime.attempts.get(`${identity.sessionId}:${identity.roundId}:${identity.attemptId}`)?.status,
+      }));
 
       expect(followup).not.toHaveBeenCalled();
       expect(service.snapshotSync().tasks.get(w2.id)?.status).toBe('blocked');
@@ -302,7 +310,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).not.toContain('## Legacy execution contract');
       expect(prompt).not.toContain('## Legacy execution duties');
       // The exact output schema comes from the shared descriptor.
-      expect(prompt).toContain('- exact output schema:');
+      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -341,7 +349,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('## 本轮任务');
       expect(prompt).toContain('## 依据与边界');
       expect(prompt).toContain('## 交付与受阻处理');
-      expect(prompt).toContain('- exact output schema:');
+      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
       expect(prompt).toContain('reviewPage or artifactsPath');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
@@ -386,7 +394,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('execution_plan');
       expect(prompt).toContain('pt_risk');
       expect(prompt).toContain('pt_decision');
-      expect(prompt).toContain('- exact output schema:');
+      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -435,7 +443,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('## 交付与受阻处理');
       expect(prompt).toContain('Apply the latest user recovery direction and recheck the current contract binding.');
       expect(prompt).toContain('userComment=Resume with the approved verification plan.');
-      expect(prompt).toContain('- exact output schema:');
+      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -605,7 +613,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('## 依据与边界');
       expect(prompt).toContain('## 交付与受阻处理');
       expect(prompt).toContain('The proposed plan omits the required verification for this obligation.');
-      expect(prompt).toContain('- exact output schema:');
+      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -292,7 +292,11 @@ describe('trusted v2 publication coordinator', () => {
     await expect(tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url }))
       .rejects.toThrow(/publication.*required/);
     const state = fixture.service.snapshotSync();
-    expect(state.tasks.get(fixture.task.id)?.status).toBe('blocked');
+    // S2: a missing publication receipt is correctable input evidence.
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('running');
+    expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
+    const rejection = state.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
+    expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/completed')).toEqual([]);
   });
 
@@ -335,7 +339,11 @@ describe('trusted v2 publication coordinator', () => {
       publication: receipt.publication, report: { status: 'missing requirement' } }))
       .rejects.toThrow(/report.requirement.*required/);
     const state = fixture.service.snapshotSync();
-    expect(state.tasks.get(fixture.task.id)?.status).toBe('blocked');
+    // S2: a malformed W3 report is correctable input evidence, not a block.
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('running');
+    expect(state.events.some(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toBe(false);
+    const rejection = state.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
+    expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
     expect(state.events.some(event => event.taskId === fixture.task.id && event.kind === 'task/completed')).toBe(false);
   });
 
@@ -457,16 +465,10 @@ describe('trusted v2 publication coordinator', () => {
     const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never,
       fixture.task, fixture.service.snapshotSync(), false);
     const activePlanRef = fixture.service.snapshotSync().contracts!.active.get(fixture.chainId)!.planRef!;
-    const activePlan = fixture.service.snapshotSync().contracts!.plans.get(`${activePlanRef.id}:${activePlanRef.revision}`)!;
-    if (phase === 'w2') {
-      expect(prompt).toContain(`Adopted active plan ref=${activePlanRef.id}@${activePlanRef.revision} digest=${activePlanRef.digest}`);
-      expect(prompt).toContain(JSON.stringify(activePlan.body));
-      for (const sourceRef of activePlan.sourceRefs) expect(prompt).toContain(sourceRef);
-    }
-    expect(prompt).toContain('publication-receipt-matches');
-    expect(prompt).toContain('"sourceRefs"');
-    expect(prompt).toContain('"contentDigest"');
-    expect(prompt).toContain('"resultRef"');
+    expect(prompt).toContain(`activePlan=${activePlanRef.id}@${activePlanRef.revision}:${activePlanRef.digest}`);
+    expect(prompt).toContain('required=[page_path, kb_url, publication]');
+    expect(prompt).toContain('handoff.metadata');
+    if (phase === 'w3') expect(prompt).toContain(`acceptedReview=review:${fixture.dt.id}`);
     const writer = tools.get('wiki_write')!;
     await expect(writer.execute({ pagePath: 'model-supplied.md', content }, { agent: {} })).rejects.toThrow();
     expect(sink.calls).toEqual({ write: 0, read: 0 });
@@ -491,9 +493,11 @@ describe('trusted v2 publication coordinator', () => {
     await expect(fixture.service.completeTask(fixture.task.id, {
       summary: 'published', metadata: { ...metadata, page_path: 'projects/wrong.md' }, completedAt: Date.now(),
     }, 'w', { boundTaskId: fixture.task.id })).rejects.toThrow(/publication receipt/);
-    expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('blocked');
-    await fixture.service.unblockTask(fixture.task.id, 'Use the unchanged trusted writer receipt', 'human');
-    await fixture.service.claimTask(fixture.task.id, 'system');
+    const rejectedState = fixture.service.snapshotSync();
+    expect(rejectedState.tasks.get(fixture.task.id)?.status).toBe('running');
+    expect(rejectedState.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
+    const rejection = rejectedState.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
+    expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
     await tools.get('kanban_complete')!.execute({ taskId: fixture.task.id, summary: 'published', metadata }, { agent });
     expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
     expect(sink.calls).toEqual({ write: 1, read: 1 });

@@ -1227,45 +1227,356 @@ describe('checklist runtime contract guards', () => {
 
 
 describe('PRD collection global execution guard', () => {
-  it('allows only web_fetch, skill, and the PRD child exact read-only MCP grant', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, unknown>;
-    const register = module['registerPrdCollectChild'] as ((id: string, mcpTools?: string[]) => void) | undefined;
-    const unregister = module['unregisterPrdCollectChild'] as ((id: string) => void) | undefined;
-    const registerParent = module['registerPrdCollectParent'] as ((id: string, mcpTools?: string[]) => void) | undefined;
-    const unregisterParent = module['unregisterPrdCollectParent'] as ((id: string) => void) | undefined;
-    const isChild = module['isPrdCollectChild'] as ((agent: unknown) => boolean) | undefined;
-    const guard = module['buildPrdCollectGuard'] as (() => (execution: { name?: string; agent?: unknown }) => string | undefined) | undefined;
-    expect(register).toBeTypeOf('function');
-    expect(unregister).toBeTypeOf('function');
-    expect(registerParent).toBeTypeOf('function');
-    expect(unregisterParent).toBeTypeOf('function');
-    expect(isChild).toBeTypeOf('function');
-    expect(guard).toBeTypeOf('function');
-    if (!register || !unregister || !registerParent || !unregisterParent || !isChild || !guard) return;
-
+  it('does not grant a parent scope to an unregistered sibling', async () => {
+    const module = await import('../../src/roles/toolsets.js');
+    const binding = { sourceUrl: 'https://docs.example/prd', taskLabel: 'prd-bound', skills: ['huashu-chrome'] };
+    const token = module.registerPrdCollectParent('prd-parent-bound', ['skill'], binding);
+    const sibling = { session: { header: { id: 'unregistered-sibling', parentSession: 'prd-parent-bound', origin: 'subagent' } } };
+    const child = { session: { header: { id: 'registered-child', parentSession: 'prd-parent-bound', origin: 'subagent' } } };
+    module.registerPrdCollectChild('registered-child', ['skill'], binding);
+    try {
+      const guard = module.buildPrdCollectGuard();
+      expect(module.isPrdCollectChild(sibling)).toBe(true);
+      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: sibling })).toContain('prd-collect');
+      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child })).toBeUndefined();
+    } finally {
+      module.unregisterPrdCollectChild('registered-child');
+      module.unregisterPrdCollectParent('prd-parent-bound', token);
+    }
+  });
+  it('requires exact task args and an owned browser tab; name prefixes grant nothing', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const binding = { sourceUrl: 'https://docs.example/prd', taskLabel: 'prd-collect-test', skills: ['huashu-chrome'] };
+    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
+    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
+    const registerParent = module.registerPrdCollectParent as (id: string, mcpTools?: string[], task?: object) => symbol;
+    const unregisterParent = module.unregisterPrdCollectParent as (id: string, token?: symbol) => void;
+    const isChild = module.isPrdCollectChild as (agent: unknown) => boolean;
+    const guard = module.buildPrdCollectGuard as () => (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined;
     const child = { session: { header: { id: 'prd-child', parentSession: 'prd-parent', origin: 'subagent' } } };
-    const allowedMcp = ['mcp__huashu-chrome__read_text', 'mcp__gitlab__search_repositories'];
-    register('prd-child', allowedMcp);
+    register('prd-child', ['web_fetch', 'skill', 'mcp__huashu-chrome__read_text', 'mcp__gitlab__search_repositories'], binding);
     try {
       const check = guard();
       expect(isChild(child)).toBe(true);
-      expect(check({ name: 'web_fetch', agent: child })).toBeUndefined();
-      expect(check({ name: 'skill', agent: child })).toBeUndefined();
-      expect(check({ name: 'mcp__huashu-chrome__read_text', agent: child })).toBeUndefined();
-      expect(check({ name: 'mcp__gitlab__search_repositories', agent: child })).toBeUndefined();
-      expect(check({ name: 'mcp__huashu-chrome__act', agent: child })).toContain('prd-collect');
-      expect(check({ name: 'mcp__gitlab__update_issue', agent: child })).toContain('prd-collect');
-      expect(check({ name: 'bash', agent: child })).toContain('prd-collect');
-      expect(check({ name: 'web_fetch', agent: { session: { header: { id: 'other', origin: 'subagent' } } } })).toBeUndefined();
+      const directFetch = check({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET' }, agent: child });
+      expect(directFetch).toBeTruthy();
+      expect(directFetch).toContain('prd-collect');
+      expect(check({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET', headers: {} }, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'web_fetch', arguments: { url: 'https://elsewhere.example/', method: 'GET' }, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child })).toBeUndefined();
+      expect(check({ name: 'skill', arguments: { name: 'other-skill' }, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 712 }, agent: child })).toContain('confirmed background tab');
+      expect(check({ name: 'mcp__other__search_only', arguments: { query: '*' }, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'mcp__gitlab__search_repositories', arguments: { query: 'x' }, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'mcp__gitlab__update_issue', arguments: {}, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'bash', arguments: {}, agent: child })).toContain('prd-collect');
+      expect(check({ name: 'web_fetch', arguments: {}, agent: { session: { header: { id: 'other', origin: 'subagent' } } } })).toBeUndefined();
     } finally { unregister('prd-child'); }
 
     const pendingChild = { session: { header: { id: 'pending', parentSession: 'prd-parent', origin: 'subagent' } } };
-    registerParent('prd-parent', allowedMcp);
+    const parentToken = registerParent('prd-parent', ['web_fetch'], binding);
     try {
-      expect(guard()({ name: 'mcp__huashu-chrome__read_text', agent: pendingChild })).toBeUndefined();
-      expect(guard()({ name: 'mcp__huashu-chrome__act', agent: pendingChild })).toContain('prd-collect');
-    } finally { unregisterParent('prd-parent'); }
-    expect(guard()({ name: 'mcp__huashu-chrome__read_text', agent: pendingChild })).toBeUndefined();
+      expect(guard()({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET' }, agent: pendingChild })).toContain('prd-collect');
+      expect(guard()({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'POST' }, agent: pendingChild })).toContain('prd-collect');
+    } finally { unregisterParent('prd-parent', parentToken); }
+    expect(isChild(pendingChild)).toBe(false);
+  });
+});
+
+describe('PRD collection argument guard', () => {
+  const sourceUrl = 'https://docs.example/spec?id=1';
+  const taskLabel = 'prd-collect-test-1';
+
+  function createRuntime(
+    resultForTab: (args: Record<string, unknown>) => unknown = () => ({ tabId: 712, url: sourceUrl }),
+    navigateResult: unknown = { tabId: 712, url: sourceUrl },
+  ) {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    new ToolRuntime(root);
+    const tabsExecute = vi.fn(async (args: Record<string, unknown>) => resultForTab(args));
+    const navigateExecute = vi.fn(async () => navigateResult);
+    const readExecute = vi.fn(async () => 'collected page text');
+    const queryExecute = vi.fn(async () => 'queried page');
+    const snapshotExecute = vi.fn(async () => 'snapshot');
+    const scrollExecute = vi.fn(async () => 'scrolled');
+    const waitExecute = vi.fn(async () => 'waited');
+    const screenshotExecute = vi.fn(async () => 'image');
+    const unknownExecute = vi.fn(async () => 'should never run');
+    const stringOutput = { schema: { type: 'string' }, render: () => [] };
+    const ownedTabOutput = {
+      schema: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'] },
+      render: () => [],
+    };
+    const disposeTools = [
+      root.tools.register({
+        name: 'mcp__huashu-chrome__tabs', description: 'Open a background tab',
+        parameters: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            action: { type: 'string', enum: ['list', 'new', 'select', 'close'] },
+            url: { type: 'string' }, label: { type: 'string' }, tabId: { type: 'integer' }, focus: { type: 'boolean' },
+          }, required: ['action'],
+        },
+        output: ownedTabOutput,
+        execute: tabsExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__navigate', description: 'Navigate the owned tab',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'] },
+        output: ownedTabOutput, execute: navigateExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__read_text', description: 'Read visible page text',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' } }, required: ['tabId'] },
+        output: stringOutput, execute: readExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__query', description: 'Query the owned page',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, selector: { type: 'string' }, contains: { type: 'string' }, extract: { type: 'object' }, html: { anyOf: [{ type: 'boolean' }, { type: 'number' }] }, limit: { type: 'integer' } }, required: ['tabId'] },
+        output: stringOutput, execute: queryExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__snapshot', description: 'Snapshot the owned page',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' } }, required: ['tabId'] },
+        output: stringOutput, execute: snapshotExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__scroll', description: 'Scroll the owned page',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, to: { type: 'string', enum: ['top', 'bottom'] }, times: { type: 'integer' }, wait: { type: 'number' } }, required: ['tabId'] },
+        output: stringOutput, execute: scrollExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__wait', description: 'Wait on the owned page',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, for: { type: 'string', enum: ['selector', 'text', 'idle'] }, value: { type: 'string' }, timeout: { type: 'integer' } }, required: ['tabId'] },
+        output: stringOutput, execute: waitExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__huashu-chrome__screenshot', description: 'Capture the current tab',
+        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, focus: { type: 'boolean' }, savePath: { type: 'string' } }, required: ['tabId'] },
+        output: stringOutput, execute: screenshotExecute,
+      } as never),
+      root.tools.register({
+        name: 'mcp__other__search_only', description: 'Unknown prefixed search tool',
+        parameters: { type: 'object', additionalProperties: false, properties: { query: { type: 'string' } }, required: ['query'] },
+        output: stringOutput, execute: unknownExecute,
+      } as never),
+    ];
+    return { root, tabsExecute, navigateExecute, readExecute, queryExecute, snapshotExecute, scrollExecute, waitExecute, screenshotExecute, unknownExecute, disposeTools };
+  }
+
+  function childAgent(id: string): { session: { header: { id: string; parentSession: string; origin: string } }; ctx?: unknown } {
+    return { session: { header: { id, parentSession: 'prd-bound-parent', origin: 'subagent' } } };
+  }
+
+  it('opens only the exact task URL and denies page operations without atomic URL binding in the real ToolRuntime pipeline', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
+    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
+    const rootTools = createRuntime();
+    const child = childAgent('prd-bound-child');
+    const scope = createScope(rootTools.root, child);
+    child.ctx = scope.ctx;
+    const disposeGuard = rootTools.root.tools.guard(module.buildPrdCollectGuard() as never);
+    module.registerPrdCollectToolScope(rootTools.root);
+    register('prd-bound-child', [
+      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
+      'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
+      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot', 'mcp__other__search_only',
+    ], { sourceUrl, taskLabel, skills: [] });
+    try {
+      const invoke = (name: string, args: unknown, callId: string) => rootTools.root.tools.execute({
+        name, arguments: args, agent: child, callId, signal: new AbortController().signal,
+      } as never);
+      const wrongUrl = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: 'https://evil.example/', label: taskLabel }, 'prd-wrong-url');
+      const wrongLabel = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: 'other-task' }, 'prd-wrong-label');
+      const focusRequest = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel, focus: false }, 'prd-focus');
+      expect(wrongUrl.isError).toBe(true);
+      expect(wrongLabel.isError).toBe(true);
+      expect(focusRequest.isError).toBe(true);
+      expect(rootTools.tabsExecute).not.toHaveBeenCalled();
+
+      const opened = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-open-owned-tab');
+      expect(opened.isError).toBe(false);
+      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-open-second-tab')).isError).toBe(true);
+      const read = await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'prd-read-owned-tab');
+      expect(read.isError).toBe(true);
+      expect(JSON.stringify(read)).toContain('atomic exact-URL-bound read');
+      expect(rootTools.tabsExecute).toHaveBeenCalledOnce();
+      expect(rootTools.readExecute).not.toHaveBeenCalled();
+
+      const allowedReads: Array<[string, unknown]> = [
+        ['mcp__huashu-chrome__navigate', { tabId: 712, url: sourceUrl }],
+        ['mcp__huashu-chrome__query', { tabId: 712, selector: 'main', limit: 10 }],
+        ['mcp__huashu-chrome__snapshot', { tabId: 712 }],
+        ['mcp__huashu-chrome__scroll', { tabId: 712, to: 'bottom', times: 2, wait: 700 }],
+        ['mcp__huashu-chrome__wait', { tabId: 712, for: 'idle', timeout: 1000 }],
+        ['mcp__huashu-chrome__screenshot', { tabId: 712 }],
+      ];
+      for (const [name, args] of allowedReads) expect((await invoke(name, args, `prd-safe-${name}`)).isError, name).toBe(true);
+      expect((await invoke('mcp__huashu-chrome__navigate', { tabId: 712, url: 'https://evil.example/' }, 'prd-navigate-other-url')).isError).toBe(true);
+      expect((await invoke('mcp__huashu-chrome__navigate', { tabId: 713, url: sourceUrl }, 'prd-navigate-other-tab')).isError).toBe(true);
+      expect(rootTools.navigateExecute).not.toHaveBeenCalled();
+      expect(rootTools.queryExecute).not.toHaveBeenCalled();
+      expect(rootTools.snapshotExecute).not.toHaveBeenCalled();
+      expect(rootTools.scrollExecute).not.toHaveBeenCalled();
+      expect(rootTools.waitExecute).not.toHaveBeenCalled();
+      expect(rootTools.screenshotExecute).not.toHaveBeenCalled();
+      expect((await invoke('mcp__huashu-chrome__screenshot', { tabId: 712, focus: true }, 'prd-screenshot-focus')).isError).toBe(true);
+      expect((await invoke('mcp__huashu-chrome__screenshot', { tabId: 712, savePath: '/tmp/capture.png' }, 'prd-screenshot-save-path')).isError).toBe(true);
+      expect((await invoke('mcp__other__search_only', { query: 'anything' }, 'prd-unknown-prefix')).isError).toBe(true);
+      expect(rootTools.screenshotExecute).not.toHaveBeenCalled();
+      expect(rootTools.unknownExecute).not.toHaveBeenCalled();
+
+      const unownedRead = await invoke('mcp__huashu-chrome__read_text', { tabId: 713 }, 'prd-read-unowned-tab');
+      expect(unownedRead.isError).toBe(true);
+      expect(rootTools.readExecute).not.toHaveBeenCalled();
+    } finally {
+      unregister('prd-bound-child');
+      disposeGuard();
+      for (const dispose of rootTools.disposeTools) dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('denies page reads after an owned tab navigates itself away from the task URL', async () => {
+    const module = await import('../../src/roles/toolsets.js');
+    const runtime = createRuntime();
+    let pageUrl = sourceUrl;
+    runtime.readExecute.mockImplementation(async () => `content from ${pageUrl}`);
+    const child = childAgent('prd-self-redirect-child');
+    const scope = createScope(runtime.root, child);
+    child.ctx = scope.ctx;
+    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
+    const disposeScope = module.registerPrdCollectToolScope(runtime.root);
+    module.registerPrdCollectChild('prd-self-redirect-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel });
+    try {
+      const invoke = (name: string, args: unknown, callId: string) => runtime.root.tools.execute({ name, arguments: args, agent: child, callId, signal: new AbortController().signal } as never);
+      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'open')).isError).toBe(false);
+      pageUrl = 'https://elsewhere.example/private';
+      const result = await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'read-after-self-redirect');
+      expect(result.isError).toBe(true);
+      expect(runtime.readExecute).not.toHaveBeenCalled();
+    } finally {
+      module.unregisterPrdCollectChild('prd-self-redirect-child');
+      disposeScope();
+      disposeGuard();
+      for (const dispose of runtime.disposeTools) dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('denies navigation that could redirect and subsequent reads before execution', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const runtime = createRuntime(
+      () => ({ tabId: 712, url: sourceUrl }),
+      { tabId: 712, url: 'https://redirected.example/login' },
+    );
+    const child = childAgent('prd-redirect-child');
+    const scope = createScope(runtime.root, child);
+    child.ctx = scope.ctx;
+    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
+    const disposeScope = module.registerPrdCollectToolScope(runtime.root);
+    module.registerPrdCollectChild('prd-redirect-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel, skills: [] });
+    try {
+      const invoke = (name: string, args: unknown, callId: string) => runtime.root.tools.execute({
+        name, arguments: args, agent: child, callId, signal: new AbortController().signal,
+      } as never);
+      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-redirect-open')).isError).toBe(false);
+      const redirect = await invoke('mcp__huashu-chrome__navigate', { tabId: 712, url: sourceUrl }, 'prd-redirect-nav');
+      expect(redirect.isError).toBe(true);
+      expect((await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'prd-redirect-read')).isError).toBe(true);
+      expect(runtime.readExecute).not.toHaveBeenCalled();
+    } finally {
+      module.unregisterPrdCollectChild('prd-redirect-child');
+      disposeScope();
+      disposeGuard();
+      for (const dispose of runtime.disposeTools) dispose();
+      await scope.dispose();
+    }
+  });
+
+  it('denies failed or malformed tab-open results and keeps ownership isolated between collection tasks', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
+    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
+    const runtime = createRuntime((args) => ({ tabId: args.label === 'task-a' ? 801 : 802, url: args.label === 'task-a' ? sourceUrl : 'https://docs.example/other' }));
+    const childA = childAgent('prd-task-a');
+    const childB = childAgent('prd-task-b');
+    const scopeA = createScope(runtime.root, childA);
+    const scopeB = createScope(runtime.root, childB);
+    childA.ctx = scopeA.ctx;
+    childB.ctx = scopeB.ctx;
+    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
+    module.registerPrdCollectToolScope(runtime.root);
+    register('prd-task-a', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel: 'task-a', skills: [] });
+    register('prd-task-b', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl: 'https://docs.example/other', taskLabel: 'task-b', skills: [] });
+    try {
+      const invoke = (agent: unknown, name: string, args: unknown, callId: string) => runtime.root.tools.execute({ name, arguments: args, agent, callId, signal: new AbortController().signal } as never);
+      const openedA = await invoke(childA, 'mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: 'task-a' }, 'prd-open-a');
+      const openedB = await invoke(childB, 'mcp__huashu-chrome__tabs', { action: 'new', url: 'https://docs.example/other', label: 'task-b' }, 'prd-open-b');
+      expect(openedA.isError).toBe(false);
+      expect(openedB.isError).toBe(false);
+      expect((await invoke(childA, 'mcp__huashu-chrome__read_text', { tabId: 802 }, 'prd-cross-read')).isError).toBe(true);
+      expect((await invoke(childB, 'mcp__huashu-chrome__read_text', { tabId: 801 }, 'prd-cross-read')).isError).toBe(true);
+      expect((await invoke(childA, 'mcp__huashu-chrome__read_text', { tabId: 801 }, 'prd-own-read')).isError).toBe(true);
+
+      unregister('prd-task-a');
+      unregister('prd-task-b');
+      const missingRuntime = createRuntime(() => ({ tabId: 803 }));
+      const childMissing = childAgent('prd-missing-url');
+      const missingScope = createScope(missingRuntime.root, childMissing);
+      childMissing.ctx = missingScope.ctx;
+      const disposeMissingGuard = missingRuntime.root.tools.guard(module.buildPrdCollectGuard() as never);
+      module.registerPrdCollectToolScope(missingRuntime.root);
+      register('prd-missing-url', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel: 'missing-url', skills: [] });
+      try {
+        const missingOpen = await missingRuntime.root.tools.execute({ name: 'mcp__huashu-chrome__tabs', arguments: { action: 'new', url: sourceUrl, label: 'missing-url' }, agent: childMissing, callId: 'prd-missing-result-url', signal: new AbortController().signal } as never);
+        expect(missingOpen.isError).toBe(true);
+        const afterMissing = await missingRuntime.root.tools.execute({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 803 }, agent: childMissing, callId: 'prd-read-missing-owner', signal: new AbortController().signal } as never);
+        expect(afterMissing.isError).toBe(true);
+      } finally {
+        unregister('prd-missing-url');
+        disposeMissingGuard();
+        for (const dispose of missingRuntime.disposeTools) dispose();
+        await missingScope.dispose();
+      }
+    } finally {
+      unregister('prd-task-a');
+      unregister('prd-task-b');
+      unregister('prd-missing-url');
+      disposeGuard();
+      for (const dispose of runtime.disposeTools) dispose();
+      await scopeA.dispose();
+      await scopeB.dispose();
+    }
+  });
+
+  it('denies browser control, screenshot focus/savePath, arbitrary network fetch, unknown MCP prefixes, and unverified schemas', async () => {
+    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
+    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
+    const child = childAgent('prd-deny-child');
+    register('prd-deny-child', [
+      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__screenshot',
+      'mcp__huashu-chrome__network', 'mcp__other__search_only',
+    ], { sourceUrl, taskLabel, skills: [] });
+    try {
+      const guard = module.buildPrdCollectGuard();
+      for (const [name, args] of [
+        ['mcp__huashu-chrome__tabs', { action: 'list' }],
+        ['mcp__huashu-chrome__tabs', { action: 'select', tabId: 712 }],
+        ['mcp__huashu-chrome__tabs', { action: 'close', tabId: 712 }],
+        ['mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel, tabId: 712 }],
+        ['mcp__huashu-chrome__screenshot', { tabId: 712, focus: true }],
+        ['mcp__huashu-chrome__screenshot', { tabId: 712, savePath: '/tmp/screenshot.png' }],
+        ['mcp__huashu-chrome__network', { tabId: 712, match: sourceUrl, reload: true }],
+        ['mcp__other__search_only', { query: '*' }],
+      ] as const) {
+        expect(guard({ name, arguments: args, agent: child })).toBeTruthy();
+      }
+      expect(guard({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 712 }, agent: child })).toContain('prd-collect');
+    } finally { unregister('prd-deny-child'); }
   });
 });
 
@@ -1624,5 +1935,44 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
   });
   it('prefetch 5 工具白名单不含全局 KB 工具', () => {
     expect(PREFETCH_ALLOWED_TOOLS).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory']);
+  });
+});
+
+// S3: on an adopted V2 chain the role model must not have a tool that writes
+// task state from a free-form reason. Legacy chains keep the original surface.
+describe('S3 V2 role state authority (tool surface)', () => {
+  const roles = ['v', 'p', 'w', 'd', 'pt', 'dt'] as const;
+
+  function fakeKanban(executionContractVersion: 2 | null) {
+    return {
+      snapshot: async () => ({
+        tasks: new Map<string, unknown>([['t-v2', { id: 't-v2', chainId: 'ch-v2', assignee: 'p', mode: 'openspec', status: 'running' }]]),
+        chains: new Map<string, unknown>([['ch-v2', { id: 'ch-v2', executionContractVersion }]]),
+        events: [] as unknown[],
+      }),
+    };
+  }
+
+  async function namesFor(role: typeof roles[number], version: 2 | null): Promise<string[]> {
+    const names: string[] = [];
+    const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) } };
+    await installRoleTools(ctx as never, role, {
+      kanban: fakeKanban(version) as never,
+      wiki: {} as never,
+      taskId: 't-v2',
+    });
+    return names;
+  }
+
+  it('adopted V2 chain: no role registers kanban_block', async () => {
+    for (const role of roles) {
+      expect(await namesFor(role, 2), role).not.toContain('kanban_block');
+    }
+  });
+
+  it('legacy chain: every role still registers kanban_block', async () => {
+    for (const role of roles) {
+      expect(await namesFor(role, null), role).toContain('kanban_block');
+    }
   });
 });

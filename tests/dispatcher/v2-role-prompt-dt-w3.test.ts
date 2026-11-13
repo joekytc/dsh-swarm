@@ -949,7 +949,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain("declared package count=unknown");
     expect(prompt).toContain("verify package count from the current plan and implementation evidence");
     expect(prompt).not.toMatch(/declared package count=\d+; basis=unknown/);
-    expect(prompt).toContain("- exact output schema:");
+    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
     expect(prompt).toContain("review_evidence");
     expect(prompt).toContain("reviewMode");
     expect(prompt).toContain(d.id);
@@ -1063,7 +1063,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain(repo);
       expect(prompt).toContain("feature/contracts");
       expect(prompt).toContain(policyRef.digest);
-      expect(prompt).toContain("- exact output schema:");
+      expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
       expect(prompt).toContain("changed_files");
       expect(prompt).toContain("commit_hash");
       expect(prompt).toContain("worktree_dir");
@@ -1274,7 +1274,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain("publicationCheckpoint=missing");
     expect(prompt).toContain("publication-blocked");
     expect(prompt).toContain(`acceptedReview=review:${dt.id}`);
-    expect(prompt).toContain("- exact output schema:");
+    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
     expect(prompt).not.toContain("## Legacy execution contract");
   });
 
@@ -1640,7 +1640,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toMatch(/activePlan=plan-[^@]+@1:[0-9a-f]{64}/);
     expect(prompt).toContain("repoDir=");
     expect(prompt).toContain("targetBranch=feature/contracts");
-    expect(prompt).toContain("- exact output schema:");
+    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
     expect(prompt).not.toContain("## Legacy execution contract");
     rmSync(dir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
@@ -1700,7 +1700,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain("- 阻塞原因=execution interrupted: the worktree was moved");
       expect(prompt).toContain("- 解阻记录=Human approved resuming from the saved D phase.");
       expect(prompt).toContain("nextAction=");
-      expect(prompt).toContain("- exact output schema:");
+      expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
       expect(prompt).not.toContain("## Legacy execution contract");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1738,7 +1738,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain("- 阻塞原因=review-tool-unavailable: ocr was not installed");
       expect(prompt).toContain("- 解阻记录=Human approved resuming the DT review.");
     expect(prompt).toContain("nextAction=");
-    expect(prompt).toContain("- exact output schema:");
+    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
     expect(prompt).not.toContain("## Legacy execution contract");
   });
 });

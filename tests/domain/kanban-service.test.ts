@@ -331,8 +331,9 @@ describe('KanbanService', () => {
         .rejects.toThrow(/checklist contract invalid/);
       const after = await svc.snapshot();
       const appended = after.events.slice(before.events.length);
-      expect(after.tasks.get(review.id)?.status).toBe('blocked');
-      expect(appended.map((event) => event.kind)).toEqual(['task/blocked']);
+      // S2: an invalid checklist contract is a correctable input, not a block.
+      expect(after.tasks.get(review.id)?.status).toBe('running');
+      expect(appended.map((event) => event.kind)).toEqual(['task/completion-rejected']);
       expect(appended.some((event) => event.kind === 'task/completed' || event.kind === 'review/failed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

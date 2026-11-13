@@ -131,7 +131,7 @@ describe('/openspec requirement confirmation conflict gate', () => {
         const { registry } = mainCtx(service, new Map([[ref, checklist]]), [ref]);
         result = await registry.find(item => item.name === 'kanban_route')!.execute(
           { message: '/openspec: 优化登录 确认' },
-          { agent: { session: { header: { agentPreset: 'swarm', cwd: workspace } } } },
+          { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
         ) as { approved?: boolean; reason?: string; specCardId?: string };
       }
 

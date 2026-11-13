@@ -488,13 +488,6 @@ export type ContractEvent = {
     approvalRef: string;
     deltaDigest: string;
 } | {
-    type: 'contract/policy-delta-approved';
-    chainId: string;
-    policy: Versioned<PolicyBody>;
-    approval: PlanningPolicyReceipt;
-    approvalRef: string;
-    deltaDigest: string;
-} | {
     type: 'contract/plan-proposed';
     chainId: string;
     plan: Versioned<PlanBody>;

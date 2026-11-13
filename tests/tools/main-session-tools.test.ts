@@ -99,8 +99,9 @@ describe('buildSpawnPrefetch (public consumer seam)', () => {
     expect(spec.request.agentPreset).toBe('standard');
   });
 
-  it('persona 只约束目标与产出，不因 guard 拒绝就收工（拒绝=换路，不是终点）', () => {
-    expect(PREFETCH_PERSONA).toContain('not a dead end');
+  it('persona permits one evidenced correction without retrying provider or permission failures', () => {
+    expect(PREFETCH_PERSONA).toContain('A tool rejection is not evidence');
+    expect(PREFETCH_PERSONA).toContain('make at most one correction attempt');
     expect(PREFETCH_PERSONA).toContain('keep');
     expect(PREFETCH_PERSONA).not.toMatch(/do not retry/i);
     expect(PREFETCH_PERSONA).not.toMatch(/stop .*denied/i);
@@ -1432,103 +1433,222 @@ describe('sms_send 工具', () => {
 });
 
 describe('buildSpawnPrdCollect (采集子代理缝)', () => {
-  it('uses a late activation-only subagents runtime and preserves the PRD tool allowlist', async () => {
-    const services: Record<string, unknown> = {};
-    const handlers = new Map<string, (event: { agent: unknown }) => unknown>();
-    const visibleTools = [
-      'web_fetch', 'skill',
-      'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__navigate',
-      'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query',
-      'mcp__huashu-chrome__network', 'mcp__huashu-chrome__scroll',
-      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
-      'mcp__huashu-chrome__act', 'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch',
-      'mcp__gitlab__search_repositories', 'mcp__gitlab__get_merge_request', 'mcp__gitlab__get_commit',
-      'mcp__yapi-auto-mcp__yapi_global_search_apis', 'mcp__yapi-auto-mcp__yapi_save_api',
-      'mcp__gitlab__update_issue', 'mcp__other__get_or_delete_data', 'mcp__other__searchAndDelete',
-      'mcp__local__search_only', 'mcp_connector_policy',
-    ];
-    const schemas = vi.fn((scope?: object) => {
-      if (scope !== undefined) expect(scope).toBe(PARENT);
-      const names = scope ? visibleTools : visibleTools.filter((name) => name !== 'mcp__local__search_only');
-      return names.map((name) => ({ name, description: name, parameters: {} }));
-    });
-    services.tools = { schemas };
-    const ctx = {
+  const sourceUrl = 'https://docs.example/prd?id=7';
+
+  function definition(name: string, parameters: Record<string, unknown>, schema: Record<string, unknown>) {
+    return { name, description: name, parameters, output: { schema, render: () => [] }, execute: vi.fn(async () => 'ok') };
+  }
+
+  function toolFixtures(options: { tabsOutput?: Record<string, unknown>; navigateOutput?: Record<string, unknown> } = {}) {
+    const objectParams = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', additionalProperties: false, properties, required });
+    const ownedTabOutput = {
+      type: 'object', additionalProperties: false,
+      properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'],
+    };
+    const tabs = definition('mcp__huashu-chrome__tabs', objectParams({
+      action: { type: 'string', enum: ['list', 'new', 'select', 'close'] }, url: { type: 'string' }, label: { type: 'string' },
+      tabId: { type: 'integer' }, focus: { type: 'boolean' },
+    }, ['action']), options.tabsOutput ?? ownedTabOutput);
+    const navigate = definition('mcp__huashu-chrome__navigate', objectParams({ tabId: { type: 'integer' }, url: { type: 'string' } }, ['tabId', 'url']), options.navigateOutput ?? ownedTabOutput);
+    const read = definition('mcp__huashu-chrome__read_text', objectParams({ tabId: { type: 'integer' } }, ['tabId']), { type: 'string' });
+    const skill = definition('skill', objectParams({ name: { type: 'string' } }, ['name']), { type: 'string' });
+    const other = definition('mcp__other__search_only', objectParams({ query: { type: 'string' } }, ['query']), { type: 'string' });
+    const all = [tabs, navigate, read, skill, other];
+    const schemas = vi.fn(() => all.map(({ name, description, parameters }) => ({ name, description, parameters })));
+    const get = vi.fn((name: string) => all.find((entry) => entry.name === name));
+    return { schemas, get, all };
+  }
+
+  function context(services: Record<string, unknown>, handlers = new Map<string, (event: any) => unknown>()) {
+    return {
       get: (name: string) => services[name],
-      on: (event: string, listener: (event: { agent: unknown }) => unknown) => { handlers.set(event, listener); return () => {}; },
+      on: (event: string, listener: (event: any) => unknown) => { handlers.set(event, listener); return () => handlers.delete(event); },
     } as unknown as Context;
-    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, unknown>;
-    const registerScope = toolsets['registerPrdCollectToolScope'] as ((context: Context) => void) | undefined;
-    expect(registerScope).toBeTypeOf('function');
-    if (!registerScope) return;
-    registerScope(ctx);
+  }
 
+  it('verifies Host ToolDefinitions, reserves childId before activation, and passes exact task URL/label scope', async () => {
+    const handlers = new Map<string, (event: any) => unknown>();
+    const services: Record<string, unknown> = {};
+    const fixtures = toolFixtures();
+    services.tools = fixtures;
+    const ctx = context(services, handlers);
+    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
     const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    expect(spawn).toBeTypeOf('function');
-
     const restrict = vi.fn();
-    const child = { session: { header: { id: 'prd-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas } } };
-    const activation = vi.fn(async (_spec: Record<string, unknown>) => {
-      handlers.get('agent/created')?.({ agent: child });
+    let createdChild: unknown;
+    const activation = vi.fn(async (spec: Record<string, any>) => {
+      expect(spec.childId).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
+      expect(toolsets.isPrdCollectChild({ session: { header: { id: spec.childId, origin: 'subagent' } } })).toBe(true);
+      createdChild = { session: { header: { id: spec.childId, parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
+      handlers.get('agent/created')?.({ agent: createdChild });
       return {
-        childId: 'prd-child',
+        childId: spec.childId,
         result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'collected' }] }),
         dispose: vi.fn(async () => undefined),
       };
     });
-    services.subagents = {
-      startActivation: activation,
-      getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }),
-    };
+    services.subagents = { startActivation: activation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) };
 
-    await expect(spawn!('collect', '/ws/repo', PARENT)).resolves.toBe('collected');
-    expect(activation).toHaveBeenCalledOnce();
-    expect(schemas).toHaveBeenCalledWith(PARENT);
-    const spec = activation.mock.calls[0]![0] as { provider: string; label: string; request: Record<string, unknown> };
-    expect(spec.provider).toBe('spawn');
-    expect(spec.label).toBe('prd-collect');
-    expect(spec.request.maxDepth).toBe(1);
-    expect((spec.request.prompt as Array<{ text: string }>)[0]!.text).toContain('huashu-chrome');
-    expect((spec.request.prompt as Array<{ text: string }>)[0]!.text).toContain('MCP 采集兜底');
-    expect(restrict).toHaveBeenCalledWith({ allow: [
-      'web_fetch', 'skill',
-      'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__navigate',
-      'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query',
-      'mcp__huashu-chrome__network', 'mcp__huashu-chrome__scroll',
-      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
-      'mcp__gitlab__search_repositories', 'mcp__gitlab__get_merge_request', 'mcp__gitlab__get_commit',
-      'mcp__yapi-auto-mcp__yapi_global_search_apis',
-    ] });
+    try {
+      await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).resolves.toBe('collected');
+      expect(fixtures.schemas).toHaveBeenCalledWith(PARENT);
+      expect(fixtures.get).toHaveBeenCalledWith('mcp__huashu-chrome__tabs', PARENT);
+      expect(activation).toHaveBeenCalledOnce();
+      const spec = activation.mock.calls[0]![0] as { childId: string; provider: string; label: string; request: Record<string, any> };
+      expect(spec.provider).toBe('spawn');
+      expect(spec.label).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
+      expect(spec.request.maxDepth).toBe(1);
+      const prompt = spec.request.prompt[0].text as string;
+      expect(prompt).toContain(`Task source URL: ${sourceUrl}`);
+      expect(prompt).toContain(`Generated browser tab label: ${spec.label}`);
+      expect(prompt).toContain('Host ToolDefinitions');
+      expect(restrict).toHaveBeenCalledWith({ allow: [
+        'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'skill',
+      ] });
+      expect(toolsets.isPrdCollectChild(createdChild)).toBe(false);
+    } finally { disposeScope(); }
   });
 
-  it('buildSpawnPrdCollect: 白名单缝启动 + 技能目录枚举进 prompt', async () => {
-    const start = vi.fn(async (_name: string, _request: Record<string, unknown>) => ({
-      id: 'sub-1',
-      result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: '{"status":"blocked","blockedReason":"404","summary":"x"}' }], structured: undefined }),
-      dispose: vi.fn(async () => undefined),
-    }));
-    const ctx = { get: (k: string) => (k === 'subagents' ? { start } : undefined) } as unknown as Context;
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome', 'web-access'])!;
-    const out = await spawn('prompt-body', '/ws/repo', PARENT, new AbortController().signal);
-    expect(out).toContain('blocked');
-    const req = start.mock.calls[0]![1] as { label: string; prompt: Array<{ text: string }>; toolFilter: { allow: string[] } };
-    expect(req.label).toBe('prd-collect');
-    expect(req.prompt[0].text).toContain('huashu-chrome'); // 技能清单注入
-    // 白名单契约：toolFilter.allow 钉死采集面（缺省/清空会静默放开全工具面，必须逐项断言）；
-    // skill 必须在列——枚举进 prompt 的采集技能（如 huashu-chrome）需经 skill 工具加载正文才可用
-    expect(req.toolFilter).toEqual({ allow: ['web_fetch', 'skill'] });
+  it('rejects an unexpected child id and guards its creation through the unique parent binding', async () => {
+    const handlers = new Map<string, (event: any) => unknown>();
+    const fixtures = toolFixtures();
+    const restrict = vi.fn();
+    const disposeRun = vi.fn(async () => undefined);
+    const createdChild = { session: { header: { id: 'unexpected-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
+    const startActivation = vi.fn(async () => {
+      handlers.get('agent/created')?.({ agent: createdChild });
+      return { childId: 'unexpected-child', result: Promise.resolve({ stopReason: 'completed' }), dispose: disposeRun };
+    });
+    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
+    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+
+    try {
+      await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/reserved childId mismatch/);
+      expect(restrict).toHaveBeenCalledWith({ allow: [] });
+      expect(disposeRun).toHaveBeenCalledOnce();
+      expect(toolsets.isPrdCollectChild(createdChild)).toBe(false);
+    } finally { disposeScope(); }
   });
-  it('buildSpawnPrdCollect: 无 parent → fail-fast', async () => {
-    const start = vi.fn();
-    const ctx = { get: (k: string) => (k === 'subagents' ? { start } : undefined) } as unknown as Context;
-    const spawn = buildSpawnPrdCollect(ctx)!;
-    await expect(spawn('p', '/ws', undefined)).rejects.toThrow(/missing parent agent/);
+
+  it.each(['matching', 'unexpected'] as const)('keeps the live %s child guarded when disposal fails', async (kind) => {
+    const fixtures = toolFixtures();
+    const toolsets = await import('../../src/roles/toolsets.js');
+    const guard = toolsets.buildPrdCollectGuard();
+    let reservedId = '';
+    let actualId = '';
+    const startActivation = vi.fn(async (spec: Record<string, any>) => {
+      reservedId = spec.childId;
+      actualId = kind === 'matching' ? reservedId : 'unexpected-live-child';
+      return { childId: actualId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => { throw new Error('dispose failed'); } };
+    });
+    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } });
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+    const child = () => ({ session: { header: { id: actualId, parentSession: 'session_main', origin: 'subagent' } } });
+    try {
+      if (kind === 'matching') await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/dispose failed/);
+      else await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/reserved childId mismatch/);
+      expect(guard({ name: 'write', arguments: {}, agent: child() })).toContain('prd-collect-tool-denied');
+      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child() })).toContain('prd-collect-tool-denied');
+    } finally {
+      toolsets.unregisterPrdCollectChild(reservedId);
+      toolsets.unregisterPrdCollectChild(actualId);
+      toolsets.unregisterPrdCollectParent('session_main');
+    }
   });
-  it('buildSpawnPrdCollect: 无 workspaceDir → fail-fast（不回退 process.cwd()）', async () => {
+
+  it('fails before activation when runtime contracts or tab ownership output are unavailable', async () => {
+    const handlers = new Map<string, (event: any) => unknown>();
+    const fixtures = toolFixtures({ tabsOutput: { type: 'object', properties: { tabId: { type: 'integer' } }, required: ['tabId'] } });
+    const startActivation = vi.fn();
+    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+    await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/no verified background-browser read capability.*tabs\.new\/navigation output must be exactly a structured \{tabId, url\}/);
+    expect(startActivation).not.toHaveBeenCalled();
+  });
+
+  it('aborts activation promptly and cleans its scope even if the child result ignores cancellation', async () => {
+    const handlers = new Map<string, (event: any) => unknown>();
+    const fixtures = toolFixtures();
+    const restrict = vi.fn();
+    let resolveResult: ((value: { stopReason: string }) => void) | undefined;
+    let resolveDisposed: () => void = () => {};
+    const disposed = new Promise<void>((resolve) => { resolveDisposed = resolve; });
+    const disposeRun = vi.fn(async () => resolveDisposed());
+    const child = { session: { header: { id: 'activation-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
+    const startActivation = vi.fn(async (spec: Record<string, any>) => {
+      child.session.header.id = spec.childId;
+      handlers.get('agent/created')?.({ agent: child });
+      return { childId: spec.childId, result: new Promise<{ stopReason: string }>((resolve) => { resolveResult = resolve; }), dispose: disposeRun };
+    });
+    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
+    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+    const controller = new AbortController();
+    let settled = false;
+    const outcome = spawn('collect', '/ws/repo', sourceUrl, PARENT, controller.signal).then(
+      () => { settled = true; return { state: 'resolved' as const }; },
+      (error: unknown) => { settled = true; return { state: 'rejected' as const, error }; },
+    );
+
+    try {
+      expect(startActivation).toHaveBeenCalledOnce();
+      controller.abort(new Error('caller cancelled'));
+      await disposed;
+      await vi.waitFor(() => expect(settled).toBe(true));
+      const result = await outcome;
+      expect(result.state).toBe('rejected');
+      if (result.state !== 'rejected') throw new Error('expected cancellation to reject activation');
+      expect(String(result.error)).toContain('caller cancelled');
+      expect(disposeRun).toHaveBeenCalledOnce();
+      expect(toolsets.isPrdCollectChild(child)).toBe(false);
+    } finally {
+      resolveResult?.({ stopReason: 'cancelled' });
+      await outcome;
+      disposeScope();
+    }
+  });
+
+  it('uses legacy start only with one unambiguous parent scope and cleans registration after cancellation', async () => {
+    const handlers = new Map<string, (event: any) => unknown>();
+    const fixtures = toolFixtures();
+    let rejectResult: ((error: Error) => void) | undefined;
+    const disposeRun = vi.fn(async () => { rejectResult?.(new Error('caller cancelled')); });
+    const start = vi.fn(async (_name: string, request: Record<string, any>) => {
+      const child = { session: { header: { id: 'legacy-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict: vi.fn(), schemas: fixtures.schemas } } };
+      handlers.get('agent/created')?.({ agent: child });
+      return { id: 'legacy-child', result: new Promise((_, reject) => { rejectResult = reject; }), dispose: disposeRun, request };
+    });
+    const ctx = context({ tools: fixtures, subagents: { start } }, handlers);
+    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
+    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
+    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
+    const controller = new AbortController();
+    const first = spawn('prompt', '/ws/repo', sourceUrl, PARENT, controller.signal);
+    await Promise.resolve();
+    try {
+      await expect(spawn('parallel', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/cannot map concurrent collection scopes/);
+      expect(start).toHaveBeenCalledOnce();
+      const firstRequest = start.mock.calls[0]![1] as { label: string; toolFilter: { allow: string[] } };
+      expect(firstRequest.label).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
+      expect(firstRequest.toolFilter.allow).toEqual(['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'skill']);
+      controller.abort();
+      await expect(first).rejects.toThrow(/caller cancelled/);
+      expect(disposeRun).toHaveBeenCalledOnce();
+      expect(toolsets.isPrdCollectChild({ session: { header: { id: 'legacy-child', parentSession: 'session_main', origin: 'subagent' } } })).toBe(false);
+    } finally { disposeScope(); }
+  });
+
+  it('buildSpawnPrdCollect: missing parent/workspace/source URL fail before subagent start', async () => {
     const start = vi.fn();
-    const ctx = { get: (k: string) => (k === 'subagents' ? { start } : undefined) } as unknown as Context;
+    const ctx = context({ subagents: { start } });
     const spawn = buildSpawnPrdCollect(ctx)!;
-    await expect(spawn('p', '', PARENT)).rejects.toThrow(/missing workspace/);
+    await expect(spawn('p', '/ws', sourceUrl, undefined)).rejects.toThrow(/missing parent agent/);
+    await expect(spawn('p', '', sourceUrl, PARENT)).rejects.toThrow(/missing workspace/);
+    await expect(spawn('p', '/ws', 'https://docs.example/../', PARENT)).rejects.toThrow(/canonical HTTP\(S\)/);
     expect(start).not.toHaveBeenCalled();
   });
 });

@@ -573,15 +573,25 @@ export function buildSpawnPrdCollect(
       const childId = `prd-collect-${randomUUID()}`;
       parentScopeToken = registerPrdCollectParent(parentSessionId, mcpTools, binding);
       registerPrdCollectChild(childId, mcpTools, binding);
+      let retainScope = false;
       try {
         run = await subagents.startActivation!({ childId, provider: 'spawn', label: taskLabel, request, signal: callerSignal, delivery: 'caller' });
         if (run.childId !== childId) {
-          try { await run.dispose(); } catch { /* scope is still removed below */ }
+          registerPrdCollectChild(run.childId);
+          try { await run.dispose(); }
+          catch (error) {
+            retainScope = true;
+            registerPrdCollectChild(childId);
+            throw new Error(`reserved childId mismatch: expected ${childId}, received ${run.childId}; disposal failed: ${String(error)}`, { cause: error });
+          }
+          unregisterPrdCollectChild(run.childId);
           throw new Error(`reserved childId mismatch: expected ${childId}, received ${run.childId}`);
         }
       } catch (err) {
-        unregisterPrdCollectChild(childId);
-        unregisterPrdCollectParent(parentSessionId, parentScopeToken);
+        if (!retainScope) {
+          unregisterPrdCollectChild(childId);
+          unregisterPrdCollectParent(parentSessionId, parentScopeToken);
+        }
         parentScopeToken = undefined;
         throw new Error('planning_prd_collect: subagent start failed: ' + String(err));
       }
@@ -609,6 +619,8 @@ export function buildSpawnPrdCollect(
     const cancel = () => { void dispose().catch(() => undefined); };
     callerSignal.addEventListener('abort', cancel, { once: true });
     if (callerSignal.aborted) cancel();
+    let operationFailed = false;
+    let operationError: unknown;
     try {
       await awaitWithAbort(attachSessionToWorkspace(ctx, run.childId, cwd, 'prd-collect'), callerSignal);
       const result = await awaitWithAbort(run.result, callerSignal);
@@ -617,10 +629,21 @@ export function buildSpawnPrdCollect(
       }
       if (result.structured !== undefined) return JSON.stringify(result.structured);
       return (result.output ?? []).map((b) => b.text ?? '').join('');
+    } catch (error) {
+      operationFailed = true;
+      operationError = error;
+      throw error;
     } finally {
       callerSignal.removeEventListener('abort', cancel);
       try { await dispose(); }
-      catch { /* The parent surfaces the run result; disposal is best-effort here. */ }
+      catch (cleanupError) {
+        // Keep the child identifiable but revoke all collection capabilities.
+        registerPrdCollectChild(run.childId);
+        if (operationFailed) {
+          throw new AggregateError([operationError, cleanupError], `planning_prd_collect: operation failed (${String(operationError)}); disposal failed (${String(cleanupError)})`);
+        }
+        throw new Error('planning_prd_collect: disposal failed: ' + String(cleanupError), { cause: cleanupError });
+      }
       unregisterPrdCollectChild(run.childId);
       if (parentScopeToken) unregisterPrdCollectParent(parentSessionId, parentScopeToken);
     }

@@ -5,6 +5,21 @@ export declare function buildChecklistSlug(name: string): string;
 export declare function isAllowedWikiPagePath(pagePath: string, pagePrefix?: string): boolean;
 /** Remote evidence paths must use an allowed namespace under the captured repository. */
 export declare function isAllowedRepoEvidencePagePath(pagePath: string, repoSlug: string, pagePrefix?: string): boolean;
+export interface TrustedPlanningKbPageUrl {
+    canonicalUrl: string;
+    pagePath: string;
+}
+/**
+ * Resolve only the exact KB page route on the configured origin and within
+ * planning_memory_recall's current-repository checklist/source-docs scope.
+ * A different origin is an ordinary external URL; a same-origin malformed or
+ * out-of-scope route is rejected so it cannot fall through to browser access.
+ */
+export declare function parseTrustedPlanningKbPageUrl(rawUrl: string, config: {
+    baseUrl: string;
+    repoSlug: string;
+    pagePrefix?: string;
+}): TrustedPlanningKbPageUrl | null;
 /** learnings 路径谓词：项目级 / 需求级（均在 repoSlug 下）。 */
 export declare function isLearningsPath(pagePath: string): boolean;
 /** 工具边界硬校验：不符白名单直接抛 kb-rejected（wiki_write 用）。 */

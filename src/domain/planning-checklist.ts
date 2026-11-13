@@ -304,7 +304,7 @@ export function validatePolicyCandidateForChecklist(
 ): string[] {
   const errors: string[] = [];
   const checked = validatePolicy(raw);
-  if (!checked.ok) return [`policyCandidate ${checked.code}: ${checked.paths.join(', ')}`];
+  if (!checked.ok) return [`policyCandidate ${checked.code} at ${checked.paths.join(', ') || '$'}: ${checked.nextAction}`];
   const policy = checked.value;
   if (policy.repo.repoDir !== repoDir) errors.push('policyCandidate.repo.repoDir must match the captured planning repository');
   if (policy.repo.commonGitDir !== null) errors.push('policyCandidate.repo.commonGitDir must remain null until a source-backed Git common directory is available');
