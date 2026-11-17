@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { load } from 'js-yaml';
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
-import { installRoleTools, buildPrefetchGuard, isPrefetchChild, restrictPrefetchTools, registerPrefetchChild, registerPrefetchParent, unregisterPrefetchChild, unregisterPrefetchParent, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard, applyRoleToolRestriction, PREFETCH_ALLOWED_TOOLS } from '../../src/roles/toolsets.js';
+import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard, applyRoleToolRestriction } from '../../src/roles/toolsets.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE } from '../../src/domain/write-markers.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -898,7 +898,7 @@ describe('installRoleTools registry 解析防御（直取 .tools / ctx.get 回�
 });
 
 // ── 蜂群模式（swarm-mode-design §7）：buildSwarmSessionGuard 硬闸 ──
-import { buildSwarmSessionGuard } from '../../src/roles/toolsets.js';
+import { buildSwarmSessionGuard, buildPlanningChildGuard, isPlanningResearchChild } from '../../src/roles/toolsets.js';
 
 describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
   const swarm = (name: string, args: Record<string, unknown>) => ({ name, arguments: args, agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } });
@@ -957,6 +957,79 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
     // 读面答非 swarm（同一 header）→ 放行，证明判定确实来自注入的读面而非 header
     const open = buildSwarmSessionGuard({ readPreset: () => 'ptc' });
     expect(open(headerPtc('write', { file_path: '/ws/repo/a.ts', content: 'x' }))).toBeUndefined();
+  });
+});
+
+// ── 需求调查 planning child：统一身份判定 + 只读硬闸（B3/B4）──
+describe('buildPlanningChildGuard (需求调查子代理)', () => {
+  it('fences only standard children whose live parent is the swarm parent', () => {
+    let childPreset = 'standard';
+    let parentPreset = 'swarm';
+    let parent: unknown = { id: 'parent-session' };
+    const deps = {
+      readPreset: () => childPreset,
+      readParentPreset: () => parentPreset,
+      resolveParentAgent: () => parent,
+    };
+    const guard = buildPlanningChildGuard(deps);
+    const call = (name: string, args: Record<string, unknown> = {}) => ({
+      name, arguments: args,
+      agent: { session: { header: { origin: 'subagent', agentPreset: 'stale', parentSession: 'parent-session', cwd: '/ws/repo' } } },
+    });
+    expect(isPlanningResearchChild(call('write').agent, deps)).toBe(true);
+    expect(guard(call('write', { file_path: '/ws/repo/x.ts', content: 'x' }))).toContain('write-to-repo-source-denied');
+    expect(guard(call('bash', { command: 'git commit -m x' }))).toContain('swarm-guard');
+    expect(guard(call('bash', { command: 'git status' }))).toBeUndefined();
+    expect(guard(call('read', { file_path: '/ws/repo/x.ts' }))).toBeUndefined();
+
+    parentPreset = 'kanban-d';
+    expect(guard(call('write', { file_path: '/ws/repo/x.ts', content: 'x' }))).toBeUndefined();
+    parentPreset = 'swarm';
+    parent = undefined;
+    expect(guard(call('write', { file_path: '/ws/repo/x.ts', content: 'x' }))).toBeUndefined();
+    parent = { id: 'parent-session' };
+    childPreset = 'kanban-d';
+    expect(guard(call('write', { file_path: '/ws/repo/x.ts', content: 'x' }))).toBeUndefined();
+  });
+
+  it('allows only read-only Huashu page methods for planning children', () => {
+    const deps = {
+      readPreset: () => 'standard',
+      readParentPreset: () => 'swarm',
+      resolveParentAgent: () => ({ id: 'p' }),
+    };
+    const guard = buildPlanningChildGuard(deps);
+    const call = (name: string, args: Record<string, unknown> = {}) => ({
+      name, arguments: args,
+      agent: { session: { header: { origin: 'subagent', parentSession: 'p', cwd: '/ws/repo' } } },
+    });
+    for (const name of [
+      'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__navigate',
+      'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot',
+      'mcp__huashu-chrome__scroll', 'mcp__huashu-chrome__wait',
+      'mcp__huashu-chrome__screenshot',
+    ]) expect(guard(call(name)), name).toBeUndefined();
+    for (const action of ['new', 'select', 'list']) {
+      expect(guard(call('mcp__huashu-chrome__tabs', { action })), action).toBeUndefined();
+    }
+    for (const name of [
+      'mcp__huashu-chrome__click', 'mcp__huashu-chrome__fill', 'mcp__huashu-chrome__type',
+      'mcp__huashu-chrome__key', 'mcp__huashu-chrome__download', 'mcp__huashu-chrome__upload',
+      'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch',
+    ]) expect(guard(call(name)) ?? '', name).toContain('planning-child-tool-denied');
+    for (const args of [{ action: 'close', tabId: 1 }, { action: 'click' }, {}]) {
+      expect(guard(call('mcp__huashu-chrome__tabs', args)) ?? '', JSON.stringify(args)).toContain('planning-child-tool-denied');
+    }
+  });
+
+  it('requires subagent origin and an injected parent resolver', () => {
+    const deps = { readPreset: () => 'standard', readParentPreset: () => 'swarm' };
+    const child = { session: { header: { origin: 'subagent', parentSession: 'parent-session' } } };
+    expect(isPlanningResearchChild(child, deps)).toBe(false);
+    const withResolver = { ...deps, resolveParentAgent: () => ({ id: 'parent-session' }) };
+    expect(isPlanningResearchChild(child, withResolver)).toBe(true);
+    expect(isPlanningResearchChild({ session: { header: { origin: 'main', parentSession: 'parent-session' } } }, withResolver)).toBe(false);
+    expect(isPlanningResearchChild({ session: { header: { origin: 'subagent' } } }, withResolver)).toBe(false);
   });
 });
 
@@ -1226,620 +1299,6 @@ describe('checklist runtime contract guards', () => {
 });
 
 
-describe('PRD collection global execution guard', () => {
-  it('does not grant a parent scope to an unregistered sibling', async () => {
-    const module = await import('../../src/roles/toolsets.js');
-    const binding = { sourceUrl: 'https://docs.example/prd', taskLabel: 'prd-bound', skills: ['huashu-chrome'] };
-    const token = module.registerPrdCollectParent('prd-parent-bound', ['skill'], binding);
-    const sibling = { session: { header: { id: 'unregistered-sibling', parentSession: 'prd-parent-bound', origin: 'subagent' } } };
-    const child = { session: { header: { id: 'registered-child', parentSession: 'prd-parent-bound', origin: 'subagent' } } };
-    module.registerPrdCollectChild('registered-child', ['skill'], binding);
-    try {
-      const guard = module.buildPrdCollectGuard();
-      expect(module.isPrdCollectChild(sibling)).toBe(true);
-      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: sibling })).toContain('prd-collect');
-      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child })).toBeUndefined();
-    } finally {
-      module.unregisterPrdCollectChild('registered-child');
-      module.unregisterPrdCollectParent('prd-parent-bound', token);
-    }
-  });
-  it('requires exact task args and an owned browser tab; name prefixes grant nothing', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const binding = { sourceUrl: 'https://docs.example/prd', taskLabel: 'prd-collect-test', skills: ['huashu-chrome'] };
-    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
-    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
-    const registerParent = module.registerPrdCollectParent as (id: string, mcpTools?: string[], task?: object) => symbol;
-    const unregisterParent = module.unregisterPrdCollectParent as (id: string, token?: symbol) => void;
-    const isChild = module.isPrdCollectChild as (agent: unknown) => boolean;
-    const guard = module.buildPrdCollectGuard as () => (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined;
-    const child = { session: { header: { id: 'prd-child', parentSession: 'prd-parent', origin: 'subagent' } } };
-    register('prd-child', ['web_fetch', 'skill', 'mcp__huashu-chrome__read_text', 'mcp__gitlab__search_repositories'], binding);
-    try {
-      const check = guard();
-      expect(isChild(child)).toBe(true);
-      const directFetch = check({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET' }, agent: child });
-      expect(directFetch).toBeTruthy();
-      expect(directFetch).toContain('prd-collect');
-      expect(check({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET', headers: {} }, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'web_fetch', arguments: { url: 'https://elsewhere.example/', method: 'GET' }, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child })).toBeUndefined();
-      expect(check({ name: 'skill', arguments: { name: 'other-skill' }, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 712 }, agent: child })).toContain('confirmed background tab');
-      expect(check({ name: 'mcp__other__search_only', arguments: { query: '*' }, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'mcp__gitlab__search_repositories', arguments: { query: 'x' }, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'mcp__gitlab__update_issue', arguments: {}, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'bash', arguments: {}, agent: child })).toContain('prd-collect');
-      expect(check({ name: 'web_fetch', arguments: {}, agent: { session: { header: { id: 'other', origin: 'subagent' } } } })).toBeUndefined();
-    } finally { unregister('prd-child'); }
-
-    const pendingChild = { session: { header: { id: 'pending', parentSession: 'prd-parent', origin: 'subagent' } } };
-    const parentToken = registerParent('prd-parent', ['web_fetch'], binding);
-    try {
-      expect(guard()({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'GET' }, agent: pendingChild })).toContain('prd-collect');
-      expect(guard()({ name: 'web_fetch', arguments: { url: binding.sourceUrl, method: 'POST' }, agent: pendingChild })).toContain('prd-collect');
-    } finally { unregisterParent('prd-parent', parentToken); }
-    expect(isChild(pendingChild)).toBe(false);
-  });
-});
-
-describe('PRD collection argument guard', () => {
-  const sourceUrl = 'https://docs.example/spec?id=1';
-  const taskLabel = 'prd-collect-test-1';
-
-  function createRuntime(
-    resultForTab: (args: Record<string, unknown>) => unknown = () => ({ tabId: 712, url: sourceUrl }),
-    navigateResult: unknown = { tabId: 712, url: sourceUrl },
-  ) {
-    const root = new Context();
-    root.provide('systemPrompt', { tools: () => () => {} } as never);
-    new ToolRuntime(root);
-    const tabsExecute = vi.fn(async (args: Record<string, unknown>) => resultForTab(args));
-    const navigateExecute = vi.fn(async () => navigateResult);
-    const readExecute = vi.fn(async () => 'collected page text');
-    const queryExecute = vi.fn(async () => 'queried page');
-    const snapshotExecute = vi.fn(async () => 'snapshot');
-    const scrollExecute = vi.fn(async () => 'scrolled');
-    const waitExecute = vi.fn(async () => 'waited');
-    const screenshotExecute = vi.fn(async () => 'image');
-    const unknownExecute = vi.fn(async () => 'should never run');
-    const stringOutput = { schema: { type: 'string' }, render: () => [] };
-    const ownedTabOutput = {
-      schema: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'] },
-      render: () => [],
-    };
-    const disposeTools = [
-      root.tools.register({
-        name: 'mcp__huashu-chrome__tabs', description: 'Open a background tab',
-        parameters: {
-          type: 'object', additionalProperties: false,
-          properties: {
-            action: { type: 'string', enum: ['list', 'new', 'select', 'close'] },
-            url: { type: 'string' }, label: { type: 'string' }, tabId: { type: 'integer' }, focus: { type: 'boolean' },
-          }, required: ['action'],
-        },
-        output: ownedTabOutput,
-        execute: tabsExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__navigate', description: 'Navigate the owned tab',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'] },
-        output: ownedTabOutput, execute: navigateExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__read_text', description: 'Read visible page text',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' } }, required: ['tabId'] },
-        output: stringOutput, execute: readExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__query', description: 'Query the owned page',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, selector: { type: 'string' }, contains: { type: 'string' }, extract: { type: 'object' }, html: { anyOf: [{ type: 'boolean' }, { type: 'number' }] }, limit: { type: 'integer' } }, required: ['tabId'] },
-        output: stringOutput, execute: queryExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__snapshot', description: 'Snapshot the owned page',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' } }, required: ['tabId'] },
-        output: stringOutput, execute: snapshotExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__scroll', description: 'Scroll the owned page',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, to: { type: 'string', enum: ['top', 'bottom'] }, times: { type: 'integer' }, wait: { type: 'number' } }, required: ['tabId'] },
-        output: stringOutput, execute: scrollExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__wait', description: 'Wait on the owned page',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, for: { type: 'string', enum: ['selector', 'text', 'idle'] }, value: { type: 'string' }, timeout: { type: 'integer' } }, required: ['tabId'] },
-        output: stringOutput, execute: waitExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__huashu-chrome__screenshot', description: 'Capture the current tab',
-        parameters: { type: 'object', additionalProperties: false, properties: { tabId: { type: 'integer' }, focus: { type: 'boolean' }, savePath: { type: 'string' } }, required: ['tabId'] },
-        output: stringOutput, execute: screenshotExecute,
-      } as never),
-      root.tools.register({
-        name: 'mcp__other__search_only', description: 'Unknown prefixed search tool',
-        parameters: { type: 'object', additionalProperties: false, properties: { query: { type: 'string' } }, required: ['query'] },
-        output: stringOutput, execute: unknownExecute,
-      } as never),
-    ];
-    return { root, tabsExecute, navigateExecute, readExecute, queryExecute, snapshotExecute, scrollExecute, waitExecute, screenshotExecute, unknownExecute, disposeTools };
-  }
-
-  function childAgent(id: string): { session: { header: { id: string; parentSession: string; origin: string } }; ctx?: unknown } {
-    return { session: { header: { id, parentSession: 'prd-bound-parent', origin: 'subagent' } } };
-  }
-
-  it('opens only the exact task URL and denies page operations without atomic URL binding in the real ToolRuntime pipeline', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
-    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
-    const rootTools = createRuntime();
-    const child = childAgent('prd-bound-child');
-    const scope = createScope(rootTools.root, child);
-    child.ctx = scope.ctx;
-    const disposeGuard = rootTools.root.tools.guard(module.buildPrdCollectGuard() as never);
-    module.registerPrdCollectToolScope(rootTools.root);
-    register('prd-bound-child', [
-      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
-      'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
-      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot', 'mcp__other__search_only',
-    ], { sourceUrl, taskLabel, skills: [] });
-    try {
-      const invoke = (name: string, args: unknown, callId: string) => rootTools.root.tools.execute({
-        name, arguments: args, agent: child, callId, signal: new AbortController().signal,
-      } as never);
-      const wrongUrl = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: 'https://evil.example/', label: taskLabel }, 'prd-wrong-url');
-      const wrongLabel = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: 'other-task' }, 'prd-wrong-label');
-      const focusRequest = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel, focus: false }, 'prd-focus');
-      expect(wrongUrl.isError).toBe(true);
-      expect(wrongLabel.isError).toBe(true);
-      expect(focusRequest.isError).toBe(true);
-      expect(rootTools.tabsExecute).not.toHaveBeenCalled();
-
-      const opened = await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-open-owned-tab');
-      expect(opened.isError).toBe(false);
-      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-open-second-tab')).isError).toBe(true);
-      const read = await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'prd-read-owned-tab');
-      expect(read.isError).toBe(true);
-      expect(JSON.stringify(read)).toContain('atomic exact-URL-bound read');
-      expect(rootTools.tabsExecute).toHaveBeenCalledOnce();
-      expect(rootTools.readExecute).not.toHaveBeenCalled();
-
-      const allowedReads: Array<[string, unknown]> = [
-        ['mcp__huashu-chrome__navigate', { tabId: 712, url: sourceUrl }],
-        ['mcp__huashu-chrome__query', { tabId: 712, selector: 'main', limit: 10 }],
-        ['mcp__huashu-chrome__snapshot', { tabId: 712 }],
-        ['mcp__huashu-chrome__scroll', { tabId: 712, to: 'bottom', times: 2, wait: 700 }],
-        ['mcp__huashu-chrome__wait', { tabId: 712, for: 'idle', timeout: 1000 }],
-        ['mcp__huashu-chrome__screenshot', { tabId: 712 }],
-      ];
-      for (const [name, args] of allowedReads) expect((await invoke(name, args, `prd-safe-${name}`)).isError, name).toBe(true);
-      expect((await invoke('mcp__huashu-chrome__navigate', { tabId: 712, url: 'https://evil.example/' }, 'prd-navigate-other-url')).isError).toBe(true);
-      expect((await invoke('mcp__huashu-chrome__navigate', { tabId: 713, url: sourceUrl }, 'prd-navigate-other-tab')).isError).toBe(true);
-      expect(rootTools.navigateExecute).not.toHaveBeenCalled();
-      expect(rootTools.queryExecute).not.toHaveBeenCalled();
-      expect(rootTools.snapshotExecute).not.toHaveBeenCalled();
-      expect(rootTools.scrollExecute).not.toHaveBeenCalled();
-      expect(rootTools.waitExecute).not.toHaveBeenCalled();
-      expect(rootTools.screenshotExecute).not.toHaveBeenCalled();
-      expect((await invoke('mcp__huashu-chrome__screenshot', { tabId: 712, focus: true }, 'prd-screenshot-focus')).isError).toBe(true);
-      expect((await invoke('mcp__huashu-chrome__screenshot', { tabId: 712, savePath: '/tmp/capture.png' }, 'prd-screenshot-save-path')).isError).toBe(true);
-      expect((await invoke('mcp__other__search_only', { query: 'anything' }, 'prd-unknown-prefix')).isError).toBe(true);
-      expect(rootTools.screenshotExecute).not.toHaveBeenCalled();
-      expect(rootTools.unknownExecute).not.toHaveBeenCalled();
-
-      const unownedRead = await invoke('mcp__huashu-chrome__read_text', { tabId: 713 }, 'prd-read-unowned-tab');
-      expect(unownedRead.isError).toBe(true);
-      expect(rootTools.readExecute).not.toHaveBeenCalled();
-    } finally {
-      unregister('prd-bound-child');
-      disposeGuard();
-      for (const dispose of rootTools.disposeTools) dispose();
-      await scope.dispose();
-    }
-  });
-
-  it('denies page reads after an owned tab navigates itself away from the task URL', async () => {
-    const module = await import('../../src/roles/toolsets.js');
-    const runtime = createRuntime();
-    let pageUrl = sourceUrl;
-    runtime.readExecute.mockImplementation(async () => `content from ${pageUrl}`);
-    const child = childAgent('prd-self-redirect-child');
-    const scope = createScope(runtime.root, child);
-    child.ctx = scope.ctx;
-    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
-    const disposeScope = module.registerPrdCollectToolScope(runtime.root);
-    module.registerPrdCollectChild('prd-self-redirect-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel });
-    try {
-      const invoke = (name: string, args: unknown, callId: string) => runtime.root.tools.execute({ name, arguments: args, agent: child, callId, signal: new AbortController().signal } as never);
-      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'open')).isError).toBe(false);
-      pageUrl = 'https://elsewhere.example/private';
-      const result = await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'read-after-self-redirect');
-      expect(result.isError).toBe(true);
-      expect(runtime.readExecute).not.toHaveBeenCalled();
-    } finally {
-      module.unregisterPrdCollectChild('prd-self-redirect-child');
-      disposeScope();
-      disposeGuard();
-      for (const dispose of runtime.disposeTools) dispose();
-      await scope.dispose();
-    }
-  });
-
-  it('denies navigation that could redirect and subsequent reads before execution', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const runtime = createRuntime(
-      () => ({ tabId: 712, url: sourceUrl }),
-      { tabId: 712, url: 'https://redirected.example/login' },
-    );
-    const child = childAgent('prd-redirect-child');
-    const scope = createScope(runtime.root, child);
-    child.ctx = scope.ctx;
-    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
-    const disposeScope = module.registerPrdCollectToolScope(runtime.root);
-    module.registerPrdCollectChild('prd-redirect-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel, skills: [] });
-    try {
-      const invoke = (name: string, args: unknown, callId: string) => runtime.root.tools.execute({
-        name, arguments: args, agent: child, callId, signal: new AbortController().signal,
-      } as never);
-      expect((await invoke('mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel }, 'prd-redirect-open')).isError).toBe(false);
-      const redirect = await invoke('mcp__huashu-chrome__navigate', { tabId: 712, url: sourceUrl }, 'prd-redirect-nav');
-      expect(redirect.isError).toBe(true);
-      expect((await invoke('mcp__huashu-chrome__read_text', { tabId: 712 }, 'prd-redirect-read')).isError).toBe(true);
-      expect(runtime.readExecute).not.toHaveBeenCalled();
-    } finally {
-      module.unregisterPrdCollectChild('prd-redirect-child');
-      disposeScope();
-      disposeGuard();
-      for (const dispose of runtime.disposeTools) dispose();
-      await scope.dispose();
-    }
-  });
-
-  it('denies failed or malformed tab-open results and keeps ownership isolated between collection tasks', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
-    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
-    const runtime = createRuntime((args) => ({ tabId: args.label === 'task-a' ? 801 : 802, url: args.label === 'task-a' ? sourceUrl : 'https://docs.example/other' }));
-    const childA = childAgent('prd-task-a');
-    const childB = childAgent('prd-task-b');
-    const scopeA = createScope(runtime.root, childA);
-    const scopeB = createScope(runtime.root, childB);
-    childA.ctx = scopeA.ctx;
-    childB.ctx = scopeB.ctx;
-    const disposeGuard = runtime.root.tools.guard(module.buildPrdCollectGuard() as never);
-    module.registerPrdCollectToolScope(runtime.root);
-    register('prd-task-a', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel: 'task-a', skills: [] });
-    register('prd-task-b', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl: 'https://docs.example/other', taskLabel: 'task-b', skills: [] });
-    try {
-      const invoke = (agent: unknown, name: string, args: unknown, callId: string) => runtime.root.tools.execute({ name, arguments: args, agent, callId, signal: new AbortController().signal } as never);
-      const openedA = await invoke(childA, 'mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: 'task-a' }, 'prd-open-a');
-      const openedB = await invoke(childB, 'mcp__huashu-chrome__tabs', { action: 'new', url: 'https://docs.example/other', label: 'task-b' }, 'prd-open-b');
-      expect(openedA.isError).toBe(false);
-      expect(openedB.isError).toBe(false);
-      expect((await invoke(childA, 'mcp__huashu-chrome__read_text', { tabId: 802 }, 'prd-cross-read')).isError).toBe(true);
-      expect((await invoke(childB, 'mcp__huashu-chrome__read_text', { tabId: 801 }, 'prd-cross-read')).isError).toBe(true);
-      expect((await invoke(childA, 'mcp__huashu-chrome__read_text', { tabId: 801 }, 'prd-own-read')).isError).toBe(true);
-
-      unregister('prd-task-a');
-      unregister('prd-task-b');
-      const missingRuntime = createRuntime(() => ({ tabId: 803 }));
-      const childMissing = childAgent('prd-missing-url');
-      const missingScope = createScope(missingRuntime.root, childMissing);
-      childMissing.ctx = missingScope.ctx;
-      const disposeMissingGuard = missingRuntime.root.tools.guard(module.buildPrdCollectGuard() as never);
-      module.registerPrdCollectToolScope(missingRuntime.root);
-      register('prd-missing-url', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text'], { sourceUrl, taskLabel: 'missing-url', skills: [] });
-      try {
-        const missingOpen = await missingRuntime.root.tools.execute({ name: 'mcp__huashu-chrome__tabs', arguments: { action: 'new', url: sourceUrl, label: 'missing-url' }, agent: childMissing, callId: 'prd-missing-result-url', signal: new AbortController().signal } as never);
-        expect(missingOpen.isError).toBe(true);
-        const afterMissing = await missingRuntime.root.tools.execute({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 803 }, agent: childMissing, callId: 'prd-read-missing-owner', signal: new AbortController().signal } as never);
-        expect(afterMissing.isError).toBe(true);
-      } finally {
-        unregister('prd-missing-url');
-        disposeMissingGuard();
-        for (const dispose of missingRuntime.disposeTools) dispose();
-        await missingScope.dispose();
-      }
-    } finally {
-      unregister('prd-task-a');
-      unregister('prd-task-b');
-      unregister('prd-missing-url');
-      disposeGuard();
-      for (const dispose of runtime.disposeTools) dispose();
-      await scopeA.dispose();
-      await scopeB.dispose();
-    }
-  });
-
-  it('denies browser control, screenshot focus/savePath, arbitrary network fetch, unknown MCP prefixes, and unverified schemas', async () => {
-    const module = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const register = module.registerPrdCollectChild as (id: string, mcpTools?: string[], task?: object) => void;
-    const unregister = module.unregisterPrdCollectChild as (id: string) => void;
-    const child = childAgent('prd-deny-child');
-    register('prd-deny-child', [
-      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__screenshot',
-      'mcp__huashu-chrome__network', 'mcp__other__search_only',
-    ], { sourceUrl, taskLabel, skills: [] });
-    try {
-      const guard = module.buildPrdCollectGuard();
-      for (const [name, args] of [
-        ['mcp__huashu-chrome__tabs', { action: 'list' }],
-        ['mcp__huashu-chrome__tabs', { action: 'select', tabId: 712 }],
-        ['mcp__huashu-chrome__tabs', { action: 'close', tabId: 712 }],
-        ['mcp__huashu-chrome__tabs', { action: 'new', url: sourceUrl, label: taskLabel, tabId: 712 }],
-        ['mcp__huashu-chrome__screenshot', { tabId: 712, focus: true }],
-        ['mcp__huashu-chrome__screenshot', { tabId: 712, savePath: '/tmp/screenshot.png' }],
-        ['mcp__huashu-chrome__network', { tabId: 712, match: sourceUrl, reload: true }],
-        ['mcp__other__search_only', { query: '*' }],
-      ] as const) {
-        expect(guard({ name, arguments: args, agent: child })).toBeTruthy();
-      }
-      expect(guard({ name: 'mcp__huashu-chrome__read_text', arguments: { tabId: 712 }, agent: child })).toContain('prd-collect');
-    } finally { unregister('prd-deny-child'); }
-  });
-});
-
-describe('prefetch global execution guard', () => {
-  const CHILD = 'prefetch-child-1';
-  const PARENT = 'prefetch-parent-1';
-  const childHeader = { id: CHILD, parentSession: PARENT, origin: 'subagent', cwd: '/ws/repo' };
-  const execution = (name: string, args: unknown = {}, header: Record<string, unknown> = childHeader) => ({
-    name, arguments: args, agent: { session: { header } },
-  });
-  beforeEach(() => { registerPrefetchChild(CHILD); });
-  afterEach(() => { unregisterPrefetchChild(CHILD); unregisterPrefetchParent(PARENT); });
-
-  it.each(['read', 'glob', 'grep'])('allows repository inspection tool %s for a registered prefetch child', (name) => {
-    expect(buildPrefetchGuard()(execution(name))).toBeUndefined();
-  });
-  it('allows read-only shell commands', () => {
-    expect(buildPrefetchGuard()(execution('bash', { command: 'git status && rg fact src' }))).toBeUndefined();
-  });
-  it('allows the manifest collection command, including the remote read forms the shared whitelist omits', () => {
-    const collect = 'cd /ws/repo 2>/dev/null && pwd && git status --porcelain=v1 -b 2>&1 | head -20 '
-      + '&& echo "--- remote" && git remote -v 2>&1';
-    expect(buildPrefetchGuard()(execution('bash', { command: collect }))).toBeUndefined();
-    for (const command of ['git remote -v', 'git remote', 'git remote show origin', 'git -C /ws/repo remote get-url origin']) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
-    }
-  });
-  it('still denies mutating remote subcommands for the prefetch child', () => {
-    for (const command of ['git remote add up https://e/x', 'git remote set-url origin https://e/y', 'git remote remove origin', 'git remote prune origin']) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
-    }
-  });
-  it('allows the read-only branch listing forms for the prefetch child', () => {
-    for (const command of [
-      'git branch', 'git branch --show-current', 'git branch -a', 'git branch --all',
-      'git branch -r', 'git branch --remotes', 'git branch -v', 'git branch -vv', 'git branch --verbose',
-      'git branch --list', 'git branch --contains', 'git branch --merged', 'git branch --no-merged',
-      'git branch --points-at', 'git branch --format=%(refname:short)', 'git branch --sort=-committerdate',
-      'git branch --contains=HEAD', 'git branch --show-current 2>/dev/null',
-      'pwd && git rev-parse --show-toplevel && git branch --show-current',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
-    }
-  });
-  it('still denies branch management forms and bare positional args for the prefetch child', () => {
-    for (const command of [
-      'git branch -d feat', 'git branch -D feat', 'git branch --delete feat', 'git branch -m old new',
-      'git branch -M old new', 'git branch --move old new', 'git branch -c old new', 'git branch -C old new',
-      'git branch --copy old new', 'git branch --set-upstream-to=origin/x', 'git branch --unset-upstream',
-      'git branch --track feat origin/feat', 'git branch --no-track feat origin/feat',
-      'git branch --edit-description', 'git branch new-name',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
-    }
-  });
-  it('allows pure reads of git metadata such as cat .git/HEAD', () => {
-    expect(buildPrefetchGuard()(execution('bash', { command: 'cat .git/HEAD' }))).toBeUndefined();
-    expect(buildPrefetchGuard()(execution('bash', { command: 'cat .git/HEAD && git branch --show-current' }))).toBeUndefined();
-  });
-  it('keeps git branch denied for the shared read-only guard (other roles unchanged)', () => {
-    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git branch --show-current' }))).toContain('Git 只读护栏');
-  });
-  it('allows extra read-only git metadata forms for the prefetch child', () => {
-    for (const command of [
-      'git show-ref', 'git show-ref --heads', 'git show-ref --verify refs/heads/master',
-      'git for-each-ref', "git for-each-ref --format='%(refname:short)' refs/heads refs/remotes",
-      'git symbolic-ref refs/remotes/origin/HEAD', 'git symbolic-ref --short HEAD',
-      'git config --get remote.origin.url', 'git config --get-all remote.origin.url',
-      'git config --get-regexp remote', 'git config --list', 'git config -l',
-      'git stash list', 'git stash show', 'git stash show -p',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
-    }
-  });
-  it('still denies the write forms of symbolic-ref / config / stash for the prefetch child', () => {
-    for (const command of [
-      'git symbolic-ref HEAD refs/heads/main', 'git symbolic-ref -d refs/heads/x',
-      'git symbolic-ref --delete refs/heads/x',
-      'git config user.name x', 'git config --unset user.name', 'git config --unset-all user.name',
-      'git config --add user.name x', 'git config --replace-all user.name x', 'git config -e',
-      'git stash push', 'git stash drop', 'git stash pop', 'git stash apply', 'git stash clear',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
-    }
-  });
-  it('does not scan inert echo/printf text for git verbs (false-positive fix)', () => {
-    for (const command of [
-      'echo "=== git branch feat/refresh-btn-case tip ==="',
-      'echo "git show-ref --heads" && git log -1 --format=%H',
-      "printf '%s\\n' 'git branch -a'",
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
-    }
-    // 命令替换里的 git 仍可执行，必须继续拦。
-    expect(buildPrefetchGuard()(execution('bash', { command: 'echo $(git commit -m x)' }))).toBeTruthy();
-    expect(buildPrefetchGuard()(execution('bash', { command: 'echo `git push`' }))).toBeTruthy();
-  });
-  it('does not read comparison operators inside quoted awk programs as redirects', () => {
-    const awk = `cd /ws/repo && sed -n '55,75p' src/a.vue && awk 'NR>=60 && NR<=70 {printf "%d: %s\\n", NR, $0}' src/a.vue`;
-    expect(buildPrefetchGuard()(execution('bash', { command: awk }))).toBeUndefined();
-    // 真正的重定向仍然拒绝
-    expect(buildPrefetchGuard()(execution('bash', { command: 'echo x > /tmp/x' }))).toBeTruthy();
-    expect(buildPrefetchGuard()(execution('bash', { command: 'printf "%s" x >> out.txt' }))).toBeTruthy();
-  });
-  it('allows --list with a single pattern, still denies branch creation', () => {
-    for (const command of [
-      'git branch -a --list "*refresh*"',
-      'git branch --list "feat/*"',
-      'git branch -l "feat/*"',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeUndefined();
-    }
-    for (const command of [
-      'git branch --list foo bar',
-      'git branch new-name',
-      'git branch --list pattern new-name',
-    ]) {
-      expect(buildPrefetchGuard()(execution('bash', { command })), command).toBeTruthy();
-    }
-  });
-  it('keeps the extra verbs denied for the shared read-only guard (other roles unchanged)', () => {
-    for (const command of ['git show-ref', 'git for-each-ref', 'git config --get remote.origin.url', 'git stash list']) {
-      expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command })), command).toContain('Git 只读护栏');
-    }
-  });
-  it('leaves a plain unregistered subagent unchanged for git branch', () => {
-    unregisterPrefetchChild(CHILD);
-    expect(buildPrefetchGuard()(execution('bash', { command: 'git branch --show-current' }))).toBeUndefined();
-    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git branch --show-current' }))).toContain('Git 只读护栏');
-  });
-  it('keeps the shared whitelist unchanged for the other read-only guards', () => {
-    expect(buildReadOnlyWriteGuard('/ws/repo')(execution('bash', { command: 'git remote -v' }))).toContain('Git 只读护栏');
-  });
-  it('allows the exact child-scoped structured result sink through the real runtime global guard', async () => {
-    const root = new Context();
-    root.provide('systemPrompt', { tools: () => () => {} } as never);
-    new ToolRuntime(root);
-    const agent = { session: { header: { ...childHeader } }, ctx: undefined as Context | undefined };
-    const scope = createScope(root, agent);
-    agent.ctx = scope.ctx;
-    const disposeGuard = root.tools.guard(buildPrefetchGuard());
-    const capture = vi.fn(async () => ({ captured: true }));
-    const disposeTool = scope.ctx.tools.register({
-      name: 'structured_output', description: 'Capture the schema result',
-      parameters: { type: 'object' },
-      output: { schema: { type: 'object' }, render: () => [] },
-      execute: capture,
-    });
-    try {
-      const result = await root.tools.execute({
-        name: 'structured_output', arguments: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-        agent, callId: 'structured-capture', signal: new AbortController().signal,
-      } as never);
-      expect(result.isError).not.toBe(true);
-      expect(capture).toHaveBeenCalledTimes(1);
-      expect(buildPrefetchGuard()(execution('structured_output_extra'))).toContain('prefetch-tool-denied');
-    } finally {
-      disposeTool();
-      disposeGuard();
-      await scope.dispose();
-    }
-  });
-  it.each(['write', 'edit', 'rm', 'mkdir', 'run_code', 'wiki_write', 'web_fetch', 'skill', 'spawn_agent', 'fork_agent', 'send_message', 'unknown'])('denies non-read tool %s', (name) => {
-    expect(buildPrefetchGuard()(execution(name))).toContain('prefetch');
-  });
-  it('allows repository working-directory inspection but denies unscoped child KB tools', () => {
-    expect(buildPrefetchGuard()(execution('working_directory'))).toBeUndefined();
-    for (const name of ['wiki_read', 'wiki_search']) {
-      const denial = buildPrefetchGuard()(execution(name));
-      expect(denial, name).toBeTruthy();
-      expect(denial).toContain('prefetch-tool-denied');
-      expect(denial).toContain('planning_memory_recall');
-    }
-    expect(buildPrefetchGuard()(execution('wiki_write'))).toContain('prefetch-tool-denied');
-  });
-  it('leaves KB tools available to sessions outside the registered prefetch child', () => {
-    const regularSession = { id: 'regular-child', parentSession: 'other-main', origin: 'subagent', cwd: '/ws/repo' };
-    for (const name of ['wiki_read', 'wiki_search']) {
-      expect(buildPrefetchGuard()(execution(name, {}, regularSession)), name).toBeUndefined();
-    }
-  });
-  it('recognizes a prefetch child by the spawning-session window or the registered child id', () => {
-    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(true);
-    unregisterPrefetchChild(CHILD);
-    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(false);
-    registerPrefetchParent(PARENT);
-    expect(isPrefetchChild({ session: { header: childHeader } })).toBe(true);
-    expect(isPrefetchChild({ session: { header: { ...childHeader, origin: 'main' } } })).toBe(false);
-  });
-  it('restricts the prefetch child to the visible tool names once', () => {
-    const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
-    const agent = { ctx: { tools: { restrict } } };
-    restrictPrefetchTools(agent);
-    restrictPrefetchTools(agent);
-    expect(restrict).toHaveBeenCalledTimes(1);
-    const allow = (restrict.mock.calls[0]![0] as { allow: string[] }).allow;
-    expect(allow).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory']);
-    expect(allow).not.toContain('structured_output');
-    expect(allow).not.toContain('wiki_read');
-    expect(allow).not.toContain('wiki_search');
-    expect(allow).not.toContain('wiki_write');
-  });
-  it('restricts through the agent ctx service form when tools is not a direct property', () => {
-    const restrict = vi.fn(() => () => undefined);
-    const agent = { ctx: { get: (name: string) => (name === 'tools' ? { restrict } : undefined) } };
-    restrictPrefetchTools(agent);
-    expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory'] });
-  });
-  it('falls back to the core tool set when restrict rejects unknown names', () => {
-    const restrict = vi.fn()
-      .mockImplementationOnce(() => { throw new Error('unknown tool: working_directory'); })
-      .mockImplementationOnce(() => () => undefined);
-    const warn = vi.fn();
-    restrictPrefetchTools({ ctx: { tools: { restrict } } }, warn);
-    expect(restrict).toHaveBeenLastCalledWith({ allow: ['bash', 'read', 'grep', 'glob'] });
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0]![0])).toContain('core set');
-  });
-  it('never throws when both restriction attempts fail', () => {
-    const restrict = vi.fn(() => { throw new Error('restrict unavailable'); });
-    const warn = vi.fn();
-    expect(() => restrictPrefetchTools({ ctx: { tools: { restrict } } }, warn)).not.toThrow();
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0]![0])).toContain('inherited surface');
-  });
-  it.each(['echo x > /tmp/x', 'touch /tmp/x', 'git commit -m x', 'git push', 'git diff --output=/tmp/x', 'node -e "write()"'])('denies shell write marker: %s', (command) => {
-    expect(buildPrefetchGuard()(execution('bash', { command }))).toBeTruthy();
-  });
-  it('keeps the spawning-session anchor while a concurrent prefetch still holds it', () => {
-    unregisterPrefetchChild(CHILD);
-    registerPrefetchParent(PARENT);
-    registerPrefetchParent(PARENT);
-    unregisterPrefetchParent(PARENT);
-    expect(buildPrefetchGuard()(execution('write'))).toContain('prefetch');
-    unregisterPrefetchParent(PARENT);
-    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
-  });
-  it('guards the child on the spawning session alone, covering the window before the child id settles', () => {
-    unregisterPrefetchChild(CHILD);
-    registerPrefetchParent(PARENT);
-    expect(buildPrefetchGuard()(execution('read'))).toBeUndefined();
-    expect(buildPrefetchGuard()(execution('write'))).toContain('prefetch');
-  });
-  it('keeps the boundary independent of the preset the child inherits', () => {
-    for (const agentPreset of ['swarm', 'ptc', 'kanban-d', '']) {
-      expect(buildPrefetchGuard()(execution('write', {}, { ...childHeader, agentPreset }))).toContain('prefetch');
-    }
-  });
-  it('leaves unregistered sessions untouched: no registered ids means no guard', () => {
-    unregisterPrefetchChild(CHILD);
-    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
-    expect(buildPrefetchGuard()(execution('write', {}, { id: CHILD, parentSession: 'other-main', origin: 'subagent' }))).toBeUndefined();
-  });
-  it('leaves the spawning session itself untouched (only origin=subagent is guarded)', () => {
-    registerPrefetchParent(PARENT);
-    expect(buildPrefetchGuard()(execution('write', {}, { id: PARENT, cwd: '/ws/repo' }))).toBeUndefined();
-  });
-  it('releases the boundary once the run settles', () => {
-    unregisterPrefetchChild(CHILD);
-    unregisterPrefetchParent(PARENT);
-    expect(buildPrefetchGuard()(execution('write'))).toBeUndefined();
-  });
-});
 
 const PROBE_MARK = '__dsh_swarm_restriction_probe__';
 
@@ -1932,9 +1391,6 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     const warn = vi.fn();
     expect(applyRoleToolRestriction({ tools: {} } as never, 'd', { warn })).toEqual({ mode: 'none', names: [] });
     expect(warn).toHaveBeenCalledTimes(1);
-  });
-  it('prefetch 5 工具白名单不含全局 KB 工具', () => {
-    expect(PREFETCH_ALLOWED_TOOLS).toEqual(['bash', 'read', 'grep', 'glob', 'working_directory']);
   });
 });
 

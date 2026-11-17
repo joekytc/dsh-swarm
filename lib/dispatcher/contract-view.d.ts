@@ -34,12 +34,12 @@ export declare function resolveCurrentReviewTarget(state: BoardState, task: Task
  * the prompt, the board and the conversation cannot disagree about what the
  * recovery carried.
  */
-export declare function resolveRecoveryFacts(state: BoardState, task: Task): readonly RoleContractRecovery[];
+export declare function resolveRecoveryFacts(state: BoardState, task: Task, currentIssueRefs?: readonly string[]): readonly RoleContractRecovery[];
 /** Resolve a role view from persisted state. All accepted facts are read from ContractIndex. */
-export declare function resolveRoleContractView(state: BoardState, task: Task): ContractViewResult;
+export declare function resolveRoleContractView(state: BoardState, task: Task, resumeOverride?: boolean): ContractViewResult;
 /**
  * A W3 stop contract is still renderable when the approved ContractIndex is absent.
  * This path states that publication and accepted-review facts are unavailable; it
  * does not synthesize a plan, review, or successful publication.
  */
-export declare function resolveW3StopContractView(state: BoardState, task: Task): ContractViewResult;
+export declare function resolveW3StopContractView(state: BoardState, task: Task, resumeOverride?: boolean): ContractViewResult;

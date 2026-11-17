@@ -60,3 +60,32 @@
 # ── web ──
 - id: tool-web
   name: '@deepseek-ai/dsh-tool-web'
+
+# ── 需求调查子代理：三类固定调查工具，统一挂宿主 standard preset，maxDepth 1 ──
+# 类别骨架由父代理 prompt 注入；child 报告为自由文本，不配置 outputSchema。
+- id: tool-planning-research-code
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: planning_research_code
+    agentPreset: standard
+    maxDepth: 1
+
+- id: tool-planning-research-doc
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: planning_research_doc
+    agentPreset: standard
+    maxDepth: 1
+
+- id: tool-planning-research-web
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: planning_research_web
+    agentPreset: standard
+    maxDepth: 1
+
+- id: tool-subagent-control
+  name: '@deepseek-ai/dsh-tool-subagent-control'

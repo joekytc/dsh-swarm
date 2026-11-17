@@ -241,6 +241,24 @@ export async function preflightTddPlan(
   if (plan.docsOnly) return { ok: true, baseline, scope: null, source: { ok: true, path: null, anchor: null } };
   const active = activeTddCommand(plan)!;
   if (!plan.existingRunner && plan.plan) {
+    const scan = await scanRunnerEvidence(repoDir, baselineRead, baseline);
+    if (!scan.scan.complete) return {
+      ok: false, baseline, code: 'tdd-scan-incomplete', reason: '仓库扫描不完整，请解决读取或枚举错误后重新扫描；不能据此接受 bootstrap plan。', evidence: scan.evidence, scan: scan.scan, customScriptFacts: scan.customScriptFacts,
+    };
+    if (scan.recommendation) {
+      const candidate = scan.recommendation;
+      return {
+        ok: false,
+        code: 'tdd-runner-already-available',
+        baseline,
+        reason: `清单声明 bootstrap plan，但仓库已声明 ${candidate.runner}（${candidate.source}）。请把证据、最小复用命令和测试范围展示给用户，轻确认后改成 existingRunner 再保存。` ,
+        recommendation: candidate, scan: scan.scan, customScriptFacts: scan.customScriptFacts,
+      };
+    }
+    if (scan.ambiguous) return {
+      ok: false, baseline, code: 'tdd-test-pattern-ambiguous', reason: '仓库存在多种测试范围约定，请展示扫描证据并继续澄清测试范围；不能直接接受 bootstrap plan。',
+      evidence: scan.evidence, scan: scan.scan, customScriptFacts: scan.customScriptFacts,
+    };
     return {
       ok: true,
       baseline,
@@ -248,7 +266,6 @@ export async function preflightTddPlan(
       source: { ok: true, path: active.source.split('#', 1)[0] ?? null, anchor: active.source.split('#').slice(1).join('#') || null },
     };
   }
-
   const runner = plan.existingRunner!;
   if (!baseline) {
     return {

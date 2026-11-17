@@ -22,7 +22,7 @@ import { validatePolicy } from '../../src/domain/contract-policy.js';
 
 describe('validatePolicy', () => {
   it('rejects absent policy data', () => {
-    expect(validatePolicy(null)).toMatchObject({ ok: false });
+    expect(validatePolicy(null)).toMatchObject({ ok: false, code: 'invalid-policy', paths: ['$'] });
   });
 });
 
@@ -35,6 +35,14 @@ it('validates policy structure and explicit boundary mappings', () => {
   try {
     const b = f.policy.body;
     expect(validatePolicy(b)).toEqual({ ok: true, value: b });
+    expect(validatePolicy({ ...b, repo: { ...b.repo, extra: true } })).toMatchObject({
+      ok: false, code: 'invalid-policy', paths: ['repo.extra'],
+    });
+    const missingRepo: Record<string, unknown> = { ...b };
+    delete missingRepo.repo;
+    expect(validatePolicy(missingRepo)).toMatchObject({
+      ok: false, code: 'invalid-policy', paths: ['repo'],
+    });
     for (const bad of [
       { ...b, extra: true }, { ...b, targets: [] },
       { ...b, targets: [b.targets[0], b.targets[0]] },

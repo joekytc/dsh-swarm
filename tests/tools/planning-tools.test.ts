@@ -13,7 +13,6 @@ import type { CapabilityInput, CapabilityInstaller, CapabilityProbe } from '../.
 import { LocalWikiClient, LocalKbPageNotFoundError } from '../../src/wiki/local-kb-client.js';
 import { WikiError, WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { Config, DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { createPrefetchCacheState } from '../../src/tools/prefetch-cache.js';
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
 import { planningFixture } from '../helpers/contract-planning-fixture.js';
@@ -184,6 +183,14 @@ function pendingRunnerScanHarness() {
 }
 
 describe('planning tools', () => {
+  it('planning tool surface retains checklist and human-only recall but removes legacy dispatchers', () => {
+    const names = buildPlanningTools(deps()).map(tool => tool.name);
+    expect(names).toContain('planning_checklist_save');
+    expect(names).toContain('planning_memory_recall');
+    expect(names).not.toContain('planning_prefetch');
+    expect(names).not.toContain('planning_prd_collect');
+  });
+
   it.each(['removed', 'recreated'] as const)('fails closed at the real planning save entry when the RunnerScan journal is %s', async failure => {
     const h = pendingRunnerScanHarness();
     try {
@@ -961,31 +968,121 @@ describe('planning tools', () => {
     expect(res.ref).toMatch(/^projects\/repo\/checklists\//);
     expect(write).toHaveBeenCalledTimes(2);
   });
-  it('evidence 反查用服务端预取记录：提交的 manifest 没抄 findings 也能通过', async () => {
-    const manifest = {
-      repo: { localPath: TEST_REPO, dirtyFiles: [] },
-      files: [],
-      findings: [{ question: 'q', conclusion: 'c', evidence: [{ path: 'src/hooks/useFetch.js', lines: '45-46', excerpt: 'controller.value?.abort()' }] }],
-    };
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const pf = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await pf.execute({ scope: 'useFetch', repoPath: TEST_REPO });
-    const save = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const cl = {
-      ...baseChecklist,
-      clarifications: [{ q: '防重复?', a: '完整决策：复用 useFetch 的 abort 语义，不新增节流', evidence: [{ path: 'src/hooks/useFetch.js', lines: '45-46' }] }],
-    };
-    await expect(save.execute({ checklist: cl })).resolves.toMatchObject({ source: 'kb' });
+  it('planning_checklist_save verifies submitted source text before writing KB', async () => {
+    const repo = mkdtempSync(join(TEST_REPO_BASE, 'evidence-save-'));
+    try {
+      mkdirSync(join(repo, 'src/hooks'), { recursive: true });
+      writeFileSync(join(repo, 'src/hooks/useFetch.js'), 'const ready = true;\ncontroller.value?.abort();\n');
+      const evidence = { path: 'src/hooks/useFetch.js', lines: '2', excerpt: 'controller.value?.abort();' };
+      const checklist = {
+        ...baseChecklist,
+        manifest: { ...baseChecklist.manifest, repo: { localPath: repo, dirtyFiles: [] }, files: [
+          { path: evidence.path, expected: 'exists' },
+        ], findings: [
+          { question: 'abort behavior', conclusion: 'reuse abort', evidence: [evidence] },
+        ] },
+        clarifications: [{ q: '如何避免重复请求?', a: '复用 useFetch 的 abort 语义', evidence: [
+          { path: evidence.path, lines: evidence.lines },
+        ] }],
+      };
+      const write = vi.fn(async (path: string) => ({ path }));
+      const tool = buildPlanningTools(deps({
+        resolveWorkspaceDir: () => repo,
+        wiki: { write } as unknown as WikiVaultClient,
+        tddPlanPreflight: async () => successfulPreflight(),
+      })).find(item => item.name === 'planning_checklist_save')! as unknown as {
+        execute(args: unknown): Promise<unknown>;
+      };
+      await expect(tool.execute({ checklist })).resolves.toMatchObject({ ok: true, source: 'kb' });
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+  it('planning_checklist_save rejects a wrong source excerpt before writing KB', async () => {
+    const repo = mkdtempSync(join(TEST_REPO_BASE, 'evidence-save-wrong-'));
+    const write = vi.fn(async (path: string) => ({ path }));
+    try {
+      mkdirSync(join(repo, 'src/hooks'), { recursive: true });
+      writeFileSync(join(repo, 'src/hooks/useFetch.js'), 'const ready = true;\ncontroller.value?.abort();\n');
+      const path = 'src/hooks/useFetch.js';
+      const checklist = {
+        ...baseChecklist,
+        manifest: { ...baseChecklist.manifest, repo: { localPath: repo, dirtyFiles: [] }, files: [
+          { path, expected: 'exists' as const },
+        ], findings: [{ question: 'abort behavior', conclusion: 'reuse abort', evidence: [
+          { path, lines: '2', excerpt: 'controller.abort();' },
+        ] }] },
+        clarifications: [{ q: '如何避免重复请求?', a: '复用 useFetch 的 abort 语义', evidence: [
+          { path, lines: '2' },
+        ] }],
+      };
+      const save = buildPlanningTools(deps({
+        resolveWorkspaceDir: () => repo,
+        wiki: { write } as unknown as WikiVaultClient,
+        tddPlanPreflight: async () => successfulPreflight(),
+      })).find(item => item.name === 'planning_checklist_save')! as unknown as {
+        execute(args: unknown): Promise<unknown>;
+      };
+      await expect(save.execute({ checklist })).rejects.toThrow(/\[planning-evidence-unverified\]/);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+  it('evidence 必须由服务端核验的仓库锚点支撑：manifest findings 与源码逐字一致', async () => {
+    const repo = mkdtempSync(join(TEST_REPO_BASE, 'evidence-manifest-'));
+    try {
+      mkdirSync(join(repo, 'src/hooks'), { recursive: true });
+      writeFileSync(join(repo, 'src/hooks/useFetch.js'), 'export const useFetch = () => {};\n');
+      const evidence = { path: 'src/hooks/useFetch.js', lines: '1', excerpt: 'export const useFetch = () => {};' };
+      const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo }));
+      const save = tools.find((x) => x.name === "planning_checklist_save")! as unknown as { execute(args: unknown): Promise<unknown> };
+      const cl = {
+        ...baseChecklist,
+        manifest: { ...baseChecklist.manifest, repo: { localPath: repo, dirtyFiles: [] }, files: [
+          { path: evidence.path, expected: 'exists' },
+        ], findings: [{ question: "hook", conclusion: "存在 useFetch", evidence: [evidence] }] },
+        clarifications: [{ q: '防重复?', a: '完整决策：复用 useFetch 的 abort 语义，不新增节流', evidence: [{ path: evidence.path, lines: evidence.lines }] }],
+      };
+      await expect(save.execute({ checklist: cl })).resolves.toMatchObject({ source: "kb" });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
   it('evidence 未预取且 manifest 也未声明 → 仍然拒收（无凭据引用）', async () => {
     const tools = buildPlanningTools(deps());
-    const save = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
+    const save = tools.find((x) => x.name === "planning_checklist_save")! as unknown as { execute(args: unknown): Promise<unknown> };
     const cl = {
       ...baseChecklist,
       clarifications: [{ q: 'q', a: '完整决策：复用 useFetch 的 abort 语义', evidence: [{ path: 'src/hooks/useFetch.js', lines: '45-46' }] }],
     };
-    await expect(save.execute({ checklist: cl })).rejects.toThrow(/not backed by the prefetch manifest/);
+    await expect(save.execute({ checklist: cl })).rejects.toThrow(/server-verified/);
+  });
+  it('planning_checklist_save rejects a citation whose path is verified but line anchor is not', async () => {
+    const repo = mkdtempSync(join(TEST_REPO_BASE, 'evidence-anchor-'));
+    const write = vi.fn(async (path: string) => ({ path }));
+    try {
+      mkdirSync(join(repo, 'src/hooks'), { recursive: true });
+      writeFileSync(join(repo, 'src/hooks/useFetch.js'), 'const ready = true;\ncontroller.value?.abort();\n');
+      const verified = { path: 'src/hooks/useFetch.js', lines: '1', excerpt: 'const ready = true;' };
+      const checklist = {
+        ...baseChecklist,
+        manifest: { ...baseChecklist.manifest, repo: { localPath: repo, dirtyFiles: [] }, files: [
+          { path: verified.path, expected: 'exists' },
+        ], findings: [{ question: "ready flag", conclusion: "verified", evidence: [verified] }] },
+        clarifications: [{ q: '如何避免重复请求?', a: '复用 useFetch 的 abort 语义', evidence: [{ path: verified.path, lines: '2' }] }],
+      };
+      const save = buildPlanningTools(deps({
+        resolveWorkspaceDir: () => repo,
+        wiki: { write } as unknown as WikiVaultClient,
+        tddPlanPreflight: async () => successfulPreflight(),
+      })).find(item => item.name === "planning_checklist_save")! as unknown as { execute(args: unknown): Promise<unknown> };
+      await expect(save.execute({ checklist })).rejects.toThrow(/\[planning-evidence-unverified\]/);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
   it('planning_checklist_save: schema 非法 → 抛错拒绝', async () => {
     const tools = buildPlanningTools(deps());
@@ -1019,360 +1116,6 @@ describe('planning tools', () => {
     // 非裸 JSON 断言限定人读段：机读段（页尾 checklist-json 注释）是设计内无损 JSON，不属"裸 dump"回归
     const human = body.slice(0, body.indexOf('<!-- dsh-swarm:checklist-json'));
     expect(human).not.toContain('"problem"');
-  });
-  it('planning_prefetch: 派只读子代理并返回 manifest', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string, _ws?: string, _parent?: unknown, _signal?: unknown) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ scope: '登录模块', repoPath: TEST_REPO }) as { ok: true; manifest: unknown };
-    expect(spawnPrefetch).toHaveBeenCalled();
-    expect((res.manifest as { repo: { localPath: string } }).repo.localPath).toBe(TEST_REPO);
-  });
-  it('planning_prefetch: 未捕获 workspace → 结构化拒绝且不派发', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string, _workspaceDir?: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => null, spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await t.execute({ scope: '登录模块' });
-    expect(result).toMatchObject({ ok: false, retriable: true, code: 'workspace-missing' });
-    expect(String(result.nextAction)).toContain(DEFAULT_PREFIX_ROUTES.plan);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: repoPath 与捕获目标不符 → 指明目标并拒绝派发', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string, _workspaceDir?: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await t.execute({ scope: '登录模块', repoPath: OTHER_TEST_REPO });
-    expect(result).toMatchObject({ ok: false, retriable: true, code: 'workspace-mismatch', expectedPath: TEST_REPO });
-    expect(String(result.nextAction)).toContain(TEST_REPO);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: fan-out 携带的顶层 repoPath 与捕获目标不符 → 拒绝派发', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await t.execute({ repoPath: OTHER_TEST_REPO, tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(result).toMatchObject({ ok: false, retriable: true, code: 'workspace-mismatch', expectedPath: TEST_REPO });
-    expect(String(result.nextAction)).toContain(TEST_REPO);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: 显式空 task repoPath → 拒绝派发', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await t.execute({ tasks: [{ scope: '后端', repoPath: '' }] });
-    expect(result).toMatchObject({ ok: false, retriable: true, code: 'requested-path-missing', expectedPath: TEST_REPO });
-    expect(String(result.nextAction)).toContain(TEST_REPO);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: repoPath 省略时使用捕获目标派发', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string, _workspaceDir?: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ scope: '登录模块' });
-    expect(spawnPrefetch.mock.calls[0]?.[1]).toBe(TEST_REPO);
-  });
-  it('planning_prefetch: fan-out 的不同符号链接路径解析为同一目标后统一派发', async () => {
-    const alias = join(TEST_REPO_BASE, 'repo-alias');
-    symlinkSync(TEST_REPO, alias, 'dir');
-    const spawnPrefetch = vi.fn(async (_prompt: string, _workspaceDir?: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await t.execute({ tasks: [
-      { scope: '后端', repoPath: TEST_REPO },
-      { scope: '前端', repoPath: alias },
-    ] });
-    expect(result.ok).toBe(true);
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(spawnPrefetch.mock.calls.map((call) => call[1])).toEqual([TEST_REPO, TEST_REPO]);
-  });
-  it('planning_prefetch: 任一 child 回报目标外仓库 → 整批拒绝且不记证据或写 KB', async () => {
-    const foreignManifest = {
-      repo: { localPath: OTHER_TEST_REPO, dirtyFiles: [] },
-      files: Array.from({ length: 120 }, (_, index) => ({
-        path: `src/foreign-${index}.ts`, expected: 'exists' as const, note: 'x'.repeat(500),
-      })),
-      findings: [{ question: 'foreign fact', conclusion: 'foreign evidence', evidence: [{
-        path: 'src/foreign-secret.ts', lines: '1', excerpt: 'not from the captured target',
-      }] }],
-    };
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(foreignManifest));
-    const wiki = { write: vi.fn(async (path: string) => ({ path })) } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch, wiki }));
-    const prefetch = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const result = await prefetch.execute({ tasks: [{ scope: '一' }, { scope: '二' }] });
-    expect(result).toMatchObject({ ok: false, retriable: true, code: 'workspace-mismatch', expectedPath: TEST_REPO });
-    expect(wiki.write).not.toHaveBeenCalled();
-
-    const save = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const checklist = {
-      ...baseChecklist,
-      clarifications: [{ q: '结论?', a: '完整决策正文：仅使用捕获仓库中的实现', evidence: [{ path: 'src/foreign-secret.ts', lines: '1' }] }],
-    };
-    await expect(save.execute({ checklist })).rejects.toThrow(/not backed by the prefetch manifest/);
-  });
-  it('planning_prefetch: facts 逐条写入 prompt，要求每点回一条 findings 证据', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({
-      ...baseChecklist.manifest,
-      findings: ['状态枚举在哪定义', '是否有现成 hook'].map(question => ({
-        question, conclusion: '已从仓库源码核实。', evidence: [{ path: 'src/login.ts', lines: '1', excerpt: 'export const loginState = {};' }],
-      })),
-    }));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ scope: '登录模块', facts: ['状态枚举在哪定义', '是否有现成 hook'], repoPath: TEST_REPO });
-    const prompt = String(spawnPrefetch.mock.calls[0]![0]);
-    expect(prompt).toContain('1. 状态枚举在哪定义');
-    expect(prompt).toContain('2. 是否有现成 hook');
-    expect(prompt).toContain('待查证事实点（逐条必须回一条 findings）');
-  });
-  it('planning_prefetch: prompt 只含任务体，不重复规则/证据/输出契约（单源在 PREFETCH_PERSONA）', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({
-      ...baseChecklist.manifest,
-      findings: [{ question: '状态枚举在哪定义', conclusion: '已从仓库源码核实。', evidence: [{ path: 'src/login.ts', lines: '1', excerpt: 'export const loginState = {};' }] }],
-    }));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ scope: '登录模块', facts: ['状态枚举在哪定义'], repoPath: TEST_REPO });
-    const prompt = String(spawnPrefetch.mock.calls[0]![0]);
-    expect(prompt).not.toContain('证据规则');
-    expect(prompt).not.toContain('输出：仅输出一个 JSON 对象');
-    expect(prompt).not.toContain('"findings":[{"question"');
-  });
-  it('planning_prefetch: 未给 facts 时提示按 scope 自行拆分事实点', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ scope: '登录模块', repoPath: TEST_REPO });
-    expect(String(spawnPrefetch.mock.calls[0]![0])).toContain('按 scope 自行拆分');
-  });
-  it('planning_prefetch: tasks[] 扇出 N 个子代理（并发）并合并 files/findings', async () => {
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      const scope = /scope: (.+)/.exec(prompt)?.[1]?.trim() ?? '';
-      const path = scope === '后端' ? 'src/a.ts' : 'src/b.ts';
-      const question = scope === '后端' ? '枚举在哪' : scope;
-      return JSON.stringify({
-        repo: { localPath: TEST_REPO, dirtyFiles: [] },
-        files: [{ path, expected: 'exists' }],
-        findings: [{ question, conclusion: `${scope} 结论`, evidence: [{ path, lines: '1-2', excerpt: 'x' }] }],
-      });
-    });
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ tasks: [{ scope: '后端', facts: ['枚举在哪'] }, { scope: '前端' }] }) as {
-      ok: true;
-      manifest: { files: Array<{ path: string }>; findings: Array<{ question: string }> };
-      tasks: unknown[];
-    };
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(res.manifest.files.map((f) => f.path)).toEqual(['src/a.ts', 'src/b.ts']);
-    expect(res.manifest.findings.map((f) => f.question)).toEqual(['枚举在哪', '前端']);
-    expect(res.tasks).toHaveLength(2);
-  });
-  it('planning_prefetch: 子代理提供方失败不重试，其他 task 仍返回 partial + failedTasks', async () => {
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      if (prompt.includes('scope: 前端')) throw new Error('child crashed');
-      return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
-    });
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.partial).toBe(true);
-    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 1, error: expect.stringContaining('provider invocation failed: child crashed') })]);
-    expect((res.tasks as unknown[])).toHaveLength(1);
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-  });
-  it('planning_prefetch: 格式失败触发一次自纠重试，重试 prompt 带校验错误原文', async () => {
-    let frontAttempts = 0;
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      if (prompt.includes('scope: 前端')) {
-        frontAttempts += 1;
-        if (frontAttempts === 1) return JSON.stringify({ repo: { localPath: '', dirtyFiles: [] }, files: [] });
-        expect(prompt).toContain('Retry after validation failure');
-        expect(prompt).toContain('repo.localPath');
-        return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
-      }
-      return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
-    });
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.partial).toBeUndefined();
-    expect((res.tasks as unknown[])).toHaveLength(2);
-    expect(frontAttempts).toBe(2);
-  });
-  it('planning_prefetch: cancelled child failure stops before self-correction retry', async () => {
-    const controller = new AbortController();
-    const spawnPrefetch = vi.fn(async () => {
-      controller.abort(new Error('caller cancelled after first child error'));
-      throw new Error('child stopped after cancellation');
-    });
-    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
-      execute(args: unknown, exec?: typeof planningExec): Promise<unknown>;
-    };
-    await expect(t.execute({ scope: '登录入口', facts: ['登录字段在哪里'], repoPath: TEST_REPO }, {
-      ...planningExec, signal: controller.signal,
-    })).rejects.toThrow('caller cancelled after first child error');
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-  });
-  it('planning_prefetch: provider capability failures are reported without a validation retry', async () => {
-    const spawnPrefetch = vi.fn(async () => { throw new Error('host-tools-pending: no child tools registered'); });
-    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
-      execute(args: unknown): Promise<unknown>;
-    };
-    const error = await t.execute({ scope: '知识库索引', facts: ['索引入口在哪里'], repoPath: TEST_REPO }).then(
-      () => undefined, value => value as AggregateError,
-    );
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(error?.errors[0]).toContain('scope="知识库索引"');
-    expect(error?.errors[0]).toContain('host-tools-pending: no child tools registered');
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-  });
-  it('planning_prefetch: requested facts get one repair then remain explicitly partial when still missing', async () => {
-    let frontendAttempts = 0;
-    const prompts: string[] = [];
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      prompts.push(prompt);
-      if (prompt.includes('scope: 后端')) return JSON.stringify({
-        repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [{ path: 'src/backend.ts', expected: 'exists' }],
-        findings: [{ question: '后端路由注册在哪里', conclusion: '在 router.ts 注册。', evidence: [{ path: 'src/backend.ts', lines: '1', excerpt: 'router.register' }] }],
-      });
-      frontendAttempts += 1;
-      return JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] });
-    });
-    const t = buildPlanningTools(deps({ spawnPrefetch })).find(tool => tool.name === 'planning_prefetch')! as unknown as {
-      execute(args: unknown): Promise<Record<string, unknown>>;
-    };
-    const result = await t.execute({ tasks: [
-      { scope: '后端', facts: ['后端路由注册在哪里'] },
-      { scope: '前端', facts: ['表单字段从哪里读取'] },
-    ] });
-    expect(frontendAttempts).toBe(2);
-    expect(prompts[2]).toContain('Retry after validation failure');
-    expect(result).toMatchObject({ partial: true, failedTasks: [expect.objectContaining({
-      scope: '前端', attempts: 2, error: expect.stringContaining('requested facts[0]'),
-    })] });
-    expect((result.tasks as Array<{ scope: string }>).map(task => task.scope)).toEqual(['后端']);
-    expect((result.manifest as { findings: Array<{ question: string }> }).findings.map(item => item.question)).toEqual(['后端路由注册在哪里']);
-  });
-  it('planning_prefetch: 两次格式校验失败后 AggregateError 点名每个 scope 与原因', async () => {
-    const spawnPrefetch = vi.fn(async () => 'not JSON');
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const error = await t.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] }).then(
-      () => undefined, value => value as AggregateError,
-    );
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(error?.message).toContain('Inspect the scope-specific causes');
-    expect(error?.message).toContain('tasks[0] scope="后端"');
-    expect(error?.message).toContain('manifest validation failed');
-    expect(error?.message).toContain('tasks[1] scope="前端"');
-    expect(error?.errors.join('\n')).toContain('tasks[0] scope="后端"');
-    expect(error?.errors.join('\n')).toContain('tasks[1] scope="前端"');
-    expect(error?.errors.join('\n')).toContain('manifest validation failed');
-    expect(spawnPrefetch).toHaveBeenCalledTimes(4);
-  });
-  it('planning_prefetch: tasks[] 指向不同目录 → 按捕获目标拒绝且不派发', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] }));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({ tasks: [{ scope: 'a', repoPath: TEST_REPO }, { scope: 'b', repoPath: OTHER_TEST_REPO }] });
-    expect(res).toMatchObject({ ok: false, retriable: true, code: 'workspace-mismatch', expectedPath: TEST_REPO });
-    expect(String(res.nextAction)).toContain(TEST_REPO);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: scope 与 tasks 均缺 → 结构化 retriable（空参不自纠不返回）', async () => {
-    const tools = buildPlanningTools(deps({ spawnPrefetch: vi.fn() }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({});
-    expect(res).toMatchObject({ ok: false, retriable: true });
-    expect(String(res.error)).toMatch(/non-empty scope/);
-    expect(String(res.nextAction)).toContain('Do not treat this error as a result');
-    expect(res.example).toHaveProperty('tasks');
-  });
-  it('planning_prefetch: 未给 category → 默认 code，单任务派发一次', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ scope: '登录模块', repoPath: TEST_REPO });
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-    expect(String(spawnPrefetch.mock.calls[0]![0])).toContain('category: code');
-  });
-  it('planning_prefetch: code 超过 2 个 → retriable，未派发任何子代理', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({
-      tasks: [
-        { category: 'code', scope: 'a' }, { category: 'code', scope: 'b' }, { category: 'code', scope: 'c' },
-      ],
-    });
-    expect(res).toMatchObject({ ok: false, retriable: true });
-    expect(String(res.error)).toContain('code 3/2');
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: 2 个 code + 2 个 doc → 正常派发 4 次', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] }));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({
-      tasks: [
-        { category: 'code', scope: 'a' }, { category: 'code', scope: 'b' },
-        { category: 'doc', scope: 'c' }, { category: 'doc', scope: 'd' },
-      ],
-    });
-    expect(res.ok).toBe(true);
-    expect(spawnPrefetch).toHaveBeenCalledTimes(4);
-  });
-  it('planning_prefetch: 总数超过 4 → retriable，未派发任何子代理', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    const res = await t.execute({
-      tasks: [
-        { category: 'code', scope: 'a' }, { category: 'code', scope: 'b' },
-        { category: 'code', scope: 'c' }, { category: 'code', scope: 'd' },
-        { category: 'doc', scope: 'e' },
-      ],
-    });
-    expect(res).toMatchObject({ ok: false, retriable: true });
-    expect(String(res.error)).toContain('total 5/4');
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: 非法 category 被参数 schema 拒绝并点名索引与允许值', async () => {
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
-    await expect(t.execute({ tasks: [{ category: 'code', scope: 'a' }, { category: 'sql', scope: 'b' }] }))
-      .rejects.toThrow(/tasks\[1\]\.category.*code.*doc/);
-    expect(spawnPrefetch).not.toHaveBeenCalled();
-  });
-  it('planning_prefetch: doc child inspects repository documents and leaves KB reads to parent', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify({ repo: { localPath: TEST_REPO, dirtyFiles: [] }, files: [] }));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await t.execute({ category: 'doc', scope: '验收说明', repoPath: TEST_REPO });
-    const prompt = String(spawnPrefetch.mock.calls[0]![0]);
-    expect(prompt).toContain('category: doc');
-    expect(prompt).toContain('仓库文档');
-    expect(prompt).not.toContain('wiki_search');
-    expect(prompt).not.toContain('wiki_read');
-    const description = String(tools.find((x) => x.name === 'planning_prefetch')?.description);
-    expect(description).toContain('doc tasks inspect repository documents only');
-    expect(description).toContain('KB evidence stays with the parent');
-    expect(description).not.toContain('wiki_search/wiki_read');
-  });
-  it('planning_prefetch: exec.agent/signal 经 ToolRunContext 透传给 spawnPrefetch（子代理缝血缘+取消通道）', async () => {
-    const spawnPrefetch = vi.fn(async (_prompt: string, _ws?: string, _parent?: unknown, _signal?: unknown) => JSON.stringify(baseChecklist.manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-    const parentAgent = { id: 'agent-main' };
-    const signal = new AbortController().signal;
-    await t.execute({ scope: 's', repoPath: TEST_REPO }, { agent: parentAgent, signal });
-    // 位置参数：(prompt, workspaceDir, parentAgent, signal)
-    const call = spawnPrefetch.mock.calls[0]!;
-    expect(call[1]).toBe(TEST_REPO);
-    expect(call[2]).toBe(parentAgent);
-    expect(call[3]).toBe(signal);
   });
   it('planning_checklist_save: restoreRef（前缀内）覆盖原页，不产生重复页', async () => {
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })), read: async (path: string) => ({ path, rawMd: formatChecklistBody(baseChecklist) }) } as unknown as WikiVaultClient;
@@ -1698,557 +1441,9 @@ describe('planning tools', () => {
     expect(body).toContain('## 占位策略');
   });
 
-  const collectedOutput = JSON.stringify({
-    status: 'collected',
-    summary: '采到登录模块 3 页 PRD',
-    markdown: '# 登录\n账号密码登录\n# 注册\n手机号注册',
-    screenshots: [{ name: 'login.png', base64: 'aGVsbG8=' }],
-  });
-
-  it('planning_prd_collect: same-origin authorized KB page uses native read and saves readable slices', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    const sourcePath = 'projects/repo/source-docs/spec.md';
-    pages.set(sourcePath, '# Product spec\nNative KB body');
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: `https://kb.example/#/page/${sourcePath}` }) as { status: string; url: string; summary: string; pages: string[] };
-
-    expect(result.status).toBe('collected');
-    expect(result.url).toBe(`https://kb.example/#/page/${sourcePath}`);
-    expect(result.summary).toContain(sourcePath);
-    expect(spawnPrdCollect).not.toHaveBeenCalled();
-    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toBe(sourcePath);
-    expect(result.pages.length).toBeGreaterThan(0);
-    expect(result.pages.every(path => pages.has(path))).toBe(true);
-    expect(result.pages.map(path => pages.get(path)).join('\n')).toContain('Native KB body');
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toContain('manifest');
-  });
-
-  it('planning_prd_collect: external URL with the same path remains on the external collector', async () => {
-    const { wiki } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: 'https://foreign.example/#/page/projects/repo/source-docs/spec.md' }) as { status: string };
-
-    expect(result.status).toBe('collected');
-    expect(spawnPrdCollect).toHaveBeenCalledTimes(1);
-    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => path === 'projects/repo/source-docs/spec.md')).toBe(false);
-  });
-
-  it.each([
-    ['sibling repository', 'https://kb.example/#/page/projects/dsh-dashboard-copy/checklists/spec.md'],
-    ['encoded traversal', 'https://kb.example/#/page/projects/repo/source-docs/%2e%2e%2fsecrets.md'],
-    ['invalid encoding', 'https://kb.example/#/page/projects/repo/source-docs/%ZZ.md'],
-    ['extra route query', 'https://kb.example/#/page/projects/repo/source-docs/spec.md?next=/page/other'],
-  ])('planning_prd_collect: rejects same-origin %s without external fallback', async (_name, url) => {
-    const { wiki } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const tool = tools.find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    await expect(tool.execute({ url })).rejects.toThrow(/kb-rejected/);
-    expect(spawnPrdCollect).not.toHaveBeenCalled();
-    expect(wiki.read).not.toHaveBeenCalled();
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: empty native KB content fails closed', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    const sourcePath = 'projects/repo/checklists/empty.md';
-    pages.set(sourcePath, ' \n\t');
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/kb-rejected/);
-    expect(spawnPrdCollect).not.toHaveBeenCalled();
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: malformed or NUL-bearing native read fails closed', async () => {
-    const { wiki } = makeMemoryWiki();
-    const sourcePath = 'projects/repo/source-docs/malformed.md';
-    (wiki.read as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ path: sourcePath, content: '# wrong response shape' });
-    const tool = buildPlanningTools(deps({ wiki })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/malformed source page read/);
-    expect(wiki.write).not.toHaveBeenCalled();
-
-    (wiki.read as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ path: sourcePath, rawMd: `invalid${String.fromCharCode(0)}markdown` });
-    await expect(tool.execute({ url: `https://kb.example/#/page/${sourcePath}` })).rejects.toThrow(/malformed source page read/);
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: external collector rejects actual NUL bytes in Markdown', async () => {
-    const { wiki } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => JSON.stringify({
-      status: 'collected', summary: 's', markdown: `# Spec${String.fromCharCode(0)}invalid`,
-    }));
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-
-    await expect(tool.execute({ url: 'https://modao.cc/app/nul-markdown' })).rejects.toThrow(/non-empty Markdown/);
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: native source read failure returns blocked with the storage error', async () => {
-    const { wiki } = makeMemoryWiki();
-    (wiki.read as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new WikiError('kb-unreachable', 503, 'native page unavailable'));
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: 'https://kb.example/#/page/projects/repo/source-docs/unavailable.md' }) as { status: string; summary: string; pages?: string[] };
-
-    expect(result.status).toBe('blocked');
-    expect(result.summary).toContain('native page unavailable');
-    expect(result.pages).toEqual([]);
-    expect(spawnPrdCollect).not.toHaveBeenCalled();
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: cancellation during native read prevents all writes', async () => {
-    const { wiki } = makeMemoryWiki();
-    let resolveRead!: (value: { path: string; rawMd: string }) => void;
-    (wiki.read as ReturnType<typeof vi.fn>).mockImplementation(() => new Promise(resolve => { resolveRead = resolve; }));
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-    const controller = new AbortController();
-    const pending = tool.execute({ url: 'https://kb.example/#/page/projects/repo/source-docs/spec.md' }, { signal: controller.signal });
-
-    await Promise.resolve();
-    controller.abort(new Error('planning collection cancelled'));
-
-    await expect(pending).rejects.toThrow('planning collection cancelled');
-    resolveRead({ path: 'projects/repo/source-docs/spec.md', rawMd: '# Spec\nbody' });
-    expect(wiki.write).not.toHaveBeenCalled();
-    expect(spawnPrdCollect).not.toHaveBeenCalled();
-  });
-
-  it('planning_prd_collect: cancellation during an in-flight slice write stops promptly without a manifest', async () => {
-    const { wiki } = makeMemoryWiki();
-    let resolveWrite!: (value: { path: string }) => void;
-    let signalWriteStarted!: () => void;
-    const writeStarted = new Promise<void>(resolve => { signalWriteStarted = resolve; });
-    (wiki.write as ReturnType<typeof vi.fn>).mockImplementationOnce((path: string) => {
-      signalWriteStarted();
-      return new Promise(resolve => { resolveWrite = resolve; });
-    });
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-    const controller = new AbortController();
-    const pending = tool.execute({ url: 'https://modao.cc/app/cancel-write' }, { signal: controller.signal });
-
-    await writeStarted;
-    controller.abort(new Error('planning collection cancelled'));
-    const cancelledBeforeWriteSettled = await Promise.race([
-      pending.then(() => true, () => true),
-      new Promise<boolean>(resolve => setTimeout(() => resolve(false), 0)),
-    ]);
-    resolveWrite({ path: String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]) });
-
-    await expect(pending).rejects.toThrow('planning collection cancelled');
-    expect(cancelledBeforeWriteSettled).toBe(true);
-    expect(wiki.write).toHaveBeenCalledTimes(1);
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
-  });
-
-  it('planning_prd_collect: URL prefix collisions and retries use distinct paths without overwriting history', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-    const urlA = `https://modao.cc/app/${'a'.repeat(48)}/one`;
-    const urlB = `https://modao.cc/app/${'a'.repeat(48)}/two`;
-    const first = await tool.execute({ url: urlA }) as { pages: string[] };
-    const retry = await tool.execute({ url: urlA }) as { pages: string[] };
-    const collision = await tool.execute({ url: urlB }) as { pages: string[] };
-    const allPages = [...first.pages, ...retry.pages, ...collision.pages];
-
-    expect(new Set(allPages).size).toBe(allPages.length);
-    expect(first.pages.every(path => pages.has(path))).toBe(true);
-    expect(retry.pages.some(path => first.pages.includes(path))).toBe(false);
-    expect(collision.pages.some(path => first.pages.includes(path) || retry.pages.includes(path))).toBe(false);
-  });
-
-  it('planning_prd_collect: reconciles a committed slice when its write response is lost', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    let persistedPath = '';
-    (wiki.write as ReturnType<typeof vi.fn>).mockImplementationOnce(async (path: string, content: string) => {
-      persistedPath = path;
-      pages.set(path, content);
-      throw new WikiError('kb-unreachable', 503, 'response lost after server commit');
-    });
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: 'https://modao.cc/app/commit-then-error' }) as { status: string; pages?: string[]; summary: string };
-
-    expect(result.status).toBe('collected');
-    expect(result.pages).toContain(persistedPath);
-    expect(pages.has(persistedPath)).toBe(true);
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.filter(([path]) => path === persistedPath)).toHaveLength(1);
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(true);
-  });
-
-  it('planning_prd_collect: later slice write failure reports written pages and error; retry is isolated', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    const body = `# First\n${'a'.repeat(40_000)}\n# Second\n${'b'.repeat(40_000)}`;
-    const spawnPrdCollect = vi.fn(async () => JSON.stringify({ status: 'collected', summary: 'large spec', markdown: body }));
-    let writeCount = 0;
-    (wiki.write as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, content: string) => {
-      writeCount += 1;
-      if (writeCount === 2) throw new WikiError('kb-unreachable', 503, 'second slice write failed');
-      pages.set(path, content);
-      return { path };
-    });
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const failed = await tool.execute({ url: 'https://modao.cc/app/large-spec' }) as { status: string; pages?: string[]; summary: string };
-    expect(failed.status).toBe('blocked');
-    expect(failed.pages).toHaveLength(1);
-    expect(failed.summary).toContain('second slice write failed');
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
-    const oldPartialPath = failed.pages![0]!;
-    const oldPartialBody = pages.get(oldPartialPath);
-
-    (wiki.write as ReturnType<typeof vi.fn>).mockImplementation(async (path: string, content: string) => {
-      pages.set(path, content);
-      return { path };
-    });
-    const retried = await tool.execute({ url: 'https://modao.cc/app/large-spec' }) as { status: string; pages: string[] };
-
-    expect(retried.status).toBe('collected');
-    expect(retried.pages).toHaveLength(2);
-    expect(retried.pages).not.toContain(oldPartialPath);
-    expect(pages.get(oldPartialPath)).toBe(oldPartialBody);
-  });
-
-  it('planning_prd_collect: mismatched slice readback blocks collection before completion manifest', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    (wiki.read as ReturnType<typeof vi.fn>).mockImplementationOnce(async (path: string) => ({ path, rawMd: 'tampered readback' }));
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: 'https://modao.cc/app/verify' }) as { status: string; pages?: string[]; summary: string };
-
-    expect(result.status).toBe('blocked');
-    expect(result.pages).toEqual([]);
-    expect(result.summary).toMatch(/readback|回读/i);
-    expect(result.summary).toContain('写入状态不确定的页面：');
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls.some(([path]) => String(path).includes('manifest'))).toBe(false);
-    expect(pages.size).toBe(1);
-  });
-
-  it('planning_prd_collect: manifest readback mismatch blocks collected status', async () => {
-    const { wiki, pages } = makeMemoryWiki();
-    (wiki.read as ReturnType<typeof vi.fn>).mockImplementation(async (path: string) => {
-      const rawMd = pages.get(path);
-      if (rawMd === undefined) throw new WikiError('kb-rejected', 404, `page not found: ${path}`);
-      return { path, rawMd: path.endsWith('-manifest.md') ? `${rawMd}tampered` : rawMd };
-    });
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tool = buildPlanningTools(deps({ wiki, spawnPrdCollect })).find(x => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-
-    const result = await tool.execute({ url: 'https://modao.cc/app/manifest-verify' }) as { status: string; pages?: string[]; summary: string };
-
-    expect(result.status).toBe('blocked');
-    expect(result.pages!.length).toBeGreaterThan(0);
-    expect(result.pages!.every(path => !path.endsWith('-manifest.md'))).toBe(true);
-    expect(result.summary).toContain('manifest readback mismatch');
-    expect(result.summary).toContain('写入状态不确定的页面：');
-    expect([...pages.keys()].some(path => path.endsWith('-manifest.md'))).toBe(true);
-  });
-
-  it('planning_prd_collect: collected → 切片写入并回读 source-docs 页', async () => {
-    const { wiki } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown, exec?: unknown): Promise<unknown> };
-    const res = await t.execute({ url: 'https://modao.cc/app/x' }, { agent: { id: 'm' }, signal: new AbortController().signal }) as { ok: true; status: string; pages: string[] };
-    expect(res.status).toBe('collected');
-    expect((spawnPrdCollect.mock.calls[0] as unknown as unknown[])[2]).toBe('https://modao.cc/app/x');
-    expect(res.pages.length).toBeGreaterThanOrEqual(1);
-    expect(res.pages[0]).toMatch(/^projects\/repo\/source-docs\/.+\.md$/);
-    const writes = (wiki.write as ReturnType<typeof vi.fn>).mock.calls;
-    expect(String(writes[0]?.[1] ?? '')).toContain('https://modao.cc/app/x'); // 溯源（每片头部均带）
-    expect(String(writes[writes.length - 2]?.[1] ?? '')).toContain('data:image/png;base64,aGVsbG8='); // 截图内嵌（末片）
-    expect((wiki.read as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(res.pages.length);
-  });
-  it('planning_prd_collect: blocked（登录态）→ 返回分类引导，不写 KB', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const spawnPrdCollect = vi.fn(async () => JSON.stringify({ status: 'blocked', blockedReason: '登录态', summary: '页面要求登录' }));
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ url: 'https://ccnfn01oxywo.feishu.cn/docx/a' }) as { ok: true; status: string; blockedReason: string; guidance: string };
-    expect(res.status).toBe('blocked');
-    expect(res.blockedReason).toBe('登录态');
-    expect(res.guidance).toContain('登录');
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(0);
-  });
-  it('planning_prd_collect: 截图 >5MB → degraded 留痕，页仍写入', async () => {
-    const big = 'A'.repeat(5 * 1024 * 1024 * 1.1); // base64 超 5MB
-    const { wiki } = makeMemoryWiki();
-    const spawnPrdCollect = vi.fn(async () => JSON.stringify({ status: 'collected', summary: 's', markdown: '# A\nx', screenshots: [{ name: 'big.png', base64: big }] }));
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ url: 'https://modao.cc/app/y' }) as { ok: true; degraded: boolean };
-    expect(res.degraded).toBe(true);
-    const body = String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] ?? '');
-    expect(body).not.toContain(big);
-    expect(body).toContain('degraded');
-  });
-  it('planning_prd_collect: 子代理输出非法 JSON → 抛错', async () => {
-    const spawnPrdCollect = vi.fn(async () => 'not json');
-    const tools = buildPlanningTools(deps({ spawnPrdCollect }));
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await expect(t.execute({ url: 'https://modao.cc/app/z' })).rejects.toThrow(/valid JSON/);
-  });
-  it('planning_prd_collect: 无规划会话工作区（resolveWorkspaceDir 缺失 → undefined）→ fail-loud 拒绝，不派子代理', async () => {
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const { resolveWorkspaceDir: _rw, ...noWs } = deps({ spawnPrdCollect });
-    const tools = buildPlanningTools(noWs);
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await expect(t.execute({ url: 'https://modao.cc/app/x' })).rejects.toThrow(/workspace-missing|规划会话/);
-    expect(spawnPrdCollect).not.toHaveBeenCalled(); // 派发前拦下
-  });
-  it('planning_prd_collect: KB 不可达（collected 产物无处落）→ 整条降级 blocked + 引导，不产生半截页', async () => {
-    const wiki = { write: vi.fn(async () => { const e = new Error('kb-unreachable'); (e as { code?: string }).code = 'kb-unreachable'; throw e; }) } as unknown as WikiVaultClient;
-    const spawnPrdCollect = vi.fn(async () => collectedOutput);
-    const tools = buildPlanningTools(deps({ wiki, spawnPrdCollect }));
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    const res = await t.execute({ url: 'https://modao.cc/app/x' }) as { ok: true; status: string; blockedReason: string; summary: string; guidance: string; pages?: string[] };
-    expect(res.status).toBe('blocked');
-    expect(res.blockedReason).toBe('其他');
-    expect(res.guidance).toContain('知识库不可达');
-    expect(res.pages).toEqual([]); // 不返回半截片段，但显式报告已写入集合为空
-  });
-  it('planning_prd_collect: 缝未注入（spawnPrdCollect 缺失）→ not wired 硬失败', async () => {
-    const tools = buildPlanningTools(deps());
-    const t = tools.find((x) => x.name === 'planning_prd_collect')! as unknown as { execute(args: unknown): Promise<unknown> };
-    await expect(t.execute({ url: 'https://modao.cc/app/x' })).rejects.toThrow(/not wired/);
-  });
 });
 
 const SWARM_NEXT = '向用户征求确认';
-
-describe('planning_prefetch: 结果体积预算与 evidence 去重', () => {
-  type Evidence = { path: string; lines?: string; excerpt?: string };
-  type PrefetchRes = {
-    ok: true;
-    manifest: { files: Array<{ path: string }>; findings?: Array<{ question: string; conclusion: string; evidence: Evidence[] }> };
-    tasks: Array<Record<string, unknown>>;
-    truncated?: { excerptLimit: number; anchorsOnly: boolean; omittedExcerptChars: number; omittedFindings?: number; omittedFiles?: number; notice?: string; excerptsPerFinding?: number };
-    partial?: boolean;
-    failedTasks?: Array<{ scope: string; attempts: number; error: string }>;
-    degraded?: string[];
-    pagePath?: string;
-    pagePathError?: string;
-  };
-  const makeManifest = (scope: string, findingCount: number, evidencePerFinding: number, excerptLen: number, pathPad = 0) => ({
-    repo: { localPath: TEST_REPO, dirtyFiles: [] },
-    files: [],
-    findings: Array.from({ length: findingCount }, (_, i) => ({
-      question: `${scope} Q${i}`,
-      conclusion: `${scope} C${i}`,
-      evidence: Array.from({ length: evidencePerFinding }, (_, j) => ({
-        path: pathPad > 0 ? `src/${scope}/${'p'.repeat(pathPad)}-${i}-${j}.ts` : `src/${scope}/f-${i}-${j}.ts`,
-        lines: `${j + 1}-${j + 5}`,
-        excerpt: 'E'.repeat(excerptLen),
-      })),
-    })),
-  });
-  const runPrefetch = async (tools: ReturnType<typeof buildPlanningTools>, args: unknown): Promise<PrefetchRes> => {
-    const t = tools.find((x) => x.name === 'planning_prefetch')! as unknown as { execute(a: unknown): Promise<PrefetchRes> };
-    return t.execute(args);
-  };
-  const fanoutSpawn = (findingCount: number, evidencePerFinding: number, excerptLen: number, pathPad = 0) =>
-    vi.fn(async (prompt: string) => {
-      const scope = /scope: (.+)/.exec(prompt)?.[1]?.trim() ?? '';
-      return JSON.stringify(makeManifest(scope, findingCount, evidencePerFinding, excerptLen, pathPad));
-    });
-
-  it('小结果：返回完整 manifest 和 task summary，无 truncated / pagePath', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(makeManifest('登录', 1, 1, 20)));
-    const tools = buildPlanningTools(deps({ spawnPrefetch, wiki }));
-    const res = await runPrefetch(tools, { scope: '登录', repoPath: TEST_REPO });
-    expect(res.truncated).toBeUndefined();
-    expect(res.pagePath).toBeUndefined();
-    expect(res.tasks[0]).toEqual({ scope: '登录', files: 0, findings: 1, reusedFindings: 0 });
-    expect(wiki.write).not.toHaveBeenCalled();
-  });
-
-  it('大结果：compact 级每 finding 留一条摘录、其余退锚点，tasks 计数化，并落 KB pagePath', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(3, 3, 2000), wiki }));
-    const res = await runPrefetch(tools, { tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.truncated).toBeDefined();
-    expect([300, 200, 120]).toContain(res.truncated!.excerptLimit);
-    expect(res.truncated!.anchorsOnly).toBe(false);
-    expect(res.truncated!.excerptsPerFinding).toBe(1);
-    expect(res.truncated!.notice).toContain('planning_memory_recall');
-    expect(res.truncated!.notice).toContain('pagePath');
-    expect(res.truncated!.notice).toMatch(/only if a required conclusion remains unsupported/i);
-    expect(res.truncated!.notice).toContain('nextOffset');
-    expect(res.truncated!.notice).not.toContain('wiki_read');
-    expect(res.manifest.findings).toHaveLength(6);
-    for (const finding of res.manifest.findings!) {
-      // 每条 finding 只有第一条 evidence 带摘录，其余只留 path/lines
-      expect(finding.evidence[0]).toHaveProperty('excerpt');
-      expect((finding.evidence[0]!.excerpt ?? '').length).toBeLessThanOrEqual(res.truncated!.excerptLimit + 1);
-      for (const anchor of finding.evidence.slice(1)) {
-        expect(anchor).not.toHaveProperty('excerpt');
-        expect(anchor.path).toBeTruthy();
-        expect(anchor.lines).toBeTruthy();
-      }
-    }
-    // tasks[] 降级为计数对象，不再携带完整 manifest
-    expect(res.tasks[0]).not.toHaveProperty('manifest');
-    expect(res.tasks[0]).toEqual({ scope: '后端', files: 0, findings: 3, reusedFindings: 0 });
-    // 完整（未降级）结果落 source-docs 页
-    const writes = (wiki.write as ReturnType<typeof vi.fn>).mock.calls;
-    expect(writes).toHaveLength(1);
-    expect(String(writes[0]![0])).toMatch(/source-docs\/prefetch-/);
-    expect(res.pagePath).toBe(String(writes[0]![0]));
-    expect(String(writes[0]![1])).toContain('# Prefetch evidence');
-    expect(String(writes[0]![1])).toContain('E'.repeat(2000)); // 页内存完整 excerpt
-    const canonicalJson = String(writes[0]![1]).split('```json\n')[1]?.split('\n```')[0];
-    expect(JSON.parse(canonicalJson!).tasks[0]).toEqual({ scope: '后端', files: 0, findings: 3, reusedFindings: 0 });
-  });
-
-  it('near-budget compact response stays within budget after adding pagePath', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(4, 1, 3000, 7006), wiki }));
-    const res = await runPrefetch(tools, { scope: 'near' });
-    const withoutPagePath = { ...res };
-    delete withoutPagePath.pagePath;
-
-    expect(res.pagePath).toBe(String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]));
-    expect(JSON.stringify(withoutPagePath).length).toBeGreaterThan(29_000);
-    expect(JSON.stringify(res).length).toBeLessThanOrEqual(30_000);
-  });
-
-  it('anchors 级：compact 仍超预算时 evidence 只保留 path/lines（anchorsOnly=true）', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(14, 6, 600, 200), wiki }));
-    const res = await runPrefetch(tools, { tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.truncated!.anchorsOnly).toBe(true);
-    expect(res.truncated!.notice).toContain('planning_memory_recall');
-    expect(res.truncated!.notice).toContain('pagePath');
-    expect(res.truncated!.notice).toMatch(/only if a required conclusion remains unsupported/i);
-    expect(res.truncated!.notice).toContain('nextOffset');
-    expect(res.truncated!.notice).not.toContain('wiki_read');
-    const finding = res.manifest.findings![0]!;
-    expect(finding.question).toBeTruthy();
-    expect(finding.conclusion).toBeTruthy();
-    const ev = finding.evidence[0]!;
-    expect(ev).toHaveProperty('path');
-    expect(ev).not.toHaveProperty('excerpt');
-  });
-
-  it('pathological anchors payload stays bounded and points to the complete canonical page', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const pathological = {
-      repo: { localPath: TEST_REPO, dirtyFiles: [] },
-      files: Array.from({ length: 280 }, (_, i) => ({ path: `src/baseline-${i}-${'f'.repeat(40)}.ts`, expected: 'exists' as const })),
-      findings: Array.from({ length: 360 }, (_, i) => ({
-        question: `Question ${i} ${'q'.repeat(80)}`,
-        conclusion: `Conclusion ${i} ${'c'.repeat(100)}`,
-        evidence: [{ path: `src/path-${i}.ts`, lines: '1-2', excerpt: 'E'.repeat(1200) }],
-      })),
-    };
-    const tools = buildPlanningTools(deps({ spawnPrefetch: vi.fn(async () => JSON.stringify(pathological)), wiki }));
-    const res = await runPrefetch(tools, { scope: 'pathological' });
-    const writes = (wiki.write as ReturnType<typeof vi.fn>).mock.calls;
-    const canonicalJson = String(writes[0]?.[1]).split('```json\n')[1]?.split('\n```')[0];
-
-    expect(writes).toHaveLength(1);
-    expect(res.pagePath).toBe(String(writes[0]?.[0]));
-    expect(JSON.stringify(res).length).toBeLessThanOrEqual(30_000);
-    expect(JSON.parse(canonicalJson!).manifest.findings).toHaveLength(360);
-    expect(String(writes[0]?.[1])).toContain('Question 359');
-    expect(res.truncated?.anchorsOnly).toBe(true);
-    expect(res.manifest.findings!.length).toBeGreaterThan(0);
-    expect(res.manifest.findings!.length).toBeLessThan(360);
-    expect(res.manifest.files.length).toBeGreaterThan(0);
-    expect(res.manifest.files.length).toBeLessThan(280);
-    expect(res.truncated?.omittedFindings).toBe(360 - res.manifest.findings!.length);
-    expect(res.truncated?.omittedFiles).toBe(280 - res.manifest.files.length);
-    expect(res.truncated?.notice).toContain('pagePath');
-    expect(res.tasks[0]).not.toHaveProperty('manifest');
-  });
-
-  it('降级时保留 partial / failedTasks（不能把有缺口的预取当完整）', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      if (prompt.includes('scope: 前端')) throw new Error('child crashed');
-      return JSON.stringify(makeManifest('后端', 6, 3, 2000));
-    });
-    const tools = buildPlanningTools(deps({ spawnPrefetch, wiki }));
-    const res = await runPrefetch(tools, { tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.truncated).toBeDefined();
-    expect(res.partial).toBe(true);
-    expect(res.failedTasks).toEqual([expect.objectContaining({ scope: '前端', attempts: 1, error: expect.stringContaining('provider invocation failed') })]);
-    expect(res.tasks[0]).toEqual({ scope: '后端', files: 0, findings: 6, reusedFindings: 0 });
-  });
-
-  it('KB 写入失败（kb-unreachable）→ 不抛错，返回降级结果且无 pagePath', async () => {
-    const wiki = { write: vi.fn(async () => { const e = new Error('kb-unreachable'); (e as { code?: string }).code = 'kb-unreachable'; throw e; }) } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(3, 3, 2000), wiki }));
-    const res = await runPrefetch(tools, { tasks: [{ scope: '后端' }, { scope: '前端' }] });
-    expect(res.truncated).toBeDefined();
-    expect(res.pagePath).toBeUndefined();
-    expect(res.pagePathError).toContain('kb-unreachable');
-    // 没写出页面就不能让主 agent 按 pagePath 去找全文，notice 必须改写。
-    expect(res.truncated!.notice).toContain('KB write failed');
-    expect(res.truncated!.notice).not.toContain('wiki_read');
-  });
-
-  it('oversized result write observes cancellation and cannot report success afterward', async () => {
-    const controller = new AbortController();
-    let finishWrite!: (result: { path: string }) => void;
-    const wiki = {
-      write: vi.fn((_path: string, _body: string, _signal?: AbortSignal) => new Promise<{ path: string }>(resolve => {
-        finishWrite = resolve;
-      })),
-    } as unknown as WikiVaultClient;
-    const tools = buildPlanningTools(deps({ spawnPrefetch: fanoutSpawn(14, 6, 600, 200), wiki }));
-    const tool = tools.find(item => item.name === 'planning_prefetch')! as unknown as {
-      execute(args: unknown, exec?: typeof planningExec): Promise<unknown>;
-    };
-    const pending = tool.execute({ tasks: [{ scope: '后端' }, { scope: '前端' }] }, {
-      ...planningExec, signal: controller.signal,
-    });
-    await vi.waitFor(() => expect(wiki.write).toHaveBeenCalledOnce());
-    expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[2]).toBe(controller.signal);
-    controller.abort(new Error('caller cancelled during overflow page write'));
-    finishWrite({ path: String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]) });
-    await expect(pending).rejects.toThrow('caller cancelled during overflow page write');
-  });
-
-  it('evidence 去重：同一 finding 内 path+lines 相同只留第一条（excerpt 不同也算重复）', async () => {
-    const manifest = {
-      repo: { localPath: TEST_REPO, dirtyFiles: [] },
-      files: [],
-      findings: [{
-        question: 'q', conclusion: 'c',
-        evidence: [
-          { path: 'src/a.ts', lines: '1-2', excerpt: 'first' },
-          { path: 'src/a.ts', lines: '1-2', excerpt: 'second' },
-          { path: 'src/a.ts', lines: '3-4', excerpt: 'third' },
-        ],
-      }],
-    };
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest));
-    const tools = buildPlanningTools(deps({ spawnPrefetch }));
-    const res = await runPrefetch(tools, { scope: 's', repoPath: TEST_REPO });
-    expect(res.manifest.findings![0]!.evidence).toEqual([
-      { path: 'src/a.ts', lines: '1-2', excerpt: 'first' },
-      { path: 'src/a.ts', lines: '3-4', excerpt: 'third' },
-    ]);
-  });
-});
 
 describe('planning_checklist_save: 官方参数 schema 防线（runtime ToolArgsError 在 execute 前拦截）', () => {
   // 三次历史失败载荷（2026-09-21 销服一体清单案例，7 轮失败）：{type:'json'} 时代运行时不设防，
@@ -2599,279 +1794,7 @@ describe('planning_capability_install（仅澄清阶段、需人类显式同意�
   });
 });
 
-describe('planning_prefetch: current-plan finding reuse', () => {
-  type TestFinding = { question: string; conclusion: string; evidence: Array<{ path: string; lines?: string; excerpt: string }> };
-  type TestManifest = {
-    repo: { localPath: string; branch?: string; dirtyFiles: string[] };
-    files: Array<{ path: string; expected: 'exists' | 'absent' | 'content-hash'; note?: string }>;
-    findings: TestFinding[];
-  };
-  type TestResult = {
-    ok: true;
-    manifest: TestManifest;
-    tasks: Array<{ scope: string; files: number; findings: number; reusedFindings: number } & Record<string, unknown>>;
-    partial?: boolean;
-    failedTasks?: Array<{ scope: string; attempts: number; error: string }>;
-  };
-
-  const makeTarget = () => realpathSync(mkdtempSync(join(TEST_REPO_BASE, 'prefetch-cache-target-')));
-  const writeEvidence = (root: string, path: string, contents = 'const proof = true;') => {
-    const absolute = join(root, path);
-    mkdirSync(dirname(absolute), { recursive: true });
-    writeFileSync(absolute, contents);
-  };
-  const finding = (question: string, path: string, conclusion = `verified ${question}`): TestFinding => ({
-    question,
-    conclusion,
-    evidence: path ? [{ path, lines: '1', excerpt: `source for ${question}` }] : [],
-  });
-  const manifest = (root: string, findings: TestFinding[], files: TestManifest['files'] = []): TestManifest => ({
-    repo: { localPath: root, dirtyFiles: [] }, files, findings,
-  });
-  const prefetchTool = (tools: ReturnType<typeof buildPlanningTools>) =>
-    tools.find((tool) => tool.name === 'planning_prefetch')! as unknown as { execute(args: unknown): Promise<TestResult> };
-  const initGitTarget = (root: string) => {
-    execFileSync('git', ['-C', root, 'init', '-q']);
-    execFileSync('git', ['-C', root, 'config', 'user.name', 'Prefetch Test']);
-    execFileSync('git', ['-C', root, 'config', 'user.email', 'prefetch-test@example.invalid']);
-    writeEvidence(root, 'src/proof.ts');
-    execFileSync('git', ['-C', root, 'add', 'src/proof.ts']);
-    execFileSync('git', ['-C', root, 'commit', '--quiet', '-m', 'initial']);
-  };
-
-  it('stores an exact explicit finding and reuses it without starting another child', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/hook.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Where is the hook?', 'src/hook.ts')])));
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
-    const run = prefetchTool(tools);
-
-    await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] });
-    const reused = await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-    expect(cache.findings.size).toBe(1);
-    expect(reused.manifest.findings).toEqual([finding('Where is the hook?', 'src/hook.ts')]);
-    expect(reused.manifest.files).toContainEqual({ path: 'src/hook.ts', expected: 'exists' });
-    expect(reused.manifest.repo).toMatchObject({ localPath: repo, dirtyFiles: [] });
-    expect(reused.tasks).toEqual([{ scope: 'hook lookup', files: 1, findings: 1, reusedFindings: 1 }]);
-    expect(reused.tasks[0]).not.toHaveProperty('manifest');
-  });
-
-  it('normalizes whitespace for matching but instructs children to repeat each fact verbatim', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/hook.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async (_prompt: string) => JSON.stringify(manifest(repo, [finding('  Where   is the hook?  ', 'src/hook.ts')])));
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
-    const run = prefetchTool(tools);
-
-    await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] });
-    const prompt = String(spawnPrefetch.mock.calls[0]?.[0]);
-    await run.execute({ scope: 'hook lookup', facts: ['  Where   is the hook?  '] });
-
-    expect(prompt).toContain('findings[].question');
-    expect(prompt).toContain('原文');
-    expect(prompt).toContain('折叠连续空白');
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects paraphrased findings for an explicit fact and never caches them', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/hook.ts');
-    const cache = createPrefetchCacheState();
-    const paraphrase = finding('The hook is declared here', 'src/hook.ts');
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [paraphrase])));
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
-    const run = prefetchTool(tools);
-
-    const error = await run.execute({ scope: 'hook lookup', facts: ['Where is the hook?'] }).then(
-      () => undefined, value => value as AggregateError,
-    );
-
-    expect(error).toBeInstanceOf(AggregateError);
-    expect(error?.errors.join('\\n')).toContain('requested facts[0]');
-    expect(error?.errors.join('\\n')).toContain('expected 1 finding(s); received 0');
-    expect(cache.findings.size).toBe(0);
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-  });
-
-  it('dispatches only uncached facts in a mixed request and merges both findings', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/a.ts');
-    writeEvidence(repo, 'src/b.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      if (prompt.includes('1. Fact A')) return JSON.stringify(manifest(repo, [finding('Fact A', 'src/a.ts')]));
-      return JSON.stringify(manifest(repo, [finding('Fact B', 'src/b.ts')], [
-        { path: 'src/a.ts', expected: 'content-hash', note: 'same file was in the child baseline' },
-        { path: 'src/b.ts', expected: 'exists' },
-      ]));
-    });
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
-    const run = prefetchTool(tools);
-
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-    const mixed = await run.execute({ scope: 'facts', facts: ['Fact A', 'Fact B'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(spawnPrefetch.mock.calls[1]?.[0]).toContain('1. Fact B');
-    expect(spawnPrefetch.mock.calls[1]?.[0]).not.toContain('Fact A');
-    expect(mixed.manifest.findings?.map((item) => item.question)).toEqual(expect.arrayContaining(['Fact A', 'Fact B']));
-    expect(mixed.manifest.files.map((file) => file.path)).toEqual(expect.arrayContaining(['src/a.ts', 'src/b.ts']));
-    expect(mixed.manifest.files).toContainEqual({ path: 'src/a.ts', expected: 'exists' });
-    expect(mixed.tasks).toEqual([{ scope: 'facts', files: 2, findings: 2, reusedFindings: 1 }]);
-  });
-
-  it('re-fetches only a finding whose evidence content changed', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/a.ts', 'original A');
-    writeEvidence(repo, 'src/b.ts', 'original B');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async (prompt: string) => {
-      if (spawnPrefetch.mock.calls.length === 1) {
-        return JSON.stringify(manifest(repo, [finding('Fact A', 'src/a.ts'), finding('Fact B', 'src/b.ts') ]));
-      }
-      return JSON.stringify(manifest(repo, [finding('Fact A', 'src/a.ts', 'refreshed A')], [{ path: 'src/a.ts', expected: 'exists' }]));
-    });
-    const tools = buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch }));
-    const run = prefetchTool(tools);
-
-    await run.execute({ scope: 'facts', facts: ['Fact A', 'Fact B'] });
-    writeEvidence(repo, 'src/a.ts', 'changed A');
-    const refreshed = await run.execute({ scope: 'facts', facts: ['Fact A', 'Fact B'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(spawnPrefetch.mock.calls[1]?.[0]).toContain('1. Fact A');
-    expect(spawnPrefetch.mock.calls[1]?.[0]).not.toContain('Fact B');
-    expect(refreshed.manifest.findings).toEqual(expect.arrayContaining([
-      finding('Fact A', 'src/a.ts', 'refreshed A'), finding('Fact B', 'src/b.ts'),
-    ]));
-    expect(refreshed.tasks[0]).toMatchObject({ findings: 2, reusedFindings: 1 });
-  });
-
-  it.each(['empty', 'unreadable', 'outside'] as const)('%s evidence is fetched again instead of cached', async (evidenceKind) => {
-    const repo = makeTarget();
-    const evidencePath = evidenceKind === 'empty' ? '' : evidenceKind === 'outside' ? '../outside-proof.ts' : 'missing.ts';
-    if (evidenceKind === 'outside') writeEvidence(join(repo, '..'), 'outside-proof.ts');
-    const resultFinding = finding('Fact A', evidencePath);
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [resultFinding])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(cache.findings.size).toBe(0);
-  });
-
-  it('clears all findings when the captured target changes', async () => {
-    const firstRepo = makeTarget();
-    const secondRepo = makeTarget();
-    writeEvidence(firstRepo, 'src/proof.ts');
-    writeEvidence(secondRepo, 'src/proof.ts');
-    let activeRepo = firstRepo;
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(activeRepo, [finding('Fact A', 'src/proof.ts', `from ${activeRepo}`)])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => activeRepo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-    activeRepo = secondRepo;
-    const second = await run.execute({ scope: 'facts', facts: ['Fact A'] });
-    activeRepo = firstRepo;
-    const third = await run.execute({ scope: 'facts', facts: ['Fact A'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(3);
-    expect(second.manifest.findings?.[0]?.conclusion).toBe(`from ${secondRepo}`);
-    expect(third.manifest.findings?.[0]?.conclusion).toBe(`from ${firstRepo}`);
-    expect(cache.targetDir).toBe(firstRepo);
-    expect(cache.findings.size).toBe(1);
-  });
-
-  it('does not cache findings when facts[] was omitted', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/proof.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Fact split from scope', 'src/proof.ts')])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-
-    await run.execute({ scope: 'inspect the current behavior' });
-    await run.execute({ scope: 'inspect the current behavior' });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(cache.findings.size).toBe(0);
-  });
-
-  it('keys findings by category as well as normalized fact', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/proof.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Fact A', 'src/proof.ts')])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-
-    await run.execute({ scope: 'source', category: 'code', facts: ['Fact A'] });
-    await run.execute({ scope: 'docs', category: 'doc', facts: ['Fact A'] });
-    await run.execute({ scope: 'source', category: 'code', facts: ['Fact A'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(2);
-    expect(cache.findings.size).toBe(2);
-  });
-
-  it('refreshes branch and dirty-file metadata for cache-only results', async () => {
-    const repo = makeTarget();
-    initGitTarget(repo);
-    const branch = execFileSync('git', ['-C', repo, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).trim();
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Fact A', 'src/proof.ts')])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-    writeEvidence(repo, 'unrelated.txt', 'unrelated dirty file');
-    const cached = await run.execute({ scope: 'facts', facts: ['Fact A'] });
-
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-    expect(cached.manifest.repo.branch).toBe(branch);
-    expect(cached.manifest.repo.dirtyFiles).toContain('unrelated.txt');
-    expect(cached.manifest.repo.dirtyFiles).not.toContain('src/proof.ts');
-  });
-
-  it('fails closed when Git metadata for a cached-only repository cannot be read', async () => {
-    const repo = makeTarget();
-    initGitTarget(repo);
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Fact A', 'src/proof.ts')])));
-    const run = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-    await run.execute({ scope: 'facts', facts: ['Fact A'] });
-
-    // Keep repo-root validation healthy while making the status/index probe unreadable.
-    writeFileSync(join(repo, '.git', 'index'), 'invalid Git index');
-    const cached = await run.execute({ scope: 'facts', facts: ['Fact A'] }).then((value) => value, () => null);
-    expect(cached && (cached as unknown as { ok?: boolean }).ok).not.toBe(true);
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects missing workspaces and mismatched repositories before looking up cached facts', async () => {
-    const repo = makeTarget();
-    writeEvidence(repo, 'src/proof.ts');
-    const cache = createPrefetchCacheState();
-    const spawnPrefetch = vi.fn(async () => JSON.stringify(manifest(repo, [finding('Fact A', 'src/proof.ts')])));
-    const validRun = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-    await validRun.execute({ scope: 'facts', facts: ['Fact A'] });
-    const lookup = vi.spyOn(cache.findings, 'get');
-
-    const missingRun = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => null, resolvePrefetchCache: () => cache, spawnPrefetch })));
-    const missing = await missingRun.execute({ scope: 'facts', facts: ['Fact A'] });
-    const mismatchRun = prefetchTool(buildPlanningTools(deps({ resolveWorkspaceDir: () => repo, resolvePrefetchCache: () => cache, spawnPrefetch })));
-    const mismatch = await mismatchRun.execute({ scope: 'facts', facts: ['Fact A'], repoPath: OTHER_TEST_REPO });
-
-    expect(missing).toMatchObject({ ok: false, code: 'workspace-missing' });
-    expect(mismatch).toMatchObject({ ok: false, code: 'workspace-mismatch' });
-    expect(lookup).not.toHaveBeenCalled();
-    expect(spawnPrefetch).toHaveBeenCalledTimes(1);
-  });
-
+describe('planning_checklist_save: checklist 差异补充确认', () => {
   it('rejects checklist differences that render as identical text', () => {
     const before = { ...baseChecklist, spec: { ...baseChecklist.spec, solution: '保留旧数据\n删除账户' } };
     const after = { ...baseChecklist, spec: { ...baseChecklist.spec, solution: '保留旧数据 ↵ 删除账户' } };

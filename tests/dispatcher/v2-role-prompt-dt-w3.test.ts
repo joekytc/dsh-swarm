@@ -957,8 +957,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain(policyRef.id);
     expect(prompt).toContain(codeDigest);
     expect(prompt).toContain(worktreeDir);
-    expect(prompt).toContain("needs-evidence");
-    expect(prompt).toContain("method-revision-required");
+    expect(prompt).toContain("delivery rules: plan-coverage, review-target-current, method-evidence");
     expect(prompt).not.toContain("## Legacy execution contract");
     expect(prompt).not.toContain("## Legacy execution duties");
   });
@@ -1735,8 +1734,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${dt.id}; contractVersion=v2; scenario=续跑`);
     expect(prompt).toContain("## 本轮任务");
     expect(prompt).toContain("ocr is installed now; continue the same review.");
-      expect(prompt).toContain("- 阻塞原因=review-tool-unavailable: ocr was not installed");
-      expect(prompt).toContain("- 解阻记录=Human approved resuming the DT review.");
+    expect(prompt).toContain("recovery.blockReason=review-tool-unavailable: ocr was not installed");
+    expect(prompt).toContain("recovery.unblockReason=Human approved resuming the DT review.");
     expect(prompt).toContain("nextAction=");
     expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
     expect(prompt).not.toContain("## Legacy execution contract");

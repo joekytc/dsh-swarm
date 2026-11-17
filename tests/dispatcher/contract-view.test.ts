@@ -123,6 +123,111 @@ function appendSatisfiedAssessment(
 }
 
 describe('production role contract view resolver', () => {
+  it('derives recovery status from the latest persisted recovery event', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const cases = [
+      { kinds: ['task/blocked'] as const, expected: 'blocked' },
+      { kinds: ['task/failed'] as const, expected: 'failed' },
+      { kinds: ['task/blocked', 'task/unblocked'] as const, expected: 'unblocked' },
+      { kinds: [] as const, expected: 'unknown', resumeOverride: true },
+    ];
+
+    for (const [indexInCases, scenario] of cases.entries()) {
+      const d = task(`t_recovery_status_${indexInCases}`, chainId, 'd', 'execute');
+      const state = stateWith(index, [d], pTaskId);
+      let seq = 2;
+      for (const kind of scenario.kinds) {
+        state.events.push({
+          seq: seq++, chainId, taskId: d.id, kind, payload: { reason: kind }, author: 'system', at: seq,
+        });
+      }
+      state.events.push({
+        seq, chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: seq,
+      });
+
+      const result = resolveRoleContractView(state, d, scenario.resumeOverride ?? false);
+      expect(result.ok).toBe(true);
+      if (!result.ok) continue;
+      expect(d.status).toBe('running');
+      expect(result.view.recovery?.status).toBe(scenario.expected);
+    }
+  });
+
+  it('sets current recovery issue refs to open and unknown issues only', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_recovery_issue_refs', chainId, 'd', 'execute');
+    const review = task('t_recovery_issue_review', chainId, 'dt', 'review-impl');
+    d.reworkReviewTaskId = review.id;
+    const state = stateWith(index, [d, review], pTaskId);
+    state.handoffs.set(review.id, {
+      summary: 'review evidence',
+      completedAt: 1,
+      metadata: {
+        review_evidence: {
+          issues: [
+            { refs: ['issue-open'], resolved: false },
+            { refs: ['issue-unknown'] },
+            { refs: ['issue-resolved'], resolved: true },
+          ],
+        },
+      },
+    });
+
+    const result = resolveRoleContractView(state, d, true);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.issues.map(issue => [issue.ref, issue.status])).toEqual([
+      ['issue-open', 'open'],
+      ['issue-unknown', 'unknown'],
+      ['issue-resolved', 'resolved'],
+    ]);
+    expect(result.view.recovery?.currentIssueRefs).toEqual(['issue-open', 'issue-unknown']);
+  });
+
+  it('projects replacement recovery facts when resume is not overridden', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_replacement_resume', chainId, 'd', 'execute');
+    const replaced = task('t_replaced_source', chainId, 'd', 'execute');
+    replaced.status = 'blocked';
+    d.replacementOfTaskId = replaced.id;
+    const state = stateWith(index, [d, replaced], pTaskId);
+    state.events.push(
+      { seq: 2, chainId, taskId: replaced.id, kind: 'task/blocked', payload: { reason: 'source stop' }, author: 'system', at: 2 },
+      { seq: 3, chainId, taskId: replaced.id, kind: 'task/archived', payload: {
+        reason: 'replacement archived', blockReason: 'source blocker', disposition: 'redirect', replacedByTaskId: d.id,
+      }, author: 'system', at: 3 },
+    );
+
+    const result = resolveRoleContractView(state, d, false);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.scenario).toBe('resume');
+    expect(result.view.recovery).toMatchObject({
+      status: 'unknown', blockReason: 'source blocker', disposition: 'redirect', userComment: 'replacement archived',
+    });
+    expect(result.view.recovery?.sourceRefs).toEqual(expect.arrayContaining(['event:2', 'event:3']));
+    const rendered = renderRoleContract(result.view, { task: { title: d.title, body: d.body, status: d.status } });
+    for (const fact of ['recovery.status=unknown', 'recovery.blockReason=source blocker', 'recovery.disposition=redirect', 'userComment=replacement archived']) {
+      expect(rendered).toContain(fact);
+    }
+  });
+
+  it('keeps tasks with recovery events in resume scenario when resume is not overridden', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_recovery_event_resume', chainId, 'd', 'execute');
+    const state = stateWith(index, [d], pTaskId);
+    state.events.push({
+      seq: 2, chainId, taskId: d.id, kind: 'task/blocked', payload: { reason: 'needs recovery' },
+      author: 'system', at: 2,
+    });
+
+    const result = resolveRoleContractView(state, d, false);
+
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.view.scenario).toBe('resume');
+  });
+
   it('binds the D view to the approved greenfield fact and the approved target branch', () => {
     const { chainId, index, pTaskId } = adoptedIndex();
     const p = task(pTaskId, chainId, 'p', 'openspec');

@@ -100,31 +100,35 @@ describe('planning-checklist schema', () => {
     expect(validatePlanningChecklist({ ...base, targetBranch: '--upload-pack=/x' }).join('; ')).toContain('targetBranch');
     expect(validatePlanningChecklist({ ...base, targetBranch: 'main; rm -rf /' }).join('; ')).toContain('targetBranch');
   });
-  it('evidence 引用 manifest.files 路径 → 合法', () => {
-    const c = {
+  it('rejects a model-declared path when the server verified set is empty', () => {
+    const candidate = {
       ...base,
-      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [{ path: 'src/x.ts', expected: 'exists' }] },
-      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/x.ts 的 STATUS', evidence: [{ path: 'src/x.ts', lines: '12-18' }] }],
+      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [
+        { path: 'src/x.ts', expected: 'exists' },
+      ] },
+      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/x.ts 中的 STATUS', evidence: [
+        { path: 'src/x.ts', lines: '12-18' },
+      ] }],
     };
-    expect(validatePlanningChecklist(c)).toEqual([]);
+    expect(validatePlanningChecklist(candidate, { verifiedPaths: new Set() }).join('; '))
+      .toContain('server-verified');
+    expect(validatePlanningChecklist(candidate, { verifiedPaths: new Set(['src/x.ts']) })).toEqual([]);
   });
-  it('evidence 引用 manifest.findings 证据路径 → 合法', () => {
-    const c = {
+  it('keeps persisted-checklist consumers shape-only when no verified set is supplied', () => {
+    const candidate = {
       ...base,
-      manifest: {
-        repo: { localPath: '/ws/repo', dirtyFiles: [] },
-        files: [],
-        findings: [{ question: '枚举在哪', conclusion: 'src/types.ts', evidence: [{ path: 'src/types.ts', excerpt: 'export type STATUS' }] }],
-      },
-      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/types.ts 的 STATUS', evidence: [{ path: 'src/types.ts' }] }],
+      clarifications: [{ q: '复用哪个枚举?', a: '复用 src/x.ts 中的 STATUS', evidence: [
+        { path: 'src/x.ts', lines: '12-18' },
+      ] }],
     };
-    expect(validatePlanningChecklist(c)).toEqual([]);
+    expect(validatePlanningChecklist(candidate)).toEqual([]);
+    expect(validatePlanningChecklist(candidate, { verifiedPaths: new Set() }).join('; ')).toContain('server-verified');
   });
-  it('evidence 引用未预取路径 → 拒收并引导先调 planning_prefetch', () => {
+  it('evidence 引用未经理服核验的路径 → 拒收并引导子代理调查与服务端核验', () => {
     const c = { ...base, clarifications: [{ q: 'q', a: 'a', evidence: [{ path: 'src/never-read.ts' }] }] };
-    const errs = validatePlanningChecklist(c).join('; ');
+    const errs = validatePlanningChecklist(c, { verifiedPaths: new Set() }).join('; ');
     expect(errs).toContain('src/never-read.ts');
-    expect(errs).toContain('planning_prefetch');
+    expect(errs).toContain('server-verified');
     expect(errs).toContain('never cite a path you did not read');
   });
   it('evidence 空数组 / 缺 path / lines 格式非法 → 拒收', () => {

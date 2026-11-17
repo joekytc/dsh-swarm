@@ -1,6 +1,6 @@
 // src/domain/planning-checklist.ts
 import type { SpecCardAttachment, SpecCardSections } from './types.js';
-import { collectManifestPaths, validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
+import { validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { activeTddCommand, formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
@@ -378,7 +378,8 @@ export function shorthandAnswerHit(answer: string): string | undefined {
 }
 
 /** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。
- *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
+ *  opts.verifiedPaths = 保存边界由服务端核验后显式传入的权威路径集。
+ *  传入 undefined = 已持久化清单的 shape-only 校验（调用点无 verifier 上下文）；传入集合（含空集）= 唯一权威，绝不回退到模型提交的 manifest。 */
 export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: Set<string>; newSave?: boolean } = {}): string[] {
   const errors: string[] = [];
   if (typeof raw !== 'object' || raw === null) return ['checklist must be an object'];
@@ -414,11 +415,9 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
   }
   // manifest 复用 PrefetchManifest schema
   errors.push(...validatePrefetchManifest(c['manifest']).map((e) => 'checklist.' + e));
-  // 预取已核验路径集合：服务端累计记录优先（防模型手抄 manifest 漏 findings 导致真证据被拒）；
-  // 无记录（进程重启/恢复重建）时回退到提交的 manifest。
-  const verifiedPaths = opts.verifiedPaths && opts.verifiedPaths.size > 0
-    ? opts.verifiedPaths
-    : collectManifestPaths(c['manifest']);
+  // 三态：undefined = 仅形状校验（已持久化清单消费者，无 verifier 上下文）；
+  // 显式集合（含空集）= 唯一权威。绝不用 ?? new Set() 或 manifest 成员关系补全。
+  const verifiedPaths = opts.verifiedPaths;
   // 澄清问答/疑问点：数组 + 元素形状硬校验。渲染读 qa.q/qa.a——键名错会静默产出 undefined 页面
   //（2026-09-04 事故：模型传 {question,answer} 过闸，落库 9 条全 undefined），故必须锁确切键名。
   const clar = c['clarifications'];
@@ -476,8 +475,8 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
             if (e?.['lines'] !== undefined && (typeof e['lines'] !== 'string' || !/^\d+(-\d+)?$/.test(e['lines'] as string))) {
               errors.push(`checklist.clarifications[${i}].evidence[${j}].lines must be "12" or "12-28" (got: ${JSON.stringify(e?.['lines'])})`);
             }
-            if (!verifiedPaths.has(path)) {
-              errors.push(`checklist.clarifications[${i}].evidence[${j}].path "${path}" is not backed by the prefetch manifest — call planning_prefetch for this fact first, then cite a path that appears in manifest.files[].path or manifest.findings[].evidence[].path; never cite a path you did not read`);
+            if (verifiedPaths !== undefined && !verifiedPaths.has(path)) {
+              errors.push(`checklist.clarifications[${i}].evidence[${j}].path "${path}" is not backed by server-verified evidence — have the research child investigate this fact and cite only paths the save boundary verified against the captured repository; never cite a path you did not read`);
             }
           });
         }

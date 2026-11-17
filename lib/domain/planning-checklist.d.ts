@@ -160,7 +160,8 @@ export declare const FORBIDDEN_SHORTHANDS: string[];
 /** 整段近似缩写判定：只看短答案，命中禁词即拒。 */
 export declare function shorthandAnswerHit(answer: string): string | undefined;
 /** 需求澄清清单 schema 硬校验：返回错误列表（空数组=合法）。清单缺段即拒绝保存（硬闸，主 agent 会话内修正）。
- *  opts.verifiedPaths = 服务端本次会话累计的预取路径集；缺省回退到提交的 checklist.manifest。 */
+ *  opts.verifiedPaths = 保存边界由服务端核验后显式传入的权威路径集。
+ *  传入 undefined = 已持久化清单的 shape-only 校验（调用点无 verifier 上下文）；传入集合（含空集）= 唯一权威，绝不回退到模型提交的 manifest。 */
 export declare function validatePlanningChecklist(raw: unknown, opts?: {
     verifiedPaths?: Set<string>;
     newSave?: boolean;

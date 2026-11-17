@@ -15,12 +15,12 @@ import { VOrchestrator } from './v-orchestrator.js';
 import { AgentRunner } from './agent-runner.js';
 import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
-import { sessionPresetOf } from './session-preset.js';
+import { activeSessionPresetOf, sessionPresetOf } from './session-preset.js';
 import { mergeDAfterReview, reconcilePendingMerges, redactGitError } from './merge-gate.js';
 import { logToFile } from './dispatcher-log.js';
 import { reconcileOrchestrations, startupRewakeExecutingChains } from './reconcile.js';
 import type { AgentModelOptions } from './model-candidates.js';
-import { buildPrefetchGuard, buildPrdCollectGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
+import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
@@ -276,8 +276,15 @@ export function registerGlobalRoleGuards(
     const readPreset = (agent: unknown): string => sessionPresetOf(ctx, agent);
     const getPagePrefix = () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
     try {
-      registerGuard(buildPrefetchGuard());
-      registerGuard(buildPrdCollectGuard());
+      // planning child 身份闸最先注册：命中 standard child + live swarm 父链时复用 swarm 只读硬闸。
+      const agents = () => ctx.get('agents') as { get?(id: string): unknown } | undefined;
+      registerGuard(buildPlanningChildGuard({
+        readPreset: (agent) => activeSessionPresetOf(ctx, agent),
+        readParentPreset: (agent) => activeSessionPresetOf(ctx, agent),
+        resolveParentAgent: (sessionId) => {
+          try { return agents()?.get?.(sessionId); } catch { return undefined; }
+        },
+      }));
       const provider = ctx.get('kanban') as { contractPublicationService?: () => unknown } | undefined;
       registerGuard(buildCompletedRoleSessionGuard(kanban, {
         kbMode: configProvider.mode,

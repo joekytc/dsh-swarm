@@ -1,8 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { buildSpawnPrefetch, buildSpawnPrdCollect, planningBySession, registerMainSessionTools, registerPrefetchToolScope, PREFETCH_PERSONA } from '../../src/tools/main-session-tools.js';
-import { buildPrefetchGuard, registerPrefetchParent, unregisterPrefetchParent } from '../../src/roles/toolsets.js';
-import { PREFETCH_MANIFEST_SCHEMA } from '../../src/domain/prefetch-manifest.js';
+import { planningBySession, registerMainSessionTools, registerPlanningChildToolScope } from '../../src/tools/main-session-tools.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -42,289 +40,85 @@ const childExecution = (name: string) => ({
   name, agent: { session: { header: { id: 'activation-child', parentSession: 'session_main', origin: 'subagent', cwd: '/ws/repo' } } },
 });
 
-describe('buildSpawnPrefetch (public consumer seam)', () => {
-  it('resolves a late runtime when executing the tool', async () => {
-    const services: Record<string, unknown> = {};
-    const spawn = buildSpawnPrefetch(fakeCtx(services))!;
-    await expect(spawn('x', '/ws/repo', PARENT)).rejects.toThrow(/subagents service unavailable/);
-    services.subagents = seamStub();
-    await expect(spawn('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
-  });
-
-  it('rejects missing parent before starting', async () => {
-    const seam = seamStub();
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo')).rejects.toThrow(/missing parent agent/);
-    expect(seam.startActivation).not.toHaveBeenCalled();
-  });
-
-  it('rejects a parent without a session id — the read-only guard would have no anchor', async () => {
-    const seam = seamStub();
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', { id: 'agent-main' } as never))
-      .rejects.toThrow(/parent session id unavailable/);
-    expect(seam.startActivation).not.toHaveBeenCalled();
-  });
-
-  it('rejects a missing workspace at the child boundary instead of falling back to process.cwd()', async () => {
-    const seam = seamStub();
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '', PARENT))
-      .rejects.toThrow(/\[workspace-missing\]/);
-    expect(seam.startActivation).not.toHaveBeenCalled();
-    expect(seam.start).not.toHaveBeenCalled();
-  });
-
-  it('starts caller delivery with the exact parent, signal, cwd, schema and the read-only preset; attaches childId and disposes', async () => {
-    const seam = seamStub();
-    const attachSession = vi.fn(async (_sessionId: unknown) => undefined);
-    const entity = { id: 'ws-1', attachSession };
-    const signal = new AbortController().signal;
-    const ctx = fakeCtx({ subagents: seam, workspaceRegistry: { resolveByPath: async () => entity, create: async () => entity } });
-    expect(await buildSpawnPrefetch(ctx)!('inspect', '/ws/repo', PARENT, signal)).toBe(JSON.stringify(MANIFEST));
-    expect(seam.getProvider).toHaveBeenCalledWith('spawn');
-    expect(seam.startActivation).toHaveBeenCalledWith({
-      provider: 'spawn', label: 'prefetch', delivery: 'caller', signal,
-      request: { parent: PARENT, cwd: '/ws/repo', maxDepth: 1, agentPreset: 'standard',
-        prompt: [{ type: 'text', text: `${PREFETCH_PERSONA}\n\ninspect` }], outputSchema: PREFETCH_MANIFEST_SCHEMA },
-    });
-    expect(seam.start).not.toHaveBeenCalled();
-    expect(attachSession.mock.calls[0]?.[0]).toBe('activation-child');
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not require a persona capability and never sends a persona field', async () => {
-    const seam = seamStub();
-    seam.getProvider.mockReturnValue({ name: 'spawn', capabilities: { agentPreset: true, outputSchema: true, depthLimit: true } } as never);
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
-    const spec = seam.startActivation.mock.calls[0]?.[0] as { request: Record<string, unknown> };
-    expect(spec.request).not.toHaveProperty('persona');
-    expect(spec.request.agentPreset).toBe('standard');
-  });
-
-  it('persona permits one evidenced correction without retrying provider or permission failures', () => {
-    expect(PREFETCH_PERSONA).toContain('A tool rejection is not evidence');
-    expect(PREFETCH_PERSONA).toContain('make at most one correction attempt');
-    expect(PREFETCH_PERSONA).toContain('keep');
-    expect(PREFETCH_PERSONA).not.toMatch(/do not retry/i);
-    expect(PREFETCH_PERSONA).not.toMatch(/stop .*denied/i);
-  });
-
-  it('persona 写死检索优先级：精准定位 → 相似实现 → 调用链 → 宽匹配 → 读片段', () => {
-    const order = ['Precise location', 'Similar implementations', 'Call chain', 'Broad match', 'Read context'];
-    const positions = order.map((step) => PREFETCH_PERSONA.indexOf(step));
-    for (const [i, pos] of positions.entries()) {
-      expect(pos, order[i]).toBeGreaterThan(-1);
-      if (i > 0) expect(pos).toBeGreaterThan(positions[i - 1]!);
+describe('registerPlanningChildToolScope', () => {
+  it('restricts inherited tools for live planning children only', () => {
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const parent = { id: 'p', ctx: {} };
+    const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p', agentPreset: 'stale' } } };
+    const other = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const ctx = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => {
+        if (name === 'agents') return { get: (id: string) => id === 'p' ? parent : undefined };
+        if (name === 'agentPresets') return {
+          composedPreset: (agentCtx: unknown) => agentCtx === child.ctx ? 'standard' : agentCtx === parent.ctx ? 'swarm' : 'kanban-d',
+        };
+        return undefined;
+      },
+    };
+    const tools = {
+      schemas: () => ['bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch',
+        'write', 'edit', 'planning_checklist_save', 'planning_research_code', 'subagent', 'interrupt_agent'].map(name => ({ name })),
+      restrict: vi.fn((_filter: { allow: string[] }) => undefined),
+    };
+    child.ctx.tools = tools;
+    other.ctx.tools = tools;
+    registerPlanningChildToolScope(ctx as never);
+    for (const listener of listeners) listener({ agent: child });
+    const allow = tools.restrict.mock.calls[0]?.[0].allow ?? [];
+    expect(allow).toContain('read');
+    expect(allow).toContain('web_fetch');
+    for (const name of ['write', 'edit', 'planning_checklist_save', 'planning_research_code', 'subagent', 'interrupt_agent']) {
+      expect(allow).not.toContain(name);
     }
-    // 子代理工具面没有 semble / codegraph，persona 不得写不存在的工具。
-    expect(PREFETCH_PERSONA).not.toMatch(/semble|codegraph|mcp__/i);
+    tools.restrict.mockClear();
+    for (const listener of listeners) listener({ agent: other });
+    expect(tools.restrict).not.toHaveBeenCalled();
   });
 
-  it('persona 约束输出体积：禁止首步全仓 grep -rn，要求自行收窄', () => {
-    expect(PREFETCH_PERSONA).toContain('Never start with a repo-wide grep -rn');
-    expect(PREFETCH_PERSONA).toContain('dist/, .history/, node_modules/');
-    expect(PREFETCH_PERSONA).toContain('one concern per command');
-  });
-
-  it('keeps document children on repository docs and routes KB evidence to the parent', () => {
-    expect(PREFETCH_PERSONA).toContain('repository documents only');
-    expect(PREFETCH_PERSONA).toContain('does not search the global knowledge base');
-    expect(PREFETCH_PERSONA).toContain('only phase-0 caller for KB evidence recall');
-    expect(PREFETCH_PERSONA).toContain('scoped planning_memory_recall');
-    expect(PREFETCH_PERSONA).toContain('Do not use unscoped KB search or read tools');
-    expect(PREFETCH_PERSONA).toContain('If KB evidence is needed, report that need to the parent.');
-  });
-
-  it('persona 不重复 JSON 骨架（结构由 outputSchema 强制）', () => {
-    expect(PREFETCH_PERSONA).not.toContain('"repo":{"localPath"');
-  });
-
-  it('guards the child alone: pre-childId window, no sibling cross-talk, released after the run', async () => {
-    const seam = seamStub();
-    const guard = buildPrefetchGuard();
-    const sibling = { name: 'web_fetch', agent: { session: { header: { id: 'sibling-child', parentSession: 'session_main', origin: 'subagent' } } } };
-    const entity = { id: 'ws-1', attachSession: vi.fn(async () => undefined) };
-    seam.startActivation.mockImplementationOnce(async () => {
-      // childId 尚未落地：窗口期由发起会话登记兜住。
-      expect(guard(childExecution('read'))).toBeUndefined();
-      expect(guard(childExecution('write'))).toContain('prefetch');
-      return { childId: 'activation-child', result: Promise.resolve({ stopReason: 'completed', structured: MANIFEST }), dispose: seam.dispose };
-    });
-    const ctx = fakeCtx({ subagents: seam, workspaceRegistry: { resolveByPath: async () => {
-      // childId 已落地：同会话兄弟子代理不再被误锁，本子代理仍受约束。
-      expect(guard(sibling)).toBeUndefined();
-      expect(guard(childExecution('write'))).toContain('prefetch');
-      return entity;
-    }, create: async () => entity } });
-    await expect(buildSpawnPrefetch(ctx)!('x', '/ws/repo', PARENT)).resolves.toBe(JSON.stringify(MANIFEST));
-    expect(guard(childExecution('write'))).toBeUndefined();
-  });
-
-  it('drops the spawning-session registration when activation fails', async () => {
-    const seam = seamStub();
-    seam.startActivation.mockRejectedValueOnce(new Error('composition unavailable'));
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/activation start failed/);
-    const orphan = { name: 'write', agent: { session: { header: { id: 'other-child', parentSession: 'session_main', origin: 'subagent' } } } };
-    expect(buildPrefetchGuard()(orphan)).toBeUndefined();
-  });
-
-  it.each([
-    [{}, /incompatible subagents API.*startActivation/],
-    [{ startActivation: vi.fn() }, /incompatible subagents API.*getProvider/],
-    [{ ...seamStub(), getProvider: () => undefined }, /provider "spawn" unavailable/],
-  ])('reports distinct actionable preflight errors', async (runtime, message) => {
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: runtime }))!('x', '/ws/repo', PARENT)).rejects.toThrow(message);
-  });
-
-  it.each(['agentPreset', 'outputSchema', 'depthLimit'])('requires spawn capability %s without falling back to legacy', async (capability) => {
-    const seam = seamStub();
-    const provider = seam.getProvider();
-    (provider.capabilities as Record<string, boolean>)[capability] = false;
-    seam.getProvider.mockReturnValue(provider);
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(`missing capability: ${capability}`);
-    expect(seam.startActivation).not.toHaveBeenCalled();
-    expect(seam.start).not.toHaveBeenCalled();
-  });
-
-  it('reports rejected activation and never falls back to legacy', async () => {
-    const seam = seamStub();
-    seam.startActivation.mockRejectedValueOnce(new Error('composition unavailable'));
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/activation start failed.*composition unavailable/);
-    expect(seam.start).not.toHaveBeenCalled();
-  });
-
-  it.each(['error', 'aborted', 'max-tokens', 'refusal'])('disposes non-completed result %s and exposes diagnostic', async (stopReason) => {
-    const seam = seamStub({ stopReason, diagnostic: 'child diagnostic' });
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(`stopReason=${stopReason} — child diagnostic`);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('disposes after infrastructure result rejection', async () => {
-    const seam = seamStub();
-    seam.startActivation.mockImplementationOnce(async () => ({ childId: 'fault-child', result: Promise.reject(new Error('capture fault')), dispose: seam.dispose }));
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow('capture fault');
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects a successful manifest when activation cleanup fails', async () => {
-    const seam = seamStub();
-    const cleanupError = new Error('cleanup failed');
-    seam.dispose.mockRejectedValueOnce(cleanupError);
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT))
-      .rejects.toThrow(/cleanup failed/);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('preserves operation and cleanup failures together', async () => {
-    const seam = seamStub({ stopReason: 'error', diagnostic: 'capture fault' });
-    const cleanupError = new Error('cleanup failed');
-    seam.dispose.mockRejectedValueOnce(cleanupError);
-    const error = await buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT).catch((caught: unknown) => caught);
-    expect(error).toBeInstanceOf(AggregateError);
-    const aggregate = error as AggregateError;
-    expect(aggregate.message).toMatch(/capture fault.*cleanup failed/);
-    expect(aggregate.errors[0]).toBeInstanceOf(Error);
-    expect((aggregate.errors[0] as Error).message).toContain('stopReason=error — capture fault');
-    expect(aggregate.errors[1]).toBe(cleanupError);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('disposes promptly on caller cancellation after activation publication', async () => {
-    const seam = seamStub();
-    const controller = new AbortController();
-    let settled!: (result: ChildResult) => void;
-    const result = new Promise<ChildResult>((resolve) => { settled = resolve; });
-    seam.startActivation.mockImplementationOnce(async () => ({ childId: 'cancel-child', result, dispose: seam.dispose }));
-    seam.dispose.mockImplementation(async () => { settled({ stopReason: 'aborted' }); });
-    const pending = buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT, controller.signal);
-    await vi.waitFor(() => expect(seam.startActivation).toHaveBeenCalledTimes(1));
-    controller.abort();
-    await expect(pending).rejects.toThrow(/stopReason=aborted/);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('structurally invalid manifest is not rejected at the spawn layer（纠偏/重试归 planning-tools）', async () => {
-    const seam = seamStub({ stopReason: 'completed', structured: {} });
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).resolves.toBe('{}');
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects a non-JSON text result and disposes', async () => {
-    const seam = seamStub({ stopReason: 'completed', output: [{ type: 'text', text: 'not JSON' }] });
-    await expect(buildSpawnPrefetch(fakeCtx({ subagents: seam }))!('x', '/ws/repo', PARENT)).rejects.toThrow(/invalid prefetch manifest/);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it('validates the supported legacy text result without preset or toolFilter fields', async () => {
-    const seam = seamStub({ stopReason: 'completed', output: [{ type: 'text', text: JSON.stringify(MANIFEST) }] });
-    const signal = new AbortController().signal;
-    expect(await buildSpawnPrefetch(fakeCtx({ subagents: { start: seam.start } }))!('legacy', '/ws/repo', PARENT, signal)).toBe(JSON.stringify(MANIFEST));
-    expect(seam.start).toHaveBeenCalledWith('spawn', expect.objectContaining({
-      parent: PARENT, signal, cwd: '/ws/repo', maxDepth: 1, outputSchema: PREFETCH_MANIFEST_SCHEMA,
-    }));
-    const request = seam.start.mock.calls[0]?.[1] as Record<string, unknown>;
-    expect(request).not.toHaveProperty('agentPreset');
-    expect(request).not.toHaveProperty('toolFilter');
-    expect(request).not.toHaveProperty('persona');
-    expect(request.prompt).toEqual([{ type: 'text', text: `${PREFETCH_PERSONA}\n\nlegacy` }]);
-    expect(seam.dispose).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe('registerPrefetchToolScope', () => {
-  it('restricts a prefetch child on agent/created through the registered parent window', () => {
-    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
+  it('gives every planning child category the same CDP read-only tool surface', () => {
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const parent = { id: 'p', ctx: {} };
     const ctx = {
-      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
-    } as unknown as Context;
-    registerPrefetchToolScope(ctx);
-    registerPrefetchParent('session-x');
-    try {
-      const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
-      const agent = {
-        session: { header: { id: 'child-1', parentSession: 'session-x', origin: 'subagent', cwd: '/ws/repo' } },
-        ctx: { tools: { restrict } },
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => {
+        if (name === 'agents') return { get: (id: string) => id === 'p' ? parent : undefined };
+        if (name === 'agentPresets') return {
+          composedPreset: (agentCtx: unknown) => agentCtx === parent.ctx ? 'swarm' : 'standard',
+        };
+        return undefined;
+      },
+    };
+    registerPlanningChildToolScope(ctx as never);
+    const allNames = [
+      'bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch',
+      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
+      'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
+      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
+      'mcp__huashu-chrome__click', 'mcp__huashu-chrome__fill', 'mcp__huashu-chrome__type',
+      'mcp__huashu-chrome__key', 'mcp__huashu-chrome__download', 'mcp__huashu-chrome__upload',
+      'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch', 'wiki_read', 'wiki_search',
+    ];
+    const allows: string[][] = [];
+    for (const childId of ['code', 'doc', 'web']) {
+      const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p', agentPreset: 'standard', category: childId } } };
+      const tools = {
+        schemas: () => allNames.map(name => ({ name })),
+        restrict: vi.fn((_filter: { allow: string[] }) => undefined),
       };
-      expect(listeners['agent/created']!({ agent })).toBeUndefined();
-      expect(restrict).toHaveBeenCalledTimes(1);
-      expect(restrict).toHaveBeenCalledWith({ allow: ['bash', 'read', 'grep', 'glob', 'working_directory'] });
-    } finally {
-      unregisterPrefetchParent('session-x');
-    }
-  });
-
-  it('leaves unrelated agents untouched', () => {
-    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
-    const ctx = {
-      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
-    } as unknown as Context;
-    registerPrefetchToolScope(ctx);
-    const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
-    listeners['agent/created']!({
-      agent: { session: { header: { id: 'main-1', origin: 'main', cwd: '/ws/repo' } }, ctx: { tools: { restrict } } },
-    });
-    expect(restrict).not.toHaveBeenCalled();
-  });
-
-  it('leaves the parent planning session KB tools available during a prefetch run', () => {
-    const listeners: Record<string, (payload: { agent: unknown }) => unknown> = {};
-    const ctx = {
-      on: vi.fn((event: string, listener: (payload: { agent: unknown }) => unknown) => { listeners[event] = listener; return () => undefined; }),
-    } as unknown as Context;
-    registerPrefetchToolScope(ctx);
-    registerPrefetchParent('session-x');
-    try {
-      const restrict = vi.fn((_filter: { allow: string[] }) => () => undefined);
-      const agent = {
-        session: { header: { id: 'session-x', origin: 'main', cwd: '/ws/repo' } },
-        ctx: { tools: { restrict } },
-      };
-      expect(listeners['agent/created']!({ agent })).toBeUndefined();
-      expect(restrict).not.toHaveBeenCalled();
-      for (const name of ['wiki_read', 'wiki_search']) {
-        expect(buildPrefetchGuard()({ name, agent }), name).toBeUndefined();
+      child.ctx.tools = tools;
+      for (const listener of listeners) listener({ agent: child });
+      const allow = tools.restrict.mock.calls[0]?.[0].allow ?? [];
+      for (const name of ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll', 'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot']) {
+        expect(allow, `${childId} ${name}`).toContain(name);
       }
-    } finally {
-      unregisterPrefetchParent('session-x');
+      for (const name of ['mcp__huashu-chrome__click', 'mcp__huashu-chrome__download', 'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch', 'wiki_read', 'wiki_search']) {
+        expect(allow, `${childId} ${name}`).not.toContain(name);
+      }
+      allows.push(allow);
     }
+    expect(allows[1]).toEqual(allows[0]);
+    expect(allows[2]).toEqual(allows[0]);
   });
 });
 
@@ -1316,33 +1110,6 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('/plan starts each captured requirement with a fresh empty prefetch cache', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'prefetch-cache-plan-'));
-    planningBySession.delete('session_main');
-    try {
-      const { registry } = setup(dir);
-      const route = registry.find((t) => t.name === 'kanban_route')!;
-      await route.execute({ message: '/plan: first requirement' }, EXEC);
-      const firstCache = planningBySession.get('session_main')?.prefetchCache;
-      expect(firstCache).toBeDefined();
-      expect(firstCache?.findings.size).toBe(0);
-      firstCache?.findings.set('code\u0000first fact', {
-        fact: 'first fact', category: 'code',
-        finding: { question: 'first fact', conclusion: 'old planning run', evidence: [] },
-        evidenceHashes: [],
-      } as never);
-
-      await route.execute({ message: '/plan: second requirement' }, EXEC);
-      const secondCache = planningBySession.get('session_main')?.prefetchCache;
-
-      expect(secondCache).toBeDefined();
-      expect(secondCache).not.toBe(firstCache);
-      expect(secondCache?.findings.size).toBe(0);
-    } finally {
-      planningBySession.delete('session_main');
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('kanban_route send 自由投递三岔', () => {
@@ -1432,226 +1199,6 @@ describe('sms_send 工具', () => {
   });
 });
 
-describe('buildSpawnPrdCollect (采集子代理缝)', () => {
-  const sourceUrl = 'https://docs.example/prd?id=7';
-
-  function definition(name: string, parameters: Record<string, unknown>, schema: Record<string, unknown>) {
-    return { name, description: name, parameters, output: { schema, render: () => [] }, execute: vi.fn(async () => 'ok') };
-  }
-
-  function toolFixtures(options: { tabsOutput?: Record<string, unknown>; navigateOutput?: Record<string, unknown> } = {}) {
-    const objectParams = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', additionalProperties: false, properties, required });
-    const ownedTabOutput = {
-      type: 'object', additionalProperties: false,
-      properties: { tabId: { type: 'integer' }, url: { type: 'string' } }, required: ['tabId', 'url'],
-    };
-    const tabs = definition('mcp__huashu-chrome__tabs', objectParams({
-      action: { type: 'string', enum: ['list', 'new', 'select', 'close'] }, url: { type: 'string' }, label: { type: 'string' },
-      tabId: { type: 'integer' }, focus: { type: 'boolean' },
-    }, ['action']), options.tabsOutput ?? ownedTabOutput);
-    const navigate = definition('mcp__huashu-chrome__navigate', objectParams({ tabId: { type: 'integer' }, url: { type: 'string' } }, ['tabId', 'url']), options.navigateOutput ?? ownedTabOutput);
-    const read = definition('mcp__huashu-chrome__read_text', objectParams({ tabId: { type: 'integer' } }, ['tabId']), { type: 'string' });
-    const skill = definition('skill', objectParams({ name: { type: 'string' } }, ['name']), { type: 'string' });
-    const other = definition('mcp__other__search_only', objectParams({ query: { type: 'string' } }, ['query']), { type: 'string' });
-    const all = [tabs, navigate, read, skill, other];
-    const schemas = vi.fn(() => all.map(({ name, description, parameters }) => ({ name, description, parameters })));
-    const get = vi.fn((name: string) => all.find((entry) => entry.name === name));
-    return { schemas, get, all };
-  }
-
-  function context(services: Record<string, unknown>, handlers = new Map<string, (event: any) => unknown>()) {
-    return {
-      get: (name: string) => services[name],
-      on: (event: string, listener: (event: any) => unknown) => { handlers.set(event, listener); return () => handlers.delete(event); },
-    } as unknown as Context;
-  }
-
-  it('verifies Host ToolDefinitions, reserves childId before activation, and passes exact task URL/label scope', async () => {
-    const handlers = new Map<string, (event: any) => unknown>();
-    const services: Record<string, unknown> = {};
-    const fixtures = toolFixtures();
-    services.tools = fixtures;
-    const ctx = context(services, handlers);
-    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    const restrict = vi.fn();
-    let createdChild: unknown;
-    const activation = vi.fn(async (spec: Record<string, any>) => {
-      expect(spec.childId).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
-      expect(toolsets.isPrdCollectChild({ session: { header: { id: spec.childId, origin: 'subagent' } } })).toBe(true);
-      createdChild = { session: { header: { id: spec.childId, parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
-      handlers.get('agent/created')?.({ agent: createdChild });
-      return {
-        childId: spec.childId,
-        result: Promise.resolve({ stopReason: 'completed', output: [{ type: 'text', text: 'collected' }] }),
-        dispose: vi.fn(async () => undefined),
-      };
-    });
-    services.subagents = { startActivation: activation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) };
-
-    try {
-      await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).resolves.toBe('collected');
-      expect(fixtures.schemas).toHaveBeenCalledWith(PARENT);
-      expect(fixtures.get).toHaveBeenCalledWith('mcp__huashu-chrome__tabs', PARENT);
-      expect(activation).toHaveBeenCalledOnce();
-      const spec = activation.mock.calls[0]![0] as { childId: string; provider: string; label: string; request: Record<string, any> };
-      expect(spec.provider).toBe('spawn');
-      expect(spec.label).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
-      expect(spec.request.maxDepth).toBe(1);
-      const prompt = spec.request.prompt[0].text as string;
-      expect(prompt).toContain(`Task source URL: ${sourceUrl}`);
-      expect(prompt).toContain(`Generated browser tab label: ${spec.label}`);
-      expect(prompt).toContain('Host ToolDefinitions');
-      expect(restrict).toHaveBeenCalledWith({ allow: [
-        'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'skill',
-      ] });
-      expect(toolsets.isPrdCollectChild(createdChild)).toBe(false);
-    } finally { disposeScope(); }
-  });
-
-  it('rejects an unexpected child id and guards its creation through the unique parent binding', async () => {
-    const handlers = new Map<string, (event: any) => unknown>();
-    const fixtures = toolFixtures();
-    const restrict = vi.fn();
-    const disposeRun = vi.fn(async () => undefined);
-    const createdChild = { session: { header: { id: 'unexpected-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
-    const startActivation = vi.fn(async () => {
-      handlers.get('agent/created')?.({ agent: createdChild });
-      return { childId: 'unexpected-child', result: Promise.resolve({ stopReason: 'completed' }), dispose: disposeRun };
-    });
-    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
-    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-
-    try {
-      await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/reserved childId mismatch/);
-      expect(restrict).toHaveBeenCalledWith({ allow: [] });
-      expect(disposeRun).toHaveBeenCalledOnce();
-      expect(toolsets.isPrdCollectChild(createdChild)).toBe(false);
-    } finally { disposeScope(); }
-  });
-
-  it.each(['matching', 'unexpected'] as const)('keeps the live %s child guarded when disposal fails', async (kind) => {
-    const fixtures = toolFixtures();
-    const toolsets = await import('../../src/roles/toolsets.js');
-    const guard = toolsets.buildPrdCollectGuard();
-    let reservedId = '';
-    let actualId = '';
-    const startActivation = vi.fn(async (spec: Record<string, any>) => {
-      reservedId = spec.childId;
-      actualId = kind === 'matching' ? reservedId : 'unexpected-live-child';
-      return { childId: actualId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => { throw new Error('dispose failed'); } };
-    });
-    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } });
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    const child = () => ({ session: { header: { id: actualId, parentSession: 'session_main', origin: 'subagent' } } });
-    try {
-      if (kind === 'matching') await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/dispose failed/);
-      else await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/reserved childId mismatch/);
-      expect(guard({ name: 'write', arguments: {}, agent: child() })).toContain('prd-collect-tool-denied');
-      expect(guard({ name: 'skill', arguments: { name: 'huashu-chrome' }, agent: child() })).toContain('prd-collect-tool-denied');
-    } finally {
-      toolsets.unregisterPrdCollectChild(reservedId);
-      toolsets.unregisterPrdCollectChild(actualId);
-      toolsets.unregisterPrdCollectParent('session_main');
-    }
-  });
-
-  it('fails before activation when runtime contracts or tab ownership output are unavailable', async () => {
-    const handlers = new Map<string, (event: any) => unknown>();
-    const fixtures = toolFixtures({ tabsOutput: { type: 'object', properties: { tabId: { type: 'integer' } }, required: ['tabId'] } });
-    const startActivation = vi.fn();
-    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    await expect(spawn('collect', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/no verified background-browser read capability.*tabs\.new\/navigation output must be exactly a structured \{tabId, url\}/);
-    expect(startActivation).not.toHaveBeenCalled();
-  });
-
-  it('aborts activation promptly and cleans its scope even if the child result ignores cancellation', async () => {
-    const handlers = new Map<string, (event: any) => unknown>();
-    const fixtures = toolFixtures();
-    const restrict = vi.fn();
-    let resolveResult: ((value: { stopReason: string }) => void) | undefined;
-    let resolveDisposed: () => void = () => {};
-    const disposed = new Promise<void>((resolve) => { resolveDisposed = resolve; });
-    const disposeRun = vi.fn(async () => resolveDisposed());
-    const child = { session: { header: { id: 'activation-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict, schemas: fixtures.schemas } } };
-    const startActivation = vi.fn(async (spec: Record<string, any>) => {
-      child.session.header.id = spec.childId;
-      handlers.get('agent/created')?.({ agent: child });
-      return { childId: spec.childId, result: new Promise<{ stopReason: string }>((resolve) => { resolveResult = resolve; }), dispose: disposeRun };
-    });
-    const ctx = context({ tools: fixtures, subagents: { startActivation, getProvider: () => ({ capabilities: { agentPreset: true, depthLimit: true } }) } }, handlers);
-    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    const controller = new AbortController();
-    let settled = false;
-    const outcome = spawn('collect', '/ws/repo', sourceUrl, PARENT, controller.signal).then(
-      () => { settled = true; return { state: 'resolved' as const }; },
-      (error: unknown) => { settled = true; return { state: 'rejected' as const, error }; },
-    );
-
-    try {
-      expect(startActivation).toHaveBeenCalledOnce();
-      controller.abort(new Error('caller cancelled'));
-      await disposed;
-      await vi.waitFor(() => expect(settled).toBe(true));
-      const result = await outcome;
-      expect(result.state).toBe('rejected');
-      if (result.state !== 'rejected') throw new Error('expected cancellation to reject activation');
-      expect(String(result.error)).toContain('caller cancelled');
-      expect(disposeRun).toHaveBeenCalledOnce();
-      expect(toolsets.isPrdCollectChild(child)).toBe(false);
-    } finally {
-      resolveResult?.({ stopReason: 'cancelled' });
-      await outcome;
-      disposeScope();
-    }
-  });
-
-  it('uses legacy start only with one unambiguous parent scope and cleans registration after cancellation', async () => {
-    const handlers = new Map<string, (event: any) => unknown>();
-    const fixtures = toolFixtures();
-    let rejectResult: ((error: Error) => void) | undefined;
-    const disposeRun = vi.fn(async () => { rejectResult?.(new Error('caller cancelled')); });
-    const start = vi.fn(async (_name: string, request: Record<string, any>) => {
-      const child = { session: { header: { id: 'legacy-child', parentSession: 'session_main', origin: 'subagent' } }, ctx: { tools: { restrict: vi.fn(), schemas: fixtures.schemas } } };
-      handlers.get('agent/created')?.({ agent: child });
-      return { id: 'legacy-child', result: new Promise((_, reject) => { rejectResult = reject; }), dispose: disposeRun, request };
-    });
-    const ctx = context({ tools: fixtures, subagents: { start } }, handlers);
-    const toolsets = await import('../../src/roles/toolsets.js') as unknown as Record<string, any>;
-    const disposeScope = toolsets.registerPrdCollectToolScope(ctx);
-    const spawn = buildSpawnPrdCollect(ctx, () => ['huashu-chrome']);
-    const controller = new AbortController();
-    const first = spawn('prompt', '/ws/repo', sourceUrl, PARENT, controller.signal);
-    await Promise.resolve();
-    try {
-      await expect(spawn('parallel', '/ws/repo', sourceUrl, PARENT)).rejects.toThrow(/cannot map concurrent collection scopes/);
-      expect(start).toHaveBeenCalledOnce();
-      const firstRequest = start.mock.calls[0]![1] as { label: string; toolFilter: { allow: string[] } };
-      expect(firstRequest.label).toMatch(/^prd-collect-[0-9a-f-]{36}$/);
-      expect(firstRequest.toolFilter.allow).toEqual(['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'skill']);
-      controller.abort();
-      await expect(first).rejects.toThrow(/caller cancelled/);
-      expect(disposeRun).toHaveBeenCalledOnce();
-      expect(toolsets.isPrdCollectChild({ session: { header: { id: 'legacy-child', parentSession: 'session_main', origin: 'subagent' } } })).toBe(false);
-    } finally { disposeScope(); }
-  });
-
-  it('buildSpawnPrdCollect: missing parent/workspace/source URL fail before subagent start', async () => {
-    const start = vi.fn();
-    const ctx = context({ subagents: { start } });
-    const spawn = buildSpawnPrdCollect(ctx)!;
-    await expect(spawn('p', '/ws', sourceUrl, undefined)).rejects.toThrow(/missing parent agent/);
-    await expect(spawn('p', '', sourceUrl, PARENT)).rejects.toThrow(/missing workspace/);
-    await expect(spawn('p', '/ws', 'https://docs.example/../', PARENT)).rejects.toThrow(/canonical HTTP\(S\)/);
-    expect(start).not.toHaveBeenCalled();
-  });
-});
 
 describe('main-session waiver cancellation', () => {
   it('main-session waiver cancels only its archived rework and follow-up agents after service success', async () => {

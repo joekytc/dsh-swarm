@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -858,4 +858,67 @@ describe('canonical role prompt kernel composition', () => {
       expect(registered.get('swarm')).toEqual(readPresetDefinition(packagePresetsDir(), 'swarm'));
     });
   });
+
+  // Task 4 — 跨层重复账本（frozen inventory 的可执行形式）：
+  // 稳定规则只在动态角色合同里定义一次，persona 承载通用职责，工具描述承载 schema/护栏说明。
+  describe('Task 4 cross-layer duplicate ledger', () => {
+    const repoRoot = join(packagePresetsDir(), '..');
+    const read = (relative: string): string => readFileSync(join(repoRoot, relative), 'utf8');
+    const dynamicText = (): string => readdirSync(join(repoRoot, 'src/dispatcher'))
+      .filter(name => name.endsWith('.ts') && name !== 'legacy-role-instructions.ts')
+      .map(name => read(`src/dispatcher/${name}`)).join('\n');
+    const toolText = (): string => read('src/roles/toolsets.ts') + '\n' + read('src/tools/kanban-tools.ts');
+    const personaText = (role: string): string => read(`personas/persona-${role}.md`);
+
+    const stableRules = [
+      { id: 'stable-p', anchor: 'OpenSpec 变更规格（补充计划产物）' },
+      { id: 'stable-pt', anchor: 'OpenSpec 变更规格审查（补充计划审查）' },
+      { id: 'stable-d', anchor: '包拆分与委派门槛' },
+      { id: 'stable-w3-failclosed', anchor: '### W3 publication fail-closed' },
+      { id: 'stable-w2-w3-publication', anchor: '### Publication tool' },
+    ] as const;
+
+    it('keeps every stable rule in exactly one prompt layer', () => {
+      const dynamic = dynamicText();
+      const tool = toolText();
+      for (const rule of stableRules) {
+        const inDynamic = dynamic.includes(rule.anchor);
+        const inTool = tool.includes(rule.anchor);
+        const inPersona = ['v', 'p', 'pt', 'w', 'd', 'dt'].some(role => personaText(role).includes(rule.anchor));
+        expect(inDynamic, `${rule.id} must be defined in the dynamic layer`).toBe(true);
+        expect(inTool, `${rule.id} must not be copied into tool descriptions`).toBe(false);
+        expect(inPersona, `${rule.id} must not be copied into persona files`).toBe(false);
+      }
+    });
+
+    it('does not leak V orchestration duties into worker personas or the V2 dynamic layer', () => {
+      const vOnlyDuties = [
+        '不实施、不评审',
+        '不冒充任务执行者',
+        '不重复创建系统正在处理的任务',
+        '不批准策略或验收条件',
+        '不指定未获系统允许的父关系或路径',
+      ];
+      const dynamic = dynamicText();
+      expect(personaText('v')).toContain(vOnlyDuties[0]);
+      expect(personaText('v')).toContain(vOnlyDuties[1]);
+      for (const role of ['p', 'pt', 'w', 'd', 'dt']) {
+        for (const duty of vOnlyDuties) {
+          expect(personaText(role), `persona-${role} must not carry V duty: ${duty}`).not.toContain(duty);
+        }
+      }
+      for (const duty of vOnlyDuties) expect(dynamic, `V2 dynamic must not restate V duty: ${duty}`).not.toContain(duty);
+    });
+
+    it('emits role-only stable rules under the matching role guard', () => {
+      const source = read('src/dispatcher/contract-context.ts');
+      expect(source).toContain("emit('stable-p', !continuation && renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : [])");
+      expect(source).toContain("emit('stable-pt', !continuation && renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : [])");
+      expect(source).toContain("emit('stable-d', !continuation && renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : [])");
+      expect(source).toContain("emit('stable-w3-failclosed',");
+      expect(source).toContain("renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')");
+      expect(source).toContain("emit('stable-w2-w3-publication', !continuation && (renderView.role === 'w2' || renderView.role === 'w3')");
+    });
+  });
+
 });

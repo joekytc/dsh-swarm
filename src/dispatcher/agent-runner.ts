@@ -657,20 +657,31 @@ export class AgentRunner {
       await attachSessionToWorkspace(this.ctx, attachId, sessionCwd, 'task ' + task.id + ' ' + task.assignee + '/' + task.mode);
 
       try {
-        context = buildContext(this.configProvider, task, state, hasRunHistory);
+        const contextSnapshot = taskIsV2 ? await this.kanban.snapshot() : undefined;
+        const contextTask = contextSnapshot?.tasks.get(taskId) ?? task;
+        if (taskIsV2 && (!contextSnapshot?.tasks.has(taskId)
+          || contextTask.chainId !== task.chainId
+          || contextTask.assignee !== task.assignee
+          || contextTask.mode !== task.mode
+          || contextSnapshot.chains.get(contextTask.chainId)?.executionContractVersion !== 2)) {
+          throw new ContractContextUnavailableError(
+            'execution-contract-v2 latest task snapshot unavailable or changed role identity; refusing stale or legacy prompt fallback');
+        }
+        const contextState = contextSnapshot ?? state;
+        context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
         if (runtimeIdentity) {
-          const activationState = await this.kanban.snapshot();
-          const activeContracts = activationState.contracts?.active.get(task.chainId);
+          const activationState = contextSnapshot ?? await this.kanban.snapshot();
+          const activeContracts = activationState.contracts?.active.get(contextTask.chainId);
           const contractRefs = activeContracts
             ? [activeContracts.policyRef, ...(activeContracts.planRef ? [activeContracts.planRef] : [])]
               .map(ref => `${ref.id}@${ref.revision}:${ref.digest}`)
             : [];
           const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
           runtimeContext = {
-            roleContextDigest: digest({ role: task.assignee, mode: task.mode, context }),
+            roleContextDigest: digest({ role: contextTask.assignee, mode: contextTask.mode, context }),
             taskFactsDigest: digest({
-              chain: { id: task.chainId, specCardId: activationState.chains.get(task.chainId)?.specCardId ?? null },
-              task: { id: task.id, title: task.title, body: task.body, parents: task.parents, assignee: task.assignee, mode: task.mode },
+              chain: { id: contextTask.chainId, specCardId: activationState.chains.get(contextTask.chainId)?.specCardId ?? null },
+              task: { id: contextTask.id, title: contextTask.title, body: contextTask.body, parents: contextTask.parents, assignee: contextTask.assignee, mode: contextTask.mode },
               contractRefs, context,
             }),
             contractRefs,

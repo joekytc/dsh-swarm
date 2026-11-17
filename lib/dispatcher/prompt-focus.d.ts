@@ -1,3 +1,4 @@
+import type { Task } from '../domain/types.js';
 import type { RoleContractView } from '../domain/role-contract.js';
 export interface PromptFocusFact {
     readonly label: '目标' | '状态' | '下一步' | '边界';
@@ -10,5 +11,15 @@ export interface PromptFocusProjection {
     readonly movedTaskEntryIds: readonly string[];
     readonly movedBindingNames: readonly string[];
 }
-export declare function projectPromptFocus(view: RoleContractView): PromptFocusProjection;
+export interface PromptFocusContext {
+    readonly task: Pick<Task, 'title' | 'body' | 'status'>;
+    readonly effectiveScenario: RoleContractView['scenario'];
+    readonly dAnchor?: {
+        repoDir: string;
+        worktreeDir: string;
+        branch: string;
+        baseSha: string;
+    };
+}
+export declare function projectPromptFocus(view: RoleContractView, context?: PromptFocusContext): PromptFocusProjection;
 export declare function promptFocusLines(projection: PromptFocusProjection): string[];

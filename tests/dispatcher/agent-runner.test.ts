@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
+import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 import { acquireCreationAdmission, admissionExists, hasStableIdentity } from '../../src/dispatcher/session-admission.js';
 import { spawnSync } from 'node:child_process';
 
@@ -166,6 +167,41 @@ async function runRoleCaptureGuards(assignee: 'p' | 'w' | 'pt', mode: 'openspec'
 }
 
 describe('AgentRunner', () => {
+  it('uses the latest V2 task snapshot and running status in the followup prompt', async () => {
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    try {
+      const fixture = createContractExecutionFixture();
+      const active = fixture.index.active.get('chain-1')!;
+      fixture.index.active.delete('chain-1');
+      fixture.index.active.set(t.chainId, active);
+      fixture.index.budgetLimits.delete('chain-1:obligation-tests');
+      fixture.index.budgetLimits.set(t.chainId + ':obligation-tests', 5);
+      for (const [key, binding] of [...fixture.index.obligationBindings]) {
+        if (key.startsWith('chain-1:')) {
+          fixture.index.obligationBindings.delete(key);
+          fixture.index.obligationBindings.set(t.chainId + key.slice('chain-1'.length), binding);
+        }
+      }
+      const originalSnapshot = svc.snapshot.bind(svc);
+      vi.spyOn(svc, 'snapshot').mockImplementation(async () => {
+        const state = await originalSnapshot();
+        state.contracts = fixture.index;
+        if (state.events.some(event => event.taskId === t.id && event.kind === 'task/claimed')) {
+          const current = state.tasks.get(t.id)!;
+          state.tasks.set(t.id, { ...current, title: 'fresh authoritative title', body: 'fresh authoritative body' });
+        }
+        return state;
+      });
+      const captured: string[] = [];
+      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: text => captured.push(text) }) }) as never,
+        svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient);
+      await runner.runTask(t.id);
+      expect(captured.join('\n')).toContain('fresh authoritative title');
+      expect(captured.join('\n')).toContain('fresh authoritative body');
+      expect(captured.join('\n')).toContain('Task.status=running');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('resumes a v2 claimed task when the stored session exists without a creation receipt', async () => {
     const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
     try {

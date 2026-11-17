@@ -1,3 +1,4 @@
+import type { Task } from '../domain/types.js';
 import { type DeliveryMount, type RoleDeliverySchema, type RoleContractView } from '../domain/role-contract.js';
 import { type LineKind } from './injection-template.js';
 /**
@@ -19,6 +20,15 @@ export declare function describeDeliveryKeys(schema: RoleDeliverySchema): string
 export interface RoleContractRenderOptions {
     /** True for a followup round on the same card: stable blocks are not replayed. */
     resume?: boolean;
+    /** Authoritative task facts supplied only by the V2 dispatcher path. */
+    task?: Pick<Task, 'title' | 'body' | 'status'>;
+    /** Persisted D execution anchor; required by the V2 anchor protocol. */
+    dAnchor?: {
+        repoDir: string;
+        worktreeDir: string;
+        branch: string;
+        baseSha: string;
+    };
 }
 export interface RoleContractRenderResult {
     readonly text: string;

@@ -149,19 +149,24 @@ function isW3(state: BoardState, task: Task): boolean {
   });
 }
 
-function scenarioFor(task: Task, state: BoardState): RoleContractView['scenario'] {
+function scenarioFor(task: Task, state: BoardState, resumeOverride?: boolean): RoleContractView['scenario'] {
+  const reworkParent = task.parents
+    .map(parentId => state.tasks.get(parentId))
+    .find(parent => parent?.reworkOfTaskId || parent?.reworkReviewTaskId);
+  const rework = Boolean(task.reworkOfTaskId || task.reworkReviewTaskId || reworkParent);
+  const recoveryHistory = Boolean(task.replacementOfTaskId) || state.events.some(event =>
+    event.taskId === task.id && (event.kind === 'task/blocked' || event.kind === 'task/failed'));
+  if (resumeOverride !== undefined) {
+    // A claim alone starts the first prompt; an earlier stop remains a recovery
+    // scenario even when the durable model session must be created afresh.
+    return resumeOverride || recoveryHistory ? 'resume' : rework ? 'rework' : 'initial';
+  }
+
   const priorClaim = state.events.some(event =>
     event.taskId === task.id
     && (event.kind === 'task/claimed' || event.kind === 'task/blocked' || event.kind === 'task/failed'));
   if (priorClaim) return 'resume';
-  if (task.reworkOfTaskId || task.reworkReviewTaskId) return 'rework';
-  // A rework review card is a new review card whose parent is the rework task
-  // itself. It carries no `reworkOfTaskId`/`reworkReviewTaskId` of its own, so
-  // the rework relation is only visible through the parent.
-  const reworkParent = task.parents
-    .map(parentId => state.tasks.get(parentId))
-    .find(parent => parent?.reworkOfTaskId || parent?.reworkReviewTaskId);
-  return reworkParent ? 'rework' : 'initial';
+  return rework ? 'rework' : 'initial';
 }
 
 function text(value: unknown): string | null {
@@ -391,7 +396,7 @@ function latestUnblocked(state: BoardState, taskId: string): KanbanEvent | undef
  * the prompt, the board and the conversation cannot disagree about what the
  * recovery carried.
  */
-export function resolveRecoveryFacts(state: BoardState, task: Task): readonly RoleContractRecovery[] {
+export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssueRefs: readonly string[] = []): readonly RoleContractRecovery[] {
   const contracts = persistedContractIndex(state);
   if (!contracts) return [];
   const checkpoint = contracts.recoveries.get(task.id)
@@ -405,6 +410,10 @@ export function resolveRecoveryFacts(state: BoardState, task: Task): readonly Ro
   const continuationNote = continuation?.continuationNote?.trim() ? continuation.continuationNote : null;
   const block = latestBlocked(state, task.id);
   const unblock = latestUnblocked(state, task.id);
+  const recoveryStatusEvent = state.events
+    .filter(event => event.chainId === task.chainId && event.taskId === task.id
+      && (event.kind === 'task/blocked' || event.kind === 'task/failed' || event.kind === 'task/unblocked'))
+    .at(-1);
   const replacementSource = task.replacementOfTaskId ? state.tasks.get(task.replacementOfTaskId) ?? null : null;
   const replacementArchive = replacementSource
     ? state.events.filter(event => event.taskId === replacementSource.id && event.kind === 'task/archived'
@@ -429,7 +438,9 @@ export function resolveRecoveryFacts(state: BoardState, task: Task): readonly Ro
   const category = typeof block?.payload['category'] === 'string' ? String(block.payload['category']) : 'unknown';
   const owner = typeof block?.payload['owner'] === 'string' ? String(block.payload['owner']) : 'unknown';
   return [{
-    status: task.status,
+    status: recoveryStatusEvent?.kind === 'task/blocked' ? 'blocked'
+      : recoveryStatusEvent?.kind === 'task/failed' ? 'failed'
+        : recoveryStatusEvent?.kind === 'task/unblocked' ? 'unblocked' : 'unknown',
     checkpoint: checkpoint?.step ?? null,
     nextAction: checkpoint
       ? 'Continue from the persisted recovery checkpoint.'
@@ -459,7 +470,7 @@ export function resolveRecoveryFacts(state: BoardState, task: Task): readonly Ro
       ...(replacementSourceBlock ? [`event:${replacementSourceBlock.seq}`] : []),
       ...(checkpoint ? [`recovery:${checkpoint.requestId}`] : []),
     ],
-    currentIssueRefs: [],
+    currentIssueRefs,
   }];
 }
 
@@ -485,7 +496,7 @@ function currentIssues(state: BoardState, task: Task): { issues: RoleContractIss
       : `review-${review!.id}-${index}`;
     return [{
       ref: reference,
-      status: value['resolved'] === true ? 'resolved' : 'open',
+      status: value['resolved'] === true ? 'resolved' : value['resolved'] === false ? 'open' : 'unknown',
       ...(text(value['title']) ? { title: text(value['title'])! } : {}),
       ...(text(value['location']) ? { location: text(value['location'])! } : {}),
       text: text(value['problem']) ?? text(value['detail']) ?? undefined,
@@ -599,7 +610,7 @@ function resolveW3AcceptedDelivery(
 }
 
 /** Resolve a role view from persisted state. All accepted facts are read from ContractIndex. */
-export function resolveRoleContractView(state: BoardState, task: Task): ContractViewResult {
+export function resolveRoleContractView(state: BoardState, task: Task, resumeOverride?: boolean): ContractViewResult {
   const taskChain = state.chains.get(task.chainId);
   if (!taskChain) return fail('missing-chain', ['chainId'], 'Task chain binding is missing');
   if (taskChain.executionContractVersion !== 2) {
@@ -627,6 +638,9 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
   const context = deliveryContext(state, task, role, reviewTarget ?? undefined, proposedPlan);
   if ('ok' in context) return context;
   const issuesAndRevisions = currentIssues(state, task);
+  const currentIssueRefs = issuesAndRevisions.issues
+    .filter(issue => issue.status === 'open' || issue.status === 'unknown')
+    .map(issue => issue.ref);
   const acceptedDelivery = role === 'w3' && resolved.value.plan
     ? resolveW3AcceptedDelivery(
         state,
@@ -770,7 +784,7 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
   }
   const view: RoleContractView = {
     role,
-    scenario: scenarioFor(task, state),
+    scenario: scenarioFor(task, state, resumeOverride),
     chainId: task.chainId,
     taskId: task.id,
     contractVersion: 'v2',
@@ -845,8 +859,8 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
         ? [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system' as const, machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '缺 accepted contract D/DT review 或 durable publication checkpoint 时如实报告当前事实，不要自行决定状态；状态由服务端判定' }]
         : []),
     ],
-    recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
-      ? resolveRecoveryFacts(state, task)[0] ?? null : null,
+    recovery: scenarioFor(task, state, resumeOverride) === 'resume' || task.replacementOfTaskId
+      ? resolveRecoveryFacts(state, task, currentIssueRefs)[0] ?? null : null,
     revisions: issuesAndRevisions.revisions,
     deliveryContext: context,
   };
@@ -858,7 +872,7 @@ export function resolveRoleContractView(state: BoardState, task: Task): Contract
  * This path states that publication and accepted-review facts are unavailable; it
  * does not synthesize a plan, review, or successful publication.
  */
-export function resolveW3StopContractView(state: BoardState, task: Task): ContractViewResult {
+export function resolveW3StopContractView(state: BoardState, task: Task, resumeOverride?: boolean): ContractViewResult {
   const chain = state.chains.get(task.chainId);
   if (!chain || chain.executionContractVersion !== 2) {
     return fail('execution-contract-v2-required', ['executionContractVersion'], 'W3 stop contract requires a v2 chain');
@@ -890,7 +904,7 @@ export function resolveW3StopContractView(state: BoardState, task: Task): Contra
     ok: true,
     view: {
       role: 'w3',
-      scenario: scenarioFor(task, state),
+      scenario: scenarioFor(task, state, resumeOverride),
       chainId: task.chainId,
       taskId: task.id,
       contractVersion: 'v2',
@@ -907,7 +921,7 @@ export function resolveW3StopContractView(state: BoardState, task: Task): Contra
         { name: 'publicationCheckpoint', status: 'missing' },
       ],
       errorRoutes: [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system', machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '保持当前事实，等待 accepted contract review 与 durable publication checkpoint；状态由服务端判定' }],
-    recovery: scenarioFor(task, state) === 'resume' || task.replacementOfTaskId
+    recovery: scenarioFor(task, state, resumeOverride) === 'resume' || task.replacementOfTaskId
       ? resolveRecoveryFacts(state, task)[0] ?? null : null,
       revisions: { active: [], pending: [] },
       deliveryContext: context,

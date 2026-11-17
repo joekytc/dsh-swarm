@@ -10,7 +10,7 @@ import { contractCompositionFixture } from '../helpers/contract-composition-fixt
 /** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应
  *  （预取写护栏、prd-collect 采集护栏、完成态角色会话护栏、子代理树护栏、蜂群主会话护栏、
  *  独立 W / PT / DT 护栏）。护栏按注册顺序编号，销毁时逆序执行。 */
-const GLOBAL_ROLE_GUARD_COUNT = 8;
+const GLOBAL_ROLE_GUARD_COUNT = 7;
 
 const fixtures: Array<{ dispose: () => Promise<void> }> = [];
 afterEach(async () => {

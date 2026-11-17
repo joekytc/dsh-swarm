@@ -374,10 +374,15 @@ DT 仅在 D 卡没有 runner 声明时回落到 `vitest`。
 
 #### 阶段 0 规划清单
 
-规划期跑只读规划会话（`grill-me` → `planning_prefetch` → `planning_checklist_save`，
-见 `planning-driver.ts`）。清单携带结构化 manifest（仓库事实 + 文件基线，见
-`prefetch-manifest.ts`）；非法 manifest 阻塞保存，建链时把清单以 `file-prefetch`
-+ `kb` 附件挂到规格卡（见 `prefix-router.ts`）。
+规划期跑只读规划会话（`grill-me` → 父代理通过 `planning_research_code` /
+`planning_research_doc` / `planning_research_web` 官方子代理调查 → `planning_checklist_save`，
+见 `planning-driver.ts`）。调查子代理挂宿主 `standard` preset，工具面由统一身份闸
+裁剪为只读基座 + Huashu CDP 只读方法；`planning_memory_recall` 仅父会话可用，
+KB 片段由父代理注入 child prompt，不授权 child 读全局 wiki。PRD 由父代理 CLI/skill
+优先采集、登录态 CDP 兜底，只把摘要字段写进 `prdCollection.summary`，不新建
+全文归档。清单携带结构化 manifest（仓库事实 + 文件基线，见 `prefetch-manifest.ts`）；
+保存边界由服务端读取仓库核验路径、行号、逐字摘录与 SHA-256，非法 manifest 阻塞保存，
+建链时把清单以 `file-prefetch` + `kb` 附件挂到规格卡（见 `prefix-router.ts`）。
 
 #### 评审质量链
 

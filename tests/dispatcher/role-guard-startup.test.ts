@@ -1,11 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js';
-import { registerPrdCollectChild, registerPrefetchChild, unregisterPrefetchChild, unregisterPrdCollectChild } from '../../src/roles/toolsets.js';
 
 /** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应
- *  （预取护栏、prd-collect 护栏、完成态角色会话护栏、子代理树护栏、蜂群主会话护栏、
+ *  （通用 planning child 护栏、完成态角色会话护栏、子代理树护栏、蜂群主会话护栏、
  *  独立 W / PT / DT 护栏）。护栏按注册顺序编号，销毁时逆序执行。 */
-const GLOBAL_ROLE_GUARD_COUNT = 8;
+const GLOBAL_ROLE_GUARD_COUNT = 7;
 
 function makeContext(
   get: (name: string) => unknown,
@@ -29,51 +28,33 @@ describe('role guard startup barrier', () => {
     const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');
     expect(installRolePresetsAfterGuards).toBeTypeOf('function');
     const guards: unknown[] = [];
-    const ctx = makeContext((name) => name === 'tools' ? { guard: (guard: unknown) => { guards.push(guard); return () => {}; } } : undefined);
+    const ctx = makeContext((name) => {
+      if (name === 'tools') return { guard: (guard: unknown) => { guards.push(guard); return () => {}; } };
+      if (name === 'agents') return { get: () => ({ ctx: 'parent-ctx', id: 'parent-session' }) };
+      if (name === 'agentPresets') return { composedPreset: (agentCtx: unknown) => agentCtx === 'parent-ctx' ? 'swarm' : String(agentCtx ?? '') };
+      return undefined;
+    });
     let observedGuardCount = 0;
 
     installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {
       observedGuardCount = guards.length;
-      // 首个注册的全局 guard 是预取写护栏：身份锚是运行时登记的子会话 id，未登记者不受约束。
-      const prefetchGuard = guards[0] as (execution: unknown) => string | undefined;
-      const child = (id: string) => ({ name: 'write', agent: { session: { header: { id, parentSession: 'session_main', origin: 'subagent' } } } });
-      registerPrefetchChild('startup-prefetch-child');
-      try {
-        expect(prefetchGuard(child('startup-prefetch-child'))).toContain('prefetch-tool-denied');
-        expect(prefetchGuard(child('unregistered-child'))).toBeUndefined();
-      } finally {
-        unregisterPrefetchChild('startup-prefetch-child');
-      }
+      // 首个注册的全局 guard 是 planning child 写护栏：child live preset=standard、父 live preset=swarm。
+      const planningGuard = guards[0] as (execution: unknown) => string | undefined;
+      const child = (agentPreset: string) => ({
+        name: 'write',
+        agent: { session: { header: { id: 'planning-child', parentSession: 'parent-session', origin: 'subagent', agentPreset, cwd: '/ws/repo' } } },
+      });
+      expect(planningGuard(child('standard'))).toContain('write-to-repo-source-denied');
+      expect(planningGuard(child('ptc'))).toBeUndefined();
+      expect(planningGuard({ name: 'mcp__huashu-chrome__click', arguments: {}, agent: child('standard').agent })).toContain('planning-child-tool-denied');
+      expect(planningGuard({ name: 'mcp__huashu-chrome__tabs', arguments: { action: 'new' }, agent: child('standard').agent })).toBeUndefined();
+
     });
 
     expect(observedGuardCount).toBe(GLOBAL_ROLE_GUARD_COUNT);
     expect(guards).toHaveLength(GLOBAL_ROLE_GUARD_COUNT);
   });
 
-  it('installs the prd-collect execution guard as the second global guard', async () => {
-    const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');
-    const guards: unknown[] = [];
-    const ctx = makeContext((name) => name === 'tools' ? { guard: (guard: unknown) => { guards.push(guard); return () => {}; } } : undefined);
-
-    installRolePresetsAfterGuards(ctx as never, { getEffective: () => ({}) } as never, {} as never, () => {});
-
-    // 第 2 个注册的全局护栏是 PRD 采集护栏：web_fetch 不在参数级白名单内。
-    const prdCollectGuard = guards[1] as (execution: unknown) => string | undefined;
-    expect(prdCollectGuard).toBeTypeOf('function');
-    const child = { name: 'write', agent: { session: { header: { id: 'startup-prd-child', parentSession: 'session_main', origin: 'subagent' } } } };
-    registerPrdCollectChild('startup-prd-child', ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__read_text', 'skill'], {
-      sourceUrl: 'https://example.invalid/prd',
-      taskLabel: 'prd-collect-startup',
-      skills: [],
-    });
-    try {
-      expect(prdCollectGuard(child)).toContain('prd-collect-tool-denied');
-      expect(prdCollectGuard({ name: 'web_fetch', arguments: { url: 'https://example.invalid/prd' }, agent: child.agent })).toContain('prd-collect-tool-denied');
-      expect(prdCollectGuard({ name: 'skill', arguments: { name: 'unlisted' }, agent: child.agent })).toContain('prd-collect-tool-denied');
-    } finally {
-      unregisterPrdCollectChild('startup-prd-child');
-    }
-  });
 
   it('skips preset installation if a required global guard cannot be installed', async () => {
     const { installRolePresetsAfterGuards } = await import('../../src/dispatcher/assembly.js');

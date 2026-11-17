@@ -296,9 +296,13 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     // explicitly, so the assertion is "no real digest leaks", not "no line".
     expect(prompt).toContain('currentTarget.codeDigest=none');
     expect(prompt).not.toMatch(/currentTarget\.codeDigest=[0-9a-f]{64}/);
-    // A resolved issue may only be referenced, never expanded anywhere.
-    expect(prompt).not.toContain(resolved.problem);
-    expect(prompt).not.toContain(resolved.title);
+    // The authoritative task body stays intact; the issue projection references
+    // resolved issues without repeating their detail as current work.
+    const taskDetails = prompt.split('### 当前任务详细上下文\n')[1]?.split('\n- currentTarget.kind=')[0] ?? '';
+    expect(taskDetails).toContain(resolved.problem);
+    expect(taskDetails).toContain(resolved.title);
+    expect(currentIssues).not.toContain(resolved.problem);
+    expect(currentIssues).not.toContain(resolved.title);
     expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
     // The plan review target must not be polluted by a delivery code digest,
     // and the receiver schema must not accept one either.

@@ -1,3 +1,4 @@
+import type { Task } from '../domain/types.js';
 import {
   describeRoleDelivery,
   roleKernelForContractRole,
@@ -138,20 +139,16 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
 }
 
 /**
- * A first-card P/PT/W2 has no adopted plan yet: P produces it, PT reviews it
- * and W2 adopts it. That absence is expected, not a missing contract binding,
- * so it must never trigger the missing-binding fail-closed route.
+ * Initial P/PT cards have not adopted an active plan yet. W2 must receive the
+ * adopted plan, so its missing activePlan remains a fail-closed condition.
  */
 /**
  * Classify an absent plan binding by its observed state, not by guessing a
- * value. On a first card the P-phase family has no adopted plan yet: P
- * produces it, PT reviews the proposal and W2 adopts it. PT/W2 stay in the
- * table as a defensive guard because a directly-constructed view (unit
- * tests, recovery tooling) can reach this renderer without the upstream
- * contract-view fail-closed checks at contract-view.ts:615/:624; dropping
- * them would turn an expected absence into a self-blocking fatal line.
+ * value. P produces the plan and PT reviews the proposal; W2 adopts it and
+ * must already have an active plan. Keep this renderer guard because a
+ * directly-constructed view can bypass the upstream fail-closed resolver.
  */
-const PLAN_EXPECTED_ABSENT_AT_INITIAL = new Set<RoleContractView['role']>(['p', 'pt', 'w2']);
+const PLAN_EXPECTED_ABSENT_AT_INITIAL = new Set<RoleContractView['role']>(['p', 'pt']);
 function isExpectedAbsentPlan(view: RoleContractView, binding: { name: string; status: string }): boolean {
   return binding.name === 'activePlan'
     && binding.status === 'missing'
@@ -181,11 +178,11 @@ function bindingLines(view: RoleContractView, movedNames: ReadonlySet<string> = 
   });
 }
 
-function recoveryLines(view: RoleContractView): string[] {
+function recoveryLines(view: RoleContractView, focusOwnsFacts = false): string[] {
   if (view.scenario !== 'resume' && !view.recovery) return [];
   const recovery = view.recovery;
-  if (!recovery) return ['- 本次恢复：status=unknown checkpoint=unknown nextAction=unknown'];
-  const lines = [
+  if (!recovery) return focusOwnsFacts ? [] : ['- 本次恢复：status=unknown checkpoint=unknown nextAction=unknown'];
+  const lines = focusOwnsFacts ? [] : [
     `- 本次恢复：status=${recovery.status || 'unknown'} checkpoint=${recovery.checkpoint ?? 'unknown'}`,
     `- nextAction=${recovery.nextAction || 'unknown'}`,
     `- userComment=${recovery.userComment ?? 'unknown'}`,
@@ -200,9 +197,9 @@ function recoveryLines(view: RoleContractView): string[] {
   // The block reason, the user direction and the unblock decision are three
   // separate persisted facts. An unblock record does not mean the task is
   // running, and it does not mean a new policy is in effect.
-  if (recovery.blockReason) lines.push(`- 阻塞原因=${recovery.blockReason}`);
-  if (recovery.unblockReason) lines.push(`- 解阻记录=${recovery.unblockReason}`);
-  if (recovery.disposition) lines.push(`- 人工处置=${recovery.disposition}`);
+  if (!focusOwnsFacts && recovery.blockReason) lines.push(`- 阻塞原因=${recovery.blockReason}`);
+  if (!focusOwnsFacts && recovery.unblockReason) lines.push(`- 解阻记录=${recovery.unblockReason}`);
+  if (!focusOwnsFacts && recovery.disposition) lines.push(`- 人工处置=${recovery.disposition}`);
   if (recovery.blockDiagnosis) {
     const diagnosis = recovery.blockDiagnosis;
     lines.push(`- 阻塞分类=${diagnosis.category} 责任方=${diagnosis.owner} blocked=${diagnosis.blockCount} 次 已解除=${diagnosis.unblockCount} 次`);
@@ -269,6 +266,10 @@ const D_PACKAGE_DELEGATION_RULE = [
 export interface RoleContractRenderOptions {
   /** True for a followup round on the same card: stable blocks are not replayed. */
   resume?: boolean;
+  /** Authoritative task facts supplied only by the V2 dispatcher path. */
+  task?: Pick<Task, 'title' | 'body' | 'status'>;
+  /** Persisted D execution anchor; required by the V2 anchor protocol. */
+  dAnchor?: { repoDir: string; worktreeDir: string; branch: string; baseSha: string };
 }
 
 export interface RoleContractRenderResult {
@@ -283,6 +284,7 @@ export function renderRoleContractDetailed(
   options: RoleContractRenderOptions = {},
 ): RoleContractRenderResult {
   const effective = effectiveScenario(view.scenario, options.resume);
+  const renderView = view.contractVersion === 'v2' ? { ...view, scenario: effective } : view;
   const continuation = effective === 'resume';
   const allowed = allowedKinds(view.role, effective);
   const emittedKinds: LineKind[] = [];
@@ -303,57 +305,68 @@ export function renderRoleContractDetailed(
   };
 
   // 以下局部变量逐字沿用原 renderRoleContract 的 :273-284，只改包裹方式。
-  const deliveryContext = { ...view.deliveryContext, roleBindings: view.bindings };
-  const descriptor = describeRoleDelivery(view.role, deliveryContext);
-  const kernel = roleKernelForContractRole(view.role);
-  const taskId = view.role === 'v' && view.taskId === null
+  const deliveryContext = { ...renderView.deliveryContext, roleBindings: renderView.bindings };
+  const descriptor = describeRoleDelivery(renderView.role, deliveryContext);
+  const kernel = roleKernelForContractRole(renderView.role);
+  const taskId = renderView.role === 'v' && renderView.taskId === null
     ? 'null (legal for V)'
-    : view.taskId ?? 'unknown';
-  const version = view.contractVersion ?? 'unknown';
-  const scenario = view.scenario === 'initial' ? '首卡' : view.scenario === 'rework' ? '返工' : '续跑';
-  const refs = effectiveReferenceLines(view);
-  const missingBindings = view.bindings.some(binding => binding.status === 'missing' && !isExpectedAbsentPlan(view, binding))
-    || (view.role !== 'v' && view.taskId === null);
+    : renderView.taskId ?? 'unknown';
+  const version = renderView.contractVersion ?? 'unknown';
+  const focusScenario = renderView.contractVersion === 'v2' ? effective : renderView.scenario;
+  const scenario = focusScenario === 'initial' ? '首卡' : focusScenario === 'rework' ? '返工' : '续跑';
+  const refs = effectiveReferenceLines(renderView);
+  const missingBindings = renderView.bindings.some(binding => binding.status === 'missing' && !isExpectedAbsentPlan(renderView, binding))
+    || (renderView.role !== 'v' && renderView.taskId === null);
 
-  const focusProjection = projectPromptFocus(view);
+  const focusProjection = projectPromptFocus(renderView, options.task && renderView.contractVersion === 'v2'
+    ? { task: options.task, effectiveScenario: effective, ...(options.dAnchor ? { dAnchor: options.dAnchor } : {}) }
+    : undefined);
   const movedTaskEntries = new Set(focusProjection.movedTaskEntryIds);
   const movedBindings = new Set(focusProjection.movedBindingNames);
-  const remainingTaskEntries = view.task.filter(entry => !movedTaskEntries.has(entry.id));
+  const remainingTaskEntries = renderView.task.filter(entry => !movedTaskEntries.has(entry.id));
+  const taskDetails = remainingTaskEntries.length > 0
+    ? entryLines(remainingTaskEntries, 'task=unknown')
+    : options.task && renderView.contractVersion === 'v2' ? [] : entryLines([], 'task=unknown');
+  if (options.task && renderView.contractVersion === 'v2') {
+    taskDetails.push('- 当前任务 body（权威快照）：' + (options.task.body || 'unknown (empty in current Task snapshot)'));
+  }
   const taskSection = [
     ...emit('identity', [
-      '- identity: role=' + view.role + '; kernel=' + kernel + '; phase=' + view.role
+      '- identity: role=' + renderView.role + '; kernel=' + kernel + '; phase=' + renderView.role
         + '; chainId=' + (view.chainId || 'unknown') + '; taskId=' + taskId
         + '; contractVersion=' + version + '; scenario=' + scenario,
     ]),
     ...emit('focus', ['### 本轮焦点', ...promptFocusLines(focusProjection)]),
-    ...emit('task-entries', remainingTaskEntries.length > 0 ? entryLines(remainingTaskEntries, 'task=unknown') : []),
-    ...emit('current-target', currentTargetLines(view)),
-    ...emit('recovery', recoveryLines(view)),
+    ...emit('task-entries', options.task && renderView.contractVersion === 'v2'
+      ? ['### 当前任务详细上下文', ...taskDetails]
+      : taskDetails),
+    ...emit('current-target', currentTargetLines(renderView)),
+    ...emit('recovery', recoveryLines(renderView, Boolean(options.task && renderView.contractVersion === 'v2' && continuation))),
   ];
 
   const basisSection = [
-    ...emit('basis-upstream', continuation ? [] : ['有效上游：', ...entryLines(view.upstream, 'upstream=unknown')]),
-    ...emit('basis-entries', continuation ? [] : ['依据：', ...entryLines(view.basis, 'basis=unknown')]),
+    ...emit('basis-upstream', continuation ? [] : ['有效上游：', ...entryLines(renderView.upstream, 'upstream=unknown')]),
+    ...emit('basis-entries', continuation ? [] : ['依据：', ...entryLines(renderView.basis, 'basis=unknown')]),
     ...emit('basis-references', continuation ? [] : ['有效引用（去重）：', ...refs]),
-    ...emit('current-issues', ['当前问题：', ...issueLines(view)]),
-    ...emit('bindings', ['绑定：', ...bindingLines(view, movedBindings)]),
-    ...emit('active-revisions', ['生效修订：', ...entryLines(view.revisions.active, '生效修订=unknown')]),
-    ...emit('pending-revisions', ['待落实修订：', ...entryLines(view.revisions.pending, '待落实修订=unknown')]),
+    ...emit('current-issues', ['当前问题：', ...issueLines(renderView)]),
+    ...emit('bindings', ['绑定：', ...bindingLines(renderView, movedBindings)]),
+    ...emit('active-revisions', ['生效修订：', ...entryLines(renderView.revisions.active, '生效修订=unknown')]),
+    ...emit('pending-revisions', ['待落实修订：', ...entryLines(renderView.revisions.pending, '待落实修订=unknown')]),
   ];
 
   // 守卫行仍按原 :319-321 unshift 进 routeLines，保证 heading → guard → routes 的输出顺序逐字不变。
-  const routeLines = view.errorRoutes.length > 0
-    ? view.errorRoutes.map(route => '- 仅当命中 condition=' + route.condition + ' 时才生效：reasonCode=' + route.reasonCode + '; owner=' + route.owner + '; next=' + route.nextAction)
+  const routeLines = renderView.errorRoutes.length > 0
+    ? renderView.errorRoutes.map(route => '- 仅当命中 condition=' + route.condition + ' 时才生效：reasonCode=' + route.reasonCode + '; owner=' + route.owner + '; next=' + route.nextAction)
     : [missingBindings
       ? '- 当前无命中约束；绑定状态见上方「绑定：」，不得猜值'
       : '- 当前无命中约束；绑定完整'];
   if (missingBindings) {
     routeLines.unshift('- 缺少必要绑定时不得猜值，也不得承诺系统会补齐；如实报告当前事实，不要自行决定状态；状态由服务端判定');
   }
-  const assessment = view.deliveryContext.packageAssessmentCheck;
+  const assessment = renderView.deliveryContext.packageAssessmentCheck;
 
   const deliverySection = [
-    ...emit('delivery-entries', entryLines(view.delivery, 'delivery=unknown')),
+    ...emit('delivery-entries', entryLines(renderView.delivery, 'delivery=unknown')),
     ...emit('delivery-mount', [describeDeliveryMount(descriptor.mount)]),
     ...emit('delivery-keys', [deliveryKeysLine(descriptor.schema)]),
     ...emit('shape-example', continuation ? [] : [
@@ -366,7 +379,7 @@ export function renderRoleContractDetailed(
       '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds.join(', ') : 'none applicable'),
     ]),
     ...emit('condition-routes', ['条件路由（仅命中时生效）：', ...routeLines]),
-    ...emit('dt-package-assessment', view.role === 'dt' ? [
+    ...emit('dt-package-assessment', renderView.role === 'dt' ? [
       '',
       '### DT package assessment check',
       '- declared package count=' + (assessment?.count ?? 'unknown') + '; basis=' + (assessment?.basis ?? 'unknown'),
@@ -375,16 +388,16 @@ export function renderRoleContractDetailed(
         ? ['- verify package count from the current plan and implementation evidence; never infer it from task counts.']
         : []),
     ] : []),
-    ...emit('stable-p', !continuation && view.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : []),
-    ...emit('stable-pt', !continuation && view.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : []),
-    ...emit('stable-d', !continuation && view.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : []),
+    ...emit('stable-p', !continuation && renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : []),
+    ...emit('stable-pt', !continuation && renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : []),
+    ...emit('stable-d', !continuation && renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : []),
     ...emit('stable-w3-failclosed',
-      !continuation && view.role === 'w3' && view.errorRoutes.some(route => route.condition === 'publication-blocked')
+      !continuation && renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')
         ? ['', '### W3 publication fail-closed'] : []),
-    ...emit('stable-w2-w3-publication', !continuation && (view.role === 'w2' || view.role === 'w3') ? [
+    ...emit('stable-w2-w3-publication', !continuation && (renderView.role === 'w2' || renderView.role === 'w3') ? [
       '',
       '### Publication tool',
-      '- 使用受绑定发布工具；' + (view.scenario === 'initial' ? '权威 page_path 与' : '当前')
+      '- 使用受绑定发布工具；' + (renderView.scenario === 'initial' ? '权威 page_path 与' : '当前')
         + ' kb_url 以工具回执为准，模型不得推导版本化路径或内容 digest。',
     ] : []),
   ];

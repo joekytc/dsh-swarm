@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
+import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 
 let previousDshHome: string | undefined;
 let isolatedDshHome: string;
@@ -878,6 +879,146 @@ describe('D delivery field source facts', () => {
       expect(context).toContain('target_branch **未解析**');
       expect(context).toContain('target-branch-unresolved');
       expect(context).toContain('不得猜测');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('fails closed for V2 W2 when no active plan has been adopted', async () => {
+    const { dir, service, chain } = await dChainWithTargetBranch('main');
+    try {
+      const w2 = await service.createTask({ chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb' }, 'v');
+      const state = await service.snapshot();
+      const contracts = createContractExecutionFixture().index;
+      const active = contracts.active.get('chain-1')!;
+      contracts.active.delete('chain-1');
+      contracts.active.set(chain.id, { ...active, planRef: null });
+      contracts.budgetLimits.delete('chain-1:obligation-tests');
+      contracts.budgetLimits.set(chain.id + ':obligation-tests', 5);
+      for (const [key, binding] of [...contracts.obligationBindings]) {
+        if (key.startsWith('chain-1:')) {
+          contracts.obligationBindings.delete(key);
+          contracts.obligationBindings.set(chain.id + key.slice('chain-1'.length), binding);
+        }
+      }
+      state.contracts = contracts;
+      const currentChain = state.chains.get(chain.id)!;
+      state.chains.set(chain.id, { ...currentChain, executionContractVersion: 2 });
+
+      expect(() => buildContext(configProvider(), w2, state, false)).toThrow(
+        'execution-contract-v2 contract context unavailable: active-plan-adoption-required: W2 requires the exact adopted active plan; refusing legacy prompt fallback',
+      );
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('uses dispatch history rather than the post-claim status to choose the V2 scenario', async () => {
+    const { dir, service, chain } = await dChainWithTargetBranch('main');
+    try {
+      const p = await service.createTask({ chainId: chain.id, title: 'P current', assignee: 'p', mode: 'openspec' }, 'v');
+      await service.claimTask(p.id, 'system');
+      const state = await service.snapshot();
+      const contracts = createContractExecutionFixture().index;
+      const active = contracts.active.get('chain-1')!;
+      contracts.active.delete('chain-1');
+      contracts.active.set(chain.id, active);
+      state.contracts = contracts;
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 2 });
+      const task = state.tasks.get(p.id)!;
+      expect(task.status).toBe('running');
+      const provider = configProvider();
+      expect(buildContext(provider, task, state, false)).toContain('scenario=首卡');
+
+      const rework = { ...task, reworkOfTaskId: 'prior-d' };
+      state.tasks.set(task.id, rework);
+      expect(buildContext(provider, rework, state, false)).toContain('scenario=返工');
+      expect(buildContext(provider, rework, state, true)).toContain('scenario=续跑');
+
+      state.events.push({
+        seq: (state.events.at(-1)?.seq ?? 0) + 1,
+        chainId: chain.id, taskId: task.id, kind: 'task/blocked',
+        payload: { reason: 'resume after a real stop' }, author: 'system', at: Date.now(),
+      });
+      expect(buildContext(provider, rework, state, false)).toContain('scenario=续跑');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('fails closed for every V2 D execution when the persisted anchor is absent', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch('main');
+    try {
+      const state = await service.snapshot();
+      const contracts = createContractExecutionFixture().index;
+      const active = contracts.active.get('chain-1')!;
+      contracts.active.delete('chain-1');
+      contracts.active.set(chain.id, active);
+      state.contracts = contracts;
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 2 });
+      expect(() => buildContext(configProvider(), d, state, false)).toThrow(
+        'delivery-anchor-unavailable: refusing V2 D prompt without a persisted worktree anchor',
+      );
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('fails closed when a persisted V2 D anchor has an incomplete required field', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch('main');
+    try {
+      const state = await service.snapshot();
+      const fixture = createContractExecutionFixture();
+      const contracts = fixture.index;
+      const active = contracts.active.get('chain-1')!;
+      contracts.active.delete('chain-1');
+      contracts.active.set(chain.id, active);
+      const budget = contracts.budgetLimits.get('chain-1:obligation-tests')!;
+      contracts.budgetLimits.delete('chain-1:obligation-tests');
+      contracts.budgetLimits.set(chain.id + ':obligation-tests', budget);
+      for (const [key, binding] of [...contracts.obligationBindings]) {
+        if (key.startsWith('chain-1:')) {
+          contracts.obligationBindings.delete(key);
+          contracts.obligationBindings.set(chain.id + key.slice('chain-1'.length), binding);
+        }
+      }
+      state.contracts = contracts;
+      const currentChain = state.chains.get(chain.id)!;
+      state.chains.set(chain.id, { ...currentChain, executionContractVersion: 2 });
+      (state.runtime.adoptedChains as Map<string, unknown>).set(chain.id, { deliveryAnchorVersion: 1 });
+      state.runtime.deliveryAnchors.set(d.id, {
+        repoDir: '/repo', worktreeDir: '', branch: 'feature/test', baseSha: 'base-sha',
+        initialStatusSha256: 'status-sha', initialFiles: [],
+      } as never);
+      expect(() => buildContext(configProvider(), d, state, false)).toThrow(
+        'delivery-anchor-unavailable: refusing V2 D prompt without a persisted worktree anchor',
+      );
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('keeps the full persisted D anchor in the detail section after focus', async () => {
+    const { dir, service, chain, d } = await dChainWithTargetBranch('main');
+    try {
+      const state = await service.snapshot();
+      const contracts = createContractExecutionFixture().index;
+      const active = contracts.active.get('chain-1')!;
+      contracts.active.delete('chain-1');
+      contracts.active.set(chain.id, active);
+      const budget = contracts.budgetLimits.get('chain-1:obligation-tests')!;
+      contracts.budgetLimits.delete('chain-1:obligation-tests');
+      contracts.budgetLimits.set(chain.id + ':obligation-tests', budget);
+      for (const [key, binding] of [...contracts.obligationBindings]) {
+        if (key.startsWith('chain-1:')) {
+          contracts.obligationBindings.delete(key);
+          contracts.obligationBindings.set(chain.id + key.slice('chain-1'.length), binding);
+        }
+      }
+      state.contracts = contracts;
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 2 });
+      (state.runtime.adoptedChains as Map<string, unknown>).set(chain.id, { deliveryAnchorVersion: 1 });
+      state.runtime.deliveryAnchors.set(d.id, {
+        repoDir: '/approved/repo', worktreeDir: '/bound/worktree', branch: 'feature/test', baseSha: 'base-sha',
+        initialStatusSha256: 'status-sha', initialFiles: [],
+      } as never);
+
+      const context = buildContext(configProvider(), d, state, false);
+      const details = context.split('## D delivery worktree anchor')[1];
+      expect(details).toContain('repoDir=/approved/repo');
+      expect(details).toContain('worktreeDir=/bound/worktree');
+      expect(details).toContain('branch=feature/test');
+      expect(details).toContain('baseSha=base-sha');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

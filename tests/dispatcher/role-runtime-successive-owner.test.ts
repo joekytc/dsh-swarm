@@ -7,7 +7,7 @@ import {
 import { registerRoleRuntimeCleanup } from '../../src/roles/runtime-lifecycle.js';
 
 /** 全局角色护栏总数：与 src/dispatcher/assembly.ts registerGlobalRoleGuards 注册的护栏一一对应。 */
-const GLOBAL_ROLE_GUARD_COUNT = 8;
+const GLOBAL_ROLE_GUARD_COUNT = 7;
 
 it('allows successive fresh owners after each completed recovery and generation', async () => {
   const root = new Context();

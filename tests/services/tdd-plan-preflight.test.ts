@@ -51,7 +51,48 @@ const existingRunnerPlan = (source: string) => ({
   },
 });
 
+const bootstrapPlan = {
+  version: 1 as const,
+  mode: 'tdd' as const,
+  plan: {
+    runner: 'Vitest',
+    command: ['pnpm', 'vitest', 'run', 'tests/a.test.js'],
+    source: 'package.json#devDependencies.vitest',
+    devDependencies: { vitest: '3.0.0' },
+    writeFiles: [],
+    testFiles: ['tests/a.test.js'],
+    implementationFiles: [],
+    testSkeleton: 'tests/a.test.js',
+    installCommand: ['pnpm', 'add', '-D', 'vitest@3.0.0'],
+    probeCommand: ['pnpm', 'vitest', '--version'],
+  },
+};
+
 describe('planning TDD preflight', () => {
+  it('recommends the evidenced runner instead of accepting a new bootstrap plan', async () => {
+    await withRepo(async (repo) => {
+      expect(await preflightTddPlan(repo, null, bootstrapPlan)).toMatchObject({
+        ok: false,
+        code: 'tdd-runner-already-available',
+        recommendation: { runner: 'Vitest', testPattern: ['tests/**/*.test.js'] },
+      });
+    });
+  });
+
+  it('fails closed for a bootstrap plan when runner enumeration is incomplete', async () => {
+    await withRepo(async (repo) => {
+      const real = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error('denied'), { code: 'EACCES' }));
+      try {
+        expect(await preflightTddPlan(repo, null, bootstrapPlan, null)).toMatchObject({
+          ok: false, code: 'tdd-scan-incomplete', scan: { complete: false },
+        });
+      } finally {
+        vi.mocked(readdir).mockImplementation(real.readdir);
+      }
+    });
+  });
+
   it('does not auto-pass unavailable when no runner is detected', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'tdd-preflight-empty-'));
     try {

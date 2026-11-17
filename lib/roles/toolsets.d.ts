@@ -81,49 +81,27 @@ export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, op
 }) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
-/** 预取子代理允许的工具面：仓库检视 + 工作目录。
- *  KB 证据只由父 planning session 通过 scoped planning_memory_recall 获取。
- *  structured_output 由委托运行时注册在子代理自有层，不受 scope 层 restrict 过滤，故不列入。 */
-export declare const PREFETCH_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory"];
-/** restrict 的 allow 可见面：只表达可裁剪的工具名，不含委托自带的 structured_output。 */
-export declare const PREFETCH_VISIBLE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory"];
-/** 兜底核心集：working_directory 来自宿主独立包，版本不齐时不存在；
- *  restrict 对任一未知名字整体抛错，故退到核心四件保住裁剪。 */
-export declare const PREFETCH_CORE_TOOLS: readonly ["bash", "read", "grep", "glob"];
-export declare function registerPrefetchParent(sessionId: string): void;
-export declare function unregisterPrefetchParent(sessionId: string): void;
-export declare function registerPrefetchChild(childId: string): void;
-export declare function unregisterPrefetchChild(childId: string): void;
-/** 预取子代理身份判定：仅 origin=subagent，且命中已登记 childId 或发起会话窗口。
- *  发起会话按引用计数，窗口期覆盖 childId 尚未登记的时段。 */
-export declare function isPrefetchChild(agent: unknown): boolean;
-export interface PrdCollectTaskBinding {
-    sourceUrl: string;
-    taskLabel: string;
-    skills?: readonly string[];
+/** 需求调查 child 的非 CDP 工具基座；CDP 只读名单另行单一来源定义后合并。
+ *  这里不含 planning_*、kanban_*、subagent、interrupt_agent 等委托/写面。 */
+export declare const PLANNING_CHILD_BASE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch"];
+/** Huashu CDP 只读面：唯一来源，main-session-tools 只做求交，不另列名单。
+ *  tabs 的动作级限制（仅 new/select/list）在 buildPlanningChildGuard 中强制。 */
+export declare const PLANNING_CHILD_CDP_TOOLS: readonly ["mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+/** 需求调查子代理身份判定的注入面。preset 读面必须由调用方注入统一 activeSessionPresetOf，
+ *  不得用含 defaultId 回退的 sessionPresetOf；父代理解析失败即不在范围内（回退宿主 sandbox）。 */
+export interface PlanningChildGuardDeps {
+    readPreset?(agent: unknown): string;
+    readParentPreset?(agent: unknown): string;
+    resolveParentAgent?(sessionId: string): unknown;
 }
-/** Only explicitly reviewed Huashu methods can be considered; method-name prefixes grant nothing. */
-export declare function isPrdCollectMcpToolName(name: string): boolean;
-export declare function canRegisterPrdCollectParent(sessionId: string): boolean;
-export declare function registerPrdCollectParent(sessionId: string, mcpTools?: readonly string[], binding?: PrdCollectTaskBinding): symbol;
-export declare function unregisterPrdCollectParent(sessionId: string, token?: symbol): void;
-export declare function registerPrdCollectChild(childId: string, mcpTools?: readonly string[], binding?: PrdCollectTaskBinding): void;
-export declare function unregisterPrdCollectChild(childId: string): void;
-export declare function isPrdCollectChild(agent: unknown): boolean;
-/** Scope restriction runs on serial agent/created before the child's first request. */
-export declare function restrictPrdCollectTools(agent: unknown): void;
-/** Registers the task-scoped inventory and records tabs.new ownership from its normalized JSON result. */
-export declare function registerPrdCollectToolScope(ctx: Context): () => void;
-/** 在子代理 scope 层裁剪工具面。restrict 只过滤 scope 继承面（global + ancestor），
- *  子代理自有层注册的 structured_output 天然豁免。失败不影响子代理创建：
- *  先按完整可见面裁，未知名字整体抛错时退到核心四件，仍失败则保留继承面并告警。 */
-export declare function restrictPrefetchTools(agent: unknown, warn?: (message: string) => void): void;
-export declare function buildPrdCollectGuard(): (execution: {
-    name?: string;
-    arguments?: unknown;
-    agent?: unknown;
-}) => string | undefined;
-export declare function buildPrefetchGuard(): (execution: {
+/** 统一身份判定：origin=subagent、child live preset=standard、父会话可解析且
+ *  parent live preset=swarm，四者全中才算受 planning child 约束。parentSession 是创建事实。 */
+export declare function isPlanningResearchChild(agent: unknown, deps: PlanningChildGuardDeps): boolean;
+/** 全局 planning child 写护栏：身份成立时先按单一来源的 CDP 只读名单做参数级判定，
+ *  再复用 swarm 主会话硬闸（扩权参数、git 反选、只读基座），不复制任何 swarm 规则；
+ *  身份不成立恒放行，回退宿主 sandbox。 */
+export declare function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (execution: {
     name?: string;
     arguments?: unknown;
     agent?: unknown;

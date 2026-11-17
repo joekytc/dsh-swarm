@@ -10,7 +10,7 @@ import { handleReviewCompletion } from './review-convergence.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
 import { w3ParentsWithFinalD } from '../domain/w3-parent-selection.js';
-import { missingParentDelivery } from '../domain/delivery-contract.js';
+import { missingParentDelivery, versionedPublicationPagePath } from '../domain/delivery-contract.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { toolArgs, toolName, replayModel, turnEndOf } from './session-events.js';
 import { classifyTurnError, describeConfigError } from './agent-runner.js';
@@ -29,6 +29,7 @@ import {
   type VPhase,
 } from './phase-model.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
+import { projectVContext, type VContextPlanProjection, type VContextPublicationProjection } from './v-context-projection.js';
 import { runtimeAttemptKey, runtimeTargetKey, type RuntimePhase, type RuntimeTargetOrchestration } from '../domain/runtime-execution.js';
 import type { AcceptanceCandidate } from '../domain/human-acceptance.js';
 import { acceptanceAppliesTo } from '../domain/human-acceptance.js';
@@ -153,7 +154,7 @@ function v2IssueViews(state: BoardState, tasks: readonly Task[]): RoleContractVi
         const title = typeof issue['title'] === 'string' ? issue['title'] : 'untitled review issue';
         const detail = typeof issue['problem'] === 'string' ? issue['problem'] : typeof issue['detail'] === 'string' ? issue['detail'] : 'unknown';
         const eventConfirmed = Boolean(reviewEvent);
-        const ref = refs[0] ?? `review:${reviewId}:${index}`;
+        const ref = (refs[0] ?? `review:${reviewId}:${index}`).replace(/\r/g, '\\r').replace(/\n/g, '\\n');
         const reportedText = issue['resolved'] === true
           ? `agent-reported issue ref=${ref}; status=unknown; handoff metadata claims resolved=true, not system-confirmed; details are reference-only`
           : `agent-reported issue status=unknown; not system-recorded: ${title}: ${detail}`;
@@ -179,6 +180,91 @@ function v2IssueViews(state: BoardState, tasks: readonly Task[]): RoleContractVi
     }
   }
   return issues;
+}
+
+function v2PublicationProjection(
+  state: BoardState,
+  chainId: string,
+  parents: readonly string[],
+  blockedTasks: readonly Task[],
+  pagePrefix: string,
+  workspaceDir: string | null,
+): VContextPublicationProjection | undefined {
+  const blockedW3 = blockedTasks.find(task => task.assignee === 'w' && task.mode === 'kb');
+  const taskId = blockedW3?.id;
+  const publication = taskId ? state.contracts?.publications.get(taskId) : undefined;
+  const pendingCandidates = taskId
+    ? [...(state.contracts?.pendingPublications.values() ?? [])].filter(value => value.taskId === taskId && value.phase === 'w3')
+    : [];
+  const checkpointEvents = taskId
+    ? state.events.filter(event => event.chainId === chainId && event.taskId === taskId && event.kind === 'contract/publication-checkpoint')
+    : [];
+  const latestCheckpointEvent = checkpointEvents.at(-1);
+  const latestCheckpoint = latestCheckpointEvent?.payload['publication'];
+  const checkpointRequestId = latestCheckpoint && typeof latestCheckpoint === 'object' && !Array.isArray(latestCheckpoint)
+    ? (latestCheckpoint as { requestId?: unknown }).requestId
+    : undefined;
+  const pending = (typeof checkpointRequestId === 'string'
+    ? pendingCandidates.find(candidate => candidate.requestId === checkpointRequestId)
+    : undefined) ?? pendingCandidates.at(-1);
+  const recordedEvent = taskId
+    ? state.events.filter(event => event.chainId === chainId && event.taskId === taskId && event.kind === 'contract/publication-recorded').at(-1)
+    : undefined;
+  const checkpointEventRef = latestCheckpointEvent
+    ? 'event:' + latestCheckpointEvent.seq
+    : recordedEvent ? 'event:' + recordedEvent.seq : null;
+
+  const active = state.contracts?.active.get(chainId);
+  const dParents = blockedW3?.parents.length ? blockedW3.parents : parents;
+  const selectedFinalD = w3ParentsWithFinalD(state, chainId, dParents);
+  const finalDId = selectedFinalD.ok
+    ? selectedFinalD.parents.map(id => state.tasks.get(id)).find(task => task?.assignee === 'd' && task.mode === 'execute')?.id
+    : undefined;
+  const matchingReviews = finalDId && active?.planRef
+    ? [...(state.contracts?.reviews.values() ?? [])].filter(review => review.reasonKind === 'accepted'
+      && review.target.kind === 'delivery' && review.target.taskId === finalDId
+      && canonicalDigest(review.target.policyRef) === canonicalDigest(active.policyRef)
+      && canonicalDigest(review.target.planRef) === canonicalDigest(active.planRef))
+    : [];
+  const review = matchingReviews.length === 1 ? matchingReviews[0] : undefined;
+  const reviewEvents = review
+    ? state.events.filter(event => {
+      if (event.chainId !== chainId || event.taskId !== review.reviewTaskId || event.kind !== 'contract/review-recorded') return false;
+      const recorded = event.payload['review'];
+      return recorded !== undefined && canonicalDigest(recorded) === canonicalDigest(review);
+    })
+    : [];
+  const reviewerTask = review ? state.tasks.get(review.reviewTaskId) : undefined;
+  const acceptedReview = review && review.target.kind === 'delivery' && reviewEvents.length === 1
+    && reviewerTask?.assignee === 'dt' && reviewerTask.mode === 'review-impl' && reviewerTask.status === 'done'
+    ? {
+      reviewTaskId: review.reviewTaskId,
+      targetTaskId: review.target.taskId,
+      eventRef: 'event:' + reviewEvents[0]!.seq,
+      policyRef: review.target.policyRef,
+      planRef: review.target.planRef,
+      codeDigest: review.target.codeDigest,
+    }
+    : null;
+  const formatterChainId = 'ch_v_context';
+  const placeholderTaskId = 't_v_context';
+  const placeholderDigest = 'a'.repeat(64);
+  const pagePathTemplate = workspaceDir
+    ? versionedPublicationPagePath(pagePrefix, buildRepoSlug(workspaceDir), formatterChainId, placeholderTaskId, placeholderDigest)
+      .replace('/' + formatterChainId + '/', '/' + chainId + '/')
+      .replace(placeholderTaskId + '_' + placeholderDigest, '{taskId}_{contentDigest}')
+    : null;
+  const step = pending?.step ?? (publication ? 'verified' : 'not-started');
+  return {
+    pagePathTemplate,
+    pagePath: publication?.pagePath ?? pending?.pagePath ?? null,
+    step,
+    checkpoint: pending?.step ?? (publication ? 'verified' : 'missing'),
+    checkpointEventRef,
+    sourceRefs: publication?.sourceRefs ?? pending?.sourceRefs ?? [],
+    receipt: publication?.result ?? pending?.result ?? null,
+    acceptedReview,
+  };
 }
 
 /** Render the V2 orchestrator contract from one persisted board snapshot. */
@@ -237,46 +323,7 @@ export function buildV2VContext(input: {
   const currentPhaseTasks = [...state.tasks.values()]
     .filter(task => task.chainId === chainId && task.assignee === expect.assignee && task.mode === expect.mode)
     .map(task => `${task.id} ${task.assignee}/${task.mode} status=${task.status}`);
-  const specText = specCard
-    ? [
-      `specCard=${specCard.id} status=${specCard.status}`,
-      `problem=${JSON.stringify(specCard.sections.problem)}`,
-      `solution=${JSON.stringify(specCard.sections.solution)}`,
-      `user_stories=${JSON.stringify(specCard.sections.user_stories)}`,
-      `impl_decisions=${JSON.stringify(specCard.sections.impl_decisions)}`,
-      `testing=${JSON.stringify(specCard.sections.testing)}`,
-      `out_of_scope=${JSON.stringify(specCard.sections.out_of_scope)}`,
-      `attachments=${JSON.stringify(specCard.attachments.map(attachment => ({ kind: attachment.kind, ref: attachment.ref })))}`,
-    ].join('; ')
-    : 'specCard=unknown';
-  const policyText = [
-      `active policy ref=${policyRef}`,
-      `repoDir=${policy.body.repo.repoDir}`,
-      `baselineSha=${policy.body.repo.baselineSha ?? 'unknown'}`,
-      `targetBranch=${policy.body.repo.targetBranch}`,
-      `targets=${JSON.stringify(policy.body.targets)}`,
-      `runnerConstraints=${JSON.stringify(policy.body.runnerConstraints)}`,
-      `dependencyGrants=${JSON.stringify(policy.body.dependencyGrants)}`,
-      `environmentEffects=${JSON.stringify(policy.body.environmentEffects)}`,
-      `exactFiles=${JSON.stringify(policy.body.exactFiles)}`,
-      `approvedGaps=${JSON.stringify(policy.body.gaps)}`,
-      `featurePushRequired=${policy.body.featurePushRequired}`,
-    ].join('; ');
-  const planText = plan
-    ? [
-      `${planIsProposal ? 'current unadopted P proposal ref' : 'active adopted plan ref'}=${planRef}`,
-      `verificationItems=${JSON.stringify(plan.body.items.map(item => ({
-        id: item.id,
-        targetIds: item.targetIds,
-        method: item.method,
-        layer: item.layer,
-        expectedAssertions: item.expectedAssertions,
-        evidenceRequirements: item.evidenceRequirements,
-      })))}`,
-    ].join('; ')
-    : phase === 'p' && !blockedReview
-      ? 'active plan=unknown (not yet adopted; current P phase produces the first plan)'
-      : 'active plan=unknown (no verifiable adopted plan binding)';
+
   const actionText = blockedReview
     ? 'action=review blocked task(s); create=false; comment each listed task once with system-supported direction; do not change task status.'
     : `action=create exactly one task; NEXT_TASK_ASSIGNEE=${expect.assignee} MODE=${expect.mode}; PARENT_DEPS=${JSON.stringify(parents)}; V taskId=null; do not create or complete a V task`;
@@ -294,13 +341,7 @@ export function buildV2VContext(input: {
     const task = state.tasks.get(id);
     return task?.reworkOfTaskId ? [task] : [];
   }));
-  const unknownIssueSources = issues.filter(issue => issue.status === 'unknown').map(issue => vEntry(
-    `issue-source:${issue.ref}`,
-    issue.text ?? `issue ref=${issue.ref} status=unknown; detail unavailable`,
-    issue.sourceRefs ?? [],
-    issue.sourceRefs?.some(reference => reference.startsWith('event:')) ? 'system' : 'agent',
-    'unknown',
-  ));
+
   const reopenEvent = [...state.events].reverse().find(event => event.chainId === chainId && event.kind === 'chain/reopened');
   const resumedByReopen = !blockedReview && reopenEvent && orch.reopenConsumedSeq === reopenEvent.seq && orch.waitingOn === 'chain/reopened';
   const isRework = blockedReview
@@ -361,16 +402,37 @@ export function buildV2VContext(input: {
     ]),
     ...(planRef ? [{ name: 'activePlan', status: 'bound' as const, value: planRef }] : [{ name: 'activePlan', status: 'unknown' as const }]),
   ];
-  const view: RoleContractView = {
-    role: 'v',
-    scenario,
-    chainId,
-    taskId: null,
-    contractVersion: 'v2',
+  const publication = phase === 'w3' || blockedTasks.some(task => task.assignee === 'w' && task.mode === 'kb')
+    ? v2PublicationProjection(
+      state, chainId, parents, blockedTasks,
+      configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/', chain.workspaceDir ?? null,
+    )
+    : undefined;
+  const planProjection: VContextPlanProjection = plan
+    ? { kind: planIsProposal ? 'proposal' : 'adopted', record: plan }
+    : { kind: 'not-required', reason: blockedReview ? 'blocked-p-only' : 'p-first-plan' };
+  const view = projectVContext({
+    base: {
+      role: 'v', scenario, chainId, taskId: null, contractVersion: 'v2',
+      delivery: [
+        vEntry('worker-body-contract', blockedReview
+          ? 'No worker task body is created in this turn; comment only on blocked tasks.'
+          : 'Worker task body headings, in order: 本轮任务 → 依据与边界 → 交付与受阻处理. Use the current facts above; keep unknown values explicit.', [`phase:${phase}`]),
+        vEntry('stage-delivery', phaseInstruction || 'stage-specific delivery instruction=unknown', [`phase:${phase}`]),
+        ...(!blockedReview && ptSuggestions.length > 0
+          ? [vEntry('pt-nonblocking-advice', `## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n${formatIssues(ptSuggestions)}`, ['review:pt-pass'], 'agent', 'unknown')]
+          : []),
+        vEntry('create-recovery', blockedReview
+          ? 'Comment once per listed blocked task; do not create, unblock, or change task status.'
+          : 'After a real create receipt, wait for that task. If creation outcome is unknown, inspect persisted tasks before retrying; do not duplicate the request. Chain, spec and policy bindings are verified by the server before this prompt is rendered; never substitute a legacy prompt.', [`chain:${chainId}`]),
+      ],
+      upstream: parentEntries.length > 0 ? parentEntries : [vEntry('no-parent', 'No semantic parent delivery is required for this phase.', [`phase:${phase}`])],
+      issues, bindings, errorRoutes: [], recovery, revisions: { active: [], pending: [] },
+      deliveryContext: { phase: 'v', items: [], featurePushRequired: policy.body.featurePushRequired, roleBindings: bindings },
+    },
     task: [
       vEntry('chain-state', `chain.status=${chain.status}; chainId=${chainId}`, [`chain:${chainId}`]),
       vEntry('orchestration-state', `orchestration.phase=${phase}; waitingOn=${orch.waitingOn ?? 'unknown'}; sessionId=${orch.sessionId ?? 'unknown'}`, [`orchestration:${chainId}`]),
-      vEntry('spec-state', specText, specCard ? [`spec:${specCard.id}`] : [`chain:${chainId}`], specCard ? 'user' : 'system', specCard ? 'current' : 'unknown'),
       vEntry('current-task', `current stage=${phase}; current tasks=${currentPhaseTasks.join(' | ') || 'none'}; ${planTask}`, [`phase:${phase}`, ...currentPhaseTasks.map(task => `task:${task.split(' ')[0]}`)]),
       ...((orch.stallCount ?? 0) > 0
         ? [vEntry('rewake-nonce', `rewake-nonce: ${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}; this is a cache-busting wake marker, not task data.`, [`orchestration:${chainId}`])]
@@ -379,49 +441,12 @@ export function buildV2VContext(input: {
       ...blockedEntries,
       vEntry('pt-reason', ptReason ? `P pt_decision.reason=${JSON.stringify(ptReason)}` : 'P pt_decision.reason=not applicable to this phase', [`phase:${phase}`], ptReason ? 'agent' : 'system', ptReason ? 'unknown' : 'current'),
     ],
-    basis: [
-      vEntry(`policy:${policy?.ref.id ?? 'unknown'}`, policyText, policy ? [`policy:${policyRef!}`, ...policy.sourceRefs] : [`chain:${chainId}`], policy ? 'user' : 'system', policy ? 'current' : 'unknown'),
-      vEntry(`plan:${plan?.ref.id ?? 'not-adopted'}`, planText, plan ? [`plan:${planRef!}`, ...plan.sourceRefs] : [`chain:${chainId}`], plan ? 'agent' : 'system', plan ? 'current' : 'unknown'),
-      ...unknownIssueSources,
-    ],
-    delivery: [
-      vEntry('worker-body-contract', blockedReview
-        ? 'No worker task body is created in this turn; comment only on blocked tasks.'
-        : 'Worker task body headings, in order: 本轮任务 → 依据与边界 → 交付与受阻处理. Use the current facts above; keep unknown values explicit.', [`phase:${phase}`]),
-      vEntry('stage-delivery', phaseInstruction || 'stage-specific delivery instruction=unknown', [`phase:${phase}`]),
-      ...(!blockedReview && ptSuggestions.length > 0
-        ? [vEntry('pt-nonblocking-advice', `## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n${formatIssues(ptSuggestions)}`, ['review:pt-pass'], 'agent', 'unknown')]
-        : []),
-      vEntry('create-recovery', blockedReview
-        ? 'Comment once per listed blocked task; do not create, unblock, or change task status.'
-        : 'After a real create receipt, wait for that task. If creation outcome is unknown, inspect persisted tasks before retrying; do not duplicate the request. Chain, spec and policy bindings are verified by the server before this prompt is rendered; never substitute a legacy prompt.', [`chain:${chainId}`]),
-    ],
-    upstream: parentEntries.length > 0 ? parentEntries : [vEntry('no-parent', 'No semantic parent delivery is required for this phase.', [`phase:${phase}`])],
     references: [
-      `chain:${chainId}`,
-      ...(specCard ? [`spec:${specCard.id}`] : []),
-      ...(policyRef ? [`policy:${policyRef}`] : []),
-      ...(planRef ? [`plan:${planRef}`] : []),
-      ...parents.map(id => `task:${id}`),
-      ...issues.map(issue => issue.ref),
-      ...(recovery?.sourceRefs ?? []),
+      `chain:${chainId}`, `policy:${policyRef}`, ...(planRef ? [`plan:${planRef}`] : []),
+      ...parents.map(id => `task:${id}`), ...issues.map(issue => issue.ref), ...(recovery?.sourceRefs ?? []),
     ],
-    issues,
-    bindings,
-    // The server gate at buildV2VContext (chain/spec/policy binding checks) already
-    // fails closed before a V context can be rendered. A static condition catalogue
-    // here was read by the model as an assertion that the current gate is
-    // missing-binding, so a healthy first card carries no routes at all.
-    errorRoutes: [],
-    recovery,
-    revisions: { active: [], pending: [] },
-    deliveryContext: {
-      phase: 'v',
-      items: [],
-      featurePushRequired: policy?.body.featurePushRequired ?? false,
-      roleBindings: bindings,
-    },
-  };
+    specCard, policy, plan: planProjection, ...(publication ? { publication } : {}),
+  });
   return renderRoleContract(view);
 }
 

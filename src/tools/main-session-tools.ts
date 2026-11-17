@@ -7,8 +7,7 @@ import { clearToolCallSession, guardToolDefinition } from './tool-call-guard.js'
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PrefixRoutes } from '../config.js';
 import { KanbanProvider } from '../services/kanban-provider.js';
@@ -17,7 +16,6 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import { buildKanbanTools } from './kanban-tools.js';
 import { buildSpecCardTools } from './spec-card-tools.js';
 import { buildPlanningTools, planningSessionPrincipal, type PlanningToolDeps } from './planning-tools.js';
-import { createPrefetchCacheState, type PrefetchCacheState } from './prefetch-cache.js';
 import { handlePlanRoute, handleOpenspecRoute, handleLearningRoute, parsePrefix, type OpenspecPlanningInput } from '../routes/prefix-router.js';
 import { sendChainReport, createSender, parseSendRequest, resolveReportChainId, DSH_IM_MISSING_PREFIX, DSH_IM_MISSING_GUIDANCE, type ReportVariant } from '../services/im-delivery.js';
 import { recallMemoryIndex, searchChecklists } from '../wiki/memory-recall.js';
@@ -26,8 +24,7 @@ import { detectDefaultBranch } from '../dispatcher/git-default-branch.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from '../dispatcher/workspace-attach.js';
 import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
-import { sessionPresetOf } from '../dispatcher/session-preset.js';
-import { PREFETCH_MANIFEST_SCHEMA } from '../domain/prefetch-manifest.js';
+import { activeSessionPresetOf, sessionPresetOf } from '../dispatcher/session-preset.js';
 import { checklistIdentityOf, checklistMatchesRequest, parseChecklistJson, type ChecklistIdentity, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { canonicalDigest, type ApprovalReceipt, type ContractArtifactStore } from '../domain/execution-contract.js';
@@ -37,7 +34,7 @@ import { createContractRecoveryPorts } from '../services/contract-recovery-ports
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LOCAL_CHECKLIST_PREFIX } from '../wiki/page-path.js';
-import { canRegisterPrdCollectParent, isPrefetchChild, registerPrefetchChild, registerPrefetchParent, restrictPrefetchTools, unregisterPrefetchChild, unregisterPrefetchParent, registerPrdCollectChild, registerPrdCollectParent, registerPrdCollectToolScope, unregisterPrdCollectChild, unregisterPrdCollectParent } from '../roles/toolsets.js';
+import { isPlanningResearchChild, PLANNING_CHILD_ALLOWED_TOOLS } from '../roles/toolsets.js';
 import { runtimeControlFor } from '../services/runtime-control.js';
 import { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
 
@@ -52,8 +49,6 @@ export interface PlanningContext {
   requirementName: string | null;
   /** 蜂群模式标记：kanban_route 触发方式（intent=swarm / 前缀=prefix）；planning_checklist_save 指导文案分叉数据源。 */
   mode?: 'swarm' | 'prefix' | null;
-  /** 仅当前 /plan 使用的进程内预取事实缓存；旧恢复上下文可在首次使用时惰性补齐。 */
-  prefetchCache?: PrefetchCacheState;
 }
 
 /** Host/application assembly may inject a reviewed artifact store; this module never constructs one. */
@@ -66,9 +61,9 @@ export const planningBySession = new Map<string, PlanningContext>();
 
 export const KANBAN_HANDOFF_RULE = (routes: PrefixRoutes, opts?: { swarm?: boolean }) => {
   const confirmLine = opts?.swarm
-    ? `- 澄清期：用户给了 PRD/需求文档链接 → 先 planning_prd_collect 逐条采集（blocked 即停，按返回 guidance 转告用户解决后重采，禁猜禁跳）→ planning_prefetch（只读子代理）采集仓库事实 → （绿地：目标目录无 .git → 清单声明 greenfield:true）→ 逐问用户收敛 → planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）。
+    ? `- 澄清期：PRD 链接必采集：用户给了 PRD/需求文档链接 → 父代理先用对应 CLI/skill 逐条采集（失败才 CDP 兜底，blocked 即停，按错误类别转告用户解决后重采，禁猜禁跳），只把 URL/摘要/必要引文/章节位置写入 prdCollection.summary → 按本轮未解决事实选 planning_research_code / planning_research_doc / planning_research_web 官方子代理；只在相互独立时并行，task + captured repo + 已 recall 的 KB 片段写进 prompt，child 不读全局 wiki、不提交表单。只认完成通知中的最终报告，送达 ack 与工具失败都不当事实；补问用 send_message(agent_id) 找同一子代理，不重派已完成范围。 → （绿地：目标目录无 .git → 清单声明 greenfield:true）→ 逐问用户收敛 → planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）。子代理不调用 checklist / route / learning 工具，父代理是唯一清单作者。
 - 确认闸：清单落库后向用户征求确认；仅当用户回复包含明确肯定语义（确认/开干/开跑/开始/go 等）才调 kanban_route{intent:'openspec'} 建链；模糊、岔开话题、只提修改意见 = 未确认，继续澄清。禁止未确认建链。`
-    : `- 澄清期：用户给了 PRD/需求文档链接 → 先 planning_prd_collect 逐条采集（blocked 即停，按返回 guidance 转告用户解决后重采，禁猜禁跳）→ planning_prefetch（只读子代理）采集仓库事实 → （绿地：目标目录无 .git → 清单声明 greenfield:true）→ 逐问用户收敛 → 调 planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）→ 提醒用户 ${routes.openspec} 确认。`;
+    : `- 澄清期：PRD 链接必采集：用户给了 PRD/需求文档链接 → 父代理先用对应 CLI/skill 逐条采集（失败才 CDP 兜底，blocked 即停，按错误类别转告用户解决后重采，禁猜禁跳）→ 按未解决事实选 planning_research_code / planning_research_doc / planning_research_web 官方子代理查证仓库/文档/网页，只在相互独立时并行；child 不读全局 wiki、不提交表单，只认完成通知的最终报告 → （绿地：目标目录无 .git → 清单声明 greenfield:true）→ 逐问用户收敛 → 调 planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）→ 提醒用户 ${routes.openspec} 确认。父代理是唯一清单作者，子代理工具失败不当事实，不为完整性重复派发。`;
   const nextLine = opts?.swarm
     ? `- 能力确认：planning_checklist_save 会冻结能力快照并返回安装/降级动作——逐项展示给用户，安装必须显式同意（planning_capability_install confirm=true），降级需说明；开干后不再探测/安装/提问。
 - 用户确认后你调 kanban_route{intent:'openspec'}；链路进入 executing，V 自动串行建卡 p→(pt)→w2→d→dt→w3；你不要自己执行。`
@@ -126,8 +121,8 @@ ${candidates.map((c) => '- ' + c).join('\n')}
 const RECOVERY_NONE_GUIDANCE = (routes: PrefixRoutes) => `
 两条获取路由均无本需求的需求澄清清单（内存为空，知识库亦无匹配页）。
 处理步骤（严格顺序）：
-1. 消化当前对话上下文，判断需求澄清（grill-me 逐问收敛 + planning_prefetch 仓库事实）是否已完成但漏了保存动作；
-2. 若已完成澄清——立即调 planning_checklist_save 保存清单；若尚未完成——先完成澄清（缺仓库事实则先 planning_prefetch），再保存；重建时旧页若无来源信息，sources 录 [{type:'其他', url:'', note:'恢复重建，原页无来源'}]；无 PRD 采集记录则 prdCollection 录 []；
+1. 消化当前对话上下文，判断需求澄清（grill-me 逐问收敛 + planning_research_code/doc/web 研究子代理的仓库事实）是否已完成但漏了保存动作；
+2. 若已完成澄清——立即调 planning_checklist_save 保存清单；若尚未完成——先完成澄清（缺仓库事实则先派 planning_research_code/doc/web 子代理），再保存；重建时旧页若无来源信息，sources 录 [{type:'其他', url:'', note:'恢复重建，原页无来源'}]；无 PRD 采集记录则 prdCollection 录 []；
 3. 保存成功后提示用户重新发送 ${routes.openspec} 确认。
 禁止：在清单落库前建链建卡；编造"先重试 / 查服务进程是否重启"之类与清单无关的诊断。
 `;
@@ -164,501 +159,6 @@ const confirmationConflictRecovery = (routes: PrefixRoutes, candidates: string[]
   recovery: 'kb', checklistCandidates: candidates,
   guidance: RECOVERY_CONFIRMATION_CONFLICT_GUIDANCE(routes, candidates),
 } as unknown as JsonValue);
-
-/** Legacy consumer shape, retained only for hosts exposing start(name, request). */
-interface SubagentRunLike {
-  id: string;
-  result: Promise<PrefetchResultLike>;
-  dispose(): Promise<void>;
-}
-interface PrefetchResultLike {
-  stopReason: string;
-  output?: readonly { type: string; text?: string }[];
-  structured?: unknown;
-  diagnostic?: string;
-  error?: string;
-}
-interface SubagentRuntimeLike {
-  start?(name: string, request: unknown): Promise<SubagentRunLike>;
-  startActivation?(spec: unknown): Promise<{ childId: string; result: Promise<PrefetchResultLike>; dispose(): Promise<void> }>;
-  getProvider?(name: string): { capabilities?: { agentPreset?: boolean; depthLimit?: boolean } } | undefined;
-}
-/** Public activation consumer fields; provider execution methods are never called here. */
-interface PrefetchRuntimeLike {
-  startActivation?(spec: unknown): Promise<{ childId: string; result: Promise<PrefetchResultLike>; dispose(): Promise<void> }>;
-  getProvider?(name: string): { capabilities?: { agentPreset?: boolean; outputSchema?: boolean; depthLimit?: boolean } } | undefined;
-  start?: SubagentRuntimeLike['start'];
-}
-
-/** 预取子代理挂载的组合：复用宿主内置 standard（bash + fs + fs-search）。
- *  不新增自有 preset（会出现在新对话选择器里）；不挂 kanban-w（W 是知识官角色，
- *  persona 带 cwd 等宿主模板变量，子会话只注册 provider/model，挂载会抛 unknown prompt variable）。
- *  工具面由 agent.ctx.tools.restrict({ allow }) 在子代理 scope 层裁剪（见 registerPrefetchToolScope）；
- *  structured_output 由委托运行时注册在子代理自有层，不受 restrict 过滤。
- *  多出的工具仍由全局 guard 硬拦；本组合只提供工具供给，不承担身份。 */
-export const PREFETCH_PRESET = 'standard';
-
-/** 预取子代理任务说明。本机 runtime 的 SubagentStartRequest 无 persona 字段/能力，
- *  故作为 prompt 首段注入（而非系统提示词 section）；工具面与写边界由全局 guard 承担。 */
-export const PREFETCH_PERSONA = `# Repository fact prefetch
-
-You are a read-only repository fact-collection subagent for a planning session: observe the repository and report what is actually there, with verbatim evidence.
-For document tasks, inspect repository documents only. This child gathers repository evidence and does not search the global knowledge base.
-
-## Search priority
-Work down this order and widen only when the narrower step found nothing. Stop at the first step that answers the fact.
-1. Precise location: glob to narrow the directory, then grep with path/include. Locate the file first, then read the matching lines to obtain file:line.
-2. Similar implementations: grep for the same shape (hook name, props name, API constant, sibling component) to surface the repository's existing pattern.
-3. Call chain: grep import and call sites; use read-only git log for history. If a chain cannot be confirmed, say so in the conclusion — never guess.
-4. Broad match: only after steps 1-3 found nothing. Always bound it with path/include and exclude dist/, .history/, node_modules/.
-5. Read context: only when a located chunk lacks surrounding context. Use offset/limit for the slice; do not read whole large files.
-
-## Output volume
-- Prefer the file list first, then the lines. Never start with a repo-wide grep -rn.
-- Bound every result yourself: head -n / sed -n ranges, one concern per command.
-- A tool rejection is not evidence. Retry only when the returned error identifies a specific argument or format correction, and make at most one correction attempt; never repeat an unchanged call or switch to an unapproved tool/channel. For provider, permission, login, 404 or source-trust failures, stop and report the exact category and next action to the parent.
-
-## Tools
-- Use read, glob, grep and read-only shell queries (git status/log/show/branch/remote/show-ref/for-each-ref, ls, rg).
-- Use working_directory when the repository root must be confirmed.
-- Knowledge-base facts: Do not use unscoped KB search or read tools, including wiki_search and wiki_read. The parent planning session is the only phase-0 caller for KB evidence recall and uses scoped planning_memory_recall. If KB evidence is needed, report that need to the parent.
-- This session runs under a read-only guard. The guard is the hard boundary: operations that would modify the repository, escape the read-only surface, or delegate are rejected by the system.
-- No OS-level sandbox is claimed. Do not assert isolation you cannot verify.
-
-## Facts
-- Observed facts only. Never invent paths, branches, remote URLs or files.
-- Report the repository root as an absolute path; report every other path relative to it.
-- For each requested file report its state as exists | absent | content-hash.
-- For every explicit requested fact, return exactly one findings[] entry: repeat its question text (trim/collapse whitespace only), state the verified conclusion, and include evidence (path, lines, verbatim excerpt). If bounded read-only inspection cannot verify it, say so in conclusion and keep evidence empty; never omit a requested fact, paraphrase it, claim absence from a tool failure, or cite a path you did not read.
-
-## Output
-Return the prefetch manifest through the structured result. No prose, no markdown fences.`;
-
-/** 发起会话 id（子会话 header.parentSession 的来源）：header.id 优先，兼容 session.id。 */
-function parentSessionIdOf(agent: unknown): string | undefined {
-  const session = (agent as { session?: { id?: unknown; header?: { id?: unknown } } } | undefined)?.session;
-  const id = session?.header?.id ?? session?.id;
-  return typeof id === 'string' && id !== '' ? id : undefined;
-}
-
-function awaitWithAbort<T>(operation: PromiseLike<T>, signal: AbortSignal): Promise<T> {
-  const pending = Promise.resolve(operation);
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => signal.removeEventListener('abort', onAbort);
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      const reason = signal.reason;
-      reject(reason instanceof Error && reason.message !== 'This operation was aborted' ? reason : new Error('caller cancelled'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    pending.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      },
-    );
-    if (signal.aborted) onAbort();
-  });
-}
-
-export function buildSpawnPrefetch(ctx: Context): NonNullable<PlanningToolDeps['spawnPrefetch']> {
-  return async (prompt, workspaceDir, parentAgent, signal) => {
-    if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
-      throw new Error('planning_prefetch: [workspace-missing] captured workspace is required; refusing to fall back to process.cwd()');
-    }
-    if (!parentAgent) throw new Error('planning_prefetch: missing parent agent — 工具运行时未注入 exec.agent');
-    const subagents = ctx.get('subagents') as PrefetchRuntimeLike | undefined;
-    if (!subagents) throw new Error('planning_prefetch: subagents service unavailable — load the DSH subagent runtime');
-    const activationApi = typeof subagents.startActivation === 'function';
-    let provider: { capabilities?: { agentPreset?: boolean; outputSchema?: boolean; depthLimit?: boolean } } | undefined;
-    if (activationApi) {
-      if (typeof subagents.getProvider !== 'function') {
-        throw new Error('planning_prefetch: incompatible subagents API — startActivation requires public getProvider for capability preflight');
-      }
-      provider = subagents.getProvider('spawn');
-      if (!provider) throw new Error('planning_prefetch: provider "spawn" unavailable — register the DSH spawn provider');
-      for (const capability of ['agentPreset', 'outputSchema', 'depthLimit'] as const) {
-        if (provider.capabilities?.[capability] !== true) {
-          throw new Error(`planning_prefetch: provider "spawn" missing capability: ${capability} — the prefetch child needs its own read-only tool surface, schema output and depth limit`);
-        }
-      }
-    } else if (typeof subagents.start !== 'function') {
-      throw new Error('planning_prefetch: incompatible subagents API — require startActivation or the supported legacy start(name, request)');
-    }
-    // 子代理挂载宿主内置 standard（步骤 4 预检已保证 provider 支持 agentPreset）；工具供给来自宿主组合，
-    // 只读写边界由运行时登记身份的全局 guard 承担，登记锚缺失即无边界 → fail-loud。
-    const parentSessionId = parentSessionIdOf(parentAgent);
-    if (!parentSessionId) throw new Error('planning_prefetch: parent session id unavailable — the read-only guard needs a session anchor');
-    const cwd = workspaceDir;
-    const callerSignal = signal ?? new AbortController().signal;
-    const request = {
-      // 子代理自己挂载 preset，不再继承父组合；persona 说明在此拼进 prompt（本机 runtime 无 persona 字段）。
-      prompt: [{ type: 'text', text: `${PREFETCH_PERSONA}\n\n${prompt}` }],
-      parent: parentAgent as Agent, cwd,
-      maxDepth: 1, outputSchema: PREFETCH_MANIFEST_SCHEMA,
-      ...(activationApi ? { agentPreset: PREFETCH_PRESET } : {}),
-    };
-    let run: { childId: string; result: Promise<PrefetchResultLike>; dispose(): Promise<void> };
-    // 发起会话先登记，兜住「子会话已发布 → childId 登记」之间的窗口；childId 落地即撤销，
-    // 否则整段运行期会把同会话其他子代理（如并行 PRD 采集）一并锁成只读。
-    registerPrefetchParent(parentSessionId);
-    try {
-      if (activationApi) {
-        run = await subagents.startActivation!({ provider: 'spawn', label: 'prefetch', request, signal: callerSignal, delivery: 'caller' });
-      } else {
-        const legacy = await subagents.start!('spawn', { ...request, label: 'prefetch', signal: callerSignal });
-        run = { childId: legacy.id, result: legacy.result, dispose: () => legacy.dispose() };
-      }
-      registerPrefetchChild(run.childId);
-    } catch (err) {
-      throw new Error(`planning_prefetch: ${activationApi ? 'activation' : 'legacy subagent'} start failed: ${String(err)}`);
-    } finally {
-      unregisterPrefetchParent(parentSessionId);
-    }
-    // Activation signal owns admission; explicit disposal also cancels an already published child.
-    let disposal: Promise<void> | undefined;
-    const dispose = () => disposal ??= Promise.resolve().then(() => run.dispose());
-    const cancel = () => { void dispose().catch(() => undefined); };
-    callerSignal.addEventListener('abort', cancel, { once: true });
-    if (callerSignal.aborted) cancel();
-    let operationFailed = false;
-    let operationError: unknown;
-    try {
-      await attachSessionToWorkspace(ctx, run.childId, cwd, 'prefetch');
-      const result = await run.result;
-      if (result.stopReason !== 'completed') {
-        const diagnostic = result.diagnostic ?? result.error;
-        throw new Error(`planning_prefetch: subagent ended with stopReason=${result.stopReason}${diagnostic ? ' — ' + diagnostic : ''}`);
-      }
-      let manifest: unknown = result.structured;
-      if (manifest === undefined) {
-        try { manifest = JSON.parse((result.output ?? []).map((block) => block.text ?? '').join('')); }
-        catch { throw new Error('planning_prefetch: invalid prefetch manifest — child returned no structured result or valid JSON'); }
-      }
-      // 结构校验不在这里做：planning-tools 先做机械纠偏（行号写法/命令串当路径）再校验，
-      // 这样单个字段格式问题不会在 spawn 层被放大成整次预取失败。
-      return JSON.stringify(manifest);
-    } catch (error) {
-      operationFailed = true;
-      operationError = error;
-      throw error;
-    } finally {
-      callerSignal.removeEventListener('abort', cancel);
-      try { await dispose(); }
-      catch (cleanupError) {
-        if (operationFailed) {
-          throw new AggregateError([operationError, cleanupError],
-            `planning_prefetch: operation failed (${String(operationError)}); activation cleanup failed (${String(cleanupError)})`);
-        }
-        throw new Error('planning_prefetch: activation cleanup failed: ' + String(cleanupError), { cause: cleanupError });
-      } finally {
-        // 撤销登记放在取消之后：子结果已 reject 但 child 仍可能活着（dispose 才是取消通道）。
-        unregisterPrefetchChild(run.childId);
-      }
-    }
-  };
-}
-
-type JsonSchemaLike = Record<string, unknown>;
-type PrdCollectToolDefinitionLike = {
-  name?: unknown;
-  parameters?: unknown;
-  output?: { schema?: unknown };
-};
-type PrdCollectToolRegistryLike = {
-  schemas?(scope?: object): unknown;
-  get?(name: string, scope?: object): unknown;
-};
-
-const PRD_COLLECT_BROWSER_METHODS = [
-  'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
-  'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
-  'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
-] as const;
-const PRD_COLLECT_READ_METHODS = new Set([
-  'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot',
-  'mcp__huashu-chrome__scroll', 'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
-]);
-const PRD_COLLECT_SCHEMA_FIELDS: Record<string, { fields: Record<string, string[]>; required: string[]; enums?: Record<string, string[]> }> = {
-  skill: { fields: { name: ['string'] }, required: ['name'] },
-  'mcp__huashu-chrome__tabs': {
-    fields: { action: ['string'], url: ['string'], label: ['string'], tabId: ['integer'], focus: ['boolean'] },
-    required: ['action'], enums: { action: ['new', 'list', 'select', 'close'] },
-  },
-  'mcp__huashu-chrome__navigate': { fields: { tabId: ['integer'], url: ['string'] }, required: ['tabId', 'url'] },
-  'mcp__huashu-chrome__read_text': { fields: { tabId: ['integer'] }, required: ['tabId'] },
-  'mcp__huashu-chrome__snapshot': { fields: { tabId: ['integer'] }, required: ['tabId'] },
-  'mcp__huashu-chrome__query': {
-    fields: { tabId: ['integer'], contains: ['string'], selector: ['string'], extract: ['object'], html: ['boolean', 'number'], limit: ['integer'] },
-    required: ['tabId'],
-  },
-  'mcp__huashu-chrome__scroll': {
-    fields: { tabId: ['integer'], to: ['string'], times: ['integer'], wait: ['integer', 'number'] },
-    required: ['tabId'], enums: { to: ['top', 'bottom'] },
-  },
-  'mcp__huashu-chrome__wait': {
-    fields: { tabId: ['integer'], for: ['string'], value: ['string'], timeout: ['integer', 'number'] },
-    required: ['tabId'], enums: { for: ['selector', 'text', 'idle'] },
-  },
-  'mcp__huashu-chrome__screenshot': {
-    fields: { tabId: ['integer'], focus: ['boolean'], savePath: ['string'] },
-    required: ['tabId'],
-  },
-};
-
-function isObjectRecord(value: unknown): value is JsonSchemaLike {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function schemaHasOneOfTypes(schema: unknown, expected: readonly string[]): boolean {
-  if (!isObjectRecord(schema)) return false;
-  const type = schema.type;
-  if (typeof type === 'string' && expected.includes(type)) return true;
-  if (Array.isArray(type) && type.some((entry) => typeof entry === 'string' && expected.includes(entry))) return true;
-  for (const key of ['anyOf', 'oneOf']) {
-    const alternatives = schema[key];
-    if (Array.isArray(alternatives) && alternatives.some((entry) => schemaHasOneOfTypes(entry, expected))) return true;
-  }
-  return false;
-}
-
-function hasOwnedTabResultSchema(outputSchema: unknown): boolean {
-  if (!isObjectRecord(outputSchema) || outputSchema.type !== 'object' || outputSchema.additionalProperties !== false) return false;
-  const properties = isObjectRecord(outputSchema.properties) ? outputSchema.properties : {};
-  const required = Array.isArray(outputSchema.required) ? outputSchema.required : [];
-  return Object.keys(properties).sort().join(',') === 'tabId,url'
-    && schemaHasOneOfTypes(properties.tabId, ['integer'])
-    && schemaHasOneOfTypes(properties.url, ['string'])
-    && required.length === 2 && required.includes('tabId') && required.includes('url');
-}
-
-function validatePrdCollectToolDefinition(name: string, value: unknown): string | undefined {
-  if (!isObjectRecord(value) || value.name !== name || typeof (value as PrdCollectToolDefinitionLike).output?.schema !== 'object') {
-    return 'full ToolDefinition, matching name, or output schema is missing';
-  }
-  const contract = PRD_COLLECT_SCHEMA_FIELDS[name];
-  if (!contract) return 'tool is not in the explicit collection contract';
-  const parameters = (value as PrdCollectToolDefinitionLike).parameters;
-  if (!isObjectRecord(parameters) || parameters.type !== 'object' || !isObjectRecord(parameters.properties)) {
-    return 'input parameters are not an object schema';
-  }
-  const properties = parameters.properties;
-  if (Object.keys(properties).some((key) => !(key in contract.fields))) return 'input schema contains unsupported parameters';
-  for (const [field, expectedTypes] of Object.entries(contract.fields)) {
-    if (!(field in properties)) continue;
-    if (!schemaHasOneOfTypes(properties[field], expectedTypes)) return `input property ${field} has an unexpected type`;
-  }
-  const required = Array.isArray(parameters.required) ? parameters.required : [];
-  if (required.some((field) => typeof field !== 'string' || !(field in properties))
-    || contract.required.some((field) => !required.includes(field))) return 'input schema is missing required task-binding properties';
-  for (const [field, enumValues] of Object.entries(contract.enums ?? {})) {
-    const actual = isObjectRecord(properties[field]) && Array.isArray(properties[field]!.enum) ? properties[field]!.enum : [];
-    if (!enumValues.every((entry) => actual.includes(entry))) return `input property ${field} is missing its documented enum values`;
-  }
-  const outputSchema = (value as PrdCollectToolDefinitionLike).output!.schema;
-  if (!isObjectRecord(outputSchema) || !schemaHasOneOfTypes(outputSchema, ['object', 'array', 'string', 'number', 'integer', 'boolean'])) {
-    return 'canonical output schema is missing or unsupported';
-  }
-  if (name === 'mcp__huashu-chrome__tabs' || name === 'mcp__huashu-chrome__navigate') {
-    if (!hasOwnedTabResultSchema(outputSchema)) return 'tabs.new/navigation output must be exactly a structured {tabId, url} object for final-URL ownership confirmation';
-  }
-  if (name === 'mcp__huashu-chrome__tabs') {
-    if (!('url' in properties) || !('label' in properties)) return 'tabs schema is missing the task URL or generated label property';
-    if (required.includes('focus') || required.includes('tabId')) return 'tabs schema requires focus or tabId, which the task contract forbids';
-  }
-  return undefined;
-}
-
-function visiblePrdCollectTools(ctx: Context, parentAgent: unknown, skills: readonly string[]): { names: string[]; diagnostics: string[] } {
-  const tools = ctx.get('tools') as PrdCollectToolRegistryLike | undefined;
-  if (typeof tools?.schemas !== 'function' || typeof tools.get !== 'function' || typeof parentAgent !== 'object' || parentAgent === null) {
-    return { names: [], diagnostics: ['Host ToolDefinition inventory/get API is unavailable'] };
-  }
-  const schemas = tools.schemas(parentAgent);
-  if (!Array.isArray(schemas)) return { names: [], diagnostics: ['Host ToolDefinition inventory is not an array'] };
-  const visibleNames = new Set(schemas.flatMap((schema) => isObjectRecord(schema) && typeof schema.name === 'string' ? [schema.name] : []));
-  const candidates = [...PRD_COLLECT_BROWSER_METHODS, 'skill'];
-  const names: string[] = [];
-  const diagnostics: string[] = [];
-  for (const name of candidates) {
-    if (!visibleNames.has(name)) {
-      diagnostics.push(`${name}: not visible to parent agent`);
-      continue;
-    }
-    const issue = validatePrdCollectToolDefinition(name, tools.get(name, parentAgent));
-    if (issue) {
-      diagnostics.push(`${name}: ${issue}`);
-      continue;
-    }
-    if (name === 'skill' && skills.length === 0) {
-      diagnostics.push('skill: no current skill names were enumerated');
-      continue;
-    }
-    names.push(name);
-  }
-  const browserReady = names.includes('mcp__huashu-chrome__tabs') && [...PRD_COLLECT_READ_METHODS].some((name) => names.includes(name));
-  if (!browserReady) {
-    throw new Error('planning_prd_collect: no verified background-browser read capability is available from Host ToolDefinitions. Connect Huashu Chrome with exact tabs.new/navigation final-URL results and at least one owned-tab reader. ' + diagnostics.join('; '));
-  }
-  return { names, diagnostics };
-}
-
-export function buildSpawnPrdCollect(
-  ctx: Context,
-  listSkills: () => string[] = defaultSkillNames,
-): NonNullable<PlanningToolDeps['spawnPrdCollect']> {
-  return async (prompt, workspaceDir, sourceUrl, parentAgent, signal) => {
-    if (!parentAgent) throw new Error('planning_prd_collect: missing parent agent — 工具运行时未注入 exec.agent');
-    if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) {
-      throw new Error('planning_prd_collect: missing workspace dir — 无活跃规划会话工作区，拒绝回退 process.cwd()');
-    }
-    let canonicalUrl: URL;
-    try { canonicalUrl = new URL(sourceUrl); } catch { throw new Error('planning_prd_collect: canonical source URL is required'); }
-    if (!['http:', 'https:'].includes(canonicalUrl.protocol) || canonicalUrl.username || canonicalUrl.password || canonicalUrl.href !== sourceUrl) {
-      throw new Error('planning_prd_collect: source URL must be canonical HTTP(S) without embedded credentials');
-    }
-    const parentSessionId = parentSessionIdOf(parentAgent);
-    if (!parentSessionId) throw new Error('planning_prd_collect: parent session id unavailable — the tool allowlist needs a session anchor');
-    const cwd = workspaceDir;
-    const skills = [...new Set(listSkills().filter((name) => typeof name === 'string' && name.length > 0))];
-    const { names: mcpTools } = visiblePrdCollectTools(ctx, parentAgent, skills);
-    const taskLabel = `prd-collect-${randomUUID()}`;
-    const capabilities = mcpTools.length > 0 ? mcpTools.join(', ') : 'none';
-    const fullPrompt = prompt
-      + `\n\nTask source URL: ${sourceUrl}\nGenerated browser tab label: ${taskLabel}`
-      + '\nCollection capabilities verified from the Host ToolDefinitions: ' + capabilities
-      + '\nOnly read the exact source URL. If using browser tools, call tabs with action=new, this exact URL, and this exact generated label; do not pass tabId/focus or any extra argument. Use only the returned owned tabId for read/navigate/query/snapshot/scroll/wait/screenshot. Never use web_fetch, network, click, act, eval, or any unlisted tool. If the source cannot be read with these capabilities, report blocked and state the missing capability.'
-      + '\n\n可用采集技能（~/.agents/skills/ 实测枚举）：' + (skills.length > 0 ? skills.join('、') : '（无）');
-    const subagents = ctx.get('subagents') as SubagentRuntimeLike | undefined;
-    if (!subagents) throw new Error('planning_prd_collect: subagents service unavailable — load the DSH subagent runtime');
-    const activationApi = typeof subagents.startActivation === 'function';
-    let provider: { capabilities?: { agentPreset?: boolean; depthLimit?: boolean } } | undefined;
-    if (activationApi) {
-      if (typeof subagents.getProvider !== 'function') {
-        throw new Error('planning_prd_collect: incompatible subagents API — startActivation requires public getProvider for capability preflight');
-      }
-      provider = subagents.getProvider('spawn');
-      if (!provider) throw new Error('planning_prd_collect: provider "spawn" unavailable — register the DSH spawn provider');
-      for (const capability of ['agentPreset', 'depthLimit'] as const) {
-        if (provider.capabilities?.[capability] !== true) {
-          throw new Error(`planning_prd_collect: provider "spawn" missing capability: ${capability}`);
-        }
-      }
-    } else if (typeof subagents.start !== 'function') {
-      throw new Error('planning_prd_collect: incompatible subagents API — require startActivation or the supported legacy start(name, request)');
-    }
-    const callerSignal = signal ?? new AbortController().signal;
-    const request = {
-      prompt: [{ type: 'text', text: fullPrompt }],
-      parent: parentAgent as Agent,
-      cwd,
-      maxDepth: 1,
-      ...(activationApi ? { agentPreset: PREFETCH_PRESET } : {}),
-    };
-    const binding = { sourceUrl, taskLabel, skills };
-    let run: { childId: string; result: Promise<PrefetchResultLike>; dispose(): Promise<void> };
-    let parentScopeToken: symbol | undefined;
-    if (activationApi) {
-      const childId = `prd-collect-${randomUUID()}`;
-      parentScopeToken = registerPrdCollectParent(parentSessionId, mcpTools, binding);
-      registerPrdCollectChild(childId, mcpTools, binding);
-      let retainScope = false;
-      try {
-        run = await subagents.startActivation!({ childId, provider: 'spawn', label: taskLabel, request, signal: callerSignal, delivery: 'caller' });
-        if (run.childId !== childId) {
-          registerPrdCollectChild(run.childId);
-          try { await run.dispose(); }
-          catch (error) {
-            retainScope = true;
-            registerPrdCollectChild(childId);
-            throw new Error(`reserved childId mismatch: expected ${childId}, received ${run.childId}; disposal failed: ${String(error)}`, { cause: error });
-          }
-          unregisterPrdCollectChild(run.childId);
-          throw new Error(`reserved childId mismatch: expected ${childId}, received ${run.childId}`);
-        }
-      } catch (err) {
-        if (!retainScope) {
-          unregisterPrdCollectChild(childId);
-          unregisterPrdCollectParent(parentSessionId, parentScopeToken);
-        }
-        parentScopeToken = undefined;
-        throw new Error('planning_prd_collect: subagent start failed: ' + String(err));
-      }
-    } else {
-      if (!canRegisterPrdCollectParent(parentSessionId)) {
-        throw new Error('planning_prd_collect: legacy subagents.start cannot map concurrent collection scopes to unique children');
-      }
-      parentScopeToken = registerPrdCollectParent(parentSessionId, mcpTools, binding);
-      try {
-        const legacy = await subagents.start!('spawn', {
-          ...request, label: taskLabel, signal: callerSignal,
-          toolFilter: { allow: [...mcpTools] },
-        });
-        if (typeof legacy.id !== 'string' || !legacy.id) throw new Error('legacy subagents.start returned no child id');
-        registerPrdCollectChild(legacy.id, mcpTools, binding);
-        run = { childId: legacy.id, result: legacy.result, dispose: () => legacy.dispose() };
-      } catch (err) {
-        unregisterPrdCollectParent(parentSessionId, parentScopeToken);
-        parentScopeToken = undefined;
-        throw new Error('planning_prd_collect: subagent start failed: ' + String(err));
-      }
-    }
-    let disposal: Promise<void> | undefined;
-    const dispose = () => disposal ??= Promise.resolve().then(() => run.dispose());
-    const cancel = () => { void dispose().catch(() => undefined); };
-    callerSignal.addEventListener('abort', cancel, { once: true });
-    if (callerSignal.aborted) cancel();
-    let operationFailed = false;
-    let operationError: unknown;
-    try {
-      await awaitWithAbort(attachSessionToWorkspace(ctx, run.childId, cwd, 'prd-collect'), callerSignal);
-      const result = await awaitWithAbort(run.result, callerSignal);
-      if (result.stopReason !== 'completed') {
-        throw new Error(`planning_prd_collect: subagent ended with stopReason=${result.stopReason}${result.error ? ' — ' + result.error : ''}`);
-      }
-      if (result.structured !== undefined) return JSON.stringify(result.structured);
-      return (result.output ?? []).map((b) => b.text ?? '').join('');
-    } catch (error) {
-      operationFailed = true;
-      operationError = error;
-      throw error;
-    } finally {
-      callerSignal.removeEventListener('abort', cancel);
-      try { await dispose(); }
-      catch (cleanupError) {
-        // Keep the child identifiable but revoke all collection capabilities.
-        registerPrdCollectChild(run.childId);
-        if (operationFailed) {
-          throw new AggregateError([operationError, cleanupError], `planning_prd_collect: operation failed (${String(operationError)}); disposal failed (${String(cleanupError)})`);
-        }
-        throw new Error('planning_prd_collect: disposal failed: ' + String(cleanupError), { cause: cleanupError });
-      }
-      unregisterPrdCollectChild(run.childId);
-      if (parentScopeToken) unregisterPrdCollectParent(parentSessionId, parentScopeToken);
-    }
-  };
-}
-
-/** ~/.agents/skills/ 目录名枚举（技能发现与 DSH 同源）；读失败返回空数组（降级为「无技能」引导）。 */
-function defaultSkillNames(): string[] {
-  try {
-    return readdirSync(join(homedir(), '.agents', 'skills'), { withFileTypes: true })
-      .filter((d) => d.isDirectory()).map((d) => d.name);
-  } catch {
-    return [];
-  }
-}
 
 /** 自由投递 guidance：三步教学（实查基准 → 生成正文 → sms_send 投递）+ 红线分界。 */
 function buildFreeSendGuidance(routes: PrefixRoutes, query: string, dm: boolean): string {
@@ -1111,25 +611,17 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       } as unknown as JsonValue;
     },
   }));
-  // planning 工具（清单落库 + 只读预取 + PRD 采集）——spawnPrefetch/spawnPrdCollect 由模块级 builder 提供（可单测）
+  // planning 工具（清单落库、证据核验与人工只读召回）
 
   for (const tool of buildPlanningTools({
     service, wiki: wiki as WikiVaultClient, // local 模式为 LocalWikiClient（write/read/search 同面，双模式客户端）
     getCaller: caller,
-    spawnPrefetch: buildSpawnPrefetch(ctx),
-    spawnPrdCollect: buildSpawnPrdCollect(ctx),
     tempDir: () => `${tmpdir()}/dsh-swarm-checklists`, // KB 不可达时的临时兜底，放系统临时目录（不落插件源码/核心存储目录）
     pagePrefix: configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/', // 生成的清单页路径保持在该客户端配置的命名空间内（避免 kb-rejected）
     kbMode: configProvider.mode, // 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/）
     prefixRoutes: configProvider.getEffective().prefixRoutes,
     memoryEnabled: configProvider.getEffective().memory?.enabled ?? true,
     resolveWorkspaceDir: () => planningBySession.get('session_main')?.workspaceDir ?? null,
-    resolvePrefetchCache: () => {
-      const context = planningBySession.get('session_main');
-      if (!context?.workspaceDir) return null;
-      context.prefetchCache ??= createPrefetchCacheState();
-      return context.prefetchCache;
-    },
     flowMode: () => planningBySession.get('session_main')?.mode ?? null,
     tddPlanPreflight: preflightTddPlan,
     userQuestions,
@@ -1171,7 +663,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       if (plan.kind === 'plan') {
         const headerCwd = exec?.agent?.session?.header?.cwd ?? null;
         const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话');
-        planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix', prefetchCache: createPrefetchCacheState() });
+        planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix' });
         const defaultBranch = workspaceDir ? detectDefaultBranch(workspaceDir) : null;
         let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch, contractPolicyApproval: contractPolicyApprovalAvailable }) + REQUIREMENT_CONFIRMATION_RULE + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
         if ((configProvider.getEffective().memory?.enabled ?? true) && workspaceDir) {
@@ -1413,19 +905,32 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       } as unknown as JsonValue;
     },
   }));
-  registerPrefetchToolScope(ctx);
-  registerPrdCollectToolScope(ctx);
+  registerPlanningChildToolScope(ctx);
   registerMainToolScopes(ctx, globalRegistry, mainTools);
   console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec/TDD preflight-amend + read-only kanban + explicit runtime continue)');
 }
 
-/** 预取子代理工具面裁剪。时机：发起预取时先登记父会话（registerPrefetchParent），
- *  子代理 agent/created 发生在 startActivation 内部且是 serial 事件，首个请求装配前生效，
- *  因此窗口期内也能按父会话识别子代理。 */
-export function registerPrefetchToolScope(ctx: Context): void {
+/** 需求调查子代理工具面裁剪：agent/created 时按统一身份判定裁剪继承工具面。 */
+export function registerPlanningChildToolScope(ctx: Context): void {
   if (typeof ctx.on !== 'function') return;
+  const agents = () => ctx.get('agents') as { get?(id: string): unknown } | undefined;
+  const deps = {
+    readPreset: (agent: unknown) => activeSessionPresetOf(ctx, agent),
+    readParentPreset: (agent: unknown) => activeSessionPresetOf(ctx, agent),
+    resolveParentAgent: (sessionId: string) => {
+      try { return agents()?.get?.(sessionId); } catch { return undefined; }
+    },
+  };
   ctx.on('agent/created', ({ agent }) => {
-    if (isPrefetchChild(agent as object)) restrictPrefetchTools(agent);
+    if (!isPlanningResearchChild(agent, deps)) return undefined;
+    const tools = (agent as { ctx?: { tools?: { schemas?(): Array<{ name?: unknown }>; restrict?(filter: { allow: string[] }): unknown } } }).ctx?.tools;
+    if (!tools || typeof tools.schemas !== 'function' || typeof tools.restrict !== 'function') return undefined;
+    try {
+      const available = tools.schemas().map((schema) => String(schema?.name ?? ''));
+      tools.restrict({ allow: available.filter((name) => (PLANNING_CHILD_ALLOWED_TOOLS as readonly string[]).includes(name)) });
+    } catch (error) {
+      console.warn('[dsh-swarm] planning child tool scope restrict failed:', error);
+    }
     return undefined;
   });
 }
