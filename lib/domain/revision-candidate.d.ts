@@ -16,5 +16,8 @@ export type RevisionCandidateResolution = {
     ok: false;
     reason: string;
 };
+export declare function isRunnerOnlyPlanChange(current: PlanBody, candidate: PlanBody): boolean;
+/** Only classify a complete policy/plan amendment as runner-only when every changed constraint is an explicit project recommendation. */
+export declare function isRunnerOnlyAmendment(currentPolicy: Versioned<PolicyBody>, currentPlan: PlanBody, candidatePolicy: Versioned<PolicyBody>, candidatePlan: PlanBody): boolean;
 /** Resolve a complete method proposal against the exact active policy and plan. */
 export declare function resolveRevisionCandidateProposal(raw: unknown, currentPolicy: Versioned<PolicyBody>, currentPlan: Versioned<PlanBody>, artifactSha256?: string): RevisionCandidateResolution;

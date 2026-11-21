@@ -266,13 +266,107 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
 }
 
 describe('trusted v2 publication coordinator', () => {
+  it('publishes the exact adopted structured plan along with W2 commentary', async () => {
+    const fixture = await w2Fixture();
+    const sink = memoryWriter();
+    const result = await new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' })
+      .publishForTask(fixture.task.id, '# W2 notes\n', sink.writer);
+    const page = sink.pages.get(result.pagePath)!;
+    const active = fixture.service.snapshotSync().contracts!.active.get(fixture.chainId)!;
+    const plan = fixture.service.snapshotSync().contracts!.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    expect(page).toContain('# W2 notes');
+    expect(page).toContain('已采纳结构化计划');
+    expect(page).toContain(JSON.stringify(plan.body, null, 2).split('\n').map(line => `    ${line}`).join('\n'));
+    expect(page).toContain(plan.ref.digest);
+    expect(result.publication.contentDigest).toBe(sha256Utf8(page));
+    expect(result.publication.sourceRefs).toEqual([plan.ref]);
+    expect(sink.calls).toEqual({ write: 1, read: 1 });
+  });
+
+  it('rejects a W2 checkpoint bound to a different active plan before recording it', async () => {
+    const fixture = await w2Fixture();
+    const before = fixture.service.snapshotSync().events.length;
+    await expect(fixture.service.appendContractEvent({
+      type: 'contract/publication-checkpoint', chainId: fixture.chainId,
+      publication: {
+        requestId: 'publication-stale-plan', taskId: fixture.task.id, phase: 'w2',
+        sourceRefs: [{ id: 'other-plan', revision: 1, digest: 'f'.repeat(64) }],
+        pagePath: 'wiki/sources/stale.md', contentDigest: 'a'.repeat(64), step: 'requested', result: null,
+      },
+    }, fixture.task.id)).rejects.toThrow(/active.*plan|plan.*active/i);
+    expect(fixture.service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('reconciles a historical W2 pending page using its original content and path', async () => {
+    const fixture = await w2Fixture();
+    const sink = memoryWriter();
+    const content = '# legacy plan\n';
+    const raw = await resolveTrustedPublicationContext({ state: fixture.service.snapshotSync(), taskId: fixture.task.id,
+      content, mode: 'remote', artifacts: fixture.artifacts });
+    await fixture.service.appendContractEvent({
+      type: 'contract/publication-checkpoint', chainId: fixture.chainId,
+      publication: { requestId: `publication:${fixture.task.id}:w2:${raw.contentDigest}`, taskId: fixture.task.id,
+        phase: 'w2', sourceRefs: raw.sourceRefs, pagePath: raw.pagePath, contentDigest: raw.contentDigest,
+        step: 'requested', result: null },
+    }, fixture.task.id);
+    sink.pages.set(raw.pagePath, content);
+    const result = await new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' })
+      .publishForTask(fixture.task.id, content, sink.writer);
+    expect(result.pagePath).toBe(raw.pagePath);
+    expect(result.publication.contentDigest).toBe(sha256Utf8(content));
+    expect(sink.calls.write).toBe(0);
+    expect(sink.pages.size).toBe(1);
+    const replay = await new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' })
+      .publishForTask(fixture.task.id, content, sink.writer);
+    expect(replay.replayed).toBe(true);
+    expect(replay.pagePath).toBe(raw.pagePath);
+    expect(sink.calls.write).toBe(0);
+  });
+
+  it('does not verify a W2 publication when the task is blocked during readback', async () => {
+    const fixture = await w2Fixture();
+    const pages = new Map<string, string>();
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write(path, content) { pages.set(path, content); return { path }; },
+      async read(path) {
+        await fixture.service.blockTask(fixture.task.id, 'human paused publication', 'human');
+        return { path, rawMd: pages.get(path)! };
+      },
+    };
+    const publication = new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' });
+    await expect(publication.publishForTask(fixture.task.id, '# notes\n', writer)).rejects.toThrow(/running task/i);
+    const state = fixture.service.snapshotSync();
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('blocked');
+    expect(state.contracts!.publications.has(fixture.task.id)).toBe(false);
+    expect([...state.contracts!.pendingPublications.values()].find(item => item.taskId === fixture.task.id)?.step).toBe('written');
+    expect(pages.size).toBe(1);
+  });
+
+  it('refuses changed W2 notes while a previous page remains uncertain', async () => {
+    const fixture = await w2Fixture();
+    let writes = 0;
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write() { writes++; throw new Error('unknown write result'); },
+      async read() { throw new Error('unavailable'); },
+    };
+    const publication = new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' });
+    await expect(publication.publishForTask(fixture.task.id, '# first\n', writer)).rejects.toThrow();
+    await expect(publication.publishForTask(fixture.task.id, '# different\n', writer)).rejects.toThrow(/different W2 publication.*pending/i);
+    expect(writes).toBe(1);
+    expect([...fixture.service.snapshotSync().contracts!.pendingPublications.values()].filter(item => item.taskId === fixture.task.id)).toHaveLength(1);
+  });
   it('completes W2 using only the registered local writer receipt and persists the exact handoff', async () => {
     const fixture = await w2Fixture();
     const tools = await localPublicationTools(fixture);
     const content = '# plan from a real disk-backed publication\n';
     const receipt = await tools.publish(content);
     expect(receipt.publication).toBeDefined();
-    expect(readFileSync(join(tools.wiki.root, receipt.page_path), 'utf8')).toBe(content);
+    const storedPage = readFileSync(join(tools.wiki.root, receipt.page_path), 'utf8');
+    expect(storedPage.startsWith(content)).toBe(true);
+    expect(storedPage).toContain('已采纳结构化计划');
+    expect(receipt.publication.contentDigest).toBe(sha256Utf8(storedPage));
     await tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication });
     const state = fixture.service.snapshotSync();
     const recorded = state.contracts!.publications.get(fixture.task.id)!;
@@ -476,10 +570,14 @@ describe('trusted v2 publication coordinator', () => {
     const persisted = fixture.service.snapshotSync().contracts!.publications.get(fixture.task.id)!;
     expect(persisted.phase).toBe(phase);
     expect(persisted.pagePath).toBe(result.path);
-    expect(persisted.contentDigest).toBe(sha256Utf8(content));
+    const storedPage = sink.pages.get(result.path)!;
+    expect(storedPage.startsWith(content)).toBe(true);
+    if (phase === 'w2') expect(storedPage).toContain('已采纳结构化计划');
+    else expect(storedPage).toBe(content);
+    expect(persisted.contentDigest).toBe(sha256Utf8(storedPage));
     expect(persisted.sourceRefs).toEqual(phase === 'w2' ? [activePlanRef] : expect.any(Array));
     expect(persisted.result.complete).toBe(true);
-    expect(persisted.result.sha256).toBe(sha256Utf8(content));
+    expect(persisted.result.sha256).toBe(sha256Utf8(storedPage));
     expect(result.page_path).toBe(persisted.pagePath);
     expect(result.publication).toEqual({ sourceRefs: persisted.sourceRefs, contentDigest: persisted.contentDigest, resultRef: persisted.result });
     expect(new KanbanService(new FileEventStore(fixture.dir)).snapshotSync().contracts!.publications.get(fixture.task.id)).toEqual(persisted);
@@ -516,12 +614,15 @@ describe('trusted v2 publication coordinator', () => {
 
     expect(sink.calls).toEqual({ write: 1, read: 1 });
     expect(second.replayed).toBe(true);
-    expect(first.pagePath).toContain(sha256Utf8('# plan\n'));
+    const written = sink.pages.get(first.pagePath)!;
+    expect(written.startsWith('# plan\n')).toBe(true);
+    expect(written).toContain('已采纳结构化计划');
+    expect(first.pagePath).toContain(sha256Utf8(written));
     expect(first.publication.sourceRefs).toEqual([
       fixture.service.snapshotSync().contracts!.active.get(fixture.chainId)!.planRef,
     ]);
     expect(fixture.service.snapshotSync().contracts!.pendingPublications.get(
-      `publication:${fixture.task.id}:w2:${sha256Utf8('# plan\n')}`,
+      `publication:${fixture.task.id}:w2:${sha256Utf8(written)}`,
     )?.step).toBe('verified');
   });
 
@@ -535,7 +636,7 @@ describe('trusted v2 publication coordinator', () => {
     }).publishForTask(fixture.task.id, '# local\n', sink.writer);
 
     expect(result.pagePath).toBe(
-      `wiki/sources/${fixture.chainId}/${fixture.task.id}_${sha256Utf8('# local\n')}.md`,
+      `wiki/sources/${fixture.chainId}/${fixture.task.id}_${sha256Utf8(sink.pages.get(result.pagePath)!)}.md`,
     );
     expect(result.kbUrl).toBe('');
   });
@@ -701,7 +802,9 @@ describe('trusted v2 publication coordinator', () => {
     }).publishForTask(taskId, '# plan\n', writer)).rejects.toThrow(/uncertain/i);
 
     const contracts = fixture.service.snapshotSync().contracts!;
-    const requestId = `publication:${taskId}:w2:${sha256Utf8('# plan\n')}`;
+    const written = [...pages.values()][0]!;
+    expect(written).toContain('已采纳结构化计划');
+    const requestId = `publication:${taskId}:w2:${sha256Utf8(written)}`;
     expect(writes).toBe(1);
     expect(contracts.pendingPublications.get(requestId)?.step).toBe('uncertain');
     expect(contracts.publications.has(taskId)).toBe(false);

@@ -11,6 +11,7 @@ import {
   type V2ChainAcceptanceReceipt,
 } from '../domain/execution-contract-version.js';
 import type { V2AcceptanceJournalRecord } from '../domain/planning-journal.js';
+import { matchesPlanningStart, type PlanningStartProof } from './planning-start-confirmation.js';
 
 export interface V2AcceptanceJournal {
   readV2AcceptanceRequest(requestId: string): Promise<V2AcceptanceJournalRecord | null>;
@@ -36,7 +37,7 @@ export interface V2AcceptanceUserQuestions {
 
 export type V2ChainAcceptanceResult =
   | { ok: true; binding: V2AcceptanceBinding; receipt: V2ChainAcceptanceReceipt }
-  | { ok: false; reason: 'service-unavailable' | 'declined' | 'invalid-answer' | 'timeout' | 'cancelled' | 'journal-unavailable' | 'journal-invalid' | 'artifact-store-unavailable' | 'artifact-store-failed' };
+  | { ok: false; reason: 'service-unavailable' | 'declined' | 'invalid-answer' | 'timeout' | 'cancelled' | 'journal-unavailable' | 'journal-invalid' | 'artifact-store-unavailable' | 'artifact-store-failed' | 'start-approval-expired' };
 
 const ACCEPTANCE_QUESTION_TIMEOUT_MS = 120_000;
 
@@ -93,9 +94,12 @@ export async function requestV2ChainAcceptance(input: {
   userQuestions?: V2AcceptanceUserQuestions;
   binding: V2AcceptanceRequestBinding;
   execution?: { agent?: unknown; signal?: AbortSignal };
+  /** Issued only after an actual combined checklist/start decision is read-back verified. */
+  startApproval?: PlanningStartProof;
 }): Promise<V2ChainAcceptanceResult> {
   const cancelled = () => input.execution?.signal?.aborted === true;
   if (cancelled()) return { ok: false, reason: 'cancelled' };
+  if (input.startApproval && !matchesPlanningStart(input.startApproval, input.binding)) return { ok: false, reason: 'journal-invalid' };
 
   let previous: V2AcceptanceJournalRecord | null = null;
   try {
@@ -121,6 +125,13 @@ export async function requestV2ChainAcceptance(input: {
   }
 
   let receipt = record.receipt;
+  if (!receipt && input.startApproval) {
+    if (input.startApproval.answeredAt + V2_ACCEPTANCE_TTL_MS <= Date.now()) return { ok: false, reason: 'start-approval-expired' };
+    receipt = { version: 1, kind: 'v2-chain-acceptance', requestId, binding: structuredClone(input.binding),
+      decision: 'approved', source: 'userQuestions', answeredAt: input.startApproval.answeredAt };
+    try { record = await input.journal.recordV2AcceptanceDecision(requestId, receipt); receipt = record.receipt; }
+    catch (error) { return { ok: false, reason: journalFailure(error) }; }
+  }
   if (!receipt) {
     if (!input.userQuestions || typeof input.userQuestions.ask !== 'function') return { ok: false, reason: 'service-unavailable' };
     if (!input.execution?.agent || typeof input.execution.agent !== 'object') return { ok: false, reason: 'service-unavailable' };

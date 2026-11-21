@@ -771,19 +771,27 @@ function extractSessionHeader(agent: unknown): { id?: string; cwd?: string; pare
   return h && typeof h === 'object' ? (h as { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string }) : undefined;
 }
 
-/** 需求调查 child 的非 CDP 工具基座；CDP 只读名单另行单一来源定义后合并。
- *  这里不含 planning_*、kanban_*、subagent、interrupt_agent 等委托/写面。 */
+/** Planning child native read-only tools; this list excludes every workflow/write surface. */
 export const PLANNING_CHILD_BASE_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch'] as const;
 
-/** Huashu CDP 只读面：唯一来源，main-session-tools 只做求交，不另列名单。
- *  tabs 的动作级限制（仅 new/select/list）在 buildPlanningChildGuard 中强制。 */
+/** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
+export const PLANNING_CHILD_MCP_TOOLS = [
+  'mcp__codegraph__codegraph_search',
+  'mcp__yapi-auto-mcp__yapi_global_search', 'mcp__yapi-auto-mcp__yapi_search_apis',
+  'mcp__yapi-auto-mcp__yapi_get_api_desc', 'mcp__yapi-auto-mcp__yapi_get_categories',
+  'mcp__yapi-auto-mcp__yapi_list_projects',
+] as const;
+
+/** Huashu CDP read-only tools. Tabs actions are constrained by the planning-child guard. */
 export const PLANNING_CHILD_CDP_TOOLS = [
   'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
   'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
   'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
 ] as const;
 
-export const PLANNING_CHILD_ALLOWED_TOOLS = [...PLANNING_CHILD_BASE_TOOLS, ...PLANNING_CHILD_CDP_TOOLS] as const;
+export const PLANNING_CHILD_ALLOWED_TOOLS = [
+  ...PLANNING_CHILD_BASE_TOOLS, ...PLANNING_CHILD_MCP_TOOLS, ...PLANNING_CHILD_CDP_TOOLS,
+] as const;
 
 /** 共享只读放行：`git branch` 的只读 flag 白名单（列表/查询形态）。管理形态
  *  （-d/-D/--delete、-m/-M/--move、-c/-C/--copy、--set-upstream-to/--unset-upstream/
@@ -857,8 +865,8 @@ export function isPlanningResearchChild(agent: unknown, deps: PlanningChildGuard
   return readParentPreset(parent) === 'swarm';
 }
 
-/** 全局 planning child 写护栏：身份成立时先按单一来源的 CDP 只读名单做参数级判定，
- *  再复用 swarm 主会话硬闸（扩权参数、git 反选、只读基座），不复制任何 swarm 规则；
+/** 全局 planning child 写护栏：身份成立时先复用 swarm 主会话硬闸
+ *  （扩权参数、git 反选、只读基座），再按工具白名单及 CDP 参数约束判定，不复制任何 swarm 规则；
  *  身份不成立恒放行，回退宿主 sandbox。 */
 export function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
   const swarmGuard = buildSwarmSessionGuard({ readPreset: () => 'swarm' });
@@ -866,8 +874,16 @@ export function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (executio
   const tabsReadActions = new Set(['new', 'select', 'list']);
   return (execution) => {
     if (!isPlanningResearchChild(execution?.agent, deps)) return undefined;
+    const swarmReason = swarmGuard(execution);
+    if (swarmReason) return swarmReason;
     const name = String(execution?.name ?? '');
+    if (!(PLANNING_CHILD_ALLOWED_TOOLS as readonly string[]).includes(name)) {
+      return 'planning-child-tool-denied: 调查子代理仅允许清单内只读工具，禁止工作流、写入与继续派生';
+    }
     if (name.startsWith('mcp__huashu-chrome__')) {
+      if (name === 'mcp__huashu-chrome__screenshot' && execution?.arguments && typeof execution.arguments === 'object' && 'savePath' in execution.arguments) {
+        return 'planning-child-tool-denied: Huashu screenshot 禁止写入文件';
+      }
       if (name === 'mcp__huashu-chrome__tabs') {
         const args = execution?.arguments;
         const action = args && typeof args === 'object' ? (args as Record<string, unknown>)['action'] : undefined;
@@ -878,7 +894,7 @@ export function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (executio
         return 'planning-child-tool-denied: 调查子代理禁止 CDP 页面写入/交互/下载/求值工具';
       }
     }
-    return swarmGuard(execution);
+    return undefined;
   };
 }
 

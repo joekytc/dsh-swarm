@@ -6,7 +6,10 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { WikiError } from '../../src/wiki/wiki-vault-client.js';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
@@ -26,6 +29,17 @@ function mainExecution(cwd: string) {
   return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { id: 'planning-route-main', origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd } } } };
 }
 
+function planningRuntime(dir: string) {
+  const svc = new KanbanService(new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning')), undefined, () => 'acceptance');
+  mkdirSync(join(dir, 'artifacts'));
+  const artifactStore = new FileContractArtifactStore(join(dir, 'artifacts'));
+  const pages = new Map<string, string>();
+  const wiki = { search: async () => [], write: async (path: string, body: string) => { pages.set(path, body); return { path }; },
+    read: async (path: string) => { if (!pages.has(path)) throw new WikiError('kb-rejected', 404); return { path, rawMd: pages.get(path)! }; } };
+  const questions = { count: 0, async ask() { questions.count++; return { answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }; } };
+  return { svc, wiki, artifactStore, questions };
+}
+
 describe('main-session planning route (v2)', () => {
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
 
@@ -33,17 +47,19 @@ describe('main-session planning route (v2)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-workspace-')));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const runtime = planningRuntime(dir);
+      const { svc } = runtime;
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       const ctx = {
         get(key: string) {
           if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
           if (key === 'kanban') return { service: svc };
-          if (key === 'wiki') return new WikiVaultClient(() => ({ baseUrl: 'http://mock', pagePrefix: 'projects/' }));
+          if (key === 'wiki') return runtime.wiki;
+          if (key === 'userQuestions') return runtime.questions;
           return undefined;
         },
       } as unknown as Context;
-      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, contracts: { v2Admission: 'acceptance' } }) } as never, { contractArtifactStore: runtime.artifactStore });
       const route = registry.find((t) => t.name === 'kanban_route')!;
       const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string };
       expect(plan.kind).toBe('plan');
@@ -51,12 +67,14 @@ describe('main-session planning route (v2)', () => {
       expect(state.chains.size).toBe(0);
       // 保存清单
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      const checklist = { ...baseChecklist, manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
+      const checklist = { ...baseChecklist, requirementName: '优化登录', targetBranch: 'feature/login', manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
       await save.execute({ checklist }, mainExecution(workspaceDir));
+      expect(runtime.questions.count).toBe(0);
       // /openspec: 建链（防线D：建链成功后同步等首卡，本用例无 V 建卡 → 注入短超时走 {pending:true}）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
       const open = await route.execute({ message: '/openspec: 确认' }, mainExecution(workspaceDir)) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
+      expect(runtime.questions.count).toBe(1);
       state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
       expect(state.chains.get(open.chainId!)!.status).toBe('executing');
@@ -228,17 +246,19 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-swarm-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-swarm-workspace-')));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const runtime = planningRuntime(dir);
+      const { svc } = runtime;
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       const ctx = {
         get(key: string) {
           if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
           if (key === 'kanban') return { service: svc };
-          if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+          if (key === 'wiki') return runtime.wiki;
+          if (key === 'userQuestions') return runtime.questions;
           return undefined;
         },
       } as unknown as Context;
-      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES }) } as never);
+      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, contracts: { v2Admission: 'acceptance' } }) } as never, { contractArtifactStore: runtime.artifactStore });
       const route = registry.find((t) => t.name === 'kanban_route')!;
       const EXEC = mainExecution(workspaceDir);
       // 1. 意图触发规划（零副作用）
@@ -250,14 +270,16 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       expect((await svc.snapshot()).chains.size).toBe(0);
       // 2. 清单落库（swarm → nextStep）
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
-      const checklist = { ...baseChecklist, manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
+      const checklist = { ...baseChecklist, requirementName: '优化登录', targetBranch: 'feature/login', manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: workspaceDir } } };
       const saved = await save.execute({ checklist }, EXEC) as { ok: boolean; nextStep?: string };
       expect(saved.ok).toBe(true);
-      expect(saved.nextStep).toContain("intent:'openspec'");
+      expect(saved.nextStep).toContain('intent:"openspec"');
+      expect(runtime.questions.count).toBe(0);
       // 3. 用户确认后建链
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
       const open = await route.execute({ message: '确认开干', intent: 'openspec' }, EXEC) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
+      expect(runtime.questions.count).toBe(1);
       const state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
       expect(state.chains.get(open.chainId!)!.status).toBe('executing');

@@ -12,5 +12,10 @@ export interface ContractToolDeps {
     getCaller: GetToolCaller;
     executionFor?: (input: ContractExecutionFactoryInput) => ContractExecution | Promise<ContractExecution>;
     createRequestId?: () => string;
+    onRevisionRequested?: (notice: {
+        chainId: string;
+        taskId: string;
+        candidateId: string;
+    }) => boolean | Promise<boolean>;
 }
 export declare function buildContractTools(deps: ContractToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];

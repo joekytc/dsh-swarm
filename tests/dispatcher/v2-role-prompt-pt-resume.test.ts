@@ -8,9 +8,10 @@ import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import type { ReviewIssue, Task } from '../../src/domain/types.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
-import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision, quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 
 const temporaryDirs: string[] = [];
 
@@ -137,6 +138,31 @@ async function reserveAttempt(service: KanbanService, chainId: string, taskId: s
   return service.reserveRuntimeAttempt(target, round.id);
 }
 
+async function interruptAndContinue(
+  service: KanbanService,
+  chainId: string,
+  taskId: string,
+  detail: string,
+  continuationNote: string,
+) {
+  const target = { kind: 'task' as const, chainId, taskId };
+  const round = await service.openRuntimeRound(target);
+  const identity = await service.reserveRuntimeAttempt(target, round.id);
+  await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+  });
+  const interruptionId = `interruption-${taskId}`;
+  await service.interruptRuntime(identity, {
+    id: interruptionId, identity, target, code: 'runtime-unavailable', category: 'runtime-assembly',
+    source: 'host', confidence: 'verified', detail, evidenceRefs: [],
+  });
+  const continued = await runtimeControlFor(service).continueFromBoard({
+    requestId: `continue-${taskId}`, target, expectedInterruptionId: interruptionId, continuationNote,
+  }, quiescenceHostStub());
+  if (!continued.ok) throw new Error('fixture continuation failed: ' + continued.code);
+  return service.reserveRuntimeAttempt(target, continued.roundId);
+}
+
 function capturingAgents() {
   const captured: string[] = [];
   const mounted: string[] = [];
@@ -193,7 +219,7 @@ function capturingAgents() {
   };
 }
 
-function runner(service: KanbanService, agents: unknown) {
+function runner(service: KanbanService, agents: unknown, storageDir: string) {
   return new AgentRunner(
     {
       get: (name: string) => name === 'agents'
@@ -203,8 +229,9 @@ function runner(service: KanbanService, agents: unknown) {
           : undefined,
     } as never,
     service,
-    { mode: 'remote', getEffective: () => ({}) } as never,
+    { mode: 'remote', getEffective: () => ({ storageDir }) } as never,
     {} as never,
+    { provider: 'test', model: 'test-model' },
   );
 }
 
@@ -273,7 +300,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     const revisedPlanRef = await deliverPlan(fixture, reworkP, revisedBody);
     const capture = capturingAgents();
     const identity = await reserveAttempt(service, chain.id, reviewPt.id);
-    await runner(service, capture.agents).runTask(reviewPt.id, identity);
+    await runner(service, capture.agents, fixture.dir).runTask(reviewPt.id, identity);
 
     expect(capture.agents.create).toHaveBeenCalledOnce();
     assertProductionSetup(capture, 'pt');
@@ -310,7 +337,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     expect(prompt).not.toContain('"codeDigest"');
   });
 
-  it('resumes the same PT card with the comment, block and unblock facts and current plan target', async () => {
+  it('resumes the same PT card with the runtime interruption, continuation note and current plan target', async () => {
     const fixture = await board();
     const { service, chain, policyRef } = fixture;
     const p = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P initial plan', assignee: 'p', mode: 'openspec' }, 'v');
@@ -318,37 +345,33 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     const pt = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'PT paused review', assignee: 'pt', mode: 'review-plan', parents: [p.id],
     }, 'v');
-    await service.claimTask(pt.id, 'system');
-    const blockReason = 'PT cannot read the current plan artifact until its path is restored.';
-    const userComment = 'Read the restored plan artifact, then finish the boundary case review.';
-    const unblockReason = 'The user restored the plan artifact and authorized PT to continue.';
-    await service.blockTask(pt.id, blockReason, 'system');
-    await service.comment(pt.id, userComment, 'human');
-    await service.unblockTask(pt.id, unblockReason, 'human');
-
     const capture = capturingAgents();
-    await runner(service, capture.agents).runTask(pt.id);
+    const interruption = 'runtime-unavailable: PT dispatch paused until the restored plan target can be reloaded.';
+    const continuationNote = 'Read the restored plan artifact, then finish the boundary case review.';
+    const identity = await interruptAndContinue(service, chain.id, pt.id, interruption, continuationNote);
+    createdSessions.get(capture.agents as object)?.set(identity.sessionId, fixture.dir);
+
+    await runner(service, capture.agents, fixture.dir).runTask(pt.id, identity);
 
     expect(capture.agents.resume).toHaveBeenCalledOnce();
     assertProductionSetup(capture, 'pt');
     expect(capture.captured).toHaveLength(1);
     const prompt = capture.captured[0]!;
     expect(prompt).toContain(`role=pt; kernel=pt; phase=pt; chainId=${chain.id}; taskId=${pt.id}; contractVersion=v2; scenario=续跑`);
-    expect(prompt).toContain('本次恢复：');
-    expect(prompt).toContain(userComment);
-    expect(prompt).toContain(blockReason);
+    expect(prompt).toContain('系统中断原因（运行事实');
+    expect(prompt).toContain(continuationNote);
+    expect(prompt).toContain(interruption);
     expect(prompt).toMatch(/nextAction=\S/);
     expect(prompt).toContain(`currentTarget.taskId=${p.id}`);
     expect(prompt).toContain(`currentTarget.policyRef=${policyRef.id}@${policyRef.revision}:${policyRef.digest}`);
     expect(prompt).toContain(`currentTarget.planRef=${planRef.id}@${planRef.revision}:${planRef.digest}`);
     // Master plan v1.1 T10 Step 4 and prompt-assembly-contract §6 require the
-    // resume段 to carry the comment AND the unblock record as two sources of
-    // the same recovery decision. The unblock reason is a human decision and
-    // is not derivable from the block reason, so it must be present verbatim.
-    expect(prompt).toContain(unblockReason);
+    // Continuation note is persisted separately from the system interruption;
+    // neither replaces the approved plan binding.
+    expect(prompt).toContain('human continuation note');
   });
 
-  it('resumes P with user recovery and its delivery duties without adopting a proposed plan', async () => {
+  it('resumes P with a user continuation note without adopting a proposed plan', async () => {
     const fixture = await board();
     const { service, chain, policyRef } = fixture;
     const producer = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P proposed plan', assignee: 'p', mode: 'openspec' }, 'v');
@@ -358,24 +381,21 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     const p = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'P pending plan followup', assignee: 'p', mode: 'openspec', parents: [producer.id],
     }, 'v');
-    await service.claimTask(p.id, 'system');
-    const blockReason = 'P plan evidence needs a restored source reference.';
-    const userComment = 'Restore the source reference and continue planning; do not treat the candidate as adopted.';
-    const unblockReason = 'The user supplied the missing source reference and resumed P.';
-    await service.blockTask(p.id, blockReason, 'system');
-    await service.comment(p.id, userComment, 'human');
-    await service.unblockTask(p.id, unblockReason, 'human');
-
     const capture = capturingAgents();
-    await runner(service, capture.agents).runTask(p.id);
+    const interruption = 'runtime-unavailable: P dispatch paused while refreshing the persisted source view.';
+    const continuationNote = 'Restore the source reference and continue planning; do not treat the candidate as adopted.';
+    const identity = await interruptAndContinue(service, chain.id, p.id, interruption, continuationNote);
+    createdSessions.get(capture.agents as object)?.set(identity.sessionId, fixture.dir);
+
+    await runner(service, capture.agents, fixture.dir).runTask(p.id, identity);
 
     expect(capture.agents.resume).toHaveBeenCalledOnce();
     assertProductionSetup(capture, 'p');
     expect(capture.captured).toHaveLength(1);
     const prompt = capture.captured[0]!;
     expect(prompt).toContain(`role=p; kernel=p; phase=p; chainId=${chain.id}; taskId=${p.id}; contractVersion=v2; scenario=续跑`);
-    expect(prompt).toContain(userComment);
-    expect(prompt).toContain(blockReason);
+    expect(prompt).toContain(continuationNote);
+    expect(prompt).toContain(interruption);
     expect(prompt).toMatch(/nextAction=\S/);
     expect(prompt).toContain('生效修订：');
     expect(prompt).toContain('待落实修订：');
@@ -388,6 +408,6 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     expect(prompt).not.toContain('Adopted active plan');
     // Same authority as the PT resume grid: the human unblock decision is a
     // recovery source of its own and must reach the resumed role prompt.
-    expect(prompt).toContain(unblockReason);
+    expect(prompt).toContain('human continuation note');
   });
 });

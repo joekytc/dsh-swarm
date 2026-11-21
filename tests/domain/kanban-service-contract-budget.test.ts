@@ -7,6 +7,7 @@ import { contractFixture } from '../helpers/contract-fixtures.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 
 class ContractBatchStore extends FileEventStore {
   readonly batches: Array<Omit<KanbanEvent, 'seq'>[]> = [];
@@ -514,7 +515,7 @@ describe('KanbanService contract failure admission', () => {
         requestId: 'quality-window-continue',
         target: { kind: 'task', chainId: f.chainId, taskId: f.taskId },
         expectedInterruptionId: interruption.id,
-      });
+      }, quiescenceHostStub());
 
       expect(result).toMatchObject({ ok: true, delivery: 'dispatch' });
       const after = f.service.snapshotSync();
@@ -555,7 +556,7 @@ describe('KanbanService contract failure admission', () => {
         requestId: 'guard-window-continue',
         target: { kind: 'task', chainId: f.chainId, taskId: f.taskId },
         expectedInterruptionId: interruption.id,
-      });
+      }, quiescenceHostStub());
       expect(continued).toMatchObject({ ok: true });
       if (!continued.ok) throw new Error('B continuation did not produce a new runtime round');
       const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.taskId };

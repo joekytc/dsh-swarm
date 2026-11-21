@@ -120,9 +120,11 @@ describe('contract tools', () => {
   it('exposes the read contract and refuses to invent active plan fields', async () => {
     const f = await fixture();
     try {
+      const onRevisionRequested = vi.fn(async () => true);
       const tools = buildContractTools({
         kanban: f.service,
         getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        onRevisionRequested,
       });
       const names = tools.map(tool => (tool as { name?: string }).name);
       expect(names).toEqual(expect.arrayContaining([
@@ -142,7 +144,7 @@ describe('contract tools', () => {
     }
   });
 
-  it('requests a method revision from the bound D session and binds the contract itself', async () => {
+  it('rejects a runner-only plan revision and keeps the bound D task on the source-backed method path', async () => {
     const f = await fixture();
     try {
       const artifacts = new MemoryExecutionArtifacts();
@@ -182,9 +184,11 @@ describe('contract tools', () => {
           basisRefs: ['approved-obligation'],
         }],
       }, null);
+      const onRevisionRequested = vi.fn(async () => true);
       const tools = buildContractTools({
         kanban: f.service,
         getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        onRevisionRequested,
       });
       const names = tools.map(tool => (tool as { name?: string }).name);
       expect(names).toContain('kanban_request_tdd_revision');
@@ -219,23 +223,48 @@ describe('contract tools', () => {
         type: 'contract/run-recorded', chainId: f.chain.id, run,
       }, f.task.id);
 
-      const result = await callTool(request, {
+      const runnerOnlyPlan = {
+        ...base.plan.body,
+        items: base.plan.body.items.map(item => ({
+          ...item,
+          runner: 'vitest',
+          argv: ['vitest', 'run', ...item.selection.values],
+        })),
+      };
+      await expect(callTool(request, {
         failureEvidence: 'the approved test command cannot run in this environment',
-        candidate: { version: 1, planBody: base.plan.body },
-        impact: 'the D card cannot deliver against the current plan',
-        reason: 'requesting the approved method revision path',
-      }, f.agent) as { candidateId: string; status: string };
-
-      expect(result.status).toBe('blocked-awaiting-approval');
+        candidate: { version: 1, planBody: runnerOnlyPlan },
+        impact: 'the runner command differs while verification scope remains the same',
+        reason: 'requesting an unnecessary runner-only plan revision',
+      }, f.agent)).rejects.toThrow(/runner-only changes.*do not require a plan revision/i);
       const state = f.service.snapshotSync();
-      expect(state.tasks.get(f.task.id)?.status).toBe('blocked');
-      const stored = state.contracts!.revisionCandidates.get(result.candidateId);
-      expect(stored).toBeDefined();
-      // The archived artifact is real and complete.
-      expect(stored!.artifact.complete).toBe(true);
-      expect(stored!.artifact.sha256).toMatch(/^[a-f0-9]{64}$/);
-      // The requesting task is the bound D task.
-      expect(stored!.requestingTaskId).toBe(f.task.id);
+      expect(state.tasks.get(f.task.id)?.status).toBe('running');
+      expect(state.events.some(event => event.taskId === f.task.id && event.kind === 'task/blocked')).toBe(false);
+      expect(state.contracts!.revisionCandidates.size).toBe(0);
+      expect(onRevisionRequested).not.toHaveBeenCalled();
+
+      const changedPolicyBody = {
+        ...policyWithRef.body,
+        targets: policyWithRef.body.targets.map(target => ({ ...target, text: 'Preserve behavior under newly confirmed scope' })),
+      };
+      const changedPolicyRef = { ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(changedPolicyBody) };
+      const changedPlanBody = { ...base.plan.body, policyRef: changedPolicyRef };
+      const approvedScopeChange = await callTool(request, {
+        failureEvidence: 'The confirmed acceptance target differs from the approved policy.',
+        candidate: { version: 1, policyBody: changedPolicyBody, planBody: changedPlanBody },
+        impact: 'The original acceptance target is no longer sufficient.',
+        reason: 'The implementation must satisfy the newly confirmed target.',
+      }, f.agent) as Record<string, unknown>;
+      expect(approvedScopeChange).toMatchObject({
+        status: 'blocked-awaiting-approval', ownerNoticeQueued: true,
+      });
+      expect(onRevisionRequested).toHaveBeenCalledWith(expect.objectContaining({
+        chainId: f.chain.id, taskId: f.task.id,
+      }));
+      const pendingState = f.service.snapshotSync();
+      expect(pendingState.tasks.get(f.task.id)?.status).toBe('blocked');
+      expect(pendingState.events.find(event => event.taskId === f.task.id
+        && event.kind === 'task/commented')?.payload['body']).toContain('[revision-request]');
     } finally {
       f.dispose();
     }

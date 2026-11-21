@@ -146,7 +146,9 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
       // 先写真实的 publication 记录，再让 handoff 与它逐字段对齐。
       const pagePath = 'kb/context.md';
       const resultRef = await artifacts.putJson({ pagePath, taskId: w2.id });
-      const sourceRefs = [{ id: 'source-plan', revision: 1, digest: 'a'.repeat(64) }] as const;
+      // W2 发布绑定当前激活的计划（生产发布服务写的就是 active plan ref），
+      // 不是一个占位 ref。
+      const sourceRefs = [planRef] as const;
       const contentDigest = canonicalDigest({ pagePath, sourceRefs });
       // 发布走完整的三段 checkpoint（requested → written → verified），
       // 再落 publication-recorded —— 与生产发布服务同一条持久路径。

@@ -142,7 +142,7 @@ export function capabilityGaps(snapshot: CapabilitySnapshot): string[] {
   if (snapshot.skills.state === 'degraded') gaps.push('skill 未安装（degraded）：仅影响效率');
   const missingMcp = MCP_SERVERS.filter((name) => !snapshot.mcp[name]);
   if (missingMcp.length > 0) gaps.push('MCP 未注册：' + missingMcp.join('、') + '（按任务降级）');
-  if (snapshot.ocr.state === 'degraded') gaps.push('OCR CLI 缺失（degraded）：走 preview → rule → diff');
+  if (snapshot.ocr.state === 'degraded') gaps.push('OCR CLI 缺失（degraded）：直接依据 diff、源码和验证证据独立审查，记录 OCR 未执行');
   return gaps;
 }
 

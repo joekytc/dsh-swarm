@@ -1009,6 +1009,8 @@ describe('buildPlanningChildGuard (需求调查子代理)', () => {
       'mcp__huashu-chrome__scroll', 'mcp__huashu-chrome__wait',
       'mcp__huashu-chrome__screenshot',
     ]) expect(guard(call(name)), name).toBeUndefined();
+    expect(guard(call('mcp__huashu-chrome__screenshot', { savePath: '/tmp/child.png' }))).toContain('planning-child-tool-denied');
+    expect(guard(call('mcp__huashu-chrome__screenshot', { savePath: '' }))).toContain('planning-child-tool-denied');
     for (const action of ['new', 'select', 'list']) {
       expect(guard(call('mcp__huashu-chrome__tabs', { action })), action).toBeUndefined();
     }
@@ -1019,6 +1021,9 @@ describe('buildPlanningChildGuard (需求调查子代理)', () => {
     ]) expect(guard(call(name)) ?? '', name).toContain('planning-child-tool-denied');
     for (const args of [{ action: 'close', tabId: 1 }, { action: 'click' }, {}]) {
       expect(guard(call('mcp__huashu-chrome__tabs', args)) ?? '', JSON.stringify(args)).toContain('planning-child-tool-denied');
+    }
+    for (const name of ['subagent', 'subagent_fork', 'interrupt_agent', 'planning_research_web', 'planning_checklist_save', 'kanban_route']) {
+      expect(guard(call(name)) ?? '', name).toContain('planning-child-tool-denied');
     }
   });
 

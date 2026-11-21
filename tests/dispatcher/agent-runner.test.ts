@@ -1865,26 +1865,20 @@ describe('AgentRunner', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('[ocr-precheck] dt 任务 ocr 缺失 → spawn 前 block（不建会话、不 failTask），reason 带安装指引', async () => {
+  it('[ocr-precheck] missing OCR still dispatches DT with ordinary review guidance', async () => {
     const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl');
     try {
-      // create/resume 一旦被调即抛错——预检必须发生在任何 spawn 之前
-      const createSpy = vi.fn(async () => { throw new Error('create must not happen when ocr missing'); });
-      const resumeSpy = vi.fn(async () => { throw new Error('resume must not happen when ocr missing'); });
+      let prompt = '';
+      const createSpy = vi.fn(capturingFake({ completes: false, svc, taskId: t.id, actor: 'dt', capture: (x) => { prompt = x; } }));
       const probeOcrFn = vi.fn(async () => ({ installed: false, version: '', binPath: null }));
-      const runner = new AgentRunner(fakeCtx({ create: createSpy, resume: resumeSpy }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient, undefined, { probeOcrFn });
+      const runner = new AgentRunner(fakeCtx({ create: createSpy }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient, undefined, { probeOcrFn });
       await runner.runTask(t.id);
       const state = await svc.snapshot();
       expect(probeOcrFn).toHaveBeenCalledTimes(1);
-      expect(state.tasks.get(t.id)!.status).toBe('blocked'); // 终态等待人工安装，不是 failed 重派
-      const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-      expect(String(blockEv!.payload['reason'])).toContain('review-tool-unavailable');
-      expect(String(blockEv!.payload['reason'])).toContain('@alibaba-group/open-code-review@1.13.1');
-      expect(blockEv!.author).toBe('system');
-      expect(createSpy).not.toHaveBeenCalled(); // 不建会话
-      expect(resumeSpy).not.toHaveBeenCalled();
-      // 不 failTask：无 task/failed 事件（failTask 会递增重试预算触发重派，而重派前 ocr 依旧缺失）
-      expect(state.events.some((e) => e.taskId === t.id && e.kind === 'task/failed')).toBe(false);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(state.events.some((e) => e.taskId === t.id && e.kind === 'task/blocked' && String(e.payload['reason']).includes('review-tool-unavailable'))).toBe(false);
+      expect(prompt).toContain('OCR');
+      expect(prompt).toContain('diff');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -2289,7 +2283,7 @@ it('DT resume refreshes current review-engine procedure and scoped test discipli
     expect(managed).toContain('reviewEngine.mode = managed');
     expect(managed).toContain('provider=current-provider model=current-model');
     expect(managed).toContain("ocr_review{sub:'managed'");
-    expect(managed).toContain('status !==');
+    expect(managed).toContain('OCR 缺失或失败');
     expect(managed).toContain('unverified (no direct D(execute) parent in this chain)');
     expect(managed).toContain('不得重跑任意 D 命令或绕过 DT 只读 ToolGuard');
     expect(managed).toContain('全量结果仅留痕不阻断');

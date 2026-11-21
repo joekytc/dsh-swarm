@@ -277,4 +277,31 @@ describe('contract review rounds and pure V actions', () => {
     f.setCursor('w3');
     expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({ kind: 'create', phase: 'w3', assignee: 'w', mode: 'kb', parentIds: ['d-a'] });
   });
+
+  it('creates W2 with only the accepted reworked P as its plan parent', () => {
+    const nextContractAction = requireNextContractAction();
+    const f = reviewFlowFixture();
+    const original = completedTask('p-original', 'p', 'openspec');
+    const rework = completedTask('p-rework', 'p', 'openspec', {
+      parents: [original.id], reworkOfTaskId: original.id, reworkReviewTaskId: 'pt-first',
+    });
+    f.addTask(original);
+    f.addHandoff(original.id, { pt_decision: { needed: true, reason: 'initial review' } });
+    f.addTask(rework);
+    f.addHandoff(rework.id, { pt_decision: { needed: true, reason: 're-review required' } });
+    const pt = reviewTask({ id: 'pt-recheck', assignee: 'pt', mode: 'review-plan', status: 'done', parents: [rework.id] });
+    f.addTask(pt);
+    f.addEvent(reviewEvent('review/passed', pt.id, original.id, 10));
+    f.addEvent(contractReviewEvent('pt', 'accepted', pt.id, { seq: 11, targetTaskId: rework.id }));
+    f.setCursor('w2');
+    expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
+      kind: 'create', phase: 'w2', parentIds: [rework.id],
+    });
+    const w2 = completedTask('w2-rework', 'w', 'kb', { parents: [rework.id] });
+    f.addTask(w2);
+    f.setCursor('d');
+    expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
+      kind: 'create', phase: 'd', parentIds: [w2.id],
+    });
+  });
 });

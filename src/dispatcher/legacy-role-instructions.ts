@@ -25,7 +25,7 @@ const LEGACY_ROLE_INSTRUCTIONS: Readonly<Record<'p' | 'pt' | 'w' | 'dt', readonl
   ],
   dt: [
     '- Legacy 实证范围：D 的交付提交/worktree、范围、规格映射、构建/类型检查和测试证据；如果缺少 D 闸记录，把执行标为 unverified，不重跑 D 任意命令。',
-    '- 按当前注入的 reviewEngine.mode 使用 ocr_review；托管不可用时只按合同允许的委托只读评审，缺少评审引擎才 block review-tool-unavailable。',
+    '- target 可解析时优先按当前 reviewEngine.mode 使用 ocr_review；OCR 不可用或失败不阻塞 DT，应根据批准目标、diff、源码调用链和真实验证证据独立只读评审并记录 OCR 状态及依据，证据不足不得自动通过。target 未解析仍按 target-branch-unresolved 处理。',
     '- 交付 review_evidence={verdict,issues,...}。legacy test 形状必须为 test = { exit: 0, runner: "<D 声明的 runner>" }；critical/high 问题须附定位、触发、依据、影响与真实证据，证据文件首行为 [exit code: N]。',
     '- Red evidence 可用测试提交早于实现、同提交 tdd.red.exit!=0 或真实输出证明；只读核对 tasks.md，不代勾、不修源码、不提交、不注入凭据。',
   ],
@@ -123,7 +123,7 @@ export const LEGACY_PHASE_INSTRUCTIONS: Partial<Record<VPhase, string>> = {
   dt: [
     '## DT 阶段任务',
     '独立核验 D 的 feature 分支、worktree、实现范围和验证证据；评审目标取当前 DT 合同的 target，不猜分支或工作区。按本轮 DT 角色合同交付 `review_evidence`，并分别记录测试事实、验收结论和批准缺口。',
-    '使用配置的评审引擎工具评审当前绑定目标；引擎不可用或 target 未解析时按合同的 review-tool-unavailable、target-branch-unresolved 路由阻塞。系统执行结果从 execution contract 与 gate 记录读取，不从 D handoff 推断，不重跑任意 D 命令。',
+    'target 可解析时优先使用配置的 OCR 评审引擎；OCR 不可用或失败不阻塞 DT，改依据批准目标、代码差异、源码调用链和真实验证证据独立审查，记录未执行或失败及依据，证据不足不得自动通过。target 未解析仍按 target-branch-unresolved 路由处理。系统执行结果从 execution contract 与 gate 记录读取，不从 D handoff 推断，不重跑任意 D 命令。',
     '复审按同一标准对账原问题、修复、refs 和 resolved；全量测试结果只留痕，范围外失败不能否定任务相关验证。DT 保持只读。',
     DT_CHECKLIST_REFS_REQUIREMENT,
   ].join('\n'),

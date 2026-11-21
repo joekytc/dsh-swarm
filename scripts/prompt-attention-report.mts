@@ -369,8 +369,9 @@ export function verifyManifestFiles(entries: readonly ManifestEntry[], root: str
       throw new Error('Invalid retained input manifest entry');
     }
     const path = safeRetainedPath(root, entry.path);
-    if (!existsSync(path)) throw new Error('Missing retained input: ' + entry.path);
-    const retained = blobs.get(entry.path) ?? readFileSync(path);
+    const historical = blobs.get(entry.path);
+    if (!historical && !existsSync(path)) throw new Error('Missing retained input: ' + entry.path);
+    const retained = historical ?? readFileSync(path);
     if (sha256(retained) !== entry.sha256) throw new Error('Retained input hash mismatch: ' + entry.path);
   }
 }

@@ -68,6 +68,34 @@ const previewJson = JSON.stringify({
 });
 
 describe('ocr_review tool', () => {
+  it('directs a missing CLI to ordinary review without retrying OCR commands', async () => {
+    const deps = baseDeps({ probeFn: vi.fn(async () => ({ installed: false, version: '', binPath: null })) });
+    const result = JSON.parse(await toolOf(deps).execute({ sub: 'preview' })) as { next: string[]; guidance: string };
+    expect(result.next).not.toContain('preview');
+    expect(result.next).not.toContain('rule');
+    expect(result.guidance).toContain('diff');
+    expect(result.guidance).toContain('OCR');
+  });
+  it('detects a missing CLI before suggesting delegated OCR for degraded capability', async () => {
+    const deps = baseDeps({ ocrMode: () => 'degraded', probeFn: vi.fn(async () => ({ installed: false, version: '', binPath: null })) });
+    const result = JSON.parse(await toolOf(deps).execute({ sub: 'managed' })) as { reason: string; next: string[] };
+    expect(result.reason).toBe('ocr-not-installed');
+    expect(result.next).toEqual(['diff']);
+  });
+  it('directs review to independent evidence when OCR preview fails', async () => {
+    const deps = baseDeps({ runOcrFn: fakeRun(async () => ({ stdout: '', stderr: '', error: 'review engine failed' })) });
+    const result = JSON.parse(await toolOf(deps).execute({ sub: 'preview', repo: '/ws/repo' })) as { error: string; guidance?: string };
+    expect(result.error).toContain('review engine failed');
+    expect(result.guidance).toContain('diff');
+    expect(result.guidance).toContain('证据');
+  });
+  it('does not start managed OCR after its scope preview fails', async () => {
+    const run = fakeRun(async () => ({ stdout: '', stderr: '', error: 'preview failed' }));
+    const result = JSON.parse(await toolOf(baseDeps({ runOcrFn: run })).execute({ sub: 'managed', from: 'main' })) as { status: string; guidance: string };
+    expect(result.status).toBe('degraded');
+    expect(result.guidance).toContain('diff');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
   it('工具名 ocr_review', () => {
     expect(toolOf(baseDeps()).name).toBe('ocr_review');
   });
@@ -78,14 +106,14 @@ describe('ocr_review tool', () => {
     expect(def.parameters.properties.background?.description).toContain('业务上下文');
   });
 
-  it('probe 未安装 → degraded 引导（preview→rule→diff），不调 runOcr', async () => {
+  it('probe 未安装 → degraded 引导直接审查，不调 runOcr', async () => {
     for (const sub of ['preview', 'rule', 'managed']) {
       const deps = baseDeps({ probeFn: vi.fn(async () => ({ installed: false, version: '', binPath: null })) });
       const t = toolOf(deps);
       const parsed = JSON.parse(await t.execute({ sub })) as { status: string; reason: string; next: string[]; guidance: string };
       expect(parsed.status).toBe('degraded');
       expect(parsed.reason).toBe('ocr-not-installed');
-      expect(parsed.next).toEqual(['preview', 'rule', 'diff']);
+      expect(parsed.next).toEqual(['diff']);
       expect(parsed.guidance).toContain('@alibaba-group/open-code-review@1.13.1');
       expect(parsed.guidance).toContain('目标仓库');
       expect(deps.runOcrFn).not.toHaveBeenCalled();
@@ -104,14 +132,14 @@ describe('ocr_review tool', () => {
     expect(deps.runOcrFn).not.toHaveBeenCalled();
   });
 
-  it('能力快照为 degraded → managed 直接降级，不探测 CLI、不 spawn；preview 仍可执行', async () => {
+  it('能力快照为 degraded → 确认 CLI 后不运行 managed；preview 仍可执行', async () => {
     const deps = baseDeps({ ocrMode: () => 'degraded' });
     const t = toolOf(deps);
     const parsed = JSON.parse(await t.execute({ sub: 'managed', from: 'main' })) as { status: string; reason: string; next: string[] };
     expect(parsed.status).toBe('degraded');
     expect(parsed.reason).toBe('capability-degraded');
     expect(parsed.next).toEqual(['preview', 'rule', 'diff']);
-    expect(deps.probeFn).not.toHaveBeenCalled();
+    expect(deps.probeFn).toHaveBeenCalledTimes(1);
     expect(deps.runOcrFn).not.toHaveBeenCalled();
     const preview = JSON.parse(await t.execute({ sub: 'preview', repo: '/ws/repo' })) as { mode: string };
     expect(preview.mode).toBe('range');
@@ -208,7 +236,7 @@ describe('ocr_review tool', () => {
     const deps = baseDeps({ runOcrFn: fakeRun(async () => ({ stdout: '', stderr: '', error: 'ocr-not-installed' })) });
     const t = toolOf(deps);
     const parsed = JSON.parse(await t.execute({ sub: 'preview' })) as Record<string, unknown>;
-    expect(parsed).toEqual({ mode: 'unknown', files: [], excluded: [], mergeBase: null, error: 'ocr-not-installed' });
+    expect(parsed).toMatchObject({ mode: 'unknown', files: [], excluded: [], mergeBase: null, error: 'ocr-not-installed', guidance: expect.stringContaining('diff') });
   });
 
   it('rule：runOcr error → 返回 {error} 摘要 JSON，非空串且不抛错', async () => {

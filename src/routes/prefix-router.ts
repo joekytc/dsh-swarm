@@ -5,9 +5,10 @@ import { resolveTddBaseline } from '../services/kanban-provider.js';
 import { preflightTddPlan, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { canonicalDigest, type ContractArtifactStore } from '../domain/execution-contract.js';
-import { checklistIdentityOf, collectPlanningSourceRefs, conflictingRequirementNames, parseChecklistIdentityAttachment, validateChecklistBranchAssembly, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { checklistIdentityOf, collectPlanningSourceRefs, conflictingRequirementNames, parseChecklistIdentityAttachment, unresolvedPrdErrors, validateChecklistBranchAssembly, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { verifyPlanningPolicyApproval } from '../services/tdd-plan-confirmation.js';
 import { requestV2ChainAcceptance, type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
+import { planningDraftSnapshot, type PlanningStartProof } from '../services/planning-start-confirmation.js';
 import type { PrefixRoutes } from '../config.js';
 import {
   createV2AdmissionContext,
@@ -69,6 +70,8 @@ export interface OpenspecPlanningInput {
 
 /** 建链依赖（可注入，测试不真探测）。能力快照只从清单读取，/openspec 不探测。 */
 export interface OpenspecRouteDeps {
+  confirmDraft?: (planning: OpenspecPlanningInput, renew?: boolean) => Promise<{ ok: true; checklist: PlanningChecklist; proof: PlanningStartProof } | { ok: false; reason: string }>;
+  restoreStart?: (planning: OpenspecPlanningInput) => Promise<PlanningStartProof | null>;
   /** TDD 计划基线解析（只读 git）；缺省用 kanban-provider 的实现，测试可注入。 */
   resolveBaseline?: (repoDir: string, ref: string | null) => Promise<{ ref: string; sha: string } | null>;
   /** 澄清期 TDD 预检；生产注入，测试可隔离。 */
@@ -250,6 +253,30 @@ export async function handleOpenspecRoute(
 ): Promise<PrefixRouteResult> {
   const parsed = parsePrefix(message, cfg);
   if (parsed.kind !== 'openspec') return parsed;
+  const initialPrdErrors = unresolvedPrdErrors(planning.checklist);
+  if (initialPrdErrors.length) return { kind: 'openspec', approved: false, reason: 'checklist-invalid', rest: parsed.rest,
+    guidance: `需求澄清清单存在未解决资料：${initialPrdErrors.join('; ')}。补齐后重新保存，未创建链、规格卡或任务。` };
+  let startApproval: PlanningStartProof | undefined;
+  if (planning.checklist.status === 'draft') {
+    if (!deps.confirmDraft) return {
+      kind: 'openspec', approved: false, reason: 'checklist-awaiting-confirmation', rest: parsed.rest,
+      guidance: '需求清单草稿已保存，确认服务不可用；未创建链、规格卡或任务。',
+    };
+    const confirmed = await deps.confirmDraft(planning);
+    if (!confirmed.ok) return { kind: 'openspec', approved: false, reason: confirmed.reason, rest: parsed.rest,
+      guidance: '本次尚未完成清单确认与启动；草稿仍保留，未创建任务。' };
+    planning = { ...planning, checklist: confirmed.checklist };
+    startApproval = confirmed.proof;
+  } else if (planning.checklist.startApprovalRef) {
+    startApproval = await deps.restoreStart?.(planning) ?? undefined;
+    if (!startApproval) return { kind: 'openspec', approved: false, reason: 'start-approval-invalid', rest: parsed.rest,
+      guidance: '启动授权无法与当前清单核对；未创建链或任务。请恢复原批准记录或重新保存草稿。' };
+  }
+  const prdErrors = unresolvedPrdErrors(planning.checklist);
+  if (prdErrors.length > 0) return {
+    kind: 'openspec', approved: false, reason: 'checklist-invalid', rest: parsed.rest,
+    guidance: `需求澄清清单存在未解决资料：${prdErrors.join('; ')}。补齐后重新保存，未创建链、规格卡或任务。`,
+  };
   const admissionMode = deps.v2Admission?.mode ?? 'closed';
   if (admissionMode !== 'closed' && !planning.checklist.executionContract) {
     return {
@@ -286,7 +313,7 @@ export async function handleOpenspecRoute(
         },
       } : undefined,
       0,
-      planning.checklist,
+      startApproval ? planningDraftSnapshot(planning.checklist) : planning.checklist,
     );
     if (!verified.ok) {
       return {
@@ -337,7 +364,7 @@ export async function handleOpenspecRoute(
       repoDir: verified.receipt.context.repoDir,
       workspaceDir: planning.workspaceDir,
       checklistIdentity,
-      requestText: parsed.rest,
+      requestText: startApproval ? `planning-start:${startApproval.checklistDigest}` : parsed.rest,
       policyRef: verified.policy.ref,
       policyDigest,
       approvalDigest,
@@ -351,8 +378,16 @@ export async function handleOpenspecRoute(
         userQuestions: deps.userQuestions,
         binding: acceptanceRequest,
         execution: deps.execution,
+        startApproval,
       });
       if (!requested.ok) {
+        if (requested.reason === 'start-approval-expired' && deps.confirmDraft) {
+          const renewed = await deps.confirmDraft(planning, true);
+          if (renewed.ok) return handleOpenspecRoute(message, service, cfg,
+            { ...planning, checklist: renewed.checklist }, ownerSessionId, { ...deps, confirmDraft: undefined });
+          return { kind: 'openspec', approved: false, reason: renewed.reason, rest: parsed.rest,
+            guidance: '未消费的启动确认已过期，本次重新确认未完成；清单仍保留，未创建任务。' };
+        }
         return {
           kind: 'openspec', approved: false, reason: `v2-acceptance-${requested.reason}`, rest: parsed.rest,
           guidance: '建链被拦截：主会话尚未为这一条精确验收请求提供可回读的独立批准收据；没有创建链、规格卡或任务，也没有降级为 v1。',

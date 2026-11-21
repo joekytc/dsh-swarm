@@ -114,7 +114,14 @@ describe('completion-check write sites carry their own signed fact', () => {
     expect(end).toBeGreaterThan(start);
     const window = SOURCE.slice(start, end);
     expect(window).not.toContain('this.emit(this.blockedEvent(t, reason))');
-    expect(window).toContain("signedFailureFact('runtime-assembly'");
+    // The V2 fallback interrupts the running attempt instead of writing a
+    // blocked event: a missing runner slot is a runtime condition, not a
+    // requirement-side obstacle. The runtime-assembly category is the signed
+    // classification of that interruption.
+    const branch = window.slice(0, window.indexOf('const failureCategory ='));
+    expect(branch).toContain('this.interruptRuntime(identity');
+    expect(branch).toContain("category: 'runtime-assembly'");
+    expect(branch).not.toContain('this.blockTask(');
   });
 
   it('leaves exactly the 7 S0 rows marked keep/undecided on the historical path', () => {

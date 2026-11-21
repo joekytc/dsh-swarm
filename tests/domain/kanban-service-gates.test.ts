@@ -656,6 +656,83 @@ describe('completeTask concurrency', () => {
     } finally { fixture.dispose(); }
   });
 
+  it.each([
+    {
+      label: 'an unsupported project test script',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'project-method-script-unsafe',
+        paths: ['methodSourceRef'], evidenceRefs: [], nextAction: 'Use a supported project test method or hand off the limitation.',
+      },
+      category: 'runtime-assembly',
+    },
+    {
+      label: 'a project runner environment failure',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'green-infrastructure',
+        paths: ['run', 'assessment'], evidenceRefs: [], nextAction: 'Restore the runner environment before claiming completion.',
+      },
+      category: 'environment-unavailable',
+    },
+    {
+      label: 'a missing host shell capability',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'execution-capability-unavailable',
+        paths: ['shell'], evidenceRefs: [], nextAction: 'Restore the host shell capability before claiming completion.',
+      },
+      category: 'environment-unavailable',
+    },
+    {
+      label: 'an unavailable bounded runner timeout',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'execution-timeout-unavailable',
+        paths: ['timeoutMs'], evidenceRefs: [], nextAction: 'Restore the configured runner timeout before claiming completion.',
+      },
+      category: 'environment-unavailable',
+    },
+    {
+      label: 'an unavailable task worktree',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'worktree-unavailable',
+        paths: ['taskId'], evidenceRefs: [], nextAction: 'Restore the canonical task worktree before claiming completion.',
+      },
+      category: 'environment-unavailable',
+    },
+    {
+      label: 'an unreadable approved runner source',
+      outcome: {
+        ok: false as const, kind: 'needs-evidence' as const, code: 'project-method-source-unreadable',
+        paths: ['methodSourceRef'], evidenceRefs: [], nextAction: 'Restore access to the approved project runner source.',
+      },
+      category: 'environment-unavailable',
+    },
+    {
+      label: 'a project method that conflicts with a user requirement',
+      outcome: {
+        ok: false as const, kind: 'needs-approval' as const, code: 'project-method-not-approved',
+        paths: ['methodSourceRef'], evidenceRefs: [], nextAction: 'Keep the approved user-required method or ask the user to decide.',
+      },
+      category: 'runtime-assembly',
+    },
+  ])('relays $label from V2 D completion instead of blocking the requirement', async ({ outcome, category }) => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff } = fixture;
+    try {
+      svc.setGateV2Hook(async () => ({ run: null, outcome }));
+
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
+        .rejects.toThrow(outcome.code);
+
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect([...state.runtime.interruptions.values()]).toContainEqual(expect.objectContaining({
+        target: { kind: 'task', chainId: task.chainId, taskId: task.id },
+        code: 'runtime-unavailable', category, source: 'gate', confidence: 'verified',
+        detail: expect.stringContaining(outcome.code),
+      }));
+    } finally { fixture.dispose(); }
+  });
+
   it('v2 no-code delivery rejects an uncommitted source deletion after the bound GREEN', async () => {
     const fixture = await realV2DGateFixture(1, true, false, true);
     const { svc, task, handoff, greenRuns, worktree } = fixture;

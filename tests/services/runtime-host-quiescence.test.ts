@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { bindRuntimeIdentity, runtimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
-import { quiesceRuntimeAgent, type RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
+import { quiesceMissingRuntimeAgent, quiesceRuntimeAgent, type RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -14,6 +14,294 @@ function deferred<T>() {
 }
 
 describe('runtime host quiescence', () => {
+  it('uses DSH jobs and descendant catalogs when the optional terminal service is absent', async () => {
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: 'chain-host-api', taskId: 'task-host-api' },
+      roundId: 'round-host-api', attemptId: 'attempt-host-api', sessionId: 'kbn-task-host-api',
+    };
+    const agent = {
+      id: identity.sessionId,
+      status: 'running' as 'running' | 'idle',
+      cancel() { agent.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const jobs = [{ id: 'bash-1', owner: identity.sessionId, status: 'running' }];
+    const killed: string[] = [];
+    const host = {
+      agents: {
+        get: (id: string) => id === agent.id ? agent : undefined,
+        list: () => [agent],
+        isOwnedBy: () => false,
+      },
+      jobs: {
+        list: (owner: string) => jobs.filter(job => job.owner === owner).map(job => ({ ...job })),
+        kill: (id: string, owner: string) => {
+          const job = jobs.find(value => value.id === id && value.owner === owner);
+          if (!job) throw new Error('wrong job owner');
+          killed.push(id);
+          job.status = 'stopping';
+          return 'requested';
+        },
+        wait: async (id: string, _timeout: number, owner: string) => {
+          const job = jobs.find(value => value.id === id && value.owner === owner);
+          if (!job) throw new Error('wrong job owner');
+          job.status = 'killed';
+          return { ...job };
+        },
+      },
+      subagents: { listDescendants: async () => [] },
+    };
+    bindRuntimeIdentity(agent, identity);
+
+    const evidence = await quiesceRuntimeAgent(agent.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'approved same-card revision', identity, timeoutMs: 1000,
+    });
+    expect(killed).toEqual(['bash-1']);
+    expect(evidence).toMatchObject({
+      sessionId: identity.sessionId,
+      agentId: identity.sessionId,
+      agentPresence: 'present',
+      stoppedJobIds: ['bash-1'],
+      terminalSessionIds: [],
+      liveDescendantAgentIds: [],
+    });
+    expect(runtimeIdentityForAgent(agent)).toBeNull();
+  });
+
+  it('checks and settles jobs owned by an Agent that has left the live registry', async () => {
+    const sessionId = 'kbn-task-missing-agent';
+    const jobs = [{ id: 'bash-orphan', owner: sessionId, status: 'running' }];
+    const killed: string[] = [];
+    const host: RuntimeQuiescenceHost = {
+      agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+      jobs: {
+        list: owner => jobs.filter(job => job.owner === owner).map(job => ({ ...job })),
+        kill: (id, owner) => {
+          const job = jobs.find(value => value.id === id && value.owner === owner);
+          if (!job) throw new Error('wrong job owner');
+          killed.push(id);
+          job.status = 'stopping';
+          return 'requested';
+        },
+        wait: async (id, _timeout, owner) => {
+          const job = jobs.find(value => value.id === id && value.owner === owner);
+          if (!job) throw new Error('wrong job owner');
+          job.status = 'killed';
+          return { ...job };
+        },
+      },
+      subagents: { listDescendants: async () => [] },
+    };
+
+    const evidence = await quiesceMissingRuntimeAgent(sessionId, host, {
+      reason: 'continue interrupted task', timeoutMs: 1000,
+    });
+
+    expect(killed).toEqual(['bash-orphan']);
+    expect(evidence).toMatchObject({
+      sessionId,
+      agentId: sessionId,
+      agentPresence: 'absent',
+      stoppedJobIds: ['bash-orphan'],
+      terminalSessionIds: [],
+      liveDescendantAgentIds: [],
+    });
+  });
+
+  it('does not certify a missing Agent while its descendant catalog reports live work', async () => {
+    const sessionId = 'kbn-task-missing-parent';
+    const host: RuntimeQuiescenceHost = {
+      agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+      jobs: { list: () => [], kill: () => 'already-finished', wait: async id => ({ id, status: 'completed' }) },
+      subagents: {
+        listDescendants: async () => [{
+          kind: 'child', id: 'kbn-live-child', mode: 'continuable', activity: 'running',
+          hasChildren: false, parentId: sessionId, depth: 1,
+        }],
+      },
+    };
+
+    await expect(quiesceMissingRuntimeAgent(sessionId, host, {
+      reason: 'continue interrupted task', timeoutMs: 1000,
+    })).rejects.toThrow(/descendant activity remains/i);
+  });
+
+  it('drains old continuable children through the exact live parent and records released child ids', async () => {
+    const root = {
+      id: 'kbn-task-runtime-parent',
+      status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const child = {
+      id: 'kbn-task-runtime-old-child',
+      status: 'running' as 'running' | 'idle',
+      cancel() { child.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    let liveAgents = [root, child];
+    let descendants: Array<Record<string, unknown>> = [{
+      kind: 'child', id: child.id, mode: 'continuable', activity: 'running',
+      hasChildren: false, parentId: root.id, depth: 1,
+    }];
+    const drained: Array<{ parent: unknown; childIds: string[] }> = [];
+    const host = {
+      agents: {
+        get: (id: string) => liveAgents.find(agent => agent.id === id),
+        list: () => [...liveAgents],
+        isOwnedBy: (id: string, owner: unknown) => id === child.id && owner === root,
+      },
+      jobs: {
+        list: () => [],
+        kill: () => 'already-finished' as const,
+        wait: async (id: string) => ({ id, owner: root.id, status: 'completed' }),
+      },
+      subagents: {
+        listDescendants: async () => descendants.map(entry => ({ ...entry })),
+        drainContinuableChildren: async (parent: unknown, childIds: string[]) => {
+          drained.push({ parent, childIds: [...childIds] });
+          liveAgents = [root];
+          descendants = descendants.map(entry => ({ ...entry, activity: 'inactive' }));
+        },
+      },
+    };
+
+    const evidence = await quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'approved same-card revision', timeoutMs: 1000,
+    });
+
+    expect(drained).toEqual([{ parent: root, childIds: [child.id] }]);
+    expect(evidence).toMatchObject({
+      sessionId: root.id,
+      agentId: root.id,
+      drainedContinuableChildIds: [child.id],
+      liveDescendantAgentIds: [],
+    });
+  });
+
+  it('drains nested continuable children deepest-first without closing the resumed parent', async () => {
+    const root = {
+      id: 'kbn-task-runtime-nested-parent',
+      status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const child = { id: 'kbn-task-runtime-nested-child', status: 'idle', cancel() {}, whenIdle: async () => undefined };
+    const grandchild = { id: 'kbn-task-runtime-nested-grandchild', status: 'idle', cancel() {}, whenIdle: async () => undefined };
+    let liveAgents = [root, child, grandchild];
+    let descendants: Array<Record<string, unknown>> = [
+      { kind: 'child', id: child.id, mode: 'continuable', activity: 'running', hasChildren: true, parentId: root.id, depth: 1 },
+      { kind: 'child', id: grandchild.id, mode: 'continuable', activity: 'running', hasChildren: false, parentId: child.id, depth: 2 },
+    ];
+    const drains: Array<{ parent: unknown; childIds: string[] }> = [];
+    const host = {
+      agents: {
+        get: (id: string) => liveAgents.find(agent => agent.id === id),
+        list: () => [...liveAgents],
+        isOwnedBy: (id: string, owner: unknown) =>
+          (id === child.id && owner === root)
+          || (id === grandchild.id && (owner === child || owner === root)),
+      },
+      terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+      subagents: {
+        listDescendants: async () => descendants.map(entry => ({ ...entry })),
+        drainContinuableChildren: async (parent: unknown, childIds: string[]) => {
+          drains.push({ parent, childIds: [...childIds] });
+          if (parent === child) liveAgents = [root, child];
+          if (parent === root) {
+            liveAgents = [root];
+            descendants = descendants.map(entry => ({ ...entry, activity: 'inactive' }));
+          }
+        },
+      },
+    };
+
+    const evidence = await quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'approved same-card revision', timeoutMs: 1000,
+    });
+
+    expect(drains).toEqual([
+      { parent: child, childIds: [grandchild.id] },
+      { parent: root, childIds: [child.id] },
+    ]);
+    expect(evidence.drainedContinuableChildIds).toEqual([grandchild.id, child.id]);
+  });
+
+  it('cancels a still-running one-shot descendant before accepting quiescence', async () => {
+    const root = {
+      id: 'kbn-task-runtime-one-shot-parent',
+      status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const child = {
+      id: 'kbn-task-runtime-one-shot-child',
+      status: 'running' as 'running' | 'idle',
+      cancelCalls: 0,
+      cancel(_cause: unknown, options?: { keepInbox?: boolean }) {
+        child.cancelCalls++;
+        expect(options).toEqual({ keepInbox: false });
+        child.status = 'idle';
+        activity = 'inactive';
+      },
+      whenIdle: async () => { liveAgents = [root]; },
+    };
+    let liveAgents = [root, child];
+    let activity: 'running' | 'inactive' = 'running';
+    const host = {
+      agents: {
+        get: (id: string) => liveAgents.find(agent => agent.id === id),
+        list: () => [...liveAgents],
+        isOwnedBy: (id: string, owner: unknown) => id === child.id && owner === root,
+      },
+      terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+      subagents: {
+        listDescendants: async () => [{
+          kind: 'child', id: child.id, mode: 'one-shot', activity,
+          hasChildren: false, parentId: root.id, depth: 1,
+        }],
+      },
+    };
+
+    const evidence = await quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'approved same-card revision', timeoutMs: 1000,
+    });
+
+    expect(child.cancelCalls).toBe(1);
+    expect(evidence).toMatchObject({
+      drainedContinuableChildIds: [],
+      inactiveOneShotDescendantIds: [child.id],
+      liveDescendantAgentIds: [],
+    });
+  });
+
+  it('fails closed when a continuable child exists but the Host cannot drain it', async () => {
+    const root = {
+      id: 'kbn-task-runtime-no-drain',
+      status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const host = {
+      agents: {
+        get: (id: string) => id === root.id ? root : undefined,
+        list: () => [root],
+        isOwnedBy: () => false,
+      },
+      terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+      subagents: {
+        listDescendants: async () => [{
+          kind: 'child', id: 'kbn-task-runtime-unavailable-child', mode: 'continuable', activity: 'inactive',
+          hasChildren: false, parentId: root.id, depth: 1,
+        }],
+      },
+    };
+
+    await expect(quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'approved same-card revision', timeoutMs: 1000,
+    })).rejects.toThrow(/continuable child drain is unavailable/i);
+  });
+
   it('waits for the exact Agent to become idle, closes its terminals, then returns evidence', async () => {
     const idle = deferred<void>();
     let status = 'running';
@@ -43,7 +331,7 @@ describe('runtime host quiescence', () => {
         },
         hasOwnerActivity: (owner: unknown) => owner === agent && terminalSessions.length > 0,
       },
-      subagents: { waitForChildren: async () => false, listDescendants: async () => [] },
+      subagents: { listDescendants: async () => [] },
     };
 
     const pending = quiesceRuntimeAgent(agent.id, host, { reason: 'V2 task blocked', timeoutMs: 1000 });
@@ -55,7 +343,7 @@ describe('runtime host quiescence', () => {
     await expect(pending).resolves.toMatchObject({
       sessionId: agent.id,
       agentId: agent.id,
-      joinedProgressingChildren: false,
+      drainedContinuableChildIds: [],
       liveDescendantAgentIds: [],
       terminalSessionIds: ['pty-task-shell'],
       inactiveOneShotDescendantIds: [],
@@ -64,11 +352,12 @@ describe('runtime host quiescence', () => {
     expect(terminalSessions).toEqual([]);
   });
 
-  it('waits for progressing child work before inspecting descendant catalogs', async () => {
+  it('waits for continuation drain before verifying the final descendant catalog', async () => {
     const idle = deferred<void>();
-    const childWork = deferred<boolean>();
+    const childDrain = deferred<void>();
     let status = 'running';
-    let listed = false;
+    let descendantListings = 0;
+    let drainStarted = false;
     let settled = false;
     const agent = {
       id: 'kbn-task-runtime-wait-child',
@@ -84,21 +373,32 @@ describe('runtime host quiescence', () => {
       },
       terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
       subagents: {
-        waitForChildren: () => childWork.promise,
-        listDescendants: async () => { listed = true; return []; },
+        listDescendants: async () => {
+          descendantListings++;
+          return descendantListings === 1
+            ? [{ kind: 'child', id: 'kbn-child', mode: 'continuable', activity: 'running', hasChildren: false, parentId: agent.id, depth: 1 }]
+            : [{ kind: 'child', id: 'kbn-child', mode: 'continuable', activity: 'inactive', hasChildren: false, parentId: agent.id, depth: 1 }];
+        },
+        drainContinuableChildren: async (parent: unknown, childIds: readonly string[]) => {
+          expect(parent).toBe(agent);
+          expect(childIds).toEqual(['kbn-child']);
+          drainStarted = true;
+          await childDrain.promise;
+        },
       },
     };
 
-    const pending = quiesceRuntimeAgent(agent.id, host, { reason: 'V2 task blocked', timeoutMs: 1000 })
+    const pending = quiesceRuntimeAgent(agent.id, host as unknown as RuntimeQuiescenceHost, { reason: 'V2 task blocked', timeoutMs: 1000 })
       .then(() => { settled = true; });
     idle.resolve();
     await new Promise<void>(resolve => setImmediate(resolve));
 
     expect(settled).toBe(false);
-    expect(listed).toBe(false);
-    childWork.resolve(true);
+    expect(drainStarted).toBe(true);
+    expect(descendantListings).toBe(1);
+    childDrain.resolve();
     await pending;
-    expect(listed).toBe(true);
+    expect(descendantListings).toBe(2);
   });
 
   it('fails closed when a live descendant Agent is omitted from the parent catalog', async () => {
@@ -122,7 +422,7 @@ describe('runtime host quiescence', () => {
         isOwnedBy: (id: string, owner: unknown) => id === child.id && owner === root,
       },
       terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
-      subagents: { waitForChildren: async () => false, listDescendants: async () => [] },
+      subagents: { listDescendants: async () => [] },
     };
 
     await expect(quiesceRuntimeAgent(root.id, host, { reason: 'V2 task blocked', timeoutMs: 1000 }))
@@ -138,7 +438,7 @@ describe('runtime host quiescence', () => {
         kill: async () => { terminalCalls++; return true; },
         hasOwnerActivity: () => { terminalCalls++; return false; },
       },
-      subagents: { waitForChildren: async () => false, listDescendants: async () => [] },
+      subagents: { listDescendants: async () => [] },
     };
 
     await expect(quiesceRuntimeAgent('kbn-task-missing', host, { reason: 'V2 task blocked', timeoutMs: 1000 }))
@@ -165,7 +465,7 @@ describe('runtime host quiescence', () => {
         isOwnedBy: () => false,
       },
       terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
-      subagents: { waitForChildren: async () => false, listDescendants: async () => [] },
+      subagents: { listDescendants: async () => [] },
     };
     bindRuntimeIdentity(agent, identity);
 
@@ -175,7 +475,7 @@ describe('runtime host quiescence', () => {
     expect(runtimeIdentityForAgent(agent)).toEqual(nextIdentity);
   });
 
-  it('fails closed when a descendant cannot be stopped with an awaited local Agent', async () => {
+  it('fails closed when DSH marks a descendant catalog branch unsupported', async () => {
     let status = 'running';
     const agent = {
       id: 'kbn-task-runtime-stop',
@@ -191,12 +491,11 @@ describe('runtime host quiescence', () => {
       },
       terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
       subagents: {
-        waitForChildren: async () => false,
-        listDescendants: async () => [{ kind: 'child', id: 'external-run', mode: 'external', activity: 'inactive' }],
+        listDescendants: async () => [{ kind: 'diagnostic', id: 'unknown-child', reason: 'unsupported' }],
       },
     };
 
     await expect(quiesceRuntimeAgent(agent.id, host, { reason: 'V2 task blocked', timeoutMs: 1000 }))
-      .rejects.toThrow(/descendant activity cannot be verified/i);
+      .rejects.toThrow(/subagent activity is unsupported/i);
   });
 });

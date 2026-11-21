@@ -953,6 +953,11 @@ export class VOrchestrator {
       // 语义父任务：从链上已终态任务推断当前阶段的输入来源（如 pt→p、w2→p、d→w2、dt→d），
       // 使 V 建卡显式携带 parents；即便 V 漏填，createTask 兜底也会自动补上（双保险）。
       let parents = resolveTaskParents(state.tasks.values(), chainId, expect.assignee, expect.mode);
+      if (v2 && orch.phase === 'w2') {
+        const action = nextContractAction({ board: state, cursor: orch }, chainId);
+        if (action.kind !== 'create' || action.phase !== 'w2') return;
+        parents = [...action.parentIds];
+      }
       if (orch.phase === 'w3' && chain.executionContractVersion === 2) {
         // W3 after a D rework: the plain resolver returns every terminal D, and the
         // publication gate requires exactly one final D. The final D is the one

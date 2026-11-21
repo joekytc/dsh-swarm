@@ -141,6 +141,15 @@ export class AgentRunner {
     const blockBeforeExecution = async (reason: string, category?: RuntimeFailureCategory,
       blocker?: { kind: 'ocr-preflight-unavailable'; cwd: string }): Promise<void> => {
       if (runtimeIdentity) {
+        if (/^(model-unavailable|session-admission-(unsupported|failed)):/.test(reason)) {
+          await this.kanban.interruptRuntime(runtimeIdentity, {
+            id: randomUUID(), identity: runtimeIdentity, target: runtimeIdentity.target,
+            code: reason.startsWith('model-unavailable:') ? 'model-unavailable' : 'runtime-unavailable',
+            category: reason.startsWith('model-unavailable:') ? 'environment-unavailable' : 'runtime-assembly',
+            source: 'host', confidence: 'verified', detail: reason, evidenceRefs: [],
+          });
+          return;
+        }
         await this.kanban.blockRuntimeTask(runtimeIdentity, reason, category, blocker);
         return;
       }
@@ -360,6 +369,14 @@ export class AgentRunner {
           }
         }
         if (reason) {
+          if (runtimeIdentity && reason.startsWith('session-persistence-unavailable:')) {
+            await this.kanban.interruptRuntime(runtimeIdentity, {
+              id: randomUUID(), identity: runtimeIdentity, target: runtimeIdentity.target,
+              code: 'runtime-unavailable', category: 'runtime-assembly', source: 'host',
+              confidence: 'verified', detail: reason, evidenceRefs: [],
+            });
+            return;
+          }
           logToDispatcherLog(this.configProvider, '[session-start] task=' + taskId + ' blocked: ' + reason);
           await blockBeforeExecution(reason, reason.startsWith('session-persistence-unavailable:') ? 'environment-unavailable' : undefined);
           return;
@@ -381,6 +398,7 @@ export class AgentRunner {
 
       let agent: AgentLike | undefined;
       let context = '';
+      let ocrUnavailable = false;
       let runtimeContext: RuntimeActivationContext | null = null;
       const runtimeUserInputs = new Map<string, unknown>();
       // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
@@ -463,28 +481,16 @@ export class AgentRunner {
           await this.kanban.claimTask(taskId, 'system');
           console.error('[dsh-swarm][debug] runner claimed ' + taskId + ' attempts=' + task.attempts);
         }
-        // DT spawn 前预检：评审角色依赖 ocr CLI，缺失时模型会在会话内穷尽探活最后才 block（真实事故，
-        // 白烧 30+ 步整轮预算）。这里在 spawn 之前直接 block 终态等人工安装——不走 failTask（attempts+1
-        // 会触发重派，而重派前 ocr 依旧缺失，纯烧重试预算）。插在 buildContext/模型候选与 create/resume
-        // 分叉之前：resume 路径（有运行历史的复用/resume）同样先过预检。
-        // probeOcr 内部已吞掉一切异常（网络/权限等一律降级为 installed=false，永不 throw），此处天然 fail-closed。
+        // OCR is optional: an unavailable review engine must not prevent independent DT review.
         if (task.assignee === 'dt') {
           const dParent = (task.parents ?? [])
             .map((parentId) => state.tasks.get(parentId))
             .find((parent) => parent?.assignee === 'd' && parent.mode === 'execute');
           const parentTarget = dParent ? resolveTargetRepoDir(dParent, state) : null;
           const ocrCwd = parentTarget?.kind === 'resolved' ? parentTarget.repoDir : sessionCwd;
-          const probe = await this.probeOcrFn({ cwd: ocrCwd ?? undefined });
-          if (!probe.installed) {
-            const reason = 'review-tool-unavailable: ocr 未安装——需求澄清阶段经用户同意后项目本地安装固定版本 @alibaba-group/open-code-review@1.13.1；也可使用 GUI 配置面板安装固定版本全局兼容 CLI';
-            if (runtimeIdentity && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1 && ocrCwd) {
-              await blockBeforeExecution(reason, 'environment-unavailable', { kind: 'ocr-preflight-unavailable', cwd: ocrCwd });
-            } else {
-              await blockBeforeExecution(reason);
-            }
-            logToDispatcherLog(this.configProvider, '[ocr-precheck] dt task=' + taskId + ' blocked: ocr not installed');
-            return;
-          }
+          try { ocrUnavailable = !(await this.probeOcrFn({ cwd: ocrCwd ?? undefined })).installed; }
+          catch { ocrUnavailable = true; }
+          if (ocrUnavailable) logToDispatcherLog(this.configProvider, '[ocr-precheck] dt task=' + taskId + ' OCR unavailable; proceeding with independent review');
         }
 
         // 模型候选链：primary + fallbacks，model/provider 不可用时静默切换下一候选；
@@ -669,6 +675,7 @@ export class AgentRunner {
         }
         const contextState = contextSnapshot ?? state;
         context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
+        if (ocrUnavailable) context += '\n\n## OCR unavailable\nOCR 本轮不可用，不要重复调用 OCR preview/rule。根据批准的目标版本和 git diff、源码调用链及真实 TDD/测试证据独立审查；在评审交付中如实记录 OCR 未执行和实际依据。证据不足不得自动通过。';
         if (runtimeIdentity) {
           const activationState = contextSnapshot ?? await this.kanban.snapshot();
           const activeContracts = activationState.contracts?.active.get(contextTask.chainId);
@@ -840,10 +847,10 @@ export class AgentRunner {
         console.error('[dsh-swarm][debug] runner error ' + taskId + ': ' + String(err));
         if (err instanceof ContractContextUnavailableError && runtimeIdentity) {
           // A V2 contract view that cannot be assembled is a plugin/runtime
-          // defect, not a requirement-side obstacle. Persist an interruption
+          // refusal, not a requirement-side obstacle. Persist an interruption
           // on the same card so the main user can continue the original task
-          // from the conversation instead of facing a blocked-disposition
-          // gate that is deliberately closed (R0-14).
+          // after the persisted chain facts are repaired; never fall back to
+          // the legacy prompt or enter the closed blocked-disposition path.
           const detail = err.message;
           await this.kanban.comment(taskId, [
             '[contract-context-unavailable] V2 角色合同无法构建，已停止本次派发：' + detail,
@@ -908,8 +915,11 @@ export class AgentRunner {
       return;
     }
     if (task && classifyTurnError(null, detail) === 'config') {
-      await this.kanban.blockRuntimeTask(identity,
-        'model-unavailable: ' + detail + '。' + describeConfigError(null, detail), 'environment-unavailable');
+      await this.kanban.interruptRuntime(identity, {
+        id: randomUUID(), identity, target: identity.target, code: 'model-unavailable',
+        category: 'environment-unavailable', source: 'host', confidence: 'verified',
+        detail: 'model-unavailable: ' + detail + '。' + describeConfigError(null, detail), evidenceRefs,
+      });
       return;
     }
     const infrastructure = isInfraError(error);

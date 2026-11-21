@@ -1,14 +1,20 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import type { Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
+import { ToolRuntime } from '@deepseek-ai/dsh-tools';
+import { createScope } from '@deepseek-ai/dsh-scope';
 import { planningBySession, registerMainSessionTools, registerPlanningChildToolScope } from '../../src/tools/main-session-tools.js';
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { WikiError } from '../../src/wiki/wiki-vault-client.js';
+import { extractChecklistJson, formatChecklistBody } from '../../src/domain/planning-checklist.js';
 
 function fakeCtx(services: Record<string, unknown>): Context {
   return { get: (n: string) => services[n] } as unknown as Context;
@@ -46,6 +52,8 @@ describe('registerPlanningChildToolScope', () => {
     const parent = { id: 'p', ctx: {} };
     const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p', agentPreset: 'stale' } } };
     const other = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const standardPreset = {};
+    const childScope = createScope(new Context(), child, { parent: standardPreset });
     const ctx = {
       on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
       get: (name: string) => {
@@ -59,9 +67,9 @@ describe('registerPlanningChildToolScope', () => {
     const tools = {
       schemas: () => ['bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch',
         'write', 'edit', 'planning_checklist_save', 'planning_research_code', 'subagent', 'interrupt_agent'].map(name => ({ name })),
-      restrict: vi.fn((_filter: { allow: string[] }) => undefined),
+      restrict: vi.fn((_filter: { allow: string[] }) => () => {}),
     };
-    child.ctx.tools = tools;
+    child.ctx = childScope.ctx.extend({ tools }) as typeof child.ctx;
     other.ctx.tools = tools;
     registerPlanningChildToolScope(ctx as never);
     for (const listener of listeners) listener({ agent: child });
@@ -74,6 +82,159 @@ describe('registerPlanningChildToolScope', () => {
     tools.restrict.mockClear();
     for (const listener of listeners) listener({ agent: other });
     expect(tools.restrict).not.toHaveBeenCalled();
+  });
+
+  it('fails closed if the planning child has no inherited scope', () => {
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const parent = { ctx: {} };
+    const child = { ctx: { tools: { schemas: vi.fn(), restrict: vi.fn() } }, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const host = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => name === 'agents' ? { get: () => parent } : name === 'agentPresets' ? { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : 'standard' } : undefined,
+    };
+    registerPlanningChildToolScope(host as never);
+    expect(() => listeners[0]?.({ agent: child })).toThrow(/planning child.*scope/i);
+    expect(child.ctx.tools.restrict).not.toHaveBeenCalled();
+  });
+
+  it('rejects a context bound to a different agent scope', () => {
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const parent = { ctx: {} };
+    const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const wrongScope = createScope(new Context(), {}, { parent: {} });
+    const restrict = vi.fn(() => () => {});
+    child.ctx = wrongScope.ctx.extend({ tools: { schemas: () => [], restrict } }) as typeof child.ctx;
+    const host = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => name === 'agents' ? { get: () => parent } : name === 'agentPresets' ? { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : 'standard' } : undefined,
+    };
+    registerPlanningChildToolScope(host as never);
+    expect(() => listeners[0]?.({ agent: child })).toThrow(/planning child.*scope/i);
+    expect(restrict).not.toHaveBeenCalled();
+  });
+
+  it('rejects a missing restriction effect for a recognized planning child', () => {
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const parent = { ctx: {} };
+    const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const childScope = createScope(new Context(), child, { parent: {} });
+    child.ctx = childScope.ctx.extend({ tools: { schemas: () => [], restrict: () => undefined } }) as typeof child.ctx;
+    const host = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => name === 'agents' ? { get: () => parent } : name === 'agentPresets' ? { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : 'standard' } : undefined,
+    };
+    registerPlanningChildToolScope(host as never);
+    expect(() => listeners[0]?.({ agent: child })).toThrow(/planning child.*restrict/i);
+  });
+
+  it('applies the allowlist to inherited tools in the live child scope', async () => {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    new ToolRuntime(root);
+    const parent = { ctx: undefined as Context | undefined, session: { header: { id: 'p', agentPreset: 'swarm' } } };
+    const child = { ctx: undefined as Context | undefined, session: { header: { id: 'c', origin: 'subagent', parentSession: 'p', agentPreset: 'standard' } } };
+    const swarmPreset = {};
+    const standardPreset = {};
+    const swarmScope = createScope(root, swarmPreset);
+    const standardScope = createScope(root, standardPreset);
+    const parentScope = createScope(root, parent, { parent: swarmPreset });
+    const childScope = createScope(root, child, { parent: standardPreset });
+    parent.ctx = parentScope.ctx;
+    child.ctx = childScope.ctx;
+    const tool = (name: string) => ({
+      name, description: 'Planning child scope fixture', parameters: { type: 'object' as const },
+      output: { schema: { type: 'object' as const }, render: () => [] }, execute: async () => ({}),
+    });
+    const registered = [
+      'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
+      'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
+      'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot', 'write', 'planning_checklist_save',
+    ].map(name => root.tools.register(tool(name)));
+    const standardTools = [
+      'bash', 'read', 'grep', 'glob', 'skill', 'web_search', 'web_fetch',
+    ].map(name => standardScope.ctx.tools.register(tool(name)));
+    const parentTools = [swarmScope.ctx.tools.register(tool('bash'))];
+    const mcpTools = [
+      'mcp__codegraph__codegraph_search', 'mcp__yapi-auto-mcp__yapi_global_search',
+      'mcp__yapi-auto-mcp__yapi_search_apis', 'mcp__yapi-auto-mcp__yapi_get_api_desc',
+      'mcp__yapi-auto-mcp__yapi_get_categories', 'mcp__yapi-auto-mcp__yapi_list_projects',
+      'mcp__yapi-auto-mcp__yapi_save_api',
+    ].map(name => root.tools.register(tool(name)));
+    const childTools = [
+      childScope.ctx.tools.register(tool('working_directory')),
+      childScope.ctx.tools.register(tool('subagent')),
+      childScope.ctx.tools.register(tool('list_subagent_models')),
+    ];
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const host = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => {
+        if (name === 'agents') return { get: (id: string) => id === 'p' ? parent : undefined };
+        if (name === 'agentPresets') return { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : ctx === child.ctx ? 'standard' : '' };
+        return undefined;
+      },
+    };
+    try {
+      registerPlanningChildToolScope(host as never);
+      for (const listener of listeners) listener({ agent: child });
+      const names = root.tools.schemas(child).map(schema => schema.name);
+      expect(root.tools.schemas(parent).map(schema => schema.name)).not.toContain('read');
+      for (const name of ['bash', 'read', 'grep', 'glob', 'skill', 'web_search', 'web_fetch', 'working_directory',
+        'mcp__codegraph__codegraph_search', 'mcp__yapi-auto-mcp__yapi_global_search',
+        'mcp__yapi-auto-mcp__yapi_search_apis', 'mcp__yapi-auto-mcp__yapi_get_api_desc',
+        'mcp__yapi-auto-mcp__yapi_get_categories', 'mcp__yapi-auto-mcp__yapi_list_projects']) {
+        expect(names, name).toContain(name);
+      }
+      for (const name of ['write', 'planning_checklist_save', 'mcp__yapi-auto-mcp__yapi_save_api']) {
+        expect(names, name).not.toContain(name);
+      }
+      expect(names).toContain('subagent'); // own-scope tools survive restrict; execution guard must deny it.
+    } finally {
+      for (const dispose of childTools.reverse()) dispose();
+      for (const dispose of mcpTools.reverse()) dispose();
+      for (const dispose of parentTools.reverse()) dispose();
+      for (const dispose of standardTools.reverse()) dispose();
+      for (const dispose of registered.reverse()) dispose();
+      await childScope.dispose();
+      await parentScope.dispose();
+      await standardScope.dispose();
+      await swarmScope.dispose();
+    }
+  });
+
+  it('presents native tools to planning children when the host defaults to PTC', async () => {
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {}, section: () => () => {}, getSectionOrder: () => 0 } as never);
+    new ToolRuntime(root, { mode: 'ptc' });
+    const parent = { ctx: {} };
+    const child = { ctx: undefined as Context | undefined, session: { header: { origin: 'subagent', parentSession: 'p' } } };
+    const preset = {};
+    const presetScope = createScope(root, preset);
+    const childScope = createScope(root, child, { parent: preset });
+    child.ctx = childScope.ctx;
+    const disposeRead = presetScope.ctx.tools.register({
+      name: 'read', description: 'read fixture', parameters: { type: 'object' },
+      output: { schema: { type: 'object' }, render: () => [] }, execute: async () => ({}),
+    });
+    const listeners: Array<(event: { agent: unknown }) => void> = [];
+    const host = {
+      on: (_name: string, listener: (event: { agent: unknown }) => void) => { listeners.push(listener); },
+      get: (name: string) => name === 'agents' ? { get: () => parent } : name === 'agentPresets' ? { composedPreset: (ctx: unknown) => ctx === parent.ctx ? 'swarm' : 'standard' } : undefined,
+    };
+    try {
+      expect(root.tools.schemas(child).map(schema => schema.name)).toContain('run_code');
+      registerPlanningChildToolScope(host as never);
+      listeners[0]?.({ agent: child });
+      expect(root.tools.schemas(child).map(schema => schema.name)).toContain('read');
+      expect(root.tools.schemas(child).map(schema => schema.name)).not.toContain('run_code');
+      const result = await root.tools.execute({ callId: 'native-read' as never, name: 'read', arguments: {}, agent: child as never, signal: new AbortController().signal });
+      expect(result.isError).toBeFalsy();
+      expect(root.tools.schemas().map(schema => schema.name)).toContain('run_code');
+    } finally {
+      disposeRead();
+      await childScope.dispose();
+      await presetScope.dispose();
+    }
   });
 
   it('gives every planning child category the same CDP read-only tool surface', () => {
@@ -92,6 +253,10 @@ describe('registerPlanningChildToolScope', () => {
     registerPlanningChildToolScope(ctx as never);
     const allNames = [
       'bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch',
+      'mcp__codegraph__codegraph_search',
+      'mcp__yapi-auto-mcp__yapi_global_search', 'mcp__yapi-auto-mcp__yapi_search_apis',
+      'mcp__yapi-auto-mcp__yapi_get_api_desc', 'mcp__yapi-auto-mcp__yapi_get_categories',
+      'mcp__yapi-auto-mcp__yapi_list_projects', 'mcp__yapi-auto-mcp__yapi_save_api',
       'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
       'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
       'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
@@ -102,18 +267,28 @@ describe('registerPlanningChildToolScope', () => {
     const allows: string[][] = [];
     for (const childId of ['code', 'doc', 'web']) {
       const child = { ctx: {} as { tools?: unknown }, session: { header: { origin: 'subagent', parentSession: 'p', agentPreset: 'standard', category: childId } } };
+      const standardPreset = {};
+      const childScope = createScope(new Context(), child, { parent: standardPreset });
       const tools = {
-        schemas: () => allNames.map(name => ({ name })),
-        restrict: vi.fn((_filter: { allow: string[] }) => undefined),
+        schemas: vi.fn((scope?: unknown) => (scope === standardPreset
+          ? allNames
+          : ['mcp__huashu-chrome__tabs']).map(name => ({ name }))),
+        restrict: vi.fn((_filter: { allow: string[] }) => () => {}),
       };
-      child.ctx.tools = tools;
+      child.ctx = childScope.ctx.extend({ tools }) as typeof child.ctx;
       for (const listener of listeners) listener({ agent: child });
+      expect(tools.schemas).toHaveBeenCalledWith(standardPreset);
       const allow = tools.restrict.mock.calls[0]?.[0].allow ?? [];
       for (const name of ['mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text', 'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll', 'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot']) {
         expect(allow, `${childId} ${name}`).toContain(name);
       }
-      for (const name of ['mcp__huashu-chrome__click', 'mcp__huashu-chrome__download', 'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch', 'wiki_read', 'wiki_search']) {
+      expect(allow).toContain('working_directory');
+      for (const name of ['mcp__huashu-chrome__click', 'mcp__huashu-chrome__download', 'mcp__huashu-chrome__eval', 'mcp__huashu-chrome__fetch', 'wiki_read', 'wiki_search', 'mcp__yapi-auto-mcp__yapi_save_api', 'subagent', 'list_subagent_models']) {
         expect(allow, `${childId} ${name}`).not.toContain(name);
+      }
+      expect(allow, `${childId} codegraph`).toContain('mcp__codegraph__codegraph_search');
+      for (const name of ['mcp__yapi-auto-mcp__yapi_global_search', 'mcp__yapi-auto-mcp__yapi_search_apis', 'mcp__yapi-auto-mcp__yapi_get_api_desc', 'mcp__yapi-auto-mcp__yapi_get_categories', 'mcp__yapi-auto-mcp__yapi_list_projects']) {
+        expect(allow, `${childId} ${name}`).toContain(name);
       }
       allows.push(allow);
     }
@@ -971,19 +1146,30 @@ describe('/sms 多机器人消歧（preset 匹配 / 交互选择）', () => {
 });
 
 describe('kanban_route intent 路径（蜂群模式）', () => {
-  function setup(dir: string) {
-    const svc = new KanbanService(new FileEventStore(dir));
+  function setup(dir: string, acceptance = false) {
+    if (acceptance) mkdirSync(join(dir, 'artifacts'));
+    const svc = new KanbanService(new FileEventStore(dir), undefined,
+      acceptance ? new PlanningScanJournal(join(dir, 'planning')) : undefined, undefined, () => acceptance ? 'acceptance' : 'closed');
+    const pages = new Map<string, string>();
+    let loseResponse = false;
+    const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
     const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
     const ctx = {
       get(key: string) {
         if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
         if (key === 'kanban') return { service: svc };
-        if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
+        if (key === 'wiki') return { search: async () => [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
+          pages.set(p, body);
+          if (loseResponse) { loseResponse = false; throw new Error('response lost after checkpoint write'); }
+          return { path: p }; },
+          read: async (p: string) => { if (!pages.has(p)) throw new WikiError('kb-rejected', 404); return { path: p, rawMd: pages.get(p) }; } };
+        if (key === 'userQuestions' && acceptance) return { ask };
         return undefined;
       },
     } as unknown as Context;
-    registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
-    return { svc, registry };
+    registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES }, contracts: { v2Admission: acceptance ? 'acceptance' : 'closed' } }) } as never,
+      acceptance ? { contractArtifactStore: new FileContractArtifactStore(join(dir, 'artifacts')) } : {});
+    return { svc, registry, ask, pages, loseWriteResponse: () => { loseResponse = true; } };
   }
   const EXEC = { agent: {
     session: { header: { agentPreset: 'swarm', cwd: '/ws' } },
@@ -1058,13 +1244,57 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it.each(['content-change', 'lost-response'] as const)('retains a recoverable checkpoint after %s at the real registered start entry', async failure => {
+    const dir = mkdtempSync(join(tmpdir(), 'planning-start-fault-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'planning-start-fault-repo-')));
+    try {
+      const { svc, registry, pages, ask, loseWriteResponse } = setup(dir, true);
+      const route = registry.find(tool => tool.name === 'kanban_route')!;
+      const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
+      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
+        id: 'registered-start-fault', cwd: workspaceDir, origin: 'user', delegationDepth: 0 } } } };
+      await route.execute({ message: 'Docs', intent: 'plan' }, exec);
+      const saved = await save.execute({ checklist: {
+        requirementName: 'Docs', targetBranch: 'feature/docs',
+        spec: { problem: 'Document behavior', solution: 'Write docs', user_stories: ['Read docs'], impl_decisions: [], testing: 'Review docs', out_of_scope: 'Code' },
+        manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
+        clarifications: [{ q: 'Scope?', a: 'Documentation only' }], doubts: [],
+        sources: [{ type: '其他', url: '', note: 'User request' }], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
+      } }, exec) as { ref: string };
+      if (failure === 'lost-response') loseWriteResponse();
+      else ask.mockImplementationOnce(async () => {
+        const current = extractChecklistJson(pages.get(saved.ref)!)!;
+        current.spec.testing = 'Externally revised while the card was open';
+        pages.set(saved.ref, formatChecklistBody(current));
+        return { answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] };
+      });
+      OPENSPEC_FIRST_CARD.timeoutMs = 0;
+      const first = await route.execute({ message: '确认开工', intent: 'openspec' }, exec) as { approved?: boolean; reason?: string };
+      expect(first.approved).toBe(false);
+      expect((await svc.snapshot()).chains.size).toBe(0);
+      expect(ask).toHaveBeenCalledTimes(1);
+      if (failure === 'content-change') {
+        expect(first.reason).toBe('planning-start-stale');
+        expect(extractChecklistJson(pages.get(saved.ref)!)?.status).toBe('draft');
+        expect(extractChecklistJson(pages.get(saved.ref)!)?.spec.testing).toContain('Externally revised');
+      } else {
+        expect(first.reason).toContain('response lost');
+        planningBySession.clear();
+        const restored = await route.execute({ message: '开工', intent: 'openspec' }, exec) as { approved?: boolean };
+        expect(restored.approved).toBe(true);
+        expect((await svc.snapshot()).chains.size).toBe(1);
+        expect(ask).toHaveBeenCalledTimes(1);
+      }
+    } finally { planningBySession.clear(); rmSync(workspaceDir, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
 
   it("intent:'openspec' 全链路：plan → checklist_save → 建链 executing（合成消息必达 handleOpenspecRoute）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent6-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'intent6-workspace-')));
     try {
-      const { svc, registry } = setup(dir);
+      const { svc, registry, ask } = setup(dir, true);
       const route = registry.find((t) => t.name === 'kanban_route')!;
       const save = registry.find((t) => t.name === 'planning_checklist_save')!;
       const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, id: 'session-real-main-integration', cwd: workspaceDir } } } };
@@ -1074,18 +1304,30 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       // 2) 保存清单（localPath 与捕获工作区一致）
       await save.execute({ checklist: {
         requirementName: '优化登录',
+        targetBranch: 'feature/login',
         spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
         manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
         clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
         sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
         tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
       } }, exec);
+      expect(ask).not.toHaveBeenCalled();
+      planningBySession.delete('session_main');
       // 3) intent:'openspec' + raw words message（无前缀）→ 合成 '/openspec: …' 必须进 handleOpenspecRoute
       //（防线D：无 V 建卡 → 注入短超时快速 pending，不挂测试）
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-      const res = await route.execute({ message: '确认开工', intent: 'openspec' }, exec) as { kind: string; approved?: boolean; chainId?: string; reason?: string; guidance?: string };
+      const [res, duplicate] = await Promise.all([
+        route.execute({ message: '确认开工', intent: 'openspec' }, exec),
+        route.execute({ message: '确认开工', intent: 'openspec' }, exec),
+      ]) as Array<{ kind: string; approved?: boolean; chainId?: string; reason?: string; guidance?: string }>;
       expect(res.kind).toBe('openspec');
       expect(res.approved).toBe(true);
+      expect(duplicate.chainId).toBe(res.chainId);
+      expect(ask).toHaveBeenCalledTimes(1);
+      planningBySession.delete('session_main');
+      const recovered = await route.execute({ message: '开工', intent: 'openspec' }, exec) as { approved?: boolean; chainId?: string };
+      expect(recovered).toMatchObject({ approved: true, chainId: res.chainId });
+      expect(ask).toHaveBeenCalledTimes(1);
       expect(res.guidance).not.toContain('提醒用户'); // swarm 会话建链 guidance 走确认闸形态，不教旧命令
       const state = await svc.snapshot();
       expect(state.chains.size).toBe(1);

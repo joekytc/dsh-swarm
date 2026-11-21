@@ -502,7 +502,10 @@ export function nextContractAction(state: ContractActionState, chainId: string):
     return make(parents);
   }
 
-  const parents = resolveTaskParents(state.board.tasks.values(), chainId, expect.assignee, expect.mode);
+  // W2 publishes the current P delivery, not every completed P in its rework lineage.
+  const parents = phase === 'w2'
+    ? [decisionOf(state, chainId)!.task.id]
+    : resolveTaskParents(state.board.tasks.values(), chainId, expect.assignee, expect.mode);
   const current = latestTask(state, chainId, expect.assignee, expect.mode, parents);
   if (current && taskOpen(current)) return wait(current, 'current-phase-task-open');
   if (current?.status === 'failed') return coordinate('current-phase-task-failed');

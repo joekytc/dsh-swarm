@@ -14,6 +14,11 @@ import { registerMainSessionTools } from "../../src/tools/main-session-tools.js"
 import { DEFAULT_PREFIX_ROUTES } from "../../src/config.js";
 import { AgentRunner } from "../../src/dispatcher/agent-runner.js";
 import { tddPlanSha256 } from "../../src/domain/tdd-plan.js";
+import { bindRuntimeIdentity } from "../../src/services/runtime-identity-binding.js";
+import { runtimeControlFor } from "../../src/services/runtime-control.js";
+import type { RuntimeQuiescenceHost } from "../../src/services/runtime-host-quiescence.js";
+import { resolveRoleContractView } from "../../src/dispatcher/contract-view.js";
+import { renderRoleContract } from "../../src/dispatcher/contract-context.js";
 
 const RISK_KEYS = [
   "security-data", "shared-contract", "state-concurrency",
@@ -109,6 +114,77 @@ async function v2Chain(
   }, "v");
   if (claimDelivery) await service.claimTask(d.id, "system");
   return { chain, plan, d, planBody, planRef, policyRef, policyBody, artifacts };
+}
+
+function neverLaunchedHost(): RuntimeQuiescenceHost {
+  return {
+    agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+    terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+    subagents: { listDescendants: async () => [] },
+  };
+}
+
+async function persistDRun(
+  service: KanbanService,
+  dir: string,
+  taskId: string,
+  planBody: PlanBody,
+  requestId: string,
+  runId: string,
+  inputDigest: string,
+  exitCode = 0,
+) {
+  const task = service.snapshotSync().tasks.get(taskId)!;
+  const active = service.snapshotSync().contracts!.active.get(task.chainId)!;
+  const stdoutRef = {
+    path: `runs/${runId}/stdout.log`,
+    sha256: canonicalDigest({ runId, inputDigest }),
+    mediaType: "text/plain", complete: true,
+  };
+  const codeState = {
+    repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: "feature/contracts" },
+    worktreeDir: dir, branch: "feature/contracts", headSha: "a".repeat(40),
+    inputs: [stdoutRef], inputCoverage: "complete" as const, inputDigest,
+  };
+  const item = planBody.items[0]!;
+  await service.appendContractEvent({
+    type: "contract/run-requested", chainId: task.chainId,
+    request: { request: {
+      requestId, chainId: task.chainId, taskId,
+      itemId: item.id, origin: "d-gate",
+      expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!,
+      selectedFiles: item.selection.values,
+    }, argv: item.argv, cwd: dir, command: "npm test", sourceArtifacts: [],
+    selectedFiles: item.selection.values, environmentRef: stdoutRef },
+    before: codeState, requestedAt: 1, effectiveTimeoutMs: 1000,
+  }, taskId);
+  const pending = service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
+  await service.appendContractEvent({
+    type: "contract/run-checkpoint", chainId: task.chainId, pending: { ...pending, state: "running" },
+  }, taskId);
+  await service.appendContractEvent({
+    type: "contract/run-recorded", chainId: task.chainId,
+    run: {
+      id: runId, requestId, chainId: task.chainId, taskId,
+      sessionId: task.sessionId, policyRef: active.policyRef, planRef: active.planRef!,
+      itemId: item.id, obligationIds: item.obligationIds,
+      origin: "d-gate", argv: item.argv, cwd: dir,
+      before: codeState, after: codeState, startedAt: 1, endedAt: 2,
+      process: { exitCode, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: stdoutRef, stderr: stdoutRef,
+    },
+  }, taskId);
+  return codeState;
+}
+
+async function prepareRevisionControl(
+  service: KanbanService,
+  candidateId: string,
+  approval: Parameters<ReturnType<typeof runtimeControlFor>["prepareRevisionApproval"]>[1],
+) {
+  const prepared = await runtimeControlFor(service).prepareRevisionApproval(candidateId, approval, neverLaunchedHost());
+  if (!prepared.ok) throw new Error(`revision approval control unavailable: ${prepared.code} ${prepared.detail}`);
+  return prepared.control;
 }
 
 describe("v2 D method revision request (T08 D-1)", () => {
@@ -232,7 +308,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         candidateId: candidate.id, approval,
         policy: { ref: policyRef, body: policyBody, previous: null, sourceRefs: ["approval-a"] } as never,
         plan: { ref: { id: planRef.id, revision: planRef.revision + 1, digest: canonicalDigest(body) }, body, previous: planRef, sourceRefs: ["analysis-a"] },
-      })).rejects.toThrow(/verified V2 blocked disposition control is unavailable/);
+      })).rejects.toThrow(/verified Ask Me and Host.quiescence control/);
       const state = service.snapshotSync();
       expect(state.events).toEqual(before);
       expect(state.tasks.get(d.id)?.status).toBe("blocked");
@@ -256,6 +332,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     );
     try {
       const { chain, d, artifacts, policyRef, planRef, planBody, policyBody } = await v2Chain(service, dir);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-approved", "run-approved", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "narrower method" });
       const candidate: RevisionCandidateRecord = {
         id: "rev-approved",
@@ -264,7 +341,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         requestingTaskId: d.id,
         policyRef,
         planRef,
-        codeDigest: "a".repeat(64),
+        codeDigest: codeState.inputDigest,
       };
       await service.requestRevision({
         taskId: d.id, candidate, reason: "method-failure",
@@ -297,6 +374,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         source: "userQuestions" as const,
         answeredAt: 10,
       };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
 
       await service.approveRevision({
         candidateId: candidate.id,
@@ -304,6 +382,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         // §4.10: an unchanged strategy reuses the original policy ref.
         policy: { ref: policyRef, body: policyBody, previous: null, sourceRefs: ["approval-a"] } as never,
         plan: newPlan,
+        runtimeDispositionControl,
       });
 
       const state = service.snapshotSync();
@@ -336,6 +415,13 @@ describe("v2 D method revision request (T08 D-1)", () => {
       const rebound = state.events.find(e =>
         e.kind === "task/unblocked" && e.taskId === d.id);
       expect(rebound).toBeDefined();
+      expect(rebound?.author).toBe("system");
+      expect(rebound?.payload["runtimeDisposition"]).toMatchObject({
+        requestId: `revision:${candidate.id}`,
+        disposition: "continue",
+        revisionApproval: { candidateId: candidate.id, approvalId: approval.id },
+        quiescence: { kind: "never-launched" },
+      });
       expect(state.tasks.get(d.id)?.status).toBe("ready");
       // The earlier P delivery is what produced the first proposal/adoption:
       // the revision batch is the only one that carries the approval.
@@ -483,8 +569,10 @@ describe("v2 D method revision request (T08 D-1)", () => {
         },
         decision: "approved" as const, source: "userQuestions" as const, answeredAt: 12,
       };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
       const approvalPorts = createContractRecoveryPorts({
         kanban: service, chainId: chain.id, taskId: d.id, role: "d",
+        runtimeDispositionControl,
         activate: async request => {
           // Stand in for the dispatcher's persisted claim event; the callback
           // reports success only after KanbanService confirms the running task.
@@ -512,7 +600,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     }
   });
 
-  it("asks the top-level user about the exact persisted candidate and reuses its receipt after service restart", async () => {
+  it("refuses a runner-only amendment before asking Ask Me on an anchored V2 D task", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-revision-main-approval-"));
     const artifactDir = join(dir, "contract-artifacts");
     mkdirSync(artifactDir);
@@ -527,7 +615,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
       const ctx = {
         get(key: string) {
           if (key === "tools") return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registry.push(def); return () => {}; } };
-          if (key === "kanban") return { service };
+          if (key === "kanban") return { service, contractExecutionForTool: async () => ({ verifyRevisionSnapshot: async () => true, dispose: async () => {} }) };
           if (key === "userQuestions") return questions;
           if (key === "wiki") return { search: async () => [], write: async (path: string) => ({ path }) };
           return undefined;
@@ -592,97 +680,284 @@ describe("v2 D method revision request (T08 D-1)", () => {
       };
       await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
 
-      let approve = false;
-      const ask = vi.fn(async (request: { questions: Array<{ id: string; detail?: string }> }) => ({
-        answers: [{ id: request.questions[0]!.id, selected: [approve ? "批准该方法修订" : "拒绝并保持阻塞"] }],
-      }));
+      const ask = vi.fn(async () => { throw new Error("anchored amendment must not ask the user"); });
       const tool = buildTool({ ask })!;
-      const exec = { agent: { session: { header: { id: "main-session", agentPreset: "swarm", cwd: dir } } } };
-      const dExec = { agent: { session: { header: { id: d.sessionId, agentPreset: "kanban-d", cwd: dir } } } };
-      await expect(tool.execute({ candidateId })).rejects.toThrow(/resolved top-level session/);
-      await expect(tool.execute({ candidateId }, dExec)).rejects.toThrow(/main-session only/);
+      const exec = { agent: { session: { header: { id: "owner", agentPreset: "swarm", cwd: dir } } } };
+      const result = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
+      expect(result).toMatchObject({ ok: false, code: "runner-only-amendment-not-required" });
+      expect(result["guidance"]).toMatch(/runner or command.*project method/i);
       expect(ask).not.toHaveBeenCalled();
-      const declined = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
-      expect(declined).toMatchObject({ ok: false, code: "declined" });
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
       expect([...service.snapshotSync().contracts!.approvals.values()]
         .filter(value => value.candidateDigest === candidate.ref.digest)).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
-      approve = true;
-      const approved = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
-
-      expect(ask).toHaveBeenCalledTimes(2);
-      const detail = ask.mock.calls[0]![0].questions[0]!.detail!;
-      expect(detail).toContain(candidate.ref.digest);
-      expect(detail).toContain("--narrow");
-      expect(detail).toContain("the persisted run failed with exit code 1");
-      expect(approved).toMatchObject({ ok: true, candidateId, taskId: d.id, approvalPersisted: true, activation: "pending" });
-      const firstState = service.snapshotSync();
-      const storedReceipt = [...firstState.contracts!.approvals.values()].find(value => value.candidateDigest === candidate.ref.digest)!;
-      expect(firstState.contracts!.consumedApprovals.get(storedReceipt.id)).toBe(canonicalDigest(storedReceipt));
-      expect(firstState.contracts!.recoveries.get(`revision:${candidateId}`)?.step).toBe("ready");
-      expect(firstState.tasks.get(d.id)?.status).toBe("ready");
-
-      // Reopen the same persisted event and artifact stores to model service restart.
-      service = new KanbanService(
-        new FileEventStore(dir), undefined,
-        new FileEventStore<never>(join(dir, "planning")),
-        undefined, () => "acceptance",
-      );
-      service.setContractArtifactStore(artifacts);
-      const forbiddenAsk = vi.fn(async () => { throw new Error("a persisted approval must not ask again"); });
-      const restartedTool = buildTool({ ask: forbiddenAsk })!;
-      const resumed = await restartedTool.execute({ candidateId }, exec) as Record<string, unknown>;
-      expect(resumed).toMatchObject({ ok: true, approvalPersisted: true, activation: "pending" });
-      expect(forbiddenAsk).not.toHaveBeenCalled();
-      const restartedState = service.snapshotSync();
-      expect(restartedState.events.filter(event => event.kind === "contract/revision-approved")).toHaveLength(1);
-      expect(restartedState.contracts!.recoveries.get(`revision:${candidateId}`)?.step).toBe("ready");
-      expect(restartedState.tasks.get(d.id)?.status).toBe("ready");
-
-      const idle: { release?: () => void } = {};
-      const agent = {
-        id: `kbn-${d.id}`,
-        session: {
-          header: { id: `kbn-${d.id}` },
-          get seq() { return 0; },
-          snapshotEvents() { return []; },
+  it.each([false, true])("asks the user through Ask Me and resumes the same anchored D task for a real scope change (earlier code=%s)", async hasEarlierCode => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-main-ask-me-"));
+    const artifactDir = join(dir, "contract-artifacts");
+    mkdirSync(artifactDir);
+    const artifacts = new FileContractArtifactStore(artifactDir);
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")),
+      undefined, () => "acceptance",
+    );
+    let runtimeHost: {
+      agents: { get(id: string): unknown; list(): unknown[]; isOwnedBy(id: string, owner: unknown): boolean };
+      terminals: { list(owner: unknown): Array<{ sessionId: string }>; kill(owner: unknown, id: string, reason: string): Promise<boolean>; hasOwnerActivity(owner: unknown): boolean };
+      subagents: { listDescendants(id: string): Promise<unknown[]> };
+    } | undefined;
+    const buildTool = (questions: { ask: (request: { questions: Array<{ id: string; header: string; question: string; detail?: string }> }) => Promise<unknown> }) => {
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = {
+        get(key: string) {
+          if (key === "tools") return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registry.push(def); return () => {}; } };
+          if (key === "kanban") return { service, contractExecutionForTool: async () => ({ verifyRevisionSnapshot: async () => true, dispose: async () => {} }) };
+          if (key === "userQuestions") return questions;
+          if (key === "agents") return runtimeHost?.agents;
+          if (key === "terminals") return runtimeHost?.terminals;
+          if (key === "subagents") return runtimeHost?.subagents;
+          if (key === "wiki") return { search: async () => [], write: async (path: string) => ({ path }) };
+          return undefined;
         },
-        followup: vi.fn(),
-        whenIdle: vi.fn(() => new Promise<void>(resolve => { idle.release = resolve; })),
       };
-      const agents = {
-        create: vi.fn(async () => ({ agent })),
-        resume: vi.fn(async () => ({ agent })),
+      registerMainSessionTools(ctx as never, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never, { contractArtifactStore: artifacts });
+      return registry.find(tool => tool.name === "kanban_approve_tdd_revision")!;
+    };
+    try {
+      const acceptanceArtifacts = new MemoryExecutionArtifacts();
+      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(service, dir, acceptanceArtifacts, true, false);
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.claimTask(d.id, "system");
+      let agentStatus = "running";
+      const hostAgent = {
+        id: identity.sessionId,
+        get status() { return agentStatus; },
+        cancel: vi.fn(() => { agentStatus = "idle"; }),
+        whenIdle: vi.fn(async () => {}),
       };
-      const runner = new AgentRunner(
-        { get(key: string) { return key === "agents" ? agents : undefined; } } as never,
-        service,
-        { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never,
-        {} as never,
-      );
-      const run = runner.runTask(d.id);
-      for (let turn = 0; turn < 100
-        && service.snapshotSync().contracts!.recoveries.get(`revision:${candidateId}`)?.step !== "activated"; turn += 1) {
-        await new Promise(resolve => setTimeout(resolve, 0));
+      bindRuntimeIdentity(hostAgent, identity);
+      runtimeHost = {
+        agents: {
+          get: (id: string) => id === hostAgent.id ? hostAgent : undefined,
+          list: () => [hostAgent],
+          isOwnedBy: () => false,
+        },
+        terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+        subagents: { listDescendants: async () => [] },
+      };
+      service.setContractArtifactStore(artifacts);
+      const stdoutRef = { path: "runs/ask-me/stdout.log", sha256: "d".repeat(64), mediaType: "text/plain", complete: true };
+      const codeState = {
+        repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: "feature/contracts" },
+        worktreeDir: dir, branch: "feature/contracts", headSha: "a".repeat(40),
+        inputs: [stdoutRef], inputCoverage: "complete" as const, inputDigest: "e".repeat(64),
+      };
+      const active = service.snapshotSync().contracts!.active.get(chain.id)!;
+      await service.appendContractEvent({
+        type: "contract/run-requested", chainId: chain.id,
+        request: { request: {
+          requestId: "request-ask-me", chainId: chain.id, taskId: d.id,
+          itemId: planBody.items[0]!.id, origin: "d-gate",
+          expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!,
+          selectedFiles: planBody.items[0]!.selection.values,
+        }, argv: planBody.items[0]!.argv, cwd: dir, command: "npm test", sourceArtifacts: [],
+        selectedFiles: planBody.items[0]!.selection.values, environmentRef: stdoutRef },
+        before: codeState, requestedAt: 1, effectiveTimeoutMs: 1000,
+      }, d.id);
+      const pending = service.snapshotSync().contracts!.pendingRuns.get("request-ask-me")!;
+      await service.appendContractEvent({ type: "contract/run-checkpoint", chainId: chain.id, pending: { ...pending, state: "running" } }, d.id);
+      await service.appendContractEvent({
+        type: "contract/run-recorded", chainId: chain.id,
+        run: {
+          id: "run-ask-me", requestId: "request-ask-me", chainId: chain.id, taskId: d.id,
+          sessionId: d.sessionId, policyRef: active.policyRef, planRef: active.planRef!,
+          itemId: planBody.items[0]!.id, obligationIds: planBody.items[0]!.obligationIds,
+          origin: "d-gate", argv: planBody.items[0]!.argv, cwd: dir,
+          before: codeState, after: codeState, startedAt: 1, endedAt: 2,
+          process: { exitCode: 1, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+          stdout: stdoutRef, stderr: stdoutRef,
+        },
+      }, d.id);
+      if (hasEarlierCode) {
+        await persistDRun(service, dir, d.id, planBody, "request-ask-me-earlier", "run-ask-me-earlier", "d".repeat(64));
+        await persistDRun(service, dir, d.id, planBody, "request-ask-me-current", "run-ask-me-current", codeState.inputDigest);
       }
-      expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidateId}`)?.step).toBe("activated");
-      const activationEvents = service.snapshotSync().events;
-      const readySeq = activationEvents.findLast(event => event.taskId === d.id
-        && event.kind === "contract/recovery-checkpoint"
-        && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "ready")!.seq;
-      const activatedEvents = activationEvents.filter(event => event.taskId === d.id && event.seq > readySeq
-        && (event.kind === "task/claimed" || (event.kind === "contract/recovery-checkpoint"
-          && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "activated")));
-      expect(activatedEvents.map(event => event.kind === "task/claimed" ? "task/claimed" : "activated"))
-        .toEqual(["task/claimed", "activated"]);
-      idle.release?.();
-      await run;
+
+      const changedPolicyBody: PolicyBody = {
+        ...policyBody,
+        targets: [{ ...policyBody.targets[0]!, text: "Preserve behavior for the newly confirmed requirement" }],
+      };
+      const changedPolicyRef = {
+        ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(changedPolicyBody),
+      };
+      const changedPlanBody: PlanBody = { ...planBody, policyRef: changedPolicyRef };
+      const proposal = { version: 1 as const, policyBody: changedPolicyBody, planBody: changedPlanBody };
+      const candidateId = "rev-main-ask-me";
+      const artifact = await artifacts.putJson({
+        failureEvidence: "The current delivery review found a newly confirmed target requirement.",
+        candidate: proposal,
+        impact: "The same D task must preserve the new target requirement and its acceptance evidence.",
+        reason: "The approved target text no longer describes the confirmed requirement.",
+      });
+      const candidate: RevisionCandidateRecord = {
+        id: candidateId,
+        ref: { id: candidateId, revision: 1, digest: canonicalDigest(proposal) },
+        artifact, requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "confirmed target drift" }, "d");
+
+      const ask = vi.fn(async (_request: { questions: Array<{ id: string; header: string; question: string; detail?: string }> }) => ({
+        answers: [{ id: "tdd-revision-approval", selected: ["批准变更并继续原 D 卡"] }],
+      }));
+      const tool = buildTool({ ask })!;
+      const exec = { agent: { session: { header: { id: "owner", agentPreset: "swarm", cwd: dir } } } };
+      const result = await tool.execute({ candidateId }, exec) as Record<string, unknown>;
+
+      expect(ask).toHaveBeenCalledTimes(1);
+      const askRequest = ask.mock.calls[0]![0] as { questions: Array<{ id: string; header: string; question: string; detail?: string }> };
+      expect(askRequest.questions).toHaveLength(1);
+      expect(askRequest.questions[0]).toMatchObject({
+        id: "tdd-revision-approval",
+        header: "D 目标/权限变更确认",
+      });
+      expect(askRequest.questions[0]!.question).toContain("原 D 卡");
+      const presented = JSON.parse(askRequest.questions[0]!.detail!);
+      expect(presented).toMatchObject({
+        chainId: chain.id,
+        task: { id: d.id, status: "blocked" },
+        candidateDigest: candidate.ref.digest,
+        previous: { policy: { body: { targets: [{ text: policyBody.targets[0]!.text }] } } },
+        proposed: { policy: { body: { targets: [{ text: changedPolicyBody.targets[0]!.text }] } } },
+      });
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true, candidateId, taskId: d.id, approvalPersisted: true });
+      expect(hostAgent.cancel).toHaveBeenCalledTimes(1);
+      expect(agentStatus).toBe("idle");
+
+      const after = service.snapshotSync();
+      expect(after.chains.has(chain.id)).toBe(true);
+      expect([...after.tasks.values()].filter(task => task.chainId === chain.id && task.assignee === "d")).toHaveLength(1);
+      expect(after.tasks.get(d.id)?.status).toBe("ready");
+      expect(after.contracts!.active.get(chain.id)?.policyRef).toEqual(changedPolicyRef);
+      const approval = [...after.contracts!.approvals.values()].find(value => value.candidateDigest === candidate.ref.digest);
+      expect(approval).toMatchObject({ source: "userQuestions", decision: "approved", context: { taskId: d.id, chainId: chain.id, codeDigest: codeState.inputDigest } });
+      if (!approval) throw new Error("persisted Ask Me approval is missing");
+      const resumedView = resolveRoleContractView(after, after.tasks.get(d.id)!);
+      expect(resumedView.ok).toBe(true);
+      if (resumedView.ok) {
+        const amendmentEvidence = resumedView.view.revisions.active.find(entry => entry.id === `approved-plan-revision:${candidate.id}`);
+        expect(amendmentEvidence?.text).toContain("Ask Me");
+        expect(amendmentEvidence?.text).toContain(`approval=${approval.id}`);
+        expect(amendmentEvidence?.sourceRefs).toContain(`approval:${approval.id}`);
+        expect(amendmentEvidence?.sourceRefs).toContain(`event:${after.events.find(event => event.kind === "task/unblocked" && event.taskId === d.id)!.seq}`);
+        const prompt = renderRoleContract(resumedView.view, { resume: true });
+        expect(prompt).toContain(changedPolicyBody.targets[0]!.text);
+        expect(prompt).toContain(`approval=${approval.id}`);
+      }
+      expect(after.contracts!.consumedApprovals.get(approval!.id)).toBe(canonicalDigest(approval));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not apply an Ask Me approval if live D worktree inputs no longer match the recorded run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-stale-worktree-"));
+    const artifactDir = join(dir, "contract-artifacts");
+    mkdirSync(artifactDir);
+    const artifacts = new FileContractArtifactStore(artifactDir);
+    const service = new KanbanService(new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance");
+    try {
+      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(service, dir, new MemoryExecutionArtifacts(), true);
+      service.setContractArtifactStore(artifacts);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-stale-worktree", "run-stale-worktree", "a".repeat(64));
+      const changedPolicyBody: PolicyBody = {
+        ...policyBody, targets: [{ ...policyBody.targets[0]!, text: "Changed target needs user confirmation" }],
+      };
+      const changedPolicyRef = { ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(changedPolicyBody) };
+      const proposal = { version: 1 as const, policyBody: changedPolicyBody, planBody: { ...planBody, policyRef: changedPolicyRef } };
+      const candidateId = "rev-stale-worktree";
+      const artifact = await artifacts.putJson({ failureEvidence: "target changed", candidate: proposal, impact: "target changed", reason: "target changed" });
+      const candidate: RevisionCandidateRecord = {
+        id: candidateId, ref: { id: candidateId, revision: 1, digest: canonicalDigest(proposal) },
+        artifact, requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "target change" }, "d");
+      const before = service.snapshotSync();
+      const ask = vi.fn(async () => ({ answers: [{ id: "tdd-revision-approval", selected: ["批准变更并继续原 D 卡"] }] }));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = { get(key: string) {
+        if (key === "tools") return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registry.push(def); return () => {}; } };
+        if (key === "kanban") return { service, contractExecutionForTool: async () => ({ verifyRevisionSnapshot: async () => false, dispose: async () => {} }) };
+        if (key === "userQuestions") return { ask };
+        if (key === "agents") return neverLaunchedHost().agents;
+        if (key === "terminals") return neverLaunchedHost().terminals;
+        if (key === "subagents") return neverLaunchedHost().subagents;
+        return undefined;
+      } };
+      registerMainSessionTools(ctx as never, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never, { contractArtifactStore: artifacts });
+      const tool = registry.find(value => value.name === "kanban_approve_tdd_revision")!;
+      const exec = { agent: { session: { header: { id: "owner", agentPreset: "swarm", cwd: dir } } } };
+      const result = await tool.execute({ candidateId }, exec);
+      expect(result).toMatchObject({ ok: false, code: "revision-code-stale", approvalPersisted: false });
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(service.snapshotSync().events).toEqual(before.events);
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
-      const execAfterRun = { agent: { session: { header: { id: "main-session-after-run", agentPreset: "swarm", cwd: dir } } } };
-      const confirmedAfterTaskEnd = await restartedTool.execute({ candidateId }, execAfterRun) as Record<string, unknown>;
-      expect(confirmedAfterTaskEnd).toMatchObject({ ok: true, approvalPersisted: true, activation: "activated" });
-      expect(forbiddenAsk).not.toHaveBeenCalled();
+      expect(service.snapshotSync().contracts!.active.get(chain.id)).toEqual(before.contracts!.active.get(chain.id));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects approval from a different top-level session before invoking Ask Me", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-wrong-owner-"));
+    const artifactDir = join(dir, "contract-artifacts");
+    mkdirSync(artifactDir);
+    const artifacts = new FileContractArtifactStore(artifactDir);
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const acceptanceArtifacts = new MemoryExecutionArtifacts();
+      const { chain, d, planBody, planRef, policyRef, policyBody } = await v2Chain(service, dir, acceptanceArtifacts, true);
+      service.setContractArtifactStore(artifacts);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-wrong-owner", "run-wrong-owner", "a".repeat(64));
+      const changedPolicyBody: PolicyBody = {
+        ...policyBody,
+        targets: [{ ...policyBody.targets[0]!, text: "Changed target requires the real chain owner" }],
+      };
+      const changedPolicyRef = { ...policyRef, revision: policyRef.revision + 1, digest: canonicalDigest(changedPolicyBody) };
+      const proposal = { version: 1 as const, policyBody: changedPolicyBody, planBody: { ...planBody, policyRef: changedPolicyRef } };
+      const candidateId = "rev-wrong-owner";
+      const artifact = await artifacts.putJson({ failureEvidence: "requirement changed", candidate: proposal, impact: "target changed", reason: "user decision needed" });
+      const candidate: RevisionCandidateRecord = {
+        id: candidateId, ref: { id: candidateId, revision: 1, digest: canonicalDigest(proposal) },
+        artifact, requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "target change" }, "d");
+      const before = service.snapshotSync();
+      const ask = vi.fn(async () => ({ answers: [{ id: "tdd-revision-approval", selected: ["批准变更并继续原 D 卡"] }] }));
+      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
+      const ctx = { get(key: string) {
+        if (key === "tools") return { register(def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registry.push(def); return () => {}; } };
+        if (key === "kanban") return { service };
+        if (key === "userQuestions") return { ask };
+        return undefined;
+      } };
+      registerMainSessionTools(ctx as never, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never, { contractArtifactStore: artifacts });
+      const tool = registry.find(value => value.name === "kanban_approve_tdd_revision")!;
+      const exec = { agent: { session: { header: { id: "other-top-level-session", agentPreset: "swarm", cwd: dir } } } };
+      const result = await tool.execute({ candidateId }, exec);
+      expect(result).toMatchObject({ ok: false, code: "permission-denied" });
+      expect(ask).not.toHaveBeenCalled();
+      expect(service.snapshotSync().events).toEqual(before.events);
+      expect(service.snapshotSync().chains.get(chain.id)?.ownerSessionId).toBe("owner");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -697,6 +972,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     );
     try {
       const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const requestCode = await persistDRun(service, dir, d.id, planBody, "request-rebind", "run-rebind-old-code", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "rebind" });
       const candidate: RevisionCandidateRecord = {
         id: "rev-rebind",
@@ -705,7 +981,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         requestingTaskId: d.id,
         policyRef,
         planRef,
-        codeDigest: "a".repeat(64),
+        codeDigest: requestCode.inputDigest,
       };
       await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
@@ -733,10 +1009,12 @@ describe("v2 D method revision request (T08 D-1)", () => {
         source: "userQuestions" as const,
         answeredAt: 10,
       };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
       await service.approveRevision({
         candidateId: candidate.id, approval,
         policy: { ref: policyRef, body: JSON.parse(JSON.stringify(planBody)) as never, previous: null, sourceRefs: ["approval-rebind"] } as never,
         plan: newPlan,
+        runtimeDispositionControl,
       });
       // §4.10: the rebind is part of the approval batch, so the task is
       // claimable again right after the approval.
@@ -750,11 +1028,47 @@ describe("v2 D method revision request (T08 D-1)", () => {
       }, "human")).rejects.toThrow(/really running/);
 
       await service.claimTask(d.id, "system");
+      await persistDRun(service, dir, d.id, newBody, "request-rebind-new-code", "run-rebind-new-code", "b".repeat(64));
       await expect(service.recordRevisionActivation({
         candidateId: candidate.id, outcome: "activated",
       }, "human")).rejects.toThrow(/request-bound current code digest/);
       // A claim without one matching persisted D run cannot certify this request's code.
       expect(service.snapshotSync().contracts!.recoveries.get("revision:rev-rebind")?.step).toBe("rebound");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an Ask Me approval when the latest recorded code changed after the request", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-stale-current-run-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const { d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-stale-before", "run-stale-before", "a".repeat(64));
+      const candidate: RevisionCandidateRecord = {
+        id: "rev-stale-current-run",
+        ref: { id: "rev-stale-current-run", revision: 1, digest: canonicalDigest("candidate") },
+        artifact: await artifacts.putJson({ candidate: "candidate" }),
+        requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "target change" }, "d");
+      const before = service.snapshotSync();
+      const approval = {
+        id: "approval-stale-current-run", requestId: "revision:rev-stale-current-run",
+        candidateDigest: candidate.ref.digest,
+        context: { kind: "amendment" as const, chainId: d.chainId, taskId: d.id, policyRef, planRef, codeDigest: candidate.codeDigest },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      await persistDRun(service, dir, d.id, planBody, "request-stale-after", "run-stale-after", "b".repeat(64));
+      const prepared = await runtimeControlFor(service).prepareRevisionApproval(candidate.id, approval, neverLaunchedHost());
+      expect(prepared).toMatchObject({ ok: false, code: "stale-block" });
+      const after = service.snapshotSync();
+      expect(after.tasks.get(d.id)?.status).toBe("blocked");
+      expect(after.contracts!.active.get(d.chainId)).toEqual(before.contracts!.active.get(d.chainId));
+      expect(after.contracts!.consumedApprovals.has(approval.id)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -769,6 +1083,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     );
     try {
       const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-perm", "run-perm", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "perm" });
       const candidate: RevisionCandidateRecord = {
         id: "rev-perm",
@@ -777,7 +1092,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         requestingTaskId: d.id,
         policyRef,
         planRef,
-        codeDigest: "a".repeat(64),
+        codeDigest: codeState.inputDigest,
       };
       await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
       const newBody: PlanBody = {
@@ -790,29 +1105,36 @@ describe("v2 D method revision request (T08 D-1)", () => {
         previous: planRef,
         sourceRefs: ["analysis-a"],
       };
+      const approval = {
+        id: "approval-perm", requestId: "approval-request-perm",
+        candidateDigest: candidate.ref.digest,
+        context: {
+          kind: "amendment" as const, chainId: chain.id, taskId: d.id,
+          policyRef, planRef, codeDigest: candidate.codeDigest,
+        },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
       await service.approveRevision({
         candidateId: candidate.id,
-        approval: {
-          id: "approval-perm", requestId: "approval-request-perm",
-          candidateDigest: candidate.ref.digest,
-          context: {
-            kind: "amendment" as const, chainId: chain.id, taskId: d.id,
-            policyRef, planRef, codeDigest: candidate.codeDigest,
-          },
-          decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
-        },
+        approval,
         policy: { ref: policyRef, body: JSON.parse(JSON.stringify(planBody)) as never, previous: null, sourceRefs: ["approval-perm"] } as never,
         plan: newPlan,
+        runtimeDispositionControl,
       });
 
       // F1 (fixed): the rebind now happens inside the approval batch, which
       // only the human approval path reaches. A role cannot lift its own
       // block: the only way out is an approved amendment.
       expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready");
-      // The unblock is attributed to the human approval, not to the D role.
+      // The system applies only the exact Ask Me approval and stopped-host proof.
       const unblock = service.snapshotSync().events.find(e =>
         e.kind === "task/unblocked" && e.taskId === d.id);
-      expect(unblock?.author).toBe("human");
+      expect(unblock?.author).toBe("system");
+      expect(unblock?.payload["runtimeDisposition"]).toMatchObject({
+        revisionApproval: { candidateId: candidate.id, approvalId: approval.id },
+        quiescence: { kind: "never-launched" },
+      });
 
       // F2: the activation record is a host-side fact, not a role decision.
       await expect(service.recordRevisionActivation({
@@ -832,6 +1154,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     );
     try {
       const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-activation-failure", "run-activation-failure", "a".repeat(64));
       const artifact = await artifacts.putJson({ candidate: "failed" });
       const candidate: RevisionCandidateRecord = {
         id: "rev-failed",
@@ -840,7 +1163,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
         requestingTaskId: d.id,
         policyRef,
         planRef,
-        codeDigest: "a".repeat(64),
+        codeDigest: codeState.inputDigest,
       };
       await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
       const newBody: PlanBody = {
@@ -853,19 +1176,22 @@ describe("v2 D method revision request (T08 D-1)", () => {
         previous: planRef,
         sourceRefs: ["analysis-a"],
       };
+      const approval = {
+        id: "approval-failed", requestId: "approval-request-failed",
+        candidateDigest: candidate.ref.digest,
+        context: {
+          kind: "amendment" as const, chainId: chain.id, taskId: d.id,
+          policyRef, planRef, codeDigest: candidate.codeDigest,
+        },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
       await service.approveRevision({
         candidateId: candidate.id,
-        approval: {
-          id: "approval-failed", requestId: "approval-request-failed",
-          candidateDigest: candidate.ref.digest,
-          context: {
-            kind: "amendment" as const, chainId: chain.id, taskId: d.id,
-            policyRef, planRef, codeDigest: candidate.codeDigest,
-          },
-          decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
-        },
+        approval,
         policy: { ref: policyRef, body: JSON.parse(JSON.stringify(planBody)) as never, previous: null, sourceRefs: ["approval-failed"] } as never,
         plan: newPlan,
+        runtimeDispositionControl,
       });
       await service.recordRevisionActivation({
         candidateId: candidate.id, outcome: "activation-failed", errorRef: "host-refused-1",

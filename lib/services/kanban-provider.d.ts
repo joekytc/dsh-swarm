@@ -34,6 +34,12 @@ export declare class KanbanProvider extends Service {
     constructor(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider, contractArtifacts?: ContractArtifactStore);
     /** Build one production v2 execution adapter from the authenticated tool surface. */
     contractExecutionForTool(input: ContractProductionInput): Promise<import("./contract-production.js").ContractProductionExecution>;
+    /** Wake the chain owner only after the exact D request and block are durable. */
+    notifyRevisionApprovalOwner(input: {
+        chainId: string;
+        taskId: string;
+        candidateId: string;
+    }): boolean;
     private verifyCurrentContractInputs;
     private verifyCompletionContractInputs;
     /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */

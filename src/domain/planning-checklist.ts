@@ -19,6 +19,14 @@ export interface PrdCollectionEntry {
   blockedReason?: string; // status=blocked 必填：登录态 | 缺技能 | 404 | 其他
   degraded?: boolean; // 截图 >5MB 或写入失败 → 降级留痕
 }
+
+/** Final admission rejects explicit unresolved PRD entries without changing historical parsing. */
+export function unresolvedPrdErrors(checklist: unknown): string[] {
+  if (!checklist || typeof checklist !== 'object' || !Array.isArray((checklist as { prdCollection?: unknown }).prdCollection)) return [];
+  return (checklist as { prdCollection: unknown[] }).prdCollection.flatMap((entry, index) =>
+    entry && typeof entry === 'object' && (entry as { status?: unknown }).status === 'blocked'
+      ? [`checklist.prdCollection[${index}] blocked: PRD 相关内容未解决；补齐后再保存最终清单或建链`] : []);
+}
 export interface PlaceholderEntry { target: string; value: string; replace: string }
 /** 决策的源码锚：path 必须已被 prefetch 核验过（manifest.files 或 findings.evidence）。 */
 export interface DecisionEvidence { path: string; lines?: string }
@@ -41,6 +49,12 @@ export interface PlanningClarification {
 }
 
 export interface PlanningChecklist {
+  /** Unapproved persisted planning data; never executable without explicit confirmation. */
+  status?: 'draft';
+  /** Unapproved proposal retained with a draft, never an authorization receipt. */
+  policyCandidate?: PolicyBody;
+  /** Immutable combined checklist/start decision, verified at the route boundary. */
+  startApprovalRef?: ArtifactRef;
   requirementName?: string | null; // 可选：机读恢复使用 null；/plan: rest 首句与任务卡 title 同源
   spec: SpecCardSections;
   manifest: PrefetchManifest; // 复用 PrefetchManifest schema（repo.files 为预取基线，findings 为源码证据）
@@ -158,6 +172,10 @@ export function checklistMatchesRequest(checklist: PlanningChecklist, requestTex
   const confirmed = decisions.filter(item => item.decision === 'confirmed');
   const rejected = decisions.filter(item => item.decision === 'rejected');
   if (confirmed.length > 0 && rejected.length > 0) return { kind: 'conflict' };
+  // New records are selected by exact name; the start artifact/UI is checked at the
+  // execution boundary. Selecting a draft is never an authorization to execute it.
+  if (name !== null && (checklist.status === 'draft' || checklist.startApprovalRef)
+    && rejected.length === 0) return { kind: 'match' };
   if (name === null) return confirmed.length === 1 && rejected.length === 0 ? { kind: 'match' } : { kind: 'no-match' };
   return confirmed.length > 0 ? { kind: 'match' } : { kind: 'no-match' };
 }
@@ -167,6 +185,9 @@ export function canonicalChecklistSnapshot(checklist: PlanningChecklist): Planni
   const targetBranch = checklist.targetBranch?.trim() || null;
   return {
     requirementName: checklist.requirementName?.trim() || null,
+    ...(checklist.status === 'draft' ? { status: 'draft' as const } : {}),
+    ...(checklist.policyCandidate ? { policyCandidate: checklist.policyCandidate } : {}),
+    ...(checklist.startApprovalRef ? { startApprovalRef: checklist.startApprovalRef } : {}),
     spec: checklist.spec,
     manifest: checklist.manifest,
     clarifications: checklist.clarifications,
@@ -324,6 +345,18 @@ export function validatePolicyCandidateForChecklist(
     const marker = runner ? `runner=${runner.runner}; source=${runner.source}; command=${JSON.stringify(runner.command)}` : null;
     if (!marker || !policy.runnerConstraints.includes(marker)) errors.push('policyCandidate.runnerConstraints must include the exact TDD runner, source and argv binding');
   }
+  if (policy.runnerConstraintKinds) {
+    // Only a runner found in the existing project can be labeled a recommendation.
+    // A bootstrap runner/command was part of the user-approved setup plan.
+    const runner = checklist.tddPlan?.mode === 'tdd' && checklist.tddPlan.existingRunner
+      ? activeTddCommand(checklist.tddPlan) : null;
+    const marker = runner ? `runner=${runner.runner}; source=${runner.source}; command=${JSON.stringify(runner.command)}` : null;
+    policy.runnerConstraintKinds.forEach((kind, index) => {
+      if (kind === 'project-recommendation' && (!marker || policy.runnerConstraints[index] !== marker)) {
+        errors.push(`policyCandidate.runnerConstraintKinds[${index}] project recommendation must match the source-backed TDD plan`);
+      }
+    });
+  }
   const expectedGrants = checklist.tddPlan?.plan
     ? Object.entries(checklist.tddPlan.plan.devDependencies).map(([name, requestedRange]) => ({ name, requestedRange, scope: 'project-dev' as const, installDir: '.' }))
     : [];
@@ -384,6 +417,7 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
   const errors: string[] = [];
   if (typeof raw !== 'object' || raw === null) return ['checklist must be an object'];
   const c = raw as Record<string, unknown>;
+  if (c.status !== undefined && c.status !== 'draft') errors.push('checklist.status must be draft when present');
   // requirementName（可选）：存在则须为非空 string
   if ('requirementName' in c && c['requirementName'] !== null
     && (typeof c['requirementName'] !== 'string' || !(c['requirementName'] as string).trim())) {
@@ -694,7 +728,9 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   const canonical = canonicalChecklistSnapshot(c);
   const { spec, manifest, clarifications, doubts } = canonical;
   const risks = c.risks ?? [];
-  const lines: string[] = [`# ${buildChecklistTitle(c)}`, '## Spec', ''];
+  const lines: string[] = [`# ${buildChecklistTitle(c)}`,
+    ...(canonical.status === 'draft' ? ['', '状态：未确认草稿。仅保存需求资料，尚未批准执行或创建任务。', ''] : []),
+    '## Spec', ''];
   lines.push('### 问题描述 (problem)', spec.problem, '');
   lines.push('### 解决方案 (solution)', spec.solution, '');
   lines.push('### 用户故事 (user_stories)', ...spec.user_stories.map((u) => `- ${u}`), '');

@@ -38,7 +38,7 @@ describe('KANBAN_HANDOFF_RULE swarm 分叉', () => {
     const s = KANBAN_HANDOFF_RULE(routes, { swarm: true });
     expect(s).toContain('确认闸');
     expect(s).toContain("intent:'openspec'");
-    expect(s).toContain('确认/开干/开跑/开始/go');
+    expect(s).toContain('确认清单并开工');
     expect(s).not.toContain('提醒用户 ' + routes.openspec);
     expect(s).toContain('逐字复制'); // 叙述铁律两形态共有
     expect(s).toContain('greenfield:true');
@@ -64,10 +64,10 @@ describe('buildPlanningGuidance swarm 分叉', () => {
     expect(s).not.toContain('提醒用户');
     expect(s).not.toContain(routes.openspec); // 不教旧命令，确认闸走 intent
     expect(s).toContain('确认闸');
-    expect(s).toContain('清单落库后向用户征求确认');
+    expect(s).toContain('草稿落库后展示清单摘要与 ref');
     expect(s).toContain("kanban_route{intent:'openspec'}");
-    expect(s).toContain('确认/开干/开跑/开始/go');
-    expect(s).toContain('模糊回复视为未确认');
+    expect(s).toContain('确认清单并开工');
+    expect(s).toContain('不先索要聊天确认再重复弹卡');
     // 其余条目不动
     expect(s).toContain('grill-me');
     expect(s).toContain('planning_checklist_save');

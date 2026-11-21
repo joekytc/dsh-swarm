@@ -19,12 +19,15 @@ import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { resolveContract, validatePlan } from '../../src/domain/contract-policy.js';
 import { countTrueGreenFailures } from '../../src/domain/contract-budget.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
-import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision, quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
 import { createContractProductionExecution } from '../../src/services/contract-production.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
+import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from '../../src/services/worktree-binding.js';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 
 /** Bind a genuinely clean, baseline-linked worktree before a fixture's D can run. */
@@ -55,7 +58,7 @@ async function bindFixtureWorktree(service: KanbanProvider['service'], identity:
 
 async function captureRed(
   service: KanbanProvider['service'], artifacts: MemoryExecutionArtifacts,
-  taskId: string, worktree: string, itemId: string, selectedFiles: string[],
+  taskId: string, worktree: string, itemId: string, selectedFiles: string[], methodSourceRef?: string,
 ): Promise<string> {
   const task = service.snapshotSync().tasks.get(taskId);
   if (!task) throw new Error(`runtime test fixture cannot find task ${taskId}`);
@@ -93,9 +96,30 @@ async function captureRed(
   markRoleComposition(agent, { role: 'd', taskId });
   const result = await (tool as { execute(args: unknown, exec: unknown): Promise<unknown> }).execute({
     itemId, selectedFiles, failureExplanation: 'The test assertion failed before implementation.',
+    ...(methodSourceRef ? { methodSourceRef } : {}),
   }, { agent, signal: new AbortController().signal }) as { ok: boolean; value?: { id: string } };
   if (!result.ok || !result.value) throw new Error('RED capture failed: ' + JSON.stringify(result));
   return result.value.id;
+}
+
+async function continueGateTask(service: KanbanProvider['service'], taskId: string, requestSuffix: string): Promise<void> {
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId);
+  if (!task) throw new Error(`runtime test fixture cannot find task ${taskId}`);
+  const target = { kind: 'task' as const, chainId: task.chainId, taskId };
+  const current = state.runtime.currentByTarget.get(JSON.stringify(['task', task.chainId, taskId]));
+  const expectedInterruptionId = current?.interruptionId;
+  if (!expectedInterruptionId) throw new Error(`runtime test fixture cannot find the current interruption for ${taskId}`);
+  const continuation = await runtimeControlFor(service).continueFromBoard({
+    requestId: `continue-${taskId}-${requestSuffix}`,
+    target,
+    expectedInterruptionId,
+  }, quiescenceHostStub());
+  if (!continuation.ok) throw new Error(`runtime test continuation failed: ${continuation.code}: ${continuation.detail}`);
+  const identity = await service.reserveRuntimeAttempt(target, continuation.roundId);
+  await service.activateRuntimeAttempt(identity, 2, 1, 0, new AbortController().signal, {
+    roleContextDigest: 'c'.repeat(64), taskFactsDigest: 'd'.repeat(64), contractRefs: [],
+  });
 }
 
 const isolatedHome = mkdtempSync(join(tmpdir(), 'kbp-home-'));
@@ -245,7 +269,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('expands an adopted pattern selection inside the verified worktree before the system GREEN', { timeout: 60_000 }, async () => {
+  it('runs the source-bound project test script for RED and GREEN within the adopted pattern selection', { timeout: 60_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-pattern-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -259,7 +283,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     writeFileSync(join(repo, 'tests', 'a.test.ts'), 'assert(true);\n');
     writeFileSync(join(repo, 'tests', 'b.test.ts'), 'assert(true);\n');
     writeFileSync(join(repo, 'analysis', 'source.md'), 'Approved behavior source\n');
-    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }));
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'vitest run' } }));
     git(repo, 'add', '.');
     git(repo, 'commit', '-m', 'baseline');
     git(repo, 'worktree', 'add', '-b', 'feature/contract', wt);
@@ -294,7 +318,8 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         repo: { ...f.policy.body.repo, repoDir: realpathSync(repo), commonGitDir: null, baselineSha: git(repo, 'rev-parse', 'HEAD').trim(), targetBranch },
         exactFiles: [],
         verificationRequirements: [f.policy.body.verificationRequirements[0]!],
-        runnerConstraints: [],
+        runnerConstraints: ['runner=Vitest; source=package.json#scripts.test; command=["npm","test"]'],
+        runnerConstraintKinds: ['project-recommendation' as const],
       };
       const policyRef = { ...f.policy.ref, digest: canonicalDigest(policyBody) };
       const policy = { ...f.policy, ref: policyRef, body: policyBody };
@@ -303,7 +328,8 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         candidateDigest: policyRef.digest,
         context: { kind: 'planning' as const, sessionId: 'owner', repoDir: realpathSync(repo) },
       };
-      const approvedPolicy = { ...policy, sourceRefs: [approval.id] };
+      const methodSourceRef = 'package.json#scripts.test';
+      const approvedPolicy = { ...policy, sourceRefs: [approval.id, 'package.json', methodSourceRef] };
       const admission = approvedPolicyAdmission(approvedPolicy, approval);
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
@@ -326,7 +352,10 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         selection: { kind: 'patterns' as const, values: ['tests/*.test.ts'] },
       };
       const planBody = {
-        ...f.plan.body, policyRef, items: [item], constraintEvidence: [],
+        ...f.plan.body, policyRef, items: [item], constraintEvidence: [{
+          constraintIndex: 0, sourceRefs: [methodSourceRef],
+          explanation: 'The existing project test script is the classified runner recommendation.',
+        }],
         artifactRefs: [], bootstrap: [], dependencies: [],
       };
       const planRef = { ...f.plan.ref, digest: canonicalDigest(planBody) };
@@ -361,7 +390,17 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       writeFileSync(join(wt, 'analysis', 'source.md'), 'Approved source generation 1\n');
       git(wt, 'add', 'analysis/source.md');
       git(wt, 'commit', '-m', 'commit behavior source');
-      const redRunRef = await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id, ['tests/a.test.ts', 'tests/b.test.ts']);
+      const redRunRef = await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id,
+        ['tests/a.test.ts', 'tests/b.test.ts'], methodSourceRef);
+      const redRecord = svc.snapshotSync().contracts!.runs.get(redRunRef)!;
+      const revisionExecution = await createContractProductionExecution({
+        service: svc, ctx, artifacts: acceptanceArtifacts, timeoutMs: () => 60_000,
+      }, { taskId: d.id, sessionId: d.sessionId, agentCwd: realpathSync(wt), action: 'red-capture' });
+      expect(await revisionExecution.verifyRevisionSnapshot(redRecord)).toBe(true);
+      writeFileSync(join(wt, 'tests', 'a.test.ts'), 'assert(false);\n');
+      expect(await revisionExecution.verifyRevisionSnapshot(redRecord)).toBe(false);
+      writeFileSync(join(wt, 'tests', 'a.test.ts'), 'assert(true);\n');
+      await revisionExecution.dispose();
       const handoff: Handoff = {
         summary: 'pattern implementation complete',
         metadata: {
@@ -370,7 +409,8 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
           branch: 'feature/contract', worktree_dir: realpathSync(wt),
           tdd: {
             items: [{ itemId: item.id, selectedFiles: ['tests/a.test.ts', 'tests/b.test.ts'],
-              analysisEvidenceRefs: ['tests/a.test.ts# assertion inspected before implementation'], redRunRef }],
+              analysisEvidenceRefs: ['tests/a.test.ts# assertion inspected before implementation'], redRunRef,
+              methodSourceRef }],
           },
         },
         completedAt: Date.now(),
@@ -380,13 +420,42 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
 
       expect(done.status).toBe('done');
       expect(commands).toHaveLength(1);
-      expect(commands[0]).toBe("'npm' 'test' '--' 'tests/a.test.ts' 'tests/b.test.ts'");
+      expect(commands[0]).toBe("'npm' 'run' 'test' '--' 'tests/a.test.ts' 'tests/b.test.ts'");
       const state = svc.snapshotSync();
       const requested = state.events.find(event => event.kind === 'contract/run-requested'
         && (event.payload.request as { request?: { origin?: string } })?.request?.origin === 'd-gate');
       expect(requested?.payload.request).toMatchObject({
-        selectedFiles: ['tests/a.test.ts', 'tests/b.test.ts'],
+        request: { selectedFiles: ['tests/a.test.ts', 'tests/b.test.ts'], methodSourceRef },
       });
+      const redRun = [...state.contracts!.runs.values()].find(run => run.taskId === d.id && run.origin === 'red-capture')!;
+      expect(state.contracts!.pendingRuns.get(redRun.requestId)?.request.request.methodSourceRef).toBe(methodSourceRef);
+      const inspectTool = buildContractTools({
+        kanban: svc, getCaller: () => ({ actor: 'd', boundTaskId: d.id }),
+      }).find(tool => (tool as { name?: string }).name === 'kanban_get_execution_contract')!;
+      const inspected = await (inspectTool as { execute(args: unknown, exec: unknown): Promise<unknown> }).execute({}, {
+        agent: { session: { header: { id: d.sessionId } } }, signal: new AbortController().signal,
+      }) as { runs: Array<Record<string, unknown>> };
+      expect(inspected.runs.filter(run => run['origin'] === 'd-gate')).toContainEqual(expect.objectContaining({
+        methodSourceRef, actualRunner: 'vitest', argv: ['npm', 'run', 'test', '--', 'tests/a.test.ts', 'tests/b.test.ts'],
+      }));
+      const greenRun = [...state.contracts!.runs.values()].find(run => run.taskId === d.id && run.origin === 'd-gate')!;
+      for (const codeState of [greenRun.before, greenRun.after]) {
+        const inputs = await Promise.all(codeState.inputs.map(input => acceptanceArtifacts.readJson(input)));
+        expect(inputs).toContainEqual(expect.objectContaining({ sourceRef: 'package.json', base64: expect.any(String) }));
+      }
+
+      const dt = await seedV2TaskFact(svc, {
+        chainId: chain.id, id: 'dt-project-method-review', title: 'DT', assignee: 'dt', mode: 'review-impl',
+        parents: [d.id],
+      });
+      await svc.claimTask(dt.id, 'system');
+      const dtView = resolveRoleContractView(svc.snapshotSync(), dt);
+      expect(dtView.ok).toBe(true);
+      if (!dtView.ok) throw new Error(`DT contract view unavailable: ${dtView.code}`);
+      const dtPrompt = renderRoleContract(dtView.view);
+      expect(dtPrompt).toContain(`methodSourceRef=${methodSourceRef}`);
+      expect(dtPrompt).toContain('actualRunner=vitest');
+      expect(dtPrompt).toContain('argv=["npm","run","test","--","tests/a.test.ts","tests/b.test.ts"]');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1954,7 +2023,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('blocks completion when the system GREEN observes an input changed during execution', async () => {
+  it('interrupts completion when the system GREEN observes an input changed during execution', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-stale-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -2074,8 +2143,14 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         .rejects.toThrow(/green-stale/);
       expect(shellCalls).toBe(1);
       const state = svc.snapshotSync();
-      expect(state.tasks.get(d.id)?.status).toBe('blocked');
+      expect(state.tasks.get(d.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect([...state.runtime.interruptions.values()]).toContainEqual(expect.objectContaining({
+        target: { kind: 'task', chainId: d.chainId, taskId: d.id },
+        code: 'runtime-unavailable', category: 'runtime-assembly', source: 'gate',
+        detail: expect.stringContaining('green-stale'),
+      }));
       const run = [...(state.contracts?.runs.values() ?? [])].find(value => value.taskId === d.id && value.origin === 'd-gate')!;
       const assessment = [...(state.contracts?.assessments.values() ?? [])].find(value => value.runId === run.id)!;
       expect(assessment.category).toBe('stale');
@@ -2084,7 +2159,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('blocks final completion when selected input changes after GREEN at the same HEAD', async () => {
+  it('continues the same D task after a selected input changes at final GREEN', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-final-input-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -2219,13 +2294,14 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await expect(first).rejects.toThrow(/current input binding changed before completed/);
       expect(shellCalls).toBe(1);
       let state = svc.snapshotSync();
-      expect(state.tasks.get(d.id)?.status).toBe('blocked');
+      expect(state.tasks.get(d.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completion-rejected').at(-1)?.payload)
+        .toMatchObject({ code: 'contract-v2-input-binding-changed', fields: ['run', 'inputs'] });
       expect(state.contracts?.failureLedger.size).toBe(0);
 
-      await svc.unblockTask(d.id, 'input corrected; obtain a new GREEN generation', 'human');
       writeFileSync(join(wt, 'tests', 'a.test.ts'), 'assert(true);\n');
-      await svc.claimTask(d.id, 'system');
       const correctedHandoff = {
         ...handoff,
         summary: 'implementation corrected after final input check',
@@ -2247,7 +2323,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('blocks an independent policy exact file absent from the declared commit and recovers after a lawful commit', async () => {
+  it('continues the same D task after committing a required policy input', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-exact-file-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -2375,8 +2451,11 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
         .rejects.toThrow(/current input binding changed before completed/);
       expect(shellCalls).toBe(1);
       let state = svc.snapshotSync();
-      expect(state.tasks.get(d.id)?.status).toBe('blocked');
+      expect(state.tasks.get(d.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completion-rejected').at(-1)?.payload)
+        .toMatchObject({ code: 'contract-v2-input-binding-changed', fields: ['run', 'inputs'] });
       expect(state.contracts?.failureLedger.size).toBe(0);
       const staleRun = [...(state.contracts?.runs.values() ?? [])].find(run => run.taskId === d.id && run.origin === 'd-gate')!;
       expect([...(state.contracts?.assessments.values() ?? [])]
@@ -2386,8 +2465,6 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       git(wt, 'add', 'analysis/policy.txt');
       git(wt, 'commit', '-m', 'commit exact policy input');
       const corrected = git(wt, 'rev-parse', 'HEAD').trim();
-      await svc.unblockTask(d.id, 'inputs committed; obtain a new GREEN generation', 'human');
-      await svc.claimTask(d.id, 'system');
       await svc.completeTask(d.id, handoff(corrected, redRunRef), 'd', { boundTaskId: d.id });
       expect(shellCalls).toBe(2);
       state = svc.snapshotSync();
@@ -2522,10 +2599,11 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id }))
         .rejects.toThrow(/green-stale/);
       expect(shellCalls).toBe(1);
+      expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('interrupted');
+      expect(svc.snapshotSync().events.filter(event => event.taskId === d.id && event.kind === 'task/blocked')).toHaveLength(0);
       const staleRun = [...svc.snapshotSync().contracts!.runs.values()].find(run => run.origin === 'd-gate')!;
       writeFileSync(join(wt, 'tests', 'a.test.ts'), 'assert(true);\n');
-      await svc.unblockTask(d.id, 'restore the input and retry the same delivery request', 'human');
-      await svc.claimTask(d.id, 'system');
+      await continueGateTask(svc, d.id, 'restore-input');
       const done = await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id });
       expect(done.status).toBe('done');
       expect(shellCalls).toBe(2);
@@ -2541,7 +2619,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('recovers a completed infrastructure GREEN under a fresh generation after the fault clears', { timeout: 60_000 }, async () => {
+  it('continues after an infrastructure GREEN interruption under a fresh generation', { timeout: 60_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-infra-recovery-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -2669,10 +2747,16 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       const firstAssessment = [...firstState.contracts!.assessments.values()]
         .find(assessment => assessment.runId === firstRun.id)!;
       expect(firstAssessment.category).toBe('infrastructure');
+      expect(firstState.tasks.get(d.id)?.status).toBe('interrupted');
+      expect(firstState.events.filter(event => event.taskId === d.id && event.kind === 'task/blocked')).toHaveLength(0);
+      expect([...firstState.runtime.interruptions.values()]).toContainEqual(expect.objectContaining({
+        target: { kind: 'task', chainId: d.chainId, taskId: d.id },
+        code: 'runtime-unavailable', category: 'environment-unavailable', source: 'gate',
+        detail: expect.stringContaining('green-infrastructure'),
+      }));
       expect(firstState.contracts!.failureLedger.size).toBe(0);
 
-      await svc.unblockTask(d.id, 'host shell recovered', 'human');
-      await svc.claimTask(d.id, 'system');
+      await continueGateTask(svc, d.id, 'host-shell-recovered');
       const done = await svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id });
       expect(done.status).toBe('done');
       expect(shellCalls).toBe(2);

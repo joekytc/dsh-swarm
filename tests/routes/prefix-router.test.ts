@@ -47,7 +47,40 @@ const planChecklist = (): PlanningChecklist => ({
 
 
 describe('prefix router', () => {
+  it.each(['closed', 'acceptance', 'open'] as const)('never creates a chain from an unapproved draft in %s mode', async mode => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'draft-route-'))));
+    const checklist: PlanningChecklist = { ...planChecklist(), status: 'draft' };
+    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg,
+      { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/repo/checklists/draft.md' }, 'session_main',
+      { v2Admission: { mode } });
+    expect(result).toMatchObject({ approved: false, reason: 'checklist-awaiting-confirmation' });
+    const state = await svc.snapshot();
+    expect(state.chains.size).toBe(0);
+    expect(state.specCards.size).toBe(0);
+    expect(state.tasks.size).toBe(0);
+  });
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, FIRST_CARD_DEFAULTS); });
+  it('refuses to start a chain from a historical checklist with a blocked PRD', async () => {
+    OPENSPEC_FIRST_CARD.timeoutMs = 20;
+    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'prd-blocked-route-'))));
+    const checklist = { ...planChecklist(), prdCollection: [{ url: 'https://example.invalid/prd', status: 'blocked' as const, summary: 'Section unavailable', blockedReason: 'login' }] };
+    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg,
+      { workspaceDir: '/ws', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+    expect(result.approved).toBe(false);
+    expect(result.guidance).toMatch(/prdCollection\[0\]/);
+    expect((await svc.snapshot()).chains.size).toBe(0);
+  });
+  it('allows a new chain after the recorded PRD gap is filled', async () => {
+    OPENSPEC_FIRST_CARD.timeoutMs = 20;
+    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'prd-complete-route-'))));
+    const checklist = { ...planChecklist(), prdCollection: [{ url: 'https://example.invalid/prd', status: 'collected' as const, summary: 'Relevant sections reread; gap filled.' }] };
+    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg,
+      { workspaceDir: '/ws', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+    expect(result.chainId).toBeDefined();
+    expect((await svc.snapshot()).chains.size).toBe(1);
+  });
   it('detects plan prefix and strips it', () => {
     const r = parsePrefix('/plan: 优化登录模块 / 项目A / auth API', cfg);
     expect(r.kind).toBe('plan');

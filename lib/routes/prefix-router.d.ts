@@ -4,6 +4,7 @@ import { type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { type ContractArtifactStore } from '../domain/execution-contract.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
 import { type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';
+import { type PlanningStartProof } from '../services/planning-start-confirmation.js';
 import type { PrefixRoutes } from '../config.js';
 import { type V2AdmissionMode, type V2ReadinessBinding, type V2ReadinessRequest } from '../domain/execution-contract-version.js';
 /** 防线D：/openspec: 建链后同步等待首张任务卡的最长时长与轮询间隔（fail-open：超时返回 pending，
@@ -45,6 +46,15 @@ export interface OpenspecPlanningInput {
 }
 /** 建链依赖（可注入，测试不真探测）。能力快照只从清单读取，/openspec 不探测。 */
 export interface OpenspecRouteDeps {
+    confirmDraft?: (planning: OpenspecPlanningInput, renew?: boolean) => Promise<{
+        ok: true;
+        checklist: PlanningChecklist;
+        proof: PlanningStartProof;
+    } | {
+        ok: false;
+        reason: string;
+    }>;
+    restoreStart?: (planning: OpenspecPlanningInput) => Promise<PlanningStartProof | null>;
     /** TDD 计划基线解析（只读 git）；缺省用 kanban-provider 的实现，测试可注入。 */
     resolveBaseline?: (repoDir: string, ref: string | null) => Promise<{
         ref: string;

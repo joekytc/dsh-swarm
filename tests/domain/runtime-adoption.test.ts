@@ -261,6 +261,14 @@ describe('new V2 runtime adoption', () => {
     }, {
       controlId: 'control-1', origin: 'board', action: 'continue-runtime', ownerSessionId: 'owner',
       messageId: 'continue-1', target: identity.target, expectedInterruptionId: 'interruption-1', qualityScope: [],
+      quiescence: {
+        kind: 'host-agent',
+        evidence: {
+          sessionId: identity.sessionId, agentId: identity.sessionId,
+          liveDescendantAgentIds: [], terminalSessionIds: [], inactiveOneShotDescendantIds: [],
+          drainedContinuableChildIds: [],
+        },
+      },
     });
     if (!continuation.ok) throw new Error(`${continuation.code}: ${continuation.detail}`);
     expect(continuation.ok).toBe(true);

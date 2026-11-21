@@ -29,6 +29,23 @@ const candidate: AcceptanceCandidate = {
   ],
 };
 
+it('does not open human acceptance for a delivery superseded by an active D rework', async () => {
+  const f = await humanContractChainFixture();
+  const original = f.service.snapshotSync().tasks.get(f.deliveryId)!;
+  const rework: Task = {
+    ...original, id: 'delivery-d-rework', title: 'delivery rework', status: 'todo',
+    sessionId: 'kbn-delivery-d-rework', reworkOfTaskId: original.id, parents: [original.id], children: [],
+  };
+  await f.store.append({ chainId: f.chainId, taskId: rework.id, kind: 'task/created',
+    author: 'system', at: Date.now(), payload: { ...rework } });
+  const service = new KanbanService(f.store);
+  const prior = service.snapshotSync().events.length;
+  await expect(service.requestHumanAcceptance({ chainId: f.chainId,
+    candidate: boundCandidate(service, f.chainId, f.deliveryId, f.dtReviewTaskId) }, 'system'))
+    .rejects.toThrow(/current final D/i);
+  expect(service.snapshotSync().events).toHaveLength(prior);
+});
+
 async function adoptedChainFixture(newV2 = false) {
   const f = contractFixture();
   const chainId = f.chainId;

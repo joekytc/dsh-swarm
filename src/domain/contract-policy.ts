@@ -63,9 +63,13 @@ const policyFields = {
 function policyShapeErrorPath(value: unknown): string | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return '$';
   const record = value as Record<string, unknown>;
-  const fields = Object.hasOwn(record, 'strictRedAudit')
-    ? { ...policyFields, strictRedAudit: bool }
-    : policyFields;
+  const fields = {
+    ...policyFields,
+    ...(Object.hasOwn(record, 'strictRedAudit') ? { strictRedAudit: bool } : {}),
+    ...(Object.hasOwn(record, 'runnerConstraintKinds') ? {
+      runnerConstraintKinds: list(value => value === 'project-recommendation' || value === 'user-requirement'),
+    } : {}),
+  };
   const check = shape(fields);
   if (check(value)) return null;
   return check.pathOf?.(value, '') ?? '$';
@@ -128,6 +132,9 @@ export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
   try { shapeErrorPath = policyShapeErrorPath(raw); } catch { return invalid('$', 'Policy fields could not be inspected safely at $.'); }
   if (shapeErrorPath !== null) return invalid(shapeErrorPath);
   const policy = raw as PolicyBody;
+  if (policy.runnerConstraintKinds && policy.runnerConstraintKinds.length !== policy.runnerConstraints.length) {
+    return invalid('runnerConstraintKinds', 'Classify every runner constraint exactly once.');
+  }
   const targets = new Set(policy.targets.map(target => target.id));
   if (!targets.size || targets.size !== policy.targets.length) return invalid('targets');
   if (!unique(policy.gaps.map(gap => gap.id))) return invalid('gaps');

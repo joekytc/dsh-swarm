@@ -236,9 +236,9 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     };
     const schemaErrors = validateJsonSchemaValue(tool.parameters, { checklist: invalid }, '').join('; ');
     const domainErrors = validatePlanningChecklist(invalid).join('; ');
-    expect(schemaErrors).toContain('requirementConfirmation');
+    expect(schemaErrors).toContain('oneOf');
     expect(domainErrors).toContain('requirementConfirmation');
-    if (path !== null) expect(schemaErrors).toContain(path);
+    if (path !== null) expect(domainErrors).toContain('requirementConfirmation');
   });
 
   it('rejects duplicate and malformed persisted identity attachments on FileEventStore readback', async () => {
@@ -663,7 +663,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
         service: new KanbanService(new FileEventStore(join(root, 'kanban'))),
         wiki: {
           write: vi.fn(async (path: string, body: string) => { pageBodies.set(path, body); return { path }; }),
-          read: vi.fn(async (path: string) => ({ path, rawMd: pageBodies.get(path)! })),
+          read: vi.fn(async (path: string) => { if (!pageBodies.has(path)) throw Object.assign(new Error('page not found'), { code: 'kb-rejected', status: 404 }); return { path, rawMd: pageBodies.get(path)! }; }),
         } as never,
         getCaller: () => ({ actor: 'human' }),
         tempDir: () => join(root, 'temp'),

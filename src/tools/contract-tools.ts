@@ -4,10 +4,12 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
-import { resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
+import { isRunnerOnlyAmendment, resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
+import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type {
   ContractExecution,
   OperationResult,
+  PlanBody,
   RunRequest,
 } from '../domain/execution-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
@@ -25,6 +27,7 @@ export interface ContractToolDeps {
   getCaller: GetToolCaller;
   executionFor?: (input: ContractExecutionFactoryInput) => ContractExecution | Promise<ContractExecution>;
   createRequestId?: () => string;
+  onRevisionRequested?: (notice: { chainId: string; taskId: string; candidateId: string }) => boolean | Promise<boolean>;
 }
 
 function typedFailure<T>(
@@ -81,20 +84,10 @@ function scopedTask(state: BoardState, caller: ToolCaller): Task {
  * A revision request must be judged against the code that is actually
  * persisted, not against a digest the caller claims.
  */
-function currentCodeDigestOf(state: BoardState, taskId: string): string {
-  const digests = new Set<string>();
-  for (const run of state.contracts?.runs.values() ?? []) {
-    if (run.taskId !== taskId) continue;
-    digests.add(run.after.inputDigest);
-  }
-  if (digests.size !== 1) {
-    throw new Error('contract-v2 method revision request requires exactly one current code digest');
-  }
-  return [...digests][0]!;
-}
-
 /**
- * D asks for a method revision when the approved method cannot run.
+ * D may request a formal plan amendment only for changed goals, verification
+ * scope, dependencies, permissions or environment effects. Runner selection
+ * is handled by the source-bound project method path or a runtime interruption.
  *
  * The tool binds the caller, chain and task from the authenticated host
  * session — the arguments may only describe the candidate content. The
@@ -104,7 +97,7 @@ function currentCodeDigestOf(state: BoardState, taskId: string): string {
 function requestRevisionTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_request_tdd_revision',
-    description: 'Request a TDD method revision when the approved method cannot run. candidate must be version 1 with a complete PlanBody and may include a complete replacement PolicyBody; omit policyBody to keep the current policy. The system validates the candidate against the active policy, binds the archived proposal to current refs and code, and blocks D. Only the main session can later show and approve this exact candidate; this tool never approves or resumes it.',
+    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission or environment effect has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Provide version 1 with a complete PlanBody and optional replacement PolicyBody. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. It notifies the owning top-level session to open Ask Me; this request never approves or resumes D.',
     parameters: {
       // §4.4 tool table: 失效证据、可行候选、影响及理由.
       failureEvidence: { type: 'string', required: true },
@@ -135,21 +128,24 @@ function requestRevisionTool(deps: ContractToolDeps) {
       }
       const caller = deps.getCaller(exec);
       if (caller.actor !== 'd' || !caller.boundTaskId) {
-        throw new Error('permission denied: a method revision request is reserved for the authenticated bound D task');
+        throw new Error('permission denied: a plan amendment request is reserved for the authenticated bound D task');
       }
       const state = deps.kanban.snapshotSync();
       const task = scopedTask(state, caller);
       sessionIdentity(exec, task.id);
       const active = state.contracts?.active.get(task.chainId);
       if (!active?.planRef) {
-        throw new Error('contract-v2 method revision request requires an adopted plan');
+        throw new Error('contract-v2 plan amendment request requires an adopted plan');
       }
       const contracts = state.contracts;
       const policy = contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
       const plan = contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
-      if (!policy || !plan) throw new Error('contract-v2 method revision request requires complete active policy and plan records');
+      if (!policy || !plan) throw new Error('contract-v2 plan amendment request requires complete active policy and plan records');
       const checkedCandidate = resolveRevisionCandidateProposal(content, policy, plan);
       if (!checkedCandidate.ok) throw new Error(`[revision-candidate-invalid] ${checkedCandidate.reason}; correct the complete candidate before blocking D`);
+      if (isRunnerOnlyAmendment(policy, plan.body, checkedCandidate.value.policy, checkedCandidate.value.plan.body)) {
+        throw new Error('[runner-only-revision-not-required] runner-only changes do not require a plan revision; select a source-backed project runner or hand off a runtime interruption');
+      }
       // The candidate is judged by the persisted contract and the current code
       // facts, so those are read here rather than taken from the arguments.
       // The failure evidence, the candidate, the impact and the reason are
@@ -161,6 +157,8 @@ function requestRevisionTool(deps: ContractToolDeps) {
         reason: exact['reason'],
       });
       const candidateDigest = checkedCandidate.value.candidateDigest;
+      const codeDigest = latestRecordedCodeDigest(state, task.id);
+      if (!codeDigest) throw new Error('contract-v2 plan amendment request requires a recorded D code snapshot');
       const candidate = {
         id: `rev-${task.id}-${candidateDigest.slice(0, 16)}`,
         ref: { id: `rev-${task.id}-${candidateDigest.slice(0, 16)}`, revision: 1, digest: candidateDigest },
@@ -168,8 +166,9 @@ function requestRevisionTool(deps: ContractToolDeps) {
         requestingTaskId: task.id,
         policyRef: active.policyRef,
         planRef: active.planRef,
-        codeDigest: currentCodeDigestOf(state, task.id),
+        codeDigest,
       };
+      const alreadyRequested = !!state.contracts?.revisionRequests.has(candidate.id);
       const stored = await deps.kanban.requestRevision({
         taskId: task.id,
         candidate,
@@ -177,10 +176,24 @@ function requestRevisionTool(deps: ContractToolDeps) {
           exact['failureEvidence'], exact['impact'], exact['reason'],
         ].join('\n'),
       }, caller.actor);
+      let ownerNoticeQueued = false;
+      if (!alreadyRequested && deps.onRevisionRequested) {
+        try {
+          ownerNoticeQueued = await deps.onRevisionRequested({
+            chainId: task.chainId, taskId: task.id, candidateId: stored.id,
+          });
+        } catch {
+          ownerNoticeQueued = false;
+        }
+      }
       return {
         candidateId: stored.id,
         artifact: stored.artifact,
         status: 'blocked-awaiting-approval',
+        ownerNoticeQueued,
+        guidance: ownerNoticeQueued
+          ? 'The owning top-level session received a system notice. It must open Ask Me for this exact candidate; this request itself is not approval.'
+          : 'The D card is blocked and the candidate is persisted, but the owning session could not be reached. Do not unblock D; the main session must open kanban_approve_tdd_revision for this exact candidate.',
       } as unknown as JsonValue;
     },
   });
@@ -211,7 +224,14 @@ function inspectContract(
     );
   }
   const runs = [...index.runs.values()].filter(run =>
-    run.chainId === task.chainId && run.taskId === task.id);
+    run.chainId === task.chainId && run.taskId === task.id).map(run => {
+      const pending = index.pendingRuns.get(run.requestId)?.request;
+      return {
+        ...run,
+        ...(pending?.request.methodSourceRef ? { methodSourceRef: pending.request.methodSourceRef } : {}),
+        ...(pending?.runner ? { actualRunner: pending.runner } : {}),
+      };
+    });
   const assessments = [...index.assessments.values()].filter(assessment =>
     runs.some(run => run.id === assessment.runId));
   return {
@@ -255,20 +275,23 @@ function inspectOnlyReadTool(deps: ContractToolDeps) {
 function captureRedTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_capture_tdd_red',
-    description: 'Run one already-approved automated verification item through the host ShellExecutor and record an immutable red-capture RunRecord. Provide only the plan item, exact concrete files and a failure explanation. The system fixes the caller, session, task, origin, argv, worktree and source evidence from persisted state; arbitrary commands are rejected.',
+    description: 'Run one automated verification item through the host ShellExecutor and record an immutable red-capture RunRecord. Provide the plan item, exact concrete files and a failure explanation. Optional methodSourceRef may select an existing package.json test script only when its source was approved as a project recommendation; the system reads and validates that script, derives argv, and rejects arbitrary shell commands.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },
       failureExplanation: { type: 'string', required: true },
+      methodSourceRef: { type: 'string', description: 'Optional package.json#scripts.<test-script> source from the approved project RunnerScan. Use only for a project-recommendation; user-requirement methods stay fixed.' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args: {
       itemId?: unknown;
       selectedFiles?: unknown;
       failureExplanation?: unknown;
+      methodSourceRef?: unknown;
     }, exec?: ToolExecContext) {
       const json = (value: unknown): JsonValue => value as JsonValue;
-      const exact = exactArgs(args, ['itemId', 'selectedFiles', 'failureExplanation']);
+      const baseKeys = ['itemId', 'selectedFiles', 'failureExplanation'];
+      const exact = exactArgs(args, Object.hasOwn(args, 'methodSourceRef') ? [...baseKeys, 'methodSourceRef'] : baseKeys);
       if (typeof exact['itemId'] !== 'string' || !exact['itemId'].trim()) {
         throw new Error('itemId must be a non-empty string');
       }
@@ -278,6 +301,10 @@ function captureRedTool(deps: ContractToolDeps) {
       }
       if (typeof exact['failureExplanation'] !== 'string' || !exact['failureExplanation'].trim()) {
         throw new Error('failureExplanation must be a non-empty string');
+      }
+      if (exact['methodSourceRef'] !== undefined
+        && (typeof exact['methodSourceRef'] !== 'string' || !exact['methodSourceRef'].trim())) {
+        throw new Error('methodSourceRef must be a non-empty project source reference');
       }
       const caller = deps.getCaller(exec);
       if (caller.actor !== 'd' || !caller.boundTaskId) {
@@ -321,6 +348,7 @@ function captureRedTool(deps: ContractToolDeps) {
         expectedPolicyRef: resolved.value.policy.ref,
         expectedPlanRef: resolved.value.plan.ref,
         selectedFiles: exact['selectedFiles'] as string[],
+        ...(typeof exact['methodSourceRef'] === 'string' ? { methodSourceRef: exact['methodSourceRef'] } : {}),
       };
       const execution = await deps.executionFor({
         taskId: task.id,
@@ -349,20 +377,23 @@ function captureRedTool(deps: ContractToolDeps) {
 function dtRecheckTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_dt_recheck',
-    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, the exact concrete files and the doubt you are checking. The system fixes the caller, session, task, origin, argv, worktree and source evidence from persisted state; arbitrary commands are rejected.',
+    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Optional methodSourceRef may select an existing package.json test script only when its source was approved as a project recommendation; the system validates the script and records actual argv. Arbitrary shell commands are rejected.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },
       doubt: { type: 'string', required: true },
+      methodSourceRef: { type: 'string', description: 'Optional package.json#scripts.<test-script> source from approved project evidence; user-requirement methods remain fixed.' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args: {
       itemId?: unknown;
       selectedFiles?: unknown;
       doubt?: unknown;
+      methodSourceRef?: unknown;
     }, exec?: ToolExecContext) {
       const json = (value: unknown): JsonValue => value as JsonValue;
-      const exact = exactArgs(args, ['itemId', 'selectedFiles', 'doubt']);
+      const baseKeys = ['itemId', 'selectedFiles', 'doubt'];
+      const exact = exactArgs(args, Object.hasOwn(args, 'methodSourceRef') ? [...baseKeys, 'methodSourceRef'] : baseKeys);
       if (typeof exact['itemId'] !== 'string' || !exact['itemId'].trim()) {
         throw new Error('itemId must be a non-empty string');
       }
@@ -372,6 +403,10 @@ function dtRecheckTool(deps: ContractToolDeps) {
       }
       if (typeof exact['doubt'] !== 'string' || !exact['doubt'].trim()) {
         throw new Error('doubt must be a non-empty string');
+      }
+      if (exact['methodSourceRef'] !== undefined
+        && (typeof exact['methodSourceRef'] !== 'string' || !exact['methodSourceRef'].trim())) {
+        throw new Error('methodSourceRef must be a non-empty project source reference');
       }
       const caller = deps.getCaller(exec);
       if (caller.actor !== 'dt' || !caller.boundTaskId) {
@@ -415,6 +450,7 @@ function dtRecheckTool(deps: ContractToolDeps) {
         expectedPolicyRef: resolved.value.policy.ref,
         expectedPlanRef: resolved.value.plan.ref,
         selectedFiles: exact['selectedFiles'] as string[],
+        ...(typeof exact['methodSourceRef'] === 'string' ? { methodSourceRef: exact['methodSourceRef'] } : {}),
       };
       const execution = await deps.executionFor({
         taskId: task.id,

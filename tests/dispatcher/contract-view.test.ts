@@ -20,26 +20,41 @@ import { validateReviewEvidence } from '../../src/domain/review-evidence.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
 
-function adoptedIndex(): { chainId: string; index: ContractIndex; pTaskId: string } {
+function adoptedIndex(policyOverrides?: Partial<PolicyBody>): { chainId: string; index: ContractIndex; pTaskId: string } {
   const fixture = contractFixture();
   const pTaskId = 't_contract_p';
+  const policyBody = policyOverrides ? { ...fixture.policy.body, ...policyOverrides } : fixture.policy.body;
+  const policyRef = policyOverrides
+    ? { ...fixture.policy.ref, digest: canonicalDigest(policyBody) }
+    : fixture.policy.ref;
+  const policy = policyOverrides ? { ...fixture.policy, ref: policyRef, body: policyBody } : fixture.policy;
+  const planBody = policyOverrides ? {
+    ...fixture.plan.body,
+    policyRef,
+    constraintEvidence: policyBody.runnerConstraints.map((_, constraintIndex) => ({
+      constraintIndex, sourceRefs: ['package.json'], explanation: 'Source-backed project test policy.',
+    })),
+  } : fixture.plan.body;
+  const planRef = policyOverrides ? { ...fixture.plan.ref, digest: canonicalDigest(planBody) } : fixture.plan.ref;
+  const plan = policyOverrides ? { ...fixture.plan, ref: planRef, body: planBody } : fixture.plan;
+  const approval = { ...fixture.index.approvals.get('approval-a')!, candidateDigest: policyRef.digest };
   let index = applyContractEvent(emptyContractIndex(), {
     type: 'contract/policy-approved',
     chainId: fixture.chainId,
-    policy: fixture.policy,
-    approval: fixture.index.approvals.get('approval-a')!,
+    policy,
+    approval,
   });
   index = applyContractEvent(index, {
     type: 'contract/plan-proposed',
     chainId: fixture.chainId,
-    plan: fixture.plan,
+    plan,
     producerTaskId: pTaskId,
   });
   index = applyContractEvent(index, {
     type: 'contract/plan-adopted',
     chainId: fixture.chainId,
-    planRef: fixture.plan.ref,
-    expectedPolicyRef: fixture.policy.ref,
+    planRef,
+    expectedPolicyRef: policyRef,
     expectedPlanRef: null,
     basisRefs: ['pt-pass'],
     budgetSnapshot: { 'obligation-a': 5 },
@@ -123,6 +138,30 @@ function appendSatisfiedAssessment(
 }
 
 describe('production role contract view resolver', () => {
+  it('shows D each runner constraint origin and treats unmarked historical constraints as user requirements', () => {
+    const runner = 'runner=vitest; source=package.json#scripts.test; command=["npm","test"]';
+    const { chainId, index, pTaskId } = adoptedIndex({
+      runnerConstraints: [runner, 'Do not use network'],
+      runnerConstraintKinds: ['project-recommendation', 'user-requirement'],
+    });
+    const d = task('t_method_origin_d', chainId, 'd', 'execute');
+    const resolved = resolveRoleContractView(stateWith(index, [d], pTaskId), d, false);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    const view = renderRoleContract(resolved.view, { task: { title: d.title, body: d.body, status: d.status } });
+    expect(view).toContain(`1. project-recommendation: ${runner}`);
+    expect(view).toContain('2. user-requirement: Do not use network');
+
+    const historical = adoptedIndex({ runnerConstraints: [runner] });
+    const historicalD = task('t_method_origin_legacy_d', historical.chainId, 'd', 'execute');
+    const historicalView = resolveRoleContractView(stateWith(historical.index, [historicalD], historical.pTaskId), historicalD, false);
+    expect(historicalView.ok).toBe(true);
+    if (!historicalView.ok) return;
+    expect(renderRoleContract(historicalView.view, {
+      task: { title: historicalD.title, body: historicalD.body, status: historicalD.status },
+    })).toContain(`1. user-requirement: ${runner}`);
+  });
+
   it('derives recovery status from the latest persisted recovery event', () => {
     const { chainId, index, pTaskId } = adoptedIndex();
     const cases = [

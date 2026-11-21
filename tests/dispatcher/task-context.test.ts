@@ -68,10 +68,12 @@ describe('tdd plan projection', () => {
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).toContain('## TddPlan (frozen test scope; gate runs canonical command)');
+      expect(context).toContain('## TddPlan (approved verification goals and scope)');
       expect(context).toContain('mode=tdd runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
-      expect(context).toContain('TDD gate 会按本卡冻结的 command/source 执行');
-      expect(context).toContain('kanban_block(reason=tdd-plan-review-required)');
+      expect(context).toContain('测试目标、验证层次与批准范围保持不变');
+      expect(context).toContain('project-recommendation');
+      expect(context).toContain('user-requirement');
+      expect(context).toContain('转运行时中断');
       expect(context).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
       expect(context).not.toContain('## TddPlan（人工批准，范围冻结）');
     } finally { rmSync(dir, { recursive: true, force: true }); }

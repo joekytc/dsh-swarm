@@ -85,6 +85,8 @@ export interface RuntimeControlReceipt {
   target: RuntimeTarget;
   expectedInterruptionId: string;
   qualityScope: string[];
+  /** Proof that the previous Host activity was stopped before this round opened. */
+  quiescence: RuntimeBlockedDispositionQuiescence;
 }
 
 export interface RuntimeActivationContext {
@@ -131,14 +133,21 @@ export interface RuntimeBlockEpoch {
 
 export type RuntimeBlockedDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
 
-export interface RuntimeHostQuiescenceEvidence {
+interface RuntimeHostQuiescenceEvidenceBase {
   sessionId: string;
   agentId: string;
-  joinedProgressingChildren: boolean;
+  /** Whether the previous Agent still existed when the Host inventory was checked. */
+  agentPresence?: 'present' | 'absent';
   liveDescendantAgentIds: string[];
+  stoppedJobIds?: string[];
   terminalSessionIds: string[];
   inactiveOneShotDescendantIds: string[];
 }
+
+export type RuntimeHostQuiescenceEvidence = RuntimeHostQuiescenceEvidenceBase & (
+  | { drainedContinuableChildIds: string[]; joinedProgressingChildren?: never }
+  | { drainedContinuableChildIds?: never; joinedProgressingChildren: boolean }
+);
 
 export type RuntimeBlockedDispositionQuiescence =
   | { kind: 'host-agent'; evidence: RuntimeHostQuiescenceEvidence }
@@ -167,9 +176,21 @@ export interface RuntimeOcrCondition {
   checkedAt: number;
 }
 
+export interface RuntimeRevisionApprovalProof {
+  candidateId: string;
+  candidateRef: { id: string; revision: number; digest: string };
+  approvalId: string;
+  approvalDigest: string;
+  sourcePolicyRef: { id: string; revision: number; digest: string };
+  sourcePlanRef: { id: string; revision: number; digest: string };
+  codeDigest: string;
+}
+
 export interface RuntimeBlockedDispositionControl extends RuntimeBlockedDispositionInput {
   /** Absent only in historical disposition receipts predating condition proof. */
   condition?: RuntimeOcrCondition;
+  /** Present only for a persisted, exact user-approved D plan amendment. */
+  revisionApproval?: RuntimeRevisionApprovalProof;
   target: RuntimeTargetTask;
   blockEpochId: string;
   previousIdentity: RuntimeIdentity | null;
@@ -189,7 +210,7 @@ export interface RuntimeBlockedDispositionReceipt extends RuntimeBlockedDisposit
 }
 
 export function runtimeBlockedDispositionActionDigest(input: Pick<RuntimeBlockedDispositionControl,
-  'requestId' | 'target' | 'blockEpochId' | 'disposition' | 'reason' | 'peerId'>): string {
+  'requestId' | 'target' | 'blockEpochId' | 'disposition' | 'reason' | 'peerId' | 'revisionApproval'>): string {
   return canonicalDigest({
     requestId: input.requestId,
     target: input.target,
@@ -197,6 +218,7 @@ export function runtimeBlockedDispositionActionDigest(input: Pick<RuntimeBlocked
     disposition: input.disposition,
     reason: input.reason,
     peerId: input.peerId,
+    ...(input.revisionApproval ? { revisionApproval: input.revisionApproval } : {}),
   });
 }
 
@@ -306,6 +328,8 @@ export interface RuntimeContinueReceipt {
   roundId: string | null;
   qualityScope: string[];
   continuationNote?: string;
+  /** Proof that the previous Host activity was stopped before this round opened. */
+  quiescence?: RuntimeBlockedDispositionQuiescence;
 }
 
 export interface BoundRuntimeToolUse {
@@ -520,7 +544,7 @@ const PAYLOAD_FIELDS: Record<RuntimeEventKind, { required: string[]; optional?: 
   'runtime/retry-scheduled': { required: ['target', 'roundId', 'previousAttemptId', 'nextOrdinal', 'notBefore', 'causeRefs'] },
   'runtime/retry-cancelled': { required: ['target', 'roundId', 'scheduledOrdinal'], optional: ['controlRef', 'hostCauseRef'] },
   'runtime/interrupted': { required: ['id', 'identity', 'target', 'code', 'category', 'source', 'confidence', 'detail', 'evidenceRefs'] },
-  'runtime/continue-requested': { required: ['requestId', 'target', 'expectedInterruptionId', 'controlRef', 'sourceKind'], optional: ['continuationNote', 'qualityScope'] },
+  'runtime/continue-requested': { required: ['requestId', 'target', 'expectedInterruptionId', 'controlRef', 'sourceKind'], optional: ['continuationNote', 'qualityScope', 'quiescence'] },
   'runtime/tool-used': { required: ['identity', 'callId', 'tool', 'signatureDigest', 'contextDigest', 'counterClass'] },
   'runtime/tool-result': { required: ['identity', 'callId', 'stage', 'outcome', 'stableCode', 'evidenceRefs'] },
   'runtime/tool-finalized': { required: ['identity', 'callId', 'finalResult', 'evidenceRefs'] },

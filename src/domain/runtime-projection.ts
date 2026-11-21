@@ -16,6 +16,7 @@ import {
   validateRuntimeTarget,
   type RuntimeAttempt,
   type RuntimeContinueReceipt,
+  type RuntimeBlockedDispositionQuiescence,
   type RuntimeCurrentTarget,
   type RuntimeDeliveryAnchor,
   type RuntimeFinalization,
@@ -32,6 +33,68 @@ import {
   type RuntimeToolResult,
   type RuntimeToolUse,
 } from './runtime-execution.js';
+
+/**
+ * A continuation may only open a new round when it carries proof that the
+ * previous Host activity was stopped. The proof is one of the two existing
+ * quiescence shapes: a stopped Agent with its evidence, or a task that never
+ * launched anything.
+ */
+function validateContinueQuiescence(value: unknown): RuntimeBlockedDispositionQuiescence {
+  if (!isPlainRecord(value)) throw new Error('runtime projection: continue request requires Host quiescence proof');
+  if (value['kind'] === 'never-launched') {
+    const sessionId = value['sessionId'];
+    if (typeof sessionId !== 'string' || !sessionId
+      || value['attemptCount'] !== 0 || value['launchCount'] !== 0) {
+      throw new Error('runtime projection: continue request never-launched proof is invalid');
+    }
+    return { kind: 'never-launched', sessionId, attemptCount: 0, launchCount: 0 };
+  }
+  if (value['kind'] !== 'host-agent') {
+    throw new Error('runtime projection: continue request quiescence kind is invalid');
+  }
+  const evidence = value['evidence'];
+  if (!isPlainRecord(evidence)) throw new Error('runtime projection: continue request quiescence evidence is invalid');
+  const sessionId = evidence['sessionId'];
+  const agentId = evidence['agentId'];
+  if (typeof sessionId !== 'string' || !sessionId || typeof agentId !== 'string' || agentId !== sessionId) {
+    throw new Error('runtime projection: continue request quiescence evidence is not bound to one Agent');
+  }
+  const lists = ['liveDescendantAgentIds', 'terminalSessionIds', 'inactiveOneShotDescendantIds'];
+  for (const key of lists) {
+    const list = evidence[key];
+    if (!Array.isArray(list) || list.some(item => typeof item !== 'string' || !item)) {
+      throw new Error('runtime projection: continue request quiescence evidence list is invalid');
+    }
+  }
+  if (evidence['stoppedJobIds'] !== undefined
+    && (!Array.isArray(evidence['stoppedJobIds'])
+      || (evidence['stoppedJobIds'] as unknown[]).some(item => typeof item !== 'string' || !item))) {
+    throw new Error('runtime projection: continue request stopped-job evidence is invalid');
+  }
+  if (evidence['agentPresence'] !== undefined
+    && evidence['agentPresence'] !== 'present' && evidence['agentPresence'] !== 'absent') {
+    throw new Error('runtime projection: continue request Agent presence evidence is invalid');
+  }
+  if ((evidence['liveDescendantAgentIds'] as string[]).length > 0) {
+    throw new Error('runtime projection: continue request still has live descendants');
+  }
+  return {
+    kind: 'host-agent',
+    evidence: {
+      sessionId,
+      agentId,
+      ...(evidence['agentPresence'] === undefined ? {} : { agentPresence: evidence['agentPresence'] as 'present' | 'absent' }),
+      liveDescendantAgentIds: [],
+      ...(evidence['stoppedJobIds'] === undefined ? {} : { stoppedJobIds: [...evidence['stoppedJobIds'] as string[]] }),
+      terminalSessionIds: [...evidence['terminalSessionIds'] as string[]],
+      inactiveOneShotDescendantIds: [...evidence['inactiveOneShotDescendantIds'] as string[]],
+      drainedContinuableChildIds: Array.isArray(evidence['drainedContinuableChildIds'])
+        ? [...evidence['drainedContinuableChildIds'] as string[]]
+        : [],
+    },
+  };
+}
 
 function sameTarget(a: RuntimeTarget, b: RuntimeTarget): boolean {
   return runtimeTargetKey(a) === runtimeTargetKey(b);
@@ -566,6 +629,7 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       roundId: null,
       qualityScope: [...(p['qualityScope'] as string[] | undefined ?? [])],
       ...(p['continuationNote'] === undefined ? {} : { continuationNote: p['continuationNote'] as string }),
+      ...(p['quiescence'] === undefined ? {} : { quiescence: validateContinueQuiescence(p['quiescence']) }),
     };
     const continueReceipts = new Map(runtime.continueReceipts).set(requestId, receipt);
     return projectionWith(state, { ...runtime, continueReceipts });

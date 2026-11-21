@@ -5,6 +5,18 @@ const CURRENT_EVIDENCE_CATEGORIES = new Set<RunAssessment['category']>([
   'satisfied',
 ]);
 
+/** The latest persisted run in event order is a recorded fact, not a live filesystem proof. */
+export function latestRecordedCodeDigest(state: BoardState, taskId: string): string | null {
+  const event = state.events.findLast(value => value.taskId === taskId
+    && (value.kind === 'contract/run-recorded' || value.kind === 'contract/run-reconciled'));
+  const run = event?.payload['run'];
+  if (!run || typeof run !== 'object' || Array.isArray(run)) return null;
+  const id = (run as { id?: unknown }).id;
+  if (typeof id !== 'string') return null;
+  const recorded = state.contracts?.runs.get(id);
+  return recorded?.taskId === taskId ? recorded.after.inputDigest : null;
+}
+
 function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id
     && left.revision === right.revision

@@ -471,7 +471,7 @@ describe('Fix3 W2/W3 authority and recovery', () => {
     await expect(service.publishForTask(fixture.w2.id, '# plan\n', writer))
       .rejects.toThrow(/receipt|path|uncertain/i);
     const result = await service.publishForTask(fixture.w2.id, '# plan\n', writer);
-    expect(result.publication.contentDigest).toBe(sha256Utf8('# plan\n'));
+    expect(result.publication.contentDigest).toBe(sha256Utf8(pages.get(result.pagePath)!));
     expect(writes).toBe(1);
   });
 
@@ -500,11 +500,13 @@ describe('Fix3 W2/W3 authority and recovery', () => {
     });
     await expect(service.publishForTask(fixture.w2.id, '# plan\n', sink.writer))
       .rejects.toThrow(/receipt|written|uncertain/i);
-    const requestId = `publication:${fixture.w2.id}:w2:${sha256Utf8('# plan\n')}`;
+    const written = [...sink.pages.values()][0]!;
+    expect(written).toContain('已采纳结构化计划');
+    const requestId = `publication:${fixture.w2.id}:w2:${sha256Utf8(written)}`;
     expect(fixture.service.snapshotSync().contracts!.pendingPublications.get(requestId)?.step)
       .toBe('uncertain');
     const result = await service.publishForTask(fixture.w2.id, '# plan\n', sink.writer);
-    expect(result.publication.contentDigest).toBe(sha256Utf8('# plan\n'));
+    expect(result.publication.contentDigest).toBe(sha256Utf8(written));
     expect(sink.calls.write).toBe(1);
   });
 });

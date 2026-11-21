@@ -148,10 +148,10 @@ describe('runtime pre-step activation', () => {
       arguments: {}, signal, agent: runtime.agent,
     }, async () => ({ isError: false, value: { ok: true }, content: [] }));
 
-    await runtime.service.blockRuntimeTask(runtime.identity, 'human requested a safe continuation', 'environment-unavailable');
-    const blockEvent = [...runtime.service.snapshotSync().events].reverse().find(event => event.taskId === runtime.task.id
-      && event.kind === 'task/blocked');
-    const blockEpochId = (blockEvent?.payload['blockEpoch'] as { id?: unknown } | undefined)?.id;
+    // An environment obstacle is an interruption: the same card continues on
+    // itself through the controlled continuation path, without a blocked
+    // disposition and without requiring the Host to be proven silent.
+    const target = { kind: 'task' as const, chainId: runtime.task.chainId, taskId: runtime.task.id };
     const host: RuntimeQuiescenceHost = {
       agents: {
         get: (id: string) => id === runtime.agent.id ? runtime.agent : undefined,
@@ -159,12 +159,18 @@ describe('runtime pre-step activation', () => {
         isOwnedBy: () => false,
       },
       terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
-      subagents: { waitForChildren: async () => true, listDescendants: async () => [] },
+      subagents: { listDescendants: async () => [] },
     };
-    const recovered = await runtimeControlFor(runtime.service).applyBlockedDispositionFromBoard({
-      requestId: 'runner-rebind-board-action', taskId: runtime.task.id,
-      expectedBlockEpochId: String(blockEpochId), disposition: 'continue', reason: 'Continue only after Host quiescence.',
-    }, 'owner', host);
+    const interruptionId = 'interruption-runner-rebind';
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: interruptionId, identity: runtime.identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'human requested a safe continuation', evidenceRefs: [],
+    });
+    const recovered = await runtimeControlFor(runtime.service).continueFromBoard({
+      requestId: 'runner-rebind-board-action', target, expectedInterruptionId: interruptionId,
+      continuationNote: 'Continue only after Host quiescence.',
+    }, host);
     expect(recovered).toMatchObject({ ok: true });
     if (!recovered.ok) throw new Error('blocked continuation failed: ' + recovered.code);
     const nextIdentity = await runtime.service.reserveRuntimeAttempt(

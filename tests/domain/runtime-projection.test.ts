@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { project } from '../../src/domain/projection.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import {
+  runtimeBlockedDispositionActionDigest, runtimeBlockedDispositionQuiescenceDigest,
+  type RuntimeHostQuiescenceEvidence,
+} from '../../src/domain/runtime-execution.js';
 import type { EventKind, KanbanEvent } from '../../src/domain/types.js';
 
 const policySnapshot = {
@@ -80,6 +84,45 @@ function activeTaskEvents(): KanbanEvent[] {
   ];
 }
 
+function blockedDispositionEvents(evidence: RuntimeHostQuiescenceEvidence): KanbanEvent[] {
+  const events = activeTaskEvents();
+  const policy = { ...policySnapshot, blockedDispositionVersion: 1 };
+  events[1] = event(1, 'ch_v2', 'runtime/adopted', { version: 1, policySnapshot: policy });
+  const blockReason = 'environment-unavailable: stop the previous attempt before resuming';
+  const blockEpochId = '11111111-1111-4111-8111-111111111111';
+  events.push(event(7, 'ch_v2', 'runtime/attempt-ended', {
+    identity: firstIdentity, outcome: 'cancelled',
+    failure: { code: 'blocked-disposition', category: 'environment-unavailable', detail: blockReason }, evidenceRefs: [],
+  }, 'task_v2'));
+  events.push(event(8, 'ch_v2', 'task/blocked', {
+    reason: blockReason,
+    blockEpoch: { id: blockEpochId, identity: firstIdentity, reasonDigest: canonicalDigest(blockReason) },
+  }, 'task_v2'));
+
+  const requestId = 'resume-after-human-check';
+  const reason = 'resume after stopping the prior D task and its children';
+  const controlRef = `blocked-disposition:${requestId}`;
+  const quiescence = { kind: 'host-agent' as const, evidence };
+  const receipt = {
+    requestId, taskId: 'task_v2', expectedBlockEpochId: blockEpochId, disposition: 'continue', reason,
+    target: taskTarget, blockEpochId, previousIdentity: firstIdentity, ownerSessionId: 'owner-session',
+    peerId: 'owner-session', controlRef,
+    actionDigest: runtimeBlockedDispositionActionDigest({
+      requestId, target: taskTarget, blockEpochId, disposition: 'continue', reason, peerId: 'owner-session',
+    }),
+    quiescence, blockedSeq: 8, previousRoundId: 'round-1', roundId: 'round-2',
+    reasonDigest: canonicalDigest(reason), quiescenceDigest: runtimeBlockedDispositionQuiescenceDigest(quiescence),
+  };
+  events.push(event(9, 'ch_v2', 'task/unblocked', {
+    reason, disposition: 'continue', blockedSeq: 8, blockEpochId, runtimeDisposition: receipt,
+  }, 'task_v2'));
+  events.push(event(10, 'ch_v2', 'runtime/round-opened', {
+    target: taskTarget, roundId: 'round-2', previousRoundId: 'round-1',
+    cause: 'blocked-disposition', controlRef, policySnapshot: policy,
+  }, 'task_v2'));
+  return events;
+}
+
 const phaseTarget = { kind: 'orchestration' as const, chainId: 'ch_v2', phase: 'd' as const };
 const phaseIdentity = {
   target: phaseTarget, roundId: 'd-round', attemptId: 'd-attempt', sessionId: 'kbn-v-ch_v2',
@@ -123,6 +166,21 @@ function phaseReceiptEvents(attempt: 'none' | 'reserved' | 'active' | 'settled',
 }
 
 describe('runtime projection', () => {
+  it.each([
+    ['current child-drain evidence', {
+      sessionId: firstIdentity.sessionId, agentId: firstIdentity.sessionId,
+      drainedContinuableChildIds: ['old-child'], liveDescendantAgentIds: [],
+      terminalSessionIds: [], inactiveOneShotDescendantIds: [],
+    }],
+    ['legacy child-wait evidence', {
+      sessionId: firstIdentity.sessionId, agentId: firstIdentity.sessionId,
+      joinedProgressingChildren: false, liveDescendantAgentIds: [],
+      terminalSessionIds: [], inactiveOneShotDescendantIds: [],
+    }],
+  ])('replays blocked disposition with %s', (_label, evidence) => {
+    expect(project(blockedDispositionEvents(evidence)).tasks.get('task_v2')?.status).toBe('ready');
+  });
+
   it.each(['none', 'reserved', 'settled'] as const)(
     'rejects a phase card when its orchestration attempt is %s',
     attempt => {
@@ -292,7 +350,7 @@ describe('runtime projection', () => {
     expect(() => project(events)).toThrow(/runtime|task\/failed/i);
   });
 
-  it('interrupts the current attempt and continues the same card in a fresh round', () => {
+  it('replays a historical continuation without quiescence evidence and continues the same card', () => {
     const interrupted = event(8, 'ch_v2', 'runtime/interrupted', {
       id: 'interrupt-1', identity: firstIdentity, target: taskTarget,
       code: 'host-interrupted', category: 'environment-unavailable', source: 'host',
@@ -323,6 +381,7 @@ describe('runtime projection', () => {
       roundId: 'round-2', attemptId: null, interruptionId: null,
     });
     expect(state.runtime.continueReceipts.get('continue-1')?.roundId).toBe('round-2');
+    expect(state.runtime.continueReceipts.get('continue-1')?.quiescence).toBeUndefined();
   });
 
   it('records a late interruption without reviving a completed task', () => {

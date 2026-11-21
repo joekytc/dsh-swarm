@@ -1,4 +1,5 @@
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import type {
   ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution,
   ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, ResolvedRunRequest, RunAssessment,
@@ -100,7 +101,9 @@ function exactObject(value: unknown, keys: readonly string[]): value is Record<s
 
 function validRequest(request: unknown): request is RunRequest {
   try {
-    if (!exactObject(request, ['requestId', 'chainId', 'taskId', 'itemId', 'origin', 'expectedPolicyRef', 'expectedPlanRef', 'selectedFiles'])) return false;
+    const keys = ['requestId', 'chainId', 'taskId', 'itemId', 'origin', 'expectedPolicyRef', 'expectedPlanRef', 'selectedFiles'];
+    if (request && typeof request === 'object' && Object.hasOwn(request, 'methodSourceRef')) keys.push('methodSourceRef');
+    if (!exactObject(request, keys)) return false;
     canonicalDigest(request);
     const value = request as unknown as RunRequest;
     const ref = (input: Ref) => exactObject(input, ['id', 'revision', 'digest'])
@@ -111,6 +114,7 @@ function validRequest(request: unknown): request is RunRequest {
       && ['d-gate', 'red-capture', 'dt-recheck'].includes(value.origin)
       && ref(value.expectedPolicyRef) && ref(value.expectedPlanRef)
       && Array.isArray(value.selectedFiles) && value.selectedFiles.every(validRelativePath)
+      && (value.methodSourceRef === undefined || validProjectMethodSourceRef(value.methodSourceRef))
       && new Set(value.selectedFiles).size === value.selectedFiles.length;
   } catch { return false; }
 }
@@ -134,6 +138,84 @@ function validRelativePath(path: unknown): path is string {
   if (/^[a-zA-Z]:/.test(path)) return false;
   const parts = path.split('/');
   return parts.every(part => part !== '' && part !== '.' && part !== '..');
+}
+
+function validProjectMethodSourceRef(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim() !== value) return false;
+  const match = /^(.+)#scripts\.([A-Za-z0-9:_-]+)$/.exec(value);
+  return !!match && match[1] === 'package.json'
+    && /(^|:)test($|:)/i.test(match[2]!);
+}
+
+function safeInside(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+async function resolveProjectScriptMethod(
+  worktreeDir: string,
+  sourceRef: string,
+  selectedFiles: readonly string[],
+  approvedCwd: string,
+): Promise<{ ok: true; argv: string[]; runner: string; sourcePath: string; sourcePaths: string[]; cwd: string }
+  | { ok: false; code: 'project-method-source-invalid' | 'project-method-source-unreadable'
+    | 'project-method-script-missing' | 'project-method-script-unsafe' | 'project-method-runner-unsupported'
+    | 'project-method-package-manager-unsupported' | 'project-method-selection-outside-package' }> {
+  if (!validProjectMethodSourceRef(sourceRef)) return { ok: false, code: 'project-method-source-invalid' };
+  const [sourcePath, anchor] = sourceRef.split('#', 2) as [string, string];
+  const target = resolve(worktreeDir, sourcePath);
+  if (!safeInside(worktreeDir, target)) return { ok: false, code: 'project-method-source-invalid' };
+  let manifest: unknown;
+  try {
+    const stat = await lstat(target);
+    if (!stat.isFile() || stat.isSymbolicLink() || !safeInside(worktreeDir, await realpath(target))) {
+      return { ok: false, code: 'project-method-source-invalid' };
+    }
+    manifest = JSON.parse(await readFile(target, 'utf8')) as unknown;
+  } catch {
+    return { ok: false, code: 'project-method-source-unreadable' };
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return { ok: false, code: 'project-method-source-invalid' };
+  const record = manifest as Record<string, unknown>;
+  const scripts = record['scripts'];
+  const scriptName = anchor.slice('scripts.'.length);
+  if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)
+    || typeof (scripts as Record<string, unknown>)[scriptName] !== 'string') {
+    return { ok: false, code: 'project-method-script-missing' };
+  }
+  const script = ((scripts as Record<string, string>)[scriptName] ?? '').trim();
+  // Execute only a direct project test-runner script. Shell chains, substitutions,
+  // redirections, lifecycle hooks and setup commands need a separately approved execution path.
+  const scriptMap = scripts as Record<string, unknown>;
+  if (!script || /[\0\n\r;&|<>`$"'\\]/.test(script)
+    || Object.hasOwn(scriptMap, `pre${scriptName}`) || Object.hasOwn(scriptMap, `post${scriptName}`)) {
+    return { ok: false, code: 'project-method-script-unsafe' };
+  }
+  const words = script.split(/\s+/);
+  if (words.some(word => /^(--watch|watch|serve|dev)$/i.test(word))) {
+    return { ok: false, code: 'project-method-script-unsafe' };
+  }
+  let runner: string | null = null;
+  if (['vitest', 'jest', 'mocha', 'ava', 'tap'].includes(words[0] ?? '')) runner = words[0]!;
+  else if (words[0] === 'node' && words[1] === '--test') runner = 'node:test';
+  else if (words[0] === 'pytest' || (words[0] === 'python' && words[1] === '-m' && words[2] === 'pytest')) runner = 'pytest';
+  if (!runner) return { ok: false, code: 'project-method-runner-unsupported' };
+  const packageManager = typeof record['packageManager'] === 'string'
+    ? record['packageManager'].split('@')[0] : 'npm';
+  if (!['npm', 'pnpm', 'yarn', 'bun'].includes(packageManager)) {
+    return { ok: false, code: 'project-method-package-manager-unsupported' };
+  }
+  const packageDir = resolve(dirname(target));
+  if (!safeInside(approvedCwd, packageDir)) return { ok: false, code: 'project-method-source-invalid' };
+  const selectedFromPackage = selectedFiles.map(file => relative(packageDir, resolve(worktreeDir, file)));
+  if (selectedFromPackage.some(file => file === '..' || file.startsWith(`..${sep}`) || isAbsolute(file))) {
+    return { ok: false, code: 'project-method-selection-outside-package' };
+  }
+  const argv = packageManager === 'bun'
+    ? ['bun', 'run', scriptName, '--', ...selectedFromPackage]
+    : [packageManager, 'run', scriptName, '--', ...selectedFromPackage];
+  const sourcePaths = [sourcePath];
+  return { ok: true, argv, runner, sourcePath, sourcePaths, cwd: packageDir };
 }
 
 function validArtifact(value: unknown): value is ArtifactRef {
@@ -535,10 +617,35 @@ class ContractExecutionService implements ManagedContractExecution {
           || (item.selection.kind === 'files' && canonicalDigest(selectedFiles) !== canonicalDigest(item.selection.values))) {
           return fail('needs-evidence', 'selected-files-unverified', ['selectedFiles'], 'Resolve the frozen plan selection and verify paths inside the task worktree');
         }
-        const argv = expandArgv(item, selectedFiles);
+        const planCwd = executionCwd(worktreeDir, item.cwd);
+        if (!planCwd) return fail('correctable', 'invalid-plan-cwd', ['cwd'], 'Use a worktree-relative directory inside the approved task workspace');
+        let actualRunner = item.runner;
+        let methodSourcePaths: string[] = [];
+        let cwd = planCwd;
+        let argv = request.methodSourceRef ? null : expandArgv(item, selectedFiles);
+        if (request.methodSourceRef) {
+          const hasProjectRecommendation = policy.body.runnerConstraints.some((_, index) =>
+            policy.body.runnerConstraintKinds?.[index] === 'project-recommendation');
+          const hasUserRequirement = policy.body.runnerConstraintKinds?.some(kind => kind === 'user-requirement') ?? false;
+          if (!hasProjectRecommendation || hasUserRequirement) {
+            return fail('needs-approval', 'project-method-not-approved', ['methodSourceRef'],
+              'Use the approved user-required method; project-method selection is unavailable while any runner constraint is a user requirement.');
+          }
+          if (!policy.sourceRefs.includes(request.methodSourceRef)) {
+            return fail('needs-evidence', 'project-method-source-unbound', ['methodSourceRef'],
+              'Select an existing project test script whose source was included in the approved RunnerScan evidence.');
+          }
+          const method = await resolveProjectScriptMethod(worktreeDir, request.methodSourceRef, selectedFiles, planCwd);
+          if (!method.ok) {
+            return fail('needs-evidence', method.code, ['methodSourceRef'],
+              'The project source is unreadable, missing, or outside the supported direct test-script form; preserve the source and task for runtime handoff.');
+          }
+          argv = method.argv;
+          actualRunner = method.runner;
+          methodSourcePaths = method.sourcePaths;
+          cwd = method.cwd;
+        }
         if (!argv) return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
-        const cwd = executionCwd(worktreeDir, item.cwd);
-        if (!cwd) return fail('correctable', 'invalid-plan-cwd', ['cwd'], 'Use a worktree-relative directory inside the approved task workspace');
 
         const sources = await this.deps.resolveSources(item.sourceRefs);
         const sourceArtifacts = item.sourceRefs.map(ref => sources.get(ref));
@@ -548,14 +655,15 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         const typedSourceArtifacts = sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact);
         const environmentRef = await this.deps.artifacts.putJson({
-          platform: process.platform, nodeVersion: process.versions.node, runner: item.runner,
+          platform: process.platform, nodeVersion: process.versions.node, runner: actualRunner,
         });
         if (!validArtifact(environmentRef) || !environmentRef.complete || environmentRef.mediaType !== 'application/json') {
           return fail('technical-fault', 'environment-evidence-unavailable', ['environmentRef'], 'Persist a complete non-sensitive runner environment note');
         }
         const before = await this.deps.snapshot({
           phase: 'before', request, policy: policy.body, plan: plan.body, item,
-          selectedFiles, sourceArtifacts: typedSourceArtifacts, worktreeDir,
+          selectedFiles: methodSourcePaths.length ? [...selectedFiles, ...methodSourcePaths] : selectedFiles,
+          sourceArtifacts: typedSourceArtifacts, worktreeDir,
         });
         if (!validCodeState(before, policy.body.repo, worktreeDir)) {
           return fail('needs-evidence', 'input-snapshot-incomplete', ['before'], 'Produce a verified read-only manifest for the declared execution inputs');
@@ -568,6 +676,7 @@ class ContractExecutionService implements ManagedContractExecution {
         const resolved: ResolvedRunRequest = {
           request, argv, cwd, command: quoteShellArgv(argv),
           sourceArtifacts: typedSourceArtifacts, selectedFiles, environmentRef,
+          ...(request.methodSourceRef && actualRunner ? { runner: actualRunner } : {}),
         };
         const requestedAt = this.deps.now();
         if (!Number.isFinite(requestedAt) || requestedAt < 0) return fail('technical-fault', 'invalid-clock', [], 'Restore a monotonic event clock');
@@ -657,7 +766,8 @@ class ContractExecutionService implements ManagedContractExecution {
             endedAt = this.deps.now();
             after = await this.deps.snapshot({
               phase: 'after', request, policy: policy.body, plan: plan.body, item,
-              selectedFiles, sourceArtifacts: typedSourceArtifacts, worktreeDir,
+              selectedFiles: methodSourcePaths.length ? [...selectedFiles, ...methodSourcePaths] : selectedFiles,
+              sourceArtifacts: typedSourceArtifacts, worktreeDir,
             });
             if (!validCodeState(after, policy.body.repo, worktreeDir)
               || !await this.deps.verifyWorktree({ request, repo: policy.body.repo, worktreeDir })) {
@@ -693,7 +803,8 @@ class ContractExecutionService implements ManagedContractExecution {
           };
           let assessment: RunAssessment;
           try {
-            assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, hostResult.stdout, hostResult.stderr, item.runner);
+            assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, hostResult.stdout, hostResult.stderr,
+              resolved.runner ?? item.runner);
           } catch (error) {
             await markInterrupted();
             return fail('technical-fault', 'run-assessment-unavailable', ['assessment'], `The run was not committed because its assessment could not be constructed: ${errorText(error)}`);
@@ -788,7 +899,8 @@ class ContractExecutionService implements ManagedContractExecution {
       stdout: stdout.ref, stderr: stderr.ref,
     };
     let assessment: RunAssessment;
-    try { assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, observation.stdout, observation.stderr, item.runner); }
+    try { assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, observation.stdout, observation.stderr,
+      pending.request.runner ?? item.runner); }
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }

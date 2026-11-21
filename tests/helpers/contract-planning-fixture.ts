@@ -6,7 +6,9 @@ import { PlanningScanJournal } from "../../src/services/planning-scan-journal.js
 import { FileEventStore } from '../../src/domain/event-store.js';
 import type { ContractArtifactStore, PolicyBody, Ref } from '../../src/domain/execution-contract.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
-import { extractChecklistJson, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
+import { extractChecklistJson, formatChecklistBody, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
+import { requestPlanningStart, verifyPlanningStart } from '../../src/services/planning-start-confirmation.js';
+import { WikiError } from '../../src/wiki/wiki-vault-client.js';
 import type { CapabilityInput, CapabilityProbe } from '../../src/domain/capability.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
@@ -30,7 +32,7 @@ export async function planningFixture() {
       questions.askCount++;
       const question = request.questions[0];
       if (!request.agent || !request.signal || request.signal.aborted || !question) throw new Error('missing live planning question context');
-      return { answers: [{ id: question.id, selected: ['批准该执行策略'] }] };
+      return { answers: [{ id: question.id, selected: ['确认清单并开工'] }] };
     },
   };
   const artifactStore: ContractArtifactStore = {
@@ -55,7 +57,7 @@ export async function planningFixture() {
   const service = new KanbanService(new FileEventStore(join(root, 'kanban')), undefined, new PlanningScanJournal(join(root, 'planning')));
   const wiki = {
     async write(path: string, body: string) { pages.set(path, body); return { path }; },
-    async read(path: string) { const rawMd = pages.get(path); if (rawMd === undefined) throw new Error('page not found'); return { path, rawMd }; },
+    async read(path: string) { const rawMd = pages.get(path); if (rawMd === undefined) throw new WikiError('kb-rejected', 404); return { path, rawMd }; },
   } as unknown as WikiVaultClient;
   const checklist: PlanningChecklist = {
     requirementName: 'contract planning fixture',
@@ -96,22 +98,29 @@ export async function planningFixture() {
   const planning = {
     async approvePolicy(body: PolicyBody): Promise<{ policyRef: Ref; checklistRef: string; checklist: PlanningChecklist }> {
       const result = await makeSave().execute({ checklist, policyCandidate: body }, exec);
-      const contract = result.executionContract as PlanningChecklist['executionContract'];
-      if (!contract || typeof result.ref !== 'string' || !saved) throw new Error('planning approval result missing saved contract');
-      return { policyRef: contract.policy.ref, checklistRef: result.ref, checklist: structuredClone(saved.checklist) };
+      if (typeof result.ref !== 'string' || !saved) throw new Error('planning draft missing');
+      const started = await requestPlanningStart({ checklist: saved.checklist, checklistRef: result.ref, sessionId: 'planning-root',
+        policyCandidate: body, store: artifactStore, userQuestions: questions, execution: exec,
+        impact: { tddPlan: saved.checklist.tddPlan, tddPreflight: result.tddPreflight, runnerScanArtifact: null,
+          capabilities: saved.checklist.capabilities, capabilityActions: [], targetBranch: saved.checklist.targetBranch } });
+      if (!started.ok) throw new Error(started.reason);
+      const approved = { ...started.checklist, startApprovalRef: started.startRef };
+      await wiki.write(result.ref, formatChecklistBody(approved));
+      return { policyRef: approved.executionContract!.policy.ref, checklistRef: result.ref, checklist: approved };
     },
     async saveChecklist(approved: { checklist: PlanningChecklist; checklistRef: string }): Promise<void> {
-      await makeSave().execute({ checklist: approved.checklist, restoreRef: approved.checklistRef }, exec);
+      if (!approved.checklist.startApprovalRef || !await verifyPlanningStart({ store: artifactStore, startRef: approved.checklist.startApprovalRef,
+        checklist: approved.checklist, checklistRef: approved.checklistRef, sessionId: 'planning-root' })) throw new Error('invalid start approval');
+      await wiki.write(approved.checklistRef, formatChecklistBody(approved.checklist));
     },
     /** New tool instance + production parser; memory doubles exercise protocol only, never real persistence guarantees. */
     async restartAndRestore(approved: { checklistRef: string }): Promise<{ policyRef: Ref }> {
       const page = await wiki.read(approved.checklistRef);
       const restored = extractChecklistJson(page.rawMd);
       if (!restored?.executionContract) throw new Error('saved planning contract could not be restored');
-      const result = await makeSave().execute({ checklist: restored, restoreRef: approved.checklistRef }, exec);
-      const contract = result.executionContract as PlanningChecklist['executionContract'];
-      if (!contract) throw new Error('restored planning approval was not returned');
-      return { policyRef: contract.policy.ref };
+      if (!restored.startApprovalRef || !await verifyPlanningStart({ store: artifactStore, startRef: restored.startApprovalRef,
+        checklist: restored, checklistRef: approved.checklistRef, sessionId: 'planning-root' })) throw new Error('invalid restored start approval');
+      return { policyRef: restored.executionContract.policy.ref };
     },
   };
   return {

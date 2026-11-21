@@ -1,16 +1,19 @@
 import { isAbsolute } from 'node:path';
 import { KanbanService } from '../domain/kanban-service.js';
+import { canonicalDigest, type ApprovalReceipt } from '../domain/execution-contract.js';
 import type { BoardState } from '../domain/types.js';
 import { matchesOcrBlockBinding, recheckOcrBlock } from './ocr-block-recheck.js';
 import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
+  RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
   runtimeBlockedDispositionActionDigest, runtimeTargetKey, validateRuntimeIdentity, validateRuntimeTarget,
 } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
-import { quiesceRuntimeAgent } from './runtime-host-quiescence.js';
+import { quiesceMissingRuntimeAgent, quiesceRuntimeAgent } from './runtime-host-quiescence.js';
+import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 
 const VERIFIED_RUNTIME_CONTROL = Symbol('verified-runtime-control');
@@ -30,14 +33,116 @@ function isVerifiedRuntimeControl(receipt: RuntimeControlReceipt): boolean {
   return typeof receipt === 'object' && receipt !== null && verifiedControls.has(receipt);
 }
 
+function isVerifiedRevisionApprovalControl(control: RuntimeBlockedDispositionControl, state: BoardState): boolean {
+  const proof = control.revisionApproval;
+  if (!proof || control.condition) return false;
+  const request = [...(state.contracts?.revisionRequests.values() ?? [])]
+    .find(value => value.candidate.id === proof.candidateId);
+  const task = state.tasks.get(control.taskId);
+  const chain = task && state.chains.get(task.chainId);
+  const adopted = chain && state.runtime.adoptedChains.get(chain.id);
+  const active = chain && state.contracts?.active.get(chain.id);
+  const blockEvent = state.events.findLast(event => event.taskId === control.taskId && event.kind === 'task/blocked');
+  const blockEpoch = blockEvent && blockEvent.payload['blockEpoch'] && typeof blockEvent.payload['blockEpoch'] === 'object'
+    ? blockEvent.payload['blockEpoch'] as Record<string, unknown> : undefined;
+  const epochIdentity = blockEpoch?.['identity'] === null ? null
+    : blockEpoch?.['identity'] ? validateRuntimeIdentity(blockEpoch['identity']) : undefined;
+  const target: RuntimeIdentity['target'] = { kind: 'task', chainId: task?.chainId ?? '', taskId: control.taskId };
+  return !!request && !!task && !!chain && !!adopted && !!active
+    && chain.executionContractVersion === 2 && adopted.blockedDispositionVersion === 1
+    && task.status === 'blocked' && task.assignee === 'd' && task.mode === 'execute'
+    && request.chainId === chain.id && request.taskId === task.id
+    && request.candidate.requestingTaskId === task.id
+    && request.candidate.ref.id === proof.candidateRef.id
+    && request.candidate.ref.revision === proof.candidateRef.revision
+    && request.candidate.ref.digest === proof.candidateRef.digest
+    && proof.candidateId === request.candidate.id
+    && proof.sourcePolicyRef.id === request.oldRefs.policyRef.id
+    && proof.sourcePolicyRef.revision === request.oldRefs.policyRef.revision
+    && proof.sourcePolicyRef.digest === request.oldRefs.policyRef.digest
+    && proof.sourcePlanRef.id === request.oldRefs.planRef.id
+    && proof.sourcePlanRef.revision === request.oldRefs.planRef.revision
+    && proof.sourcePlanRef.digest === request.oldRefs.planRef.digest
+    && proof.codeDigest === request.codeDigest
+    && canonicalDigest(active) === canonicalDigest(request.oldRefs)
+    && blockEpoch?.['id'] === control.expectedBlockEpochId
+    && control.blockEpochId === control.expectedBlockEpochId
+    && (epochIdentity === null ? control.previousIdentity === null
+      : !!epochIdentity && !!control.previousIdentity
+        && canonicalDigest(epochIdentity) === canonicalDigest(control.previousIdentity))
+    && control.requestId === `revision:${proof.candidateId}`
+    && control.disposition === 'continue'
+    && control.target.kind === 'task' && control.target.chainId === target.chainId
+    && control.target.taskId === target.taskId
+    && control.ownerSessionId === chain.ownerSessionId
+    && control.peerId === chain.ownerSessionId
+    && control.controlRef === `blocked-disposition:${control.requestId}`
+    && control.actionDigest === runtimeBlockedDispositionActionDigest({
+      requestId: control.requestId, target: control.target, blockEpochId: control.blockEpochId,
+      disposition: control.disposition, reason: control.reason, peerId: control.peerId,
+      revisionApproval: proof,
+    });
+}
+
 function isVerifiedBlockedDispositionControl(control: RuntimeBlockedDispositionControl, state?: BoardState): boolean {
   if (typeof control !== 'object' || control === null || !verifiedBlockedDispositions.has(control)) return false;
+  if (control.revisionApproval) return !state || isVerifiedRevisionApprovalControl(control, state);
   return !state || (!!control.condition && matchesOcrBlockBinding(state, control.condition.binding));
 }
+
+function replayContinueResult(
+  input: ContinueRuntimeInput,
+  prior: import('../domain/runtime-execution.js').RuntimeContinueReceipt | undefined,
+  sourceKind: import('../domain/runtime-execution.js').RuntimeContinueReceipt['sourceKind'],
+  controlRef: string,
+): ContinueRuntimeResult | undefined {
+  if (!prior?.roundId) return undefined;
+  const note = input.continuationNote?.trim() ? input.continuationNote : '';
+  if (runtimeTargetKey(prior.target) !== runtimeTargetKey(input.target)
+    || prior.expectedInterruptionId !== input.expectedInterruptionId
+    || prior.sourceKind !== sourceKind || prior.controlRef !== controlRef
+    || (prior.continuationNote ?? '') !== note) {
+    return { ok: false, code: 'permission-denied', detail: 'requestId is already bound to a different continuation' };
+  }
+  return { ok: true, roundId: prior.roundId, delivery: 'already-active' };
+}
+
+function continuationPreflight(service: KanbanService, target: RuntimeTarget): ContinueRuntimeResult | undefined {
+  const state = service.snapshotSync();
+  const chain = state.chains.get(target.chainId);
+  if (!chain) return { ok: false, code: 'unavailable', detail: 'runtime target chain is unavailable' };
+  if (!state.runtime.adoptedChains.has(target.chainId)) {
+    return { ok: false, code: 'historical-target', detail: 'historical chains are read-only under the V2 runtime protocol' };
+  }
+  if (chain.status === 'blocked') {
+    return { ok: false, code: 'real-blocker', detail: 'the chain is blocked and requires its formal human disposition' };
+  }
+  if (chain.status !== 'executing') {
+    return { ok: false, code: 'unavailable', detail: `chain is ${chain.status}; runtime continuation is unavailable` };
+  }
+  if (target.kind === 'task') {
+    const task = state.tasks.get(target.taskId);
+    if (!task || task.chainId !== target.chainId) {
+      return { ok: false, code: 'unavailable', detail: 'runtime task is unavailable' };
+    }
+    if (task.status === 'done' || task.status === 'archived') {
+      return { ok: false, code: 'terminal-target', detail: `task is ${task.status}` };
+    }
+    if (task.status === 'blocked') {
+      return { ok: false, code: 'real-blocker', detail: 'blocked tasks require a formal human disposition' };
+    }
+  }
+  return undefined;
+}
+
+export type RevisionApprovalControlResult =
+  | { ok: true; control: RuntimeBlockedDispositionControl }
+  | { ok: false; code: 'unavailable' | 'stale-block' | 'activity-unknown' | 'permission-denied'; detail: string };
 
 /** Server-owned control entry points. Authority objects never cross a tool schema or HTTP body. */
 export class RuntimeControlService {
   private readonly kanban: KanbanService;
+  private readonly continuationFlights = new Map<string, { digest: string; promise: Promise<ContinueRuntimeResult> }>();
 
   constructor(kanban: KanbanService) {
     this.kanban = kanban;
@@ -45,7 +150,18 @@ export class RuntimeControlService {
     kanban.setRuntimeBlockedDispositionVerifier(isVerifiedBlockedDispositionControl);
   }
 
-  async continueFromBoard(input: ContinueRuntimeInput): Promise<ContinueRuntimeResult> {
+  continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
+    const requestId = typeof input?.requestId === 'string' ? input.requestId : '';
+    if (!requestId) return this.continueFromBoardOnce(input, host);
+    const digest = canonicalDigest({
+      target: input.target,
+      expectedInterruptionId: input.expectedInterruptionId,
+      continuationNote: input.continuationNote ?? '',
+    });
+    return this.withContinuationFlight(`board:${requestId}`, digest, () => this.continueFromBoardOnce(input, host));
+  }
+
+  private async continueFromBoardOnce(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
     if (typeof input.requestId !== 'string' || !input.requestId.trim()
       || typeof input.expectedInterruptionId !== 'string' || !input.expectedInterruptionId.trim()) {
       return { ok: false, code: 'ambiguous-target', detail: 'requestId and expectedInterruptionId are required' };
@@ -61,6 +177,15 @@ export class RuntimeControlService {
     }
     const chain = this.kanban.snapshotSync().chains.get(target.chainId);
     if (!chain) return { ok: false, code: 'unavailable', detail: 'runtime target chain is unavailable' };
+    // A replay of an already committed continuation is idempotent: it must not
+    // stop the Host again, because the previous Agent is already gone.
+    const prior = this.kanban.snapshotSync().runtime.continueReceipts.get(input.requestId);
+    const replay = replayContinueResult(input, prior, 'board', 'board:' + input.requestId);
+    if (replay) return replay;
+    const preflight = continuationPreflight(this.kanban, target);
+    if (preflight) return preflight;
+    const quiescence = await this.quiesceForContinuation(target, input.expectedInterruptionId, host);
+    if (!quiescence.ok) return quiescence;
     return this.continueWithAuthority(input, Object.freeze({
       controlId: 'board:' + input.requestId,
       origin: 'board' as const,
@@ -70,11 +195,27 @@ export class RuntimeControlService {
       target: input.target,
       expectedInterruptionId: input.expectedInterruptionId,
       qualityScope: this.kanban.runtimeQualityScopeForInterruption(target, input.expectedInterruptionId),
+      quiescence: quiescence.evidence,
       [VERIFIED_RUNTIME_CONTROL]: true as const,
     }) satisfies VerifiedRuntimeControl);
   }
 
-  async continueFromMainUser(proof: RuntimeUserInputProof): Promise<ContinueRuntimeResult> {
+  continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
+    const rpcId = typeof proof?.rpcId === 'string' ? proof.rpcId : '';
+    const callId = typeof proof?.callId === 'string' ? proof.callId : '';
+    if (!rpcId || !callId) return this.continueFromMainUserOnce(proof, host);
+    const digest = canonicalDigest({
+      sessionId: proof.sessionId,
+      rpcId,
+      callId,
+      target: proof.target,
+      expectedInterruptionId: proof.expectedInterruptionId,
+      continuationNote: proof.continuationNote ?? '',
+    });
+    return this.withContinuationFlight(`main-user:${rpcId}`, digest, () => this.continueFromMainUserOnce(proof, host));
+  }
+
+  private async continueFromMainUserOnce(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
     const target = proof?.target;
     if (!proof || proof.toolName !== 'kanban_continue' || !proof.sessionId || !proof.rpcId
       || !proof.messageId || !proof.callId || !proof.expectedInterruptionId) {
@@ -95,6 +236,17 @@ export class RuntimeControlService {
       expectedInterruptionId: proof.expectedInterruptionId,
       ...(proof.continuationNote === undefined ? {} : { continuationNote: proof.continuationNote }),
     };
+    const replay = replayContinueResult(
+      input,
+      this.kanban.snapshotSync().runtime.continueReceipts.get(input.requestId),
+      'main-user',
+      `main-user:${proof.rpcId}:${proof.callId}`,
+    );
+    if (replay) return replay;
+    const preflight = continuationPreflight(this.kanban, target);
+    if (preflight) return preflight;
+    const quiescence = await this.quiesceForContinuation(target, proof.expectedInterruptionId, host);
+    if (!quiescence.ok) return quiescence;
     return this.continueWithAuthority(input, Object.freeze({
       controlId: `main-user:${proof.rpcId}:${proof.callId}`,
       origin: 'main-user' as const,
@@ -105,8 +257,61 @@ export class RuntimeControlService {
       target,
       expectedInterruptionId: proof.expectedInterruptionId,
       qualityScope: this.kanban.runtimeQualityScopeForInterruption(target, proof.expectedInterruptionId),
+      quiescence: quiescence.evidence,
       [VERIFIED_RUNTIME_CONTROL]: true as const,
     }) satisfies VerifiedRuntimeControl);
+  }
+
+  /**
+   * Stop the previous Host activity before a new round may open.
+   *
+   * The interrupted attempt's own Agent is the only thing that can still be
+   * running for this target. It is stopped and its evidence recorded; a task
+   * that never launched anything is recorded as such. Any doubt stays
+   * fail-closed: the card keeps its interruption and the human decides.
+   */
+  private async quiesceForContinuation(
+    target: RuntimeTarget,
+    expectedInterruptionId: string,
+    host: RuntimeQuiescenceHost,
+  ): Promise<{ ok: true; evidence: RuntimeBlockedDispositionQuiescence }
+    | { ok: false; code: 'activity-unknown' | 'unavailable' | 'stale-interruption'; detail: string }> {
+    const state = this.kanban.snapshotSync();
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    if (!current || current.interruptionId !== expectedInterruptionId) {
+      return { ok: false, code: 'stale-interruption', detail: 'the requested interruption is no longer current' };
+    }
+    const interruption = state.runtime.interruptions.get(expectedInterruptionId);
+    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) {
+      return { ok: false, code: 'unavailable', detail: 'the persisted interruption does not match the requested target' };
+    }
+    if (!interruption.identity) {
+      return { ok: false, code: 'activity-unknown', detail: 'the interrupted run has no identity to quiesce' };
+    }
+    const identity = interruption.identity;
+    let live: unknown;
+    try { live = host.agents.get(identity.sessionId); }
+    catch { return { ok: false, code: 'activity-unknown', detail: 'Host Agent inventory is unavailable' }; }
+    if (!live) {
+      try {
+        const evidence = await quiesceMissingRuntimeAgent(identity.sessionId, host, {
+          reason: `runtime continuation ${expectedInterruptionId}`,
+          identity,
+        });
+        return { ok: true, evidence: { kind: 'host-agent', evidence } };
+      } catch (error) {
+        return { ok: false, code: 'activity-unknown', detail: String(error instanceof Error ? error.message : error) };
+      }
+    }
+    try {
+      const evidence = await quiesceRuntimeAgent(identity.sessionId, host, {
+        reason: `runtime continuation ${expectedInterruptionId}`,
+        identity,
+      });
+      return { ok: true, evidence: { kind: 'host-agent', evidence } };
+    } catch (error) {
+      return { ok: false, code: 'activity-unknown', detail: String(error instanceof Error ? error.message : error) };
+    }
   }
 
   async applyBlockedDispositionFromBoard(
@@ -203,6 +408,120 @@ export class RuntimeControlService {
     }, control);
   }
 
+  /** Prepare a private unblock authority only after exact Ask Me approval and Host quiescence. */
+  async prepareRevisionApproval(
+    candidateIdInput: string,
+    approval: ApprovalReceipt,
+    host: RuntimeQuiescenceHost,
+  ): Promise<RevisionApprovalControlResult> {
+    const candidateId = typeof candidateIdInput === 'string' ? candidateIdInput.trim() : '';
+    if (!candidateId) return { ok: false, code: 'unavailable', detail: 'candidateId is required' };
+    const state = this.kanban.snapshotSync();
+    const request = [...(state.contracts?.revisionRequests.values() ?? [])]
+      .find(value => value.candidate.id === candidateId);
+    const task = request ? state.tasks.get(request.taskId) : undefined;
+    const chain = request ? state.chains.get(request.chainId) : undefined;
+    const active = chain ? state.contracts?.active.get(chain.id) : undefined;
+    const checkpoint = state.contracts?.recoveries.get(`revision:${candidateId}`);
+    if (!request || !task || !chain || !active || !task || task.status !== 'blocked'
+      || task.assignee !== 'd' || task.mode !== 'execute' || checkpoint?.step !== 'requested'
+      || request.candidate.requestingTaskId !== task.id || !active.planRef
+      || canonicalDigest(active) !== canonicalDigest(request.oldRefs)) {
+      return { ok: false, code: 'stale-block', detail: 'the exact D revision request is no longer blocked on its original active contract' };
+    }
+    if (approval.source !== 'userQuestions' || approval.decision !== 'approved'
+      || approval.context.kind !== 'amendment' || approval.candidateDigest !== request.candidate.ref.digest
+      || approval.context.chainId !== request.chainId || approval.context.taskId !== request.taskId
+      || canonicalDigest(approval.context.policyRef) !== canonicalDigest(request.oldRefs.policyRef)
+      || canonicalDigest(approval.context.planRef) !== canonicalDigest(request.oldRefs.planRef)
+      || approval.context.codeDigest !== request.codeDigest) {
+      return { ok: false, code: 'permission-denied', detail: 'Ask Me approval does not bind the exact candidate, D task, current contract, and code' };
+    }
+    if (latestRecordedCodeDigest(state, task.id) !== request.codeDigest) {
+      return { ok: false, code: 'stale-block', detail: 'the D code digest changed after the revision request' };
+    }
+    const blockEvent = [...state.events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const blockEpoch = blockEvent && blockEvent.payload['blockEpoch'] && typeof blockEvent.payload['blockEpoch'] === 'object'
+      ? blockEvent.payload['blockEpoch'] as Record<string, unknown> : undefined;
+    if (!blockEvent || !blockEpoch || typeof blockEpoch['id'] !== 'string') {
+      return { ok: false, code: 'stale-block', detail: 'the D task has no current persisted block epoch' };
+    }
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+    const targetKey = runtimeTargetKey(target);
+    const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
+    let quiescence: RuntimeBlockedDispositionQuiescence;
+    if (previousIdentity) {
+      try {
+        const evidence = await quiesceRuntimeAgent(previousIdentity.sessionId, host, {
+          reason: `approved D plan amendment ${candidateId}`,
+          identity: previousIdentity,
+        });
+        quiescence = { kind: 'host-agent', evidence };
+      } catch (error) {
+        return { ok: false, code: 'activity-unknown', detail: String(error instanceof Error ? error.message : error) };
+      }
+    } else {
+      const attempts = [...state.runtime.attempts.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
+      const launches = [...state.runtime.launches.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
+      let hostAgent: unknown;
+      try { hostAgent = host.agents.get(task.sessionId); }
+      catch { return { ok: false, code: 'activity-unknown', detail: 'Host Agent inventory is unavailable' }; }
+      if (attempts.length > 0 || launches.length > 0
+        || state.events.some(event => event.taskId === task.id && event.kind === 'task/session-created') || hostAgent) {
+        return { ok: false, code: 'activity-unknown', detail: 'the old D session cannot be proven never launched' };
+      }
+      quiescence = { kind: 'never-launched', sessionId: task.sessionId, attemptCount: 0, launchCount: 0 };
+    }
+
+    const latest = this.kanban.snapshotSync();
+    const latestRequest = [...(latest.contracts?.revisionRequests.values() ?? [])]
+      .find(value => value.candidate.id === candidateId);
+    const latestTask = latest.tasks.get(task.id);
+    const latestBlock = [...latest.events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const latestEpoch = latestBlock?.payload['blockEpoch'] as Record<string, unknown> | undefined;
+    const latestActive = latest.contracts?.active.get(chain.id);
+    if (!latestRequest || canonicalDigest(latestRequest) !== canonicalDigest(request)
+      || latestTask?.status !== 'blocked' || latestEpoch?.['id'] !== blockEpoch['id']
+      || !latestActive || canonicalDigest(latestActive) !== canonicalDigest(request.oldRefs)
+      || latestRecordedCodeDigest(latest, task.id) !== request.codeDigest) {
+      return { ok: false, code: 'stale-block', detail: 'the D request, block epoch, or active contract changed during Host quiescence' };
+    }
+
+    const requestId = `revision:${candidateId}`;
+    const reason = `approved D plan amendment ${candidateId}`;
+    const revisionApproval = {
+      candidateId,
+      candidateRef: structuredClone(request.candidate.ref),
+      approvalId: approval.id,
+      approvalDigest: canonicalDigest(approval),
+      sourcePolicyRef: structuredClone(request.oldRefs.policyRef),
+      sourcePlanRef: structuredClone(request.oldRefs.planRef),
+      codeDigest: request.codeDigest,
+    };
+    const authority = Object.freeze({
+      requestId,
+      taskId: task.id,
+      expectedBlockEpochId: String(blockEpoch['id']),
+      disposition: 'continue' as const,
+      reason,
+      target,
+      blockEpochId: String(blockEpoch['id']),
+      previousIdentity,
+      ownerSessionId: chain.ownerSessionId,
+      peerId: chain.ownerSessionId,
+      controlRef: `blocked-disposition:${requestId}`,
+      actionDigest: runtimeBlockedDispositionActionDigest({
+        requestId, target, blockEpochId: String(blockEpoch['id']), disposition: 'continue', reason,
+        peerId: chain.ownerSessionId, revisionApproval,
+      }),
+      quiescence,
+      revisionApproval,
+      [VERIFIED_BLOCKED_DISPOSITION]: true as const,
+    }) satisfies VerifiedBlockedDisposition;
+    verifiedBlockedDispositions.add(authority);
+    return { ok: true, control: authority };
+  }
+
   private continueWithAuthority(input: ContinueRuntimeInput, authority: VerifiedRuntimeControl): Promise<ContinueRuntimeResult> {
     verifiedControls.add(authority);
     return this.kanban.continueRuntime({
@@ -211,6 +530,33 @@ export class RuntimeControlService {
       expectedInterruptionId: input.expectedInterruptionId,
       ...(input.continuationNote === undefined ? {} : { continuationNote: input.continuationNote }),
     }, authority);
+  }
+
+  private withContinuationFlight(
+    key: string,
+    digest: string,
+    run: () => Promise<ContinueRuntimeResult>,
+  ): Promise<ContinueRuntimeResult> {
+    const existing = this.continuationFlights.get(key);
+    if (existing) {
+      return existing.digest === digest
+        ? existing.promise
+        : Promise.resolve({ ok: false, code: 'permission-denied', detail: 'requestId is already bound to a different continuation' });
+    }
+    let flight: { digest: string; promise: Promise<ContinueRuntimeResult> };
+    const promise = run().then(
+      result => {
+        if (this.continuationFlights.get(key) === flight) this.continuationFlights.delete(key);
+        return result;
+      },
+      error => {
+        if (this.continuationFlights.get(key) === flight) this.continuationFlights.delete(key);
+        throw error;
+      },
+    );
+    flight = { digest, promise };
+    this.continuationFlights.set(key, flight);
+    return promise;
   }
 }
 

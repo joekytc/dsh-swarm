@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -33,7 +34,7 @@ function temporaryDirectory(): string {
   return directory;
 }
 
-function sha256(value: string): string {
+function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
@@ -458,6 +459,16 @@ describe('prompt attention projection', () => {
     expect(() => verifyManifestFiles(manifest, directory)).toThrow(/hash mismatch/i);
     rmSync(inputPath);
     expect(() => verifyManifestFiles(manifest, directory)).toThrow(/missing retained input/i);
+  });
+
+  it('verifies a retired source from the frozen baseline commit after its workspace file is deleted', () => {
+    const frozen = JSON.parse(readFileSync(join(process.cwd(), 'tests/fixtures/prompt-attention-baseline.json'), 'utf8')) as MetricBaseline;
+    const retired = frozen.fingerprints.productionTs.find(entry => entry.path === 'src/tools/prefetch-cache.ts');
+    expect(retired).toBeDefined();
+    if (!retired) return;
+    const baselineBytes = execFileSync('git', ['show', `${frozen.source.commit}:${retired.path}`]);
+    expect(sha256(baselineBytes)).toBe(retired.sha256);
+    expect(() => verifyManifestFiles([retired], temporaryDirectory(), frozen.source.commit)).not.toThrow();
   });
 
   it('freezes once only when production sources are clean', () => {

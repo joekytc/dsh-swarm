@@ -46,6 +46,8 @@ export type PolicyBody = Readonly<{
     /** Strict approved TDD auditing rejects automated items without a persisted expected-RED run. */
     strictRedAudit?: boolean;
     runnerConstraints: readonly string[];
+    /** Proposed classifications confirmed with the policy; absent in historical policies. */
+    runnerConstraintKinds?: readonly ('project-recommendation' | 'user-requirement')[];
     dependencyGrants: readonly DependencyGrant[];
     environmentEffects: readonly string[];
     verificationRequirements: readonly {
@@ -358,6 +360,8 @@ export interface RunRequest {
     expectedPolicyRef: Ref;
     expectedPlanRef: Ref;
     selectedFiles: readonly string[];
+    /** Source-backed existing project test script, permitted only by project-recommendation policy. */
+    methodSourceRef?: string;
 }
 export interface RecoveryCheckpoint {
     requestId: string;
@@ -433,6 +437,7 @@ export interface ResolvedRunRequest {
     sourceArtifacts: readonly ArtifactRef[];
     selectedFiles: readonly string[];
     environmentRef: ArtifactRef;
+    runner?: string;
 }
 export interface PendingPublicationRecord {
     requestId: string;

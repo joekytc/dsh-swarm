@@ -333,3 +333,23 @@ export async function createDownstreamFixtureTask(
 }
 
 export { createV2AdmissionContext, decideV2Admission };
+
+/**
+ * Host stub for runtime continuations.
+ *
+ * A continuation stops the previous Host activity before it opens the next
+ * round. Most fixtures have no live Agent; the stub provides the current DSH
+ * job and descendant inventories and omits the unsupported terminal service.
+ * A fixture that really ran an Agent passes its own host instead.
+ */
+export function quiescenceHostStub(): import('../../src/services/runtime-host-quiescence.js').RuntimeQuiescenceHost {
+  return {
+    agents: {
+      get: () => undefined,
+      list: () => [],
+      isOwnedBy: () => false,
+    },
+    jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' as const }) },
+    subagents: { listDescendants: async () => [] },
+  };
+}

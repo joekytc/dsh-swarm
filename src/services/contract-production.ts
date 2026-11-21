@@ -49,6 +49,8 @@ export interface ContractProductionDeps {
 
 export interface ContractProductionExecution extends ContractExecution {
   verifyCurrentInputs(run: RunRecord): Promise<boolean>;
+  /** Verify the recorded input bytes still match the anchored D worktree before applying a revision. */
+  verifyRevisionSnapshot(run: RunRecord): Promise<boolean>;
   /** Replay the run's controlled inputs after D has completed, for the downstream DT review boundary. */
   verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
   /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */
@@ -230,6 +232,7 @@ export async function createContractProductionExecution(deps: ContractProduction
         return fail('needs-evidence', 'artifact-store-unavailable', ['artifacts'], 'Inject a reviewed contract artifact store before running');
       },
       async verifyCurrentInputs() { return false; },
+      async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async dispose() {},
@@ -241,6 +244,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     return {
       async run() { return fail('needs-evidence', 'task-binding-unavailable', ['taskId'], 'Restore the authenticated task binding'); },
       async verifyCurrentInputs() { return false; },
+      async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async dispose() {},
@@ -251,6 +255,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     return {
       async run() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
       async verifyCurrentInputs() { return false; },
+      async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async dispose() {},
@@ -260,6 +265,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     return {
       async run() { return fail('correctable', 'contract-v2-required', ['chainId'], 'Use this tool only on an execution-contract-v2 chain'); },
       async verifyCurrentInputs() { return false; },
+      async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async dispose() {},
@@ -400,6 +406,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     const files = new Set<string>(input.selectedFiles);
     for (const item of input.plan.items) for (const ref of item.sourceRefs) files.add(ref);
     for (const ref of input.policy.exactFiles) files.add(ref);
+    if (input.request.methodSourceRef) files.add(input.request.methodSourceRef.split('#', 1)[0]!);
     const inputsByDigest = new Map<string, ArtifactRef>();
     for (const artifact of input.sourceArtifacts) inputsByDigest.set(artifact.sha256, artifact);
     let partial = false;
@@ -558,12 +565,49 @@ export async function createContractProductionExecution(deps: ContractProduction
       return execution.run(request, signal);
     },
     verifyCurrentInputs: async (run: RunRecord) => verifyInputs(run, 'running'),
+    verifyRevisionSnapshot: async (run: RunRecord) => verifyRevisionSnapshot(run),
     verifyCurrentDeliveryInputs: async (run: RunRecord) => verifyInputs(run, 'delivery'),
     verifyCompletionSnapshot: async (run: RunRecord) => verifyInputs(run, 'completion-snapshot'),
     async dispose() {
       await execution.dispose();
     },
   };
+
+  async function verifyRevisionSnapshot(run: RunRecord): Promise<boolean> {
+    try {
+      const current = deps.service.snapshotSync();
+      const currentTask = current.tasks.get(input.taskId);
+      const active = currentTask ? current.contracts?.active.get(currentTask.chainId) : undefined;
+      const stored = current.contracts?.runs.get(run.id);
+      if (!currentTask || currentTask.assignee !== 'd' || currentTask.mode !== 'execute'
+        || (currentTask.status !== 'running' && currentTask.status !== 'blocked')
+        || !active?.planRef || !stored || canonicalDigest(stored) !== canonicalDigest(run)
+        || canonicalDigest(active.policyRef) !== canonicalDigest(run.policyRef)
+        || canonicalDigest(active.planRef) !== canonicalDigest(run.planRef)
+        || run.taskId !== currentTask.id || run.chainId !== currentTask.chainId
+        || run.after.inputCoverage !== 'complete' || run.after.inputs.length === 0
+        || run.after.inputDigest !== codeStateInputDigest(run.after)) return false;
+      const resolved = await resolveCurrent();
+      if (!resolved.ok || resolved.worktreeDir !== run.after.worktreeDir || resolved.branch !== run.after.branch) return false;
+      const head = await runGit(resolved.worktreeDir, ['rev-parse', 'HEAD']);
+      if (head.code !== 0 || !run.after.headSha || head.stdout.trim() !== run.after.headSha) return false;
+      const seen = new Set<string>();
+      for (const ref of run.after.inputs) {
+        if (!ref.complete || ref.mediaType !== 'application/json') return false;
+        const value = await artifacts!.readJson(ref);
+        if (canonicalDigest(value) !== ref.sha256) return false;
+        const source = sourceArtifactBytes(value);
+        if (!source || seen.has(source.relativePath)) return false;
+        const path = sourcePath(source.relativePath, resolved.worktreeDir);
+        if (!path || !await regularFileInside(resolved.worktreeDir, source.relativePath.split('#', 1)[0]!)) return false;
+        if (!(await readFile(path)).equals(source.bytes)) return false;
+        seen.add(source.relativePath);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   async function verifyInputs(
     run: RunRecord,
@@ -616,6 +660,7 @@ export async function createContractProductionExecution(deps: ContractProduction
         ...requested.selectedFiles,
         ...currentPlan.body.items.flatMap(planItem => planItem.sourceRefs),
         ...currentPolicy.body.exactFiles,
+        ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
       ]);
       const committedInputs = new Map<string, Buffer>();
       const committedSourceRefs = new Set<string>();
@@ -651,7 +696,10 @@ export async function createContractProductionExecution(deps: ContractProduction
           policy: currentPolicy.body,
           plan: currentPlan.body,
           item,
-          selectedFiles: requested.selectedFiles,
+          selectedFiles: [
+            ...requested.selectedFiles,
+            ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
+          ],
           sourceArtifacts: sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact),
           worktreeDir: checked.workdir,
         });

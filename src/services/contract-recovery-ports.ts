@@ -1,6 +1,8 @@
 import type { KanbanService } from '../domain/kanban-service.js';
-import { canonicalDigest, type ContractIndex, type RevisionCandidateRecord } from '../domain/execution-contract.js';
+import { canonicalDigest, type RevisionCandidateRecord } from '../domain/execution-contract.js';
+import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import { resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
+import type { RuntimeBlockedDispositionControl } from '../domain/runtime-execution.js';
 import type {
   ActivationObservation,
   CandidateAmendment,
@@ -30,19 +32,8 @@ export interface ContractRecoveryPortDeps {
   role: 'd' | 'dt' | 'user';
   /** The durable activation entry point, when the host provides one. */
   activate?: (request: RecoveryActivation, signal?: AbortSignal) => Promise<RecoveryActivationResult>;
-}
-
-/** The current code digest for a task, read from the persisted runs. */
-function currentCodeDigestOf(contracts: ContractIndex, taskId: string): string {
-  const digests = new Set<string>();
-  for (const run of contracts.runs.values()) {
-    if (run.taskId !== taskId) continue;
-    digests.add(run.after.inputDigest);
-  }
-  if (digests.size !== 1) {
-    throw new Error('contract recovery requires exactly one current code digest');
-  }
-  return [...digests][0]!;
+  /** RuntimeControlService proof for an exact Ask Me-approved V2 D plan amendment. */
+  runtimeDispositionControl?: RuntimeBlockedDispositionControl;
 }
 
 /** Build the production ports over the real KanbanService and its event log. */
@@ -83,7 +74,7 @@ export function createContractRecoveryPorts(deps: ContractRecoveryPortDeps): Con
         ? task.status
         : 'done',
       active: { policyRef: structuredClone(active.policyRef), planRef: structuredClone(active.planRef!) },
-      codeDigest: currentCodeDigestOf(contracts, deps.taskId),
+      codeDigest: latestRecordedCodeDigest(state, deps.taskId) ?? '',
       candidates: new Map([...contracts.revisionCandidates].map(([id, value]) => [id, structuredClone(value)])),
       requests,
       amendments: new Map(),
@@ -165,7 +156,7 @@ export function createContractRecoveryPorts(deps: ContractRecoveryPortDeps): Con
         await deps.kanban.requestRevision({
           taskId: mutation.request.taskId,
           candidate: mutation.request.candidate,
-          reason: 'contract-v2 method revision requested',
+          reason: 'contract-v2 approved-scope amendment requested',
         }, 'd');
         return true;
       }
@@ -186,6 +177,7 @@ export function createContractRecoveryPorts(deps: ContractRecoveryPortDeps): Con
           approval: mutation.approval,
           policy,
           plan: amendment.plan,
+          ...(deps.runtimeDispositionControl ? { runtimeDispositionControl: deps.runtimeDispositionControl } : {}),
         });
         return true;
       }

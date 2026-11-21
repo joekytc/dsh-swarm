@@ -81,13 +81,13 @@ export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, op
 }) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
-/** 需求调查 child 的非 CDP 工具基座；CDP 只读名单另行单一来源定义后合并。
- *  这里不含 planning_*、kanban_*、subagent、interrupt_agent 等委托/写面。 */
+/** Planning child native read-only tools; this list excludes every workflow/write surface. */
 export declare const PLANNING_CHILD_BASE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch"];
-/** Huashu CDP 只读面：唯一来源，main-session-tools 只做求交，不另列名单。
- *  tabs 的动作级限制（仅 new/select/list）在 buildPlanningChildGuard 中强制。 */
+/** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
+export declare const PLANNING_CHILD_MCP_TOOLS: readonly ["mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects"];
+/** Huashu CDP read-only tools. Tabs actions are constrained by the planning-child guard. */
 export declare const PLANNING_CHILD_CDP_TOOLS: readonly ["mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
-export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
 /** 需求调查子代理身份判定的注入面。preset 读面必须由调用方注入统一 activeSessionPresetOf，
  *  不得用含 defaultId 回退的 sessionPresetOf；父代理解析失败即不在范围内（回退宿主 sandbox）。 */
 export interface PlanningChildGuardDeps {
@@ -98,8 +98,8 @@ export interface PlanningChildGuardDeps {
 /** 统一身份判定：origin=subagent、child live preset=standard、父会话可解析且
  *  parent live preset=swarm，四者全中才算受 planning child 约束。parentSession 是创建事实。 */
 export declare function isPlanningResearchChild(agent: unknown, deps: PlanningChildGuardDeps): boolean;
-/** 全局 planning child 写护栏：身份成立时先按单一来源的 CDP 只读名单做参数级判定，
- *  再复用 swarm 主会话硬闸（扩权参数、git 反选、只读基座），不复制任何 swarm 规则；
+/** 全局 planning child 写护栏：身份成立时先复用 swarm 主会话硬闸
+ *  （扩权参数、git 反选、只读基座），再按工具白名单及 CDP 参数约束判定，不复制任何 swarm 规则；
  *  身份不成立恒放行，回退宿主 sandbox。 */
 export declare function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (execution: {
     name?: string;

@@ -1,4 +1,6 @@
 import type { BoardState, Task } from './types.js';
+/** A superseded delivery cannot be treated as the final reviewed delivery. */
+export declare function hasDeliverySuccessor(state: BoardState, chainId: string, parent: Task): boolean;
 /**
  * Select the single final D for a W3 task.
  *

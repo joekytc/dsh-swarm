@@ -63,7 +63,7 @@ describe('tool execution identity authorization floor', () => {
       clarifications: [], doubts: [], sources: [], prdCollection: [],
     };
     await expect(tools.get('planning_checklist_save')!.execute({ checklist }, exec))
-      .rejects.toThrow(/invalid arguments: missing required property "checklist\.tddPlan"/);
+      .rejects.toThrow(/invalid arguments:.*checklist.*tddPlan/s);
     expect(runtimeReads).toEqual([]);
     expect(writes).toEqual([]);
   });

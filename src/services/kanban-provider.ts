@@ -49,6 +49,7 @@ import {
   type ContractProductionInput,
 } from './contract-production.js';
 import { ContractPublicationService } from './contract-publication.js';
+import { notifyRevisionApprovalOwner } from './revision-notice.js';
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kanban: KanbanProvider; }
@@ -303,6 +304,23 @@ export class KanbanProvider extends Service {
     }, input);
   }
 
+  /** Wake the chain owner only after the exact D request and block are durable. */
+  notifyRevisionApprovalOwner(input: { chainId: string; taskId: string; candidateId: string }): boolean {
+    const state = this.service.snapshotSync();
+    const chain = state.chains.get(input.chainId);
+    const task = state.tasks.get(input.taskId);
+    const request = state.contracts?.revisionRequests.get(input.candidateId);
+    const checkpoint = state.contracts?.recoveries.get(`revision:${input.candidateId}`);
+    if (!chain || !task || task.chainId !== chain.id || task.status !== 'blocked'
+      || task.assignee !== 'd' || task.mode !== 'execute'
+      || request?.chainId !== chain.id || request.taskId !== task.id
+      || checkpoint?.step !== 'requested') return false;
+    let agents: { get(id: string): unknown } | undefined;
+    try { agents = this.ctx.get('agents') as { get(id: string): unknown } | undefined; }
+    catch { return false; }
+    return notifyRevisionApprovalOwner(agents, chain.ownerSessionId, input);
+  }
+
   private async verifyCurrentContractInputs(run: RunRecord): Promise<boolean> {
     const execution = await this.contractExecutionForTool({
       taskId: run.taskId,
@@ -440,6 +458,7 @@ export class KanbanProvider extends Service {
       kanban: this.service,
       getCaller,
       executionFor: input => this.contractExecutionForTool(input),
+      onRevisionRequested: input => this.notifyRevisionApprovalOwner(input),
     });
     for (const tool of contractTools) registry.register(tool);
   }
@@ -478,11 +497,24 @@ export class KanbanProvider extends Service {
     const runRefs: string[] = [];
     const semanticUnknowns: string[] = [];
     let lastRun: RunRecord | null = null;
+    const methodSourcesByItem = new Map<string, string>();
+    const tdd = handoff?.metadata?.['tdd'];
+    const tddItems = tdd && typeof tdd === 'object' && !Array.isArray(tdd)
+      ? (tdd as Record<string, unknown>)['items'] : undefined;
+    if (Array.isArray(tddItems)) {
+      for (const value of tddItems) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        const record = value as Record<string, unknown>;
+        if (typeof record['itemId'] === 'string' && typeof record['methodSourceRef'] === 'string') {
+          methodSourcesByItem.set(record['itemId'], record['methodSourceRef']);
+        }
+      }
+    }
     for (const item of automated) {
       const prior = findCurrentRun(contracts!, task, {
         policy: resolved.value.policy,
         plan: resolved.value.plan,
-      }, item.id, context);
+      }, item.id, context, methodSourcesByItem.get(item.id) ?? null);
       let run = prior;
       if (!run) {
         for (const obligationId of item.obligationIds) {
@@ -532,6 +564,7 @@ export class KanbanProvider extends Service {
           expectedPolicyRef: resolved.value.policy.ref,
           expectedPlanRef: resolved.value.plan.ref,
           selectedFiles: requestedSelection,
+          ...(methodSourcesByItem.has(item.id) ? { methodSourceRef: methodSourcesByItem.get(item.id)! } : {}),
         });
         await execution.dispose();
         if (!result.ok) return { run: null, outcome: result };
@@ -932,6 +965,7 @@ function findCurrentRun(
   resolved: { policy: Versioned<PolicyBody>; plan: Versioned<PlanBody> },
   itemId: string,
   context: GateV2HookContext,
+  methodSourceRef: string | null,
 ): RunRecord | null {
   const matches = [...contracts.runs.values()].filter(run =>
     run.chainId === task.chainId && run.taskId === task.id && run.origin === 'd-gate'
@@ -941,6 +975,7 @@ function findCurrentRun(
     && run.before.worktreeDir === context.worktreeDir
     && run.before.branch === context.branch
     && run.before.headSha === context.commitHash
+    && (contracts.pendingRuns.get(run.requestId)?.request.request.methodSourceRef ?? null) === methodSourceRef
     && run.before.inputDigest === run.after.inputDigest);
   for (const run of matches.sort((left, right) => right.endedAt - left.endedAt)) {
     const assessments = [...contracts.assessments.values()]

@@ -139,7 +139,7 @@ async function routeFor(
   onMergeConfirmed?: (chainId: string) => Promise<'merged' | 'failed' | 'skipped'>,
   agents?: { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined },
   connection?: { operator?: { id: string }; browserPeer?: { id: string }; admit(request: unknown): unknown },
-  runtimeServices?: { agents?: unknown; terminals?: unknown; subagents?: unknown },
+  runtimeServices?: { agents?: unknown; terminals?: unknown; jobs?: unknown; subagents?: unknown },
 ) {
   const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
@@ -924,7 +924,15 @@ describe('kanban HTTP bridge', () => {
   it('continues an epoch-bound V2 blocker through the admitted board disposition service', async () => {
     const dir = newTempDir('runtime-board-unblock-');
     const fixture = contractFixture();
+    const priorBin = process.env.OCR_OCR_BIN;
     try {
+      // The only environment obstacle with a verified release condition is the
+      // OCR preflight: the service re-probes the executable and binds the proof
+      // to the current facts. A generic environment obstacle is an
+      // interruption, not a blocked card.
+      const cli = join(dir, 'ocr-unavailable');
+      writeFileSync(cli, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      process.env.OCR_OCR_BIN = cli;
       const store = new FileEventStore(join(dir, 'events'));
       let service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
       const approval = {
@@ -941,15 +949,15 @@ describe('kanban HTTP bridge', () => {
       }]);
       service = new KanbanService(store);
       const task = await seedV2TaskFact(service, {
-        chainId: chain.id, id: 'board-unblock-task', title: 'worker', assignee: 'w', mode: 'execute',
+        chainId: chain.id, id: 'board-unblock-task', title: 'DT reviewer', assignee: 'dt', mode: 'review-impl',
       });
       const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
       const round = await service.openRuntimeRound(target);
       const identity = await service.reserveRuntimeAttempt(target, round.id);
-      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
-        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
-      });
-      await service.blockRuntimeTask(identity, 'operator requested stop', 'environment-unavailable');
+      // The OCR preflight blocker is recorded while the attempt is still
+      // reserved: the review never started, so no session exists yet.
+      await service.blockRuntimeTask(identity, 'review-tool-unavailable: ocr preflight unavailable',
+        'environment-unavailable', { kind: 'ocr-preflight-unavailable', cwd: fixture.tempDir });
       const blocked = service.snapshotSync().tasks.get(task.id)!;
       expect(blocked.status).toBe('blocked');
       expect(blocked.blockedEpochId).toEqual(expect.any(String));
@@ -973,7 +981,6 @@ describe('kanban HTTP bridge', () => {
           kill: vi.fn(async () => true),
         },
         subagents: {
-          waitForChildren: vi.fn(async () => true),
           listDescendants: vi.fn(() => []),
         },
       };
@@ -989,10 +996,20 @@ describe('kanban HTTP bridge', () => {
       const missingBinding = await postAction(route, { ...request, requestId: '', expectedBlockEpochId: '' });
       expect(missingBinding.status).toBe(400);
       expect(hostAgent.cancel).not.toHaveBeenCalled();
+      // The condition is not proven yet, so the board must not release the card.
+      const unproven = await postAction(route, request);
+      expect(unproven.status).toBe(409);
+      expect(unproven.body).toMatchObject({ error: 'condition-unverified' });
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+      expect(hostAgent.cancel).not.toHaveBeenCalled();
+
+      // The OCR executable now responds, so the system re-probes it and the
+      // release is bound to that exact proof.
+      writeFileSync(cli, '#!/bin/sh\nprintf "1.13.1\\n"\n', { mode: 0o755 });
       const result = await postAction(route, request);
       expect(result.status).toBe(200);
       expect(result.body).toMatchObject({ ok: true, disposition: 'continue' });
-      expect(admit).toHaveBeenCalledTimes(2);
+      expect(admit).toHaveBeenCalledTimes(3);
       expect(hostAgent.cancel).toHaveBeenCalledOnce();
       const afterFirst = service.snapshotSync();
       expect(afterFirst.tasks.get(task.id)?.status).toBe('ready');
@@ -1003,6 +1020,7 @@ describe('kanban HTTP bridge', () => {
       expect(afterFirst.events.find(event => event.kind === 'task/unblocked' && event.taskId === task.id)
         ?.payload['runtimeDisposition']).toMatchObject({
         requestId: request.requestId, blockEpochId: blocked.blockedEpochId, peerId: 'owner',
+        condition: { kind: 'ocr-preflight-available', version: '1.13.1', binPath: cli },
       });
 
       const replay = await postAction(route, request);
@@ -1022,6 +1040,8 @@ describe('kanban HTTP bridge', () => {
       expect(reopened.tasks.get(task.id)?.status).toBe('ready');
       expect(reopened.events.filter(event => event.kind === 'task/unblocked' && event.taskId === task.id)).toHaveLength(1);
     } finally {
+      if (priorBin === undefined) delete process.env.OCR_OCR_BIN;
+      else process.env.OCR_OCR_BIN = priorBin;
       await fixture.dispose();
     }
   });
@@ -1078,9 +1098,14 @@ describe('kanban HTTP bridge', () => {
         confidence: 'verified' as const, detail: 'user cancelled', evidenceRefs: [],
       };
       await svc.interruptRuntime(identity, interruption);
+      const continuationHost = {
+        agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+        jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }) },
+        subagents: { listDescendants: async () => [] },
+      };
       const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
         browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
-      });
+      }, continuationHost);
       const snapshot = mockRes();
       await route!.handler(mockReq('GET', '/kanban/board'), snapshot.res);
       const wire = JSON.parse(snapshot.body());

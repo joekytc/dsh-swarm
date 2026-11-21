@@ -1,5 +1,7 @@
 import type { Ref, RunAssessment, RunRecord } from './execution-contract.js';
 import type { BoardState } from './types.js';
+/** The latest persisted run in event order is a recorded fact, not a live filesystem proof. */
+export declare function latestRecordedCodeDigest(state: BoardState, taskId: string): string | null;
 /**
  * Selects the latest applicable assessment for each active automated item.
  * Historical failures remain durable, but only current execution evidence may

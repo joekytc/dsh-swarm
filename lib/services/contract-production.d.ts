@@ -16,6 +16,8 @@ export interface ContractProductionDeps {
 }
 export interface ContractProductionExecution extends ContractExecution {
     verifyCurrentInputs(run: RunRecord): Promise<boolean>;
+    /** Verify the recorded input bytes still match the anchored D worktree before applying a revision. */
+    verifyRevisionSnapshot(run: RunRecord): Promise<boolean>;
     /** Replay the run's controlled inputs after D has completed, for the downstream DT review boundary. */
     verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
     /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */

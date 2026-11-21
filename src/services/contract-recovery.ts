@@ -291,7 +291,7 @@ export function createContractRecovery(ports: ContractRecoveryPorts): RecoverySe
         }
         return { ok: true, value: structuredClone(checkpoint) };
       }
-      if (state.taskStatus !== 'running') return resultFailure('correctable', 'd-task-not-running', 'Only the active D task can request a method revision');
+      if (state.taskStatus !== 'running') return resultFailure('correctable', 'd-task-not-running', 'Only the active D task can request a formal plan amendment');
       if (!same(state.active, { policyRef: candidate.policyRef, planRef: candidate.planRef })
         || state.codeDigest !== candidate.codeDigest) {
         return resultFailure('needs-evidence', 'candidate-context-stale', 'Rebuild the candidate from current policy, plan, and code evidence');

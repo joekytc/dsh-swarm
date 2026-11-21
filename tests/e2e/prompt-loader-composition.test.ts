@@ -146,7 +146,8 @@ describe('published dsh-swarm prompt composition', () => {
     expect(messages.pt).toContain('review_evidence={verdict,issues}');
     expect(messages.pt).toContain('需求映射、完整性、逻辑一致性、结构准备度');
     expect(messages.dt).toContain('## Legacy execution contract');
-    expect(messages.dt).toContain('review-tool-unavailable');
+    expect(messages.dt).toContain('OCR 不可用或失败不阻塞 DT');
+    expect(messages.dt).not.toContain('缺少评审引擎才 block review-tool-unavailable');
     expect(messages.dt).toContain('不重跑 D 任意命令');
     // The D legacy duties are compensation for the removed stage kernel, so
     // the delegation rule has to survive at the packaged level too.
@@ -183,7 +184,7 @@ describe('published dsh-swarm prompt composition', () => {
       ## Legacy execution contract
       - KB mode=not-applicable
       - Legacy 实证范围：D 的交付提交/worktree、范围、规格映射、构建/类型检查和测试证据；如果缺少 D 闸记录，把执行标为 unverified，不重跑 D 任意命令。
-      - 按当前注入的 reviewEngine.mode 使用 ocr_review；托管不可用时只按合同允许的委托只读评审，缺少评审引擎才 block review-tool-unavailable。
+      - target 可解析时优先按当前 reviewEngine.mode 使用 ocr_review；OCR 不可用或失败不阻塞 DT，应根据批准目标、diff、源码调用链和真实验证证据独立只读评审并记录 OCR 状态及依据，证据不足不得自动通过。target 未解析仍按 target-branch-unresolved 处理。
       - 交付 review_evidence={verdict,issues,...}。legacy test 形状必须为 test = { exit: 0, runner: "<D 声明的 runner>" }；critical/high 问题须附定位、触发、依据、影响与真实证据，证据文件首行为 [exit code: N]。
       - Red evidence 可用测试提交早于实现、同提交 tdd.red.exit!=0 或真实输出证明；只读核对 tasks.md，不代勾、不修源码、不提交、不注入凭据。
       - 按系统反馈处理可纠正的字段与引用；能力故障先恢复，权限或批准边界变化交既定流程，不绕过 ToolGuard。
@@ -201,7 +202,7 @@ describe('published dsh-swarm prompt composition', () => {
       - target_branch=main（source=approved SpecCard.targetBranch）
       ## 评审引擎（配置事实，唯一权威；禁止从历史交接推断）
       - reviewEngine.mode = managed（managed: provider=fixture model=fixture-model）
-      - 托管：调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>} 一次取归一化 findings；仅当工具返回「托管未配置」指引或 status !== 'completed' 时才静默改走委托（preview → rule → git diff 自评）
+      - 托管：优先调 ocr_review{sub:'managed', from:'main', to:<metadata.branch>}；OCR 缺失或失败时按工具指引直接依据 git diff、源码与真实验证证据独立评审，记录 OCR 状态。
       - 测试验收范围以 SpecCard 冻结的 TddPlan 为准；成功的 D 闸会把实际执行的 runner/command/source 规范回 D handoff，review_evidence.test.runner 必须与该 canonical runner 一致（D 无 runner 声明时回落 vitest）。D 卡 complete 本身不证明闸已执行。下方 system gate summary 中，只有 task/gate-passed 证明系统已执行冻结 command（含按 tdd.test_files 展开的占位符）并接受结果；task/gate-skipped 或无事件为 unverified；task/gate-failed 可能是执行前置门失败或命令失败，不能单凭事件类型推断执行。系统闸判据：超时优先归环境类；超时以外任何非空 signal 都打回，不论退出码；仅无退出码且无 signal 才归环境类；ShellExecutor 缺失或调用被拒也归环境类；任何非零退出码（包括 126/127、command not found）都打回。summary 不含 event detail 或命令输出；不得从 D complete/handoff 推断命令已运行，不得重跑任意 D 命令或绕过 DT 只读 ToolGuard。仅使用 DT 允许的只读证据；无法独立核实命令范围或结果时如实说明缺证，并仍须独立评估验证范围与证据充分性。全量结果仅留痕不阻断，禁止以范围外基线失败否定任务相关验证。
       - 历史 handoff / 旧链交接里的「托管未配置 / 回落委托」等叙述属过期事实，不得当现状。
 

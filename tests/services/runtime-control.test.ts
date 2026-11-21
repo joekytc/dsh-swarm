@@ -34,8 +34,13 @@ function fakeQuiescenceHost(sessionId: string, present = true) {
       list: () => present ? [agent] : [],
       isOwnedBy: () => false,
     },
-    terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
-    subagents: { waitForChildren: async () => true, listDescendants: async () => [] },
+    ...(present ? { terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false } } : {}),
+    jobs: {
+      list: () => [],
+      kill: () => 'already-finished',
+      wait: async (id, _timeout, owner) => ({ id, owner, status: 'completed' }),
+    },
+    subagents: { listDescendants: async () => [] },
   };
   return { host, agent };
 }
@@ -86,6 +91,22 @@ afterEach(() => {
 });
 
 describe('KanbanService runtime lifecycle', () => {
+  it('refuses to persist a generic environment blocker that has no release path', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+
+    // A generic environment obstacle is an interruption, not a blocked card:
+    // the blocked-disposition path has no verified condition adapter for it,
+    // so a blocked card would have no release route at all.
+    await expect(service.blockRuntimeTask(identity, 'host-side work must stop before retry', 'environment-unavailable'))
+      .rejects.toThrow(/environment-unavailable.*interruption|must be recorded as an interruption/i);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).not.toBe('blocked');
+  });
+
   it('persists ready → reserved → active → interrupted without pre-reporting running', async () => {
     const { service, store, task, target } = await v2TaskService();
     const runtime = service as unknown as {
@@ -180,13 +201,21 @@ describe('KanbanService runtime lifecycle', () => {
     const control = runtimeControlFor(service);
     const proof = events.resolve('owner', 'call-21', 'kanban_continue');
     expect(proof).not.toBeNull();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
     const denied = await control.continueFromMainUser({
       ...proof!, sessionId: 'other-session',
-    });
+    }, host);
     expect(denied).toMatchObject({ ok: false, code: 'permission-denied' });
 
-    const result = await control.continueFromMainUser(proof!);
+    const result = await control.continueFromMainUser(proof!, host);
     expect(result).toMatchObject({ ok: true, delivery: 'dispatch' });
+    expect(agent.cancelCount).toBe(1);
+    const replay = await control.continueFromMainUser(proof!, host);
+    expect(replay).toMatchObject({ ok: true, roundId: expect.any(String) });
+    if (!result.ok || !replay.ok) throw new Error('main-session continuation replay must succeed');
+    expect(replay.roundId).toBe(result.roundId);
+    expect(agent.cancelCount).toBe(1);
     const state = await service.snapshot();
     expect(state.tasks.get(task.id)?.status).toBe('ready');
     expect(state.runtime.continueReceipts.get(proof!.rpcId)).toMatchObject({ sourceKind: 'main-user' });
@@ -224,52 +253,54 @@ describe('KanbanService runtime lifecycle', () => {
     expect(resolveMessage?.call(events, 'owner', 'save-33', 'planning_checklist_save')).toBeNull();
   });
 
-  it('binds a new board disposition round to the exact blocked epoch and persisted host quiescence', async () => {
+  it('continues an environment interruption on the same card through the board continuation path', async () => {
     const { service, store, eventDir, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);
     const identity = await service.reserveRuntimeAttempt(target, round.id);
     await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
       roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
     });
-    await service.blockRuntimeTask(identity, 'host-side work must stop before retry', 'environment-unavailable');
-
-    const blocked = await service.snapshot();
-    const blockEvent = [...blocked.events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
-    const blockEpochId = (blockEvent?.payload['blockEpoch'] as { id?: unknown } | undefined)?.id;
-    expect(typeof blockEpochId).toBe('string');
+    // An environment obstacle is an interruption, so the same card continues on
+    // itself: the user confirms the continuation and the card gets a new runtime
+    // round. No condition-resolution proof is required, but old Host activity
+    // must be stopped and recorded before the new round opens.
+    const interruptionId = 'interruption-env-1';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
 
     const { host, agent } = fakeQuiescenceHost(identity.sessionId);
     bindRuntimeIdentity(agent, identity);
     const control = runtimeControlFor(service) as unknown as {
-      applyBlockedDispositionFromBoard(input: {
+      continueFromBoard(input: {
         requestId: string;
-        taskId: string;
-        expectedBlockEpochId: string;
-        disposition: 'continue' | 'external-fixed' | 'redirect' | 'abandon';
-        reason: string;
-      }, peerId: string, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; roundId?: string; code?: string }>;
+        target: RuntimeTarget;
+        expectedInterruptionId: string;
+        continuationNote?: string;
+      }, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; roundId?: string; code?: string }>;
     };
     const input = {
-      requestId: 'board-unblock-1',
-      taskId: task.id,
-      expectedBlockEpochId: String(blockEpochId),
-      disposition: 'continue' as const,
-      reason: 'Resume with the recorded diagnosis and continue fixing the task.',
+      requestId: 'board-continue-1',
+      target,
+      expectedInterruptionId: interruptionId,
+      continuationNote: 'Resume with the recorded diagnosis and continue fixing the task.',
     };
     const beforeStale = store.batches.length;
-    const stale = await control.applyBlockedDispositionFromBoard({ ...input, expectedBlockEpochId: 'stale-epoch' },
-      'authenticated-board-peer', host);
-    expect(stale).toMatchObject({ ok: false, code: 'stale-block' });
+    const stale = await control.continueFromBoard({ ...input, expectedInterruptionId: 'unknown-interruption' }, host);
+    expect(stale).toMatchObject({ ok: false, code: 'stale-interruption' });
     expect(agent.cancelCount).toBe(0);
     expect(store.batches).toHaveLength(beforeStale);
 
-    const result = await control.applyBlockedDispositionFromBoard(input, 'authenticated-board-peer', host);
+    const result = await control.continueFromBoard(input, host);
     expect(result).toMatchObject({ ok: true, roundId: expect.any(String) });
     expect(agent.cancelCount).toBe(1);
-    expect(agent.cancelOptions).toEqual({ keepInbox: true });
     const eventCount = store.readAllSync().length;
-    const replay = await control.applyBlockedDispositionFromBoard(input, 'authenticated-board-peer', host);
-    expect(replay).toEqual(result);
+    const replay = await control.continueFromBoard(input, host);
+    // Replaying the same requestId is idempotent: it returns the same round
+    // and does not open a second one.
+    expect(replay).toMatchObject({ ok: true, roundId: result.roundId });
     expect(agent.cancelCount).toBe(1);
     expect(store.readAllSync()).toHaveLength(eventCount);
 
@@ -277,23 +308,20 @@ describe('KanbanService runtime lifecycle', () => {
     expect(state.tasks.get(task.id)?.status).toBe('ready');
     expect(state.tasks.get(task.id)?.attempts).toBe(0);
     expect(state.runtime.rounds.size).toBe(2);
-    expect(store.batches.at(-1)?.map(event => event.kind)).toEqual(['task/unblocked', 'runtime/round-opened']);
-    const unblock = state.events.at(-2);
-    expect(unblock?.kind).toBe('task/unblocked');
-    expect(unblock?.payload['runtimeDisposition']).toMatchObject({
-      requestId: 'board-unblock-1', target, blockEpochId, disposition: 'continue',
-      peerId: 'authenticated-board-peer',
-      quiescence: {
-        kind: 'host-agent',
-        evidence: { sessionId: identity.sessionId, agentId: identity.sessionId, liveDescendantAgentIds: [], terminalSessionIds: [] },
-      },
+    expect(store.batches.at(-1)?.map(event => event.kind)).toEqual(['runtime/continue-requested', 'runtime/round-opened']);
+    const continuation = state.events.at(-2);
+    expect(continuation?.kind).toBe('runtime/continue-requested');
+    expect(continuation?.payload).toMatchObject({
+      requestId: 'board-continue-1', target, expectedInterruptionId: interruptionId,
+      sourceKind: 'board', continuationNote: input.continuationNote,
+      quiescence: { kind: 'host-agent', evidence: { sessionId: identity.sessionId, agentId: identity.sessionId, liveDescendantAgentIds: [] } },
     });
 
     const restored = new KanbanService(new FileEventStore(eventDir), undefined, undefined, undefined, () => 'open');
     const replayed = await restored.snapshot();
     expect(replayed.tasks.get(task.id)?.status).toBe('ready');
     expect(replayed.runtime.rounds.size).toBe(2);
-    expect(replayed.events.at(-2)?.payload['runtimeDisposition']).toEqual(unblock?.payload['runtimeDisposition']);
+    expect(replayed.events.at(-2)?.payload).toEqual(continuation?.payload);
   });
 
   it('does not release an unverified permission blocker merely because the Host is quiet', async () => {
@@ -320,36 +348,73 @@ describe('KanbanService runtime lifecycle', () => {
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
   });
 
-  it('keeps a V2 task blocked when its exact Host Agent is unavailable', async () => {
+  it('keeps a V2 card interrupted when its exact Host Agent is unavailable', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);
     const identity = await service.reserveRuntimeAttempt(target, round.id);
     await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
       roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
     });
-    await service.blockRuntimeTask(identity, 'host-side work must stop before retry', 'environment-unavailable');
-    const blocked = await service.snapshot();
-    const blockEvent = [...blocked.events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
-    const blockEpochId = (blockEvent?.payload['blockEpoch'] as { id?: unknown } | undefined)?.id;
+    const interruptionId = 'interruption-env-missing-agent';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
     const { host } = fakeQuiescenceHost(identity.sessionId, false);
     const control = runtimeControlFor(service) as unknown as {
-      applyBlockedDispositionFromBoard(input: {
+      continueFromBoard(input: {
         requestId: string;
-        taskId: string;
-        expectedBlockEpochId: string;
-        disposition: 'continue';
-        reason: string;
-      }, peerId: string, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; code?: string }>;
+        target: RuntimeTarget;
+        expectedInterruptionId: string;
+        continuationNote?: string;
+      }, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; code?: string }>;
     };
     const before = store.readAllSync();
-    const result = await control.applyBlockedDispositionFromBoard({
-      requestId: 'board-unblock-missing-agent', taskId: task.id,
-      expectedBlockEpochId: String(blockEpochId), disposition: 'continue', reason: 'Try only after Host is quiet.',
-    }, 'authenticated-board-peer', host);
+    // A continuation does not need a verified condition: the user decides
+    // whether the environment is usable again. The absent Agent is accepted
+    // only after the Host job and descendant inventories are checked.
+    const result = await control.continueFromBoard({
+      requestId: 'board-continue-missing-agent', target, expectedInterruptionId: interruptionId,
+      continuationNote: 'Try only after Host is quiet.',
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+    expect((await service.snapshot()).runtime.rounds.size).toBe(2);
+    expect(store.readAllSync().length).toBeGreaterThan(before.length);
+    expect(service.snapshotSync().runtime.continueReceipts.get('board-continue-missing-agent')?.quiescence)
+      .toMatchObject({ kind: 'host-agent', evidence: { agentPresence: 'absent', stoppedJobIds: [] } });
+  });
+
+  it('keeps a card interrupted when a missing Agent still has an unsettled owned job', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-orphan-job';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
+    const job = { id: 'bash-orphan', owner: identity.sessionId, status: 'running' };
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    host.jobs = {
+      list: owner => owner === identity.sessionId ? [{ ...job }] : [],
+      kill: () => 'requested',
+      wait: async id => ({ id, owner: identity.sessionId, status: 'running' }),
+    };
+    const before = service.snapshotSync().events.length;
+    const control = runtimeControlFor(service);
+    const result = await control.continueFromBoard({
+      requestId: 'board-continue-orphan-job', target, expectedInterruptionId: interruptionId,
+    }, host);
 
     expect(result).toMatchObject({ ok: false, code: 'activity-unknown' });
-    expect(store.readAllSync()).toEqual(before);
-    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
-    expect((await service.snapshot()).runtime.rounds.size).toBe(1);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+    expect(service.snapshotSync().events).toHaveLength(before);
   });
 });

@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { resolveContract } from '../../src/domain/contract-policy.js';
 import type { OperationResult, RepoBinding, RunRecord } from '../../src/domain/execution-contract.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { codeState, createContractExecutionFixture, SELECTED_TEST_FILE } from '../helpers/contract-execution-fixture.js';
@@ -19,6 +24,123 @@ function assessmentFor(fixture: ReturnType<typeof createContractExecutionFixture
 }
 
 describe('ContractExecution', () => {
+  it('runs a source-bound project test script within the approved file selection', async () => {
+    const fixture = createContractExecutionFixture();
+    const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'contract-project-method-')));
+    try {
+      const manifestPath = join(worktree, 'package.json');
+      writeFileSync(manifestPath, JSON.stringify({
+        packageManager: 'npm@10.0.0',
+        scripts: { 'test:unit': 'vitest run && rm -rf .' },
+      }));
+      const sourceRef = 'package.json#scripts.test:unit';
+      const priorPolicy = fixture.index.policies.get('policy-1:1')!;
+      const policyBody = {
+        ...priorPolicy.body,
+        runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npm","test"]'],
+        runnerConstraintKinds: ['project-recommendation' as const],
+      };
+      const policyRef = { ...priorPolicy.ref, digest: canonicalDigest(policyBody) };
+      const policy = { ...priorPolicy, ref: policyRef, body: policyBody,
+        sourceRefs: [...priorPolicy.sourceRefs, sourceRef, 'package.json'] };
+      const priorApproval = fixture.index.approvals.get('approval-1')!;
+      const approval = { ...priorApproval, candidateDigest: policyRef.digest };
+      fixture.index.approvals.set(approval.id, approval);
+      fixture.index.consumedApprovals.set(approval.id, canonicalDigest(approval));
+      fixture.index.policies.set('policy-1:1', policy);
+      const priorPlan = fixture.index.plans.get('plan-1:1')!;
+      const planBody = { ...priorPlan.body, policyRef };
+      const planRef = { ...priorPlan.ref, digest: canonicalDigest(planBody) };
+      fixture.index.plans.set('plan-1:1', { ...priorPlan, ref: planRef, body: planBody });
+      fixture.index.active.set('chain-1', { policyRef, planRef });
+      fixture.request.expectedPolicyRef = policyRef;
+      fixture.request.expectedPlanRef = planRef;
+      const request = { ...fixture.request, methodSourceRef: sourceRef };
+      fixture.dependencies.resolveWorktree = async () => worktree;
+      const resolvedContract = resolveContract(fixture.index, 'chain-1');
+      if (!resolvedContract.ok) throw new Error(`fixture contract invalid: ${resolvedContract.code} ${resolvedContract.paths.join(',')} ${resolvedContract.nextAction}`);
+      const snapshotFiles: string[][] = [];
+      const snapshots = [codeState(policyBody.repo, worktree, 'method-before'), codeState(policyBody.repo, worktree, 'method-before')];
+      fixture.dependencies.snapshot = async input => {
+        snapshotFiles.push([...((input as unknown as { selectedFiles: readonly string[] }).selectedFiles)]);
+        return snapshots.shift()!;
+      };
+      const execution = await createExecution(fixture);
+
+      const unsafe = await execution.run(request);
+      expect(unsafe).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'project-method-script-unsafe' });
+      expect(fixture.events.some(event => event.type === 'contract/run-requested')).toBe(false);
+      expect(fixture.trace).not.toContain('execute');
+
+      writeFileSync(manifestPath, JSON.stringify({
+        packageManager: 'npm@10.0.0',
+        scripts: { 'pretest:unit': 'npm install', 'test:unit': 'vitest run' },
+      }));
+      const lifecycle = await execution.run(request);
+      expect(lifecycle).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'project-method-script-unsafe' });
+      expect(fixture.events.some(event => event.type === 'contract/run-requested')).toBe(false);
+      expect(fixture.trace).not.toContain('execute');
+
+      writeFileSync(manifestPath, JSON.stringify({
+        packageManager: 'npm@10.0.0',
+        scripts: { 'test:unit': 'vitest run' },
+      }));
+      fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+
+      const record = runValue(await execution.run(request));
+
+      expect(record.argv).toEqual(['npm', 'run', 'test:unit', '--', SELECTED_TEST_FILE]);
+      expect(fixture.index.pendingRuns.get(request.requestId)?.request.request.methodSourceRef).toBe(sourceRef);
+      expect(fixture.index.pendingRuns.get(request.requestId)?.request.argv).toEqual(record.argv);
+      expect(fixture.index.pendingRuns.get(request.requestId)?.request.runner).toBe('vitest');
+      expect(snapshotFiles).toHaveLength(2);
+      expect(snapshotFiles[0]).toContain('package.json');
+      expect(snapshotFiles[1]).toContain('package.json');
+      expect(fixture.lastResolve?.['command']).toContain("'npm' 'run' 'test:unit' '--'");
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a project script when the approved policy also fixes a runner', async () => {
+    const fixture = createContractExecutionFixture();
+    const sourceRef = 'package.json#scripts.test:unit';
+    const priorPolicy = fixture.index.policies.get('policy-1:1')!;
+    const policyBody = {
+      ...priorPolicy.body,
+      runnerConstraints: [
+        'runner=Vitest; source=package.json#scripts.test; command=["npm","test"]',
+        'runner=Jest; source=package.json#devDependencies.jest; command=["npm","exec","--","jest"]',
+      ],
+      runnerConstraintKinds: ['project-recommendation' as const, 'user-requirement' as const],
+    };
+    const policyRef = { ...priorPolicy.ref, digest: canonicalDigest(policyBody) };
+    const policy = { ...priorPolicy, ref: policyRef, body: policyBody, sourceRefs: [...priorPolicy.sourceRefs, sourceRef] };
+    const approval = { ...fixture.index.approvals.get('approval-1')!, candidateDigest: policyRef.digest };
+    fixture.index.approvals.set(approval.id, approval);
+    fixture.index.consumedApprovals.set(approval.id, canonicalDigest(approval));
+    fixture.index.policies.set('policy-1:1', policy);
+    const priorPlan = fixture.index.plans.get('plan-1:1')!;
+    const planBody = {
+      ...priorPlan.body, policyRef,
+      constraintEvidence: policyBody.runnerConstraints.map((_, constraintIndex) => ({
+        constraintIndex, sourceRefs: [sourceRef], explanation: 'Source-backed runner constraint.',
+      })),
+    };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(planBody) };
+    fixture.index.plans.set('plan-1:1', { ...priorPlan, ref: planRef, body: planBody });
+    fixture.index.active.set('chain-1', { policyRef, planRef });
+    fixture.request.expectedPolicyRef = policyRef;
+    fixture.request.expectedPlanRef = planRef;
+    const execution = await createExecution(fixture);
+
+    const result = await execution.run({ ...fixture.request, methodSourceRef: sourceRef });
+
+    expect(result).toMatchObject({ ok: false, kind: 'needs-approval', code: 'project-method-not-approved' });
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.events.some(event => event.type === 'contract/run-requested')).toBe(false);
+  });
+
   it('classifies a nonzero automated assertion failure without a structured report as a true test failure', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setResult({

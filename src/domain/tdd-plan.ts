@@ -428,10 +428,12 @@ export function formatTddPlanCompact(plan: TddPlanV1): string {
     ? `mode=tdd runner=${runner.runner} command="${runner.command.join(' ')}" source=${runner.source} test_pattern=${runner.testPattern.join(',')}`
     : `mode=tdd runner=${plan.plan?.runner ?? ''} command="${(plan.plan?.command ?? []).join(' ')}" source=${plan.plan?.source ?? ''} test_files=${(plan.plan?.testFiles ?? []).join(',')} implementation_files=${(plan.plan?.implementationFiles ?? []).join(',')} bootstrap=writeFiles(${plan.plan?.writeFiles.length ?? 0}) install=${(plan.plan?.installCommand ?? []).join(' ')} probe=${(plan.plan?.probeCommand ?? []).join(' ')}`;
   return [
-    '## TddPlan (frozen test scope; gate runs canonical command)',
+    '## TddPlan (approved verification goals and scope)',
     head,
-    '- runner、测试范围、依赖与启动/配置影响已经批准。TDD gate 会按本卡冻结的 command/source 执行；若 command 含 {testFile}/{testFiles}，只用 tdd.test_files 展开。',
-    '- 执行记录里的 command/source 写法可以不同，但不能据此换 runner 或扩大测试范围；成功时系统会把 runner/command/source 规范成规格卡值。需要换 runner、测试范围、依赖、scripts 或测试配置时，停止并 kanban_block(reason=tdd-plan-review-required)，等主会话预检并取得用户确认。',
+    '- 测试目标、验证层次与批准范围保持不变。优先读取 Policy.runnerConstraintKinds：project-recommendation 表示依据当前项目证据的建议方法；user-requirement 表示必须遵守的用户要求；历史策略未标注时按 user-requirement 处理。',
+    '- 对 project-recommendation，只有现有项目规范能够证明的 runner 才可作为候选；不得添加依赖、scripts、测试配置或环境影响，也不得超出已批准测试目标、文件范围和选择规则。准确记录实际 runner、来源、命令、测试文件与结果。',
+    '- 若当前受控执行工具不能安全运行候选方法，不能用手工自述替代系统执行记录，也不能声称测试通过；保留错误和项目依据，经有限排查仍无法推进时转运行时中断并交接可选处理办法。不要把此情形写成需求 blocked 或申请整份计划二次批准。',
+    '- 用户要求的方法仍须遵守；确需改变验收目标、测试层次、范围、依赖或环境影响时，按对应确认边界处理。',
     '- existingRunner 的命令列出具体测试文件时，tdd.test_files 必须完全相同；命令只列模式/runner 默认范围时，tdd.test_files 的每个文件都必须落在批准模式内。',
     '- plan 模式新增业务源码必须在 implementation_files；bootstrap 只写 writeFiles，测试路径按 test_files；计划外依赖/scripts/测试配置/构建文件会被拒绝。',
   ].join('\n');
@@ -458,10 +460,10 @@ export function formatTddPlanFull(plan: TddPlanV1): string {
     lines.push(`- reason=${plan.unavailable.reason}`, `- evidence=${plan.unavailable.evidence.join('; ')}`);
   }
   if (plan.mode === 'unavailable') {
-    lines.push('- 本卡不运行测试；D 如实交代已尝试的验证与缺口，由 DT 复核；unavailable 本身不是 block 理由。');
+    lines.push('- 澄清阶段未确认 runner 不代表可以跳过检查：D 应先核对当前项目规范与受控执行能力；若仍找不到安全、范围匹配的方法，记录尝试、证据和选项，经有限排查后作为运行时中断交接。unavailable 本身不证明需求 blocked，也不证明验证通过。');
   } else if (!plan.docsOnly) {
-    lines.push('- 执行契约：系统闸执行卡片冻结的 command/source；占位符只按 D 的 tdd.test_files 安全展开。D 自报命令/source 写法不同不会授权替代命令。',
-      '- runner、测试范围、依赖、scripts/测试配置或启动影响需要变化时，必须停下并等主会话完成预检、取得用户确认、追加审计版本。');
+    lines.push('- 执行契约：以批准目标、验证层次与范围为准；实际 runner 约束按当前 Policy.runnerConstraintKinds 区分。project-recommendation 仍须由受控执行器支持并留存实跑记录，user-requirement 及未标注历史约束保持原样。',
+      '- bootstrap 计划中新增的依赖、文件、scripts、测试配置和启动影响仍受原批准限制；方法调整不授权这些额外变更。');
   }
   return lines.join('\n');
 }

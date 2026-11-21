@@ -71,6 +71,13 @@ export interface RoleContractRecovery {
      * the normal case — a continuation may carry no note at all.
      */
     continuationNote?: string | null;
+    /** Persisted system stop fact for a runtime continuation; separate from the human note. */
+    runtimeInterruption?: {
+        id: string;
+        code: string;
+        category: string;
+        detail: string;
+    } | null;
     /** Why the task was blocked. This is the block reason, not the unblock
      *  decision — the two are separate persisted facts. */
     blockReason?: string | null;

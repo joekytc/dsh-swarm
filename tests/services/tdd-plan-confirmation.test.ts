@@ -151,6 +151,7 @@ describe('scoped TDD approval', () => {
       repo: { repoDir: '/workspace/repo', commonGitDir: '/workspace/.git', baselineSha: 'base-sha', targetBranch: 'feature/contracts' },
       targets: [{ id: 'story-1', text: 'Preserve **behavior** [link](https://example.invalid) ~~strike~~ https://outside.invalid user@example.invalid with ``` fence', mandatory: true }],
       runnerConstraints: ['runner=vitest; source=package.json#devDependencies.vitest; command=["npx","vitest","run","{testFile}"]'],
+      runnerConstraintKinds: ['project-recommendation' as const],
       dependencyGrants: [
         { name: 'vitest', requestedRange: '^3', scope: 'project-dev', installDir: '.' },
         { name: 'jsdom', requestedRange: '^26', scope: 'project-dev', installDir: '.' },
@@ -225,7 +226,7 @@ describe('scoped TDD approval', () => {
     expect(captured?.questions).toHaveLength(1);
     const question = captured?.questions[0];
     const detail = question?.detail ?? '';
-    expect(question?.question).toContain('请逐项核对下面列出的仓库与分支、业务目标、可改文件');
+    expect(question?.question).toContain('请逐项核对下面列出的仓库与分支、业务目标、验证文件');
     expect(question?.question).toContain('仅批准保存该策略和清单');
     expect(question?.question).toContain('不会立即运行命令、安装依赖、推送或创建任务链');
     expect(detail).not.toContain('"policyCandidate"');
@@ -247,6 +248,7 @@ describe('scoped TDD approval', () => {
     expect(detail).toContain('验证方式：需先配置测试工具 vitest');
     expect(detail).toContain('测试命令：npx vitest run \\{testFile\\}');
     expect(detail).toContain('测试工具：vitest；配置依据：package\\.json\\#devDependencies\\.vitest');
+    expect(detail).toContain('拟分类：项目推荐');
     expect(detail).toContain('执行命令：npx vitest run \\{testFile\\}');
     expect(detail).toContain('安装依赖的命令（本次不会执行）：npm install \\-\\-save\\-dev vitest\\@\\^3 jsdom\\@\\^26');
     expect(detail).toContain('计划写入文件：vitest\\.config\\.ts');

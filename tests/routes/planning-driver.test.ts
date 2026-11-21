@@ -20,6 +20,40 @@ async function fresh() {
 }
 
 describe('planning driver (phase 0)', () => {
+  it.each([false, true])('injects bounded clarification and handoff rules in swarm=%s', swarm => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { swarm });
+    for (const rule of [
+      '本流程以插件返回的规划指引为准', '通用 grill-me skill 仅作提问技巧参考',
+      '不额外增加根目录文档、审批轮次或执行阶段',
+      '已明确的不重复问', '批准范围内的内部技术选择留给 P',
+      '正常流程、关键状态/输入变化、异常或边界处理', '可观察的验收示例',
+      '不适用项跳过', '不固定问题数量',
+      '用户已确认决定、来源事实、代理建议与待确认项',
+      '只重开受影响分支', '纯实现细节不升级成产品问题',
+      '逐项对照原始需求与已确认范围', '不新增“是否还有疑问”的固定确认轮次',
+      '暂停依赖该事实的分支', '独立且前提已明确的问题可继续',
+      '范围内各项目标写入 spec.user_stories', 'manifest.findings', '未决项写入 doubts',
+      '不提前写 P 的完整设计和实施步骤', '不只追加页面正文',
+    ]) expect(guidance, rule).toContain(rule);
+    expect(guidance).not.toContain('逐支拷问直至用户"没有任何疑问"');
+    expect(guidance).not.toContain('澄清中发现信息缺口 → 停止提问');
+  });
+  it('allows discussion of read PRD material while requiring gaps to be filled before final save', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+    expect(guidance).toContain('可根据已读内容继续澄清');
+    expect(guidance).toContain('不保存最终清单或建链');
+    expect(guidance).toContain('需求澄清清单 KB');
+    expect(guidance).not.toContain('采集不完整时不得开始澄清');
+  });
+  it('describes V2 admission as conditional on the configured mode', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { contractPolicyApproval: true });
+    expect(guidance).not.toContain('v2 建链待 T16');
+    expect(guidance).toContain('acceptance');
+    expect(guidance).toContain('closed');
+    expect(guidance).toContain('readiness');
+    expect(guidance).toContain('runnerConstraintKinds');
+    expect(guidance).toContain('bootstrap/新增依赖/未确认来源一律 user-requirement');
+  });
   it('guidance contains v5 flow (ten clarification rules: source, prd collect, scope, traceability)', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
     expect(guidance).toContain('# 阶段 0 规划对话（v5：grill-me frontier 分轮 + 需求澄清十规则）');
@@ -104,7 +138,7 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('已有 runner：复用现有测试命令，不再请用户选择框架');
     expect(guidance).toContain('无 runner：依据语言/框架证据推荐主流可运行方案');
     expect(guidance).toContain('新增依赖、测试配置与启动命令的影响');
-    expect(guidance).toContain('只问一次是否接受推荐方案');
+    expect(guidance).toContain('随完整清单在一次开工卡片中确认');
     expect(guidance).toContain("mode='tdd' 并填 plan.runner");
     expect(guidance).toContain('无安全可运行路径的具体证据');
   });
@@ -122,7 +156,9 @@ describe('planning driver (phase 0)', () => {
   it('routes optional MCP use and current-change Doc evidence with fallbacks', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
     expect(guidance).toContain('有 TAPD ID：优先用可见的 Tapd MCP 获取需求，失败或不可见时用 CDP');
-    expect(guidance).toContain('检索代码：可见时优先用 Semble/Codegraph，缺失时用本地搜索');
+    expect(guidance).toContain('检索代码：优先用可见的 Codegraph *_search 定位，再用 Bash/Grep 本地检索');
+    expect(guidance).toContain('YApi 接口文档优先用可见的 YApi MCP 搜索/读取工具，失败或不可见才用 CDP');
+    expect(guidance).toContain('飞书/企微文档优先用对应 CLI/skill，失败后才用 CDP');
     expect(guidance).toContain('工具失败时同样回退');
     expect(guidance).toContain('Semble/Codegraph 仅定位候选文件');
     expect(guidance).toContain('本地搜索回退也由只读 planning_research_code 子代理执行');

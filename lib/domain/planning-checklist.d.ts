@@ -17,6 +17,8 @@ export interface PrdCollectionEntry {
     blockedReason?: string;
     degraded?: boolean;
 }
+/** Final admission rejects explicit unresolved PRD entries without changing historical parsing. */
+export declare function unresolvedPrdErrors(checklist: unknown): string[];
 export interface PlaceholderEntry {
     target: string;
     value: string;
@@ -42,6 +44,12 @@ export interface PlanningClarification {
     requirementConfirmation?: RequirementConfirmation;
 }
 export interface PlanningChecklist {
+    /** Unapproved persisted planning data; never executable without explicit confirmation. */
+    status?: 'draft';
+    /** Unapproved proposal retained with a draft, never an authorization receipt. */
+    policyCandidate?: PolicyBody;
+    /** Immutable combined checklist/start decision, verified at the route boundary. */
+    startApprovalRef?: ArtifactRef;
     requirementName?: string | null;
     spec: SpecCardSections;
     manifest: PrefetchManifest;

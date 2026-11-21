@@ -1,4 +1,4 @@
-import { diffPlanningPolicies, diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, requestPlanningPolicyApproval, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
+import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { RuntimeUserInputEvidence, RuntimeUserMessageProof } from '../services/runtime-user-input.js';
 import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { canonicalDigest, type ArtifactRef, type ContractArtifactStore, type PolicyBody } from '../domain/execution-contract.js';
@@ -13,7 +13,7 @@ import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journa
 import type { KanbanService } from '../domain/kanban-service.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
-import { collectPlanningSourceRefs, parseChecklistJson, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { collectPlanningSourceRefs, parseChecklistJson, unresolvedPrdErrors, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
 import { resolveCapabilities, capabilityGaps, MCP_SERVERS, type CapabilityAction, type CapabilityGateResult, type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
@@ -27,6 +27,8 @@ import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';
 import type { PrefixRoutes } from '../config.js';
 import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
+import { buildPlanningPolicyCandidate } from '../domain/planning-policy-candidate.js';
+import { planningDraftSnapshot } from '../services/planning-start-confirmation.js';
 
 /** 工具运行时上下文（dsh-tools ToolRunContext 窄型）：agent loop 注入调用者 Agent 与取消信号。 */
 export interface PlanningExecContext {
@@ -230,6 +232,29 @@ function withChecklistDiagnostics<T extends ToolDefinition>(tool: T): T {
   return {
     ...tool,
     async execute(args, exec) {
+      if (args && typeof args === 'object' && typeof (args as { checklist?: unknown }).checklist === 'string') {
+        const encoded = (args as { checklist: string }).checklist;
+        if (encoded.length > 1_000_000) throw new ToolArgsError(['checklist exceeds the 1000000 character JSON limit']);
+        let parsed: unknown;
+        try { parsed = JSON.parse(encoded); }
+        catch { throw new ToolArgsError(['checklist must contain valid JSON; do not retry the unchanged text']); }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new ToolArgsError(['checklist JSON must decode to an object']);
+        const record = parsed as Record<string, unknown>;
+        if (Object.hasOwn(record, 'checklist')) {
+          if (Object.keys(record).some(key => !['checklist', 'policyCandidate', 'runnerScanRef', 'restoreRef'].includes(key))) {
+            throw new ToolArgsError(['checklist JSON envelope contains unsupported fields']);
+          }
+          const merged: Record<string, unknown> = { ...(args as Record<string, unknown>), checklist: record.checklist };
+          for (const key of ['policyCandidate', 'runnerScanRef', 'restoreRef']) {
+            if (record[key] === undefined) continue;
+            if (merged[key] !== undefined && canonicalDigest(merged[key]) !== canonicalDigest(record[key])) {
+              throw new ToolArgsError([`${key} conflicts with the encoded checklist envelope`]);
+            }
+            merged[key] = record[key];
+          }
+          args = merged as typeof args;
+        } else args = { ...(args as object), checklist: parsed } as typeof args;
+      }
       if (validateJsonSchemaValue(tool.parameters, args, '').length === 0) {
         return execute.call(tool, args, exec);
       }
@@ -238,10 +263,14 @@ function withChecklistDiagnostics<T extends ToolDefinition>(tool: T): T {
       } catch (error) {
         if (!(error instanceof ToolArgsError)) throw error;
         const checklist = (args as { checklist?: unknown } | null)?.checklist;
+        const schema = (tool.parameters as { properties?: { checklist?: { oneOf?: Array<Record<string, unknown>> } } }).properties?.checklist;
+        const objectSchema = schema?.oneOf?.find(branch => branch.type === 'object');
+        const details = objectSchema && checklist && typeof checklist === 'object'
+          ? validateJsonSchemaValue(objectSchema as never, checklist, 'checklist') : [];
         const hint = typeof checklist === 'string'
           ? 'checklist 必须是 JSON 对象，不要传 JSON 字符串。移除外层序列化，直接传对象。'
           : '请逐项修正以上字段路径；必填字段不能用其他字段代替。';
-        throw new ToolArgsError([...error.violations, `缺少必填或形状/值域错误。${checklistShape(checklist)}`, hint]);
+        throw new ToolArgsError([...error.violations, ...details, `缺少必填或形状/值域错误。${checklistShape(checklist)}`, hint]);
       }
     },
   } as T;
@@ -257,7 +286,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   const session = deps.ownerSessionId ?? 'session_main';
   const hardMcpDependenciesBySession = new Map<string, string[]>();
   const priorChecklistErrors = new Map<string, string[]>();
-  const SWARM_NEXT_STEP = '向用户征求确认；仅当用户回复含明确肯定语义（确认/开干/开跑/开始/go 等）才调 kanban_route{intent:\'openspec\'} 建链；模糊、岔开话题、只提修改意见 = 未确认，继续澄清。禁止未确认建链。';
+  const SWARM_NEXT_STEP = '展示草稿摘要和 ref，向用户征求确认：调 kanban_route{intent:"openspec"} 发起一次“确认清单并开工”卡片。不要先要求用户发聊天确认再二次弹卡；由系统在真实确认后建链，取消或服务不可用保留草稿。';
   const swarmNext = () => (deps.flowMode?.() === 'swarm' ? { nextStep: SWARM_NEXT_STEP } : {});
   // 能力探测只发生在澄清阶段；/openspec 与角色会话只读清单里冻结的快照。
   const ocrPackage = deps.ocrPackage ?? { packageName: OCR_PACKAGE, version: OCR_PACKAGE_VERSION };
@@ -305,14 +334,16 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     withChecklistDiagnostics(defineTool({
       name: 'planning_checklist_save',
-      description: 'Save the converged requirement-clarification checklist (structured schema) to KB, falling back to a temp dir if KB is unreachable. Optional policyCandidate is an untrusted P/user proposal, not approval: it must match the checklist repository, confirmed target branch, user stories, TDD dependencies and cited source files; the top-level human session must explicitly approve the exact candidate through userQuestions and the injected ContractArtifactStore must persist/read back the receipt before any checklist write. When contracts.v2Admission is acceptance/open, provide this candidate unless the checklist already carries a verified executionContract; otherwise the save is rejected. Never provide executionContract directly. If store/UI is unavailable, or confirmation is cancelled, timed out, malformed or changed, nothing is saved. restoreRef (optional) = existing KB page path to overwrite in place; a stored matching approval is verified and reused without asking again. A verified v2 contract remains blocked from /openspec admission until T16. On schema/domain errors, correct every reported field path; never retry unchanged payload. Example is only for a docs-only task with no PRD and no source; replace every placeholder with actual facts and use the correct TDD branch for the real task.\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
+      description: 'Save the complete requirement checklist and source-backed TDD method as an unapproved KB draft; KB-unreachable writes may use an explicitly reported temporary copy. Saving never asks for approval or creates tasks. checklist accepts an object or one JSON encoding; invalid JSON is not repaired. policyCandidate is optional: the service derives a reviewable proposal from the checklist when omitted. An explicit candidate is validated and retained, never treated as approval. After saving, show the checklist summary/ref and invoke kanban_route intent=openspec to present ONE actual checklist-and-start confirmation; do not ask the user for a preliminary chat confirmation. Cancellation or missing approval UI retains the saved draft. V2 creation still respects configured acceptance approval or open readiness admission; closed mode retains drafts without starting V2. restoreRef updates a scoped existing checklist; edits invalidate previous start authorization. Correct reported field paths before retrying.\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
       // schema 表达不了的语义（非空、确切键名、expected 语义映射）仍由 description + validatePlanningChecklist 承担。
       parameters: {
         checklist: {
-          type: 'object', required: true, additionalProperties: true,
+          required: true,
+          oneOf: [{ type: 'string', description: 'A single JSON encoding of the checklist; decoded once, then checked by the same domain rules.' }, {
+          type: 'object', additionalProperties: true,
           description: 'Structured PlanningChecklist. Shape is runtime-enforced by this schema; semantics not expressible in schema live in the description below.',
           properties: {
             requirementName: { type: 'string', description: 'Optional; page title 【需求】 source, same as task-card title' },
@@ -545,10 +576,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             greenfield: { type: 'boolean', description: 'Optional; true=greenfield (target dir has no .git), D-phase pre-req to git init; false/absent=existing repo' },
             targetBranch: { type: 'string', description: 'Optional; target branch = source of truth for the diff gate base and the merge target (upstream owns downstream). Whitelist [A-Za-z0-9._/-], no leading dash; empty/absent = not declared (gates fall back to the D-card body TARGET_BRANCH text).' },
           },
+          }],
         },
         policyCandidate: {
           type: 'object', additionalProperties: false,
-          description: 'Optional untrusted PolicyBody candidate from P/user. Exact shape only; every listed field except strictRedAudit is required and additional fields are rejected. When contracts.v2Admission is acceptance/open, provide this candidate unless the checklist already carries a verified executionContract. Targets must match user_stories one-to-one. For TDD, runnerConstraints must include exactly `runner=<runner>; source=<source>; command=<JSON argv>`; docs-only requires `tddPlan.docsOnly=true`. Set strictRedAudit=true only when the user explicitly requires a persisted expected-RED run for every automated item; otherwise a missing RED is recorded for DT as unproven. dependencyGrants must match the TDD plan; environmentEffects must enumerate each writeFile/installCommand. The tool displays the exact body and impact for explicit UI approval. Do not include executionContract or approval receipts here.',
+          description: 'Optional unapproved policy proposal with explicit sources. Usually omit: the server derives repeated fields from the verified checklist and TDD plan. If supplied, targets/branch/runner/dependencies must match that checklist. It is saved as draft data and reviewed only at the combined checklist/start confirmation. Never provide approval receipts or executionContract.',
           properties: {
             repo: {
               type: 'object', required: true, additionalProperties: false,
@@ -572,6 +604,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             },
             strictRedAudit: { type: 'boolean', description: 'Optional; true requires a persisted expected-RED run for every automated item.' },
             runnerConstraints: { type: 'array', required: true, items: { type: 'string' } },
+            runnerConstraintKinds: { type: 'array', description: 'Optional proposed classification aligned by index with runnerConstraints; the user reviews it with the policy. project-recommendation must match the source-backed TDD plan.', items: { type: 'string', enum: ['project-recommendation', 'user-requirement'] } },
             dependencyGrants: {
               type: 'array', required: true,
               items: {
@@ -631,11 +664,10 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
       async execute(args: { checklist: unknown; policyCandidate?: unknown; runnerScanRef?: unknown; restoreRef?: string }, exec?: PlanningExecContext) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_checklist_save');
-        const shapeErrors = [...validatePlanningChecklist(args.checklist), ...examplePlaceholders(args.checklist)];
+        throwIfAborted(exec?.signal);
+        const shapeErrors = [...validatePlanningChecklist(args.checklist), ...unresolvedPrdErrors(args.checklist), ...examplePlaceholders(args.checklist)];
         const sessionId = (exec?.agent?.session as { header?: { id?: unknown } } | undefined)?.header?.id;
         const key = typeof sessionId === "string" && sessionId ? sessionId : undefined;
-        const currentUserProof = key && typeof exec?.callId === "string"
-          ? deps.runtimeUserInput?.resolveMessage(key, exec.callId, 'planning_checklist_save') ?? null : null;
         const failChecklist = (errors: string[], evidenceFailure = false) => {
           const ids = [...new Set(errors.map(error => {
             const path = error.match(/checklist(?:\.[A-Za-z_]+|\[\d+\])+/)?.[0] ?? "checklist";
@@ -663,6 +695,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const verification = await verifyPlanningEvidence(target.targetDir, submitted.manifest);
         const verifiedErrors = [...validatePlanningChecklist(args.checklist, { verifiedPaths: verification.verifiedPaths, newSave: true }), ...examplePlaceholders(args.checklist)];
         if (verifiedErrors.length > 0) failChecklist(verifiedErrors, true);
+        if (verification.issues.length > 0) {
+          failChecklist(verification.issues.map(issue => `checklist.manifest: ${issue.code}${issue.path ? ` (${issue.path})` : ''}: ${issue.message}`), true);
+        }
         const verifiedAnchorKeys = new Set(verification.verifiedAnchors.map(anchor => anchor.path + "#" + anchor.lines));
         const verifiedAbsent = new Set(verification.verifiedAbsentPaths);
         const unverifiedAnchors: string[] = [];
@@ -743,7 +778,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               }, new Set(oldSourceRefs), oldScan ? {
                 ref: oldScan.ref,
                 context: { repoDir: target.targetDir, targetBranch: restoredBaselineChecklist.targetBranch?.trim() || oldContract.policy.body.repo.targetBranch, baselineSha: oldContract.policy.body.repo.baselineSha },
-              } : undefined, 0, restoredBaselineChecklist);
+              } : undefined, 0, restoredBaselineChecklist.startApprovalRef ? planningDraftSnapshot(restoredBaselineChecklist) : restoredBaselineChecklist);
               if (!oldVerified.ok || canonicalDigest(oldVerified.policy) !== canonicalDigest(oldContract.policy)) {
                 throw new Error(`[policy-baseline-${oldVerified.ok ? 'policy-mismatch' : oldVerified.reason}] Saved policy receipt could not be verified against its original checklist; nothing was saved.`);
               }
@@ -787,7 +822,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         let planningScope: PlanningScope | undefined;
         let principal: string | undefined;
         let runnerScanArtifact: { ref: ArtifactRef; record: RunnerScanArtifactRecord } | undefined;
-        if ((args.policyCandidate !== undefined || checklist.executionContract !== undefined || runnerScanRef) && !deps.contractArtifactStore) {
+        if ((checklist.executionContract !== undefined || runnerScanRef) && !deps.contractArtifactStore) {
           throw new Error('[service-unavailable] ContractArtifactStore is not injected; the policy candidate was not approved or saved.');
         }
         if ((args.policyCandidate !== undefined || runnerScanRef || checklist.executionContract) && !deps.tddPlanPreflight) {
@@ -800,6 +835,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         }
         if (deps.tddPlanPreflight) {
           const preflight = await deps.tddPlanPreflight(target.targetDir, checklist.targetBranch ?? null, checklist.tddPlan);
+          throwIfAborted(exec?.signal);
           preflightResult = preflight;
           tddPreflight = preflight;
           const baseline = preflight.baseline ?? null;
@@ -808,7 +844,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             targetBranch: checklist.targetBranch?.trim() || null,
             baselineSha: baseline?.sha ?? null,
           };
-          if (preflight.scan || runnerScanRef || args.policyCandidate !== undefined || checklist.executionContract || restoreRef) {
+          if (preflight.scan || runnerScanRef || checklist.executionContract || restoreRef || (deps.contractArtifactStore && exec?.agent)) {
             principal = planningSessionPrincipal(exec);
             planningScope = { sessionId: principal, repoDir: realpathSync(target.targetDir), targetBranch: scanContext.targetBranch, baselineSha: scanContext.baselineSha };
             pendingScan = await deps.service.readPendingRunnerScan(planningScope, principal);
@@ -924,12 +960,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const checklistDeltaEntries = verifiedBaseline
           ? diffPlanningChecklistSupplements(verifiedBaseline.checklist, approvalChecklist)
           : legacyChecklistRebind ? diffPlanningChecklistSupplements(undefined, approvalChecklist) : [];
-        let reusedPolicyDigest: string | undefined;
         if (verifiedBaseline) {
           executionContract = verifiedBaseline.executionContract;
-          reusedPolicyDigest = checklistDeltaEntries.length === 0 ? verifiedBaseline.executionContract.policy.ref.digest : undefined;
-        } else if (legacyPolicyBaseline) {
-          reusedPolicyDigest = legacyPolicyBaseline.executionContract.policy.ref.digest;
         } else if (executionContract) {
           const consistencyErrors = validatePolicyCandidateForChecklist(executionContract.policy.body, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
           if (consistencyErrors.length > 0) throw new Error('[policy-approval-invalid] ' + consistencyErrors.join('; ') + '. This checklist was not saved.');
@@ -942,128 +974,38 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               targetBranch: checklist.targetBranch?.trim() || null,
               baselineSha: preflightResult?.baseline?.sha ?? executionContract.policy.body.repo.baselineSha,
             },
-          } : undefined, 0, approvalChecklist);
+          } : undefined, 0, checklist.startApprovalRef ? planningDraftSnapshot(checklist) : approvalChecklist);
           if (!verification.ok) {
             if (pendingScan?.approval && verification.reason === 'invalid-contract') throw new Error('[runner-scan-pending-ref-conflict] The candidate differs from the approved checklist or its receipt; nothing was saved.');
             throw new Error(`[policy-${verification.reason}] The stored policy receipt is unavailable or does not match this session/checklist. This checklist was not saved.`);
           }
-          reusedPolicyDigest = verification.policy.ref.digest;
           executionContract = { version: 2, policy: verification.policy, approvalRef: executionContract.approvalRef };
         }
-        const candidatePolicyInput = args.policyCandidate
+        const candidatePolicyInput = args.policyCandidate ?? checklist.policyCandidate
           ?? (legacyChecklistRebind ? legacyPolicyCandidate : undefined)
-          ?? (verifiedBaseline && checklistDeltaEntries.length > 0 ? verifiedBaseline.executionContract.policy.body : undefined);
+          ?? verifiedBaseline?.executionContract.policy.body;
+        let draftPolicy: PolicyBody | undefined;
         if (candidatePolicyInput !== undefined) {
           const candidateErrors = validatePolicyCandidateForChecklist(candidatePolicyInput, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
-          if (candidateErrors.length > 0) throw new Error('[policy-candidate-invalid] ' + candidateErrors.join('; ') + '. Show the listed source conflict and correct the candidate; this checklist was not saved.');
-          const validatedCandidate = candidatePolicyInput as PolicyBody;
-          if (reusedPolicyDigest !== canonicalDigest(validatedCandidate) || checklistDeltaEntries.length > 0) {
-            const approvalSessionId = principal ?? planningSessionPrincipal(exec);
-            const candidateDigest = canonicalDigest(validatedCandidate);
-            const baselinePolicyBody = verifiedBaseline?.executionContract.policy.body ?? legacyPolicyBaseline?.executionContract.policy.body;
-            const delta = baselinePolicyBody ? diffPlanningPolicies(baselinePolicyBody, validatedCandidate) : undefined;
-            const deltaDigest = delta ? canonicalDigest(delta) : undefined;
-            const checklistDigest = canonicalDigest(approvalChecklist);
-            const checklistDeltaDigest = canonicalDigest({
-              baseDigest: verifiedBaseline ? canonicalDigest(verifiedBaseline.checklist) : null,
-              candidateDigest: checklistDigest,
-              entries: verifiedBaseline || legacyChecklistRebind ? checklistDeltaEntries : diffPlanningChecklistSupplements(undefined, approvalChecklist),
-            });
-            const hasVerifiedBaseline = verifiedBaseline !== undefined || legacyPolicyBaseline !== undefined;
-            const baselinePolicyDigest = verifiedBaseline?.executionContract.policy.ref.digest ?? legacyPolicyBaseline?.executionContract.policy.ref.digest;
-            const confirmationPhrase = hasVerifiedBaseline ? '确认本次策略补充' : '确认本次策略';
-            const impact = {
-              tddPlan: checklist.tddPlan ?? null, tddPreflight: preflightResult ?? null,
-              runnerScanArtifact: runnerScanArtifact ?? null, capabilities: capability.snapshot,
-              capabilityActions: capability.actions, targetBranch: checklist.targetBranch ?? null,
-            };
-            const continuationRequestDigest = canonicalDigest({ candidateDigest, baseDigest: baselinePolicyDigest ?? null,
-              deltaDigest: deltaDigest ?? null, checklistDigest, checklistDeltaDigest, impact, sourceRefs: approvalSourceRefs });
-            const pending = deps.policyApprovalContinuations?.get(approvalSessionId) ?? null;
-            let continuation: { proof: RuntimeUserMessageProof; pendingCallSeq: number; confirmationPhrase: string; candidateDigest: string; checklistDigest: string; checklistDeltaDigest: string } | undefined;
-            if (pending) {
-              const matchingReply = !!currentUserProof && currentUserProof.userSeq > pending.callSeq
-                && pending.requestDigest === continuationRequestDigest
-                && pending.candidateDigest === candidateDigest && pending.confirmationPhrase === confirmationPhrase
-                && pending.basePolicyDigest === baselinePolicyDigest
-                && pending.deltaDigest === deltaDigest
-                && pending.checklistDigest === checklistDigest
-                && pending.checklistDeltaDigest === checklistDeltaDigest
-                && currentUserProof.text.trim() === pending.confirmationPhrase;
-              if (matchingReply) {
-                deps.policyApprovalContinuations?.delete(approvalSessionId);
-                continuation = {
-                  proof: currentUserProof!, pendingCallSeq: pending.callSeq,
-                  confirmationPhrase: pending.confirmationPhrase, candidateDigest: pending.candidateDigest,
-                  checklistDigest, checklistDeltaDigest,
-                };
-              } else if (currentUserProof && currentUserProof.userSeq > pending.callSeq) {
-                deps.policyApprovalContinuations?.delete(approvalSessionId);
-              }
-            }
-            const approved = await requestPlanningPolicyApproval({
-              userQuestions: deps.userQuestions,
-              artifactStore: deps.contractArtifactStore,
-              policyCandidate: validatedCandidate,
-              context: { sessionId: approvalSessionId, repoDir: target.targetDir },
-              sourceRefs: approvalSourceRefs,
-              candidateChecklist: approvalChecklist,
-              ...(legacyChecklistRebind ? { legacyChecklistRebind: true } : {}),
-              ...(runnerScanArtifact ? { runnerScanRef: runnerScanArtifact.ref } : {}),
-              ...(verifiedBaseline && delta ? { baseline: verifiedBaseline, delta, checklistDelta: checklistDeltaEntries } : {}),
-              ...(legacyPolicyBaseline ? { legacyBaseline: legacyPolicyBaseline, delta: delta ?? [], checklistDelta: checklistDeltaEntries } : {}),
-              ...(continuation ? { continuation } : {}),
-              impact,
-              execution: exec,
-            });
-            if (!approved.ok && approved.reason === 'pending') {
-              if (!deps.runtimeUserInput || !deps.policyApprovalContinuations || !currentUserProof
-                || currentUserProof.sessionId !== approvalSessionId || currentUserProof.callId !== exec?.callId) {
-                throw new Error('[policy-approval-continuation-unavailable] Approval timed out without Host raw-user message proof; no approval receipt or checklist was saved. Re-open the approval UI when the verified same-session input service is available.');
-              }
-              deps.policyApprovalContinuations.put({
-                sessionId: approvalSessionId,
-                requestDigest: continuationRequestDigest,
-                candidateDigest, confirmationPhrase: approved.continuation.confirmationPhrase,
-                displayText: approved.continuation.displayText,
-                checklistDigest, checklistDeltaDigest,
-                callSeq: currentUserProof.callSeq, expiresAt: Date.now() + 30 * 60_000,
-                ...(baselinePolicyDigest ? { basePolicyDigest: baselinePolicyDigest } : {}),
-                ...(deltaDigest ? { deltaDigest } : {}),
-              });
-              return { ok: false, code: 'policy-approval-pending', pending: true,
-                confirmationPhrase: approved.continuation.confirmationPhrase,
-                message: approved.continuation.displayText,
-                guidance: '转告用户以上待确认内容；只有同一会话收到指定确认语后，才会重新核对并继续保存。' } as unknown as JsonValue;
-            }
-            if (!approved.ok) {
-              const diagnostic = 'diagnostic' in approved
-                ? ` Fields: ${approved.diagnostic.paths.join(', ') || '$'}. Next action: ${approved.diagnostic.nextAction}.`
-                : '';
-              throw new Error(`[${approved.reason}] Planning policy approval failed.${diagnostic} This checklist was not saved.`);
-            }
-            if (exec?.signal?.aborted) throw new Error('[policy-approval-cancelled] Approval was cancelled before the post-approval environment recheck; nothing was saved. Review the card, then resubmit only if still authorized.');
-            const recheck = await deps.tddPlanPreflight!(target.targetDir, checklist.targetBranch ?? null, checklist.tddPlan);
-            if (exec?.signal?.aborted) throw new Error('[policy-approval-cancelled] Approval was cancelled during the post-approval environment recheck; nothing was saved. Review the card, then resubmit only if still authorized.');
-            if (JSON.stringify(recheck) !== JSON.stringify(preflightResult)) {
-              throw new Error('[policy-candidate-stale] TDD/repository facts changed while the approval UI was open. Re-run preflight, update the candidate and ask again; nothing was saved.');
-            }
-            const recheckErrors = validatePolicyCandidateForChecklist(validatedCandidate, checklist, target.targetDir, recheck.baseline?.sha ?? null);
-            if (recheckErrors.length > 0) throw new Error('[policy-candidate-stale] ' + recheckErrors.join('; ') + '. Nothing was saved.');
-            executionContract = { version: 2, policy: approved.policy, approvalRef: approved.approvalRef };
-          }
-        }
-        const admissionMode = deps.v2AdmissionMode?.() ?? 'closed';
-        if (admissionMode !== 'closed' && !executionContract) {
-          throw new Error(`[execution-contract-v2-required] contracts.v2Admission=${admissionMode} requires an approved, readable executionContract before a checklist can be saved. Provide an exact PolicyBody policyCandidate for explicit user approval or restore a checklist with its approved contract. This checklist was not saved.`);
+          if (candidateErrors.length) throw new Error('[policy-candidate-invalid] ' + candidateErrors.join('; ') + '. This checklist was not saved.');
+          draftPolicy = structuredClone(candidatePolicyInput as PolicyBody);
+          if (!executionContract || canonicalDigest(draftPolicy) !== executionContract.policy.ref.digest
+            || checklistDeltaEntries.length > 0 || legacyChecklistRebind) executionContract = undefined;
         }
         let frozen: PlanningChecklist = {
           ...checklist, requirementName: checklist.requirementName ?? null, risks: checklist.risks ?? [],
+          ...(!executionContract ? { status: 'draft' as const } : {}),
           placeholders: checklist.placeholders ?? [], greenfield: checklist.greenfield ?? false,
           capabilities: capability.snapshot,
           ...(runnerScanRef ? { runnerScanRef } : {}),
           ...(executionContract ? { executionContract } : {}),
         };
+        if (executionContract) delete frozen.status;
+        else delete frozen.executionContract;
+        if (!executionContract && frozen.targetBranch) {
+          frozen.policyCandidate = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null);
+          delete frozen.startApprovalRef;
+        }
         if (frozen.executionContract) {
           const verifiedFrozen = await verifyPlanningPolicyApproval(deps.contractArtifactStore, frozen.executionContract, {
             sessionId: principal ?? planningSessionPrincipal(exec), repoDir: target.targetDir,
@@ -1071,7 +1013,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             ref: runnerScanArtifact.ref,
             context: { repoDir: target.targetDir, targetBranch: frozen.targetBranch?.trim() || null,
               baselineSha: preflightResult?.baseline?.sha ?? frozen.executionContract.policy.body.repo.baselineSha },
-          } : undefined, 0, frozen);
+          } : undefined, 0, frozen.startApprovalRef ? planningDraftSnapshot(frozen) : frozen);
           if (!verifiedFrozen.ok) throw new Error(`[policy-${verifiedFrozen.reason}] The approval receipt does not match the checklist to be saved; nothing was saved.`);
           if (exec?.signal?.aborted) throw new Error('[policy-approval-cancelled] Approval was cancelled before checklist persistence; nothing was saved.');
         }
@@ -1096,7 +1038,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           }
         };
         const capabilityResult = { snapshot: capability.snapshot, actions: capability.actions };
-        const runnerScanResult = runnerScanArtifact ? { runnerScanArtifact } : {};
+        const runnerScanResult = { ...(runnerScanArtifact ? { runnerScanArtifact } : {}),
+          ...(!frozen.executionContract ? { status: 'draft' as const } : {}) };
         const capabilityNotice = (capability.actions.length > 0 || capabilityGaps(capability.snapshot).length > 0)
           ? '能力快照已冻结进清单。安装/降级动作只用于本次澄清：向用户逐项展示并取得显式同意（安装需 confirm），确认后才进入开干；/openspec 之后不再探测、不安装、不提问。'
           : undefined;
@@ -1171,7 +1114,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             ...(tddPreflight === undefined ? {} : { tddPreflight }), ...swarmNext() } as unknown as JsonValue;
         }
         if (writeRestoreRef && writeRestoreRef.startsWith(checklistPrefix)) {
-          const restored = await writeKbWithRetry(() => deps.wiki.write(writeRestoreRef, body));
+          const restored = restoredBaselineChecklist && formatChecklistBody(restoredBaselineChecklist) === body
+            ? { ok: true as const } : await writeKbWithRetry(() => deps.wiki.write(writeRestoreRef, body));
           if (restored.ok) {
             await recordSaved(writeRestoreRef);
             hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
@@ -1183,10 +1127,37 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           kbFailure = restored;
         }
         const slug = buildChecklistSlug(frozen.requirementName ?? frozen.spec.problem);
+        const contentKey = canonicalDigest(body);
         const pagePath = local
-          ? `${checklistPrefix}${slug}-${Date.now().toString(36)}.md`
-          : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${Date.now().toString(36)}.md`;
-        const written = await writeKbWithRetry(() => deps.wiki.write(pagePath, body));
+          ? `${checklistPrefix}${slug}-${contentKey}.md`
+          : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${contentKey}.md`;
+        const writeNewPage = async () => {
+          if (typeof deps.wiki.read === 'function') {
+            let existing: string | undefined;
+            try {
+              const page = await deps.wiki.read(pagePath);
+              if (!page || page.path !== pagePath || typeof page.rawMd !== 'string') throw new Error('invalid page identity or body');
+              existing = page.rawMd;
+            } catch (error) {
+              if (isWikiError(error)) throw error;
+              const absent = local ? error instanceof LocalKbPageNotFoundError && error.pagePath === pagePath
+                : error instanceof Error && 'status' in error && error.status === 404 && 'code' in error && (error.code === 'kb-rejected' || error.code === 'kb-unreachable');
+              if (!absent) throw new Error('[draft-write-uncertain] Cannot verify checklist destination', { cause: error });
+            }
+            if (existing !== undefined) {
+              if (canonicalDigest(existing) !== contentKey) throw new Error('[draft-write-conflict] Checklist destination contains different content');
+              return;
+            }
+          }
+          await deps.wiki.write(pagePath, body);
+          if (typeof deps.wiki.read === 'function') {
+            const page = await deps.wiki.read(pagePath);
+            if (!page || page.path !== pagePath || typeof page.rawMd !== 'string' || canonicalDigest(page.rawMd) !== contentKey) {
+              throw new Error('[draft-write-uncertain] Checklist write could not be read-back verified');
+            }
+          }
+        };
+        const written = await writeKbWithRetry(writeNewPage);
         if (written.ok) {
           await recordSaved(pagePath);
           hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
@@ -1197,7 +1168,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         kbFailure = written;
         // KB 不可达 → 临时目录兜底；kbWriteFailed 必须显式回传，禁止静默降级
         const localPath = pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)
-          ? pendingScan.savedRef : `${deps.tempDir()}/${session}-${Date.now().toString(36)}.md`;
+          ? pendingScan.savedRef : `${deps.tempDir()}/${session}-${contentKey}.md`;
         const { writeFileSync, mkdirSync } = await import('node:fs');
         mkdirSync(deps.tempDir(), { recursive: true });
         writeFileSync(localPath, body, 'utf8');

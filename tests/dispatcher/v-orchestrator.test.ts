@@ -4332,8 +4332,8 @@ describe('legacy stage instruction compatibility', () => {
     expect(dt).toContain('feature 分支');
     expect(dt).toContain('worktree');
     expect(dt).toContain('DT 角色合同');
-    expect(dt).toContain('评审引擎工具');
-    expect(dt).toContain('review-tool-unavailable');
+    expect(dt).toContain('OCR 不可用或失败');
+    expect(dt).not.toContain('review-tool-unavailable');
     expect(dt).not.toContain('metadata.branch');
     expect(dt).toContain('refs');
     expect(dt).toContain('只读');

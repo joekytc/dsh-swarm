@@ -4,9 +4,9 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
-/** A V2 contract refusal is a real blocker, not a transient runtime failure.
- *  The dispatcher must record it as a block with its evidence instead of
- *  interrupting the attempt, so the card stays visible to the human. */
+/** A V2 contract-view refusal stops dispatch without falling back to legacy prompts.
+ *  The runner records a runtime interruption; after the persisted chain facts are
+ *  repaired, the user can continue the same card with the full contract reloaded. */
 export declare class ContractContextUnavailableError extends Error {
     constructor(message: string);
 }

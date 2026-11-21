@@ -9,6 +9,21 @@ function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id && left.revision === right.revision && left.digest === right.digest;
 }
 
+/** A superseded delivery cannot be treated as the final reviewed delivery. */
+export function hasDeliverySuccessor(state: BoardState, chainId: string, parent: Task): boolean {
+  return [...state.tasks.values()].some(task => {
+    if (task.chainId !== chainId || task.assignee !== 'd' || task.mode !== 'execute') return false;
+    const seen = new Set<string>();
+    let next = task.reworkOfTaskId;
+    while (next && !seen.has(next)) {
+      if (next === parent.id) return task.status !== 'archived' || parent.reviewStatus !== 'waived';
+      seen.add(next);
+      next = state.tasks.get(next)?.reworkOfTaskId ?? null;
+    }
+    return false;
+  });
+}
+
 /**
  * Select the single final D for a W3 task.
  *
@@ -39,23 +54,11 @@ export function selectFinalDParent(
     .filter((parent): parent is Task => parent?.chainId === chainId && parent.assignee === 'd' && parent.mode === 'execute'
       && parent.status === 'done' && !isReplacedTask(parent));
   if (dParents.length === 0) return { ok: false, reason: 'W3 requires a D parent' };
-  /** True when a later D card replaced this one in the delivery lineage. */
-  const hasSuccessor = (parent: Task): boolean => [...state.tasks.values()].some(task => {
-    if (task.chainId !== chainId || task.assignee !== 'd' || task.mode !== 'execute') return false;
-    const seen = new Set<string>();
-    let next = task.reworkOfTaskId;
-    while (next && !seen.has(next)) {
-      if (next === parent.id) return task.status !== 'archived' || parent.reviewStatus !== 'waived';
-      seen.add(next);
-      next = state.tasks.get(next)?.reworkOfTaskId ?? null;
-    }
-    return false;
-  });
   // A D card that was replaced in the delivery lineage is not a candidate:
   // its rework is. The filter runs before the review count, otherwise the
   // original and its rework would both count as accepted and the W3 parent
   // selection would refuse the chain.
-  const currentDParents = dParents.filter(parent => !hasSuccessor(parent));
+  const currentDParents = dParents.filter(parent => !hasDeliverySuccessor(state, chainId, parent));
   if (currentDParents.length === 0) return { ok: false, reason: 'W3 requires a D parent' };
   const reviews = [...contracts.reviews.values()];
   const candidateIds = new Set(currentDParents.map(parent => parent.id));

@@ -672,6 +672,22 @@ describe('canonical role prompt kernel composition', () => {
     expect(persona).toContain('不得删改省略');
   });
 
+  it('carries the project-method and middleware interruption rules in the canonical D persona', () => {
+    const persona = readFileSync(join(packagePresetsDir(), '..', 'personas', 'persona-d.md'), 'utf8');
+    expect(persona).toContain('project-recommendation');
+    expect(persona).toContain('user-requirement');
+    expect(persona).toContain('不得用自述冒充系统实跑');
+    expect(persona).toContain('运行时中断/中继等待用户选择');
+  });
+
+  it('tells DT to assess project method changes against the same approved targets', () => {
+    const persona = readFileSync(join(packagePresetsDir(), '..', 'personas', 'persona-dt.md'), 'utf8');
+    expect(persona).toContain('project-recommendation');
+    expect(persona).toContain('不因 runner/命令变化单独判 `method-revision-required`');
+    expect(persona).toContain('user-requirement');
+    expect(persona).toContain('可信实跑记录');
+  });
+
   it('keeps only the model interpolation in each authored preset persona prefix', () => {
     for (const id of ROLE_PRESET_IDS) {
       const rows = readEntryRows(join(packagePresetsDir(), id, 'agent.cordis.yml'));

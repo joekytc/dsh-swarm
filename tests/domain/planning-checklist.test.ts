@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   validatePlanningChecklist, formatChecklistBody, buildChecklistTitle, routePrdPlatform, slicePrdMarkdown,
   extractChecklistJson,
+  checklistMatchesRequest,
   FORBIDDEN_SHORTHANDS, type PlanningChecklist,
 } from '../../src/domain/planning-checklist.js';
 
@@ -15,6 +16,15 @@ const base = {
 };
 
 describe('planning-checklist schema', () => {
+  it('selects a named draft for confirmation without inventing a human approval record', () => {
+    const draft = { ...base, requirementName: 'Search', status: 'draft' } as PlanningChecklist;
+    expect(checklistMatchesRequest(draft, 'Search')).toEqual({ kind: 'match' });
+    expect(checklistMatchesRequest(draft, 'Other')).toEqual({ kind: 'no-match' });
+    expect(checklistMatchesRequest({ ...draft, status: undefined }, 'Search')).toEqual({ kind: 'no-match' });
+    const rejected: PlanningChecklist = { ...draft, clarifications: [{ q: 'Identity?', a: 'Rejected',
+      requirementConfirmation: { version: 1, type: 'requirement-confirmation', decision: 'rejected', requirementName: 'Search' } }] };
+    expect(checklistMatchesRequest(rejected, 'Search')).toEqual({ kind: 'no-match' });
+  });
   it('合法清单返回空错误', () => {
     expect(validatePlanningChecklist(base)).toEqual([]);
   });
@@ -196,6 +206,10 @@ describe('validatePlanningChecklist 三道硬闸', () => {
   it('闸3：blocked 必带 blockedReason', () => {
     const errors = validatePlanningChecklist({ ...base, prdCollection: [{ url: 'https://modao.cc/x', status: 'blocked', summary: 's' }] });
     expect(errors.some((e) => e.includes('blockedReason'))).toBe(true);
+  });
+  it('retains historical blocked PRD records for reading', () => {
+    const old = { ...base, prdCollection: [{ url: 'https://example.invalid/prd', status: 'blocked', summary: 'Section unavailable', blockedReason: 'login' }] };
+    expect(validatePlanningChecklist(old)).toEqual([]);
   });
   it('闸3：collected 合法条目过闸', () => {
     expect(validatePlanningChecklist({ ...base, prdCollection: [{ url: 'https://modao.cc/x', status: 'collected', summary: 's', pages: ['projects/repo/source-docs/x-part-01.md'] }] })).toEqual([]);

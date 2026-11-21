@@ -376,12 +376,18 @@ export function registerKanbanHttp(
               json(res, 403, { error: 'runtime peer does not match the authenticated operator' });
               return;
             }
+            const continueHost: RuntimeQuiescenceHost = {
+              agents: ctx.get('agents') as RuntimeQuiescenceHost['agents'],
+              terminals: ctx.get('terminals') as RuntimeQuiescenceHost['terminals'],
+              jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
+              subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
+            };
             const result = await runtimeControlFor(provider.service).continueFromBoard({
               requestId: String(body.requestId ?? ''),
               target: body.target as RuntimeTarget,
               expectedInterruptionId: String(body.expectedInterruptionId ?? ''),
               ...(body.continuationNote === undefined ? {} : { continuationNote: body.continuationNote }),
-            });
+            }, continueHost);
             if (!result.ok) {
               const status = result.code === 'ambiguous-target' ? 400
                 : result.code === 'unavailable' ? 503
@@ -678,6 +684,7 @@ export function registerKanbanHttp(
                 const host: RuntimeQuiescenceHost = {
                   agents: ctx.get('agents') as RuntimeQuiescenceHost['agents'],
                   terminals: ctx.get('terminals') as RuntimeQuiescenceHost['terminals'],
+                  jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
                   subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
                 };
                 const result = await runtimeControlFor(provider.service).applyBlockedDispositionFromBoard({

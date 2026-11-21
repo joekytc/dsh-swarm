@@ -87,6 +87,8 @@ export interface RoleContractRecovery {
    * the normal case — a continuation may carry no note at all.
    */
   continuationNote?: string | null;
+  /** Persisted system stop fact for a runtime continuation; separate from the human note. */
+  runtimeInterruption?: { id: string; code: string; category: string; detail: string } | null;
   /** Why the task was blocked. This is the block reason, not the unblock
    *  decision — the two are separate persisted facts. */
   blockReason?: string | null;
@@ -489,6 +491,10 @@ function dItemSchema(item: VerificationItem): RoleDeliverySchema {
     itemId: { const: item.id },
     selectedFiles: strings(),
     analysisEvidenceRefs: nonBlankStrings(),
+    methodSourceRef: {
+      ...text(1),
+      description: 'Optional source-backed package.json test script used for an approved project-recommendation. The system validates and records the actual run; omit for user-requirement methods.',
+    },
   };
   const required = ['itemId', 'selectedFiles', 'analysisEvidenceRefs'];
   if (item.method === 'automated') {

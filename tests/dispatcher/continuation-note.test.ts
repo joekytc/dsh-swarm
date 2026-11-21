@@ -112,6 +112,9 @@ describe('human continuation note', () => {
     const rendered = renderRoleContract(viewWithRecovery(recovery));
     expect(rendered).toContain('human continuation note');
     expect(rendered).toContain('re-run the failing check first');
+    expect(rendered).toContain('环境复审由你结合本项目规范判断；插件不做自动探测，也不推断环境已恢复。');
+    expect(rendered).toContain('若项目有可复查同一故障的现成方法，在当前角色权限内执行并记录实际方法、结果和证据。');
+    expect(rendered).toContain('若无法核实，说明缺少的条件或证据；只继续不依赖该条件的工作，不要把推测当成恢复结论或绕过完成闸门。');
     // The note is labelled as a note: it is not the stop reason and not the
     // approved contract.
     expect(rendered).toMatch(/human continuation note[^\n]*非授权、非停因、非合同/);
@@ -127,5 +130,18 @@ describe('human continuation note', () => {
     const rendered = renderRoleContract(viewWithRecovery(recovery));
     expect(rendered).toContain('本次恢复：');
     expect(rendered).not.toContain('human continuation note');
+  });
+
+  it('does not add environment recheck guidance to a non-environment interruption', async () => {
+    const { service } = await fixture(undefined);
+    const state = await service.snapshot();
+    const task = state.tasks.get(taskId)!;
+    const recovery = resolveRecoveryFacts(state, task)[0]!;
+    const rendered = renderRoleContract(viewWithRecovery({
+      ...recovery,
+      runtimeInterruption: { ...recovery.runtimeInterruption!, category: 'runtime-assembly' },
+    }));
+
+    expect(rendered).not.toContain('环境复审由你结合本项目规范判断');
   });
 });

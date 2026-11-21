@@ -17,6 +17,57 @@ export type RevisionCandidateResolution =
   | { ok: true; value: ResolvedRevisionCandidate }
   | { ok: false; reason: string };
 
+function runnerMethodShape(plan: PlanBody): string {
+  const stablePlan = { ...plan } as Record<string, unknown>;
+  delete stablePlan['policyRef'];
+  return canonicalDigest({
+    ...stablePlan,
+    items: plan.items.map(item => {
+      const stable = { ...item } as Record<string, unknown>;
+      delete stable['runner'];
+      delete stable['argv'];
+      delete stable['cwd'];
+      return stable;
+    }),
+  });
+}
+
+export function isRunnerOnlyPlanChange(current: PlanBody, candidate: PlanBody): boolean {
+  return canonicalDigest(current) !== canonicalDigest(candidate)
+    && runnerMethodShape(current) === runnerMethodShape(candidate);
+}
+
+function policyExceptRunnerConstraints(policy: PolicyBody): string {
+  const stable = { ...policy } as Record<string, unknown>;
+  delete stable['runnerConstraints'];
+  return canonicalDigest(stable);
+}
+
+function runnerConstraintChangesAreProjectRecommendations(current: PolicyBody, candidate: PolicyBody): boolean {
+  const length = Math.max(current.runnerConstraints.length, candidate.runnerConstraints.length);
+  for (let index = 0; index < length; index++) {
+    if (current.runnerConstraints[index] === candidate.runnerConstraints[index]) continue;
+    if (current.runnerConstraintKinds?.[index] !== 'project-recommendation'
+      || candidate.runnerConstraintKinds?.[index] !== 'project-recommendation') return false;
+  }
+  return true;
+}
+
+/** Only classify a complete policy/plan amendment as runner-only when every changed constraint is an explicit project recommendation. */
+export function isRunnerOnlyAmendment(
+  currentPolicy: Versioned<PolicyBody>,
+  currentPlan: PlanBody,
+  candidatePolicy: Versioned<PolicyBody>,
+  candidatePlan: PlanBody,
+): boolean {
+  const changed = canonicalDigest(currentPolicy) !== canonicalDigest(candidatePolicy)
+    || canonicalDigest(currentPlan) !== canonicalDigest(candidatePlan);
+  return changed
+    && policyExceptRunnerConstraints(currentPolicy.body) === policyExceptRunnerConstraints(candidatePolicy.body)
+    && runnerConstraintChangesAreProjectRecommendations(currentPolicy.body, candidatePolicy.body)
+    && runnerMethodShape(currentPlan) === runnerMethodShape(candidatePlan);
+}
+
 function exactObject(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) return false;
   const descriptors = Object.getOwnPropertyDescriptors(value);

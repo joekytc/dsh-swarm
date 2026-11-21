@@ -17,8 +17,11 @@ export interface RuntimeQuiescenceTerminal {
 export type RuntimeQuiescenceDescendant = {
     kind: 'child';
     id: string;
-    mode: 'one-shot' | 'external' | 'continuable';
+    mode: 'one-shot' | 'continuable';
     activity: 'running' | 'inactive';
+    hasChildren: boolean;
+    parentId: string;
+    depth: number;
 } | {
     kind: 'diagnostic';
     id: string;
@@ -30,13 +33,26 @@ export interface RuntimeQuiescenceHost {
         list(): RuntimeQuiescenceAgent[];
         isOwnedBy(id: string, owner: RuntimeQuiescenceAgent): boolean;
     };
-    terminals: {
+    terminals?: {
         list(owner: RuntimeQuiescenceAgent): RuntimeQuiescenceTerminal[];
         kill(owner: RuntimeQuiescenceAgent, id: string, reason: string): Promise<boolean>;
         hasOwnerActivity(owner: RuntimeQuiescenceAgent): boolean;
     };
+    jobs?: {
+        list(owner: string): ReadonlyArray<{
+            id: string;
+            owner?: string;
+            status: string;
+        }>;
+        kill(id: string, owner: string, reason?: string): 'requested' | 'already-finished';
+        wait(id: string, timeoutMs: number, owner: string): Promise<{
+            id: string;
+            owner?: string;
+            status: string;
+        }>;
+    };
     subagents: {
-        waitForChildren(owner: RuntimeQuiescenceAgent): Promise<boolean>;
+        drainContinuableChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
         listDescendants(rootSessionId: string): Promise<RuntimeQuiescenceDescendant[]>;
     };
 }
@@ -45,5 +61,7 @@ export interface RuntimeHostQuiescenceOptions {
     timeoutMs?: number;
     identity?: RuntimeIdentity;
 }
+/** Verify a vanished Agent's jobs and descendant catalog before recording quiescence. */
+export declare function quiesceMissingRuntimeAgent(sessionId: string, host: RuntimeQuiescenceHost, options: RuntimeHostQuiescenceOptions): Promise<RuntimeHostQuiescenceEvidence>;
 /** Stop one live V2 task Agent and owned PTYs before any recovery round can be created. */
 export declare function quiesceRuntimeAgent(sessionId: string, host: RuntimeQuiescenceHost, options: RuntimeHostQuiescenceOptions): Promise<RuntimeHostQuiescenceEvidence>;

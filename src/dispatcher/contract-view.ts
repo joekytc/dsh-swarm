@@ -10,6 +10,7 @@ import type {
   ContractIndex,
   ContractReviewRecord,
   PlanProposalRecord,
+  PolicyBody,
   Ref,
   ReviewTarget,
 } from '../domain/execution-contract.js';
@@ -155,7 +156,8 @@ function scenarioFor(task: Task, state: BoardState, resumeOverride?: boolean): R
     .find(parent => parent?.reworkOfTaskId || parent?.reworkReviewTaskId);
   const rework = Boolean(task.reworkOfTaskId || task.reworkReviewTaskId || reworkParent);
   const recoveryHistory = Boolean(task.replacementOfTaskId) || state.events.some(event =>
-    event.taskId === task.id && (event.kind === 'task/blocked' || event.kind === 'task/failed'));
+    event.taskId === task.id
+    && (event.kind === 'task/blocked' || event.kind === 'task/failed' || event.kind === 'runtime/continue-requested'));
   if (resumeOverride !== undefined) {
     // A claim alone starts the first prompt; an earlier stop remains a recovery
     // scenario even when the durable model session must be created afresh.
@@ -185,6 +187,14 @@ function entry(
   status: ContentEntry['status'] = 'current',
 ): ContentEntry {
   return { id, text: value, sourceRefs, producer, status };
+}
+
+function runnerConstraintSummary(policy: PolicyBody): string {
+  if (policy.runnerConstraints.length === 0) return 'none declared';
+  return policy.runnerConstraints.map((value, index) => {
+    const kind = policy.runnerConstraintKinds?.[index] ?? 'user-requirement';
+    return `${index + 1}. ${kind}: ${value}`;
+  }).join('\n');
 }
 
 function sameRef(left: unknown, right: unknown): boolean {
@@ -405,9 +415,24 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
   // note. It is a note, not an authorization: it stays separate from the
   // system stop reason, the recovery checkpoint and the approved contract.
   const continuation = [...state.runtime.continueReceipts.values()]
-    .filter(receipt => receipt.target.kind === 'task' && receipt.target.taskId === task.id)
+    .filter(receipt => receipt.target.kind === 'task'
+      && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id)
     .at(-1) ?? null;
   const continuationNote = continuation?.continuationNote?.trim() ? continuation.continuationNote : null;
+  const interrupted = continuation
+    ? state.runtime.interruptions.get(continuation.expectedInterruptionId)
+    : undefined;
+  const runtimeInterruption = interrupted
+    && interrupted.target.kind === 'task'
+    && interrupted.target.chainId === task.chainId
+    && interrupted.target.taskId === task.id
+    ? {
+        id: interrupted.id,
+        code: interrupted.code,
+        category: interrupted.category,
+        detail: interrupted.detail,
+      }
+    : null;
   const block = latestBlocked(state, task.id);
   const unblock = latestUnblocked(state, task.id);
   const recoveryStatusEvent = state.events
@@ -452,6 +477,7 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
     // The human continuation note is reported as its own field. It never
     // replaces the user comment, the block reason or the approved contract.
     continuationNote,
+    ...(runtimeInterruption ? { runtimeInterruption } : {}),
     blockReason: block ? text(block.payload['reason'])
       : replacementArchive ? text(replacementArchive.payload['blockReason']) : null,
     unblockReason: unblock ? text(unblock.payload['reason']) : null,
@@ -468,6 +494,12 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
       ...(unblock ? [`event:${unblock.seq}`] : []),
       ...(replacementArchive ? [`event:${replacementArchive.seq}`] : []),
       ...(replacementSourceBlock ? [`event:${replacementSourceBlock.seq}`] : []),
+      ...(continuation ? state.events
+        .filter(event => event.chainId === task.chainId
+          && event.taskId === task.id
+          && ((event.kind === 'runtime/interrupted' && event.payload['id'] === continuation.expectedInterruptionId)
+            || (event.kind === 'runtime/continue-requested' && event.payload['requestId'] === continuation.requestId)))
+        .map(event => `event:${event.seq}`) : []),
       ...(checkpoint ? [`recovery:${checkpoint.requestId}`] : []),
     ],
     currentIssueRefs,
@@ -635,6 +667,39 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
   if (role === 'pt' && !proposedPlan) {
     return fail('review-plan-proposal-unavailable', ['planRef'], 'PT requires the exact persisted plan proposal');
   }
+  const dtTarget = role === 'dt' && reviewTarget && 'target' in reviewTarget
+    && reviewTarget.target.kind === 'delivery' ? reviewTarget.target : null;
+  const dtSelectedEvidence = dtTarget && resolved.value.plan
+    ? selectCurrentReviewEvidence(
+      state, task.chainId, dtTarget.taskId, resolved.value.policy.ref, resolved.value.plan.ref,
+    )
+    : null;
+  const dtExecutionEntries: ContentEntry[] = dtTarget && dtSelectedEvidence
+    ? dtSelectedEvidence.runs.map(run => {
+      const pending = contracts?.pendingRuns.get(run.requestId)?.request;
+      const item = resolved.value.plan?.body.items.find(value => value.id === run.itemId);
+      const assessment = dtSelectedEvidence.assessments.find(value => value.runId === run.id);
+      const methodSourceRef = pending?.request.methodSourceRef ?? null;
+      const runner = pending?.runner ?? item?.runner ?? 'unrecorded';
+      const runnerBasis = pending?.runner ? 'project method' : item?.runner ? 'approved plan' : 'unrecorded';
+      return entry(
+        `execution:${run.id}`,
+        `D verified run item=${run.itemId}; actualRunner=${runner} (${runnerBasis}); methodSourceRef=${methodSourceRef ?? 'approved plan'}; `
+          + `argv=${JSON.stringify([...run.argv])}; cwd=${run.cwd}; exitCode=${run.process.exitCode}; signal=${run.process.signal ?? 'none'}; `
+          + `timedOut=${run.process.timedOut}; assessment=${assessment?.category ?? 'missing'}; cases=${assessment?.caseCount ?? 'unknown'}; `
+          + `observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}; stdout=${run.stdout.path}@${run.stdout.sha256}; stderr=${run.stderr.path}@${run.stderr.sha256}`,
+        [
+          `task:${dtTarget.taskId}`,
+          `plan:${run.planRef.id}@${run.planRef.revision}:${run.planRef.digest}`,
+          `policy:${run.policyRef.id}@${run.policyRef.revision}:${run.policyRef.digest}`,
+          `run:${run.id}`,
+          ...(assessment ? [`assessment:${assessment.id}`, ...assessment.evidenceRefs.map(value => value.id)] : []),
+          ...(methodSourceRef ? [methodSourceRef] : []),
+        ],
+        'system',
+      );
+    })
+    : [];
   const context = deliveryContext(state, task, role, reviewTarget ?? undefined, proposedPlan);
   if ('ok' in context) return context;
   const issuesAndRevisions = currentIssues(state, task);
@@ -684,6 +749,53 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     { name: 'activePolicy', status: 'bound', value: `${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision}:${resolved.value.policy.ref.digest}` },
     { name: 'activePlan', status: resolved.value.plan ? 'bound' : 'missing', ...(resolved.value.plan ? { value: `${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision}:${resolved.value.plan.ref.digest}` } : {}) },
   ];
+  const approvedRevisionBasis: ContentEntry | null = (role === 'd' || role === 'dt') && resolved.value.plan
+    ? (() => {
+      const contracts = state.contracts;
+      const binding = [...(contracts?.revisionApprovals.values() ?? [])].find(value => value.chainId === task.chainId
+        && canonicalDigest(value.newPolicyRef) === canonicalDigest(resolved.value.policy.ref)
+        && canonicalDigest(value.newPlanRef) === canonicalDigest(resolved.value.plan!.ref));
+      if (!binding || !contracts) return null;
+      const request = contracts.revisionRequests.get(binding.candidateRef.id);
+      const approval = contracts.approvals.get(binding.approvalId);
+      const approvalEvent = state.events.findLast(event => event.kind === 'contract/revision-approved'
+        && event.chainId === task.chainId
+        && canonicalDigest(event.payload['candidateRef']) === canonicalDigest(binding.candidateRef));
+      const unblockEvent = request ? state.events.findLast(event => event.kind === 'task/unblocked'
+        && event.taskId === request.taskId
+        && isRecord(event.payload['runtimeDisposition'])
+        && isRecord(event.payload['runtimeDisposition']['revisionApproval'])
+        && event.payload['runtimeDisposition']['revisionApproval']['candidateId'] === request.candidate.id) : undefined;
+      const disposition = unblockEvent && isRecord(unblockEvent.payload['runtimeDisposition'])
+        ? unblockEvent.payload['runtimeDisposition'] : undefined;
+      const proof = disposition && isRecord(disposition['revisionApproval']) ? disposition['revisionApproval'] : undefined;
+      if (!request || !approval || approval.source !== 'userQuestions' || approval.context.kind !== 'amendment'
+        || !approvalEvent || !unblockEvent || !disposition || !proof
+        || request.candidate.id !== binding.candidateRef.id
+        || canonicalDigest(request.candidate.ref) !== canonicalDigest(binding.candidateRef)
+        || proof['approvalId'] !== approval.id || proof['approvalDigest'] !== canonicalDigest(approval)) return null;
+      const oldPlanRef = request.oldRefs.planRef;
+      const oldPolicyRef = request.oldRefs.policyRef;
+      const candidateArtifact = request.candidate.artifact;
+      const quiescence = disposition['quiescence'];
+      const quiescenceLabel = isRecord(quiescence) && quiescence['kind'] === 'host-agent'
+        && isRecord(quiescence['evidence'])
+        ? `stoppedSession=${String(quiescence['evidence']['sessionId'])}`
+        : isRecord(quiescence) && quiescence['kind'] === 'never-launched' ? 'hostSession=never-launched' : 'hostStop=unknown';
+      const refLabel = (ref: Ref) => `${ref.id}@${ref.revision}:${ref.digest}`;
+      return entry(
+        `approved-plan-revision:${request.candidate.id}`,
+        `原 D 卡计划修订已获 Ask Me 明确批准并应用；same task=${request.taskId}; approval=${approval.id} (userQuestions); old policy/plan=${refLabel(oldPolicyRef)} / ${refLabel(oldPlanRef)}; active policy/plan=${refLabel(resolved.value.policy.ref)} / ${refLabel(resolved.value.plan!.ref)}; candidate=${request.candidate.ref.digest}; codeDigest=${request.codeDigest}; ${quiescenceLabel}; new runtime round=${String(disposition['roundId'])}; archived evidence=${candidateArtifact.path} sha256=${candidateArtifact.sha256}. 当前批准目标=${JSON.stringify(resolved.value.policy.body.targets)}; 验证要求=${JSON.stringify(resolved.value.policy.body.verificationRequirements)}; 依赖授权=${JSON.stringify(resolved.value.policy.body.dependencyGrants)}; 环境影响=${JSON.stringify(resolved.value.policy.body.environmentEffects)}; 生效计划=${JSON.stringify(resolved.value.plan!.body)}。以当前生效计划继续，不创建新 D 卡。`,
+        [
+          `task:${request.taskId}`, `policy:${oldPolicyRef.id}@${oldPolicyRef.revision}`,
+          `plan:${oldPlanRef.id}@${oldPlanRef.revision}`, `approval:${approval.id}`,
+          `candidate:${candidateArtifact.path}#${candidateArtifact.sha256}`,
+          `event:${approvalEvent.seq}`, `event:${unblockEvent.seq}`,
+        ],
+        'system',
+      );
+    })()
+    : null;
   if (role === 'd') {
     bindings.push(
       { name: 'targetBranch', status: 'bound', value: resolved.value.policy.body.repo.targetBranch },
@@ -702,18 +814,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     // The DT has to review the exact code state the current review target
     // names. The code digest and the checkout identity come from the same
     // current run evidence, so the prompt and the receiver stay on one source.
-    const selected = resolved.value.plan
-      ? selectCurrentReviewEvidence(
-        state,
-        task.chainId,
-        reviewTarget && 'target' in reviewTarget && reviewTarget.target.kind === 'delivery'
-          ? reviewTarget.target.taskId
-          : '',
-        resolved.value.policy.ref,
-        resolved.value.plan.ref,
-      )
-      : null;
-    const code = selected?.runs[0]?.after;
+    const code = dtSelectedEvidence?.runs[0]?.after;
     bindings.push(
       { name: 'repoDir', status: 'bound', value: resolved.value.policy.body.repo.repoDir },
       { name: 'targetBranch', status: 'bound', value: resolved.value.policy.body.repo.targetBranch },
@@ -794,7 +895,9 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         `policy:${resolved.value.policy.ref.id}`,
         role === 'pt'
           ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; body=${JSON.stringify(resolved.value.policy.body)}`
-          : 'Approved active policy',
+          : role === 'd' || role === 'dt'
+            ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}`
+            : 'Approved active policy',
         resolved.value.policy.sourceRefs,
         'user',
       ),
@@ -808,7 +911,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         : resolved.value.plan
           ? [entry(
             `plan:${resolved.value.plan.ref.id}`,
-            role === 'w2'
+            role === 'w2' || role === 'd'
               ? `Adopted active plan ref=${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision} digest=${resolved.value.plan.ref.digest}; body=${JSON.stringify(resolved.value.plan.body)}`
               : 'Adopted active plan',
             resolved.value.plan.sourceRefs,
@@ -818,7 +921,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       ...greenfieldBasis,
       ...(tddOrderAssessment ? [tddOrderAssessment] : []),
     ],
-    delivery: role === 'w3' ? acceptedReviews : [],
+    delivery: role === 'dt' ? dtExecutionEntries : role === 'w3' ? acceptedReviews : [],
     upstream: task.parents.flatMap(parentId => {
       const parent = state.tasks.get(parentId);
       return parent ? [entry(`task:${parent.id}`, `${parent.assignee}/${parent.mode}: ${parent.title}`, [`task:${parent.id}`], 'system')] : [];
@@ -861,7 +964,13 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     ],
     recovery: scenarioFor(task, state, resumeOverride) === 'resume' || task.replacementOfTaskId
       ? resolveRecoveryFacts(state, task, currentIssueRefs)[0] ?? null : null,
-    revisions: issuesAndRevisions.revisions,
+    revisions: {
+      ...issuesAndRevisions.revisions,
+      active: [
+        ...issuesAndRevisions.revisions.active,
+        ...(approvedRevisionBasis ? [approvedRevisionBasis] : []),
+      ],
+    },
     deliveryContext: context,
   };
   return { ok: true, view };

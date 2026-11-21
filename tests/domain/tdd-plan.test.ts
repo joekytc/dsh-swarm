@@ -218,12 +218,16 @@ describe('TddPlan 投影文案', () => {
   const bootstrapPlan = { version: 1 as const, mode: 'tdd' as const, plan: planPayload };
   const unavailablePlan = { version: 1 as const, mode: 'unavailable' as const, unavailable: { reason: '无 Node 环境', evidence: ['node --version 失败'] } };
 
-  it('D 紧凑块：冻结测试范围与系统执行策略一致', () => {
+  it('D 紧凑块：保留批准目标与范围，区分方法建议和用户硬要求', () => {
     const text = formatTddPlanCompact(existingPlan);
-    expect(text).toContain('## TddPlan (frozen test scope; gate runs canonical command)');
+    expect(text).toContain('project-recommendation');
+    expect(text).toContain('user-requirement');
+    expect(text).toContain('测试目标、验证层次与批准范围保持不变');
+    expect(text).toContain('受控执行工具不能安全运行候选方法');
+    expect(text).toContain('运行时中断');
     expect(text).toContain('mode=tdd runner=vitest command="npx vitest run {testFile}" source=package.json#devDependencies.vitest');
-    expect(text).toContain('kanban_block(reason=tdd-plan-review-required)');
-    expect(text).toContain('gate 会按本卡冻结的 command/source 执行');
+    expect(text).not.toContain('kanban_block(reason=tdd-plan-review-required)');
+    expect(text).not.toContain('不能据此换 runner');
     expect(text).toContain('新增业务源码必须在 implementation_files');
     expect(text).toContain('计划外依赖/scripts/测试配置/构建文件会被拒绝');
     const unavailable = formatTddPlanCompact(unavailablePlan);

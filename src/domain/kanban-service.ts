@@ -22,7 +22,7 @@ import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js
 import { validateReviewEvidence } from './review-evidence.js';
 import { resolveChainChecklistContract } from './openspec-checklist.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
-import { selectFinalDParent } from './w3-parent-selection.js';
+import { hasDeliverySuccessor, selectFinalDParent } from './w3-parent-selection.js';
 import { resolveDtDeliveryTask } from './dt-recheck.js';
 import { resolveReviewTarget } from './review-target.js';
 import { resolveDeliveryContractContext, resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
@@ -96,6 +96,7 @@ import {
   validAcceptanceHumanSource, validateIssueSubmission,
 } from './human-acceptance.js';
 import { validatePDeliveryAgainstDescriptor, validatePublicationDeliveryAgainstDescriptor, validateV2RoleDelivery, type RoleDeliveryContext } from './role-contract.js';
+import { latestRecordedCodeDigest } from './current-review-evidence.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
 
@@ -124,6 +125,20 @@ export function firstSentence(text: string): string {
 
 function contractRefKey(ref: { id: string; revision: number; digest: string }): string {
   return `${ref.id}@${ref.revision}:${ref.digest}`;
+}
+
+function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false }>): FailureFactCategory {
+  if (outcome.kind === 'needs-evidence') {
+    switch (outcome.code) {
+      case 'execution-capability-unavailable':
+      case 'execution-timeout-unavailable':
+      case 'worktree-unavailable':
+      case 'green-infrastructure':
+      case 'project-method-source-unreadable':
+        return 'environment-unavailable';
+    }
+  }
+  return 'runtime-assembly';
 }
 
 function currentGreenQualityWindow(state: BoardState, chainId: string, obligationId: string): RuntimeQualityWindow | undefined {
@@ -972,19 +987,20 @@ export class KanbanService {
    *  terminalize the task: the role keeps ownership and can resubmit immediately. */
   private async rejectCompletion(
     task: Task, code: string, fields: readonly string[], reason: string,
-    evidenceRefs: readonly string[] = [],
+    evidenceRefs: readonly string[] = [], nextAction?: string,
   ): Promise<never> {
     const priorRejections = this.state.events.filter(event =>
       event.taskId === task.id && event.kind === 'task/completion-rejected').length;
-    const fact = completionFailureFact(reason, code, fields);
+    const resolvedNextAction = nextAction ?? (fields.length > 0
+      ? 'Correct metadata.' + fields.join(', metadata.') + ' and call kanban_complete again on this same task.'
+      : 'Correct the listed fields and call kanban_complete again on this same task.');
+    const fact = { ...completionFailureFact(reason, code, fields), nextAction: resolvedNextAction };
     await this.emit({
       chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
       payload: {
         code, fields: [...fields], reason, attempt: priorRejections + 1,
         evidenceRefs: [...evidenceRefs],
-        nextAction: fields.length > 0
-          ? 'Correct metadata.' + fields.join(', metadata.') + ' and call kanban_complete again on this same task.'
-          : 'Correct the listed fields and call kanban_complete again on this same task.',
+        nextAction: resolvedNextAction,
         failureFact: fact,
       },
       author: 'system', at: Date.now(),
@@ -2120,6 +2136,21 @@ export class KanbanService {
     const systemAssessment = event.type === 'contract/run-assessed'
       && event.assessment.producer === 'system-adapter';
     const stored = storedContractEvent(event, systemAssessment ? null : taskId);
+    if ((event.type === 'contract/publication-checkpoint' || event.type === 'contract/publication-recorded')
+      && event.publication.phase === 'w2'
+      && (event.type === 'contract/publication-recorded' || event.publication.step === 'requested' || event.publication.step === 'verified')) {
+      await this.emitBatchAfterPreflight(null, state => {
+        const task = state.tasks.get(event.publication.taskId);
+        const contract = state.contracts ? resolveContract(state.contracts, event.chainId) : null;
+        if (!task || task.chainId !== event.chainId || task.id !== taskId || task.status !== 'running'
+          || !contract?.ok || !contract.value.plan
+          || canonicalDigest(event.publication.sourceRefs) !== canonicalDigest([contract.value.plan.ref])) {
+          throw new Error('W2 publication requires the current active plan and running task');
+        }
+        return [stored];
+      }, true);
+      return;
+    }
     if (runtimeGuard && event.type !== 'contract/run-requested') {
       await this.emitBatchAfterPreflight(null, state => {
         if (event.chainId !== runtimeGuard.identity.target.chainId
@@ -2516,10 +2547,7 @@ export class KanbanService {
       throw new Error('contract-v2 activation requires the persisted approved policy and plan');
     }
     if (input.outcome === 'activated') {
-      const codeDigests = new Set([...contracts.runs.values()]
-        .filter(run => run.taskId === request.taskId)
-        .map(run => run.after.inputDigest));
-      if (codeDigests.size !== 1 || !codeDigests.has(request.codeDigest)) {
+      if (latestRecordedCodeDigest(this.state, request.taskId) !== request.codeDigest) {
         throw new Error('contract-v2 activation requires the request-bound current code digest');
       }
     }
@@ -2551,7 +2579,7 @@ export class KanbanService {
   }
 
   /**
-   * v2 D method revision approval (master plan v1.1 T08, §4.10).
+   * v2 D plan amendment approval (master plan v1.1 T08, §4.10).
    *
    * One batch makes the whole revision self-consistent: the approval, the
    * complete new policy/plan objects, the adoption, the approval consumption,
@@ -2564,6 +2592,7 @@ export class KanbanService {
     approval: ApprovalReceipt;
     policy: Versioned<PolicyBody>;
     plan: Versioned<PlanBody>;
+    runtimeDispositionControl?: RuntimeBlockedDispositionControl;
   }): Promise<boolean> {
     const contracts = this.state.contracts;
     if (!contracts) throw new Error('contract-v2 revision approval requires a contract index');
@@ -2573,6 +2602,9 @@ export class KanbanService {
     const candidate = request.candidate;
     if (input.approval.context.kind !== 'amendment') {
       throw new Error('contract-v2 revision approval requires an amendment context');
+    }
+    if (input.approval.decision !== 'approved' || input.approval.source !== 'userQuestions') {
+      throw new Error('contract-v2 revision approval requires an explicit Ask Me approval');
     }
     if (input.approval.candidateDigest !== candidate.ref.digest) {
       throw new Error('contract-v2 revision approval does not bind the requested candidate');
@@ -2604,6 +2636,28 @@ export class KanbanService {
     if (canonicalDigest(input.plan.body.policyRef) !== canonicalDigest(policyRef)) {
       throw new Error('contract-v2 revision approval requires the new plan to bind the effective policy');
     }
+    const chain = this.state.chains.get(request.chainId);
+    const adopted = this.state.runtime.adoptedChains.get(request.chainId);
+    const requiresRuntimeDisposition = chain?.executionContractVersion === 2 && adopted?.blockedDispositionVersion === 1;
+    const dispositionControl = input.runtimeDispositionControl;
+    const revisionProof = dispositionControl?.revisionApproval;
+    if (requiresRuntimeDisposition && (!dispositionControl || !revisionProof
+      || !this.runtimeBlockedDispositionVerifier?.(dispositionControl, this.state))) {
+      throw new Error('contract-v2 revision approval requires a verified Ask Me and Host-quiescence control');
+    }
+    if (dispositionControl && (!revisionProof
+      || dispositionControl.requestId !== `revision:${candidate.id}`
+      || dispositionControl.taskId !== request.taskId
+      || dispositionControl.disposition !== 'continue'
+      || revisionProof.candidateId !== candidate.id
+      || canonicalDigest(revisionProof.candidateRef) !== canonicalDigest(candidate.ref)
+      || revisionProof.approvalId !== input.approval.id
+      || revisionProof.approvalDigest !== canonicalDigest(input.approval)
+      || canonicalDigest(revisionProof.sourcePolicyRef) !== canonicalDigest(request.oldRefs.policyRef)
+      || canonicalDigest(revisionProof.sourcePlanRef) !== canonicalDigest(request.oldRefs.planRef)
+      || revisionProof.codeDigest !== request.codeDigest)) {
+      throw new Error('contract-v2 revision disposition control does not bind this Ask Me approval');
+    }
     const budgetLimit = this.getGreenFailureLimit();
     const obligations = new Set<string>();
     for (const item of input.plan.body.items) {
@@ -2613,10 +2667,7 @@ export class KanbanService {
     for (const obligationId of obligations) budgetSnapshot[obligationId] = budgetLimit;
     const requestId = `revision:${candidate.id}`;
     await this.emitBatch((state) => {
-      if (state.runtime.adoptedChains.get(request.chainId)?.deliveryAnchorVersion === 1) {
-        throw new Error('verified V2 blocked disposition control is unavailable');
-      }
-      return [
+      const events: Array<Omit<KanbanEvent, 'seq'>> = [
       // The candidate objects land first: the revision approval binds the exact
       // proposal it applies, so the proposal must already be persisted when the
       // reducer checks it (same batch, earlier position).
@@ -2646,7 +2697,7 @@ export class KanbanService {
         type: 'contract/plan-adopted',
         chainId: request.chainId,
         planRef: input.plan.ref,
-        expectedPolicyRef: policyRef,
+        expectedPolicyRef: request.oldRefs.policyRef,
         expectedPlanRef: request.oldRefs.planRef,
         basisRefs: [`approval:${input.approval.id}`, ...input.plan.sourceRefs],
         budgetSnapshot,
@@ -2664,33 +2715,138 @@ export class KanbanService {
           candidateRef: candidate.ref, errorRef: null,
         },
       }, request.taskId),
-      // §4.10: the task rebind belongs to the same self-consistent batch as
-      // the approval. The task becomes claimable again here; the host still
-      // has to activate it, and the real claim remains the only authority for
-      // a running task.
-      {
-        chainId: request.chainId, taskId: request.taskId, kind: 'task/unblocked' as const,
-        payload: { reason: `contract-v2 revision approved: ${input.approval.id}` },
-        author: 'human', at: Date.now(),
-      },
-      storedContractEvent({
+      ];
+
+      const currentChain = state.chains.get(request.chainId);
+      const currentAdopted = state.runtime.adoptedChains.get(request.chainId);
+      const currentRequiresDisposition = currentChain?.executionContractVersion === 2
+        && currentAdopted?.blockedDispositionVersion === 1;
+      if (currentRequiresDisposition !== requiresRuntimeDisposition) {
+        throw new Error('contract-v2 revision approval runtime policy changed before commit');
+      }
+
+      if (currentRequiresDisposition) {
+        const control = dispositionControl!;
+        const task = state.tasks.get(request.taskId);
+        const blockEvent = [...state.events].reverse().find(event => event.taskId === request.taskId && event.kind === 'task/blocked');
+        const epoch = blockEvent && isPlainRecord(blockEvent.payload['blockEpoch']) ? blockEvent.payload['blockEpoch'] : undefined;
+        if (!task || task.status !== 'blocked' || !blockEvent || !epoch
+          || epoch['id'] !== control.expectedBlockEpochId
+          || !this.runtimeBlockedDispositionVerifier?.(control, state)) {
+          throw new Error('contract-v2 revision approval no longer matches the blocked D task');
+        }
+        const target = validateRuntimeTarget(control.target);
+        if (target.kind !== 'task' || target.chainId !== request.chainId || target.taskId !== task.id
+          || control.taskId !== task.id || control.ownerSessionId !== currentChain.ownerSessionId
+          || control.controlRef !== `blocked-disposition:${control.requestId}`) {
+          throw new Error('contract-v2 revision disposition does not bind the blocked D task');
+        }
+        const epochIdentity = epoch['identity'] === null ? null : validateRuntimeIdentity(epoch['identity']);
+        if ((epochIdentity === null) !== (control.previousIdentity === null)
+          || (epochIdentity && (!control.previousIdentity
+            || runtimeAttemptKey(epochIdentity) !== runtimeAttemptKey(control.previousIdentity)))) {
+          throw new Error('contract-v2 revision disposition block owner changed');
+        }
+        const targetKey = runtimeTargetKey(target);
+        const current = state.runtime.currentByTarget.get(targetKey);
+        const previousRoundId = current?.roundId ?? null;
+        let attempt: RuntimeAttempt | undefined;
+        if (epochIdentity) {
+          attempt = state.runtime.attempts.get(runtimeAttemptKey(epochIdentity));
+          if (!current || current.roundId !== epochIdentity.roundId || current.attemptId !== epochIdentity.attemptId || !attempt
+            || control.quiescence.kind !== 'host-agent'
+            || control.quiescence.evidence.sessionId !== epochIdentity.sessionId
+            || control.quiescence.evidence.agentId !== epochIdentity.sessionId
+            || control.quiescence.evidence.liveDescendantAgentIds.length > 0) {
+            throw new Error('contract-v2 revision disposition has no exact Host quiescence proof');
+          }
+        } else {
+          const priorAttempts = [...state.runtime.attempts.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
+          const priorLaunches = [...state.runtime.launches.values()].filter(value => runtimeTargetKey(value.identity.target) === targetKey);
+          const hasSessionReceipt = state.events.some(event => event.taskId === task.id && event.kind === 'task/session-created');
+          if (control.quiescence.kind !== 'never-launched' || control.quiescence.sessionId !== task.sessionId
+            || priorAttempts.length > 0 || priorLaunches.length > 0 || hasSessionReceipt || current?.attemptId) {
+            throw new Error('contract-v2 revision disposition cannot prove the D task never launched');
+          }
+        }
+
+        const roundId = nid('r');
+        const receipt: RuntimeBlockedDispositionReceipt = {
+          ...control,
+          target,
+          blockEpochId: String(epoch['id']),
+          blockedSeq: blockEvent.seq,
+          previousRoundId,
+          roundId,
+          reasonDigest: canonicalDigest(control.reason),
+          quiescenceDigest: runtimeBlockedDispositionQuiescenceDigest(control.quiescence),
+        };
+        if (attempt && (attempt.status === 'reserved' || attempt.status === 'active')) {
+          events.push({
+            chainId: task.chainId,
+            taskId: task.id,
+            kind: 'runtime/attempt-ended',
+            payload: {
+              identity: epochIdentity!, outcome: 'cancelled',
+              failure: {
+                code: 'blocked-disposition', category: 'environment-unavailable',
+                detail: 'Host activity was quiesced for an Ask Me-approved D plan amendment.',
+              },
+              evidenceRefs: [`blocked-epoch:${epoch['id']}`, `host-agent:${control.quiescence.kind === 'host-agent' ? control.quiescence.evidence.agentId : ''}`],
+            },
+            author: 'system', at: Date.now(),
+          });
+        }
+        events.push({
+          chainId: task.chainId,
+          taskId: task.id,
+          kind: 'task/unblocked',
+          payload: {
+            reason: control.reason,
+            disposition: control.disposition,
+            blockedSeq: blockEvent.seq,
+            blockEpochId: epoch['id'],
+            runtimeDisposition: receipt,
+          },
+          author: 'system', at: Date.now(),
+        });
+        events.push({
+          chainId: task.chainId,
+          taskId: task.id,
+          kind: 'runtime/round-opened',
+          payload: {
+            target, roundId, previousRoundId,
+            cause: previousRoundId === null ? 'initial' : 'blocked-disposition',
+            controlRef: control.controlRef,
+            policySnapshot: copyRuntimePolicy(currentAdopted!),
+          },
+          author: 'system', at: Date.now(),
+        });
+      } else {
+        events.push({
+          chainId: request.chainId, taskId: request.taskId, kind: 'task/unblocked',
+          payload: { reason: `contract-v2 revision approved: ${input.approval.id}` },
+          author: 'human', at: Date.now(),
+        });
+      }
+      events.push(storedContractEvent({
         type: 'contract/recovery-checkpoint',
         chainId: request.chainId,
         checkpoint: {
           requestId, taskId: request.taskId, step: 'rebound',
           candidateRef: candidate.ref, errorRef: null,
         },
-      }, request.taskId),
-      ];
+      }, request.taskId));
+      return events;
     });
     return true;
   }
 
   /**
-   * v2 D method revision request (master plan v1.1 T08).
+   * v2 D plan amendment request (master plan v1.1 T08).
    *
-   * The D task proposes a replacement method, the system persists the exact
-   * candidate together with a `task/blocked` in one batch, and the task waits
+   * The D task proposes a complete candidate for a genuine scope/permission
+   * change, the system persists the exact candidate together with a `task/blocked` in one batch, and the task waits
    * for an exact user approval before anything is rebound. The candidate is
    * bound to the persisted active contract and the current code facts — the
    * model never gets to name the policy, plan, or code digest it is judged by.
@@ -2755,6 +2911,11 @@ export class KanbanService {
         },
       }, t.id),
       this.blockedEvent(t, input.reason, actor),
+      {
+        chainId: t.chainId, taskId: t.id, kind: 'task/commented',
+        payload: { body: `[revision-request] candidateId=${input.candidate.id}; waiting for the owning top-level session to open Ask Me. No approval has been recorded.` },
+        author: 'system', at: Date.now(),
+      },
     ]);
     return input.candidate;
   }
@@ -4238,6 +4399,14 @@ export class KanbanService {
         || attempt.status !== 'reserved' || category !== 'environment-unavailable')) {
         throw new Error('OCR preflight blocker requires a reserved DT attempt and an absolute probe directory');
       }
+      if (category === 'environment-unavailable' && !blocker) {
+        // A generic environment obstacle has no verified condition adapter, so
+        // the blocked-disposition path cannot release it: a blocked card here
+        // would have no route out. Environment obstacles are interruptions by
+        // design (see dispositionOf), and an interrupted card continues on the
+        // same card through the runtime continuation path.
+        throw new Error('runtime blocker: an environment-unavailable obstacle without a verified condition must be recorded as an interruption');
+      }
       result = task;
       return [
         {
@@ -4486,6 +4655,7 @@ export class KanbanService {
           controlRef: authority.controlId,
           sourceKind,
           qualityScope: [...authority.qualityScope],
+          quiescence: authority.quiescence,
           ...(note === undefined ? {} : { continuationNote: note }),
         },
         author: 'system',
@@ -4920,7 +5090,35 @@ export class KanbanService {
             });
             throw new Error(reason);
           }
-          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('runtime-assembly', 'contract-v2-needs-evidence-unverified', reason) });
+          const failureCategory = contractGateFailureCategory(result.outcome);
+          if (failureCategory === 'environment-unavailable' && this.state.runtime.adoptedChains.has(t.chainId)) {
+            const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
+            const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
+            const identity = current?.attemptId
+              ? [...this.state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
+                && attempt.identity.roundId === current.roundId
+                && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
+              : undefined;
+            const attempt = identity ? this.state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
+            if (current?.interruptionId
+              || (current?.attemptId && !identity)
+              || (identity && (!attempt || attempt.status !== 'active'))) {
+              throw new Error('contract-v2 runtime evidence cannot be relayed because the current attempt is unavailable');
+            }
+            await this.interruptRuntime(identity ?? null, {
+              id: randomUUID(), identity: identity ?? null, target,
+              code: 'runtime-unavailable', category: 'environment-unavailable',
+              source: 'gate', confidence: 'verified', detail: reason,
+              evidenceRefs: [...result.outcome.evidenceRefs],
+            });
+            throw new Error(reason);
+          }
+          await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact(
+            failureCategory,
+            `contract-v2-${result.outcome.kind}-${result.outcome.code}`,
+            reason,
+            result.outcome.nextAction,
+          ) });
           throw new Error(reason);
         }
         if (result.outcome.kind === 'true-failure') {
@@ -5313,6 +5511,14 @@ export class KanbanService {
           } catch {
             // The original completion error remains the authoritative fail-closed result.
           }
+          return await this.rejectCompletion(
+            t,
+            'contract-v2-input-binding-changed',
+            ['run', 'inputs'],
+            'contract-v2 correctable: ' + error.message,
+            guard.runRefs.map(runRef => `run:${runRef}`),
+            'Refresh the delivery commit and worktree metadata, obtain a new GREEN run, then resubmit this same task.',
+          );
         }
         await this.emit(this.blockedEvent(t, reason));
         throw error instanceof Error && error.message.includes('changed before completed')
@@ -6013,6 +6219,9 @@ export class KanbanService {
           payload: { batchId: openBatch.batchId, chainId: input.chainId, closedAt: Date.now() },
           author: actor, at: Date.now(),
         });
+      }
+      if (hasDeliverySuccessor(state, input.chainId, currentDelivery)) {
+        throw new Error('acceptance candidate must name the current final D delivery');
       }
       batch.push({
         chainId: input.chainId, taskId: null, kind: 'acceptance/requested',

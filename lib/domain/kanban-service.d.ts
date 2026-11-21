@@ -396,7 +396,7 @@ export declare class KanbanService {
         errorRef?: string;
     }, actor: Actor): Promise<boolean>;
     /**
-     * v2 D method revision approval (master plan v1.1 T08, §4.10).
+     * v2 D plan amendment approval (master plan v1.1 T08, §4.10).
      *
      * One batch makes the whole revision self-consistent: the approval, the
      * complete new policy/plan objects, the adoption, the approval consumption,
@@ -409,12 +409,13 @@ export declare class KanbanService {
         approval: ApprovalReceipt;
         policy: Versioned<PolicyBody>;
         plan: Versioned<PlanBody>;
+        runtimeDispositionControl?: RuntimeBlockedDispositionControl;
     }): Promise<boolean>;
     /**
-     * v2 D method revision request (master plan v1.1 T08).
+     * v2 D plan amendment request (master plan v1.1 T08).
      *
-     * The D task proposes a replacement method, the system persists the exact
-     * candidate together with a `task/blocked` in one batch, and the task waits
+     * The D task proposes a complete candidate for a genuine scope/permission
+     * change, the system persists the exact candidate together with a `task/blocked` in one batch, and the task waits
      * for an exact user approval before anything is rebound. The candidate is
      * bound to the persisted active contract and the current code facts — the
      * model never gets to name the policy, plan, or code digest it is judged by.

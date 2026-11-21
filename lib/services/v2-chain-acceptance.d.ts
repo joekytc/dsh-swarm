@@ -1,6 +1,7 @@
 import { type ArtifactRef, type ContractArtifactStore } from '../domain/execution-contract.js';
 import { type V2AcceptanceBinding, type V2AcceptanceRequestBinding, type V2ChainAcceptanceReceipt } from '../domain/execution-contract-version.js';
 import type { V2AcceptanceJournalRecord } from '../domain/planning-journal.js';
+import { type PlanningStartProof } from './planning-start-confirmation.js';
 export interface V2AcceptanceJournal {
     readV2AcceptanceRequest(requestId: string): Promise<V2AcceptanceJournalRecord | null>;
     registerV2AcceptanceRequest(requestId: string, binding: V2AcceptanceRequestBinding): Promise<V2AcceptanceJournalRecord>;
@@ -35,7 +36,7 @@ export type V2ChainAcceptanceResult = {
     receipt: V2ChainAcceptanceReceipt;
 } | {
     ok: false;
-    reason: 'service-unavailable' | 'declined' | 'invalid-answer' | 'timeout' | 'cancelled' | 'journal-unavailable' | 'journal-invalid' | 'artifact-store-unavailable' | 'artifact-store-failed';
+    reason: 'service-unavailable' | 'declined' | 'invalid-answer' | 'timeout' | 'cancelled' | 'journal-unavailable' | 'journal-invalid' | 'artifact-store-unavailable' | 'artifact-store-failed' | 'start-approval-expired';
 };
 /** Re-read and bind an acceptance artifact to the exact persisted request. */
 export declare function verifyV2ChainAcceptanceArtifact(store: ContractArtifactStore | undefined, ref: unknown, binding: V2AcceptanceRequestBinding, requestId: string): Promise<{
@@ -56,4 +57,6 @@ export declare function requestV2ChainAcceptance(input: {
         agent?: unknown;
         signal?: AbortSignal;
     };
+    /** Issued only after an actual combined checklist/start decision is read-back verified. */
+    startApproval?: PlanningStartProof;
 }): Promise<V2ChainAcceptanceResult>;
