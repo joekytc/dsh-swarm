@@ -1,7 +1,7 @@
 // src/wiki/page-path.ts
 // KB 页面路径统一规则（单一来源）：一级段 = repoSlug（buildRepoSlug(workspaceDir) 派生），
 // 知识库内按目标仓库分组定位。旧全局命名空间（projects/checklists|learnings|ch_* 直挂根）已断代，不兼容。
-//   需求清单      projects/<repoSlug>/checklists/<slug>-<ts>.md  （planning_checklist_save，代码强制）
+//   需求清单      projects/<repoSlug>/checklists/<requirementName>.md
 //   PRD 原文切片  projects/<repoSlug>/source-docs/<slug>-part-NN.md  （历史只读恢复，planning 阶段不再新建全文归档）
 //   实施计划/结果 projects/<repoSlug>/ch_<id>/t_<id>.md          （W2/W3 wiki_write，工具边界强制）
 //   DT 评审页     projects/<repoSlug>/ch_<id>/review/<name>.md   （DT wiki_write + 写护栏强制）
@@ -26,6 +26,33 @@ export function buildChecklistSlug(name: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
   return slug || 'req';
+}
+
+export function checklistTitleFileName(title: string): string {
+  const name = title.trim();
+  if (!name || name === '.' || name === '..' || /[\\/%?#:\u0000-\u001f\u007f]/u.test(name)
+    || name.includes('..') || name !== name.normalize('NFC') || new TextEncoder().encode(name).length > 252) {
+    throw new Error('[checklist-title-invalid] Use the requirement title as a safe, NFC-normalized filename without path separators or reserved characters.');
+  }
+  return name + '.md';
+}
+
+export function isTemporaryChecklistRef(ref: string, root: string): boolean {
+  return ref.startsWith(root + '/') && /^[A-Za-z0-9_-]+\.md$/.test(ref.slice(root.length + 1));
+}
+
+export function isChecklistRef(ref: string, pagePrefix = 'projects/'): boolean {
+  if (ref.includes('\\') || ref.includes('\0') || ref.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  const normalized = ref.startsWith(pagePrefix) ? ref : ref.startsWith('projects/') ? ref : null;
+  if (!normalized) return false;
+  return /^projects\/[a-z0-9-]+\/checklists\/[^/]+$/.test(normalized);
+}
+
+export function isRepoChecklistRef(ref: string, repoSlug: string, pagePrefix = 'projects/'): boolean {
+  if (!/^[a-z0-9-]+$/.test(repoSlug)) return false;
+  const normalized = ref.startsWith(pagePrefix) ? 'projects/' + ref.slice(pagePrefix.length) : ref;
+  const match = /^projects\/([a-z0-9-]+)\/checklists\/[^/]+$/.exec(normalized);
+  return !!match && match[1] === repoSlug && isAllowedWikiPagePath(normalized.startsWith('projects/') ? normalized : `projects/${normalized}`);
 }
 
 export function isAllowedWikiPagePath(pagePath: string, pagePrefix = 'projects/'): boolean {

@@ -2,6 +2,10 @@
 export declare const KB_PAGE_NAMESPACES_HINT = "projects/<repoSlug>/checklists/\u3001projects/<repoSlug>/source-docs/\u3001projects/<repoSlug>/learnings/\u3001projects/<repoSlug>/ch_*/learnings/\u3001projects/<repoSlug>/ch_*/t_*.md\u3001projects/<repoSlug>/ch_*/review/\u3001projects/<repoSlug>/reviews/<topic>-<ymd>/";
 /** 从需求名（回退 problem）派生 URL 安全 slug：ASCII 化、空格/特殊字符→-、限长 40；全非 ASCII（如中文）兜底 'req'。 */
 export declare function buildChecklistSlug(name: string): string;
+export declare function checklistTitleFileName(title: string): string;
+export declare function isTemporaryChecklistRef(ref: string, root: string): boolean;
+export declare function isChecklistRef(ref: string, pagePrefix?: string): boolean;
+export declare function isRepoChecklistRef(ref: string, repoSlug: string, pagePrefix?: string): boolean;
 export declare function isAllowedWikiPagePath(pagePath: string, pagePrefix?: string): boolean;
 /** Remote evidence paths must use an allowed namespace under the captured repository. */
 export declare function isAllowedRepoEvidencePagePath(pagePath: string, repoSlug: string, pagePrefix?: string): boolean;
