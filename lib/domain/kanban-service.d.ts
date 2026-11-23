@@ -12,6 +12,7 @@ import { type PlanningPrefetchFacts } from './planning-facts.js';
 import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import { type RuntimeActivationContext, type RuntimeDeliveryAnchor, type RuntimeControlReceipt, type RuntimeBlockedDispositionControl, type RuntimeBlockedDispositionInput, type RuntimeBlockedDispositionResult, type ContinueRuntimeInput, type ContinueRuntimeResult, type RuntimeIdentity, type RuntimeInterruption, type RuntimeFailureCategory, type RuntimeFinalization, type PhaseCardAdmission, type RuntimePolicySnapshot, type RuntimeRound, type RuntimeToolUse, type RuntimeToolUseAdmission, type RuntimeToolResult, type RuntimePhase, type RuntimeTarget } from './runtime-execution.js';
 import type { ArtifactRef, RevisionCandidateRecord } from './execution-contract.js';
+import type { PlanningChecklist } from './planning-checklist.js';
 import type { AcceptanceCandidate, AcceptanceHumanSource, AcceptanceIssueBatch, AcceptanceScenarioResult } from './human-acceptance.js';
 import { type RoleDeliveryContext } from './role-contract.js';
 export type KanbanListener = (event: KanbanEvent) => void;
@@ -209,6 +210,7 @@ export declare class KanbanService {
     setGreenFailureLimit(limit: number): void;
     /** Provider-internal read probe for the injected review artifact store. */
     hasContractArtifactStore(): boolean;
+    readApprovedPlanningChecklist(card: SpecCard): Promise<PlanningChecklist | undefined>;
     /**
      * Archive a revision candidate content and return its immutable reference.
      *
@@ -466,6 +468,8 @@ export declare class KanbanService {
         signal?: AbortSignal;
     }, actor: Actor): Promise<Chain>;
     findV2AcceptanceChain(binding: V2AcceptanceBinding): Chain | null;
+    findPlanningApprovalChain(approval: PlanningPolicyReceipt, state?: BoardState): Chain | null;
+    private matchesPlanningCardWrite;
     createSpecCard(chainId: string, sections: SpecCardSections, actor: Actor, targetBranch?: string | null, tddPlan?: TddPlanV1 | null, baseline?: {
         ref: string;
         sha: string;

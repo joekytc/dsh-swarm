@@ -245,6 +245,7 @@ function currentTargetLines(view: RoleContractView): string[] {
 /** Render a supplied, provenance-aware role view. This pure core does not install personas or assemble runtime services. */
 const P_OPENSPEC_DELTA_GUIDANCE = [
   '### OpenSpec 变更规格（补充计划产物）',
+  '- 读取当前链规格卡的 spec_card_view，按 planningChecklist 中的已批准范围、验收、设计决定、来源与现有测试事实制定文件级方案。',
   '- 有行为层面的新增/修改时，在 `proposal.md` 的 `## Capabilities` 列清楚 New Capabilities / Modified Capabilities；每个 capability 对应一个变更目录内的 `{artifacts_path}/specs/{capability-path}/spec.md`。',
   '- 新 capability 使用稳定、聚焦的 kebab-case 路径；`spec.md` 采用 `# Spec Delta`、`## Purpose`、`## ADDED Requirements` 结构。Purpose 写清能力用途；按 OpenSpec strict 校验口径保持 1–2 句且不少于 50 字符。',
   '- 修改已有 capability 时复用 `openspec/specs/` 中的准确路径，在 `## MODIFIED Requirements` 放入完整更新后的 Requirement 块；计划阶段只写当前 `openspec/changes/{change_name}/`，不得直接改全局 `openspec/specs/`。',
