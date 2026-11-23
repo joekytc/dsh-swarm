@@ -55,6 +55,7 @@ export interface OpenspecRouteDeps {
         reason: string;
     }>;
     restoreStart?: (planning: OpenspecPlanningInput) => Promise<PlanningStartProof | null>;
+    validateStart?: (planning: OpenspecPlanningInput) => Promise<boolean>;
     /** TDD 计划基线解析（只读 git）；缺省用 kanban-provider 的实现，测试可注入。 */
     resolveBaseline?: (repoDir: string, ref: string | null) => Promise<{
         ref: string;

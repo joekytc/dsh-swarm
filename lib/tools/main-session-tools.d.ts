@@ -10,7 +10,7 @@ export interface PlanningContext {
     sessionId: string;
     checklist: PlanningChecklist | null;
     checklistRef: string | null;
-    checklistSource: 'kb' | 'temp' | null;
+    checklistSource: 'kb' | 'local-kb' | 'temp' | null;
     /** /plan: rest 原始需求描述（建链默认标题来源，优先级最高）。 */
     requirementName: string | null;
     /** 蜂群模式标记：kanban_route 触发方式（intent=swarm / 前缀=prefix）；planning_checklist_save 指导文案分叉数据源。 */
@@ -21,6 +21,8 @@ export interface MainSessionToolsDeps {
     contractArtifactStore?: ContractArtifactStore;
     /** Optional trusted, read-only current-artifact readiness source. Missing source keeps open mode closed. */
     resolveV2Readiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
+    /** Test seam for an unavailable local KB; production always uses the configured local llm-wiki root. */
+    localWikiUnavailable?: () => boolean;
 }
 export declare const planningBySession: Map<string, PlanningContext>;
 export declare const KANBAN_HANDOFF_RULE: (routes: PrefixRoutes, opts?: {
