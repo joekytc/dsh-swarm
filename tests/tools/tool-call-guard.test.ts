@@ -253,7 +253,7 @@ describe('guardToolDefinition', () => {
     expect(executions).toBe(4);
   });
 
-  it('resets the 10-call tool budget only after task-level recovery', async () => {
+  it('resets the 50-call tool budget only after task-level recovery', async () => {
     let unblockSeq = 0;
     let limitBlocks = 0;
     let executions = 0;
@@ -271,18 +271,18 @@ describe('guardToolDefinition', () => {
     });
     const exec = { agent: { session: { header: { id: 'tool-budget-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 10; attempt += 1) await guarded.execute({ value: `v${attempt}` }, exec);
+    for (let attempt = 0; attempt < 50; attempt += 1) await guarded.execute({ value: `v${attempt}` }, exec);
     let firstMessage = '';
-    try { await guarded.execute({ value: 'v10' }, exec); }
+    try { await guarded.execute({ value: 'v50' }, exec); }
     catch (error) { firstMessage = error instanceof Error ? error.message : String(error); }
-    expect(firstMessage).toContain('每个工具在单个会话最多调用 10 次');
+    expect(firstMessage).toContain('每个工具在单个会话最多调用 50 次');
     expect(firstMessage).toContain('人工恢复后');
-    expect(executions).toBe(10);
+    expect(executions).toBe(50);
 
     unblockSeq += 1;
     await guarded.execute({ value: 'after-recovery' }, exec);
     expect(limitBlocks).toBe(1);
-    expect(executions).toBe(11);
+    expect(executions).toBe(51);
   });
 
   it('does not apply protocol-loop budgets to host-supplied DSH tools', async () => {

@@ -395,10 +395,10 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       await expect(route.execute({ message: 'new-session-call' }, freshSessionExec)).resolves.toMatchObject({ kind: 'none' });
 
       // Use distinct JSON argument values to hit the independent per-tool budget.
-      for (let index = 0; index < 7; index += 1) {
+      for (let index = 0; index < 47; index += 1) {
         await expect(route.execute({ message: `plain-${index}` }, exec)).resolves.toMatchObject({ kind: 'none' });
       }
-      await expect(route.execute({ message: 'plain-7' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次/);
+      await expect(route.execute({ message: 'plain-47' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
     } finally {
       planningBySession.delete('session_main');
       rmSync(dir, { recursive: true, force: true });

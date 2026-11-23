@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ToolArgsError, validateJsonSchemaValue, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 
 const MAX_CALLS_PER_SIGNATURE = 3;
-const MAX_CALLS_PER_TOOL = 10;
+const MAX_CALLS_PER_TOOL = 50;
 
 /**
  * Exemption list for tools that carry a protocol-required liveness action.

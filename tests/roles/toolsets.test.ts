@@ -77,16 +77,16 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     await expect(search.execute({ q: 'same-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
     expect(searched).toEqual(['same-query', 'same-query', 'same-query']);
 
-    for (let index = 0; index < 7; index += 1) {
+    for (let index = 0; index < 47; index += 1) {
       await expect(search.execute({ q: `query-${index}` }, { agent: { session: { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
     }
-    await expect(search.execute({ q: 'query-over-limit' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次/);
-    expect(searched).toHaveLength(10);
+    await expect(search.execute({ q: 'query-over-limit' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
+    expect(searched).toHaveLength(50);
 
     await expect(readTool.execute({ pagePath: 'projects/example/page.md' }, exec)).resolves.toEqual({ path: 'projects/example/page.md' });
     expect(read).toEqual(['projects/example/page.md']);
     await expect(search.execute({ q: 'same-query' }, { agent: { session: { header: { id: 'other-role-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
-    expect(searched).toHaveLength(11);
+    expect(searched).toHaveLength(51);
   });
   it('reaching a call cap blocks the bound running task with the real tool failure', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tool-call-cap-block-'));
@@ -135,11 +135,11 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
       await installRoleTools(variedCtx as never, 'd', { kanban, wiki: wiki as never, taskId: variedTask.id });
       const variedSearch = variedRegistry.get('wiki_search')!;
       const variedExec = { agent: { session: { header: { id: 'session-d-varied', agentPreset: 'kanban-d' } } } };
-      for (let index = 0; index < 10; index += 1) {
+      for (let index = 0; index < 50; index += 1) {
         await expect(variedSearch.execute({ q: `query-${index}` }, variedExec)).rejects.toThrow('permission denied: wiki-read');
       }
       expect((await kanban.snapshot()).tasks.get(variedTask.id)?.status).toBe('running');
-      await expect(variedSearch.execute({ q: 'query-10' }, variedExec)).rejects.toThrow(/每个工具在单个会话最多调用 10 次.*permission denied: wiki-read/);
+      await expect(variedSearch.execute({ q: 'query-50' }, variedExec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次.*permission denied: wiki-read/);
       expect(blockTask).toHaveBeenCalledTimes(2);
       expect(blockTask.mock.calls[1]?.[0]).toBe(variedTask.id);
       expect(blockTask.mock.calls[1]?.[1]).toContain('permission denied: wiki-read');
