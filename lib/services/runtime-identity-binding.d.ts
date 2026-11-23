@@ -9,6 +9,8 @@ export declare function runtimeIdentityForAgent(agent: object, fallback?: Runtim
 export declare function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeIdentity): boolean;
 /** True when this Agent has already moved beyond the supplied older attempt. */
 export declare function isRuntimeAgentBeyondAttempt(agent: object, identityInput: RuntimeIdentity): boolean;
+/** True when this Agent incarnation has no in-memory binding after a plugin reload. */
+export declare function hasNoRuntimeIdentityBinding(agent: object): boolean;
 /** An old run's finally block may clear only its own generation, never a later binding. */
 export declare function clearRuntimeIdentityForAgent(agent: object, identityInput: RuntimeIdentity, generation: number): boolean;
 /** Freeze call ownership at admission so late result events remain bound to the attempt that admitted them. */

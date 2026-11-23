@@ -86,6 +86,12 @@ export function isRuntimeAgentBeyondAttempt(agent: object, identityInput: Runtim
   return !!current?.identity && !sameIdentity(current.identity, identity) && !current.quiesced;
 }
 
+/** True when this Agent incarnation has no in-memory binding after a plugin reload. */
+export function hasNoRuntimeIdentityBinding(agent: object): boolean {
+  requireAgent(agent);
+  return !registry().has(agent);
+}
+
 /** An old run's finally block may clear only its own generation, never a later binding. */
 export function clearRuntimeIdentityForAgent(
   agent: object,

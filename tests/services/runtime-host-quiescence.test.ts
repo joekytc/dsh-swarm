@@ -101,6 +101,35 @@ describe('runtime host quiescence', () => {
     expect(runtimeIdentityForAgent(agent)).toEqual(newIdentity);
   });
 
+  it('accepts quiescence when plugin reload lost the in-memory identity binding but the Host Agent is idle and clean', async () => {
+    const identity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: 'chain-reload', taskId: 'task-reload' },
+      roundId: 'round-reload', attemptId: 'attempt-reload', sessionId: 'kbn-task-reload',
+    };
+    const agent = {
+      id: identity.sessionId,
+      status: 'idle' as 'running' | 'idle',
+      cancel() { agent.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const host = {
+      agents: {
+        get: (id: string) => id === agent.id ? agent : undefined,
+        list: () => [agent],
+        isOwnedBy: () => false,
+      },
+      jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }) },
+      subagents: { listDescendants: async () => [] },
+    };
+
+    const evidence = await quiesceRuntimeAgent(agent.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'continue after plugin reload', identity, timeoutMs: 1000,
+    });
+
+    expect(evidence.sessionId).toBe(identity.sessionId);
+    expect(runtimeIdentityForAgent(agent)).toBeNull();
+  });
+
   it('checks and settles jobs owned by an Agent that has left the live registry', async () => {
     const sessionId = 'kbn-task-missing-agent';
     const jobs = [{ id: 'bash-orphan', owner: sessionId, status: 'running' }];

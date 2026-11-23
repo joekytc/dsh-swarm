@@ -444,4 +444,27 @@ describe('KanbanService runtime lifecycle', () => {
     expect(result).toMatchObject({ ok: true });
     expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
   });
+
+  it('continues after plugin reload loses the in-memory attempt binding', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-after-reload';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'tool-limit',
+      category: 'session-protocol', source: 'tool', confidence: 'verified',
+      detail: 'runtime per-round tool budget exhausted', evidenceRefs: [],
+    });
+    const { host } = fakeQuiescenceHost(identity.sessionId);
+
+    const result = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'board-continue-after-reload', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+  });
 });

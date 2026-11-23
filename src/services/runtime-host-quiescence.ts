@@ -1,5 +1,5 @@
 import type { RuntimeHostQuiescenceEvidence, RuntimeIdentity } from '../domain/runtime-execution.js';
-import { isRuntimeAgentBeyondAttempt, markRuntimeAgentQuiescent } from './runtime-identity-binding.js';
+import { hasNoRuntimeIdentityBinding, isRuntimeAgentBeyondAttempt, markRuntimeAgentQuiescent } from './runtime-identity-binding.js';
 export type { RuntimeHostQuiescenceEvidence } from '../domain/runtime-execution.js';
 
 export interface RuntimeQuiescenceAgent {
@@ -368,7 +368,8 @@ export async function quiesceRuntimeAgent(
   }
   requireAgentIdle();
   if (options.identity && !markRuntimeAgentQuiescent(agent, options.identity)
-    && !isRuntimeAgentBeyondAttempt(agent, options.identity)) {
+    && !isRuntimeAgentBeyondAttempt(agent, options.identity)
+    && !hasNoRuntimeIdentityBinding(agent)) {
     throw new Error('runtime host quiescence: identity binding does not match the blocked attempt');
   }
 
