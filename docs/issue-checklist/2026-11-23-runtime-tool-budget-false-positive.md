@@ -19,8 +19,14 @@
 
 ## 方案
 - 将 `read/glob/grep/ls/find/ocr_review` 纳入 read-only 预算分类。
-- 保留 `write/edit/bash/kanban_* 写工具/wiki_write/planning_*` 的 ordinary cap。
-- 补测试：宿主探索工具超过 10 次不再误杀，普通工具仍 10 次上限。
+- 保留 `write/edit/bash/kanban_* 写工具/wiki_write/planning_*` 的 ordinary cap，并按用户要求提高到 20 次/轮。
+- 补测试：宿主探索工具不受 ordinary cap；普通工具 20 次/轮后仍拦截；同参数同错误码的 unchanged failure 仍在第 4 次拦截。
+
+## D 角色边界
+- D 的宿主只读探索工具 `read/glob/grep/ls/find` 已豁免 ordinary cap。
+- D 的副作用工具 `write/edit/bash/todo_write/create_worktree/job_*` 仍受 20 次/轮 ordinary cap。
+- D 的 `subagent/subagent_fork/list_agents` 仍是 ordinary cap，防止委派失控。
+- 这不是按角色放宽权限，只是把明确的只读探索与副作用/委派工具分开计数。
 
 ## 状态
 - 已按用户“举一反三 + 最小修复”要求实施；仍需真实 DSH Web 复验。

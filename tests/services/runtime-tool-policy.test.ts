@@ -60,16 +60,16 @@ describe('runtime tool execution budget', () => {
     expect(state.tasks.get(task.id)?.status).toBe('running');
   });
 
-  it('admits exactly ten ordinary calls per tool and round, then interrupts without task/blocked', async () => {
+  it('admits exactly twenty ordinary calls per tool and round, then interrupts without task/blocked', async () => {
     const { service, task, identity } = await activeRuntimeTask();
-    for (let index = 0; index < 10; index++) {
+    for (let index = 0; index < 20; index++) {
       await expect(service.recordRuntimeToolUse(identity, use(identity, `call-${index}`)))
         .resolves.toMatchObject({ allowed: true });
     }
-    const blockedCall = await service.recordRuntimeToolUse(identity, use(identity, 'call-10'));
+    const blockedCall = await service.recordRuntimeToolUse(identity, use(identity, 'call-20'));
     expect(blockedCall).toMatchObject({ allowed: false, code: 'tool-limit' });
     const state = await service.snapshot();
-    expect(state.runtime.toolUses.size).toBe(10);
+    expect(state.runtime.toolUses.size).toBe(20);
     expect(state.tasks.get(task.id)?.status).toBe('interrupted');
     expect(state.runtime.interruptions.size).toBe(1);
     expect(state.events.some(event => event.kind === 'task/blocked' && event.taskId === task.id)).toBe(false);

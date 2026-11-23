@@ -9,7 +9,7 @@ import { runtimeTargetKey } from './runtime-execution.js';
 
 export const DEFAULT_RUNTIME_POLICY: RuntimePolicySnapshot = Object.freeze({
   maxAttemptsPerRound: 3,
-  maxCallsPerToolPerRound: 10,
+  maxCallsPerToolPerRound: 20,
   unchangedFailureLimit: 3,
   closeoutReminders: 1,
   maxTrueGreenFailures: 5,

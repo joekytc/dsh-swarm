@@ -13,7 +13,7 @@ describe('runtime budget projection helpers', () => {
       callId: string; tool: string; signatureDigest: string; contextDigest: string;
       counterClass: 'ordinary' | 'read-only' | 'heartbeat';
     } }>();
-    for (let index = 0; index < 10; index++) {
+    for (let index = 0; index < 20; index++) {
       uses.set(String(index), {
         identity,
         use: {
@@ -39,7 +39,7 @@ describe('runtime budget projection helpers', () => {
 
     const count = loaded.countToolUses(uses, target, 'round-1', 'kanban_comment');
 
-    expect(count).toBe(10);
+    expect(count).toBe(20);
     expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, count, 'ordinary')).toBe(false);
     expect(loaded.countToolUses(uses, target, 'round-1', 'kanban_show')).toBe(1);
     expect(loaded.countToolUses(uses, target, 'round-2', 'kanban_comment')).toBe(1);
