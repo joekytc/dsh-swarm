@@ -9,6 +9,8 @@
 - 最终核对：build 前后 OCR 三文件 SHA-256 相同；`git diff --check` exit 0；真实 DSH Web 留给用户，见 BLOCKED.md。
 - KB ref/fallback 补充：旧无 `.md` ref 原地更新、精确 ref 优先恢复、远端→本地→temp 回退、返回 `kbBackend/remotePending`、ref 错误细化；新增旧 ref 与本地回退测试。
 - 补充验证：typecheck exit 0；相关 Vitest 11 files/345 tests pass，exit 0。
+- 后端一致性修复：`wikiForRef` 贯穿 openspec 初读、确认复读、写回与候选恢复；local ref 全程走 local KB。新增 local fallback → openspec 建链回归测试。
+- 最终验证：typecheck exit 0；相关 Vitest 11 files/346 tests pass，exit 0；build exit 0；OCR SHA 不变；diff check exit 0。
 
 
 

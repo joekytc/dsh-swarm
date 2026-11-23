@@ -70,6 +70,7 @@ export interface MainSessionToolsDeps {
   resolveV2Readiness?: (request: V2ReadinessRequest) => Promise<V2ReadinessBinding | null>;
   /** Test seam for an unavailable local KB; production always uses the configured local llm-wiki root. */
   localWikiUnavailable?: () => boolean;
+  localWikiClient?: WikiVaultClient;
 }
 export const planningBySession = new Map<string, PlanningContext>();
 
@@ -225,8 +226,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const wiki = kbMode === 'local'
     ? new LocalWikiClient(ensureLocalKbRoot())
     : ((ctx.get('wiki') as WikiVaultClient | undefined) ?? new WikiVaultClient(() => configProvider.getEffective().wikiVault));
-  const localWiki = kbMode === 'local' ? wiki : new LocalWikiClient(ensureLocalKbRoot());
+  const localWiki = deps.localWikiClient ?? (kbMode === 'local' ? wiki : new LocalWikiClient(ensureLocalKbRoot()));
   const localWikiUnavailable = () => deps.localWikiUnavailable?.() ?? false;
+  const wikiForRef = (ref: string): WikiVaultClient => ref.startsWith(LOCAL_CHECKLIST_PREFIX) ? localWiki as WikiVaultClient : wiki as WikiVaultClient;
   const caller = (exec?: ToolExecContext) => exec === undefined
     ? { actor: 'human' as const } // Bare direct-call compatibility for tests.
     : resolveCaller(exec, undefined, ctx);
@@ -875,7 +877,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             if (!(await lstat(pctx.checklistRef)).isFile()) throw new Error('checklist-ref-invalid');
             text = await readFile(pctx.checklistRef, { encoding: 'utf8', signal: exec?.signal });
           } else {
-            const page = await wiki.read(pctx.checklistRef, exec?.signal);
+            const page = await wikiForRef(pctx.checklistRef).read(pctx.checklistRef, exec?.signal);
             if (page.path !== pctx.checklistRef) throw new Error('checklist-ref-invalid');
             text = page.rawMd;
           }
@@ -976,7 +978,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             const readback = await withPlanningChecklistWrite(current.checklistRef, async () => {
               if (exec?.signal?.aborted || (await readCurrent()).text !== sourceText) return null;
               if (temporary) await replaceTemporaryChecklist(current.checklistRef, body, exec?.signal);
-              else await wiki.write(current.checklistRef, body, exec?.signal);
+              else await wikiForRef(current.checklistRef).write(current.checklistRef, body, exec?.signal);
               return (await readCurrent()).parsed;
             });
             if (!readback) return { ok: false as const, reason: 'planning-start-stale' };
@@ -1112,7 +1114,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       let invalidMachineChecklist = false;
       for (const cpath of candidates) {
         try {
-          const d = await wiki.read(cpath);
+          const d = await wikiForRef(cpath).read(cpath);
           const parsed = parseChecklistJson(d.rawMd);
           if (parsed.checklist) parsedCandidates.push({ path: cpath, checklist: parsed.checklist });
           else if (parsed.present) invalidMachineChecklist = true;
@@ -1154,7 +1156,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       if (matches.length === 1) {
         const machineRestored = matches[0]!;
         const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
-        const rpctx: PlanningContext & { checklist: PlanningChecklist; checklistRef: string } = { ...cur, mode: cur.mode ?? (intent ? 'swarm' : 'prefix'), checklist: machineRestored.checklist, checklistRef: machineRestored.path, checklistSource: 'kb', requirementName: machineRestored.checklist.requirementName ?? null };
+        const rpctx: PlanningContext & { checklist: PlanningChecklist; checklistRef: string } = { ...cur, mode: cur.mode ?? (intent ? 'swarm' : 'prefix'), checklist: machineRestored.checklist, checklistRef: machineRestored.path, checklistSource: machineRestored.path.startsWith(LOCAL_CHECKLIST_PREFIX) ? 'local-kb' : 'kb', requirementName: machineRestored.checklist.requirementName ?? null };
         planningBySession.set('session_main', rpctx);
         return await openChainFromContext(rpctx);
       }

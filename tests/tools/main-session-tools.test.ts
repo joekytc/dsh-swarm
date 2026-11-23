@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { WikiError } from '../../src/wiki/wiki-vault-client.js';
+import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { extractChecklistJson, formatChecklistBody } from '../../src/domain/planning-checklist.js';
 import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 
@@ -1148,7 +1149,7 @@ describe('/sms 多机器人消歧（preset 匹配 / 交互选择）', () => {
 });
 
 describe('kanban_route intent 路径（蜂群模式）', () => {
-  function setup(dir: string, acceptance = false, approvalAvailable = true, open = false) {
+  function setup(dir: string, acceptance = false, approvalAvailable = true, open = false, localWiki?: WikiVaultClient, remoteUnavailable = false) {
     if (acceptance) mkdirSync(join(dir, 'artifacts'));
     const admissionMode = open ? 'open' : acceptance ? 'acceptance' : 'closed';
     const svc = new KanbanService(new FileEventStore(dir), undefined,
@@ -1162,13 +1163,13 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       get(key: string) {
         if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
         if (key === 'kanban') return { service: svc };
-        if (key === 'wiki') return { search: async () => [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
-          if (kbUnavailable) throw new WikiError('kb-unreachable');
+        if (key === 'wiki') return { search: async () => (remoteUnavailable || kbUnavailable) ? [] : [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
+          if (remoteUnavailable || kbUnavailable) throw new WikiError('kb-unreachable');
           pages.set(p, body);
           if (loseResponse) { loseResponse = false; throw new Error('response lost after checkpoint write'); }
           return { path: p }; },
           read: async (p: string) => {
-            if (kbUnavailable) throw new WikiError('kb-unreachable');
+            if (remoteUnavailable || kbUnavailable) throw new WikiError('kb-unreachable');
             if (!pages.has(p)) throw new WikiError('kb-rejected', 404);
             return { path: p, rawMd: pages.get(p) };
           } };
@@ -1179,6 +1180,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES }, contracts: { v2Admission: admissionMode } }) } as never,
       acceptance ? { contractArtifactStore: new FileContractArtifactStore(join(dir, 'artifacts')),
         localWikiUnavailable: () => kbUnavailable,
+        localWikiClient: localWiki,
         ...(open ? { resolveV2Readiness: async request => ({
           policyDigest: request.policyDigest, approvalDigest: request.approvalDigest, artifactIdentity: request.artifactIdentity,
           currentArtifactDigest: request.artifactIdentity, checkedAt: request.requestedAt, expiresAt: request.requestedAt + 60_000,
@@ -1305,6 +1307,54 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
   });
 
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
+
+  it('uses the local KB consistently when save falls back from remote', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'local-kb-start-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'local-kb-repo-')));
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
+        { cwd: workspaceDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+      git('init', '-b', 'main');
+      writeFileSync(join(workspaceDir, 'package.json'), '{"scripts":{"test":"vitest run"}}\n');
+      git('add', 'package.json');
+      git('commit', '-m', 'Initial runner');
+      const remotePages = new Map<string, string>();
+      const localPages = new Map<string, string>();
+      const localWiki = {
+        write: vi.fn(async (path: string, body: string) => { localPages.set(path, body); return { path }; }),
+        read: vi.fn(async (path: string) => ({ path, rawMd: localPages.get(path)! })),
+        search: vi.fn(async () => [...localPages.keys()].map(path => ({ path }))),
+      } as unknown as WikiVaultClient;
+      const { svc, registry, ask } = setup(dir, true, true, false, localWiki, true);
+      const route = registry.find(tool => tool.name === 'kanban_route')!;
+      const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
+      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
+        id: 'local-kb-owner', cwd: workspaceDir, origin: 'user', delegationDepth: 0 } } } };
+      await route.execute({ message: '本地 KB 验证', intent: 'plan' }, exec);
+      const saved = await save.execute({ requirementName: '本地 KB 验证', draft: {
+        problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't',
+        docsOnly: true, sources: [{ type: '其他', url: '', note: '无来源原因' }], prdCollection: [],
+        clarifications: [{ q: '目的?', a: '完整决策正文：采用方案 A，字段名 foo' }],
+        targetBranch: 'main',
+      } }, exec) as { ok: boolean; ref: string; source: string; kbBackend?: string; remotePending?: boolean };
+      expect(saved).toMatchObject({ ok: true, source: 'kb', kbBackend: 'local', remotePending: true });
+      expect(saved.ref.startsWith('wiki/queries/checklists/')).toBe(true);
+      expect(localPages.has(saved.ref)).toBe(true);
+      expect(remotePages.size).toBe(0);
+      planningBySession.clear();
+      OPENSPEC_FIRST_CARD.timeoutMs = 0;
+      const opened = await route.execute({ message: '开工', intent: 'openspec', restoreRef: saved.ref }, exec) as { approved: boolean; reason?: string; chainId: string };
+      expect(opened.approved, opened.reason).toBe(true);
+      expect((await svc.snapshot()).chains.size).toBe(1);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(localPages.get(saved.ref)).toContain('startApprovalRef');
+      expect(remotePages.size).toBe(0);
+    } finally {
+      planningBySession.clear();
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
+  });
 
   it.each(['advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change'] as const)(
     'routes the semantic draft through the registered save and start tools: %s', async scenario => {
