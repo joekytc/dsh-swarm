@@ -28,6 +28,8 @@ export declare function planningSessionPrincipal(exec?: {
 export interface PlanningToolDeps {
     service: KanbanService;
     wiki: WikiVaultClient;
+    localWiki?: WikiVaultClient;
+    localWikiAvailable?: () => boolean;
     getCaller(exec?: ToolExecContext): ToolCaller;
     tempDir(): string;
     pagePrefix?: string;
@@ -46,7 +48,7 @@ export interface PlanningToolDeps {
     /** memory.enabled；false 时 planning_memory_recall 返回 disabled 提示（planning_learning_save 不受影响）。 */
     memoryEnabled?: boolean;
     /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
-    resolveWorkspaceDir?: () => string | null;
+    resolveWorkspaceDir?: (exec?: PlanningExecContext) => string | null;
     /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
     userQuestions?: UserQuestionsLike;
     /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */

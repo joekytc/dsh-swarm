@@ -9,12 +9,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
+import { readFile, lstat } from 'node:fs/promises';
 import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journal.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
 import { collectPlanningSourceRefs, parseChecklistJson, unresolvedPrdErrors, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
-import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath } from '../wiki/page-path.js';
+import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath, isRepoChecklistRef } from '../wiki/page-path.js';
 import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
 import { resolveCapabilities, capabilityGaps, MCP_SERVERS, type CapabilityAction, type CapabilityGateResult, type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
 import { createCapabilityProbe, readRuntimeCapabilityFacts, type RuntimeCapabilityFacts } from '../services/capability-probe.js';
@@ -29,6 +30,102 @@ import type { PrefixRoutes } from '../config.js';
 import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
 import { buildPlanningPolicyCandidate } from '../domain/planning-policy-candidate.js';
 import { planningDraftSnapshot } from '../services/planning-start-confirmation.js';
+import { replaceTemporaryChecklist, withPlanningChecklistWrite } from '../services/planning-checklist-io.js';
+import { isSafeBranchName } from '../domain/gate-policy.js';
+import { checklistTitleFileName, isTemporaryChecklistRef } from '../wiki/page-path.js';
+
+function isLocalChecklistRef(ref: string): boolean {
+  return ref.startsWith(LOCAL_CHECKLIST_PREFIX);
+}
+
+function remoteChecklistRefToLocal(ref: string): string | null {
+  const match = /^projects\/([a-z0-9-]+)\/checklists\/(.+)$/.exec(ref);
+  return match ? `${LOCAL_CHECKLIST_PREFIX}${match[1]}/${match[2]}` : null;
+}
+
+function captureDraftRepo(workspace: string | null): { repo: PlanningChecklist['manifest']['repo']; targetBranch: string | undefined; greenfield: boolean } {
+  const target = resolvePlanningRepoTarget(workspace, workspace ?? undefined);
+  if (target.kind === 'rejected') throw new Error(`[${target.code}] Capture the repository with /plan before saving: ${target.reason}`);
+  const repo: PlanningChecklist['manifest']['repo'] = { localPath: target.targetDir, dirtyFiles: [] };
+  if (target.targetType === 'greenfield') return { repo, targetBranch: undefined, greenfield: true };
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  env.GIT_OPTIONAL_LOCKS = '0';
+  const git = (args: string[]) => execFileSync('git', args, {
+    cwd: target.targetDir, env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const symbolicRef = (ref: string) => {
+    try { return git(['symbolic-ref', '--quiet', '--short', ref]).trim(); }
+    catch { return ''; }
+  };
+  const branch = symbolicRef('HEAD');
+  const originHead = symbolicRef('refs/remotes/origin/HEAD').replace(/^origin\//, '');
+  const targetBranch = [branch, originHead].find(isSafeBranchName);
+  if (branch) repo.branch = branch;
+  repo.dirtyFiles = git(['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--no-renames']).split('\0').filter(Boolean).map(line => line.slice(3));
+  try {
+    const remoteUrl = git(['remote', 'get-url', 'origin']).trim();
+    const parsed = new URL(remoteUrl);
+    if (!parsed.username && !parsed.password) repo.remoteUrl = remoteUrl;
+  } catch {
+    // SSH-style or absent remotes are common; a URL is diagnostic metadata, not an authorization source.
+  }
+  return { repo, targetBranch, greenfield: false };
+}
+
+interface SemanticDraft {
+  problem: string;
+  solution: string;
+  outOfScope: string;
+  acceptance: string[];
+  designDecisions?: string[];
+  testing: string;
+  existingRunner?: NonNullable<PlanningChecklist['tddPlan']>['existingRunner'];
+  runnerUnavailable?: NonNullable<PlanningChecklist['tddPlan']>['unavailable'];
+  docsOnly?: boolean;
+  sources: PlanningChecklist['sources'];
+  prdCollection: PlanningChecklist['prdCollection'];
+  clarifications: PlanningChecklist['clarifications'];
+  doubts?: PlanningChecklist['doubts'];
+  risks?: PlanningChecklist['risks'];
+  placeholders?: PlanningChecklist['placeholders'];
+  findings?: PlanningChecklist['manifest']['findings'];
+  fileBaselinePaths?: string[];
+  hardMcpDependencies?: PlanningChecklist['hardMcpDependencies'];
+  targetBranch?: string;
+}
+
+function canonicalizeDraft(name: string | undefined, input: unknown, workspace: string | null): PlanningChecklist {
+  if (typeof name !== 'string' || !name.trim()) throw new ToolArgsError(['requirementName must contain the actual requirement title']);
+  const draft = input as SemanticDraft;
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw new ToolArgsError(['draft must be a semantic draft object']);
+  if (!Array.isArray(draft.acceptance) || !draft.acceptance.length
+    || draft.acceptance.some(item => typeof item !== 'string' || !item.trim())) {
+    throw new ToolArgsError(['draft.acceptance must contain at least one non-empty acceptance criterion']);
+  }
+  if (draft.fileBaselinePaths !== undefined && (!Array.isArray(draft.fileBaselinePaths)
+    || draft.fileBaselinePaths.some(path => typeof path !== 'string' || !path.trim()))) {
+    throw new ToolArgsError(['draft.fileBaselinePaths must list repository-relative file paths']);
+  }
+  if ([draft.docsOnly === true, draft.existingRunner !== undefined, draft.runnerUnavailable !== undefined].filter(Boolean).length !== 1) {
+    throw new ToolArgsError(['supply one of draft.existingRunner, draft.docsOnly=true, or draft.runnerUnavailable with evidence']);
+  }
+  const { repo, targetBranch, greenfield } = captureDraftRepo(workspace);
+  const proposedBranch = draft.targetBranch ?? targetBranch;
+  if (typeof proposedBranch !== 'string' || !isSafeBranchName(proposedBranch.trim())) {
+    throw new ToolArgsError(['draft.targetBranch is required when the target branch cannot be detected']);
+  }
+  return {
+    requirementName: name.trim(), targetBranch: proposedBranch.trim(), greenfield,
+    spec: { problem: draft.problem, solution: draft.solution, out_of_scope: draft.outOfScope, user_stories: draft.acceptance,
+      impl_decisions: draft.designDecisions ?? [], testing: draft.testing },
+    manifest: { repo, files: (draft.fileBaselinePaths ?? []).map(path => ({ path, expected: 'exists' })), findings: draft.findings },
+    sources: draft.sources, prdCollection: draft.prdCollection, clarifications: draft.clarifications, doubts: draft.doubts ?? [],
+    risks: draft.risks, placeholders: draft.placeholders, hardMcpDependencies: draft.hardMcpDependencies,
+    tddPlan: draft.docsOnly === true ? { version: 1, mode: 'tdd', docsOnly: true }
+      : draft.runnerUnavailable ? { version: 1, mode: 'unavailable', unavailable: draft.runnerUnavailable }
+        : { version: 1, mode: 'tdd', existingRunner: draft.existingRunner },
+  };
+}
 
 /** 工具运行时上下文（dsh-tools ToolRunContext 窄型）：agent loop 注入调用者 Agent 与取消信号。 */
 export interface PlanningExecContext {
@@ -52,6 +149,8 @@ export function planningSessionPrincipal(exec?: { agent?: { session?: unknown } 
 export interface PlanningToolDeps {
   service: KanbanService;
   wiki: WikiVaultClient;
+  localWiki?: WikiVaultClient;
+  localWikiAvailable?: () => boolean;
   getCaller(exec?: ToolExecContext): ToolCaller;
   tempDir(): string; // 兜底目录（KB 不可达时）
   pagePrefix?: string; // KB 页面前缀（默认 projects/）
@@ -66,7 +165,7 @@ export interface PlanningToolDeps {
   /** memory.enabled；false 时 planning_memory_recall 返回 disabled 提示（planning_learning_save 不受影响）。 */
   memoryEnabled?: boolean;
   /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
-  resolveWorkspaceDir?: () => string | null;
+  resolveWorkspaceDir?: (exec?: PlanningExecContext) => string | null;
   /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
   userQuestions?: UserQuestionsLike;
   /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */
@@ -255,6 +354,13 @@ function withChecklistDiagnostics<T extends ToolDefinition>(tool: T): T {
           args = merged as typeof args;
         } else args = { ...(args as object), checklist: parsed } as typeof args;
       }
+      if (args && typeof args === 'object' && typeof (args as { draft?: unknown }).draft === 'string') {
+        const encoded = (args as { draft: string }).draft;
+        if (encoded.length > 1_000_000) throw new ToolArgsError(['draft exceeds the 1000000 character JSON limit']);
+        try { args = { ...(args as object), draft: JSON.parse(encoded) } as typeof args; }
+        catch { throw new ToolArgsError(['draft must contain valid JSON; do not retry the unchanged text']); }
+        if (typeof (args as { draft: unknown }).draft === 'string') throw new ToolArgsError(['draft JSON must decode once to an object']);
+      }
       if (validateJsonSchemaValue(tool.parameters, args, '').length === 0) {
         return execute.call(tool, args, exec);
       }
@@ -334,14 +440,35 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     withChecklistDiagnostics(defineTool({
       name: 'planning_checklist_save',
-      description: 'Save the complete requirement checklist and source-backed TDD method as an unapproved KB draft; KB-unreachable writes may use an explicitly reported temporary copy. Saving never asks for approval or creates tasks. checklist accepts an object or one JSON encoding; invalid JSON is not repaired. policyCandidate is optional: the service derives a reviewable proposal from the checklist when omitted. An explicit candidate is validated and retained, never treated as approval. After saving, show the checklist summary/ref and invoke kanban_route intent=openspec to present ONE actual checklist-and-start confirmation; do not ask the user for a preliminary chat confirmation. Cancellation or missing approval UI retains the saved draft. V2 creation still respects configured acceptance approval or open readiness admission; closed mode retains drafts without starting V2. restoreRef updates a scoped existing checklist; edits invalidate previous start authorization. Correct reported field paths before retrying.\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
+      description: 'Save one unapproved requirement draft. Use requirementName and draft; give actual acceptance criteria, source links and PRD coverage, decisions, and existing project test facts. The service captures the repo and generates runtime fields. A temporary ref means KB publication was not verified. After saving a complete draft, invoke kanban_route with intent=openspec and the exact restoreRef for one human confirmation. Do not request start while relevant PRD gaps remain. V2 admission still requires configured acceptance or open readiness. Saving creates no tasks. For legacy compatibility only:\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
       // schema 表达不了的语义（非空、确切键名、expected 语义映射）仍由 description + validatePlanningChecklist 承担。
       parameters: {
+        requirementName: { type: 'string', description: 'Actual requirement title, used verbatim as the KB filename' },
+        draft: { oneOf: [{ type: 'string' }, { type: 'object', additionalProperties: false, properties: {
+          problem: { type: 'string', required: true, description: 'Goal and scope' },
+          solution: { type: 'string', required: true, description: 'Agreed user-visible behavior' },
+          outOfScope: { type: 'string', required: true },
+          acceptance: { type: 'array', required: true, items: { type: 'string' }, description: 'One user-verifiable criterion per item' },
+          designDecisions: { type: 'array', items: { type: 'string' }, description: 'Applicable design and interaction decisions' },
+          testing: { type: 'string', required: true, description: 'User testing requirements and observed project methods' },
+          existingRunner: { type: 'json', description: 'Existing method only: {runner,command:string[],source:"package.json#scripts.test",testPattern:string[],evidence:string[]}' },
+          runnerUnavailable: { type: 'json', description: 'Unresolved method, {reason,evidence:string[]}. Saves a draft only, cannot be approved to start.' },
+          docsOnly: { type: 'boolean', description: 'Only when the work is documentation-only' },
+          sources: { type: 'array', required: true, items: { type: 'json' }, description: 'Source records {type:"TAPD"|"Jira"|"其他",url,note}' },
+          prdCollection: { type: 'array', required: true, items: { type: 'json' }, description: 'All supplied PRD links, with {url,status:"collected"|"blocked",summary,blockedReason?}' },
+          clarifications: { type: 'array', required: true, items: { type: 'json' }, description: 'Agreed decisions {q,a,evidence?:[{path,lines?}]}' },
+          doubts: { type: 'array', items: { type: 'json' }, description: 'Open and resolved items {q,resolved,answer?}' },
+          risks: { type: 'array', items: { type: 'json' }, description: 'Risk records {description,source,mitigation}' },
+          placeholders: { type: 'array', items: { type: 'json' }, description: 'Placeholder records {target,value,replace}' },
+          findings: { type: 'array', items: { type: 'json' }, description: 'Verified research {question,conclusion,evidence:[{path,lines,excerpt}]}' },
+          fileBaselinePaths: { type: 'array', items: { type: 'string' } },
+          hardMcpDependencies: { type: 'array', items: { type: 'string', enum: [...MCP_SERVERS] } },
+          targetBranch: { type: 'string', description: 'Provide only if specified by the user or if no branch can be detected' },
+        } }] },
         checklist: {
-          required: true,
           oneOf: [{ type: 'string', description: 'A single JSON encoding of the checklist; decoded once, then checked by the same domain rules.' }, {
           type: 'object', additionalProperties: true,
           description: 'Structured PlanningChecklist. Shape is runtime-enforced by this schema; semantics not expressible in schema live in the description below.',
@@ -661,11 +788,18 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         restoreRef: { type: 'string', description: 'Optional KB page path to overwrite in place (recovery path); omit for new save' },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { checklist: unknown; policyCandidate?: unknown; runnerScanRef?: unknown; restoreRef?: string }, exec?: PlanningExecContext) {
+      async execute(args: { checklist?: unknown; requirementName?: string; draft?: unknown; policyCandidate?: unknown; runnerScanRef?: unknown; restoreRef?: string }, exec?: PlanningExecContext) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_checklist_save');
         throwIfAborted(exec?.signal);
-        const shapeErrors = [...validatePlanningChecklist(args.checklist), ...unresolvedPrdErrors(args.checklist), ...examplePlaceholders(args.checklist)];
+        const semanticDraft = args.draft !== undefined;
+        if (semanticDraft && (args.checklist !== undefined || args.policyCandidate !== undefined || args.runnerScanRef !== undefined)) {
+          throw new ToolArgsError(['Use either requirementName + draft or the legacy checklist, never combine draft with legacy runtime fields']);
+        }
+        if (!semanticDraft && args.requirementName !== undefined) throw new ToolArgsError(['draft is required with requirementName']);
+        const wsDir = deps.resolveWorkspaceDir?.(exec) ?? null;
+        const submittedInput = semanticDraft ? canonicalizeDraft(args.requirementName, args.draft, wsDir) : args.checklist;
+        const shapeErrors = [...validatePlanningChecklist(submittedInput), ...(semanticDraft ? [] : unresolvedPrdErrors(submittedInput)), ...examplePlaceholders(submittedInput)];
         const sessionId = (exec?.agent?.session as { header?: { id?: unknown } } | undefined)?.header?.id;
         const key = typeof sessionId === "string" && sessionId ? sessionId : undefined;
         const failChecklist = (errors: string[], evidenceFailure = false) => {
@@ -677,13 +811,14 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           const previous = key ? priorChecklistErrors.get(key) ?? [] : [];
           if (key) { if (priorChecklistErrors.size >= 100 && !priorChecklistErrors.has(key)) priorChecklistErrors.delete(priorChecklistErrors.keys().next().value!); priorChecklistErrors.set(key, ids); }
           const progress = `已解决: ${previous.filter(id => !ids.includes(id)).join(", ") || "无"}; 新增: ${ids.filter(id => !previous.includes(id)).join(", ") || "无"}; 仍存在: ${ids.filter(id => previous.includes(id)).join(", ") || "无"}`;
-          throw new Error((evidenceFailure ? '[planning-evidence-unverified] ' : 'invalid planning checklist: 业务规则或结构违规。') + checklistShape(args.checklist) + '. ' + progress + '. ' + errors.join('; ')
+          throw new Error((evidenceFailure ? '[planning-evidence-unverified] ' : 'invalid planning checklist: 业务规则或结构违规。') + checklistShape(submittedInput) + '. ' + progress + '. ' + errors.join('; ')
           + '. Correct every listed field before saving; do not retry an unchanged payload. If correction still fails, summarize the remaining errors and regenerate the checklist or ask the user for help.');
         };
         if (shapeErrors.length > 0) failChecklist(shapeErrors);
         if (key) priorChecklistErrors.delete(key);
-        const submitted = args.checklist as PlanningChecklist;
-        const wsDir = deps.resolveWorkspaceDir?.() ?? null;
+        const submitted = submittedInput as PlanningChecklist;
+        const unresolvedMethod = semanticDraft && submitted.tddPlan?.mode === 'unavailable';
+        if (semanticDraft) checklistTitleFileName(submitted.requirementName!);
         const target = resolvePlanningRepoTarget(wsDir, submitted.manifest.repo.localPath);
         if (target.kind === 'rejected') {
           const expected = target.expectedPath ? ` Expected target: ${target.expectedPath}.` : "";
@@ -693,7 +828,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           throw new Error(`[${target.code}] planning_checklist_save: ${target.reason}.${expected} ${guidance}`);
         }
         const verification = await verifyPlanningEvidence(target.targetDir, submitted.manifest);
-        const verifiedErrors = [...validatePlanningChecklist(args.checklist, { verifiedPaths: verification.verifiedPaths, newSave: true }), ...examplePlaceholders(args.checklist)];
+        const verifiedErrors = [...validatePlanningChecklist(submittedInput, { verifiedPaths: verification.verifiedPaths, newSave: true }), ...examplePlaceholders(submittedInput)];
         if (verifiedErrors.length > 0) failChecklist(verifiedErrors, true);
         if (verification.issues.length > 0) {
           failChecklist(verification.issues.map(issue => `checklist.manifest: ${issue.code}${issue.path ? ` (${issue.path})` : ''}: ${issue.message}`), true);
@@ -731,20 +866,49 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         let legacyChecklistRebind = false;
         let legacyPolicyCandidate: PolicyBody | undefined;
         let restoreRef = args.restoreRef;
+        let restoredBody: string | undefined;
+        const readDestination = async (ref: string): Promise<string | undefined> => {
+          const temporary = isTemporaryChecklistRef(ref, deps.tempDir());
+          try {
+            if (temporary) {
+              if (!(await lstat(ref)).isFile()) throw new Error('[draft-ref-invalid] Temporary reference is not a regular file');
+              return await readFile(ref, { encoding: 'utf8', signal: exec?.signal });
+            }
+          const page = await (isLocalChecklistRef(ref)
+            ? deps.localWiki ?? deps.wiki : deps.wiki).read(ref, exec?.signal);
+            if (!page || page.path !== ref || typeof page.rawMd !== 'string') throw new Error('[draft-ref-invalid] Checklist readback did not match the exact reference');
+            return page.rawMd;
+          } catch (error) {
+            const absent = temporary ? (error as NodeJS.ErrnoException).code === 'ENOENT'
+              : local ? error instanceof LocalKbPageNotFoundError && error.pagePath === ref
+                : error instanceof Error && 'status' in error && error.status === 404 && 'code' in error && (error.code === 'kb-rejected' || error.code === 'kb-unreachable');
+            if (absent) return undefined;
+            throw error;
+          }
+        };
         if (restoreRef !== undefined) {
           const repoSlug = buildRepoSlug(target.targetDir);
           const safePath = local
-            ? restoreRef.startsWith(checklistPrefix) && !restoreRef.split('/').some(part => part === '.' || part === '..') && !restoreRef.includes('\\')
-            : restoreRef.startsWith(`${pagePrefix}${repoSlug}/checklists/`) && isAllowedRepoEvidencePagePath(restoreRef, repoSlug, pagePrefix)
-              && !restoreRef.split('/').some(part => part === '.' || part === '..') && !restoreRef.includes('\\');
-          if (!safePath) restoreRef = undefined;
+            ? restoreRef.startsWith(checklistPrefix) && isRepoChecklistRef(restoreRef, repoSlug, 'wiki/queries/')
+            : isRepoChecklistRef(restoreRef, repoSlug, pagePrefix)
+              || isRepoChecklistRef(restoreRef, repoSlug, 'projects/');
+          if (!safePath && !isTemporaryChecklistRef(restoreRef, deps.tempDir())) {
+            if (semanticDraft) throw new Error('[draft-ref-invalid] Exact restoreRef is outside the captured checklist scope');
+            restoreRef = undefined;
+          }
         }
         if (restoreRef !== undefined) {
-          if (typeof deps.wiki.read !== 'function') throw new Error('[policy-baseline-read-unavailable] Cannot verify an existing policy without exact checklist readback; nothing was saved.');
-          const page = await deps.wiki.read(restoreRef, exec?.signal);
-          if (!page || page.path !== restoreRef || typeof page.rawMd !== 'string' || !page.rawMd.trim()) {
+          if (!semanticDraft && isTemporaryChecklistRef(restoreRef, deps.tempDir())
+            && await readDestination(restoreRef) === undefined) restoreRef = undefined;
+        }
+        if (restoreRef !== undefined) {
+          if (!isTemporaryChecklistRef(restoreRef, deps.tempDir()) && typeof deps.wiki.read !== 'function') throw new Error('[policy-baseline-read-unavailable] Cannot verify an existing policy without exact checklist readback; nothing was saved.');
+          const rawMd = await readDestination(restoreRef);
+          if (!rawMd?.trim()) {
             throw new Error('[policy-baseline-readback-invalid] Saved checklist could not be read from the exact restoreRef; nothing was saved.');
           }
+          restoredBody = rawMd;
+          const page = { path: restoreRef, rawMd };
           const parsedBaseline = parseChecklistJson(page.rawMd);
           if (parsedBaseline.present && !parsedBaseline.checklist) throw new Error('[policy-baseline-corrupt] Saved checklist machine data is invalid; nothing was saved.');
           // Legacy pages cannot prove an existing approval; preserve them by creating a new page.
@@ -754,6 +918,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             const baselineTarget = resolvePlanningRepoTarget(wsDir, restoredBaselineChecklist.manifest.repo.localPath);
             if (baselineTarget.kind !== 'resolved' || baselineTarget.targetDir !== target.targetDir) {
               throw new Error('[policy-baseline-repo-mismatch] Saved checklist belongs to a different resolved repository; nothing was saved.');
+            }
+            if (semanticDraft && restoredBaselineChecklist.requirementName !== submitted.requirementName) {
+              throw new Error('[draft-write-conflict] restoreRef contains a different requirement title');
             }
             const oldContract = restoredBaselineChecklist.executionContract;
             if (oldContract) {
@@ -839,6 +1006,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           preflightResult = preflight;
           tddPreflight = preflight;
           const baseline = preflight.baseline ?? null;
+          if (semanticDraft && target.targetType === 'git' && !baseline) {
+            throw new Error('[planning-baseline-unresolved] The target branch has no verifiable commit in the captured repository');
+          }
           const scanContext = {
             repoDir: target.targetDir,
             targetBranch: checklist.targetBranch?.trim() || null,
@@ -918,11 +1088,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             runnerScanArtifact = { ref: stored.ref, record: stored.record };
           }
           if (checklist.tddPlan?.mode === 'unavailable' && preflight.ok) throw new Error('[tdd-plan-preflight] unavailable conflicts with a verifiable TDD plan. This checklist was not saved.');
-          if (!preflight.ok && checklist.tddPlan?.mode === 'unavailable'
+          if (!unresolvedMethod && !preflight.ok && checklist.tddPlan?.mode === 'unavailable'
             && preflight.code === 'tdd-runner-undetermined' && preflight.scan?.complete === true) {
             throw new Error(`[tdd-runner-undetermined] A complete scan found no recognized runner, but absence is not proof that no safe test path exists. Keep this unresolved, prepare a runnable P/user policy candidate, and resubmit. Evidence: ${JSON.stringify(preflight.evidence ?? [])}.${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} This checklist was not saved.`);
           }
-          if (!preflight.ok) {
+          if (!preflight.ok && !(unresolvedMethod && preflight.code === 'tdd-runner-undetermined' && preflight.scan?.complete === true)) {
             if (preflight.code === 'tdd-scan-incomplete') throw new Error(`[tdd-scan-incomplete] ${preflight.reason}. Scan: ${JSON.stringify(preflight.scan)}.${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} Resolve read/enumeration failures and retry a complete scan; this result cannot be confirmed. This checklist was not saved.`);
             const candidate = preflight.recommendation === undefined ? '' : ` Candidate: ${JSON.stringify(preflight.recommendation)}.`;
             throw new Error(`[${preflight.code ?? 'tdd-plan-preflight'}] ${preflight.reason ?? 'TDD plan preflight failed'}.${candidate}${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} Show the repository evidence and the smallest safe correction to the user; ask for light confirmation before resubmitting. This checklist was not saved.`);
@@ -1002,7 +1172,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         };
         if (executionContract) delete frozen.status;
         else delete frozen.executionContract;
-        if (!executionContract && frozen.targetBranch) {
+        if (!executionContract && frozen.targetBranch && !unresolvedMethod) {
           frozen.policyCandidate = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null);
           delete frozen.startApprovalRef;
         }
@@ -1044,12 +1214,15 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           ? '能力快照已冻结进清单。安装/降级动作只用于本次澄清：向用户逐项展示并取得显式同意（安装需 confirm），确认后才进入开干；/openspec 之后不再探测、不安装、不提问。'
           : undefined;
         const body = formatChecklistBody(frozen);
+        const nameForDestination = frozen.requirementName?.trim();
+        const destinationName = nameForDestination ? checklistTitleFileName(nameForDestination) : null;
+        const namedLocalDestination = destinationName ? buildRepoSlug(target.targetDir) + '/' + destinationName : null;
         if (pendingScan?.approval && planningScope && principal) {
           const slug = buildChecklistSlug(frozen.requirementName ?? frozen.spec.problem);
           const pendingTempRef = args.restoreRef?.startsWith(`${deps.tempDir()}/`) ? args.restoreRef : undefined;
           const destination = pendingScan.writeIntent?.targetRef ?? pendingScan.savedRef ?? restoreRef ?? pendingTempRef ?? (local
-            ? `${checklistPrefix}${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`
-            : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`);
+            ? `${checklistPrefix}${namedLocalDestination ?? `${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`}`
+            : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${destinationName ?? `${slug}-${pendingScan.approval.checklistArtifact.sha256}.md`}`);
           const temporary = destination.startsWith(`${deps.tempDir()}/`)
             && !destination.slice(deps.tempDir().length + 1).includes('/') && !destination.includes('\\');
           if ((!temporary && !destination.startsWith(checklistPrefix)) || destination.split('/').some(part => part === '.' || part === '..')) {
@@ -1113,14 +1286,35 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
             ...(tddPreflight === undefined ? {} : { tddPreflight }), ...swarmNext() } as unknown as JsonValue;
         }
-        if (writeRestoreRef && writeRestoreRef.startsWith(checklistPrefix)) {
-          const restored = restoredBaselineChecklist && formatChecklistBody(restoredBaselineChecklist) === body
-            ? { ok: true as const } : await writeKbWithRetry(() => deps.wiki.write(writeRestoreRef, body));
+        if (writeRestoreRef && ((!isLocalChecklistRef(writeRestoreRef)
+          && (writeRestoreRef.startsWith(checklistPrefix) || isRepoChecklistRef(writeRestoreRef, buildRepoSlug(target.targetDir), pagePrefix)))
+          || isLocalChecklistRef(writeRestoreRef) || isTemporaryChecklistRef(writeRestoreRef, deps.tempDir()))) {
+          const temporary = isTemporaryChecklistRef(writeRestoreRef, deps.tempDir());
+          const localRef = isLocalChecklistRef(writeRestoreRef);
+          const targetWiki = localRef ? deps.localWiki ?? deps.wiki : deps.wiki;
+          const restored = await withPlanningChecklistWrite(writeRestoreRef, () => writeKbWithRetry(async () => {
+              const existing = await readDestination(writeRestoreRef);
+              if (existing === body) return;
+              if (existing !== restoredBody || existing === undefined) throw new Error('[draft-write-conflict] Checklist changed since the exact restoreRef was read');
+              throwIfAborted(exec?.signal);
+              if (temporary) {
+                await replaceTemporaryChecklist(writeRestoreRef, body, exec?.signal);
+              } else {
+                try { await targetWiki.write(writeRestoreRef, body, exec?.signal); }
+                catch (error) {
+                  if (await readDestination(writeRestoreRef).catch(() => undefined) === body) return;
+                  throw error;
+                }
+              }
+              if (await readDestination(writeRestoreRef) !== body) throw new Error('[draft-write-uncertain] Updated checklist readback did not match');
+            }));
           if (restored.ok) {
             await recordSaved(writeRestoreRef);
             hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-            deps.onChecklistSaved?.({ ref: writeRestoreRef, source: 'kb', checklist: frozen });
-            return { ok: true, ref: writeRestoreRef, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+            const source = temporary ? 'temp' as const : 'kb' as const;
+            const kbBackend = temporary ? 'temp' as const : localRef ? 'local' as const : 'remote' as const;
+            deps.onChecklistSaved?.({ ref: writeRestoreRef, source, checklist: frozen });
+            return { ok: true, ref: writeRestoreRef, source, kbBackend, repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
           }
           if (!isWikiError(restored.error)) throw restored.error;
           // KB 不可达 → 落临时目录兜底（不覆盖原页），回调仍回填内存
@@ -1129,15 +1323,13 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const slug = buildChecklistSlug(frozen.requirementName ?? frozen.spec.problem);
         const contentKey = canonicalDigest(body);
         const pagePath = local
-          ? `${checklistPrefix}${slug}-${contentKey}.md`
-          : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${slug}-${contentKey}.md`;
+          ? `${checklistPrefix}${namedLocalDestination ?? `${slug}-${contentKey}.md`}`
+          : `${pagePrefix}${buildRepoSlug(frozen.manifest.repo.localPath)}/checklists/${destinationName ?? `${slug}-${contentKey}.md`}`;
         const writeNewPage = async () => {
           if (typeof deps.wiki.read === 'function') {
             let existing: string | undefined;
             try {
-              const page = await deps.wiki.read(pagePath);
-              if (!page || page.path !== pagePath || typeof page.rawMd !== 'string') throw new Error('invalid page identity or body');
-              existing = page.rawMd;
+              existing = await readDestination(pagePath);
             } catch (error) {
               if (isWikiError(error)) throw error;
               const absent = local ? error instanceof LocalKbPageNotFoundError && error.pagePath === pagePath
@@ -1149,7 +1341,12 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               return;
             }
           }
-          await deps.wiki.write(pagePath, body);
+          throwIfAborted(exec?.signal);
+          try { await deps.wiki.write(pagePath, body, exec?.signal); }
+          catch (error) {
+            if (typeof deps.wiki.read === 'function' && await readDestination(pagePath).catch(() => undefined) === body) return;
+            throw error;
+          }
           if (typeof deps.wiki.read === 'function') {
             const page = await deps.wiki.read(pagePath);
             if (!page || page.path !== pagePath || typeof page.rawMd !== 'string' || canonicalDigest(page.rawMd) !== contentKey) {
@@ -1157,21 +1354,59 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             }
           }
         };
-        const written = await writeKbWithRetry(writeNewPage);
+        const written = await withPlanningChecklistWrite(pagePath, () => writeKbWithRetry(writeNewPage));
         if (written.ok) {
           await recordSaved(pagePath);
           hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
           deps.onChecklistSaved?.({ ref: pagePath, source: 'kb', checklist: frozen });
-          return { ok: true, ref: pagePath, source: 'kb', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+          return { ok: true, ref: pagePath, source: 'kb', kbBackend: local ? 'local' : 'remote', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
         }
-        if (!isWikiError(written.error)) throw written.error;
-        kbFailure = written;
+        const remoteKbFailure = written;
+        let localWritten: { ok: true } | KbWriteFailure | undefined;
+        let localPagePath: string | undefined;
+        if (!local && deps.localWiki && deps.localWikiAvailable?.() !== false) {
+          const localDestination = `${LOCAL_CHECKLIST_PREFIX}${buildRepoSlug(frozen.manifest.repo.localPath)}/${destinationName ?? `${slug}-${contentKey}.md`}`;
+          localPagePath = localDestination;
+          const writeLocalPage = async () => {
+            const existing = await deps.localWiki!.read(localDestination).catch(() => undefined);
+            if (existing?.rawMd === body) return;
+            if (existing?.rawMd) throw new Error('[draft-write-conflict] Local checklist destination contains different content');
+            await deps.localWiki!.write(localDestination, body, exec?.signal);
+            const readback = await deps.localWiki!.read(localDestination);
+            if (readback.path !== localDestination || readback.rawMd !== body) {
+              throw new Error('[draft-write-uncertain] Local checklist readback did not match');
+            }
+          };
+          localWritten = await withPlanningChecklistWrite(localDestination, () => writeKbWithRetry(writeLocalPage));
+        }
+        if (localWritten?.ok && localPagePath) {
+          await recordSaved(localPagePath);
+          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
+          deps.onChecklistSaved?.({ ref: localPagePath, source: 'kb', checklist: frozen });
+          return {
+            ok: true, ref: localPagePath, source: 'kb', kbBackend: 'local', remotePending: true,
+            fallbackReason: describeKbError(remoteKbFailure.error).message,
+            repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult,
+            ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(),
+          } as unknown as JsonValue;
+        }
+        kbFailure = !localWritten || localWritten.ok ? remoteKbFailure : localWritten;
+        if (!isWikiError(kbFailure.error)) throw kbFailure.error;
         // KB 不可达 → 临时目录兜底；kbWriteFailed 必须显式回传，禁止静默降级
         const localPath = pendingScan?.savedRef?.startsWith(`${deps.tempDir()}/`)
           ? pendingScan.savedRef : `${deps.tempDir()}/${session}-${contentKey}.md`;
         const { writeFileSync, mkdirSync } = await import('node:fs');
-        mkdirSync(deps.tempDir(), { recursive: true });
-        writeFileSync(localPath, body, 'utf8');
+        try {
+          mkdirSync(deps.tempDir(), { recursive: true, mode: 0o700 });
+          if (await readDestination(localPath) === undefined) writeFileSync(localPath, body, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+          if (await readDestination(localPath) !== body) throw new Error('[draft-write-conflict] Temporary destination contains different content');
+        } catch (error) {
+          if (await readDestination(localPath).catch(() => undefined) !== body) {
+            return { ok: false, reason: 'draft-storage-unavailable', kbError: describeKbError(kbFailure.error),
+              tempError: describeKbError(error), nextStep: '保留当前对话中的草稿，恢复存储后重试。' } as unknown as JsonValue;
+          }
+        }
         await recordSaved(localPath);
         hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
         deps.onChecklistSaved?.({ ref: localPath, source: 'temp', checklist: frozen });
@@ -1179,6 +1414,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           ok: true,
           ref: localPath,
           source: 'temp',
+          kbBackend: 'temp',
           repoPath: frozen.manifest.repo.localPath,
           capabilities: capabilityResult,
           ...runnerScanResult,
