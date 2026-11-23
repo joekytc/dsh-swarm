@@ -8,13 +8,15 @@ import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { WikiError } from '../../src/wiki/wiki-vault-client.js';
 import { extractChecklistJson, formatChecklistBody } from '../../src/domain/planning-checklist.js';
+import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 
 function fakeCtx(services: Record<string, unknown>): Context {
   return { get: (n: string) => services[n] } as unknown as Context;
@@ -1146,12 +1148,14 @@ describe('/sms 多机器人消歧（preset 匹配 / 交互选择）', () => {
 });
 
 describe('kanban_route intent 路径（蜂群模式）', () => {
-  function setup(dir: string, acceptance = false) {
+  function setup(dir: string, acceptance = false, approvalAvailable = true, open = false) {
     if (acceptance) mkdirSync(join(dir, 'artifacts'));
+    const admissionMode = open ? 'open' : acceptance ? 'acceptance' : 'closed';
     const svc = new KanbanService(new FileEventStore(dir), undefined,
-      acceptance ? new PlanningScanJournal(join(dir, 'planning')) : undefined, undefined, () => acceptance ? 'acceptance' : 'closed');
+      acceptance ? new PlanningScanJournal(join(dir, 'planning')) : undefined, undefined, () => admissionMode);
     const pages = new Map<string, string>();
     let loseResponse = false;
+    let kbUnavailable = false;
     const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
     const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
     const ctx = {
@@ -1159,17 +1163,29 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
         if (key === 'kanban') return { service: svc };
         if (key === 'wiki') return { search: async () => [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
+          if (kbUnavailable) throw new WikiError('kb-unreachable');
           pages.set(p, body);
           if (loseResponse) { loseResponse = false; throw new Error('response lost after checkpoint write'); }
           return { path: p }; },
-          read: async (p: string) => { if (!pages.has(p)) throw new WikiError('kb-rejected', 404); return { path: p, rawMd: pages.get(p) }; } };
-        if (key === 'userQuestions' && acceptance) return { ask };
+          read: async (p: string) => {
+            if (kbUnavailable) throw new WikiError('kb-unreachable');
+            if (!pages.has(p)) throw new WikiError('kb-rejected', 404);
+            return { path: p, rawMd: pages.get(p) };
+          } };
+        if (key === 'userQuestions' && acceptance && approvalAvailable) return { ask };
         return undefined;
       },
     } as unknown as Context;
-    registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES }, contracts: { v2Admission: acceptance ? 'acceptance' : 'closed' } }) } as never,
-      acceptance ? { contractArtifactStore: new FileContractArtifactStore(join(dir, 'artifacts')) } : {});
-    return { svc, registry, ask, pages, loseWriteResponse: () => { loseResponse = true; } };
+    registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES }, contracts: { v2Admission: admissionMode } }) } as never,
+      acceptance ? { contractArtifactStore: new FileContractArtifactStore(join(dir, 'artifacts')),
+        localWikiUnavailable: () => kbUnavailable,
+        ...(open ? { resolveV2Readiness: async request => ({
+          policyDigest: request.policyDigest, approvalDigest: request.approvalDigest, artifactIdentity: request.artifactIdentity,
+          currentArtifactDigest: request.artifactIdentity, checkedAt: request.requestedAt, expiresAt: request.requestedAt + 60_000,
+          complete: true, missingCapabilities: [],
+        }) } : {}),
+      } : {});
+    return { svc, registry, ask, pages, loseWriteResponse: () => { loseResponse = true; }, disableKb: () => { kbUnavailable = true; } };
   }
   const EXEC = { agent: {
     session: { header: { agentPreset: 'swarm', cwd: '/ws' } },
@@ -1289,6 +1305,132 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
   });
 
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
+
+  it.each(['advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change'] as const)(
+    'routes the semantic draft through the registered save and start tools: %s', async scenario => {
+      const dir = mkdtempSync(join(tmpdir(), 'semantic-planning-'));
+      const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'semantic-repo-')));
+      let tempRef: string | undefined;
+      try {
+        const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
+          { cwd: workspaceDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+        git('init', '-b', 'main');
+        writeFileSync(join(workspaceDir, 'package.json'), '{"scripts":{"test":"vitest run"}}\n');
+        git('add', 'package.json');
+        git('commit', '-m', 'Initial runner');
+        const initialSha = git('rev-parse', 'HEAD');
+        const advance = () => git('commit', '--allow-empty', '-m', 'Unrelated repository update');
+        const { svc, registry, ask, pages, disableKb } = setup(dir, true, scenario !== 'approval-unavailable', scenario === 'open');
+        const route = registry.find(tool => tool.name === 'kanban_route')!;
+        const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
+        let presetAvailable = true;
+        const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
+          id: `semantic-planning-owner-${scenario}`, cwd: workspaceDir, origin: 'user', delegationDepth: 0 } },
+          ctx: { get(key: string) {
+            if (key === 'agentPresets' && !presetAvailable) return { list: async () => [{ id: 'swarm' }] };
+            return EXEC.agent.ctx.get(key);
+          } } } };
+        const requirementName = '登录超时提示';
+        const prdUrl = 'https://docs.example.test/login';
+        const designDecisions = ['超时弹窗保留输入，用户可重试。'];
+        const draft = {
+          problem: '用户需要知道登录已超时。', solution: '在登录状态提示超时。', outOfScope: '认证协议变更',
+          acceptance: ['超时显示可重试提示', '成功登录不显示超时提示'],
+          ...(scenario === 'temporary' ? {} : { designDecisions }),
+          testing: '复用现有 Vitest，覆盖成功和超时。',
+          ...(scenario === 'runner-unavailable' ? {
+            runnerUnavailable: { reason: 'No safe runnable verification method was established in clarification.',
+              evidence: ['package.json#scripts.test is present but its scope was not verified'] },
+          } : {
+            existingRunner: { runner: 'vitest', command: ['npm', 'test'], source: 'package.json#scripts.test',
+              testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#scripts.test'] },
+          }),
+          sources: [{ type: '其他', url: prdUrl, note: '登录状态需求' }],
+          prdCollection: [{ url: prdUrl, status: scenario === 'prd-gap' ? 'blocked' : 'collected',
+            summary: '登录状态章节', ...(scenario === 'prd-gap' ? { blockedReason: '关键边界未读' } : {}) }],
+          clarifications: [{ q: '超时时如何处理？', a: '保留输入，允许重试。' }],
+          findings: [{ question: '如何测试？', conclusion: '复用测试脚本',
+            evidence: [{ path: 'package.json', lines: '1', excerpt: '{"scripts":{"test":"vitest run"}}' }] }],
+          fileBaselinePaths: ['package.json'],
+        };
+        await route.execute({ message: requirementName, intent: 'plan' }, exec);
+        if (scenario === 'temporary') disableKb();
+        if (scenario === 'advanced') {
+          await expect(save.execute({ requirementName: '', draft }, exec)).rejects.toThrow('requirementName');
+        }
+        const saved = await save.execute({ requirementName, draft: scenario === 'advanced' ? JSON.stringify(draft) : draft }, exec) as { ref: string; source: string };
+        expect(ask).not.toHaveBeenCalled();
+        if (scenario === 'temporary') {
+          expect(saved).toMatchObject({ source: 'temp', kbWriteFailed: true });
+          tempRef = saved.ref;
+        } else {
+          expect(saved.ref).toMatch(/\/登录超时提示\.md$/);
+          expect(saved.source).toBe('kb');
+          const stored = extractChecklistJson(pages.get(saved.ref)!)!;
+          expect(scenario === 'runner-unavailable' ? stored.policyCandidate?.repo.baselineSha : stored.policyCandidate?.repo.baselineSha ?? undefined)
+            .toBe(scenario === 'runner-unavailable' ? undefined : initialSha);
+          expect(stored.manifest.repo.localPath).toBe(workspaceDir);
+          expect(stored.executionContract).toBeUndefined();
+          expect((await save.execute({ requirementName, draft }, exec) as { ref: string }).ref).toBe(saved.ref);
+        }
+        if (scenario === 'advanced') advance();
+        if (scenario === 'dirty-change') writeFileSync(join(workspaceDir, 'package.json'), '{"scripts":{"test":"vitest run"}}\n\n');
+        if (scenario === 'changed-during-confirmation') ask.mockImplementationOnce(async () => {
+          advance();
+          return { answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] };
+        });
+        if (scenario === 'permission-changed') ask.mockImplementationOnce(async () => {
+          presetAvailable = false;
+          return { answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] };
+        });
+        if (scenario === 'cancelled') ask.mockImplementationOnce(async () =>
+          ({ answers: [{ id: 'planning-policy-approval', selected: ['取消并保留草稿'] }] }));
+        planningBySession.clear();
+        OPENSPEC_FIRST_CARD.timeoutMs = 0;
+        const request = { message: '开工', intent: 'openspec', restoreRef: saved.ref };
+        const first = await route.execute(request, exec) as { approved: boolean; chainId: string; specCardId: string; reason?: string };
+        if (scenario !== 'advanced' && scenario !== 'temporary' && scenario !== 'open') {
+          const reasons = { 'changed-during-confirmation': 'planning-start-stale', cancelled: 'declined',
+            'approval-unavailable': 'confirmation-service-unavailable', 'permission-changed': 'planning-start-stale', 'prd-gap': 'checklist-invalid',
+            'runner-unavailable': 'planning-method-unresolved', 'dirty-change': 'planning-dirty-state-changed' };
+          expect(first).toMatchObject({ approved: false, reason: reasons[scenario] });
+          expect((await svc.snapshot()).chains.size).toBe(0);
+          expect(ask).toHaveBeenCalledTimes(scenario === 'prd-gap' || scenario === 'approval-unavailable'
+            || scenario === 'runner-unavailable' || scenario === 'dirty-change' ? 0 : 1);
+          expect(extractChecklistJson(pages.get(saved.ref)!)?.status).toBe('draft');
+          return;
+        }
+        expect(first.approved, first.reason).toBe(true);
+        expect((await svc.snapshot()).specCards.get(first.specCardId)?.baselineSha).toBe(git('rev-parse', 'HEAD'));
+        expect(ask.mock.calls).toHaveLength(1);
+        const target = { kind: 'orchestration' as const, chainId: first.chainId, phase: 'p' as const };
+        const round = await svc.openRuntimeRound(target);
+        const attempt = await svc.reserveRuntimeAttempt(target, round.id);
+        await svc.activateRuntimeAttempt(attempt, 1, 1, 0, new AbortController().signal,
+          { roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [] });
+        const requestBinding = { chainId: first.chainId, phase: 'p' as const, phaseRevision: 1, createRequestId: 'create-p', callId: 'call-p' };
+        const admission = await svc.issuePhaseCardAdmission(requestBinding);
+        const realTask = await svc.createPhaseTask({ ...requestBinding, admission, title: 'Plan the approved requirement' }, 'v');
+        await svc.settleRuntimeAttempt(attempt, 'success');
+        const view = buildSpecCardTools(svc, () => ({ actor: 'p', boundTaskId: realTask.id })).find(tool => tool.name === 'spec_card_view')!;
+        const result = await (view.execute as Function)({ cardId: first.specCardId });
+        expect(result.planningChecklist).toMatchObject({ requirementName,
+          spec: { impl_decisions: scenario === 'temporary' ? [] : designDecisions, user_stories: draft.acceptance, testing: draft.testing },
+          sources: draft.sources, prdCollection: draft.prdCollection, clarifications: draft.clarifications,
+          manifest: { findings: draft.findings }, tddPlan: { existingRunner: (draft as { existingRunner?: unknown }).existingRunner },
+          policyCandidate: { dependencyGrants: [], environmentEffects: [] },
+        });
+        planningBySession.clear();
+        expect(await route.execute(request, exec)).toMatchObject({ approved: true, chainId: first.chainId });
+        expect((await svc.snapshot()).chains.size).toBe(1);
+        expect(ask).toHaveBeenCalledTimes(1);
+      } finally {
+        planningBySession.clear();
+        if (tempRef) rmSync(tempRef, { force: true });
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
+    });
 
   it("intent:'openspec' 全链路：plan → checklist_save → 建链 executing（合成消息必达 handleOpenspecRoute）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent6-'));

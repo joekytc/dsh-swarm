@@ -120,6 +120,51 @@ it('saves a recoverable unapproved checklist draft when approval is unavailable'
   expect(saved?.executionContract).toBeUndefined();
 });
 
+it('updates a legacy checklist ref without an .md suffix in place', async () => {
+  const { wiki, pages } = makeMemoryWiki();
+  const legacyRef = 'projects/repo/checklists/旧清单标题';
+  const original = formatChecklistBody({ ...baseChecklist, requirementName: '旧清单标题', targetBranch: 'feature/contracts',
+    tddPlan: { version: 1, mode: 'tdd', docsOnly: true } });
+  pages.set(legacyRef, original);
+  wiki.read = vi.fn(async (path: string) => ({ path, rawMd: pages.get(path)! })) as never;
+  const save = buildPlanningTools(deps({
+    wiki, v2AdmissionMode: () => 'acceptance', tddPlanPreflight: async () => successfulPreflight(),
+  })).find(tool => tool.name === 'planning_checklist_save')!;
+  const result = await (save.execute as Function)({
+    requirementName: '旧清单标题', draft: {
+      problem: 'p2', solution: 's2', outOfScope: 'o2', acceptance: ['u2'], testing: 't2',
+      docsOnly: true, sources: [{ type: '其他', url: '', note: '无来源原因' }], prdCollection: [],
+      clarifications: [{ q: '目的?', a: '完整决策正文：采用方案 B，字段名 bar' }],
+      targetBranch: 'feature/contracts',
+    }, restoreRef: legacyRef,
+  }, planningExec) as Record<string, unknown>;
+  expect(result).toMatchObject({ ok: true, source: 'kb', kbBackend: 'remote', ref: legacyRef });
+  expect(pages.get(legacyRef)).toContain('p2');
+  expect(pages.get(legacyRef)).toContain('u2');
+});
+
+it('falls back to local KB when remote KB write is unavailable', async () => {
+  const { wiki } = makeMemoryWiki();
+  const remote = wiki as unknown as WikiVaultClient;
+  remote.write = vi.fn(async () => { throw new WikiError('kb-unreachable', 503, 'remote down'); }) as never;
+  remote.read = vi.fn(async () => { throw new WikiError('kb-unreachable', 503, 'remote down'); }) as never;
+  const localPages = new Map<string, string>();
+  const localWiki = {
+    write: vi.fn(async (path: string, body: string) => { localPages.set(path, body); return { path }; }),
+    read: vi.fn(async (path: string) => ({ path, rawMd: localPages.get(path)! })),
+  } as unknown as WikiVaultClient;
+  const save = buildPlanningTools(deps({
+    wiki: remote, localWiki, v2AdmissionMode: () => 'acceptance', tddPlanPreflight: async () => successfulPreflight(),
+  })).find(tool => tool.name === 'planning_checklist_save')!;
+  const result = await (save.execute as Function)({
+    checklist: { ...baseChecklist, requirementName: 'Fallback', targetBranch: 'feature/contracts',
+      tddPlan: { version: 1, mode: 'tdd', docsOnly: true } },
+  }, planningExec) as Record<string, unknown>;
+  expect(result).toMatchObject({ ok: true, source: 'kb', kbBackend: 'local', remotePending: true });
+  expect(String(result.ref)).toContain('wiki/queries/checklists/');
+  expect(localPages.has(String(result.ref))).toBe(true);
+});
+
 it('saves an explicit policy proposal without an approval service or approval store', async () => {
   const { wiki, pages } = makeMemoryWiki();
   const ask = vi.fn(async () => { throw new Error('approval must happen only at start'); });
@@ -140,8 +185,9 @@ it('reconciles a draft write with a lost response at the same content-addressed 
   const write = vi.mocked(wiki.write);
   write.mockImplementationOnce(async (path, body) => { pages.set(path, body); throw new Error('response lost'); });
   const save = buildPlanningTools(deps({ wiki })).find(tool => tool.name === 'planning_checklist_save')!;
-  await expect((save.execute as Function)({ checklist: baseChecklist })).rejects.toThrow('response lost');
+  const first = await (save.execute as Function)({ checklist: baseChecklist }) as { ref: string; source: string };
   const ref = [...pages.keys()][0]!;
+  expect(first).toMatchObject({ ref, source: 'kb' });
   const result = await (save.execute as Function)({ checklist: baseChecklist }) as { ref: string };
   expect(result.ref).toBe(ref);
   expect(pages.size).toBe(1);
@@ -280,20 +326,23 @@ describe('planning tools', () => {
     }
   });
 
-  it.each(['solution', 'testing', 'out_of_scope'] as const)('saves changed unapproved checklist %s separately and preserves the original draft', async field => {
+  it.each(['solution', 'testing', 'out_of_scope'] as const)('requires an exact restore ref to change unapproved checklist %s', async field => {
     const h = pendingRunnerScanHarness();
     await expect(h.makeSave().execute({ checklist: h.checklist }, h.exec)).rejects.toThrow(/scan-incomplete/);
     const checklist = { ...h.checklist, tddPlan: baseChecklist.tddPlan };
     const first = await h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec);
     const before = h.pageBodies.get(String(first.ref));
     const writes = h.wikiWrite.mock.calls.length;
-    const changed = await h.makeSave().execute({ checklist: { ...checklist, spec: { ...checklist.spec, [field]: 'Changed before confirmation' } }, policyCandidate: h.policyCandidate }, h.exec);
-    expect(changed.status).toBe('draft');
-    expect(changed.ref).not.toBe(first.ref);
+    const edited = { checklist: { ...checklist, spec: { ...checklist.spec, [field]: 'Changed before confirmation' } }, policyCandidate: h.policyCandidate };
+    await expect(h.makeSave().execute(edited, h.exec)).rejects.toThrow('[draft-write-conflict]');
     expect(h.pageBodies.get(String(first.ref))).toBe(before);
-    expect(h.wikiWrite).toHaveBeenCalledTimes(writes + 1);
+    expect(h.wikiWrite).toHaveBeenCalledTimes(writes);
     const retried = await h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec);
     expect(retried.ref).toBe(first.ref);
+    const changed = await h.makeSave().execute({ ...edited, restoreRef: String(first.ref) }, h.exec);
+    expect(changed).toMatchObject({ status: 'draft', ref: first.ref });
+    expect(extractChecklistJson(h.pageBodies.get(String(first.ref))!)?.spec[field]).toBe('Changed before confirmation');
+    expect(h.wikiWrite).toHaveBeenCalledTimes(writes + 1);
     expect(h.ask).not.toHaveBeenCalled();
   });
 
@@ -302,7 +351,8 @@ describe('planning tools', () => {
     await expect(h.makeSave().execute({ checklist: h.checklist }, h.exec)).rejects.toThrow(/scan-incomplete/);
     const checklist = { ...h.checklist, tddPlan: baseChecklist.tddPlan };
     h.wikiWrite.mockImplementationOnce(async (path, body) => { h.pageBodies.set(path, body); throw new Error('response lost after successful write'); });
-    await expect(h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec)).rejects.toThrow('response lost');
+    const first = await h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec);
+    expect(first.source).toBe('kb');
     const before = [...h.pageBodies.entries()];
     const retried = await h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec);
     expect(h.pageBodies.size).toBe(1);
@@ -334,7 +384,7 @@ describe('planning tools', () => {
     await expect(h.makeSave().execute({ checklist: h.checklist }, h.exec)).rejects.toThrow(/scan-incomplete/);
     const checklist = { ...h.checklist, tddPlan: baseChecklist.tddPlan };
     h.wikiWrite.mockImplementationOnce(async (path, body) => { h.pageBodies.set(path, body); throw new Error('response lost'); });
-    await expect(h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec)).rejects.toThrow('response lost');
+    expect((await h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec)).source).toBe('kb');
     const [target, original] = [...h.pageBodies.entries()][0]!;
     h.pageBodies.set(target!, 'Later independently edited content');
     await expect(h.makeSave().execute({ checklist, policyCandidate: h.policyCandidate }, h.exec)).rejects.toThrow(/write-conflict/);
@@ -1229,7 +1279,8 @@ describe('planning tools', () => {
     expect(human).not.toContain('"problem"');
   });
   it('planning_checklist_save: restoreRef（前缀内）覆盖原页，不产生重复页', async () => {
-    const wiki = { write: vi.fn(async (p: string) => ({ path: p })), read: async (path: string) => ({ path, rawMd: formatChecklistBody(baseChecklist) }) } as unknown as WikiVaultClient;
+    const { wiki, pages } = makeMemoryWiki();
+    pages.set('projects/repo/checklists/session_main-old.md', formatChecklistBody(baseChecklist));
     const tools = buildPlanningTools(deps({ wiki }));
     const t = tools.find((x) => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<unknown> };
     const res = await t.execute({ checklist: baseChecklist, restoreRef: 'projects/repo/checklists/session_main-old.md' }) as { ok: true; ref: string; source: string };
@@ -1237,6 +1288,7 @@ describe('planning tools', () => {
     expect(res.source).toBe('kb');
     expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(1); // 仅一次写入（无重复页）
     expect((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]![0]).toBe('projects/repo/checklists/session_main-old.md');
+    expect(extractChecklistJson(pages.get(res.ref)!)?.status).toBe('draft');
   });
   it('does not overwrite a restored page without machine-readable approval history', async () => {
     const pages = new Map<string, string>([['projects/repo/checklists/session_main-old.md', '# Existing checklist without metadata']]);

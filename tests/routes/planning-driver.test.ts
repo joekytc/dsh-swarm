@@ -32,7 +32,7 @@ describe('planning driver (phase 0)', () => {
       '只重开受影响分支', '纯实现细节不升级成产品问题',
       '逐项对照原始需求与已确认范围', '不新增“是否还有疑问”的固定确认轮次',
       '暂停依赖该事实的分支', '独立且前提已明确的问题可继续',
-      '范围内各项目标写入 spec.user_stories', 'manifest.findings', '未决项写入 doubts',
+      'draft.problem/solution/outOfScope 写清范围和行为', 'acceptance 单列可验证标准', 'designDecisions', 'manifest.findings', '未决项写入 doubts',
       '不提前写 P 的完整设计和实施步骤', '不只追加页面正文',
     ]) expect(guidance, rule).toContain(rule);
     expect(guidance).not.toContain('逐支拷问直至用户"没有任何疑问"');
@@ -51,8 +51,8 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('acceptance');
     expect(guidance).toContain('closed');
     expect(guidance).toContain('readiness');
-    expect(guidance).toContain('runnerConstraintKinds');
-    expect(guidance).toContain('bootstrap/新增依赖/未确认来源一律 user-requirement');
+    expect(guidance).toContain('Agent 不填写 policyCandidate、executionContract、RunnerScan 引用或回执');
+    expect(guidance).toContain('后续需要新增依赖或副作用时，只呈报新增授权范围');
   });
   it('guidance contains v5 flow (ten clarification rules: source, prd collect, scope, traceability)', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
@@ -72,8 +72,8 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('无来源记录的决策会被视为 agent 自行默认'); // 来源三有：责任可区分
     expect(guidance).toContain(DEFAULT_PREFIX_ROUTES.openspec);
     expect(guidance).toContain('禁止任何 git/源码写入');
-    expect(guidance).toContain('greenfield'); // 绿地判定：无 .git 目标目录声明 greenfield:true
-    expect(guidance).toContain('清单声明 greenfield:true');
+    expect(guidance).toContain('传 requirementName（真实需求标题）与 draft');
+    expect(guidance).not.toContain('清单声明 greenfield:true');
   });
 
   it('guides the parent to delegate only unresolved independent facts through official children', () => {
@@ -120,37 +120,31 @@ describe('planning driver (phase 0)', () => {
     expect(guidance).toContain('scope 必须独立且不重叠');
   });
 
-  it('provides an evidence checklist and complete runner/no-runner decision paths', () => {
+  it('collects existing runner evidence without asking for file-level plans', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
     for (const fact of ['语言/构建清单', '包管理器/锁文件', '测试 scripts', '测试配置/目录', 'CI 测试命令']) expect(guidance).toContain(fact);
-    expect(guidance).toContain('tddPlan.version=1');
-    expect(guidance).toContain('tddPlan.mode');
-    expect(guidance).toContain('implementationFiles');
-    expect(guidance).toContain('改动最少');
-    expect(guidance).toContain('多语言本身');
-    expect(guidance).toContain('Vite 系默认 Vitest');
+    expect(guidance).toContain('existingRunner{runner,command,source,testPattern,evidence}');
+    expect(guidance).toContain('纯文档需求使用 docsOnly');
+    expect(guidance).toContain('P 在批准范围内制定文件级方案，D 按项目规范执行并留证');
+    for (const field of ['tddPlan.version=1', 'implementationFiles', 'installCommand', 'probeCommand']) expect(guidance).not.toContain(field);
     expect(guidance).toContain('hardMcpDependencies');
     expect(guidance).toContain('原样重试');
   });
 
-  it('guides one light confirmation for a repository-backed TDD runner proposal', () => {
-    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
+  it('uses the same start approval for the repository test facts', () => {
+    const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES, { swarm: true });
     expect(guidance).toContain('已有 runner：复用现有测试命令，不再请用户选择框架');
-    expect(guidance).toContain('无 runner：依据语言/框架证据推荐主流可运行方案');
-    expect(guidance).toContain('新增依赖、测试配置与启动命令的影响');
-    expect(guidance).toContain('随完整清单在一次开工卡片中确认');
-    expect(guidance).toContain("mode='tdd' 并填 plan.runner");
-    expect(guidance).toContain('无安全可运行路径的具体证据');
+    expect(guidance).toContain('没有可靠方法时保留依据和未决项');
+    expect(guidance).toContain("kanban_route{intent:'openspec',restoreRef:ref}");
+    expect(guidance).toContain('发起一次“确认清单并开工”卡片');
+    expect(guidance).not.toContain('轻确认');
   });
 
-  it('gives representative runner choices without treating the list as exhaustive', () => {
+  it('does not choose a new test dependency from a mapping or guess a command', () => {
     const guidance = buildPlanningGuidance(DEFAULT_PREFIX_ROUTES);
-    for (const mapping of [
-      'Vue/Vite→Vitest', 'React/Vite→Vitest + Testing Library',
-      'Node→node:test/Vitest/Jest', 'Python→pytest', 'Go→go test',
-      'Rust→cargo test', 'JVM→JUnit', '.NET→xUnit/NUnit',
-    ]) expect(guidance).toContain(mapping);
-    expect(guidance).toContain('示例而非封闭清单');
+    expect(guidance).toContain('不填写文件级 bootstrap、安装或探针');
+    expect(guidance).not.toContain('Vue/Vite→Vitest');
+    expect(guidance).not.toContain('推荐主流可运行方案');
   });
 
   it('routes optional MCP use and current-change Doc evidence with fallbacks', () => {
