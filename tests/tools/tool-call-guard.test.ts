@@ -285,6 +285,23 @@ describe('guardToolDefinition', () => {
     expect(executions).toBe(11);
   });
 
+  it('does not apply protocol-loop budgets to host-supplied DSH tools', async () => {
+    let executions = 0;
+    const readTool = defineTool({
+      name: 'read',
+      description: 'Host-supplied read tool.',
+      parameters: { path: { type: 'string', required: true } },
+      output: { schema: { type: 'json' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
+      async execute(args) { executions += 1; return { path: args.path }; },
+    });
+    const guarded = guardToolDefinition(readTool);
+    const exec = { agent: { session: { header: { id: 'native-read-session' } } } } as never;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      await expect(guarded.execute({ path: `/tmp/file-${attempt}` }, exec)).resolves.toEqual({ path: `/tmp/file-${attempt}` });
+    }
+    expect(executions).toBe(25);
+  });
+
   it('keeps accepting kanban_heartbeat after 3 identical calls because heartbeat arguments are constant', async () => {
     let limitBlocks = 0;
     let executions = 0;

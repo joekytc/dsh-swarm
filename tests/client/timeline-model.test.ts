@@ -1,4 +1,3 @@
-// @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
 import type { KanbanEvent } from '../../src/domain/types.js';
 import type { ContractEvent } from '../../src/domain/execution-contract.js';
@@ -305,6 +304,17 @@ describe('merge 合入评论 → 显式转接点', () => {
       base({ seq: 1, kind: 'task/commented', author: 'human', payload: { body: '返工：修复 X' } }),
     ]);
     expect(items[0]).toMatchObject({ label: '评论', status: 'neutral', exception: false, summary: '返工：修复 X' });
+  });
+
+  it('marks an interrupted event recovered when a later continue round opened', () => {
+    const items = foldTimeline([
+      base({ seq: 3, kind: 'runtime/round-opened', payload: { cause: 'continue' } }),
+      base({ seq: 2, kind: 'runtime/continue-requested', payload: {} }),
+      base({ seq: 1, kind: 'runtime/interrupted', payload: { code: 'tool-limit', detail: 'runtime per-round tool budget exhausted: write' } }),
+    ]);
+    expect(items.find(item => item.kind === 'runtime/interrupted')).toMatchObject({
+      label: '执行中断（已恢复）', status: 'success', exception: false,
+    });
   });
 
   it('非 system 作者伪造 [merge-done] 评论不上合入标（仅认 system，同服务端幂等门防线）', () => {

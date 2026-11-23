@@ -94,6 +94,13 @@ const DEFAULT_TOOL_LIMIT_POLICY: ToolLimitPolicy = {
   maxCallsPerTool: MAX_CALLS_PER_TOOL,
 };
 
+const DSH_NATIVE_TOOL_RE = /^(?:read|write|edit|bash|glob|grep|ls|find|todo_write|working_directory|create_worktree|job_list|job_output|job_kill|subagent|subagent_fork|list_agents)$/;
+
+/** Host-supplied tools are governed by DSH harness, not by dsh-swarm's protocol-loop guard. */
+function isDshNativeTool(toolName: string): boolean {
+  return DSH_NATIVE_TOOL_RE.test(toolName);
+}
+
 function limitPolicyFor(toolName: string): ToolLimitPolicy {
   return TOOL_LIMIT_POLICIES[toolName] ?? DEFAULT_TOOL_LIMIT_POLICY;
 }
@@ -300,7 +307,7 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
       let sessionCalls: SessionCalls | undefined;
       let schemaFingerprint: string | undefined;
 
-      if (sessionId && !options.runtimeManaged) {
+      if (sessionId && !options.runtimeManaged && !isDshNativeTool(toolName)) {
         sessionCalls = sessionCallsFor(sessionId);
         const policy = limitPolicyFor(toolName);
         if (options.taskId && options.getTaskUnblockSeq) {

@@ -349,6 +349,14 @@ export function eventSummary(e: KanbanEvent): string {
 /** 相邻连续心跳折叠为一条（count + lastAt），其余事件原样透传；最新在上（seq 降序）。 */
 export function foldTimeline(events: KanbanEvent[]): TimelineItem[] {
   const sorted = [...events].sort((a, b) => b.seq - a.seq);
+  const resumedByChain = new Map<string, number>();
+  for (const event of sorted) {
+    if (event.kind !== 'runtime/round-opened') continue;
+    const payload = asRecord(event.payload);
+    const cause = strField(payload, 'cause');
+    if (cause !== 'continue' && cause !== 'blocked-disposition') continue;
+    resumedByChain.set(event.chainId, Math.max(resumedByChain.get(event.chainId) ?? 0, event.seq));
+  }
   const items: TimelineItem[] = [];
   for (const e of sorted) {
     if (e.kind !== 'task/heartbeat') {
@@ -356,15 +364,17 @@ export function foldTimeline(events: KanbanEvent[]): TimelineItem[] {
       const merge = e.kind === 'task/commented' && e.author === 'system'
         ? mergeCommentView(strField(asRecord(e.payload), 'body'))
         : null;
+      const resumedSeq = e.kind === 'runtime/interrupted' ? resumedByChain.get(e.chainId) ?? 0 : 0;
+      const staleException = e.kind === 'runtime/interrupted' && resumedSeq > e.seq;
       items.push({
         seq: e.seq,
         kind: e.kind,
-        label: merge?.label ?? eventLabelOf(e.kind),
+        label: staleException ? '执行中断（已恢复）' : merge?.label ?? eventLabelOf(e.kind),
         author: authorNameOf(e.author),
         at: e.at,
         summary: merge ? merge.summary : eventSummary(e),
-        exception: merge ? merge.exception : isExceptionEvent(e),
-        status: merge?.status ?? timelineStatusOf(e.kind),
+        exception: staleException ? false : merge ? merge.exception : isExceptionEvent(e),
+        status: staleException ? 'success' : merge?.status ?? timelineStatusOf(e.kind),
       });
       continue;
     }
