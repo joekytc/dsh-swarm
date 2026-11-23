@@ -26,6 +26,7 @@ export const DEFAULT_RUNTIME_POLICY: RuntimePolicySnapshot = Object.freeze({
 
 const RUNTIME_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view', 'wiki_read', 'wiki_search',
+  'read', 'glob', 'grep', 'ls', 'find', 'ocr_review',
 ]);
 
 /** Exact reviewed tool names only; new tools default to the ordinary round cap. */

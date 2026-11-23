@@ -54,7 +54,7 @@ describe('runtime budget projection helpers', () => {
     expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, 10_000, 'heartbeat')).toBe(true);
   });
 
-  it('classifies only the approved read-only query tools as exempt from the ordinary cap', async () => {
+  it('classifies approved host exploration and query tools as exempt from the ordinary cap', async () => {
     const loaded = await import('../../src/domain/runtime-budget.js');
     expect(loaded.runtimeToolCounterClass('kanban_show')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('kanban_chain')).toBe('read-only');
@@ -62,6 +62,9 @@ describe('runtime budget projection helpers', () => {
     expect(loaded.runtimeToolCounterClass('spec_card_view')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('wiki_read')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('wiki_search')).toBe('read-only');
+    for (const name of ['read', 'glob', 'grep', 'ls', 'find', 'ocr_review']) {
+      expect(loaded.runtimeToolCounterClass(name)).toBe('read-only');
+    }
     expect(loaded.runtimeToolCounterClass('kanban_heartbeat')).toBe('heartbeat');
     for (const name of ['kanban_comment', 'kanban_create', 'kanban_complete', 'wiki_write', 'planning_checklist_save']) {
       expect(loaded.runtimeToolCounterClass(name)).toBe('ordinary');
