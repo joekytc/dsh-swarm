@@ -9,7 +9,7 @@ import type { RuntimeActivationContext, RuntimeIdentity, RuntimeInterruption, Ru
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission, createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
-import { bindRuntimeIdentity } from '../../src/services/runtime-identity-binding.js';
+import { bindRuntimeIdentity, markRuntimeAgentQuiescent } from '../../src/services/runtime-identity-binding.js';
 import { RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.js';
 import type { RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
 
@@ -416,5 +416,32 @@ describe('KanbanService runtime lifecycle', () => {
     expect(result).toMatchObject({ ok: false, code: 'activity-unknown' });
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
     expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('continues when the same Host Agent has already rebound to a newer attempt', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-rebound-agent';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'tool-limit',
+      category: 'session-protocol', source: 'tool', confidence: 'verified',
+      detail: 'runtime per-round tool budget exhausted', evidenceRefs: [],
+    });
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    const nextIdentity = { ...identity, roundId: 'round-after-rebind', attemptId: 'attempt-after-rebind' };
+    bindRuntimeIdentity(agent, identity);
+    expect(markRuntimeAgentQuiescent(agent, identity)).toBe(true);
+    bindRuntimeIdentity(agent, nextIdentity);
+
+    const result = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'board-continue-after-rebind', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
   });
 });
