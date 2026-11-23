@@ -78,6 +78,14 @@ export function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeI
   return true;
 }
 
+/** True when this Agent has already moved beyond the supplied older attempt. */
+export function isRuntimeAgentBeyondAttempt(agent: object, identityInput: RuntimeIdentity): boolean {
+  requireAgent(agent);
+  const identity = validateRuntimeIdentity(identityInput);
+  const current = registry().get(agent);
+  return !!current?.identity && !sameIdentity(current.identity, identity) && !current.quiesced;
+}
+
 /** An old run's finally block may clear only its own generation, never a later binding. */
 export function clearRuntimeIdentityForAgent(
   agent: object,

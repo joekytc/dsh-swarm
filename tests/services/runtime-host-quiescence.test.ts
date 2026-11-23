@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
-import { bindRuntimeIdentity, runtimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
+import { bindRuntimeIdentity, markRuntimeAgentQuiescent, runtimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
 import { quiesceMissingRuntimeAgent, quiesceRuntimeAgent, type RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
 
 function deferred<T>() {
@@ -66,6 +66,39 @@ describe('runtime host quiescence', () => {
       liveDescendantAgentIds: [],
     });
     expect(runtimeIdentityForAgent(agent)).toBeNull();
+  });
+
+  it('accepts quiescence when the same Agent has already rebound to a newer attempt', async () => {
+    const oldIdentity: RuntimeIdentity = {
+      target: { kind: 'task', chainId: 'chain-rebind', taskId: 'task-rebind' },
+      roundId: 'round-old', attemptId: 'attempt-old', sessionId: 'kbn-task-rebind',
+    };
+    const newIdentity: RuntimeIdentity = { ...oldIdentity, roundId: 'round-new', attemptId: 'attempt-new' };
+    const agent = {
+      id: oldIdentity.sessionId,
+      status: 'idle' as 'running' | 'idle',
+      cancel() { agent.status = 'idle'; },
+      whenIdle: async () => undefined,
+    };
+    const host = {
+      agents: {
+        get: (id: string) => id === agent.id ? agent : undefined,
+        list: () => [agent],
+        isOwnedBy: () => false,
+      },
+      jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }) },
+      subagents: { listDescendants: async () => [] },
+    };
+    bindRuntimeIdentity(agent, oldIdentity);
+    expect(markRuntimeAgentQuiescent(agent, oldIdentity)).toBe(true);
+    bindRuntimeIdentity(agent, newIdentity);
+
+    const evidence = await quiesceRuntimeAgent(agent.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'continue after stale interrupted attempt', identity: oldIdentity, timeoutMs: 1000,
+    });
+
+    expect(evidence.sessionId).toBe(oldIdentity.sessionId);
+    expect(runtimeIdentityForAgent(agent)).toEqual(newIdentity);
   });
 
   it('checks and settles jobs owned by an Agent that has left the live registry', async () => {
