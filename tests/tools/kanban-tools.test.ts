@@ -102,6 +102,23 @@ describe('kanban tools', () => {
     expect(list.parameters.properties.assignee.enum).toEqual(expect.arrayContaining(['pt', 'dt']));
   });
 
+  it('kanban_create no longer accepts v, so no card can be assigned to a role without a completion tool', async () => {
+    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-v-'))));
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+    const tools = buildKanbanTools(svc, () => ({ actor: 'v' as Actor }));
+    const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create') as unknown as {
+      parameters: { properties: { assignee: { enum?: string[] } } };
+      execute(args: unknown, exec?: unknown): Promise<unknown>;
+    };
+    expect(create.parameters.properties.assignee.enum).not.toContain('v');
+    expect(create.parameters.properties.assignee.enum).toEqual(['p', 'w', 'd', 'pt', 'dt']);
+    // Defence in depth: a direct call that bypasses schema validation is refused too.
+    await expect(create.execute({
+      chainId: chain.id, title: 'V card', assignee: 'v', mode: 'kb',
+    }, {})).rejects.toThrow(/invalid arguments|cannot be completed/);
+    expect([...svc.snapshotSync().tasks.values()].some(task => task.assignee === 'v')).toBe(false);
+  });
+
   it('spec_card_edit 拒绝数组进 string 段（type bug 回归：testing.trim is not a function）', async () => {
     const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt2-'))));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');

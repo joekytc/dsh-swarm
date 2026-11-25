@@ -5,7 +5,7 @@ import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import type { Task } from '../../src/domain/types.js';
 
-async function chainFixture(options: { adopted: boolean; executing?: boolean }) {
+async function chainFixture(options: { adopted: boolean; executing?: boolean; version?: 2 | null }) {
   const dir = `/tmp/dsh-runtime-view-${Math.random().toString(36).slice(2)}`;
   const store = new FileEventStore(dir);
   const chainId = 'ch-view';
@@ -15,7 +15,9 @@ async function chainFixture(options: { adopted: boolean; executing?: boolean }) 
     payload: {
       id: chainId, title: 'view', status: 'executing', rootTaskId: 't1',
       specCardId: null, ownerSessionId: 'owner', workspaceDir: dir,
-      checklistContractVersion: null, executionContractVersion: 2, capabilities: null, createdAt: at,
+      checklistContractVersion: null,
+      executionContractVersion: options.version === null ? null : (options.version ?? 2),
+      capabilities: null, createdAt: at,
     },
   });
   if (options.adopted) {
@@ -50,7 +52,7 @@ describe('shared runtime view', () => {
   });
 
   it('does not give a historical chain the new protocol', async () => {
-    const { service, taskId } = await chainFixture({ adopted: false });
+    const { service, taskId } = await chainFixture({ adopted: false, version: null });
     const state = await service.snapshot();
     const view = buildRuntimeView(state, state.tasks.get(taskId)!);
 
@@ -59,7 +61,7 @@ describe('shared runtime view', () => {
     expect(view.identity).toBeNull();
   });
 
-  it('offers the four dispositions with a mandatory reason on a blocked card', async () => {
+  it('offers only the implemented continue disposition on a V2 blocked card', async () => {
     const { service, taskId } = await chainFixture({ adopted: true });
     const state = await service.snapshot();
     const blocked = { ...state.tasks.get(taskId)!, status: 'blocked' as const };
@@ -67,6 +69,20 @@ describe('shared runtime view', () => {
 
     expect(view.lifecycle).toBe('blocked');
     expect(view.actions).toHaveLength(1);
+    expect(view.actions[0]).toMatchObject({
+      kind: 'disposition',
+      reasonRequired: true,
+      dispositions: ['continue'],
+    });
+  });
+
+  it('keeps the four historical dispositions on a legacy blocked card', async () => {
+    const { service, taskId } = await chainFixture({ adopted: false });
+    const state = await service.snapshot();
+    const blocked = { ...state.tasks.get(taskId)!, status: 'blocked' as const };
+    const view = buildRuntimeView({ ...state, tasks: new Map(state.tasks).set(taskId, blocked) }, blocked);
+
+    expect(view.v2).toBe(false);
     expect(view.actions[0]).toMatchObject({
       kind: 'disposition',
       reasonRequired: true,

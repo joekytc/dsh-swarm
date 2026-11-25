@@ -14,6 +14,7 @@ import {
 } from './runtime-execution.js';
 import { applyAcceptanceEvent } from './acceptance-projection.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
+import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 
 function empty(): BoardState {
   return {
@@ -409,8 +410,14 @@ function validateBlockedDispositionReceipt(
   if (policy.blockedConditionVersion === 1 && !Object.hasOwn(raw, 'condition') && !Object.hasOwn(raw, 'revisionApproval')) {
     throw new Error('projection: blocked disposition condition or approved revision evidence is required');
   }
-  if (Object.hasOwn(raw, 'condition') && !matchesPersistedOcrCondition(state, task, blockEvent, receipt.condition!)) {
-    throw new Error('projection: blocked disposition condition evidence is invalid or stale');
+  if (Object.hasOwn(raw, 'condition')) {
+    const condition = receipt.condition!;
+    const valid = condition.kind === 'ocr-preflight-available'
+      ? matchesPersistedOcrCondition(state, task, blockEvent, condition)
+      : condition.kind === 'runtime-stale-reclaimed'
+        ? matchesPersistedStaleReclaimCondition(state, task, blockEvent, condition)
+        : false;
+    if (!valid) throw new Error('projection: blocked disposition condition evidence is invalid or stale');
   }
   if (Object.hasOwn(raw, 'revisionApproval')) {
     validateRevisionApprovalProof(state, event, task, receipt.revisionApproval);

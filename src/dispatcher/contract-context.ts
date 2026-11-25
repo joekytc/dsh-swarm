@@ -252,6 +252,7 @@ const P_OPENSPEC_DELTA_GUIDANCE = [
   '- 先读目标仓库 `openspec/config.yaml` 与相关现有 spec，按项目 `rules.specs` 执行；若没有 OpenSpec CLI/套件或配置，仍按 OpenSpec 内置 `spec-driven` Markdown 格式手写，不安装或依赖 CLI。',
   '- 每个 `### Requirement:` 用 `SHALL` / `MUST` 描述外部可观察行为，并至少有一个可验证的 `#### Scenario:`。遵循项目要求的完整 **GIVEN / WHEN / THEN**；每个 Requirement 至少覆盖一个正常场景和一个异常/边界场景，预期结果必须明确可验收。',
   '- 审查/验收要能对账：proposal capability、spec Requirement、design 决策与 tasks 验证项相互对应；保留项目已有 review 与 TDD 标准。spec 写行为 WHAT，不写实现步骤 HOW；纯实现改动不得编造行为 Requirement。',
+  '- 若交付 `execution_plan.items[].targetIds`，每个 target id 必须逐字出现在 `tasks.md` 的对应章节标题或 `dsh-task` 条目正文；只出现在其他文档或非任务段落不算覆盖。',
   '- 这是 OpenSpec 变更包里的补充规范产物，不新增 DSH handoff 字段或机器完成门禁；现有 P 交付 schema 和 required metadata 保持不变。',
 ].join('\n');
 const PT_OPENSPEC_DELTA_REVIEW = [
@@ -381,13 +382,13 @@ export function renderRoleContractDetailed(
     ...emit('delivery-entries', entryLines(renderView.delivery, 'delivery=unknown')),
     ...emit('delivery-mount', [describeDeliveryMount(descriptor.mount)]),
     ...emit('delivery-keys', [deliveryKeysLine(descriptor.schema)]),
-    ...emit('shape-example', continuation ? [] : [
+    ...emit('shape-example', [
       '- shape example: ' + (descriptor.examples[0]?._exampleStatus === 'analysis-required'
         && descriptor.examples[0]?._copyable === false
         ? 'analysis-required (not copyable as delivery): ' + JSON.stringify(descriptor.examples[0])
         : JSON.stringify(descriptor.examples[0])),
     ]),
-    ...emit('delivery-rules', continuation ? [] : [
+    ...emit('delivery-rules', [
       '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds.join(', ') : 'none applicable'),
     ]),
     ...emit('condition-routes', ['条件路由（仅命中时生效）：', ...routeLines]),
@@ -400,13 +401,13 @@ export function renderRoleContractDetailed(
         ? ['- verify package count from the current plan and implementation evidence; never infer it from task counts.']
         : []),
     ] : []),
-    ...emit('stable-p', !continuation && renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : []),
-    ...emit('stable-pt', !continuation && renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : []),
-    ...emit('stable-d', !continuation && renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : []),
+    ...emit('stable-p', renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : []),
+    ...emit('stable-pt', renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : []),
+    ...emit('stable-d', renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : []),
     ...emit('stable-w3-failclosed',
-      !continuation && renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')
+      renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')
         ? ['', '### W3 publication fail-closed'] : []),
-    ...emit('stable-w2-w3-publication', !continuation && (renderView.role === 'w2' || renderView.role === 'w3') ? [
+    ...emit('stable-w2-w3-publication', (renderView.role === 'w2' || renderView.role === 'w3') ? [
       '',
       '### Publication tool',
       '- 使用受绑定发布工具；' + (renderView.scenario === 'initial' ? '权威 page_path 与' : '当前')

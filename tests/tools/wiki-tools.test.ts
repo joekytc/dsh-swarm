@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { buildWikiTools } from '../../src/tools/wiki-tools.js';
+import { buildContractPublicationTool, buildWikiTools } from '../../src/tools/wiki-tools.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 
 describe('buildWikiTools (W 角色 KB 工具)', () => {
@@ -156,5 +156,50 @@ describe('buildWikiTools (W 角色 KB 工具)', () => {
     }, {} as never)).rejects.toThrow(/trusted bound taskId/);
     expect(publication.publishForTask).not.toHaveBeenCalled();
     expect((wiki as unknown as { write: ReturnType<typeof vi.fn> }).write).not.toHaveBeenCalled();
+  });
+
+  it('contract_publish is content-only and returns the service-owned receipt', async () => {
+    const wiki = {
+      baseUrl: 'http://kb.example.local:3000',
+      write: vi.fn(async (pagePath: string, content: string) => ({ path: pagePath, rawMd: content })),
+      read: vi.fn(async (pagePath: string) => ({ path: pagePath, rawMd: '# published' })),
+    } as unknown as WikiVaultClient;
+    const receipt = {
+      pagePath: 'projects/repo/ch_1/t_1.md',
+      kbUrl: 'http://kb.example.local:3000/#/page/projects/repo/ch_1/t_1.md',
+      publication: {
+        taskId: 't_1',
+        phase: 'w2' as const,
+        sourceRefs: [{ id: 'source-1', revision: 1, digest: 'a'.repeat(64) }],
+        pagePath: 'projects/repo/ch_1/t_1.md',
+        contentDigest: 'b'.repeat(64),
+        result: {
+          path: 'results/publish.json', sha256: 'c'.repeat(64),
+          mediaType: 'application/json', complete: true as const,
+        },
+      },
+      replayed: false,
+    };
+    const publication = {
+      publishForTask: vi.fn(async (taskId: string, content: string, writer: { write(p: string, c: string): Promise<{ path: string }> }) => {
+        expect(taskId).toBe('t_1');
+        expect((await writer.write(receipt.pagePath, content)).path).toBe(receipt.pagePath);
+        return receipt;
+      }),
+    };
+    const tool = buildContractPublicationTool(wiki, () => ({ actor: 'w', boundTaskId: 't_1' }), publication);
+    const output = await (tool as unknown as {
+      execute(args: { content: string }, exec: unknown): Promise<Record<string, unknown>>;
+    }).execute({ content: '# published' }, { agent: {}, callId: 'call-1' });
+    expect(output).toEqual({
+      path: receipt.pagePath,
+      page_path: receipt.pagePath,
+      kb_url: receipt.kbUrl,
+      publication: {
+        sourceRefs: receipt.publication.sourceRefs,
+        contentDigest: receipt.publication.contentDigest,
+        resultRef: receipt.publication.result,
+      },
+    });
   });
 });

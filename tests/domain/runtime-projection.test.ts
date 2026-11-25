@@ -590,4 +590,46 @@ describe('runtime projection', () => {
     expect(() => project(unanchored)).toThrow(/delivery worktree anchor/i);
 
   });
+
+  it('accepts only a human-authored policy upgrade and rewrites only the adopted policy', () => {
+    const next = { ...policySnapshot, maxCallsPerToolPerRound: 50 };
+    const policyUpgrade = (author: KanbanEvent['author']) => ({
+      ...event(2, 'ch_v2', 'runtime/policy-upgraded', {
+        previousPolicySnapshot: policySnapshot, policySnapshot: next,
+        reason: 'reviewed fifty budget', requestId: 'upgrade-1',
+      }),
+      author,
+    });
+    expect(() => project([chain('ch_v2', true), adopted('ch_v2'), policyUpgrade('system')]))
+      .toThrow(/human-authored/);
+    const state = project([chain('ch_v2', true), adopted('ch_v2'), policyUpgrade('human')]);
+    expect(state.runtime.adoptedChains.get('ch_v2')?.maxCallsPerToolPerRound).toBe(50);
+    expect(state.events.at(-1)?.payload['previousPolicySnapshot']).toMatchObject({ maxCallsPerToolPerRound: 10 });
+  });
+
+  it('binds a policy upgrade to the exact current interruption when the chain is interrupted', () => {
+    const next = { ...policySnapshot, maxCallsPerToolPerRound: 50 };
+    const base = activeTaskEvents();
+    base.push(event(7, 'ch_v2', 'runtime/attempt-ended', {
+      identity: firstIdentity, outcome: 'failure',
+      failure: { code: 'host-interrupted', category: 'environment-unavailable', detail: 'stopped' }, evidenceRefs: [],
+    }, 'task_v2'));
+    base.push(event(8, 'ch_v2', 'runtime/interrupted', {
+      id: 'interruption-1', identity: firstIdentity, target: taskTarget, code: 'host-interrupted',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'stopped', evidenceRefs: [],
+    }, 'task_v2'));
+    const upgrade = (interruptionId?: string) => ({
+      ...event(9, 'ch_v2', 'runtime/policy-upgraded', {
+        previousPolicySnapshot: policySnapshot, policySnapshot: next,
+        reason: 'reviewed fifty budget', requestId: 'upgrade-interrupted',
+        ...(interruptionId ? { interruptionId } : {}),
+      }),
+      author: 'human' as const,
+    });
+    expect(() => project([...base, upgrade()])).toThrow(/current interruption/);
+    expect(() => project([...base, upgrade('wrong-interruption')])).toThrow(/current interruption/);
+    expect(project([...base, upgrade('interruption-1')]).runtime.adoptedChains.get('ch_v2')?.maxCallsPerToolPerRound)
+      .toBe(50);
+  });
 });

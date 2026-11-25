@@ -6,8 +6,8 @@
 # skill/goal/plan-mode/compaction/delegation/web/todo 等任何执行/探索/派单工具，
 # 从基座层面落实「V 只路由、不执行」，与 P/W/D 的裁剪 preset 同机制（agentPresets.mount）。
 #
-# 注意：V 编排会话无 boundTaskId，kanban_complete/block/heartbeat 对 V 恒被权限矩阵拒绝
-# （仅 create/show/list/comment + spec_card_view 可用）；本文件不为其声明额外能力。
+# 注意：V 编排会话不注册 kanban_complete/block/heartbeat（它们对 V 恒被权限矩阵拒绝）；
+# 可见面仅 create/show/chain/list/comment + spec_card_view。本文件不为其声明额外能力。
 
 - id: persona
   name: '@deepseek-ai/dsh-persona'

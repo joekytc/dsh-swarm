@@ -154,14 +154,15 @@ describe('contract publication composition guard', () => {
     'allows only the registered bound %s publication tool when the trusted port is available',
     async (mode) => {
       const f = await trustedFixture(mode);
-      const toolName = mode === 'remote' ? 'wiki_write' : 'local_w_write';
+      // V2 remote W publishes through the content-only bound tool; wiki_write is legacy-only.
+      const toolName = mode === 'remote' ? 'contract_publish' : 'local_w_write';
       const pagePath = mode === 'remote'
         ? `projects/${f.repoSlug}/${f.chain.id}/${f.task.id}_${'a'.repeat(64)}.md`
         : `wiki/sources/${f.chain.id}/${f.task.id}_${'a'.repeat(64)}.md`;
-      await expect(f.invokeWTool(toolName, {
-        pagePath: 'ignored-model-value',
-        content: '# trusted publication',
-      })).resolves.toMatchObject(mode === 'remote'
+      await expect(f.invokeWTool(toolName, mode === 'remote'
+        ? { content: '# trusted publication' }
+        : { pagePath: 'ignored-model-value', content: '# trusted publication' },
+      )).resolves.toMatchObject(mode === 'remote'
         ? { path: pagePath, kb_url: `https://kb.invalid/#/page/${pagePath}` }
         : { path: pagePath, page_path: pagePath, kb_url: '' });
       expect(f.remote.writes).toBe(1);

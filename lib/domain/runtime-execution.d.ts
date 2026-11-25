@@ -1,5 +1,5 @@
 import type { Role, TaskMode } from './types.js';
-export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
+export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/policy-upgraded", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
 export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
 export type RuntimeTaskStatus = 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'archived';
 export type RuntimePhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3';
@@ -129,6 +129,19 @@ export interface RuntimeOcrCondition {
     binPath: string;
     checkedAt: number;
 }
+/** Resolution proof for a watchdog stale-reclaim block: no external condition
+ *  can be re-probed; the exact block epoch and settled runtime owner are the
+ *  proof, and Host quiescence is attached to the disposition control. */
+export interface RuntimeStaleReclaimCondition {
+    kind: 'runtime-stale-reclaimed';
+    binding: {
+        blockSeq: number;
+        identity: RuntimeIdentity;
+        reasonDigest: string;
+    };
+    checkedAt: number;
+}
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition;
 export interface RuntimeRevisionApprovalProof {
     candidateId: string;
     candidateRef: {
@@ -152,7 +165,7 @@ export interface RuntimeRevisionApprovalProof {
 }
 export interface RuntimeBlockedDispositionControl extends RuntimeBlockedDispositionInput {
     /** Absent only in historical disposition receipts predating condition proof. */
-    condition?: RuntimeOcrCondition;
+    condition?: RuntimeBlockedDispositionCondition;
     /** Present only for a persisted, exact user-approved D plan amendment. */
     revisionApproval?: RuntimeRevisionApprovalProof;
     target: RuntimeTargetTask;
@@ -213,7 +226,7 @@ export interface RuntimeToolUse {
     tool: string;
     signatureDigest: string;
     contextDigest: string;
-    counterClass: 'ordinary' | 'read-only' | 'heartbeat';
+    counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
 }
 export interface RuntimeToolResult {
     callId: string;

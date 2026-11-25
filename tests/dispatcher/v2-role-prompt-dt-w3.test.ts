@@ -139,6 +139,7 @@ async function reservePromptRuntime(service: KanbanService, taskId: string) {
 function capturingAgents(onCreate?: (options: { sessionId?: string; meta?: { cwd?: string } }) => void): { agents: { create: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }; captured: string[] } {
   const captured: string[] = [];
   const sessions = new Map<string, string>();
+  const toolDefs = new Map<string, { name?: string }>();
   const makeAgent = async (options: { setup?: (ctx: unknown, agent: unknown) => Promise<void> }) => {
     const pending: Promise<void>[] = [];
     const followup = vi.fn((msg: unknown) => {
@@ -151,8 +152,8 @@ function capturingAgents(onCreate?: (options: { sessionId?: string; meta?: { cwd
     const agentCtx = {
       get: (name: string) => name === "agentPresets" ? { mount: async () => {} } : undefined,
       tools: {
-        register: () => () => {},
-        get: () => undefined,
+        register: (def: { name?: string }) => { if (def.name) toolDefs.set(def.name, def); return () => {}; },
+        get: (name: string) => toolDefs.get(name),
         guard: () => () => {},
         restrict: () => () => {},
       },

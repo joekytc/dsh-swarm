@@ -109,3 +109,54 @@ export function buildWikiTools(
     }),
   ];
 }
+
+/**
+ * V2 publication tool: the model supplies content only.
+ *
+ * `wiki_write.pagePath` belonged to the legacy writer where the model chose a
+ * namespace. On an adopted chain the publication service owns the page
+ * identity and the receipt; exposing a page path again would create a second
+ * authority the receiver has to ignore.
+ */
+export function buildContractPublicationTool(
+  wiki: WikiVaultClient,
+  getCaller: GetToolCaller,
+  publication: WikiToolPublication,
+) {
+  return defineTool({
+    name: 'contract_publish',
+    description: 'Publish the bound W content through the contract publication service. The service owns page_path, kb_url and the publication receipt; copy the returned values unchanged into kanban_complete metadata.',
+    parameters: {
+      content: { type: 'string', required: true },
+    },
+    output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+    async execute(args: { content: string }, exec?: ToolExecContext) {
+      if (!exec) throw new Error('permission denied: contract publication requires an actual execution identity');
+      const caller = getCaller(exec);
+      guard('wiki-write', caller);
+      if (!caller.boundTaskId) throw new Error('contract publication blocked: trusted bound taskId is required');
+      const writer: PublicationWriter = {
+        baseUrl: wiki.baseUrl,
+        write: async (pagePath, content) => {
+          const out = await wiki.write(pagePath, content);
+          return { path: out.path };
+        },
+        read: async pagePath => {
+          const page = await wiki.read(pagePath);
+          return { path: page.path, rawMd: page.rawMd };
+        },
+      };
+      const result = await publication.publishForTask(caller.boundTaskId, args.content, writer);
+      return {
+        path: result.pagePath,
+        page_path: result.pagePath,
+        kb_url: result.kbUrl,
+        publication: {
+          sourceRefs: result.publication.sourceRefs,
+          contentDigest: result.publication.contentDigest,
+          resultRef: result.publication.result,
+        },
+      } as unknown as JsonValue;
+    },
+  });
+}

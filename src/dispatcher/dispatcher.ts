@@ -172,13 +172,19 @@ export class Dispatcher {
         if (t.status === 'ready' || t.status === 'todo') {
           const chain = state.chains.get(t.chainId);
           if (chain?.executionContractVersion === 2) await this.runV2Task(t.id);
-          else await this.runner.runTask(t.id);
+          // A non-V2 chain is archived/read-only: its cards stay visible and
+          // replayable, but no new work starts on them. This is the single
+          // dispatch gate that makes "V2-only" true without deleting history.
+          else continue;
         } else if (t.status === 'failed' && t.attempts < this.maxRetries) {
           // failed 重派——AgentRunner 内 claim→running + resume 同一会话
-          await this.runner.runTask(t.id);
+          // Only V2 chains dispatch; a legacy `failed` card stays as history.
+          if (state.chains.get(t.chainId)?.executionContractVersion === 2) await this.runner.runTask(t.id);
         } else if (t.status === 'failed') {
           // attempts≥maxRetries 熔断 blocked(gave_up)，人工介入
-          await this.kanban.blockTask(t.id, 'gave_up: max retries', 'system');
+          if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
+            await this.kanban.blockTask(t.id, 'gave_up: max retries', 'system');
+          }
         }
       }
       await this.watchdog.tick();

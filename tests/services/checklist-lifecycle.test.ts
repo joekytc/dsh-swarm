@@ -145,7 +145,89 @@ describe('evaluateChecklistLifecycle', () => {
     }, makeState({ tasks: [p] }), baseDeps({
       [contract.tasksPath]: '- [ ] Implement T-10 <!-- dsh-task:1.1 -->',
     }));
-    expect(verdict).toEqual({ ok: false, reason: 'checklist-target-coverage-missing: the checklist does not name the plan targets T-1' });
+    expect(verdict).toEqual({
+      ok: false,
+      reason: 'checklist-target-coverage-missing: the checklist does not name the plan targets T-1'
+        + ' (expected each target in a tasks.md section heading or dsh-task item text)',
+    });
+  });
+
+  it('accepts a plan target named by the owning tasks.md section heading', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'i', targetIds: ['story-1'] }] } },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({
+      [contract.tasksPath]: '## 2. story-1 编辑态企微号跨主体多选\n- [ ] Add model <!-- dsh-task:2.1 -->',
+    }));
+    expect(verdict).toMatchObject({ ok: true });
+  });
+
+  it('does not accept a plan target named only in ordinary tasks.md prose', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'i', targetIds: ['story-1'] }] } },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({
+      [contract.tasksPath]: 'Background mentions story-1 but no task binds it.\n- [ ] Add model <!-- dsh-task:2.1 -->',
+    }));
+    expect(verdict).toMatchObject({ ok: false });
+    expect((verdict as { reason: string }).reason).toContain('checklist-target-coverage-missing');
+  });
+
+  it('does not let a heading with no dsh-task item under it vouch for a target', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: { checklist_contract: contract, execution_plan: { items: [{ id: 'i', targetIds: ['story-1'] }] } },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({
+      [contract.tasksPath]: [
+        '## story-1 空章节',
+        '',
+        '## 2. 其他工作',
+        '- [ ] 实现别的目标 <!-- dsh-task:2.1 -->',
+      ].join('\n'),
+    }));
+    expect(verdict).toMatchObject({ ok: false });
+    expect((verdict as { reason: string }).reason).toContain('story-1');
+  });
+
+  it('accepts the seven story headings as the plan target coverage source', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const targets = Array.from({ length: 7 }, (_, index) => `story-${index + 1}`);
+    const markdown = targets.map(target => `## ${target} 业务故事\n- [ ] 实现 <!-- dsh-task:${target} -->`).join('\n');
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: {
+        checklist_contract: contract,
+        execution_plan: { items: targets.map((target, index) => ({ id: `item-${index}`, targetIds: [target] })) },
+      },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({ [contract.tasksPath]: markdown }));
+    expect(verdict).toMatchObject({ ok: true });
+  });
+
+  it('accepts mixed heading and dsh-task item coverage, but still reports the missing targets', async () => {
+    const p = makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'running' });
+    const markdown = [
+      '## story-1 heading coverage',
+      '- [ ] story-2 在条目正文中 <!-- dsh-task:1.1 -->',
+      '- [ ] 未覆盖 <!-- dsh-task:1.2 -->',
+    ].join('\n');
+    const verdict = await evaluateChecklistLifecycle(p, {
+      summary: 'plan',
+      metadata: {
+        checklist_contract: contract,
+        execution_plan: { items: [{ id: 'item', targetIds: ['story-1', 'story-2', 'story-3'] }] },
+      },
+      completedAt: 1,
+    }, makeState({ tasks: [p] }), baseDeps({ [contract.tasksPath]: markdown }));
+    expect(verdict).toMatchObject({ ok: false });
+    expect((verdict as { reason: string }).reason).toContain('story-3');
+    expect((verdict as { reason: string }).reason).not.toContain('story-1,');
   });
 
   it('v2 checklist preserves completion checks without requiring a new commit or checklist delta', async () => {

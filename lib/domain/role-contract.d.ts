@@ -259,3 +259,12 @@ export declare function validatePublicationDeliveryAgainstDescriptor(role: 'w2' 
 /** Receives descriptor-bound P/D/PT/DT deliveries and applies the shared role rules. */
 export declare function validateV2RoleDelivery(role: V2ReceivingRole, payload: unknown, context: RoleDeliveryContext): string[];
 export declare function describeRoleDelivery(role: RoleContractRole, context: RoleDeliveryContext): DeliveryDescriptor;
+/**
+ * A complete shape the role can start from without inventing the outer keys.
+ *
+ * Semantic values are placeholders on purpose: the skeleton teaches structure,
+ * while the real plan/evidence still has to come from the task. Bindings that
+ * the system already owns are filled from the contract, never asked back from
+ * the model.
+ */
+export declare function buildDeliverySkeleton(role: RoleContractRole, context: RoleDeliveryContext, descriptor: DeliveryDescriptor): Readonly<Record<string, unknown>>;

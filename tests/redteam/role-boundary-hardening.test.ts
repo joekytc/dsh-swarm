@@ -10,6 +10,9 @@ import { installRoleTools, buildStandaloneDtGuard, buildStandalonePtGuard, build
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
 import { buildRepoSlug } from '../../src/domain/memory.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
+import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -53,6 +56,49 @@ describe('role boundary execution', () => {
     expect(guard({ name: 'prefetch_file', arguments: { taskId: other.id }, agent })).toMatch(/bound task/);
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/other/${own.chainId}/${own.id}.md` }, agent })).toMatch(/outside-task-namespace/);
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/${buildRepoSlug(dirs[0]!)}/${own.chainId}/${own.id}.md` }, agent })).toBeUndefined();
+  });
+
+  it('interrupted V2 W session reports stale runtime instead of a fake publication capability error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'role-w2-interrupted-'));
+    dirs.push(dir);
+    const fixture = contractFixture();
+    dirs.push(fixture.tempDir);
+    const store = new FileEventStore(join(dir, 'events'));
+    const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+    const approval = {
+      ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+    };
+    const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+    const chain = await service.createChain({
+      title: 'w2 interrupted', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+      executionContractVersion: 2, checklistContractVersion: 1,
+      v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+    }, 'human');
+    const planTask = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
+    const wTask = await createDownstreamFixtureTask(service, {
+      chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb', parents: [planTask.id],
+    }, 'v');
+    const target = { kind: 'task' as const, chainId: chain.id, taskId: wTask.id };
+    await store.append({
+      chainId: chain.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now(),
+    });
+    await service.snapshot();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.claimTask(wTask.id, 'system');
+    await service.interruptRuntime(identity, {
+      id: 'stale-w2-attempt', identity, target,
+      code: 'activity-unknown', category: 'session-protocol', source: 'host',
+      confidence: 'verified', detail: 'stale W2 session', evidenceRefs: [],
+    });
+    const guard = buildCompletedRoleSessionGuard(service, { trustedPublication: true });
+    const agent = { id: `kbn-${wTask.id}`, session: { header: { id: `kbn-${wTask.id}`, agentPreset: 'kanban-w', cwd: '/repo' } } };
+
+    // Adopted V2 task with an interrupted/current-absent runtime attempt:
+    // writes must be refused, but the reason must name task-level recovery.
+    expect(guard({ name: 'run_code', arguments: { code: 'return 1;' }, agent })).toMatch(/任务级恢复|runtime.*recover|interrupted/i);
+    expect(guard({ name: 'run_code', arguments: { code: 'return 1;' }, agent })).not.toMatch(/accepted source reader/i);
   });
 
   it('V chain session and its child remain outside task terminal rules', async () => {
@@ -99,10 +145,20 @@ describe('role boundary execution', () => {
       { ctx: { get: () => undefined } as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
       { task: own, taskId: own.id, isDExecute: false, dRepo: undefined, sessionCwd: dirs[0]! },
     );
-    const base = { on: () => () => {}, tools: { register: () => () => {} } };
-    await expect(setup({ ...base, get: () => undefined } as never)).rejects.toThrow(/preset registry unavailable/);
-    await expect(setup({ ...base, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined } as never)).rejects.toThrow(/required role ToolGuard unavailable/);
-    await expect(setup({ ...base, tools: { ...base.tools, guard: () => undefined }, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined } as never)).rejects.toThrow(/ToolGuard registration failed/);
+    const base = {
+      on: () => () => {},
+      tools: {
+        register: () => () => {},
+        get: (name: string) => name === 'kanban_complete' ? {} : undefined,
+        schemas: () => [{ name: 'kanban_complete' }],
+      },
+    };
+    // DSH 0.2 passes the Agent as the second setup argument; the completion gate
+    // resolves the agent scope from it.
+    const agent = { session: { header: { id: `kbn-${own.id}` } } };
+    await expect(setup({ ...base, get: () => undefined } as never, agent as never)).rejects.toThrow(/preset registry unavailable/);
+    await expect(setup({ ...base, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined } as never, agent as never)).rejects.toThrow(/required role ToolGuard unavailable/);
+    await expect(setup({ ...base, tools: { ...base.tools, guard: () => undefined }, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined } as never, agent as never)).rejects.toThrow(/ToolGuard registration failed/);
   });
 
   it('keeps a task-lifecycle guard on the role agent scope after the task completes', async () => {
@@ -116,9 +172,13 @@ describe('role boundary execution', () => {
       { ctx: { get: () => undefined } as never, kanban: service, wiki: {} as never, configProvider: { mode: 'remote', getEffective: () => ({}) } as never },
       { task: own, taskId: own.id, isDExecute: false, dRepo: undefined, sessionCwd: dirs[0]! },
     );
+    const registered = new Map<string, { name?: string }>();
     const tools = {
-      register: () => () => {},
-      get: () => undefined,
+      register: (definition: { name?: string }) => {
+        if (definition.name) registered.set(definition.name, definition);
+        return () => {};
+      },
+      get: (name: string) => registered.get(name),
       restrict: () => () => {},
       guard: (guard: (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined) => {
         guards.push(guard);

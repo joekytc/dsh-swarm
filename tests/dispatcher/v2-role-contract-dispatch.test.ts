@@ -141,13 +141,21 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
       whenIdle: vi.fn(async () => { await Promise.all(pending); }),
       session: mockSession([]),
     };
+    // Mirror the host registry: setup registers the role surface, and the
+    // runner's completion gate reads it back for this same agent scope.
+    const registered = new Map<string, unknown>();
     const agentCtx = {
       get(name: string) {
         return name === 'agentPresets' ? { mount: async () => {} } : undefined;
       },
       tools: {
-        register() { return () => {}; },
-        get() { return undefined; },
+        register(definition: { name?: string }) {
+          const name = definition.name ?? '';
+          registered.set(name, definition);
+          return () => registered.delete(name);
+        },
+        get(name: string) { return registered.get(name); },
+        schemas() { return [...registered.keys()].map(name => ({ name })); },
         guard() { return () => {}; },
         restrict: () => () => {},
       },

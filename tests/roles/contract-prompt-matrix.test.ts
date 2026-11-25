@@ -928,12 +928,12 @@ describe('canonical role prompt kernel composition', () => {
 
     it('emits role-only stable rules under the matching role guard', () => {
       const source = read('src/dispatcher/contract-context.ts');
-      expect(source).toContain("emit('stable-p', !continuation && renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : [])");
-      expect(source).toContain("emit('stable-pt', !continuation && renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : [])");
-      expect(source).toContain("emit('stable-d', !continuation && renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : [])");
+      expect(source).toContain("emit('stable-p', renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : [])");
+      expect(source).toContain("emit('stable-pt', renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : [])");
+      expect(source).toContain("emit('stable-d', renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : [])");
       expect(source).toContain("emit('stable-w3-failclosed',");
       expect(source).toContain("renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')");
-      expect(source).toContain("emit('stable-w2-w3-publication', !continuation && (renderView.role === 'w2' || renderView.role === 'w3')");
+      expect(source).toContain("emit('stable-w2-w3-publication', (renderView.role === 'w2' || renderView.role === 'w3')");
     });
   });
 

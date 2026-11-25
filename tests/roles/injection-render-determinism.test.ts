@@ -24,8 +24,8 @@ describe('V2 injection determinism', () => {
       const resumed = renderRoleContract(row.view as never, { resume: true });
       expect(resumed.length).toBeLessThan(initial.length);
       expect(resumed).not.toContain('有效引用（去重）：');
-      expect(resumed).not.toContain('- shape example:');
-      expect(resumed).not.toContain('- delivery rules:');
+      expect(resumed).toContain('- shape example:');
+      expect(resumed).toContain('- delivery rules:');
     }
   });
   it('never emits a kind that the resume cell forbids', () => {

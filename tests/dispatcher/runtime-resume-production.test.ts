@@ -134,6 +134,36 @@ describe('runtime pre-step activation', () => {
     expect(runtime.service.snapshotSync().runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('reserved');
   });
 
+  /** A late pre-step from a Host turn that outlived its attempt must not fail
+   *  with "runtime attempt is no longer reserved". The attempt was already
+   *  settled by the tool-limit interruption; this is a stale turn, not a new
+   *  activation. The guard must accept the step and leave state untouched. */
+  it('accepts a late pre-step after the attempt was settled without reactivating it', async () => {
+    const runtime = await runtimeSetup();
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: 'late-pre-step-interruption',
+      identity: runtime.identity,
+      target: runtime.identity.target,
+      code: 'tool-limit',
+      category: 'session-protocol',
+      source: 'tool',
+      confidence: 'verified',
+      detail: 'late pre-step regression',
+      evidenceRefs: [],
+    });
+    const state = runtime.service.snapshotSync();
+    expect(state.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
+
+    const decision = await runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [],
+    }, async () => ({ kind: 'enter', messages: [] }));
+
+    expect(decision).toMatchObject({ kind: 'enter' });
+    const after = runtime.service.snapshotSync();
+    expect(after.events.filter(event => event.kind === 'runtime/attempt-started')).toEqual([]);
+    expect(after.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
+  });
+
   it('binds a live Agent to the current attempt and preserves late result identity across recovery', async () => {
     const runtime = await runtimeSetup();
     expect(runtimeIdentityForAgent(runtime.agent)).toEqual(runtime.identity);

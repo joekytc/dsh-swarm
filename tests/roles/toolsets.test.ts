@@ -25,12 +25,15 @@ async function registeredFor(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt') {
 }
 
 describe('role tool surfaces (design §3 工具面隔离)', () => {
-  it('V: orchestration + complete/block/heartbeat + spec view; no write tools', async () => {
+  it('V: orchestration surface without completion lifecycle tools; no write tools', async () => {
     const names = await registeredFor('v');
     expect(names).toEqual(expect.arrayContaining([
-      'kanban_create', 'kanban_complete', 'kanban_block', 'kanban_heartbeat',
-      'kanban_comment', 'kanban_show', 'kanban_list', 'spec_card_view',
+      'kanban_create', 'kanban_comment', 'kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view',
     ]));
+    expect(names).not.toContain('kanban_complete');
+    expect(names).not.toContain('kanban_block');
+    expect(names).not.toContain('kanban_heartbeat');
+    expect(names).not.toContain('kanban_completion_descriptor');
     // kanban_link/chain_show 在 src/tools/kanban-tools.ts 未实现 → 保持不注册（差异见 toolsets.ts 注释）
     expect(names).not.toContain('kanban_link');
     expect(names).not.toContain('chain_show');
@@ -46,6 +49,133 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     ]));
     expect(names).not.toContain('kanban_create');
   });
+  it('P/PT/DT/W/D expose the completion descriptor; spec card edit and approve stay internal', async () => {
+    for (const role of ['p', 'pt', 'dt', 'w', 'd'] as const) {
+      const names = await registeredFor(role);
+      expect(names, role).toContain('kanban_completion_descriptor');
+      expect(names, role).not.toContain('spec_card_edit');
+      expect(names, role).not.toContain('spec_card_approve');
+    }
+  });
+  it('W2 keeps prefetch, W3 removes it', async () => {
+    const namesForW = async (parentAssignee: 'p' | 'd'): Promise<string[]> => {
+      const names: string[] = [];
+      const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) } };
+      const task = {
+        id: 't_w', chainId: 'ch_w', assignee: 'w', mode: 'kb', status: 'running',
+        parents: ['t_parent'], body: '', title: 'W', priority: 1, children: [], createdBy: 'v',
+        attempts: 0, heartbeats: [], sessionId: 'kbn-t_w',
+      };
+      const parent = {
+        id: 't_parent', chainId: 'ch_w', assignee: parentAssignee,
+        mode: parentAssignee === 'p' ? 'openspec' : 'execute', status: 'done',
+        parents: [], body: '', title: 'parent', priority: 1, children: ['t_w'], createdBy: 'v',
+        attempts: 0, heartbeats: [], sessionId: 'kbn-t_parent',
+      };
+      const kanban = {
+        snapshot: async () => ({
+          tasks: new Map<string, Record<string, unknown>>([['t_w', task], ['t_parent', parent]]),
+          chains: new Map([['ch_w', { id: 'ch_w', executionContractVersion: 2 }]]),
+          events: [],
+        }),
+      };
+      await installRoleTools(ctx as never, 'w', {
+        kanban: kanban as never, wiki: {} as never, taskId: 't_w', kbMode: 'local',
+      });
+      return names;
+    };
+    const w2 = await namesForW('p');
+    expect(w2).toEqual(expect.arrayContaining(['prefetch_file', 'prefetch_external', 'prefetch_kb']));
+    const w3 = await namesForW('d');
+    expect(w3).not.toContain('prefetch_file');
+    expect(w3).not.toContain('prefetch_external');
+    expect(w3).not.toContain('prefetch_kb');
+  });
+  it('V2 remote W publishes through the bound content-only tool, not wiki_write', async () => {
+    const names: string[] = [];
+    const task = {
+      id: 't_w_remote', chainId: 'ch_w_remote', assignee: 'w', mode: 'kb', status: 'running',
+      parents: ['t_p'], body: '', title: 'W', priority: 1, children: [], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-t_w_remote',
+    };
+    const parent = {
+      id: 't_p', chainId: 'ch_w_remote', assignee: 'p', mode: 'openspec', status: 'done',
+      parents: [], body: '', title: 'P', priority: 1, children: ['t_w_remote'], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-t_p',
+    };
+    const publication = { publishForTask: vi.fn() };
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map<string, Record<string, unknown>>([['t_w_remote', task], ['t_p', parent]]),
+        chains: new Map([['ch_w_remote', { id: 'ch_w_remote', executionContractVersion: 2 }]]),
+        events: [],
+      }),
+    };
+    const ctx = {
+      tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) },
+      get: (name: string) => name === 'kanban'
+        ? { contractPublicationService: () => publication }
+        : undefined,
+    };
+    await installRoleTools(ctx as never, 'w', {
+      kanban: kanban as never, wiki: { baseUrl: 'http://kb', write: vi.fn(), read: vi.fn() } as never,
+      taskId: 't_w_remote', kbMode: 'remote',
+    });
+    expect(names).toContain('contract_publish');
+    expect(names).toContain('wiki_read');
+    expect(names).toContain('wiki_search');
+    expect(names).not.toContain('wiki_write');
+  });
+  it('V2 remote W without a publication service exposes reads only, with no write path', async () => {
+    const task = {
+      id: 't_w_no_service', chainId: 'ch_w_no_service', assignee: 'w', mode: 'kb', status: 'running',
+      parents: ['t_p'], body: '', title: 'W', priority: 1, children: [], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-t_w_no_service',
+    };
+    const parent = {
+      id: 't_p', chainId: 'ch_w_no_service', assignee: 'p', mode: 'openspec', status: 'done',
+      parents: [], body: '', title: 'P', priority: 1, children: ['t_w_no_service'], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-t_p',
+    };
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map<string, Record<string, unknown>>([['t_w_no_service', task], ['t_p', parent]]),
+        chains: new Map([['ch_w_no_service', { id: 'ch_w_no_service', executionContractVersion: 2 }]]),
+        events: [],
+      }),
+    };
+    const names: string[] = [];
+    const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) }, get: () => undefined };
+    await installRoleTools(ctx as never, 'w', {
+      kanban: kanban as never, wiki: { baseUrl: 'http://kb' } as never,
+      taskId: 't_w_no_service', kbMode: 'remote',
+    });
+    expect(names).toContain('wiki_read');
+    expect(names).toContain('wiki_search');
+    expect(names).not.toContain('wiki_write');
+    expect(names).not.toContain('contract_publish');
+  });
+  it('D registers tdd_bootstrap on legacy chains only, not on V2 chains', async () => {
+    const namesForD = async (version: 2 | null): Promise<string[]> => {
+      const names: string[] = [];
+      const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) } };
+      const kanban = {
+        snapshot: async () => ({
+          tasks: new Map([['t_d', {
+            id: 't_d', chainId: 'ch_d', assignee: 'd', mode: 'execute', status: 'running',
+            parents: [], body: '', title: 'D', priority: 1, children: [], createdBy: 'v',
+            attempts: 0, heartbeats: [], sessionId: 'kbn-t_d',
+          }]]),
+          chains: new Map([['ch_d', { id: 'ch_d', executionContractVersion: version }]]),
+          events: [],
+        }),
+      };
+      await installRoleTools(ctx as never, 'd', { kanban: kanban as never, wiki: {} as never, taskId: 't_d' });
+      return names;
+    };
+    expect(await namesForD(2)).not.toContain('tdd_bootstrap');
+    expect(await namesForD(null)).toContain('tdd_bootstrap');
+  });
   it('D: read-only KB (search+read) + spec view; no wiki_write/create', async () => {
     const names = await registeredFor('d');
     expect(names).toEqual(expect.arrayContaining([
@@ -54,7 +184,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(names).not.toContain('wiki_write');
     expect(names).not.toContain('kanban_create');
   });
-  it('role-registered tools cap identical calls at 3 and per-tool calls at 10, isolated by session and tool name', async () => {
+  it('role-registered tools cap identical calls at 50 and per-tool calls at 50, isolated by session and tool name', async () => {
     const registered = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
     const searched: string[] = [];
     const read: string[] = [];
@@ -68,25 +198,25 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     await installRoleTools(ctx as never, 'd', { kanban: {} as never, wiki: wiki as never });
     const search = registered.get('wiki_search')!;
     const readTool = registered.get('wiki_read')!;
-    const session = { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } };
-    const exec = { agent: { session } };
-
-    for (let index = 0; index < 3; index += 1) {
-      await expect(search.execute({ q: 'same-query' }, exec)).resolves.toEqual([]);
+    const sameSession = { agent: { session: { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } } } };
+    for (let index = 0; index < 50; index += 1) {
+      await expect(search.execute({ q: 'same-query' }, sameSession)).resolves.toEqual([]);
     }
-    await expect(search.execute({ q: 'same-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
-    expect(searched).toEqual(['same-query', 'same-query', 'same-query']);
+    await expect(search.execute({ q: 'same-query' }, sameSession)).rejects.toThrow(/同一工具与同一组参数最多调用 50 次/);
+    expect(searched.filter(query => query === 'same-query')).toHaveLength(50);
 
-    for (let index = 0; index < 47; index += 1) {
-      await expect(search.execute({ q: `query-${index}` }, { agent: { session: { header: { id: 'role-call-cap-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
+    const variedSession = { agent: { session: { header: { id: 'role-call-cap-varied-session', agentPreset: 'kanban-d' } } } };
+    for (let index = 0; index < 50; index += 1) {
+      await expect(search.execute({ q: `query-${index}` }, variedSession)).resolves.toEqual([]);
     }
-    await expect(search.execute({ q: 'query-over-limit' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
-    expect(searched).toHaveLength(50);
+    await expect(search.execute({ q: 'query-over-limit' }, variedSession)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
+    expect(searched).toHaveLength(100);
 
-    await expect(readTool.execute({ pagePath: 'projects/example/page.md' }, exec)).resolves.toEqual({ path: 'projects/example/page.md' });
+    const readSession = { agent: { session: { header: { id: 'role-call-read-session', agentPreset: 'kanban-d' } } } };
+    await expect(readTool.execute({ pagePath: 'projects/example/page.md' }, readSession)).resolves.toEqual({ path: 'projects/example/page.md' });
     expect(read).toEqual(['projects/example/page.md']);
     await expect(search.execute({ q: 'same-query' }, { agent: { session: { header: { id: 'other-role-session', agentPreset: 'kanban-d' } } } })).resolves.toEqual([]);
-    expect(searched).toHaveLength(51);
+    expect(searched).toHaveLength(101);
   });
   it('reaching a call cap blocks the bound running task with the real tool failure', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tool-call-cap-block-'));
@@ -111,11 +241,11 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
       const search = registered.get('wiki_search')!;
       const exec = { agent: { session: { header: { id: 'session-d', agentPreset: 'kanban-d' } } } };
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 50; attempt += 1) {
         await expect(search.execute({ q: 42 }, exec)).rejects.toThrow(/invalid arguments: "q" must be a string/);
         expect((await kanban.snapshot()).tasks.get(task.id)?.status).toBe('running');
       }
-      await expect(search.execute({ q: 42 }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次.*invalid arguments: "q" must be a string/);
+      await expect(search.execute({ q: 42 }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 50 次.*invalid arguments: "q" must be a string/);
 
       expect(blockTask).toHaveBeenCalledOnce();
       expect(blockTask.mock.calls[0]?.[0]).toBe(task.id);
@@ -599,15 +729,24 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
       const runner = new AgentRunner(ctx as never, svc, { getEffective: () => ({}) } as never, {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
       const setup = capturedSetup as (agentCtx: unknown) => Promise<void>;
+      const registeredTools = new Map<string, { name?: string }>();
+      const toolRegistry = {
+        register: (def: { name?: string }) => { if (def.name) registeredTools.set(def.name, def); return () => {}; },
+        get: (name: string) => registeredTools.get(name),
+        schemas: () => [...registeredTools.values()].map((def) => ({ name: String(def.name) })),
+        guard: () => () => {},
+        restrict: () => () => {},
+      };
       const agentCtx = {
-        get: (n: string) => (n === 'agentPresets' ? fakePresets : n === 'tools' ? agentCtx.tools : undefined),
-        tools: { register: () => () => {}, guard: () => () => {} },
+        get: (n: string) => (n === 'agentPresets' ? fakePresets : n === 'tools' ? toolRegistry : undefined),
+        tools: toolRegistry,
         agent: { session: { append: vi.fn() } },
         on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
       };
       await setup(agentCtx);
       expect(mounts).toEqual(['kanban-p']);
       expect(mounts).not.toContain('code');
+      expect(registeredTools.has('kanban_complete')).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
@@ -1268,11 +1407,11 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
     const search = definitions.get('wiki_search')!;
     const exec = { agent: { session: { header: { id: 'standalone-review-session', agentPreset: 'dt' } } } };
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
       await expect(search.execute({ q: 'same-review-query' }, exec)).resolves.toEqual([]);
     }
-    await expect(search.execute({ q: 'same-review-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
-    expect(searched).toEqual(['same-review-query', 'same-review-query', 'same-review-query']);
+    await expect(search.execute({ q: 'same-review-query' }, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 50 次/);
+    expect(searched).toHaveLength(50);
     dispose();
     expect(definitions.size).toBe(0);
   });
@@ -1431,8 +1570,9 @@ describe('S3 V2 role state authority (tool surface)', () => {
     }
   });
 
-  it('legacy chain: every role still registers kanban_block', async () => {
-    for (const role of roles) {
+  it('legacy chain: worker roles still register kanban_block; V never does', async () => {
+    expect(await namesFor('v', null)).not.toContain('kanban_block');
+    for (const role of roles.filter(role => role !== 'v')) {
       expect(await namesFor(role, null), role).toContain('kanban_block');
     }
   });

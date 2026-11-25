@@ -355,10 +355,13 @@ describe('prompt attention projection', () => {
     for (const surface of fullSnapshot.toolSurfaces) {
       expect(surface.tools.length).toBeGreaterThan(0);
       expect(surface.tools.map(tool => tool.name)).toEqual([...surface.tools.map(tool => tool.name)].sort());
+      // A zero-argument tool (kanban_completion_descriptor) is legitimate; the surface
+      // must still fingerprint real parameter schemas for the tools that take them.
+      expect(surface.tools.some(tool => tool.parameters.length > 0)).toBe(true);
       for (const tool of surface.tools) {
         expect(tool.description.chars).toBeGreaterThan(0);
         expect(tool.description.sha256).toMatch(/^[a-f0-9]{64}$/);
-        expect(tool.parameters.length).toBeGreaterThan(0);
+        expect(Array.isArray(tool.parameters)).toBe(true);
         for (const parameter of tool.parameters) {
           expect(parameter.schemaSha256).toMatch(/^[a-f0-9]{64}$/);
           if (parameter.description) expect(parameter.description.sha256).toMatch(/^[a-f0-9]{64}$/);

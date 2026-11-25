@@ -147,10 +147,13 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
     });
   } else if (lifecycle === 'blocked') {
     // A really blocked card needs a disposition and a mandatory reason.
+    // Only the audited `continue` adapter exists for adopted V2 chains;
+    // exposing the historical four options would give the user dead buttons
+    // that all fail with condition-unverified. Legacy chains keep history.
     actions.push({
       kind: 'disposition',
       target,
-      dispositions: ['continue', 'external-fixed', 'redirect', 'abandon'],
+      dispositions: v2 ? ['continue'] : ['continue', 'external-fixed', 'redirect', 'abandon'],
       reasonRequired: true,
     });
   }

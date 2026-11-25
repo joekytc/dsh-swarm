@@ -563,10 +563,13 @@ describe('trusted v2 publication coordinator', () => {
     expect(prompt).toContain('required=[page_path, kb_url, publication]');
     expect(prompt).toContain('handoff.metadata');
     if (phase === 'w3') expect(prompt).toContain(`acceptedReview=review:${fixture.dt.id}`);
-    const writer = tools.get('wiki_write')!;
-    await expect(writer.execute({ pagePath: 'model-supplied.md', content }, { agent: {} })).rejects.toThrow();
+    // V2 remote W uses the bound publication tool; the legacy wiki_write stays legacy-only.
+    expect(tools.has('wiki_write')).toBe(false);
+    const writer = tools.get('contract_publish')!;
+    expect(writer).toBeDefined();
+    await expect(writer.execute({ content }, { agent: {} })).rejects.toThrow();
     expect(sink.calls).toEqual({ write: 0, read: 0 });
-    const result = await writer.execute({ pagePath: 'model-supplied.md', content }, { agent }) as PublishedToolReceipt & { path: string };
+    const result = await writer.execute({ content }, { agent }) as PublishedToolReceipt & { path: string };
     const persisted = fixture.service.snapshotSync().contracts!.publications.get(fixture.task.id)!;
     expect(persisted.phase).toBe(phase);
     expect(persisted.pagePath).toBe(result.path);
@@ -581,7 +584,7 @@ describe('trusted v2 publication coordinator', () => {
     expect(result.page_path).toBe(persisted.pagePath);
     expect(result.publication).toEqual({ sourceRefs: persisted.sourceRefs, contentDigest: persisted.contentDigest, resultRef: persisted.result });
     expect(new KanbanService(new FileEventStore(fixture.dir)).snapshotSync().contracts!.publications.get(fixture.task.id)).toEqual(persisted);
-    await writer.execute({ pagePath: 'another-model-path.md', content }, { agent });
+    await writer.execute({ content }, { agent });
     expect(sink.calls).toEqual({ write: 1, read: 1 });
     const metadata = {
       kb_url: result.kb_url,
@@ -808,6 +811,93 @@ describe('trusted v2 publication coordinator', () => {
     expect(writes).toBe(1);
     expect(contracts.pendingPublications.get(requestId)?.step).toBe('uncertain');
     expect(contracts.publications.has(taskId)).toBe(false);
+  });
+
+  /** Recovery for the production incident where the page was durably written
+   *  but the readback transport failed: once the same page is readable and its
+   *  content is unchanged, the service must be able to finish the receipt from
+   *  the persisted written checkpoint without writing the page again. */
+  it('recovers a durable written receipt after an uncertain readback without a second write', async () => {
+    const fixture = await w2Fixture();
+    const pages = new Map<string, string>();
+    let writes = 0;
+    let readable = false;
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write(pagePath, content) {
+        writes++;
+        pages.set(pagePath, content);
+        return { path: pagePath };
+      },
+      async read(pagePath) {
+        if (!readable) throw new Error('readback unavailable');
+        return { path: pagePath, rawMd: pages.get(pagePath)! };
+      },
+    };
+    const service = new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+    });
+    const taskId = fixture.task.id;
+    await expect(service.publishForTask(taskId, '# plan\n', writer)).rejects.toThrow(/readback/i);
+    const contracts = fixture.service.snapshotSync().contracts!;
+    const pending = [...contracts.pendingPublications.values()].find(item => item.taskId === taskId)!;
+    expect(pending.step).toBe('uncertain');
+    expect(writes).toBe(1);
+
+    readable = true;
+    const result = await service.publishForTask(taskId, '# plan\n', writer);
+
+    expect(writes).toBe(1);
+    expect(result.pagePath).toBe(pending.pagePath);
+    expect(result.publication.result).toEqual({
+      path: pending.pagePath,
+      sha256: pending.contentDigest,
+      mediaType: 'text/markdown',
+      complete: true,
+    });
+    const state = fixture.service.snapshotSync();
+    expect(state.contracts!.publications.get(taskId)).toEqual(result.publication);
+    expect(state.contracts!.pendingPublications.get(pending.requestId)?.step).toBe('verified');
+  });
+
+  /** Production recovery case: after a page with the system W2 snapshot was
+   *  written, the next retry starts from the original W2 notes again. The
+   *  service must rebuild the same canonical content before comparing it to
+   *  the durable page, instead of treating the appended system snapshot as a
+   *  mismatch. */
+  it('recovers an uncertain W2 page when retry supplies only the original notes', async () => {
+    const fixture = await w2Fixture();
+    const pages = new Map<string, string>();
+    let writes = 0;
+    let readable = false;
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write(pagePath, content) {
+        writes++;
+        pages.set(pagePath, content);
+        return { path: pagePath };
+      },
+      async read(pagePath) {
+        if (!readable) throw new Error('readback unavailable');
+        return { path: pagePath, rawMd: pages.get(pagePath)! };
+      },
+    };
+    const service = new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+    });
+    const taskId = fixture.task.id;
+    await expect(service.publishForTask(taskId, '# plan\n', writer)).rejects.toThrow(/readback/i);
+    readable = true;
+
+    // The retry carries only the original notes. The earlier written checkpoint
+    // carries the canonical W2 snapshot content, so recovery must use it.
+    const result = await service.publishForTask(taskId, '# different retry notes\n', writer);
+
+    expect(writes).toBe(1);
+    expect(result.publication.pagePath).toBeDefined();
+    expect(result.publication.sourceRefs).toEqual([
+      fixture.service.snapshotSync().contracts!.active.get(fixture.chainId)!.planRef!,
+    ]);
   });
 
   it('rejects Git delivery without trusted chain repository policy before probing', async () => {

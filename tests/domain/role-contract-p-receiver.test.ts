@@ -168,6 +168,33 @@ describe('P descriptor-bound receiver', () => {
     }), context)).toContain('delivery.pt_decision.reason is required when PT review is skipped');
   });
 
+  it('returns every independent P field error in one validation pass', () => {
+    const context = { phase: 'p' as const, items: [], featurePushRequired: false };
+    const invalid = pDelivery({
+      risk: {
+        items: riskItems().slice(0, 5),
+        lowRisk: {
+          goalClear: true,
+          localized: true,
+          noSharedImpact: true,
+          verificationSufficient: true,
+          noImportantUnknown: true,
+          reason: '',
+        },
+      },
+      decision: { needed: false, reason: '' },
+    }) as Record<string, unknown>;
+    const executionPlan = invalid['execution_plan'] as Record<string, unknown>;
+    executionPlan['bootstrap'] = {};
+    const errors = roleContract.validateV2RoleDelivery('p', invalid, context);
+    expect(errors).toEqual(expect.arrayContaining([
+      'delivery.execution_plan.bootstrap must be an array',
+      'delivery.pt_risk.items must contain each of six risk categories exactly once',
+      'delivery.pt_risk.lowRisk.reason is too short',
+      'delivery.pt_decision.reason is required when PT review is skipped',
+    ]));
+  });
+
   it('requires PT=false when all five low-risk conditions are true and no risk triggers', () => {
     const context = { phase: 'p' as const, items: [], featurePushRequired: false };
     expect(roleContract.validateV2RoleDelivery('p', pDelivery({

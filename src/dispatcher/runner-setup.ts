@@ -16,7 +16,7 @@ import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
-import { markRoleComposition, type SetupAgent } from './session-identity.js';
+import { assertCompletionToolVisible, markRoleComposition, setupAgentSessionId, type SetupAgent } from './session-identity.js';
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
 import { runtimeAttemptKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
 import {
@@ -246,6 +246,15 @@ export function createTaskSetup(
     // P0-1：preset 与自有工具就位后、首轮请求前裁剪继承工具面（自有层不受 restrict 影响）。
     const restriction = applyRoleToolRestriction(agentCtx, task.assignee, { warn: (message) => console.warn('[dsh-swarm] ' + message) });
     console.error('[dsh-swarm][debug] role tool restriction role=' + task.assignee + ' mode=' + restriction.mode + ' names=' + restriction.names.length);
+    // V is the orchestration role and has no completion tool in its V2 surface; only
+    // roles whose contract ends in kanban_complete must pass the visibility gate.
+    if (task.assignee !== 'v') {
+      assertCompletionToolVisible(agentCtx, agent, {
+        role: task.assignee,
+        taskId: task.id,
+        sessionId: setupAgentSessionId(agent),
+      });
+    }
     // A task-scoped lifecycle guard survives dsh-swarm plugin HMR with the agent scope;
     // the global copy remains necessary for standalone sessions and subagent execution paths.
     const taskTools = (agentCtx as { tools?: { guard?: (guard: (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined) => unknown } }).tools;

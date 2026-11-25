@@ -363,7 +363,7 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
     }
   });
 
-  it('caps equivalent tool arguments at 3 and all calls to one tool at 10 per session', async () => {
+  it('caps equivalent tool arguments at 50 and all calls to one tool at 50 per session', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mst-call-cap-'));
     planningBySession.delete('session_main');
     try {
@@ -386,19 +386,20 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
         { intent: 'unknown', message: 'not-a-route' },
       ];
 
-      for (const args of [equivalentArgs[0], equivalentArgs[1], equivalentArgs[0]]) {
-        await expect(route.execute(args, exec)).resolves.toMatchObject({ kind: 'none' });
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        await expect(route.execute(equivalentArgs[attempt % 2], exec)).resolves.toMatchObject({ kind: 'none' });
       }
-      await expect(route.execute(equivalentArgs[1], exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+      await expect(route.execute(equivalentArgs[0], exec)).rejects.toThrow(/同一工具与同一组参数最多调用 50 次/);
 
       const freshSessionExec = { agent: { session: { header: { id: 'fresh-call-cap-session', agentPreset: 'swarm', cwd: '/ws' } } } };
       await expect(route.execute({ message: 'new-session-call' }, freshSessionExec)).resolves.toMatchObject({ kind: 'none' });
 
-      // Use distinct JSON argument values to hit the independent per-tool budget.
-      for (let index = 0; index < 47; index += 1) {
-        await expect(route.execute({ message: `plain-${index}` }, exec)).resolves.toMatchObject({ kind: 'none' });
+      // Use distinct JSON argument values in a fresh session to hit the independent per-tool budget.
+      const toolBudgetExec = { agent: { session: { header: { id: 'tool-budget-session', agentPreset: 'swarm', cwd: '/ws' } } } };
+      for (let index = 0; index < 50; index += 1) {
+        await expect(route.execute({ message: `plain-${index}` }, toolBudgetExec)).resolves.toMatchObject({ kind: 'none' });
       }
-      await expect(route.execute({ message: 'plain-47' }, exec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
+      await expect(route.execute({ message: 'plain-50' }, toolBudgetExec)).rejects.toThrow(/每个工具在单个会话最多调用 50 次/);
     } finally {
       planningBySession.delete('session_main');
       rmSync(dir, { recursive: true, force: true });
@@ -437,10 +438,10 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       const exec = { agent };
       const args = { message: 'before-dispose' };
 
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 50; attempt += 1) {
         await expect(route.execute(args, exec)).resolves.toMatchObject({ kind: 'none' });
       }
-      await expect(route.execute(args, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 3 次/);
+      await expect(route.execute(args, exec)).rejects.toThrow(/同一工具与同一组参数最多调用 50 次/);
 
       listeners.get('agent/disposed')?.({ agent });
 

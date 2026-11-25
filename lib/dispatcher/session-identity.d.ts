@@ -22,6 +22,14 @@ export declare function markSessionComposition(agent: unknown, marker: SessionCo
 export declare function getSessionComposition(agent: unknown): SessionCompositionMarker | undefined;
 /** 写入角色组合标记（setup 在 installRoleTools 成功后调用；导出仅供测试直接构造标记场景）。 */
 export declare function markRoleComposition(agent: unknown, marker: RoleCompositionMarker): void;
+/** runner setup 完成工具硬闸：get 定义可见 + （宿主提供 schemas 时）模型可见 schema 亦须可见。
+ *  仅供 runner 角色调用；主会话故意不注册 kanban_complete，不导入此闸。任何校验能力缺失
+ *  或不可见都 fail-closed，防止模型用 kanban_comment 代替正式交付后链路假活。 */
+export declare function assertCompletionToolVisible(agentCtx: Context, agent: unknown, facts: {
+    role: Role;
+    taskId: string;
+    sessionId?: string;
+}): void;
 /** 只读判定：该 agent incarnation 是否带角色组合标记（全局 guard 消费；不读 marker 内容）。
  *  与 markRoleComposition 同一 WeakMap 单一事实源；未标记 incarnation（GUI 新开/子代理）
  *  返回 false。 */
@@ -33,6 +41,8 @@ export interface SetupAgent {
         append?(type: string, data: unknown): void;
     } | undefined;
 }
+/** runner 硬闸诊断用的可选 Agent 会话头信息（真实 DSH Agent 有 header，测试桩可没有）。 */
+export declare function setupAgentSessionId(agent: unknown): string | undefined;
 export interface AgentLike {
     followup(msg: Omit<UserMessage, 'id'> & {
         id: string;

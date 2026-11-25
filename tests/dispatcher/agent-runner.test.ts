@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
-import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
+import { getSessionComposition, markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, realpathSync, rmSync, readFileSync, existsSync, symlinkSync, utimesSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
@@ -119,13 +119,16 @@ function fakeCtx(agents: unknown, extras: Record<string, unknown> = {}) {
   return { get: (name: string) => (name === 'agents' ? agents : extras[name]) };
 }
 
-/** 假工具注册表（对齐宿主 ToolRuntime 能力子集）：register 记录、get 按 name 查（幂等修复校验用）。 */
-function fakeToolRegistry() {
+/** 假工具注册表（对齐宿主 ToolRuntime 能力子集）：register/get 按 name 查，schemas 暴露模型可见面。 */
+function fakeToolRegistry(options: { hiddenSchemas?: string[]; hiddenGet?: string[] } = {}) {
   const registered: Array<{ name?: string }> = [];
+  const hiddenSchemas = new Set(options.hiddenSchemas ?? []);
+  const hiddenGet = new Set(options.hiddenGet ?? []);
   return {
     registered,
     register(def: { name?: string }) { registered.push(def); },
-    get(name: string, _scope?: unknown) { return registered.find((d) => d.name === name); },
+    get(name: string, _scope?: unknown) { return hiddenGet.has(name) ? undefined : registered.find((d) => d.name === name); },
+    schemas(_scope?: unknown) { return registered.map((def) => String(def.name)).filter((name) => !hiddenSchemas.has(name)).map((name) => ({ name })); },
     guard: (_g: unknown) => () => {},
     restrict: (_filter: unknown) => () => {},
   };
@@ -141,11 +144,13 @@ async function runRoleCaptureGuards(assignee: 'p' | 'w' | 'pt', mode: 'openspec'
   const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
   const appends: Array<[string, unknown]> = [];
   const guards: Array<(e: unknown) => string | undefined> = [];
+  const guardRegistry = fakeToolRegistry();
+  guardRegistry.guard = (g: unknown) => { guards.push(g as (e: unknown) => string | undefined); return () => {}; };
   const fakeAgentCtx = {
     get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
     agent: { session: { append: (k: string, v: unknown) => { appends.push([k, v]); } } },
     // register：installRoleTools 探测 registry 用（truthy 才继续；缺省会导致 registry.register 未定义抛错）
-    tools: { register: () => () => {}, guard: (g: (e: unknown) => string | undefined) => { guards.push(g); return () => {}; }, restrict: () => () => {}, get: () => undefined },
+    tools: guardRegistry,
     on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
   };
   const agents = {
@@ -1207,7 +1212,7 @@ describe('AgentRunner', () => {
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
         agent: { session: { append: (k: string, v: unknown) => { appends.push([k, v]); } } },
-        tools: { register: () => () => {}, guard: () => () => {} },
+        tools: fakeToolRegistry(),
         on: () => () => {}, // setup 注册 agent/request waterfall（强制思考等级）需要 on
       };
       const agents = {
@@ -1688,7 +1693,7 @@ describe('AgentRunner', () => {
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
         agent: { session: { append: () => {} } },
-        tools: undefined,
+        tools: fakeToolRegistry(),
         on: (_event: string, listener: unknown) => { listeners.push(listener as never); return () => {}; },
       };
       const agents = {
@@ -1723,7 +1728,7 @@ describe('AgentRunner', () => {
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
         agent: { session: { append: () => {} } },
-        tools: undefined,
+        tools: fakeToolRegistry(),
         on: (_event: string, listener: unknown) => { listeners.push(listener as never); return () => {}; },
       };
       const agents = {
