@@ -6,7 +6,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export const OCR_PACKAGE = '@alibaba-group/open-code-review';
 export const OCR_PACKAGE_VERSION = '1.13.1';
@@ -32,9 +32,11 @@ export type OcrCliDeps = {
   execFileFn?: typeof execFile;
   spawnFn?: typeof spawn;
   killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  killTreeFn?: (pid: number) => void;
   timers?: OcrTimers;
   env?: NodeJS.ProcessEnv;
   homedirFn?: () => string;
+  platform?: NodeJS.Platform;
   cwd?: string;
   versionTimeoutMs?: number;
 };
@@ -85,11 +87,15 @@ function versionAsc(a: string, b: string): number {
   return 0;
 }
 
-/** 扫描目录序：进程 PATH（nvm 激活版本在其中）→ nvm versions 布局取最新 → 常见固定 bin 目录。
- * 踩坑：标准 nvm 布局是 ~/.nvm/versions/node/<ver>/bin，~/.nvm/current 软链仅部分环境存在，
- * 只扫后者会漏掉 npm install -g 的真实落点（GUI 安装成功但探活判未安装的根因）。 */
-const scanBinDirs = (home: string, env: NodeJS.ProcessEnv): string[] => {
-  const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+/** Search PATH, common Node install locations, and npm's per-user Windows global prefix. */
+const scanBinDirs = (home: string, env: NodeJS.ProcessEnv, platform = process.platform): string[] => {
+  const dirs = (env.PATH ?? '').split(platform === 'win32' ? ';' : delimiter).filter(Boolean);
+  if (platform === 'win32') {
+    const npmPrefix = env.NPM_CONFIG_PREFIX?.trim() || env.npm_config_prefix?.trim();
+    const appData = env.APPDATA?.trim() || join(home, 'AppData', 'Roaming');
+    dirs.push(npmPrefix || join(appData, 'npm'));
+    return [...new Set(dirs)];
+  }
   const nvmRoot = join(home, '.nvm', 'versions', 'node');
   try {
     for (const v of readdirSync(nvmRoot).sort(versionAsc).reverse()) dirs.push(join(nvmRoot, v, 'bin'));
@@ -98,22 +104,102 @@ const scanBinDirs = (home: string, env: NodeJS.ProcessEnv): string[] => {
   return dirs;
 };
 
-/** 进程内缓存按 homedir 隔离，避免注入不同 home 时串路径；命中后仍需 existsSync 复核（文件可能已被删）。 */
-let cached: { homedir: string; binPath: string } | null = null;
+/** Keep a process-local cache per home/platform and recheck existence in case the shim was removed. */
+let cached: { homedir: string; platform: NodeJS.Platform; binPath: string } | null = null;
+
+function windowsBinCandidates(base: string): string[] {
+  const extension = extname(base).toLowerCase();
+  if (extension === '.exe' || extension === '.cmd' || extension === '.ps1') return [base];
+  return [`${base}.exe`, `${base}.cmd`, `${base}.ps1`, base];
+}
+
+function findExistingBin(base: string, platform: NodeJS.Platform): string | null {
+  const candidates = platform === 'win32' ? windowsBinCandidates(base) : [base];
+  return candidates.find(candidate => existsSync(candidate)) ?? null;
+}
+
+function resolveWindowsOverride(value: string, dirs: string[]): string {
+  const hasPath = isAbsolute(value) || value.includes('/') || value.includes('\\');
+  const bases = hasPath ? [value] : dirs.map(dir => join(dir, value));
+  for (const base of bases) {
+    const found = findExistingBin(base, 'win32');
+    if (found) return found;
+  }
+  return value;
+}
+
+function packageBinPath(packageRoot: string): string | null {
+  try {
+    const metadata = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as {
+      name?: unknown;
+      bin?: unknown;
+    };
+    if (metadata.name !== OCR_PACKAGE) return null;
+    const bin = typeof metadata.bin === 'string'
+      ? metadata.bin
+      : typeof metadata.bin === 'object' && metadata.bin !== null && !Array.isArray(metadata.bin)
+        ? (metadata.bin as Record<string, unknown>)[BIN_NAME]
+        : null;
+    if (typeof bin !== 'string' || !bin.trim()) return null;
+    const root = resolve(packageRoot);
+    const entry = resolve(root, bin);
+    const relativeEntry = relative(root, entry);
+    if (!relativeEntry || relativeEntry === '..' || relativeEntry.startsWith(`..${sep}`) || isAbsolute(relativeEntry)) return null;
+    return existsSync(entry) ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveWindowsPackageBin(binPath: string, cwd?: string): string | null {
+  const packageParts = OCR_PACKAGE.split('/');
+  const binDir = dirname(binPath);
+  const roots = new Set<string>();
+  if (cwd) roots.add(join(cwd, 'node_modules', ...packageParts));
+  // npm global prefix: <prefix>/ocr.cmd + <prefix>/node_modules/@scope/package.
+  roots.add(join(binDir, 'node_modules', ...packageParts));
+  // npm local .bin shim: <repo>/node_modules/.bin/ocr.cmd + <repo>/node_modules/@scope/package.
+  roots.add(resolve(binDir, '..', ...packageParts));
+  for (const root of roots) {
+    const entry = packageBinPath(root);
+    if (entry) return entry;
+  }
+  return null;
+}
+
+type OcrInvocation = { command: string; argsPrefix: string[] };
+
+function resolveInvocation(binPath: string, deps: OcrCliDeps = {}, cwd = deps.cwd): OcrInvocation | null {
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'win32') return { command: binPath, argsPrefix: [] };
+  if (/\.exe$/i.test(binPath)) return { command: binPath, argsPrefix: [] };
+  if (/\.m?js$/i.test(binPath)) return { command: process.execPath, argsPrefix: [binPath] };
+  const entry = resolveWindowsPackageBin(binPath, cwd);
+  // Execute npm's declared Node entry directly. Never launch a .cmd through shell:true:
+  // OCR args include repo paths, review context, and managed-provider values.
+  return entry ? { command: process.execPath, argsPrefix: [entry] } : null;
+}
 
 function resolveBin(deps: OcrCliDeps = {}, cwd = deps.cwd): string | null {
   const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
   const fromEnv = env.OCR_OCR_BIN;
-  if (fromEnv) return fromEnv; // 显式指定优先，不进缓存
+  if (fromEnv) {
+    if (platform !== 'win32') return fromEnv;
+    const home = deps.homedirFn ? deps.homedirFn() : homedir();
+    return resolveWindowsOverride(fromEnv, scanBinDirs(home, env, platform)); // Explicit override; do not cache.
+  }
   // A repo-local install belongs to this task's target project and must win over a cached global CLI.
   const localBin = cwd ? join(cwd, 'node_modules', '.bin', BIN_NAME) : null;
-  if (localBin && existsSync(localBin)) return localBin;
+  const local = localBin ? findExistingBin(localBin, platform) : null;
+  if (local) return local;
   const home = deps.homedirFn ? deps.homedirFn() : homedir();
-  if (cached && cached.homedir === home && existsSync(cached.binPath)) return cached.binPath;
-  for (const dir of scanBinDirs(home, env)) {
-    const candidate = join(dir, BIN_NAME);
-    if (existsSync(candidate)) {
-      cached = { homedir: home, binPath: candidate };
+  const dirs = scanBinDirs(home, env, platform);
+  if (cached && cached.homedir === home && cached.platform === platform && existsSync(cached.binPath)) return cached.binPath;
+  for (const dir of dirs) {
+    const candidate = findExistingBin(join(dir, BIN_NAME), platform);
+    if (candidate) {
+      cached = { homedir: home, platform, binPath: candidate };
       return candidate;
     }
   }
@@ -123,10 +209,15 @@ function resolveBin(deps: OcrCliDeps = {}, cwd = deps.cwd): string | null {
 export async function probeOcr(deps: OcrCliDeps = {}): Promise<{ installed: boolean; version: string; binPath: string | null }> {
   const binPath = resolveBin(deps, deps.cwd);
   if (!binPath) return { installed: false, version: '', binPath: null };
+  const invocation = resolveInvocation(binPath, deps, deps.cwd);
+  if (!invocation) return { installed: false, version: '', binPath };
   try {
     const run = promisify(deps.execFileFn ?? execFile);
     // 始终传 options 对象：保持 (bin, args, opts, cb) 四参调用形态，promisify 包装的回调式 fake/真实现均兼容
-    const { stdout } = await run(binPath, ['--version'], { timeout: deps.versionTimeoutMs ?? 5_000 });
+    const { stdout } = await run(invocation.command, [...invocation.argsPrefix, '--version'], {
+      timeout: deps.versionTimeoutMs ?? 5_000,
+      windowsHide: (deps.platform ?? process.platform) === 'win32',
+    });
     return { installed: true, version: stdout.split('\n')[0]!.trim(), binPath };
   } catch {
     // 探活失败（含 ENOENT）：定位结果仍保留，供上层展示/诊断
@@ -134,7 +225,7 @@ export async function probeOcr(deps: OcrCliDeps = {}): Promise<{ installed: bool
   }
 }
 
-/** 独立进程组执行 ocr：abort 时整组回收（SIGTERM，2s 后 SIGKILL），返回 cancelled 而非抛错。 */
+/** Run OCR and terminate its process group/tree on abort or timeout; cancellation returns a result instead of throwing. */
 export async function runOcr(
   args: string[],
   opts: OcrRunOptions,
@@ -142,6 +233,15 @@ export async function runOcr(
 ): Promise<OcrRunResult> {
   const binPath = resolveBin(deps, opts.cwd);
   if (!binPath) return { stdout: '', stderr: INSTALL_GUIDANCE, error: 'ocr-not-installed' };
+  const platform = deps.platform ?? process.platform;
+  const invocation = resolveInvocation(binPath, deps, opts.cwd);
+  if (!invocation) {
+    return {
+      stdout: '',
+      stderr: 'Windows OCR npm shim was found, but its package entry point could not be resolved safely.',
+      error: 'ocr-launcher-unavailable',
+    };
+  }
   if (opts.signal?.aborted) return { stdout: '', stderr: '', status: 'cancelled' };
   const timers = deps.timers ?? DEFAULT_TIMERS;
   const timeoutMs = opts.timeoutMs ?? 120_000;
@@ -160,9 +260,9 @@ export async function runOcr(
     let timeoutTimer: unknown;
 
     const spawnFn = deps.spawnFn ?? spawn;
-    const child = spawnFn(binPath, args, {
+    const child = spawnFn(invocation.command, [...invocation.argsPrefix, ...args], {
       cwd: opts.cwd,
-      detached: true,
+      detached: platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       env: deps.env ?? process.env,
@@ -181,6 +281,20 @@ export async function runOcr(
     const killGroup = (signal: NodeJS.Signals) => {
       const pid = child.pid;
       if (!pid) return;
+      if (platform === 'win32') {
+        const fallback = () => {
+          try {
+            if (deps.killFn) deps.killFn(pid, signal);
+            else child.kill(signal);
+          } catch { /* process already exited */ }
+        };
+        if (deps.killTreeFn) {
+          try { deps.killTreeFn(pid); } catch { fallback(); }
+        } else {
+          killWindowsProcessTree(pid, fallback);
+        }
+        return;
+      }
       try {
         (deps.killFn ?? process.kill)(-pid, signal);
       } catch { /* 进程已退出 */ }
@@ -237,6 +351,31 @@ export async function runOcr(
       finish({ ...output(), error: `ocr timed out after ${timeoutMs}ms` });
     }, timeoutMs);
     opts.signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Windows OCR launchers start a Node wrapper which starts native OCR; kill that process tree on timeout/cancel. */
+function killWindowsProcessTree(pid: number, fallback: () => void): void {
+  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT;
+  const taskkill = systemRoot ? join(systemRoot, 'System32', 'taskkill.exe') : 'taskkill.exe';
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  } catch {
+    fallback();
+    return;
+  }
+  let settled = false;
+  const failed = () => {
+    if (settled) return;
+    settled = true;
+    fallback();
+  };
+  child.once('error', failed);
+  child.once('close', code => {
+    if (settled) return;
+    settled = true;
+    if (code !== 0) fallback();
   });
 }
 

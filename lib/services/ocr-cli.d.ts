@@ -17,9 +17,11 @@ export type OcrCliDeps = {
     execFileFn?: typeof execFile;
     spawnFn?: typeof spawn;
     killFn?: (pid: number, signal: NodeJS.Signals) => void;
+    killTreeFn?: (pid: number) => void;
     timers?: OcrTimers;
     env?: NodeJS.ProcessEnv;
     homedirFn?: () => string;
+    platform?: NodeJS.Platform;
     cwd?: string;
     versionTimeoutMs?: number;
 };
@@ -48,7 +50,7 @@ export declare function probeOcr(deps?: OcrCliDeps): Promise<{
     version: string;
     binPath: string | null;
 }>;
-/** 独立进程组执行 ocr：abort 时整组回收（SIGTERM，2s 后 SIGKILL），返回 cancelled 而非抛错。 */
+/** Run OCR and terminate its process group/tree on abort or timeout; cancellation returns a result instead of throwing. */
 export declare function runOcr(args: string[], opts: OcrRunOptions, deps?: OcrCliDeps): Promise<OcrRunResult>;
 /** 托管就绪探测：provider 为 dsh-managed 且模型非空。
  * 踩坑：`ocr config set model <m>` 的落盘位置随当前 provider 类型分流——内置 provider 写顶层
