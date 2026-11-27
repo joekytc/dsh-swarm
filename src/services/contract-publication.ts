@@ -94,6 +94,10 @@ function fail(message: string): Error {
   return new Error('contract-v2 publication blocked: ' + message);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id
     && left.revision === right.revision
@@ -620,8 +624,60 @@ export class ContractPublicationService {
         });
       }
       const expectedRequest = `publication:${taskId}:w2:${context.contentDigest}`;
-      if ([...(state.contracts?.pendingPublications.values() ?? [])].some(pending =>
-        pending.taskId === taskId && pending.phase === 'w2' && pending.requestId !== expectedRequest)) {
+      const otherPending = [...(state.contracts?.pendingPublications.values() ?? [])].find(pending =>
+        pending.taskId === taskId && pending.phase === 'w2' && pending.requestId !== expectedRequest);
+      if (otherPending) {
+        // A W2 page already carries a durable, system-added plan snapshot. A
+        // retry normally supplies only the original W2 notes, which produces a
+        // different digest and would otherwise look like a conflicting
+        // publication. When the prior checkpoint was actually written and the
+        // page is still readable, recover that exact publication instead of
+        // starting a second write.
+        const page = await this.observeOriginal(writer, otherPending.pagePath);
+        const writtenEvent = [...state.events].reverse().find(event =>
+          event.taskId === taskId && event.kind === 'contract/publication-checkpoint'
+          && isRecord(event.payload)
+          && isRecord(event.payload['publication'])
+          && event.payload['publication']['requestId'] === otherPending.requestId
+          && event.payload['publication']['step'] === 'written');
+        const writtenPublication = writtenEvent && isRecord(writtenEvent.payload)
+          && isRecord(writtenEvent.payload['publication'])
+          ? writtenEvent.payload['publication'] as unknown as PendingPublicationRecord
+          : null;
+        const durableResult = writtenPublication?.result?.complete === true
+          && writtenPublication.result.path === writtenPublication.pagePath
+          && writtenPublication.result.sha256 === writtenPublication.contentDigest
+          ? writtenPublication.result
+          : null;
+        const pageMatchesWrittenDigest = page.kind === 'matching'
+          && sha256Utf8(page.rawMd) === durableResult?.sha256;
+        if (pageMatchesWrittenDigest && durableResult && writtenPublication) {
+          const verified: PendingPublicationRecord = { ...otherPending, step: 'verified', result: durableResult };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-checkpoint',
+            chainId: context.task.chainId,
+            publication: verified,
+          }, taskId);
+          const publication: PublicationRecord = {
+            taskId,
+            phase: otherPending.phase,
+            sourceRefs: otherPending.sourceRefs,
+            pagePath: otherPending.pagePath,
+            contentDigest: otherPending.contentDigest,
+            result: durableResult,
+          };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-recorded',
+            chainId: context.task.chainId,
+            publication,
+          }, taskId);
+          return {
+            pagePath: publication.pagePath,
+            kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', publication.pagePath),
+            publication,
+            replayed: true,
+          };
+        }
         throw fail('a different W2 publication is already pending; reconcile the original page before retrying');
       }
     }

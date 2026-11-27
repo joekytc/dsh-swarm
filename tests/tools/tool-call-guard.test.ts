@@ -140,7 +140,7 @@ describe('guardToolDefinition', () => {
     const guarded = guardToolDefinition(tool);
     const exec = { agent: { session: { header: { id: 'success-guidance-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
       await guarded.execute({ value: 'same' }, exec);
     }
     let message = '';
@@ -181,19 +181,22 @@ describe('guardToolDefinition', () => {
     } as never);
     const exec = { agent: { session: { header: { id: 'recovery-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) await guardedComment.execute({ value: 'same-comment' }, exec);
-    for (let attempt = 0; attempt < 3; attempt += 1) await guarded.execute({ value: 'same' }, exec);
-    await expect(guarded.execute({ value: 'same' }, exec)).rejects.toThrow('最多调用 3 次');
+    for (let attempt = 0; attempt < 50; attempt += 1) await guardedComment.execute({ value: `c${attempt}` }, exec);
+    for (let attempt = 0; attempt < 50; attempt += 1) await guarded.execute({ value: 'same' }, exec);
+    await expect(guarded.execute({ value: 'same' }, exec)).rejects.toThrow('最多调用 50 次');
     await expect(guarded.execute({ value: 'changed' }, exec)).rejects.toThrow('因工具调用超限暂停');
-    expect(executions).toBe(3);
+    expect(executions).toBe(50);
 
     unblockSeq += 1;
-    await guardedComment.execute({ value: 'same-comment' }, exec);
+    await guardedComment.execute({ value: 'recovered-comment' }, exec);
     await guarded.execute({ value: 'changed' }, exec);
-    expect(executions).toBe(4);
-    for (let attempt = 0; attempt < 3; attempt += 1) await guarded.execute({ value: 'same' }, exec);
-    expect(limitBlocks).toBe(1);
-    expect(executions).toBe(7);
+    expect(executions).toBe(51);
+    // The recovery starts a fresh 50-call budget; the post-recovery call already used one.
+    for (let attempt = 0; attempt < 49; attempt += 1) await guarded.execute({ value: 'same' }, exec);
+    await expect(guarded.execute({ value: 'same' }, exec)).rejects.toThrow('最多调用 50 次');
+    // Each exhausted budget raises exactly one task-level block: before and after recovery.
+    expect(limitBlocks).toBe(2);
+    expect(executions).toBe(100);
   });
 
   it('starts a fresh budget after an ordinary task block is manually cleared', async () => {
@@ -384,13 +387,13 @@ describe('guardToolDefinition', () => {
     });
     const exec = { agent: { session: { header: { id: 'ordinary-limit-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) await guarded.execute({ value: 'same' }, exec);
+    for (let attempt = 0; attempt < 50; attempt += 1) await guarded.execute({ value: 'same' }, exec);
     let message = '';
     try { await guarded.execute({ value: 'same' }, exec); }
     catch (error) { message = error instanceof Error ? error.message : String(error); }
-    expect(message).toContain('最多调用 3 次');
+    expect(message).toContain('最多调用 50 次');
 
-    expect(executions).toBe(3);
+    expect(executions).toBe(50);
     expect(limitBlocks).toBe(1);
   });
 
@@ -420,8 +423,8 @@ describe('guardToolDefinition', () => {
     const guardedComment = guardToolDefinition(comment, options);
     const exec = { agent: { session: { header: { id: 'comment-exemption-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) await guarded.execute({ value: 'same' }, exec);
-    await expect(guarded.execute({ value: 'same' }, exec)).rejects.toThrow('最多调用 3 次');
+    for (let attempt = 0; attempt < 50; attempt += 1) await guarded.execute({ value: 'same' }, exec);
+    await expect(guarded.execute({ value: 'same' }, exec)).rejects.toThrow('最多调用 50 次');
 
     await expect(guardedComment.execute({ body: 'relay' }, exec)).resolves.toEqual({ body: 'relay' });
     expect(commentExecutions).toBe(1);
@@ -477,7 +480,7 @@ describe('guardToolDefinition', () => {
     }
   });
 
-  it('gives an actionable error when a failing write tool is called 3 times with the same arguments', async () => {
+  it('gives an actionable error when a failing write tool is called 50 times with the same arguments', async () => {
     let limitBlocks = 0;
     const failingWrite = defineTool({
       name: 'kanban_complete',
@@ -493,12 +496,12 @@ describe('guardToolDefinition', () => {
     });
     const exec = { agent: { session: { header: { id: 'failing-write-session' } } } } as never;
 
-    for (let attempt = 0; attempt < 3; attempt += 1) await guarded.execute({ taskId: 't_failing_write', payload: 'same' }, exec);
+    for (let attempt = 0; attempt < 50; attempt += 1) await guarded.execute({ taskId: 't_failing_write', payload: 'same' }, exec);
     let message = '';
     try { await guarded.execute({ taskId: 't_failing_write', payload: 'same' }, exec); }
     catch (error) { message = error instanceof Error ? error.message : String(error); }
 
-    expect(message).toContain('最多调用 3 次');
+    expect(message).toContain('最多调用 50 次');
     // The error must name the real tool failure so the model can fix the field instead of retrying.
     expect(message).toContain('targetBranch is missing on the spec card');
     expect(message).toContain('set targetBranch before completing');

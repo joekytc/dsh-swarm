@@ -81,6 +81,34 @@ export type ApprovedPolicy = {
 };
 /** Build a correction reason carrying field path, expectation, received value and fix for each missing delivery key. */
 export declare function formatDeliveryRequiredReason(missing: readonly string[], metadata: Readonly<Record<string, unknown>>): string;
+export type CompletionPreflightLayer = 'delivery-keys' | 'checklist-contract' | 'checklist-lifecycle' | 'descriptor';
+export interface CompletionPreflightIssue {
+    layer: CompletionPreflightLayer;
+    path: string;
+    expected: string;
+    actual: string;
+    fix: string;
+    owner: string;
+}
+export interface CompletionPreflightResult {
+    taskId: string;
+    role: Role;
+    mode: TaskMode;
+    ok: boolean;
+    errors: CompletionPreflightIssue[];
+}
+export declare function formatCompletionPreflightReason(result: CompletionPreflightResult): string;
+/**
+ * Some completion gates do not merely reject the payload: the formal receiver
+ * seals the task into `blocked` (an invalid D delivery, and the checklist
+ * lifecycle for D/DT/W3). A preflight-only short circuit would silently
+ * downgrade that authority to "correctable rejection and keep running", so
+ * those layers must still reach the formal completion path.
+ *
+ * W publication failures use a correctable fact and therefore only append a
+ * completion rejection in both paths; they keep the richer preflight message.
+ */
+export declare function completionPreflightRequiresAuthoritativeGate(result: CompletionPreflightResult): boolean;
 /** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
  * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
  * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
@@ -549,6 +577,28 @@ export declare class KanbanService {
     claimTask(taskId: string, actor: Actor): Promise<Task>;
     /** Open the first execution round for one adopted V2 task or orchestration target. */
     openRuntimeRound(targetInput: RuntimeTarget): Promise<RuntimeRound>;
+    /**
+     * Append an audited policy upgrade for an already adopted chain.
+     *
+     * The adopted policy was frozen at adoption; continuing an old chain must not
+     * silently reuse an obsolete budget. The upgrade is a new event, never an
+     * in-place rewrite: historical rounds keep their own policy snapshot and only
+     * rounds opened after this event use the new one.
+     *
+     * Quiescence here means no Host activity can still execute under the old
+     * policy: no reserved/active attempt and no prepared/queued/claimed launch.
+     * A settled attempt with a current interruption is allowed only when the
+     * human names that exact interruption, so an unbound pending interruption is
+     * never silently upgraded around.
+     */
+    upgradeRuntimePolicy(input: {
+        chainId: string;
+        requestId: string;
+        expectedPolicyDigest: string;
+        expectedInterruptionId?: string;
+        reason: string;
+        policySnapshot: RuntimePolicySnapshot;
+    }, actor: Actor): Promise<RuntimePolicySnapshot>;
     /** Reserve one attempt without making the task appear to be running. */
     reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string): Promise<RuntimeIdentity>;
     /** Persist the system-created D worktree snapshot before the first model turn can use tools. */
@@ -588,6 +638,24 @@ export declare class KanbanService {
     completeTask(taskId: string, handoff: Handoff, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Task>;
+    /**
+     * Read-only completion preflight shared by the descriptor, dry-run and the
+     * formal tool entry.
+     *
+     * It deliberately runs every layer instead of returning at the first error:
+     * an open metadata object plus serial validation was the deadlock that made a
+     * role spend its whole budget rediscovering one missing field at a time.
+     * This method never advances task state; recording the rejection is audit
+     * only and happens solely when the caller asks for it.
+     */
+    preflightCompletion(taskId: string, handoff: Handoff, actor: Actor, opts?: {
+        boundTaskId?: string;
+        recordRejection?: boolean;
+    }): Promise<CompletionPreflightResult>;
+    /** Read-only role completion descriptor for the current task binding. */
+    completionDescriptor(taskId: string, actor: Actor, opts?: {
+        boundTaskId?: string;
+    }): Promise<Record<string, unknown>>;
     private completeTaskOnce;
     /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
     requestChainMerge(chainId: string): Promise<KanbanEvent>;

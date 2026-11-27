@@ -87,21 +87,6 @@ export class AgentRunner {
     this.storageDir = deps?.storageDir;
   }
 
-  private async persistRevisionActivationAfterSpawn(taskId: string, chainId: string, assignee: string, mode: string): Promise<void> {
-    if (assignee !== 'd' || mode !== 'execute') return;
-    const state = this.kanban.snapshotSync();
-    if (state.chains.get(chainId)?.executionContractVersion !== 2 || !state.contracts) return;
-    const readyRequests = [...state.contracts.revisionRequests.values()].filter(request =>
-      request.chainId === chainId && request.taskId === taskId
-      && state.contracts!.recoveries.get(`revision:${request.candidate.id}`)?.step === 'ready');
-    if (readyRequests.length === 0) return;
-    if (readyRequests.length !== 1) throw new Error('multiple approved revision activations are pending for this D task');
-    await this.kanban.recordRevisionActivation({
-      candidateId: readyRequests[0]!.candidate.id,
-      outcome: 'activated',
-    }, 'system');
-  }
-
   async runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void> {
     let state = await this.kanban.snapshot();
     const task = state.tasks.get(taskId);
@@ -623,8 +608,6 @@ export class AgentRunner {
           await this.kanban.recordSessionCreated(taskId, sessionId, 'system', runtimeIdentity);
           logToDispatcherLog(this.configProvider, '[session-start] task=' + taskId + ' created and flushed session=' + sessionId);
         }
-        // 会话已落盘并写下回执 → 占位由外层 finally 释放，后续轮次按回执走 resume。
-        if (agent) await this.persistRevisionActivationAfterSpawn(taskId, task.chainId, task.assignee, task.mode);
       } catch (err) {
         if (err instanceof W3AcceptancePendingError) return;
         // claim/buildContext/spawn 失败也走 failed（attempts 递增）→ 调度器重派/看门狗熔断；不再让任务永久 claimed

@@ -60,19 +60,47 @@ describe('runtime tool execution budget', () => {
     expect(state.tasks.get(task.id)?.status).toBe('running');
   });
 
-  it('admits exactly twenty ordinary calls per tool and round, then interrupts without task/blocked', async () => {
+  it('admits exactly fifty ordinary calls per tool and round, then interrupts without task/blocked', async () => {
     const { service, task, identity } = await activeRuntimeTask();
-    for (let index = 0; index < 20; index++) {
+    for (let index = 0; index < 50; index++) {
       await expect(service.recordRuntimeToolUse(identity, use(identity, `call-${index}`)))
         .resolves.toMatchObject({ allowed: true });
     }
-    const blockedCall = await service.recordRuntimeToolUse(identity, use(identity, 'call-20'));
+    const blockedCall = await service.recordRuntimeToolUse(identity, use(identity, 'call-50'));
     expect(blockedCall).toMatchObject({ allowed: false, code: 'tool-limit' });
     const state = await service.snapshot();
-    expect(state.runtime.toolUses.size).toBe(20);
+    expect(state.runtime.toolUses.size).toBe(50);
     expect(state.tasks.get(task.id)?.status).toBe('interrupted');
     expect(state.runtime.interruptions.size).toBe(1);
     expect(state.events.some(event => event.kind === 'task/blocked' && event.taskId === task.id)).toBe(false);
+  });
+
+  it('does not charge host-owned tools or closeout failures to the ordinary budget', async () => {
+    const { service, identity } = await activeRuntimeTask();
+    for (let index = 0; index < 30; index++) {
+      expect(await service.recordRuntimeToolUse(identity, use(identity, `bash-${index}`, 'bash')))
+        .toMatchObject({ allowed: true });
+    }
+    for (let index = 0; index < 50; index++) {
+      const call = use(identity, `complete-${index}`, 'kanban_complete', `${index.toString(16).padStart(2, '0')}`.repeat(32));
+      expect(await service.recordRuntimeToolUse(identity, call)).toMatchObject({ allowed: true });
+    }
+    const state = await service.snapshot();
+    expect(state.tasks.get(identity.target.kind === 'task' ? identity.target.taskId : '')?.status).toBe('running');
+    expect(state.runtime.interruptions.size).toBe(0);
+    expect([...state.runtime.toolUses.values()].filter(entry => entry.use.counterClass === 'ordinary')).toHaveLength(0);
+  });
+
+  it('caps closeout at its own fifty-call budget', async () => {
+    const { service, identity } = await activeRuntimeTask();
+    for (let index = 0; index < 50; index++) {
+      const call = use(identity, `close-${index}`, 'kanban_complete', `${index.toString(16).padStart(2, '0')}`.repeat(32));
+      expect(await service.recordRuntimeToolUse(identity, call)).toMatchObject({ allowed: true });
+    }
+    const blocked = await service.recordRuntimeToolUse(identity,
+      use(identity, 'close-50', 'kanban_complete', 'f'.repeat(64)));
+    expect(blocked).toMatchObject({ allowed: false, code: 'tool-limit' });
+    expect(blocked.allowed === false ? blocked.detail : '').toContain('closeout budget');
   });
 
   it('deduplicates a host callId and stops the fourth unchanged final failure before execution', async () => {

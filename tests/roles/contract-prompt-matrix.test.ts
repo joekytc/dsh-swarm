@@ -112,10 +112,34 @@ describe('role contract prompt matrix', () => {
   // 模型只能猜层级（2026-10-29 t_7_mvsg59r7 实测事故的根因形态）。
   it('derives the delivery mount statement from the descriptor mount', () => {
     expect(describeDeliveryMount('metadata')).toContain('handoff.metadata');
+    expect(describeDeliveryMount('metadata')).toContain('descriptor');
+    expect(describeDeliveryMount('metadata')).not.toContain('下方 schema');
     // 文案必须随 mount 变化：写死 'metadata' 的实现无法通过这一条。
     const other = describeDeliveryMount('handoff' as never);
     expect(other).toContain('handoff.handoff');
     expect(other).not.toBe(describeDeliveryMount('metadata'));
+  });
+
+  it('points workers to their descriptor and explains its analysis skeleton without directing V to an unbound tool', async () => {
+    const module = await loadContractContext();
+    expect(module?.renderRoleContract).toBeTypeOf('function');
+    for (const cell of fixture.matrix) {
+      const rendered = module!.renderRoleContract!(cell.view);
+      if (cell.role === 'v') {
+        expect(rendered).not.toContain('kanban_completion_descriptor');
+        expect(rendered).not.toContain('交付对象挂载位置');
+        expect(rendered).not.toContain('- delivery keys');
+        expect(rendered).not.toContain('- shape example:');
+      } else {
+        expect(rendered).toContain('kanban_completion_descriptor');
+        if (rendered.includes('analysis-required')) {
+          expect(rendered).toContain('分析骨架');
+          expect(rendered).toContain('不可直接提交');
+        }
+        const descriptor = describeRoleDelivery(cell.role, cell.view.deliveryContext as never);
+        for (const rule of descriptor.ruleIds) expect(rendered).toMatch(new RegExp(rule + ': .+'));
+      }
+    }
   });
 
   it('gives V2 P OpenSpec delta guidance and PT review criteria without adding a delivery field', async () => {
@@ -194,13 +218,16 @@ describe('role contract prompt matrix', () => {
     const descriptor = describeRoleDelivery(role, view.deliveryContext as never);
     // The authoritative JSON schema lives in the kanban_complete tool
     // description; the prompt carries only descriptor-derived key names.
-    expect(rendered).toContain(describeDeliveryKeys(descriptor.schema));
     expect(rendered).not.toContain(JSON.stringify(descriptor.schema));
-    // 交付对象的挂载位置必须是系统事实并出现在每格提示词里 —— 否则模型只能猜层级，
-    // 猜错时报出与真因不符的「缺键」错误（2026-10-29 t_7_mvsg59r7 实测事故）。
     expect(descriptor.mount).toBe('metadata');
-    expect(rendered).toContain(describeDeliveryMount(descriptor.mount));
-    expect(rendered).toContain('交付对象挂载位置：handoff.metadata 的**顶层键**');
+    if (role === 'v') {
+      expect(rendered).not.toContain('- delivery keys');
+      expect(rendered).not.toContain('交付对象挂载位置');
+    } else {
+      expect(rendered).toContain(describeDeliveryKeys(descriptor.schema));
+      expect(rendered).toContain(describeDeliveryMount(descriptor.mount, role));
+      expect(rendered).toContain('交付对象挂载位置：handoff.metadata 的**顶层键**');
+    }
     expect(rendered).toContain(`kernel=${role === 'w2' || role === 'w3' ? 'w' : role}`);
     const issues = view.issues as Array<{
       ref: string;
@@ -928,12 +955,12 @@ describe('canonical role prompt kernel composition', () => {
 
     it('emits role-only stable rules under the matching role guard', () => {
       const source = read('src/dispatcher/contract-context.ts');
-      expect(source).toContain("emit('stable-p', !continuation && renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : [])");
-      expect(source).toContain("emit('stable-pt', !continuation && renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : [])");
-      expect(source).toContain("emit('stable-d', !continuation && renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : [])");
+      expect(source).toContain("emit('stable-p', renderView.role === 'p' ? ['', P_OPENSPEC_DELTA_GUIDANCE] : [])");
+      expect(source).toContain("emit('stable-pt', renderView.role === 'pt' ? ['', PT_OPENSPEC_DELTA_REVIEW] : [])");
+      expect(source).toContain("emit('stable-d', renderView.role === 'd' ? ['', D_PACKAGE_DELEGATION_RULE] : [])");
       expect(source).toContain("emit('stable-w3-failclosed',");
       expect(source).toContain("renderView.role === 'w3' && renderView.errorRoutes.some(route => route.condition === 'publication-blocked')");
-      expect(source).toContain("emit('stable-w2-w3-publication', !continuation && (renderView.role === 'w2' || renderView.role === 'w3')");
+      expect(source).toContain("emit('stable-w2-w3-publication', (renderView.role === 'w2' || renderView.role === 'w3')");
     });
   });
 

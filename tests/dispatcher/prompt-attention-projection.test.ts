@@ -57,11 +57,12 @@ describe('prompt attention projection', () => {
       branch: 'feature/' + cell.scenario,
       baseSha: 'base-' + cell.scenario,
     } : undefined;
-    const rendered = renderRoleContractDetailed(cell.view, {
+    const detail = renderRoleContractDetailed(cell.view, {
       task: authoritativeTask(cell.task),
       resume: cell.scenario === 'resume',
       dAnchor,
-    }).text;
+    });
+    const rendered = detail.text;
     const nonEmpty = rendered.split('\n').filter(line => line.trim().length > 0);
     const focusStart = nonEmpty.indexOf('### 本轮焦点');
     expect(focusStart).toBeGreaterThanOrEqual(0);
@@ -76,7 +77,8 @@ describe('prompt attention projection', () => {
     expect(focusLines.join('\n')).toContain('Task.status=' + authoritativeTask(cell.task).status);
     expect(focusLines.join('\n')).toContain('- 下一步：');
     expect(focusLines.join('\n')).toContain('- 边界：');
-    expect(focusLines.join('\n')).toContain('MATRIX_NAVIGATION_CUES.' + cell.role + '.' + cell.scenario);
+    expect(focusLines.join('\n')).not.toContain('MATRIX_NAVIGATION_CUES.');
+    expect(detail.focusDiagnostics.flatMap(fact => fact.sourceFields ?? [])).toContain('MATRIX_NAVIGATION_CUES.' + cell.role + '.' + cell.scenario);
     expect(focusLines.join('\n')).not.toContain('ROLE_SCENARIO_ACTION_MATRIX.');
     expect(focusLines.join('\n')).toContain('导航提示');
     if (cell.scenario === 'resume') {
@@ -86,7 +88,7 @@ describe('prompt attention projection', () => {
       expect(focusLines.join('\n')).toContain('正文首条内容（原文）=' + cell.task.body);
     }
     expect(focusLines.join('\n')).not.toContain('按当前任务正文要求执行');
-    expect(rendered).toContain('- 当前任务 body（权威快照）：' + cell.task.body);
+    expect(rendered).toContain('- 当前任务 body（任务说明，非合同）：\n' + cell.task.body);
     expect(focusLines.join('\n')).toContain('environment=unknown');
     expect(focusLines.join('\n')).not.toContain('missing-binding 当前命中');
     if (dAnchor) {
@@ -122,9 +124,11 @@ describe('prompt attention projection', () => {
   it('uses the effective scenario for identity, focus, issue filtering and plan absence', () => {
     const resumeCell = promptAttentionCorpus.find(item => item.role === 'p' && item.scenario === 'resume')!;
     const view = { ...resumeCell.view, scenario: 'initial' as const };
-    const rendered = renderRoleContractDetailed(view, { task: authoritativeTask(resumeCell.task), resume: true }).text;
+    const detail = renderRoleContractDetailed(view, { task: authoritativeTask(resumeCell.task), resume: true });
+    const rendered = detail.text;
     expect(rendered).toContain('scenario=续跑');
-    expect(rendered).toContain('MATRIX_NAVIGATION_CUES.p.resume');
+    expect(detail.focusDiagnostics.flatMap(fact => fact.sourceFields ?? [])).toContain('MATRIX_NAVIGATION_CUES.p.resume');
+    expect(rendered).not.toContain('MATRIX_NAVIGATION_CUES.p.resume');
     expect(rendered).not.toContain('ROLE_SCENARIO_ACTION_MATRIX.p.resume');
     expect(rendered).toContain('issue-open-current');
     expect(rendered).not.toContain('issue-open-stale');
@@ -156,9 +160,11 @@ describe('prompt attention projection', () => {
 
   it('tags all persisted D anchor fields even when the anchor is unavailable', () => {
     const d = promptAttentionCorpus.find(item => item.role === 'd' && item.scenario === 'initial')!;
-    const dPrompt = renderRoleContractDetailed(d.view, { task: authoritativeTask(d.task) }).text;
+    const detail = renderRoleContractDetailed(d.view, { task: authoritativeTask(d.task) });
+    const dPrompt = detail.text;
     for (const field of ['repoDir', 'worktreeDir', 'branch', 'baseSha']) {
-      expect(dPrompt).toContain('runtime.deliveryAnchors[taskId].' + field);
+      expect(detail.focusDiagnostics.flatMap(fact => fact.sourceFields ?? [])).toContain('runtime.deliveryAnchors[taskId].' + field);
+      expect(dPrompt).not.toContain('runtime.deliveryAnchors[taskId].' + field);
       expect(dPrompt).toContain(field + '=unknown');
     }
   });
@@ -355,10 +361,13 @@ describe('prompt attention projection', () => {
     for (const surface of fullSnapshot.toolSurfaces) {
       expect(surface.tools.length).toBeGreaterThan(0);
       expect(surface.tools.map(tool => tool.name)).toEqual([...surface.tools.map(tool => tool.name)].sort());
+      // A zero-argument tool (kanban_completion_descriptor) is legitimate; the surface
+      // must still fingerprint real parameter schemas for the tools that take them.
+      expect(surface.tools.some(tool => tool.parameters.length > 0)).toBe(true);
       for (const tool of surface.tools) {
         expect(tool.description.chars).toBeGreaterThan(0);
         expect(tool.description.sha256).toMatch(/^[a-f0-9]{64}$/);
-        expect(tool.parameters.length).toBeGreaterThan(0);
+        expect(Array.isArray(tool.parameters)).toBe(true);
         for (const parameter of tool.parameters) {
           expect(parameter.schemaSha256).toMatch(/^[a-f0-9]{64}$/);
           if (parameter.description) expect(parameter.description.sha256).toMatch(/^[a-f0-9]{64}$/);

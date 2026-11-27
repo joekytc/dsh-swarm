@@ -17,12 +17,13 @@ import type { EditableSnapshot } from '../domain/config-override.js';
 import { ROLES } from '../domain/config-override.js';
 import { INSTALL_GUIDANCE, OCR_PACKAGE, OCR_PACKAGE_VERSION, managedProviderReady, probeOcr, wireManagedProvider } from '../services/ocr-cli.js';
 import { runtimeControlFor } from '../services/runtime-control.js';
-import { runtimeIndexToWire, type RuntimeBlockedDisposition, type RuntimeTarget } from '../domain/runtime-execution.js';
+import { runtimeIndexToWire, type RuntimeBlockedDisposition, type RuntimePolicySnapshot, type RuntimeTarget } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import { serveKanbanEvents } from './kanban-sse.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
 import { logToDispatcherLog } from '../dispatcher/dispatcher-log.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
+import { canonicalDigest } from '../domain/execution-contract.js';
 
 interface WebRouteLike {
   kind: 'exact' | 'prefix';
@@ -234,6 +235,9 @@ export function registerKanbanHttp(
             handoffs: [...state.handoffs.entries()].map(([k, v]) => ({ id: k, ...v })),
             auditWarnings: [...state.auditWarnings.entries()].map(([k, v]) => ({ chainId: k, ...v })),
             runtime: runtimeIndexToWire(state.runtime),
+            runtimePolicyDigests: Object.fromEntries(
+              [...state.runtime.adoptedChains.entries()].map(([chainId, policy]) => [chainId, canonicalDigest(policy)]),
+            ),
             acceptances: state.acceptances ? {
               candidates: [...state.acceptances.candidates.entries()],
               drafts: [...state.acceptances.drafts.entries()],
@@ -290,6 +294,7 @@ export function registerKanbanHttp(
             reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string;
             disposition?: string;
             requestId?: string; target?: unknown; expectedInterruptionId?: string; expectedBlockEpochId?: string; continuationNote?: string;
+            expectedPolicyDigest?: string; policySnapshot?: RuntimePolicySnapshot;
             // Task 8A chain-level human acceptance.
             round?: number; candidateDigest?: string; notes?: unknown[]; confirmation?: string;
             issues?: unknown[]; results?: unknown[];
@@ -396,6 +401,30 @@ export function registerKanbanHttp(
               return;
             }
             json(res, 200, { ok: true, roundId: result.roundId, delivery: result.delivery });
+            return;
+          }
+          if (body.type === 'upgrade-runtime-policy') {
+            if (!admittedPeerId) { json(res, 503, { error: 'authenticated browser admission unavailable' }); return; }
+            const chainId = String(body.chainId ?? '').trim();
+            const requestId = String(body.requestId ?? '').trim();
+            const expectedPolicyDigest = String(body.expectedPolicyDigest ?? '').trim();
+            const reason = String(body.reason ?? '').trim();
+            if (!chainId || !requestId || !expectedPolicyDigest || !reason || !body.policySnapshot) {
+              json(res, 400, { error: 'chainId, requestId, expectedPolicyDigest, reason and policySnapshot required' });
+              return;
+            }
+            try {
+              const policy = await runtimeControlFor(provider.service).upgradePolicyFromBoard({
+                chainId, requestId, expectedPolicyDigest, reason, policySnapshot: body.policySnapshot,
+                ...(body.expectedInterruptionId ? { expectedInterruptionId: String(body.expectedInterruptionId) } : {}),
+              });
+              json(res, 200, { ok: true, policySnapshot: policy });
+            } catch (err) {
+              const error = String(err instanceof Error ? err.message : err);
+              const status = error.startsWith('permission denied') ? 403
+                : error.includes('requires an adopted V2 chain') ? 404 : 409;
+              json(res, status, { error });
+            }
             return;
           }
           if (body.type === 'bind-owner-session') {
@@ -746,6 +775,18 @@ export function registerKanbanHttp(
             case 'complete': {
               const summary = String(body.summary ?? '').trim();
               if (!summary) { json(res, 400, { error: 'summary required' }); return; }
+              const state = await provider.service.snapshot();
+              const task = state.tasks.get(t);
+              const chain = task ? state.chains.get(task.chainId) : undefined;
+              if (task && chain?.executionContractVersion === 2) {
+                const preflight = await provider.service.preflightCompletion(t, {
+                  summary, metadata: body.metadata ?? {}, completedAt: Date.now(),
+                }, 'human', { recordRejection: true });
+                if (!preflight.ok) {
+                  json(res, 422, { error: 'completion preflight failed', errors: preflight.errors });
+                  return;
+                }
+              }
               await provider.service.completeTask(t, { summary, metadata: body.metadata ?? {}, completedAt: Date.now() }, 'human');
               break;
             }

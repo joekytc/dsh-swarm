@@ -1,5 +1,5 @@
 import type { ReviewTarget } from '../domain/execution-contract.js';
-import type { RoleContractRecovery, RoleContractView, RoleDeliveryContext } from '../domain/role-contract.js';
+import type { RoleContractRecovery, RoleContractRole, RoleContractView, RoleDeliveryContext } from '../domain/role-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
 export interface ContractViewFailure {
     ok: false;
@@ -23,6 +23,15 @@ export declare function resolveReviewDeliveryContext(state: BoardState, task: Ta
  * never from the delivery itself.
  */
 export declare function resolveDeliveryContractContext(state: BoardState, task: Task): RoleDeliveryContext | null;
+/**
+ * The single authoritative rendering of a contract body for one role.
+ *
+ * Roles with a read path get a summary plus the tool name; roles without one
+ * get the complete body in the compact, field-by-field rendering.
+ */
+export declare function renderContractBasisBody(role: RoleContractRole, body: unknown, options?: {
+    extra?: string;
+}): string;
 export declare function resolveCurrentReviewTarget(state: BoardState, task: Task, role: 'pt' | 'dt'): {
     target: ReviewTarget;
     refs: readonly string[];

@@ -52,6 +52,7 @@ async function createRuntimePhaseFixtureTask(
   chainId: string,
   phase: RuntimePhase,
   title: string,
+  body?: string,
 ): Promise<ReturnType<typeof reviewTask>> {
   const target = { kind: 'orchestration' as const, chainId, phase };
   const round = await service.openRuntimeRound(target);
@@ -69,7 +70,7 @@ async function createRuntimePhaseFixtureTask(
     chainId, phase, phaseRevision, createRequestId, callId,
   });
   const task = await service.createPhaseTask({
-    admission, chainId, title, createRequestId, callId,
+    admission, chainId, title, ...(body === undefined ? {} : { body }), createRequestId, callId,
   }, 'v');
   await service.settleRuntimeAttempt(identity, 'success');
   return task;
@@ -86,12 +87,15 @@ export interface ReviewCompletionFixture {
   policyRef: ReturnType<typeof contractFixture>['policy']['ref'];
   planRef: ReturnType<typeof contractFixture>['plan']['ref'];
   planBody: unknown;
+  specCardId: string | null;
   service: KanbanService;
   artifacts: MemoryReviewArtifacts;
   codeState: CodeState;
   appendRedRun(taskId: string, sessionId: string, before: CodeState): Promise<string>;
   appendRun(input?: {
     id?: string;
+    taskId?: string;
+    sessionId?: string;
     digest?: string;
     afterDigest?: string;
     assessment?: 'satisfied' | 'stale';
@@ -114,23 +118,72 @@ export async function reviewCompletionFixture(options: {
   phaseReady?: boolean;
   /** Build P/W2/D/DT cards through V2 phase admission for startup orchestration tests. */
   runtimePhaseReceipts?: boolean;
+  /** Internal staged-fixture option: retain the admitted D and never create DT. */
+  stopAtD?: boolean;
+  /** Let production execution create all run evidence after the staged D admission. */
+  deferRunEvidence?: boolean;
+  /** Explicit controlled input files for a real execution fixture. */
+  verificationFiles?: string[];
   /** Capability snapshot required by VOrchestrator for a V2 chain. */
   capabilities?: CapabilitySnapshot;
   /** Leave the DT card in `todo` so a runner can dispatch it as a first card. */
   claimDt?: boolean;
   /** Add one mandatory docs-only target for human acceptance gate tests. */
   humanAcceptance?: boolean;
+  /** Include approved nonempty policy and plan fields for resume rendering tests. */
+  richContract?: boolean;
+  /** Leave the initial D card unclaimed so a runtime attempt can reserve it. */
+  claimD?: boolean;
+  /** Persist an exact initial D task body for prompt evidence. */
+  dBody?: string;
+  /** Persist an exact initial DT task body for prompt evidence. */
+  dtBody?: string;
+  /** Keep the initial D task in todo; runtime tests then open and reserve its first round explicitly. */
+  deferRuntimeRound?: boolean;
+  /** Adopt the V2 runtime without creating phase-admitted cards. */
+  adoptRuntime?: boolean;
+  /** Persist a completed spec card without creating phase-admitted cards. */
+  approvedSpec?: boolean;
+  /** Approved spec-card greenfield fact used by the D contract. */
+  greenfield?: boolean;
+  /** Bind the fixture policy and D delivery to a real repository and commit. */
+  deliveryRepo?: {
+    repoDir: string;
+    baselineSha: string;
+    branch: string;
+    sourceCommitSha?: string;
+    worktreeDir?: string;
+  };
+  /** Persist checklist-v1 on the chain and in the completed P handoff. */
+  checklistContract?: {
+    artifactsPath: string;
+    tasksPath: string;
+  };
+  /** Real runner and argv used by a production execution fixture. */
+  executionRunner?: { runner: string; argv: readonly string[] };
 } = {}): Promise<ReviewCompletionFixture> {
   const base = contractFixture();
+  const deliveryRepo = options.deliveryRepo;
   const codeCore = {
-    repo: base.code.repo,
-    worktreeDir: base.code.worktreeDir,
-    branch: base.code.branch,
+    repo: deliveryRepo
+      ? {
+        ...base.code.repo,
+        repoDir: deliveryRepo.repoDir,
+        baselineSha: deliveryRepo.baselineSha,
+        targetBranch: deliveryRepo.branch,
+      }
+      : base.code.repo,
+    worktreeDir: deliveryRepo?.worktreeDir ?? deliveryRepo?.repoDir ?? base.code.worktreeDir,
+    branch: deliveryRepo?.branch ?? base.code.branch,
     inputs: [base.run.stdout] as const,
     inputCoverage: 'complete' as const,
   };
   const code: CodeState = {
     ...base.code,
+    headSha: deliveryRepo?.sourceCommitSha ?? base.code.headSha,
+    repo: codeCore.repo,
+    worktreeDir: codeCore.worktreeDir,
+    branch: codeCore.branch,
     inputs: codeCore.inputs,
     inputCoverage: codeCore.inputCoverage,
     inputDigest: canonicalDigest({
@@ -143,6 +196,21 @@ export async function reviewCompletionFixture(options: {
   };
   const policyBody = {
     ...base.policy.body,
+    ...(options.verificationFiles ? { exactFiles: options.verificationFiles } : {}),
+    ...(deliveryRepo ? {
+      repo: {
+        ...base.policy.body.repo,
+        repoDir: deliveryRepo.repoDir,
+        baselineSha: deliveryRepo.baselineSha,
+        targetBranch: deliveryRepo.branch,
+      },
+    } : {}),
+    ...(options.richContract ? {
+      runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npm","test"]'],
+      runnerConstraintKinds: ['project-recommendation' as const],
+      dependencyGrants: [{ name: 'approved-dependency', requestedRange: '^1.0.0', scope: 'project-dev' as const, installDir: '.' }],
+      environmentEffects: ['Approved \"test\" setup\n```sh\necho test\n```'],
+    } : {}),
     gaps: [{
       id: 'gap-approved',
       targetIds: ['gap-target'],
@@ -168,12 +236,42 @@ export async function reviewCompletionFixture(options: {
     ...base.index.approvals.get('approval-a')!,
     id: 'approval-a',
     candidateDigest: policyRef.digest,
+    ...(deliveryRepo ? {
+      context: {
+        kind: 'planning' as const,
+        sessionId: 'owner',
+        repoDir: deliveryRepo.repoDir,
+      },
+    } : {}),
   };
   const planBody = {
     ...base.plan.body,
     policyRef,
+    ...(options.richContract ? {
+      constraintEvidence: [{ constraintIndex: 0, sourceRefs: ['package.json#scripts.test'], explanation: 'Approved runner constraint' }],
+      artifactRefs: [{ path: 'artifacts/plan.json', sha256: 'a'.repeat(64), mediaType: 'application/json', complete: true }],
+      bootstrap: [{ argv: ['npm', 'install'], writes: ['package.json'] }],
+      dependencies: [{ grant: policyBody.dependencyGrants[0]!, observedVersion: '1.2.3' }],
+    } : {}),
     items: [
-      ...base.plan.body.items,
+      // The approved policy's exactFiles must be selectable by the plan.
+      // Real execution verifies exactly these files, so the plan item has to
+      // name them; otherwise validatePlan rejects the fixture itself.
+      ...base.plan.body.items.map(item => (options.verificationFiles
+        ? {
+          ...item,
+          // The approved policy's exactFiles must be selectable by the plan,
+          // and the run request must name exactly this selection.
+          selection: { ...item.selection, values: [...options.verificationFiles] },
+          // The real execution runs this runner verbatim. The default fixture
+          // runner ("npm test -- <file>") is not resolvable inside the
+          // isolated temp repo, so a real execution fixture declares the
+          // concrete vitest entry point of the host Node installation.
+          ...(options.executionRunner
+            ? { runner: options.executionRunner.runner, argv: options.executionRunner.argv }
+            : {}),
+        }
+        : item)),
       {
         ...base.item,
         id: 'item-gap',
@@ -206,7 +304,7 @@ export async function reviewCompletionFixture(options: {
   const plan = { ...base.plan, ref: planRef, body: planBody };
   const dir = mkdtempSync(join(tmpdir(), 'contract-review-completion-'));
   const artifacts = new MemoryReviewArtifacts();
-  let p = options.phaseReady ? reviewTask({
+  let p = options.phaseReady || options.checklistContract ? reviewTask({
     id: 't_review_completion_p', chainId: base.chainId, assignee: 'p', mode: 'openspec',
     parents: [], status: 'todo',
   }) : null;
@@ -219,6 +317,7 @@ export async function reviewCompletionFixture(options: {
     chainId: base.chainId,
     assignee: 'd',
     mode: 'execute',
+    body: options.dBody ?? '',
     parents: w2 ? [w2.id] : [],
     status: 'todo',
   });
@@ -227,7 +326,8 @@ export async function reviewCompletionFixture(options: {
     chainId: base.chainId,
     assignee: 'dt',
     mode: 'review-impl',
-    parents: [d.id],
+    body: options.dtBody ?? '',
+    parents: d ? [d.id] : [],
     status: 'todo',
   });
   const store = new FileEventStore(dir);
@@ -245,23 +345,58 @@ export async function reviewCompletionFixture(options: {
       specCardId: null,
       ownerSessionId: 'owner',
       workspaceDir: base.tempDir,
-      checklistContractVersion: null,
+      checklistContractVersion: options.checklistContract ? 1 : null,
       executionContractVersion: 2,
       capabilities: options.capabilities ?? null,
       createdAt: 1,
     },
   });
+  if (options.adoptRuntime && !options.runtimePhaseReceipts) {
+    await store.append({
+      chainId: base.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 2,
+      payload: {
+        version: 1,
+        policySnapshot: {
+          ...DEFAULT_RUNTIME_POLICY,
+          deliveryAnchorVersion: 1,
+          blockedDispositionVersion: 1,
+          blockedConditionVersion: 1,
+        },
+      },
+    });
+  }
   let runtimePhaseService: KanbanService | null = null;
-  if (options.runtimePhaseReceipts && (options.phaseReady !== true || options.completeD === false)) {
+  if (options.runtimePhaseReceipts && (options.phaseReady !== true || options.completeD === false && !options.stopAtD)) {
     throw new Error('runtime phase receipts require phaseReady and a completed D fixture');
   }
-  if (options.phaseReady && p && w2) {
+  if ((options.phaseReady || options.checklistContract) && p && w2
+    || options.greenfield === true || options.approvedSpec === true) {
     const specService = new KanbanService(store);
     const spec = await specService.createSpecCard(base.chainId, {
       problem: 'Review the approved delivery', solution: 'Preserve the delivered behavior',
       user_stories: [], impl_decisions: [], testing: 'Verify approved requirements', out_of_scope: 'None',
-    }, 'human');
+    }, 'human', null, null, null, undefined, options.greenfield);
+    // The approved repository is read only from the single file-prefetch
+    // attachment of the approved SpecCard, so a real delivery fixture has to
+    // attach exactly one before approval.
+    if (deliveryRepo) {
+      await specService.addSpecCardAttachment(spec.id, {
+        name: 'repository', kind: 'file-prefetch', ref: deliveryRepo.repoDir,
+      }, 'human');
+    }
     await specService.approveSpecCard(spec.id, 'human');
+  }
+  if (options.adoptRuntime && !options.phaseReady && !options.greenfield && !options.approvedSpec) {
+    await store.append({
+      chainId: base.chainId,
+      taskId: null,
+      kind: 'chain/executing',
+      payload: {},
+      author: 'human',
+      at: 3,
+    });
+  }
+  if ((options.phaseReady || options.checklistContract) && p && w2) {
     if (options.runtimePhaseReceipts) {
       await store.append({
         chainId: base.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 2,
@@ -278,14 +413,34 @@ export async function reviewCompletionFixture(options: {
       p = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'p', 'Plan ready');
       await runtimePhaseService.claimTask(p.id, 'system');
       await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/completed', payload: {
-        summary: 'Plan ready', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 4,
+        summary: 'Plan ready', metadata: {
+          artifacts_path: options.checklistContract?.artifactsPath ?? '/ws/plan.md',
+          pt_decision: { needed: false },
+          ...(options.checklistContract ? {
+            checklist_contract: {
+              checklistContractVersion: 1 as const,
+              artifactsPath: options.checklistContract.artifactsPath,
+              tasksPath: options.checklistContract.tasksPath,
+            },
+          } : {}),
+        }, completedAt: 4,
       }, author: 'p', at: 4 });
       await runtimePhaseService.snapshot();
     } else {
       await store.append(taskCreatedEvent(p, 2));
       await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/claimed', payload: {}, author: 'system', at: 3 });
       await store.append({ chainId: base.chainId, taskId: p.id, kind: 'task/completed', payload: {
-        summary: 'Plan ready', metadata: { pt_decision: { needed: false } }, completedAt: 4,
+        summary: 'Plan ready', metadata: {
+          artifacts_path: options.checklistContract?.artifactsPath ?? '/ws/plan.md',
+          pt_decision: { needed: false },
+          ...(options.checklistContract ? {
+            checklist_contract: {
+              checklistContractVersion: 1 as const,
+              artifactsPath: options.checklistContract.artifactsPath,
+              tasksPath: options.checklistContract.tasksPath,
+            },
+          } : {}),
+        }, completedAt: 4,
       }, author: 'p', at: 4 });
       await store.append(taskCreatedEvent(w2, 5));
       await store.append({ chainId: base.chainId, taskId: w2.id, kind: 'task/claimed', payload: {}, author: 'system', at: 6 });
@@ -297,7 +452,9 @@ export async function reviewCompletionFixture(options: {
   if (!options.runtimePhaseReceipts) {
     await store.append(taskCreatedEvent(d, 8));
     await store.append(taskCreatedEvent(dt, 9));
-    await store.append({ chainId: base.chainId, taskId: d.id, kind: 'task/claimed', payload: {}, author: 'system', at: 10 });
+    if (options.claimD !== false && !options.deferRuntimeRound) {
+      await store.append({ chainId: base.chainId, taskId: d!.id, kind: 'task/claimed', payload: {}, author: 'system', at: 10 });
+    }
   }
   if (!runtimePhaseService) {
     await store.append({
@@ -313,47 +470,48 @@ export async function reviewCompletionFixture(options: {
       },
     });
   }
-  await store.append({
+  // The initial GREEN quality windows are derived by the production event
+  // path when the plan is adopted on an adopted runtime chain. Appending the
+  // raw event would skip that derivation, so the real service entry is used.
+  const contractService = runtimePhaseService ?? new KanbanService(
+    new FileEventStore(dir),
+    undefined,
+    undefined,
+    (task, state) => resolveReviewDeliveryContext(state, task, 'dt'),
+  );
+  await contractService.appendContractEvent({
+    type: 'contract/plan-proposed',
     chainId: base.chainId,
-    taskId: p?.id ?? d.id,
-    kind: 'contract/plan-proposed',
-    author: 'system',
-    at: 12,
-    payload: { chainId: base.chainId, plan, producerTaskId: p?.id ?? d.id },
-  });
-  await store.append({
+    plan,
+    producerTaskId: p?.id ?? d!.id,
+  }, p?.id ?? d!.id);
+  await contractService.appendContractEvent({
+    type: 'contract/plan-adopted',
     chainId: base.chainId,
-    taskId: null,
-    kind: 'contract/plan-adopted',
-    author: 'system',
-    at: 13,
-    payload: {
-      chainId: base.chainId,
-      planRef,
-      expectedPolicyRef: policyRef,
-      expectedPlanRef: null,
-      basisRefs: ['pt-not-needed'],
-      budgetSnapshot: {
-        'obligation-a': 5, 'obligation-gap': 5,
-        ...(options.humanAcceptance ? { 'obligation-human': 5 } : {}),
-      },
-      obligationBindings: [
-        {
-          itemId: base.item.id,
-          obligationIds: base.item.obligationIds,
-          basisRefs: ['approved-obligation'],
-        },
-        {
-          itemId: 'item-gap',
-          obligationIds: ['obligation-gap'],
-          basisRefs: ['approved-gap'],
-        },
-        ...(options.humanAcceptance ? [{
-          itemId: 'item-human', obligationIds: ['obligation-human'], basisRefs: ['approved-human'],
-        }] : []),
-      ],
+    planRef,
+    expectedPolicyRef: policyRef,
+    expectedPlanRef: null,
+    basisRefs: ['pt-not-needed'],
+    budgetSnapshot: {
+      'obligation-a': 5, 'obligation-gap': 5,
+      ...(options.humanAcceptance ? { 'obligation-human': 5 } : {}),
     },
-  });
+    obligationBindings: [
+      {
+        itemId: base.item.id,
+        obligationIds: base.item.obligationIds,
+        basisRefs: ['approved-obligation'],
+      },
+      {
+        itemId: 'item-gap',
+        obligationIds: ['obligation-gap'],
+        basisRefs: ['approved-gap'],
+      },
+      ...(options.humanAcceptance ? [{
+        itemId: 'item-human', obligationIds: ['obligation-human'], basisRefs: ['approved-human'],
+      }] : []),
+    ],
+  }, null);
   if (runtimePhaseService) {
     await runtimePhaseService.snapshot();
     w2 = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'w2', 'Plan published');
@@ -362,8 +520,8 @@ export async function reviewCompletionFixture(options: {
       summary: 'Plan published', metadata: { page_path: 'docs/plan.md', kb_url: 'https://example.test/docs/plan' }, completedAt: 7,
     }, author: 'w', at: 7 });
     await runtimePhaseService.snapshot();
-    d = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'd', 'Implementation');
-    await runtimePhaseService.claimTask(d.id, 'system');
+    d = await createRuntimePhaseFixtureTask(runtimePhaseService, base.chainId, 'd', 'Implementation', options.dBody);
+    if (options.claimD !== false) await runtimePhaseService.claimTask(d!.id, 'system');
   }
   let service = runtimePhaseService ?? new KanbanService(
     new FileEventStore(dir),
@@ -394,7 +552,7 @@ export async function reviewCompletionFixture(options: {
     selectedFiles: base.item.selection.values,
     environmentRef: base.run.stdout,
   };
-  await service.appendContractEvent({
+  if (!options.deferRunEvidence) await service.appendContractEvent({
     type: 'contract/run-requested',
     chainId: base.chainId,
     request: pendingRequest,
@@ -406,6 +564,7 @@ export async function reviewCompletionFixture(options: {
   const appendRedRun: ReviewCompletionFixture['appendRedRun'] = async (taskId, sessionId, before) => {
     const redId = `run-review-red-${++redCounter}`;
     const requestId = `request-${redId}`;
+    const requestedAt = Date.now() + redCounter;
     await service.appendContractEvent({
       type: 'contract/run-requested',
       chainId: base.chainId,
@@ -415,7 +574,7 @@ export async function reviewCompletionFixture(options: {
         cwd: before.worktreeDir,
       },
       before,
-      requestedAt: redCounter,
+      requestedAt,
       effectiveTimeoutMs: 1000,
     }, taskId);
     const redPending = service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
@@ -429,6 +588,8 @@ export async function reviewCompletionFixture(options: {
         ...base.run,
         id: redId, requestId, chainId: base.chainId, taskId, sessionId,
         policyRef: active.policyRef, planRef: active.planRef!, origin: 'red-capture',
+        startedAt: requestedAt,
+        endedAt: requestedAt,
         cwd: before.worktreeDir, before, after: before,
         process: { ...base.run.process, exitCode: 1 },
       },
@@ -446,7 +607,7 @@ export async function reviewCompletionFixture(options: {
     return redId;
   };
   const pending = service.snapshotSync().contracts!.pendingRuns.get('request-review-completion')!;
-  await service.appendContractEvent({
+  if (!options.deferRunEvidence) await service.appendContractEvent({
     type: 'contract/run-checkpoint',
     chainId: base.chainId,
     pending: { ...pending, state: 'running' },
@@ -455,7 +616,10 @@ export async function reviewCompletionFixture(options: {
   const appendRun: ReviewCompletionFixture['appendRun'] = async overrides => {
     runCounter++;
     const id = overrides?.id ?? `run-review-${runCounter}`;
+    const runTaskId = overrides?.taskId ?? d.id;
+    const runSessionId = overrides?.sessionId ?? base.run.sessionId;
     const requestId = `request-${id}`;
+    const requestedAt = Date.now() + runCounter;
     const pendingBefore = { ...code, inputDigest: overrides?.digest ?? code.inputDigest };
     const before = overrides?.before?.(pendingBefore) ?? pendingBefore;
     await service.appendContractEvent({
@@ -466,19 +630,21 @@ export async function reviewCompletionFixture(options: {
         request: {
           ...pendingRequest.request,
           requestId,
+          taskId: runTaskId,
           origin: overrides?.origin ?? pendingRequest.request.origin,
         },
+        cwd: before.worktreeDir,
       },
       before,
-      requestedAt: 1,
+      requestedAt,
       effectiveTimeoutMs: 1000,
-    }, d.id);
+    }, runTaskId);
     const runPending = service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
     await service.appendContractEvent({
       type: 'contract/run-checkpoint',
       chainId: base.chainId,
       pending: { ...runPending, state: 'running' },
-    }, d.id);
+    }, runTaskId);
     const digest = overrides?.digest ?? code.inputDigest;
     const pendingAfter = {
       ...code,
@@ -493,10 +659,15 @@ export async function reviewCompletionFixture(options: {
         id,
         requestId,
         chainId: base.chainId,
-        taskId: d.id,
+        taskId: runTaskId,
+        sessionId: runSessionId,
+        startedAt: requestedAt,
+        endedAt: requestedAt,
         policyRef: active.policyRef,
         planRef: active.planRef!,
         origin: overrides?.origin ?? base.run.origin,
+        argv: base.item.argv,
+        cwd: before.worktreeDir,
         before,
         after,
         stdout: {
@@ -510,7 +681,7 @@ export async function reviewCompletionFixture(options: {
           sha256: canonicalDigest(''),
         },
       },
-    }, d.id);
+    }, runTaskId);
     await service.appendContractEvent({
       type: 'contract/run-assessed',
       chainId: base.chainId,
@@ -521,7 +692,7 @@ export async function reviewCompletionFixture(options: {
         producer: 'system-adapter',
         failureObligationIds: [],
         authorTaskId: null,
-        authorSessionId: base.run.sessionId,
+        authorSessionId: runSessionId,
         caseCount: 1,
         observedFiles: [],
         evidenceRefs: [],
@@ -529,32 +700,36 @@ export async function reviewCompletionFixture(options: {
       },
     }, null);
   };
-  await appendRun();
+  if (!options.deferRunEvidence) await appendRun();
   if (options.completeD !== false) {
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/blocked',
-      payload: { reason: 'fixture history' },
-      author: 'system',
-      at: 8,
-    });
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/unblocked',
-      payload: { reason: 'fixture history' },
-      author: 'human',
-      at: 9,
-    });
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/claimed',
-      payload: {},
-      author: 'system',
-      at: 10,
-    });
+    if (!options.adoptRuntime) {
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/blocked',
+        payload: { reason: 'fixture history' },
+        author: 'system',
+        at: 8,
+      });
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/unblocked',
+        payload: { reason: 'fixture history' },
+        author: 'human',
+        at: 9,
+      });
+    }
+    if (!options.adoptRuntime) {
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/claimed',
+        payload: {},
+        author: 'system',
+        at: 10,
+      });
+    }
     await store.append({
       chainId: base.chainId,
       taskId: d.id,
@@ -565,7 +740,7 @@ export async function reviewCompletionFixture(options: {
         summary: 'completed delivery',
         metadata: {
           changed_files: ['tests/a.test.ts'],
-          commit_hash: 'a'.repeat(40),
+          commit_hash: deliveryRepo?.sourceCommitSha ?? 'a'.repeat(40),
           branch: code.branch,
           worktree_dir: code.worktreeDir,
           tdd: { items: [] },
@@ -581,10 +756,16 @@ export async function reviewCompletionFixture(options: {
     );
     if (options.artifactStore !== false) service.setContractArtifactStore(artifacts);
     if (options.runtimePhaseReceipts) {
-      dt = await createRuntimePhaseFixtureTask(service, base.chainId, 'dt', 'Delivery review');
+      dt = await createRuntimePhaseFixtureTask(
+        service,
+        base.chainId,
+        'dt',
+        'Delivery review',
+        options.dtBody,
+      );
     }
   }
-  if (options.claimDt !== false) await service.claimTask(dt.id, 'system');
+  if (options.claimDt !== false && !options.adoptRuntime) await service.claimTask(dt.id, 'system');
 
   return {
     chainId: base.chainId,
@@ -597,6 +778,7 @@ export async function reviewCompletionFixture(options: {
     policyRef,
     planRef,
     planBody,
+    specCardId: service.snapshotSync().chains.get(base.chainId)?.specCardId ?? null,
     service,
     artifacts,
     codeState: code,
@@ -636,6 +818,23 @@ export async function reviewCompletionFixture(options: {
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * Test admission prerequisite, not production user approval. Policy/plan,
+ * upstream completion and run evidence remain controlled fixture facts.
+ * D interruption/completion and downstream creation are left to the caller.
+ * The placeholder DT from the legacy helper is deliberately not exposed.
+ */
+export async function admittedDCompletionFixture(
+  options: Pick<NonNullable<Parameters<typeof reviewCompletionFixture>[0]>,
+    'capabilities' | 'deliveryRepo' | 'dBody' | 'verificationFiles' | 'executionRunner'> = {},
+): Promise<Omit<ReviewCompletionFixture, 'dt' | 'accepted'>> {
+  const { dt: _dt, accepted: _accepted, ...fixture } = await reviewCompletionFixture({
+    ...options, phaseReady: true, runtimePhaseReceipts: true,
+    stopAtD: true, completeD: false, claimD: false, claimDt: false, deferRunEvidence: true,
+  });
+  return fixture;
 }
 
 /**

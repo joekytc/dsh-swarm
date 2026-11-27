@@ -21,6 +21,11 @@ describe('kanban_complete carries descriptor-derived machine criteria', () => {
     const params = (complete as unknown as { parameters?: { properties?: { metadata?: { description?: string } } } }).parameters;
     const metaDescription = params?.properties?.metadata?.description ?? '';
     expect(metaDescription).toContain(declared.join(', '));
+    expect(metaDescription).toContain('execution_plan.bootstrap must be an array');
+    expect(metaDescription).toContain('six risk categories exactly once');
+    expect(metaDescription).toContain('pt_risk.lowRisk must declare goalClear/localized/noSharedImpact/verificationSufficient/noImportantUnknown');
+    expect(metaDescription).toContain('pt_decision.needed must agree with pt_risk');
+    expect(metaDescription).toContain('pt_decision.reason must be non-empty');
     expect(metaDescription).not.toContain('Machine-readable handoff: changed_files/verification/kb_url...');
   });
 

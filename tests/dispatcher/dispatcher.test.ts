@@ -109,32 +109,31 @@ describe('Dispatcher', () => {
       expect(state.events.findLast((event) => event.taskId === task.id && event.kind === 'task/blocked')?.payload['reason']).toContain('infra');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  it('re-dispatches failed task below maxRetries and circuit-breaks at the cap (B1)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'disp-'));
+  /** Legacy retry semantics are gone: a legacy `failed` card is frozen history.
+   *  V2 does not use `task/failed` at all (projection rejects it on adopted
+   *  chains); V2 retries go through the runtime retry-schedule instead. */
+  it('leaves a legacy failed card as history instead of re-dispatching it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-legacy-failed-'));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(t.id, 'system'); // 模拟首次运行
-      await svc.failTask(t.id, 'boom', 'system'); // attempts=1
+      const t = await svc.createTask({ chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v');
+      await svc.claimTask(t.id, 'system');
+      await svc.failTask(t.id, 'boom', 'system');
       const claimed: string[] = [];
       const d = makeDispatcher(svc, {
-        runner: { runTask: async (id: string) => { claimed.push(id); await svc.claimTask(id, 'system'); } },
+        runner: { runTask: async (id: string) => { claimed.push(id); } },
         maxRetries: 2,
         stateFile: join(dir, 'dispatcher-state.json'),
       });
-      await d.tick(); // failed attempts=1 < 2 → 重派（claim→running）
-      let state = await svc.snapshot();
-      expect(claimed).toEqual([t.id]);
-      expect(state.tasks.get(t.id)!.status).toBe('running');
-      await svc.failTask(t.id, 'boom2', 'system'); // attempts=2
-      await d.tick(); // attempts>=2 → 熔断 blocked(gave_up)
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-      expect(blockEv!.payload['reason']).toContain('gave_up');
+      await d.tick();
+      await d.tick();
+      expect(claimed).toEqual([]);
+      const state = await svc.snapshot();
+      expect(state.tasks.get(t.id)!.status).toBe('failed');
+      expect(state.events.filter(e => e.taskId === t.id && e.kind === 'task/blocked')).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -178,9 +177,23 @@ describe('Dispatcher', () => {
 
   it('skips concurrent tick while in flight (R5)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-'));
+    const fixture = contractFixture();
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      // The in-flight guard is exercised on a V2 chain, because only V2 chains
+      // dispatch at all now.
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')),
+        undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'c', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
       await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v');
       let release: () => void = () => {};
       const gate = new Promise<void>((r) => { release = r; });
@@ -195,7 +208,10 @@ describe('Dispatcher', () => {
       expect(calls).toBe(1); // 第二个 tick 因 inFlight 直接返回，未重复派发同一任务
       release();
       await Promise.all([p1, p2]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally {
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('rewinds skewed lastSeq after purge clears event log and replays wakeable events (cursor skew self-heal)', async () => {
@@ -373,6 +389,35 @@ describe('Dispatcher', () => {
       expect(wakes).toEqual([chain1.id, chain2.id]);
       const persisted = JSON.parse(readFileSync(stateFile, 'utf8')).lastSeq as number;
       expect(persisted).toBeGreaterThanOrEqual(3);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  /** Legacy chains are archived/read-only: their cards stay visible and replayable,
+   *  but the dispatcher must never start new work on them. This is what makes
+   *  "V2-only" true without deleting 18 historical chains. */
+  it('never dispatches a task that belongs to a non-V2 (legacy) chain', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-legacy-frozen-'));
+    try {
+      const svc = new KanbanService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
+      expect(chain.executionContractVersion).toBeNull();
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'legacy w', assignee: 'w', mode: 'kb' }, 'v');
+
+      const dispatched: string[] = [];
+      const dispatcher = makeDispatcher(svc, {
+        runner: { runTask: async (id) => { dispatched.push(id); } },
+        stateFile: join(dir, 'dispatcher-state.json'),
+      });
+      await dispatcher.tick();
+      await dispatcher.tick();
+
+      expect(dispatched).toEqual([]);
+      const state = await svc.snapshot();
+      // Visible and replayable, just not scheduled.
+      expect(state.tasks.get(task.id)?.status).toBe('todo');
+      expect(state.chains.get(chain.id)?.executionContractVersion).toBeNull();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

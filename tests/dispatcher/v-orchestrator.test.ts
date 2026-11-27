@@ -1,6 +1,7 @@
 import { LEGACY_PHASE_INSTRUCTIONS } from '../../src/dispatcher/legacy-role-instructions.js';
 import { describe, it, expect, vi } from 'vitest';
 import { buildV2VContext, VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { startupRewakeExecutingChains } from '../../src/dispatcher/reconcile.js';
 import { getVAgent } from '../../src/dispatcher/v-session.js';
@@ -27,9 +28,23 @@ import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import type { RuntimePhase } from '../../src/domain/runtime-execution.js';
 import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
+import { parseContractBody } from '../../src/dispatcher/contract-body-render.js';
 
 /** Task 7：stub ConfigProvider——getEffective() 返回传入基线配置（机械适配 VOrchestrator 构造签名）。 */
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
+
+/**
+ * The contract body the prompt inlines for a role without a contract read
+ * path, parsed back into the persisted value.
+ */
+function inlineContractBody(prompt: string, marker: string): unknown {
+  const position = prompt.indexOf(marker);
+  expect(position).toBeGreaterThanOrEqual(0);
+  const start = prompt.indexOf('body=', position) + 'body='.length;
+  const end = prompt.indexOf('\n}', start) + 2;
+  expect(end).toBeGreaterThan(start);
+  return parseContractBody(prompt.slice(start, end));
+}
 
 function fakeVSetupCtx(on: (event: string, listener: unknown) => unknown = () => () => {}) {
   return { on, get: (name: string) => name === 'agentPresets' ? { mount: async () => {} } : undefined, tools: { register: () => () => {} } };
@@ -119,7 +134,7 @@ function fakeReviewV(svc: KanbanService) {
       const text = msg.content.map((b) => b.text).join('\n');
       const taskIds = [...new Set([
         ...[...text.matchAll(/^(\S+)\s+\S+\/\S+\s+blocked/gm)].map((match) => match[1]!),
-        ...[...text.matchAll(/blocked:([^\s)]+)/g)].map((match) => match[1]!),
+        ...[...text.matchAll(/blocked:(t_[A-Za-z0-9_-]+)/g)].map((match) => match[1]!),
       ])];
       for (const id of taskIds) {
         events.push({ name: 'kanban_comment' });
@@ -1042,6 +1057,21 @@ function expectVContextFields(text: string, fields: readonly (readonly [string, 
   expect.soft(missing).toEqual([]);
 }
 
+function expectVProjectedValue(text: string, path: string, value: unknown): void {
+  if (Array.isArray(value)) {
+    if (path.endsWith('.argv')) { expectVContextField(text, path, JSON.stringify(value)); return; }
+    if (value.length === 0) { expectVContextField(text, path, '[]'); return; }
+    value.forEach((item, index) => expectVProjectedValue(text, `${path}[${index}]`, item));
+    return;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) expectVProjectedValue(text, `${path}.${key}`, item);
+    return;
+  }
+  const scalar = typeof value === 'string' ? value.replace(/\r/g, '\\r').replace(/\n/g, '\\n') : String(value);
+  expectVContextField(text, path, scalar);
+}
+
 function expectVContextJsonArrayField(text: string, key: string, expected: readonly string[]) {
   const lines = text.split(/\r?\n/).filter(line => line.startsWith(key + '='));
   expect.soft(lines).toHaveLength(1);
@@ -1090,6 +1120,7 @@ function attentionContractFixture() {
     targets: [{ id: 'attention-target', text: 'ATTENTION_TARGET_TEXT', mandatory: true }],
     strictRedAudit: true,
     runnerConstraints: ['ATTENTION_RUNNER_CONSTRAINT'],
+    runnerConstraintKinds: ['project-recommendation' as const],
     dependencyGrants: [{ name: 'attention-dep', requestedRange: '^2.3.4', scope: 'project-dev' as const, installDir: 'packages/attention' }],
     environmentEffects: ['ATTENTION_ENVIRONMENT_EFFECT'],
     verificationRequirements: [{ targetId: 'attention-target', layer: 'ATTENTION_VERIFICATION_LAYER', method: 'automated' as const, gapId: null }],
@@ -1345,6 +1376,8 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
 
       const text = fakeV.lastContext as string;
       expectV2RoleSections(text);
+      expectVProjectedValue(text, 'policy', contract.policy.body);
+      expectVProjectedValue(text, 'plan', contract.plan.body);
       expect(text).toContain(`chainId=${chain.id}`);
       expect(text).toContain('taskId=null (legal for V)');
       expect(text).toContain('contractVersion=v2; scenario=首卡');
@@ -2012,15 +2045,19 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       const text = fakeV.lastContext;
       expectV2RoleSections(text);
       expect(text).toContain('contractVersion=v2; scenario=返工');
+      expectVProjectedValue(text, 'policy', contract.policy.body);
+      expect(text).toContain(contract.policy.body.targets[0]!.text);
+      expect(text).toContain('plan.disposition=not-required');
+      expect(text).toContain('plan.reason=blocked-p-only');
       expect(text).toContain(`chainId=${chain.id}`);
       expect(text).toContain('chain.status=executing');
       expect(text).toContain(`${rework.id} p/openspec status=blocked`);
       expect(text).toContain('waiting for the approved target clarification');
       expect(text).toContain('Continue only after the target clarification is recorded.');
       expect(text).toContain('### 本轮焦点');
-      expect(text).toContain('MATRIX_NAVIGATION_CUES.v.rework');
+      expect(text).not.toContain('MATRIX_NAVIGATION_CUES.v.rework');
       expect(text).toContain('导航提示（仅定位，不代表状态或授权）');
-      expect(text).toContain('sourceField=MATRIX_NAVIGATION_CUES.v.rework');
+      expect(text).not.toContain('sourceField=MATRIX_NAVIGATION_CUES.v.rework');
       expect(text).toContain('Missing approved state transition');
       expect(text).toContain('approved target target-a');
       expect(text).toContain(`system-recorded review/failed event seq=${reviewFailure.seq}`);
@@ -2215,6 +2252,42 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
     }
   });
 
+  it('retains the current policy and adopted plan in a controlled reopened V context', async () => {
+    const contract = attentionContractFixture();
+    const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, store, chain.id);
+      const p = await createV2FixturePhaseCard(svc, chain.id, 'p', 'Approved plan source');
+      await appendV2AdoptedPlan(svc, chain.id, contract, p.id);
+      await persistV2Handoff(svc, store, p.id, 'p', 'Plan accepted', {
+        artifacts_path: `${contract.code.worktreeDir}/openspec/plan.md`,
+        pt_decision: { needed: false, reason: 'Low-risk conditions met' },
+      }, 1);
+      const w2 = await createV2FixturePhaseCard(svc, chain.id, 'w2', 'Published plan source');
+      await persistV2Handoff(svc, store, w2.id, 'w', 'Approved plan published', {
+        kb_url: 'https://kb.example/ch_contract_v2_review/plan',
+        page_path: 'projects/repo/ch_contract_v2_review/plan.md',
+      }, 2);
+      await svc.blockChain(chain.id, 'stall-watchdog: blocked for recovery');
+      const reopened = await svc.reopenChain(chain.id, 'Resume from current phase.', 'human');
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'd', sessionId: null, waitingOn: 'chain/reopened', stallCount: 0, reopenConsumedSeq: reopened.seq };
+      const text = buildDirectV2VContext(svc.snapshotSync(), chain.id, 'd', orch, [w2.id]);
+      expect(text).toContain('contractVersion=v2; scenario=续跑');
+      expectVProjectedValue(text, 'policy', contract.policy.body);
+      expectVProjectedValue(text, 'plan', contract.plan.body);
+      expect(text).toContain('policy.targets[0].text=ATTENTION_TARGET_TEXT');
+      expect(text).toContain('policy.verificationRequirements[0].targetId=attention-target');
+      expect(text).toContain('policy.runnerConstraintKinds[0]=project-recommendation');
+      expect(text).toContain('plan.items[0].id=attention-item');
+      expect(text).toContain('plan.items[0].argv=["vitest","run","tests/attention test.test.ts","--reporter=dot"]');
+      expect(text).toContain('plan.artifactRefs[0].sha256=' + 'a'.repeat(64));
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('injects the persisted reopen checkpoint and next action into a resumed V followup', async () => {
     const contract = contractFixture();
     const { svc, store, dir, chain } = await freshContractV2Chain(contract.code.worktreeDir);
@@ -2242,6 +2315,11 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(text).toContain(`event:${reopened.seq}`);
       expect(text).toContain('Human approved resuming from the saved P phase.');
       expect(text).toContain('NEXT_TASK_ASSIGNEE=p MODE=openspec');
+      expect(text).toContain(contract.policy.body.targets[0]!.text);
+      expect(text).toContain(`policy.repo.targetBranch=${contract.policy.body.repo.targetBranch}`);
+      expect(text).toContain('plan.disposition=not-required');
+      expect(text).toContain('plan.reason=p-first-plan');
+
     } finally {
       orchestrator?.dispose();
       await contract.dispose();
@@ -2678,6 +2756,33 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
         await prepareReviewFixtureForV2PhaseAdmission(fixture);
         const w3 = await createV2FixturePhaseCard(fixture.service, fixture.chainId, 'w3', 'W3 after accepted rework');
         expect(w3.parents).toEqual([reworkD.id]);
+        const current = fixture.service.snapshotSync();
+        const prompt = buildContext(stubConfigProvider(), w3, current, false);
+        const active = current.contracts!.active.get(fixture.chainId)!;
+        expect(prompt).toContain('phase=w3');
+        expect(prompt).toContain('scenario=返工');
+        // W3 has no contract read path, so the approved policy and the adopted
+        // plan stay inline; they have to be readable field by field and
+        // complete, not as a second copy of the record in another format.
+        expect(inlineContractBody(prompt, 'Approved active policy ref='))
+          .toEqual(current.contracts!.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!.body);
+        expect(inlineContractBody(prompt, 'Adopted active plan ref='))
+          .toEqual(current.contracts!.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!.body);
+        // Controlled checklist projection; keep the real phase state immutable.
+        const pTask = [...current.tasks.values()].find(task => task.chainId === fixture.chainId && task.assignee === 'p' && task.mode === 'openspec' && task.status === 'done')!;
+        const pHandoff = current.handoffs.get(pTask.id)!;
+        const artifactsPath = '/approved/repo/openspec/changes/a';
+        const tasksPath = artifactsPath + '/tasks.md';
+        const chains = new Map(current.chains);
+        chains.set(fixture.chainId, { ...chains.get(fixture.chainId)!, checklistContractVersion: 1 });
+        const handoffs = new Map(current.handoffs);
+        handoffs.set(pTask.id, { ...pHandoff, metadata: { ...pHandoff.metadata, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath } } });
+        const checklistPrompt = buildContext(stubConfigProvider(), w3, { ...current, chains, handoffs }, false);
+        expect(checklistPrompt).toContain('scenario=返工');
+        expect(checklistPrompt).toContain(tasksPath);
+        expect(checklistPrompt).toContain('只读不得代勾');
+
+
       } finally {
         await fixture.dispose();
         await base.dispose();
@@ -3536,6 +3641,14 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
 
       const vPrompt = buildDirectV2VContext(svc.snapshotSync(), chain.id, 'p', orch, []);
       expect(vPrompt).toContain('NEXT_TASK_ASSIGNEE=p MODE=openspec');
+      const promptState = svc.snapshotSync();
+      const approvedSpec = promptState.specCards.get(promptState.chains.get(chain.id)!.specCardId!)!;
+      expect(vPrompt).toContain('goal=' + approvedSpec.sections.problem);
+      expect(vPrompt).toContain('increment=' + approvedSpec.sections.solution);
+      expect(vPrompt).not.toContain('- delivery keys');
+      expect(vPrompt).not.toContain('交付对象挂载位置');
+      expect(vPrompt).toContain('只写阶段目标、范围、任务独有约束、验收或问题引用');
+      expect(vPrompt).not.toContain('Worker task body headings, in order: 本轮任务');
       const promptLines = vPrompt.split(/\r?\n/);
       const policyFact = promptLines.find(line => line.includes('policy.ref='));
       const specFact = promptLines.find(line => line.includes('spec.problem='));

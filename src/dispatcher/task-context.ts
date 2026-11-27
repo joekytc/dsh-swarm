@@ -67,7 +67,7 @@ function tddPlanSection(state: BoardState, task: Task): string | null {
 /** OpenSpec checklist contract 注入节（v1 链 → D/DT/W3）：唯一来源 = 同链最新已完成 P/openspec
  *  handoff 的 metadata.checklist_contract。任务清单按 tasksPath 读取，不投影 ref 列表。
  *  legacy 链只注入兼容提示，不伪造清单。 */
-function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3', linkedRework = false): string {
+function checklistContractSection(state: BoardState, chainId: string, stage: 'd' | 'dt' | 'w3', linkedRework = false, continuation = false, safeRework = false): string {
   const chain = state.chains.get(chainId);
   if (!chain || chain.checklistContractVersion !== 1) {
     return '## OpenSpec checklist contract\n- 本链为 legacy 链（无 checklist 合同）：生命周期闸只留兼容留痕、不阻断；不得代勾任何 tasks.md。';
@@ -81,9 +81,15 @@ function checklistContractSection(state: BoardState, chainId: string, stage: 'd'
   }
   const c = resolved.contract;
   const duty = stage === 'd' && linkedRework
-    ? '- 返工纪律：只按本轮未解决 issue refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；已勾选项保持 [x]，禁止重置或伪造翻转。'
+    ? (safeRework
+      ? '- 返工纪律：先只读核对工作树中的 change 目录并保留现有文件；只按本轮未解决 issue refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；已勾选项保持 [x]，禁止重置或伪造翻转。'
+      : '- 返工纪律：只按本轮未解决 issue refs 定点修复，以新的 commit_hash + changed_files 交付真实修复；已勾选项保持 [x]，禁止重置或伪造翻转。')
+    : stage === 'd' && continuation
+      ? '- 续跑纪律：先只读核对工作树中的 change 目录和 tasks.md，保留现有文件与勾选状态；不得重复复制或覆盖，按实际证据继续未完成项。'
     : stage === 'd'
-    ? '- 纪律：开工先把 change 目录（artifactsPath）整体复制到 feature worktree 同相对路径；逐项实施并在验证通过后勾选，禁止改任务文本与 dsh-task marker。'
+    ? (safeRework
+      ? '- 纪律：先只读检查 feature worktree 中 change 目录；仅确认目标缺失时复制 artifactsPath 到同相对路径，目标已存在则保留并核验；逐项实施并在验证通过后勾选，禁止改任务文本与 dsh-task marker。'
+      : '- 纪律：开工先把 change 目录（artifactsPath）整体复制到 feature worktree 同相对路径；逐项实施并在验证通过后勾选，禁止改任务文本与 dsh-task marker。')
     : stage === 'dt'
       ? '- 纪律：只读核对 worktree 中 tasks.md 勾选态，逐项核对任务/实现/测试一致性；返工复审必须对关联 issue refs 给 resolved=true 才能 pass；只读不得代勾。'
       : '- 纪律：读取 worktree 中 tasks.md 真实勾选态；只读不得代勾。';
@@ -721,8 +727,21 @@ export function buildContext(
       task: { title: task.title, body: task.body, status: task.status },
       ...(anchor ? { dAnchor: { repoDir: anchor.repoDir, worktreeDir: anchor.worktreeDir, branch: anchor.branch, baseSha: anchor.baseSha } } : {}),
     });
-    if (!anchorRequired || !anchor) return contract;
-    return [contract, [
+    const checklistRole = resolved.view.role;
+    const checklistStage = checklistRole === 'd' || checklistRole === 'dt' || checklistRole === 'w3' ? checklistRole : null;
+    const checklist = checklistStage && state.chains.get(task.chainId)?.checklistContractVersion === 1
+      ? (() => {
+        const current = resolveChainChecklistContract(state, task.chainId);
+        return current.kind === 'v1'
+          ? checklistContractSection(state, task.chainId, checklistStage, Boolean(task.reworkReviewTaskId), resume || resolved.view.scenario === 'resume', true)
+            + '\n- 来源=生命周期闸解析的最新已完成 P 交付；与当前 plan 的绑定尚未核实，不得自行认定二者一致。'
+          : '## OpenSpec checklist contract\n- checklist contract=unknown; 无法从已完成 P 交付解析当前合同；不得猜测路径或绕过完成闸门。'
+            + (current.kind === 'invalid' ? ' 原因：' + current.errors.join('; ') : '');
+      })()
+      : null;
+    const sections = [contract, ...(checklist ? [checklist] : [])];
+    if (!anchorRequired || !anchor) return sections.join('\n\n');
+    return [...sections, [
       '## D delivery worktree anchor',
       `- source D task: ${anchor.sourceTaskId ?? 'initial approved baseline'}`,
       `- repoDir=${anchor.repoDir}`,

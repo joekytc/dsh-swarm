@@ -11,6 +11,13 @@
 - 补充验证：typecheck exit 0；相关 Vitest 11 files/345 tests pass，exit 0。
 - 后端一致性修复：`wikiForRef` 贯穿 openspec 初读、确认复读、写回与候选恢复；local ref 全程走 local KB。新增 local fallback → openspec 建链回归测试。
 - 最终验证：typecheck exit 0；相关 Vitest 11 files/346 tests pass，exit 0；build exit 0；OCR SHA 不变；diff check exit 0。
+- 完成工具硬闸：runner setup 后必须同时验到 `tools.get('kanban_complete')` 与（宿主提供时）`tools.schemas()` 中的模型可见 schema；任一缺失即 fail-closed，不写 marker、不发 followup。
+- 覆盖与验证：新增 P/W/D/PT/DT 正向 + get/schema 缺失反例；负责人复跑 6 files/287 tests pass exit 0；typecheck/build/diff check exit 0；OCR 三文件哈希未变。
+- 现场限制：真实 DSH Web 需 reload/重启加载新 `lib` 后验证；旧卡若已 comment-only 收尾，需走正式续跑或重新派发，不能靠 comment 流转。
+- P 交付自解释：`kanban_complete` 的 P 工具说明显式提示 `execution_plan.bootstrap` 必须是数组、六类风险各一次、lowRisk 五布尔加 reason、pt_decision.needed 与风险一致且 reason 非空。
+- checklist 覆盖：P 的 `targetIds` 可精确命中 `tasks.md` 章节标题或 `dsh-task` 条目正文；普通正文提及不放行，错误文案给出允许来源。
+- 本轮验证：typecheck exit 0；8 files/362 tests + 3 prompt files/33 tests pass exit 0；tsc build exit 0；client build exit 0；diff check exit 0；OCR 三文件 SHA-256 前后一致。
+- 已知环境限制：`tests/roles/contract-prompt-matrix.test.ts` 因仓库 `node_modules/zod` 不完整而无法收集；这是既有依赖安装问题，未改依赖。真实 DSH Web 仍需用户重载后验收。
 
 
 

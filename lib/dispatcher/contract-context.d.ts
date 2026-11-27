@@ -1,6 +1,7 @@
 import type { Task } from '../domain/types.js';
 import { type DeliveryMount, type RoleDeliverySchema, type RoleContractView } from '../domain/role-contract.js';
 import { type LineKind } from './injection-template.js';
+import { type PromptFocusFact } from './prompt-focus.js';
 /**
  * 交付对象的挂载说明（由 descriptor.mount 决定，不写死字符串）。
  *
@@ -9,7 +10,7 @@ import { type LineKind } from './injection-template.js';
  * （2026-10-29 需求链 ch_1_mvsbv33x / 卡 t_7_mvsg59r7 实测事故的根因形态）。
  * 导出为纯函数，使「文案由 mount 决定」这一关系可被直接断言。
  */
-export declare function describeDeliveryMount(mount: DeliveryMount): string;
+export declare function describeDeliveryMount(mount: DeliveryMount, role?: RoleContractView['role']): string;
 /**
  * Delivery key names are derived from the same descriptor the receiver
  * validates against. Printing the whole schema JSON into the prompt made a
@@ -35,6 +36,7 @@ export interface RoleContractRenderResult {
     readonly emittedKinds: readonly LineKind[];
     readonly droppedKinds: readonly LineKind[];
     readonly duplicates: readonly LineKind[];
+    readonly focusDiagnostics: readonly PromptFocusFact[];
 }
 export declare function renderRoleContractDetailed(view: RoleContractView, options?: RoleContractRenderOptions): RoleContractRenderResult;
 export declare function renderRoleContract(view: RoleContractView, options?: RoleContractRenderOptions): string;

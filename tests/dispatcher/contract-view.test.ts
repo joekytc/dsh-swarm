@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -7,9 +7,12 @@ import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import type { ContractIndex, PlanBody, PolicyBody } from '../../src/domain/execution-contract.js';
 import type { BoardState, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { resolveReviewDeliveryContext, resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
+import { parseContractBody, renderContractBody } from '../../src/dispatcher/contract-body-render.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
+import { checklistStageOf as lifecycleChecklistStage, evaluateChecklistLifecycle } from '../../src/services/checklist-lifecycle.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { resolveContract } from '../../src/domain/contract-policy.js';
@@ -19,6 +22,7 @@ import { validateV2RoleDelivery } from '../../src/domain/role-contract.js';
 import { validateReviewEvidence } from '../../src/domain/review-evidence.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
+import { buildContractTools } from '../../src/tools/contract-tools.js';
 
 function adoptedIndex(policyOverrides?: Partial<PolicyBody>): { chainId: string; index: ContractIndex; pTaskId: string } {
   const fixture = contractFixture();
@@ -117,6 +121,42 @@ function stateWith(index: ContractIndex, tasks: Task[], pTaskId: string): BoardS
   };
 }
 
+/**
+ * Read the persisted contract through the registered read path.
+ *
+ * `kanban_get_execution_contract` is the only place a D or DT card can read
+ * the approved policy and the adopted plan. When the prompt only carries a
+ * summary, this is the call that has to supply the missing execution facts.
+ */
+async function readContractThroughTool(state: BoardState, taskId: string): Promise<{
+  ok: boolean;
+  policy: { body: PolicyBody; ref: { id: string; revision: number; digest: string } };
+  plan: { body: PlanBody; ref: { id: string; revision: number; digest: string } };
+}> {
+  const tools = buildContractTools({
+    kanban: { snapshotSync: () => state } as never,
+    getCaller: () => ({ actor: 'd', boundTaskId: taskId }),
+  });
+  const inspect = tools.find(tool => (tool as { name?: string }).name === 'kanban_get_execution_contract')!;
+  const agent = { id: `kbn-${taskId}`, session: { header: { id: `kbn-${taskId}` } } };
+  return await (inspect as unknown as {
+    execute: (input: unknown, exec: unknown) => Promise<never>;
+  }).execute({}, { agent, signal: new AbortController().signal });
+}
+
+/**
+ * Extract the contract body that the prompt inlines for a role without a
+ * contract read path and parse it back into the persisted value.
+ */
+function inlineContractBody(prompt: string, marker: string): unknown {
+  const position = prompt.indexOf(marker);
+  expect(position).toBeGreaterThanOrEqual(0);
+  const start = prompt.indexOf('body=', position) + 'body='.length;
+  const end = prompt.indexOf('\n}', start) + 2;
+  expect(end).toBeGreaterThan(start);
+  return parseContractBody(prompt.slice(start, end));
+}
+
 function appendSatisfiedAssessment(
   state: BoardState,
   run: ContractIndex['runs'] extends Map<string, infer R> ? R : never,
@@ -138,29 +178,404 @@ function appendSatisfiedAssessment(
 }
 
 describe('production role contract view resolver', () => {
-  it('shows D each runner constraint origin and treats unmarked historical constraints as user requirements', () => {
+  it('shows D each runner constraint origin through the contract read path and treats unmarked historical constraints as user requirements', async () => {
     const runner = 'runner=vitest; source=package.json#scripts.test; command=["npm","test"]';
     const { chainId, index, pTaskId } = adoptedIndex({
       runnerConstraints: [runner, 'Do not use network'],
       runnerConstraintKinds: ['project-recommendation', 'user-requirement'],
     });
     const d = task('t_method_origin_d', chainId, 'd', 'execute');
-    const resolved = resolveRoleContractView(stateWith(index, [d], pTaskId), d, false);
+    const state = stateWith(index, [d], pTaskId);
+    const resolved = resolveRoleContractView(state, d, false);
     expect(resolved.ok).toBe(true);
     if (!resolved.ok) return;
     const view = renderRoleContract(resolved.view, { task: { title: d.title, body: d.body, status: d.status } });
-    expect(view).toContain(`1. project-recommendation: ${runner}`);
-    expect(view).toContain('2. user-requirement: Do not use network');
+    // D has a contract read path: the prompt carries the counts and the tool
+    // name, never a second copy of the persisted constraint text.
+    expect(view).toContain('kanban_get_execution_contract');
+    expect(view).toContain('runnerConstraints=2');
+    expect(view).toContain('runnerConstraintKinds=project-recommendation,user-requirement');
+    expect(view).not.toContain(runner);
+    expect(view).not.toContain('Do not use network');
+    // The read path has to supply the origin of every constraint.
+    const contract = await readContractThroughTool(state, d.id);
+    expect(contract.ok).toBe(true);
+    expect(contract.policy.body.runnerConstraints).toEqual([runner, 'Do not use network']);
+    expect(contract.policy.body.runnerConstraintKinds).toEqual(['project-recommendation', 'user-requirement']);
 
     const historical = adoptedIndex({ runnerConstraints: [runner] });
     const historicalD = task('t_method_origin_legacy_d', historical.chainId, 'd', 'execute');
-    const historicalView = resolveRoleContractView(stateWith(historical.index, [historicalD], historical.pTaskId), historicalD, false);
+    const historicalState = stateWith(historical.index, [historicalD], historical.pTaskId);
+    const historicalView = resolveRoleContractView(historicalState, historicalD, false);
     expect(historicalView.ok).toBe(true);
     if (!historicalView.ok) return;
-    expect(renderRoleContract(historicalView.view, {
+    const historicalRendered = renderRoleContract(historicalView.view, {
       task: { title: historicalD.title, body: historicalD.body, status: historicalD.status },
-    })).toContain(`1. user-requirement: ${runner}`);
+    });
+    // An unmarked historical constraint is classified inline, because the
+    // classification decides what the card may do.
+    expect(historicalRendered).toContain('runnerConstraintEffectiveKinds[0]=user-requirement (default)');
+    const historicalContract = await readContractThroughTool(historicalState, historicalD.id);
+    expect(historicalContract.ok).toBe(true);
+    expect(historicalContract.policy.body.runnerConstraints).toEqual([runner]);
   });
+
+  it.each([
+    { kinds: undefined, effective: 'runnerConstraintEffectiveKinds[0]=user-requirement (default)' },
+    { kinds: ['project-recommendation'] as const, effective: 'runnerConstraintKinds=project-recommendation' },
+  ])('retains runner classification without repeating its value on D resume', ({ kinds, effective }) => {
+    const runner = 'runner=vitest; source=package.json#scripts.test';
+    const { chainId, index, pTaskId } = adoptedIndex({ runnerConstraints: [runner], ...(kinds ? { runnerConstraintKinds: [...kinds] } : {}) });
+    const d = task('t_resume_runner', chainId, 'd', 'execute');
+    const resolved = resolveRoleContractView(stateWith(index, [d], pTaskId), d, true);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    const basis = resolved.view.basis.map(entry => entry.text).join('\n');
+    // The constraint value is never repeated: D reads it through the
+    // registered contract read path instead of a second inline copy.
+    expect(basis.split(runner).length - 1).toBe(0);
+    expect(basis).toContain(effective);
+    expect(basis).toContain('runnerConstraints=1');
+    expect(basis).toContain('kanban_get_execution_contract');
+  });
+
+  it('exposes approved policy targets and bounds on a D first card', () => {
+    const { chainId, index, pTaskId } = adoptedIndex({
+      runnerConstraints: ['Approved runner'], runnerConstraintKinds: ['project-recommendation'],
+      dependencyGrants: [{ name: 'approved-dependency', requestedRange: '^1.0.0', scope: 'project-dev', installDir: '.' }],
+      environmentEffects: ['approved isolated environment'],
+    });
+    const d = task('t_first_policy_d', chainId, 'd', 'execute');
+    const resolved = resolveRoleContractView(stateWith(index, [d], pTaskId), d, false);
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    const active = index.active.get(chainId)!;
+    const policy = index.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
+    const basis = resolved.view.basis.map(entry => entry.text).join('\n');
+    // The D prompt states the approved scope and bounds and names the read
+    // path; the persisted body itself stays in the contract record.
+    expect(basis).toContain('kanban_get_execution_contract');
+    expect(basis).toContain('targets=target-a');
+    expect(basis).toContain('verificationRequirements=1');
+    expect(basis).toContain('runnerConstraints=1');
+    expect(basis).toContain('dependencyGrants=1');
+    expect(basis).toContain('environmentEffects=1');
+    expect(basis.split('Approved runner').length - 1).toBe(0);
+    expect(policy.body.targets.map(target => target.id)).toEqual(['target-a']);
+    expect(policy.body.dependencyGrants).toHaveLength(1);
+    expect(policy.body.environmentEffects).toHaveLength(1);
+  });
+
+  it.each([false, true])('exposes the current persisted checklist for a V2 D projection (resume=%s)', resume => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec'); p.status = 'done';
+    const d = task('t_checklist_d', chainId, 'd', 'execute', [p.id]);
+    const state = stateWith(index, [d, p], pTaskId);
+    const artifactsPath = '/approved/repo/openspec/changes/a';
+    const tasksPath = artifactsPath + '/tasks.md';
+    state.handoffs.set(p.id, { summary: 'approved plan', completedAt: 1, metadata: { artifacts_path: artifactsPath, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath } } });
+    state.runtime.deliveryAnchors.set(d.id, { repoDir: '/approved/repo', worktreeDir: '/approved/worktree', branch: 'feature/a', baseSha: 'base', initialStatusSha256: 'status', initialFiles: [] } as never);
+    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, d, state, resume);
+    expect(prompt).toContain('## OpenSpec checklist contract');
+    expect(prompt).toContain(artifactsPath);
+    expect(prompt).toContain(tasksPath);
+    if (resume) {
+      expect(prompt).toContain('先只读核对');
+      expect(prompt).toContain('保留现有文件');
+      expect(prompt).not.toContain('开工先把 change 目录');
+    } else {
+      expect(prompt).toContain('仅确认目标缺失时复制');
+      expect(prompt).toContain('目标已存在则保留并核验');
+      expect(prompt).toContain('禁止改任务文本与 dsh-task marker');
+    }
+  });
+
+  it.each([
+    { existing: false, rework: false }, { existing: true, rework: false },
+    { existing: false, rework: true }, { existing: true, rework: true },
+  ])('preserves actual worktree files when preparing checklist guidance: $existing/$rework', ({ existing, rework }) => {
+    const root = mkdtempSync(join(tmpdir(), 'v2-checklist-target-'));
+    try {
+      const { chainId, index, pTaskId } = adoptedIndex();
+      const p = task(pTaskId, chainId, 'p', 'openspec'); p.status = 'done';
+      const d = { ...task('t_checklist_target_d', chainId, 'd', 'execute', [p.id]), ...(rework ? { reworkReviewTaskId: 'review-1' } : {}) };
+      const state = stateWith(index, [d, p], pTaskId);
+      const artifactsPath = join(root, 'repo/openspec/changes/a');
+      const tasksPath = join(artifactsPath, 'tasks.md');
+      const worktree = join(root, 'worktree');
+      const target = join(worktree, 'openspec/changes/a/tasks.md');
+      if (existing) { mkdirSync(join(worktree, 'openspec/changes/a'), { recursive: true }); writeFileSync(target, 'existing checklist'); }
+      state.handoffs.set(p.id, { summary: 'plan', completedAt: 1, metadata: { checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath } } });
+      state.runtime.deliveryAnchors.set(d.id, { repoDir: join(root, 'repo'), worktreeDir: worktree, branch: 'feature/a', baseSha: 'base', initialStatusSha256: 'status', initialFiles: [] } as never);
+      const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, d, state, false);
+      if (rework) expect(prompt).toContain('先只读核对工作树中的 change 目录并保留现有文件');
+      else {
+        expect(prompt).toContain('仅确认目标缺失时复制');
+        expect(prompt).toContain('目标已存在则保留并核验');
+      }
+      expect(existsSync(target)).toBe(existing);
+      if (existing) expect(readFileSync(target, 'utf8')).toBe('existing checklist');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([false, true])('uses the latest completed P checklist without falling back when invalid: invalid=%s', invalid => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const oldP = task(pTaskId, chainId, 'p', 'openspec'); oldP.status = 'done';
+    const newP = task('t_newer_p', chainId, 'p', 'openspec'); newP.status = 'done';
+    const d = task('t_latest_p_d', chainId, 'd', 'execute', [oldP.id]);
+    const state = stateWith(index, [d, oldP, newP], pTaskId);
+    const oldPath = '/approved/old/openspec/changes/a';
+    const newPath = '/approved/new/openspec/changes/b';
+    state.handoffs.set(oldP.id, { summary: 'old', completedAt: 1, metadata: { checklist_contract: { checklistContractVersion: 1, artifactsPath: oldPath, tasksPath: oldPath + '/tasks.md' } } });
+    state.handoffs.set(newP.id, { summary: 'new', completedAt: 2, metadata: { checklist_contract: invalid ? {} : { checklistContractVersion: 1, artifactsPath: newPath, tasksPath: newPath + '/tasks.md' } } });
+    state.runtime.deliveryAnchors.set(d.id, { repoDir: '/approved/repo', worktreeDir: '/approved/worktree', branch: 'feature/a', baseSha: 'base', initialStatusSha256: 'status', initialFiles: [] } as never);
+    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, d, state, false);
+    expect(prompt).not.toContain(oldPath);
+    if (invalid) { expect(prompt).toContain('checklist contract=unknown'); expect(prompt).not.toContain(newPath); }
+    else { expect(prompt).toContain(newPath); expect(prompt).toContain('与当前 plan 的绑定尚未核实'); }
+  });
+
+  it('marks an unresolved V2 D checklist as unknown rather than guessing a path', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_missing_checklist_d', chainId, 'd', 'execute');
+    const state = stateWith(index, [d], pTaskId);
+    state.runtime.deliveryAnchors.set(d.id, { repoDir: '/approved/repo', worktreeDir: '/approved/worktree', branch: 'feature/a', baseSha: 'base', initialStatusSha256: 'status', initialFiles: [] } as never);
+    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, d, state, false);
+    expect(prompt).toContain('checklist contract=unknown');
+    expect(prompt).not.toContain('tasksPath=/');
+  });
+
+  it.each([
+    { role: 'p', mode: 'openspec' }, { role: 'pt', mode: 'review-plan' }, { role: 'w', mode: 'kb' },
+  ] as const)('does not assign D/DT/W3 checklist duties to $role', ({ role, mode }) => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const parent = task(pTaskId, chainId, 'p', 'openspec'); parent.status = 'done';
+    const current = task('t_nonduty_' + role, chainId, role, mode, [parent.id]);
+    const state = stateWith(index, [current, parent], pTaskId);
+    const artifactsPath = '/approved/repo/openspec/changes/a';
+    state.handoffs.set(parent.id, { summary: 'plan', completedAt: 1, metadata: { checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath: artifactsPath + '/tasks.md' } } });
+    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, current, state, false);
+    expect(prompt).not.toContain('## OpenSpec checklist contract');
+  });
+
+  it('does not invent checklist-v1 instructions for an unmarked V2 D chain', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const d = task('t_unmarked_d', chainId, 'd', 'execute');
+    const state = stateWith(index, [d], pTaskId);
+    state.chains.set(chainId, { ...state.chains.get(chainId)!, checklistContractVersion: null });
+    state.runtime.deliveryAnchors.set(d.id, { repoDir: '/approved/repo', worktreeDir: '/approved/worktree', branch: 'feature/a', baseSha: 'base', initialStatusSha256: 'status', initialFiles: [] } as never);
+    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, d, state, false);
+    expect(prompt).not.toContain('## OpenSpec checklist contract');
+    expect(prompt).not.toContain('checklist contract=unknown');
+  });
+
+  it('documents W2 identity and checklist gate divergence after a later D completion', async () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const w2 = task('t_earlier_w2', chainId, 'w', 'kb');
+    const d = task('t_later_d', chainId, 'd', 'execute');
+    const state = stateWith(index, [w2, d], pTaskId);
+    state.events.push({ seq: 2, chainId, taskId: w2.id, kind: 'task/created', payload: {}, author: 'v', at: 2 });
+    expect(resolveRoleContractView(state, w2)).toMatchObject({ ok: true, view: { role: 'w2' } });
+    expect(lifecycleChecklistStage(w2, state)).toBeNull();
+    const handoff = { summary: 'publication', completedAt: 1, metadata: {} };
+    const deps = { resolveExecutionDir: () => null, readText: () => null, readCommitDiff: () => null };
+    expect(await evaluateChecklistLifecycle(w2, handoff, state, deps)).toBeNull();
+    d.status = 'done';
+    state.events.push({ seq: 3, chainId, taskId: d.id, kind: 'task/completed', payload: {}, author: 'd', at: 3 });
+    expect(resolveRoleContractView(state, w2)).toMatchObject({ ok: true, view: { role: 'w2' } });
+    expect(lifecycleChecklistStage(w2, state)).toBe('w3');
+    expect(await evaluateChecklistLifecycle(w2, handoff, state, deps)).toMatchObject({ ok: false, reason: expect.stringContaining('checklist contract invalid') });
+  });
+
+  it('does not duplicate a reviewed P proposal that equals the active plan', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const review = task('t_linked_pt', chainId, 'pt', 'review-plan', [pTaskId]); review.status = 'done';
+    const source = task(pTaskId, chainId, 'p', 'openspec'); source.status = 'done';
+    const p = { ...task('t_rework_p', chainId, 'p', 'openspec'), reworkOfTaskId: pTaskId, reworkReviewTaskId: review.id };
+    const state = stateWith(index, [p, review, source], pTaskId);
+    state.events.push({ seq: 3, chainId, taskId: source.id, kind: 'task/completed', author: 'p', at: 3, payload: {} });
+    state.events.push({ seq: 4, chainId, taskId: review.id, kind: 'task/completed', author: 'pt', at: 4, payload: {} });
+    state.events.push({ seq: 9, chainId, taskId: review.id, kind: 'review/failed', author: 'system', at: 9, payload: { reviewTaskId: review.id, targetTaskId: pTaskId, evidence: { verdict: 'fail', issues: [] } } });
+    state.events.push({ seq: 10, chainId, taskId: p.id, kind: 'task/created', author: 'system', at: 10, payload: { ...p } });
+    const active = index.active.get(chainId)!;
+    const plan = index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    index.reviews.set(review.id, { reviewTaskId: review.id, target: { kind: 'plan', taskId: pTaskId, policyRef: active.policyRef, planRef: active.planRef! }, result: { path: 'reviews/pt.json', sha256: 'a'.repeat(64), mediaType: 'application/json', complete: true }, reasonKind: 'plan-failure' });
+    const result = resolveRoleContractView(state, p, false);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const basis = result.view.basis.map(entry => entry.text).join('\n');
+    // P has no contract read path, so the adopted plan stays inline; the
+    // reviewed proposal must not add a second copy of the same body.
+    expect(basis.split(renderContractBody(plan.body)).length - 1).toBe(1);
+    expect(inlineContractBody(basis, 'Adopted active plan ref=')).toEqual(plan.body);
+    expect(basis).toContain('same as current adopted plan');
+  });
+
+  it.each(['wrong-source', 'wrong-role', 'wrong-mode', 'cross-chain', 'record-id', 'accepted', 'wrong-parent', 'wrong-source-role', 'review-running', 'source-running', 'incomplete-result', 'wrong-target', 'no-failed-event', 'wrong-event-chain', 'wrong-event-target', 'wrong-event-review', 'later-waived', 'missing-creation', 'wrong-created-link', 'wrong-policy-ref', 'wrong-plan-ref', 'extra-ref-field', 'duplicate-proposal'] as const)(
+    'does not select a P rework proposal for invalid association: %s', scenario => {
+      const { chainId, index, pTaskId } = adoptedIndex();
+      const source = task(pTaskId, chainId, scenario === 'wrong-source-role' ? 'd' : 'p', scenario === 'wrong-source-role' ? 'execute' : 'openspec'); source.status = scenario === 'source-running' ? 'running' : 'done';
+      const review = task('t_association_pt', scenario === 'cross-chain' ? 'foreign-chain' : chainId,
+        scenario === 'wrong-role' ? 'dt' : 'pt', scenario === 'wrong-mode' ? 'review-impl' : 'review-plan', scenario === 'wrong-parent' ? ['other'] : [pTaskId]);
+      review.status = scenario === 'review-running' ? 'running' : 'done';
+      const p = { ...task('t_association_rework', chainId, 'p', 'openspec'), reworkOfTaskId: scenario === 'wrong-source' ? 'other' : pTaskId, reworkReviewTaskId: review.id };
+      const state = stateWith(index, [p, review, source], pTaskId);
+      state.events.push({ seq: 3, chainId, taskId: source.id, kind: 'task/completed', author: 'p', at: 3, payload: {} });
+      state.events.push({ seq: 4, chainId, taskId: review.id, kind: 'task/completed', author: 'pt', at: 4, payload: {} });
+      if (scenario !== 'no-failed-event') state.events.push({ seq: 9, chainId: scenario === 'wrong-event-chain' ? 'foreign-chain' : chainId, taskId: review.id, kind: 'review/failed', author: 'system', at: 9, payload: { reviewTaskId: scenario === 'wrong-event-review' ? 'different' : review.id, targetTaskId: scenario === 'wrong-event-target' ? 'other' : pTaskId, evidence: { verdict: 'fail', issues: [] } } });
+      if (scenario === 'later-waived') state.events.push({ seq: 10, chainId, taskId: review.id, kind: 'review/waived', author: 'system', at: 10, payload: {} });
+      if (scenario !== 'missing-creation') state.events.push({ seq: 11, chainId, taskId: p.id, kind: 'task/created', author: 'system', at: 11, payload: { ...p, ...(scenario === 'wrong-created-link' ? { reworkReviewTaskId: 'other' } : {}) } });
+      const active = index.active.get(chainId)!;
+      // A ref carrying an unexpected property must not be treated as the adopted
+      // ref; the extra key is deliberately outside the persisted ref shape.
+      const extraFieldRef = { ...active.planRef!, extra: 'unexpected' } as unknown as NonNullable<typeof active.planRef>;
+      index.reviews.set(review.id, { reviewTaskId: scenario === 'record-id' ? 'different' : review.id, target: { kind: 'plan', taskId: scenario === 'wrong-target' ? 'other' : pTaskId, policyRef: scenario === 'wrong-policy-ref' ? { ...active.policyRef, digest: 'f'.repeat(64) } : active.policyRef, planRef: scenario === 'wrong-plan-ref' ? { ...active.planRef!, digest: 'f'.repeat(64) } : scenario === 'extra-ref-field' ? extraFieldRef : active.planRef! }, result: { path: 'reviews/pt.json', sha256: 'a'.repeat(64), mediaType: 'application/json', complete: scenario !== 'incomplete-result' }, reasonKind: scenario === 'accepted' ? 'accepted' : 'plan-failure' });
+      if (scenario === 'duplicate-proposal') index.planProposals.set('duplicate-fixture-key', [...index.planProposals.values()][0]!);
+      const result = resolveRoleContractView(state, p, false);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const basis = result.view.basis.map(entry => entry.text).join('\n');
+      expect(basis).toContain('Reviewed proposal=unknown');
+      expect(basis).not.toContain('same as current adopted plan');
+    },
+  );
+
+  it('recognizes the same ref with a different property order in a linked PT review', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const source = task(pTaskId, chainId, 'p', 'openspec'); source.status = 'done';
+    const review = task('t_ordered_pt', chainId, 'pt', 'review-plan', [pTaskId]); review.status = 'done';
+    const p = { ...task('t_ordered_rework', chainId, 'p', 'openspec'), reworkOfTaskId: pTaskId, reworkReviewTaskId: review.id };
+    const state = stateWith(index, [p, review, source], pTaskId);
+    state.events.push({ seq: 3, chainId, taskId: source.id, kind: 'task/completed', author: 'p', at: 3, payload: {} });
+    state.events.push({ seq: 4, chainId, taskId: review.id, kind: 'task/completed', author: 'pt', at: 4, payload: {} });
+    state.events.push({ seq: 9, chainId, taskId: review.id, kind: 'review/failed', author: 'system', at: 9, payload: { reviewTaskId: review.id, targetTaskId: pTaskId, evidence: { verdict: 'fail', issues: [] } } });
+    state.events.push({ seq: 10, chainId, taskId: p.id, kind: 'task/created', author: 'system', at: 10, payload: { ...p } });
+    const active = index.active.get(chainId)!;
+    const planRef = { digest: active.planRef!.digest, revision: active.planRef!.revision, id: active.planRef!.id };
+    const policyRef = { digest: active.policyRef.digest, revision: active.policyRef.revision, id: active.policyRef.id };
+    index.reviews.set(review.id, { reviewTaskId: review.id, target: { kind: 'plan', taskId: pTaskId, policyRef, planRef }, result: { path: 'reviews/pt.json', sha256: 'a'.repeat(64), mediaType: 'application/json', complete: true }, reasonKind: 'plan-failure' });
+    const result = resolveRoleContractView(state, p, false);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.basis.map(entry => entry.text).join('\n')).toContain('same as current adopted plan');
+  });
+
+  it('keeps a missing or foreign P rework review proposal unknown', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const foreign = task('t_foreign_pt', 'other-chain', 'pt', 'review-plan');
+    const p = { ...task('t_rework_p_unknown', chainId, 'p', 'openspec'), reworkReviewTaskId: foreign.id };
+    const state = stateWith(index, [p, foreign], pTaskId);
+    const result = resolveRoleContractView(state, p, false);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.basis.map(entry => entry.text).join('\n')).toContain('Reviewed proposal=unknown');
+  });
+
+  it.each(['valid', 'missing-block', 'foreign-archive', 'wrong-replacement', 'wrong-created-author', 'wrong-inherited-review', 'archive-before-block', 'newer-block', 'later-unblock', 'missing-adoption', 'anchor-v1', 'upgrade-before', 'upgrade-after'] as const)(
+    'classifies an explicitly controlled historical human replacement: %s', scenario => {
+      const { chainId, index, pTaskId } = adoptedIndex();
+      const source = task(pTaskId, chainId, 'p', 'openspec'); source.status = 'done';
+      const review = task('t_replacement_pt', chainId, 'pt', 'review-plan', [pTaskId]); review.status = 'done';
+      const original = { ...task('t_original_rework', chainId, 'p', 'openspec'), status: 'archived' as const,
+        reworkOfTaskId: source.id, reworkReviewTaskId: review.id, replacedByTaskId: 't_human_replacement' };
+      const replacement = { ...task('t_human_replacement', chainId, 'p', 'openspec'), replacementOfTaskId: original.id,
+        reworkOfTaskId: source.id, reworkReviewTaskId: review.id };
+      const state = stateWith(index, [replacement, original, review, source], pTaskId);
+      const oldPolicy = structuredClone(DEFAULT_RUNTIME_POLICY);
+      const anchoredPolicy = { ...oldPolicy, deliveryAnchorVersion: 1 as const };
+      if (scenario !== 'missing-adoption') state.events.push({ seq: 2, chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 2, payload: { version: 1, policySnapshot: scenario === 'anchor-v1' ? anchoredPolicy : oldPolicy } });
+      if (scenario === 'upgrade-before' || scenario === 'upgrade-after') state.events.push({ seq: scenario === 'upgrade-before' ? 5 : 15, chainId, taskId: null, kind: 'runtime/policy-upgraded', author: 'human', at: 15, payload: { previousPolicySnapshot: oldPolicy, policySnapshot: anchoredPolicy, reason: 'approved upgrade', requestId: 'upgrade-1' } });
+      const active = index.active.get(chainId)!;
+      index.reviews.set(review.id, { reviewTaskId: review.id, target: { kind: 'plan', taskId: source.id, policyRef: active.policyRef, planRef: active.planRef! }, result: { path: 'reviews/pt.json', sha256: 'a'.repeat(64), mediaType: 'application/json', complete: true }, reasonKind: 'plan-failure' });
+      state.events.push({ seq: 3, chainId, taskId: source.id, kind: 'task/completed', author: 'p', at: 3, payload: {} });
+      state.events.push({ seq: 4, chainId, taskId: review.id, kind: 'task/completed', author: 'pt', at: 4, payload: {} });
+      state.events.push({ seq: 9, chainId, taskId: review.id, kind: 'review/failed', author: 'system', at: 9, payload: { reviewTaskId: review.id, targetTaskId: source.id } });
+      state.events.push({ seq: 10, chainId, taskId: original.id, kind: 'task/created', author: 'system', at: 10, payload: { ...original } });
+      if (scenario !== 'missing-block') state.events.push({ seq: 11, chainId, taskId: original.id, kind: 'task/blocked', author: 'system', at: 11, payload: { reason: 'blocked' } });
+      if (scenario === 'newer-block') state.events.push({ seq: 12, chainId, taskId: original.id, kind: 'task/blocked', author: 'system', at: 12, payload: { reason: 'newer block' } });
+      if (scenario === 'later-unblock') state.events.push({ seq: 12, chainId, taskId: original.id, kind: 'task/unblocked', author: 'human', at: 12, payload: { reason: 'released' } });
+      state.events.push({ seq: scenario === 'archive-before-block' ? 10 : 13, chainId: scenario === 'foreign-archive' ? 'foreign' : chainId, taskId: original.id, kind: 'task/archived', author: 'human', at: 12, payload: { disposition: 'abandon', reason: 'Human request', replacedByTaskId: scenario === 'wrong-replacement' ? 'other' : replacement.id, blockedSeq: 11, blockReason: 'blocked' } });
+      state.events.push({ seq: 14, chainId, taskId: replacement.id, kind: 'task/created', author: scenario === 'wrong-created-author' ? 'v' : 'human', at: 13, payload: { ...replacement, ...(scenario === 'wrong-inherited-review' ? { reworkReviewTaskId: 'other' } : {}) } });
+      const result = resolveRoleContractView(state, replacement, false);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const basis = result.view.basis.map(entry => entry.text).join('\n');
+      expect(basis).toContain('Reviewed proposal=unknown');
+    },
+  );
+
+  it('uses the latest persisted W2 publication checkpoint for this task', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const w2 = task('w2-checkpoint', chainId, 'w', 'kb');
+    const state = stateWith(index, [w2], pTaskId);
+    const ref = index.active.get(chainId)!.planRef!;
+    const base = { taskId: w2.id, phase: 'w2' as const, sourceRefs: [ref], pagePath: 'wiki/plan', contentDigest: 'a'.repeat(64) };
+    const older = { ...base, requestId: 'old', step: 'written' as const,
+      result: { path: 'wiki/plan', sha256: 'a'.repeat(64), mediaType: 'text/markdown', complete: true } };
+    const newer = { ...base, requestId: 'new', step: 'uncertain' as const, result: null };
+    state.contracts!.pendingPublications.set('new', newer);
+    state.contracts!.pendingPublications.set('old', older);
+    state.events.push({ seq: 2, chainId, taskId: w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 2,
+      payload: { publication: older } });
+    state.events.push({ seq: 3, chainId, taskId: w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 3,
+      payload: { publication: newer } });
+    const result = resolveRoleContractView(state, w2, true);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.view.bindings.find(value => value.name === 'publicationCheckpoint')).toMatchObject({
+      status: 'bound', value: `uncertain:${'a'.repeat(64)}`,
+    });
+  });
+
+  it('preserves persisted write evidence and tells W2 to inspect it before retrying an uncertain publication', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const w2 = task('w2-uncertain', chainId, 'w', 'kb');
+    const state = stateWith(index, [w2], pTaskId);
+    const checkpoint = { requestId: 'uncertain', taskId: w2.id, phase: 'w2' as const,
+      sourceRefs: [index.active.get(chainId)!.planRef!], pagePath: 'wiki/exact', contentDigest: 'b'.repeat(64),
+      step: 'uncertain' as const, result: { path: 'objects/diagnostic.json', sha256: 'c'.repeat(64), mediaType: 'application/json', complete: false } };
+    const written = { ...checkpoint, step: 'written' as const, result: { path: checkpoint.pagePath, sha256: checkpoint.contentDigest, mediaType: 'text/markdown', complete: true } };
+    index.pendingPublications.set(checkpoint.requestId, checkpoint);
+    state.events.push({ seq: 2, chainId, taskId: w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 2,
+      payload: { publication: written } });
+    state.events.push({ seq: 3, chainId, taskId: w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 3,
+      payload: { publication: checkpoint } });
+    const result = resolveRoleContractView(state, w2, true);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const rendered = renderRoleContract(result.view);
+    expect(rendered).toContain('wiki/exact');
+    expect(rendered).toContain('c'.repeat(64));
+    expect(rendered).toContain('核对持久 result 和当前页面 digest');
+  });
+
+  it.each(['request', 'chain', 'task', 'phase', 'digest', 'result'] as const)(
+    'does not borrow a written receipt with a mismatched %s', mismatch => {
+      const { chainId, index, pTaskId } = adoptedIndex();
+      const w2 = task('w2-uncertain-negative', chainId, 'w', 'kb');
+      const state = stateWith(index, [w2], pTaskId);
+      const pending = { requestId: 'correct', taskId: w2.id, phase: 'w2' as const,
+        sourceRefs: [index.active.get(chainId)!.planRef!], pagePath: 'wiki/exact', contentDigest: 'b'.repeat(64),
+        step: 'uncertain' as const, result: { path: 'objects/diagnostic.json', sha256: 'c'.repeat(64), mediaType: 'application/json', complete: false } };
+      index.pendingPublications.set(pending.requestId, pending);
+      const written = { ...pending, step: 'written',
+        requestId: mismatch === 'request' ? 'different' : pending.requestId,
+        taskId: mismatch === 'task' ? 'other-task' : pending.taskId,
+        phase: mismatch === 'phase' ? 'w3' : pending.phase,
+        contentDigest: mismatch === 'digest' ? 'd'.repeat(64) : pending.contentDigest,
+        result: { path: mismatch === 'result' ? 'objects/not-a-page' : pending.pagePath,
+          sha256: pending.contentDigest, mediaType: 'text/markdown', complete: true } };
+      state.events.push({ seq: 2, chainId: mismatch === 'chain' ? 'other-chain' : chainId,
+        taskId: mismatch === 'task' ? 'other-task' : w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 2,
+        payload: { publication: written } });
+      state.events.push({ seq: 3, chainId, taskId: w2.id, kind: 'contract/publication-checkpoint', author: 'system', at: 3,
+        payload: { publication: pending } });
+      const view = resolveRoleContractView(state, w2, true);
+      expect(view.ok).toBe(true);
+      if (!view.ok) return;
+      expect(view.view.bindings.find(binding => binding.name === 'publicationResult')).toBeUndefined();
+      expect(view.view.bindings.find(binding => binding.name === 'publicationDiagnostic')?.value).toContain('objects/diagnostic.json');
+    });
 
   it('derives recovery status from the latest persisted recovery event', () => {
     const { chainId, index, pTaskId } = adoptedIndex();
@@ -528,6 +943,28 @@ describe('production role contract view resolver', () => {
     expect(result.view.delivery).not.toContainEqual(expect.objectContaining({ id: `review:${pt.id}` }));
     expect(result.view.references).toContain(`task:${dt.id}`);
     expect(result.view.references).not.toContain(`task:${pt.id}`);
+
+    const basePublication = { requestId: 'w3-publish', taskId: w3.id, phase: 'w3' as const,
+      sourceRefs: [active.planRef!], pagePath: 'wiki/w3', contentDigest: 'e'.repeat(64),
+      result: { path: 'wiki/w3', sha256: 'f'.repeat(64), mediaType: 'text/markdown', complete: true } };
+    for (const step of ['requested', 'written', 'uncertain', 'verified'] as const) {
+      const publication = { ...basePublication, step, result: step === 'requested' ? null : basePublication.result };
+      state.contracts!.pendingPublications.set(publication.requestId, publication);
+      state.events.push({ seq: state.events.length + 1, chainId: f.chainId, taskId: w3.id,
+        kind: 'contract/publication-checkpoint', payload: { publication }, author: 'system', at: Date.now() });
+      const checkpointView = resolveRoleContractView(state, w3, true);
+      expect(checkpointView.ok).toBe(true);
+      if (!checkpointView.ok) continue;
+      expect(checkpointView.view.bindings.find(binding => binding.name === 'publicationCheckpoint'))
+        .toMatchObject({ status: 'bound', value: `${step}:${'e'.repeat(64)}` });
+    }
+    state.events.push({ seq: state.events.length + 1, chainId: f.chainId, taskId: dt.id,
+      kind: 'contract/publication-checkpoint', payload: { publication: { ...basePublication, taskId: dt.id, step: 'uncertain' } },
+      author: 'system', at: Date.now() });
+    const afterOtherTask = resolveRoleContractView(state, w3, true);
+    expect(afterOtherTask.ok).toBe(true);
+    if (afterOtherTask.ok) expect(afterOtherTask.view.bindings.find(binding => binding.name === 'publicationCheckpoint')?.value)
+      .toBe(`verified:${'e'.repeat(64)}`);
   });
 
   it('ignores a stale historical run when W3 binds the later satisfied current delivery', () => {

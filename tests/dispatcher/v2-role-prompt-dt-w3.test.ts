@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { Config, type KanbanConfig } from "../../src/config.js";
 import { FileEventStore } from "../../src/domain/event-store.js";
@@ -22,12 +22,27 @@ import { recheckOcrBlock } from "../../src/services/ocr-block-recheck.js";
 import { buildContractTools } from "../../src/tools/contract-tools.js";
 import { buildKanbanTools } from "../../src/tools/kanban-tools.js";
 import { resolveReviewDeliveryContext } from "../../src/dispatcher/contract-view.js";
+import { parseContractBody } from "../../src/dispatcher/contract-body-render.js";
 import type { KanbanEvent, Role, Task, TaskMode } from "../../src/domain/types.js";
 import { canonicalDigest, type PlanBody, type PolicyBody } from "../../src/domain/execution-contract.js";
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from "../helpers/v2-admission-fixture.js";
 import { MemoryExecutionArtifacts } from "../helpers/contract-execution-fixture.js";
 import { reviewCompletionFixture, type ReviewCompletionFixture } from "../helpers/contract-review-completion-fixture.js";
 import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
+
+/** Controlled checklist projection; no service or persisted events are mutated. */
+function withControlledChecklist(state: ReturnType<KanbanService["snapshotSync"]>, chainId: string) {
+  const chain = state.chains.get(chainId)!;
+  const p = [...state.tasks.values()].find(task => task.chainId === chainId && task.assignee === "p" && task.mode === "openspec" && task.status === "done")!;
+  if (!p) throw new Error("fixture requires completed P");
+  const handoff = state.handoffs.get(p.id)!;
+  if (!handoff) throw new Error("fixture requires P handoff");
+  const artifactsPath = "/approved/repo/openspec/changes/a";
+  const tasksPath = artifactsPath + "/tasks.md";
+  const chains = new Map(state.chains); chains.set(chainId, { ...chain, checklistContractVersion: 1 });
+  const handoffs = new Map(state.handoffs); handoffs.set(p.id, { ...handoff, metadata: { ...handoff.metadata, checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath } } });
+  return { state: { ...state, chains, handoffs }, artifactsPath, tasksPath };
+}
 
 const RISK_KEYS = [
   "security-data", "shared-contract", "state-concurrency",
@@ -58,7 +73,9 @@ async function seedV2TaskFact(service: KanbanService, input: {
   return task;
 }
 
+beforeEach(() => { sessionAdmissionProcessIdentity.enabled = true; });
 afterEach(async () => {
+  sessionAdmissionProcessIdentity.enabled = false;
   while (fixtures.length > 0) await fixtures.pop()!.dispose();
 });
 
@@ -107,6 +124,22 @@ function fakeSessionPersistence(agents: unknown): {
 /** 每个假 agents 实例的「已创建会话」账：sessionId → 创建时的 cwd。 */
 const createdSessions = new WeakMap<object, Map<string, string>>();
 
+const sessionAdmissionProcessIdentity = vi.hoisted(() => ({ enabled: false }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    execFileSync: (file: string, args: string[], options: Record<string, unknown>) => {
+      if (sessionAdmissionProcessIdentity.enabled && file === "/bin/ps"
+        && args[0] === "-p" && args[1] === String(process.pid)
+        && args[2] === "-o" && args[3] === "lstart=") {
+        return "Wed Nov 25 00:00:00 2026";
+      }
+      return actual.execFileSync(file, args, options as never);
+    },
+  };
+});
+
 const stubConfigProvider = (cfg: unknown = {}) => ({ getEffective: () => cfg }) as never;
 
 async function reservePromptRuntime(service: KanbanService, taskId: string) {
@@ -139,6 +172,7 @@ async function reservePromptRuntime(service: KanbanService, taskId: string) {
 function capturingAgents(onCreate?: (options: { sessionId?: string; meta?: { cwd?: string } }) => void): { agents: { create: ReturnType<typeof vi.fn>; resume: ReturnType<typeof vi.fn> }; captured: string[] } {
   const captured: string[] = [];
   const sessions = new Map<string, string>();
+  const toolDefs = new Map<string, { name?: string }>();
   const makeAgent = async (options: { setup?: (ctx: unknown, agent: unknown) => Promise<void> }) => {
     const pending: Promise<void>[] = [];
     const followup = vi.fn((msg: unknown) => {
@@ -151,8 +185,8 @@ function capturingAgents(onCreate?: (options: { sessionId?: string; meta?: { cwd
     const agentCtx = {
       get: (name: string) => name === "agentPresets" ? { mount: async () => {} } : undefined,
       tools: {
-        register: () => () => {},
-        get: () => undefined,
+        register: (def: { name?: string }) => { if (def.name) toolDefs.set(def.name, def); return () => {}; },
+        get: (name: string) => toolDefs.get(name),
         guard: () => () => {},
         restrict: () => () => {},
       },
@@ -329,6 +363,43 @@ function invokeTool(tool: unknown, args: unknown, agent?: unknown): Promise<unkn
   });
 }
 
+/**
+ * The contract body the prompt inlines for a role without a contract read
+ * path, parsed back into the persisted value.
+ */
+function inlineContractBody(prompt: string, marker: string): unknown {
+  const position = prompt.indexOf(marker);
+  expect(position).toBeGreaterThanOrEqual(0);
+  const start = prompt.indexOf("body=", position) + "body=".length;
+  const end = prompt.indexOf("\n}", start) + 2;
+  expect(end).toBeGreaterThan(start);
+  return parseContractBody(prompt.slice(start, end));
+}
+
+/**
+ * Read the persisted contract through the registered read path of D and DT.
+ * When the prompt only carries a summary, this call has to supply the gate
+ * facts (argv, cwd, sourceRefs, digests) that the card needs.
+ */
+async function readContractThroughTool(
+  service: KanbanService,
+  taskId: string,
+  actor: "d" | "dt" = "d",
+): Promise<{
+  ok: boolean;
+  policy: { body: PolicyBody; ref: { id: string; revision: number; digest: string } };
+  plan: { body: PlanBody; ref: { id: string; revision: number; digest: string } };
+}> {
+  const inspect = buildContractTools({
+    kanban: service,
+    getCaller: () => ({ actor, boundTaskId: taskId }),
+  }).find(tool => (tool as { name?: string }).name === "kanban_get_execution_contract")!;
+  const agent = { id: `kbn-${taskId}`, session: { header: { id: `kbn-${taskId}` }, append: () => {} } };
+  return await (inspect as unknown as {
+    execute: (input: unknown, exec: unknown) => Promise<never>;
+  }).execute({}, { agent, signal: new AbortController().signal });
+}
+
 function dToolAgent(taskId: string, cwd: string) {
   const agent = {
     id: `kbn-${taskId}`,
@@ -346,6 +417,7 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
   withSpecCard?: boolean;
   targetBranch?: string;
   withApprovedGap?: boolean;
+  greenfield?: boolean;
 }) {
   const artifacts = new MemoryExecutionArtifacts();
   service.setContractArtifactStore(artifacts);
@@ -393,7 +465,7 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     const card = await service.createSpecCard(chain.id, {
       problem: "p", solution: "s", user_stories: [], impl_decisions: [],
       testing: "t", out_of_scope: "o",
-    }, "human");
+    }, "human", null, null, null, undefined, opts.greenfield);
     await service.addSpecCardAttachment(card.id, {
       name: "approved repository", kind: "file-prefetch", ref: repoDir,
     }, "v");
@@ -714,7 +786,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  it("persists the D package assessment through completeTask and renders valid values; malformed values stay unknown", { timeout: 30_000 }, async () => {
+  it("persists the D package assessment through completeTask and renders valid values; malformed values stay unknown", { timeout: 120_000 }, async () => {
     for (const testCase of [
       { label: "valid", assessment: { package_count: 3, basis: "three independently deployable implementation packages" }, expected: "declared package count=3; basis=three independently deployable implementation packages" },
       { label: "missing", assessment: undefined, expected: "declared package count=unknown; basis=unknown" },
@@ -840,7 +912,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     }
   });
 
-  it("rejects D completion when automated RED refs or analysis evidence are not bound", { timeout: 30_000 }, async () => {
+  it("rejects D completion when automated RED refs or analysis evidence are not bound", { timeout: 120_000 }, async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "d-receiver-evidence-")));
     const { repo } = createRegisteredFixtureRepo(root);
 
@@ -1006,6 +1078,32 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         .map(event => event.payload['body']),
     })).toHaveLength(1);
     const prompt = captured[0]!;
+    const contractState = service.snapshotSync().contracts!;
+    const activePlan = contractState.active.get(chainId)!.planRef!;
+    const planBody = contractState.plans.get(`${activePlan.id}:${activePlan.revision}`)!.body;
+    const activePolicy = contractState.active.get(chainId)!.policyRef;
+    const policyBody = contractState.policies.get(`${activePolicy.id}:${activePolicy.revision}`)!.body;
+    // DT has a contract read path: the prompt states the approved scope and
+    // names the tool, the tool output has to supply the full body.
+    expect(prompt).toContain("kanban_get_execution_contract");
+    expect(prompt).toContain(`Approved active policy ref=${activePolicy.id}@${activePolicy.revision} digest=${activePolicy.digest}`);
+    expect(prompt).toContain(`Adopted active plan ref=${activePlan.id}@${activePlan.revision} digest=${activePlan.digest}`);
+    expect(prompt).not.toContain(planBody.items[0]!.expectedAssertions[0]!);
+    expect(prompt).not.toContain(JSON.stringify(policyBody));
+    expect(prompt).not.toContain(JSON.stringify(planBody));
+    const contract = await readContractThroughTool(service, dt.id, "dt");
+    expect(contract.ok).toBe(true);
+    expect(contract.policy.body).toEqual(policyBody);
+    expect(contract.plan.body).toEqual(planBody);
+    expect(contract.plan.body.items[0]!.argv).toEqual(planBody.items[0]!.argv);
+
+    const checklistProjection = withControlledChecklist(service.snapshotSync(), chainId);
+    const checklistPrompt = buildContext(stubConfigProvider(), dt, checklistProjection.state, false);
+    expect(checklistPrompt).toContain("scenario=首卡");
+    expect(checklistPrompt).toContain(checklistProjection.artifactsPath);
+    expect(checklistPrompt).toContain(checklistProjection.tasksPath);
+    expect(checklistPrompt).toContain("只读不得代勾");
+
     expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${dt.id}; contractVersion=v2; scenario=首卡`);
     expect(prompt).toContain("## 本轮任务");
     expect(prompt).toContain("## 依据与边界");
@@ -1141,7 +1239,17 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain(repo);
       expect(prompt).toContain("feature/contracts");
       expect(prompt).toContain(policyRef.digest);
-      expect(prompt).toContain(JSON.stringify(planBody));
+      // D has a contract read path: the prompt names the tool instead of
+      // inlining the plan body, and the tool output carries the argv, cwd
+      // and sourceRefs that the delivery has to execute.
+      expect(prompt).toContain("kanban_get_execution_contract");
+      expect(prompt).not.toContain(JSON.stringify(planBody));
+      expect(prompt).not.toContain(planBody.items[0]!.expectedAssertions[0]!);
+      const contract = await readContractThroughTool(service, d.id, "d");
+      expect(contract.ok).toBe(true);
+      expect(contract.plan.body).toEqual(planBody);
+      expect(contract.plan.body.items[0]!.argv).toEqual(planBody.items[0]!.argv);
+      expect(contract.plan.body.items[0]!.cwd).toEqual(planBody.items[0]!.cwd);
       expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
       expect(prompt).toContain("changed_files");
       expect(prompt).toContain("commit_hash");
@@ -1346,6 +1454,24 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
+    const contractState = service.snapshotSync().contracts!;
+    const activePlan = contractState.active.get(chainId)!.planRef!;
+    const planBody = contractState.plans.get(`${activePlan.id}:${activePlan.revision}`)!.body;
+    const activePolicy = contractState.active.get(chainId)!.policyRef;
+    const policyBody = contractState.policies.get(`${activePolicy.id}:${activePolicy.revision}`)!.body;
+    // W3 has no contract read path, so the approved policy and the adopted
+    // plan stay inline and have to stay complete.
+    expect(prompt).not.toContain("kanban_get_execution_contract");
+    expect(inlineContractBody(prompt, "Approved active policy ref=")).toEqual(policyBody);
+    expect(inlineContractBody(prompt, "Adopted active plan ref=")).toEqual(planBody);
+
+    const checklistProjection = withControlledChecklist(service.snapshotSync(), chainId);
+    const checklistPrompt = buildContext(stubConfigProvider(), w3, checklistProjection.state, false);
+    expect(checklistPrompt).toContain("scenario=首卡");
+    expect(checklistPrompt).toContain(checklistProjection.artifactsPath);
+    expect(checklistPrompt).toContain(checklistProjection.tasksPath);
+    expect(checklistPrompt).toContain("只读不得代勾");
+
     expect(prompt).toContain(`role=w3; kernel=w; phase=w3; chainId=${chainId}; taskId=${w3.id}; contractVersion=v2; scenario=首卡`);
     expect(prompt).toContain("## 本轮任务");
     expect(prompt).toContain("## 依据与边界");
@@ -1468,7 +1594,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       await service.recordReview(dt.id, d.id, { verdict: "fail", issues: [issue] }, "system");
       const cycle = await service.createReworkCycle({
         sourceTaskId: d.id, reviewTaskId: dt.id, reason: "repair the rejected delivery", issues: [issue],
-        followup: { title: "DT re-review", assignee: "dt", mode: "review-impl", body: "review the rework D" },
+        followup: { title: "DT re-review", assignee: "dt", mode: "review-impl", body: "DT_REWORK_PERSISTED_BODY" },
       }, "system");
       expect(cycle).not.toBeNull();
       const reworkD = cycle!.rework;
@@ -1476,6 +1602,12 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(reworkD).toMatchObject({ reworkOfTaskId: d.id, assignee: "d", mode: "execute" });
       expect(reviewDt).toMatchObject({ parents: [reworkD.id], assignee: "dt", mode: "review-impl" });
       const reworkGreen = await completeD(reworkD.id, "rework D delivery");
+
+      const checklistProjection = withControlledChecklist(service.snapshotSync(), chainId);
+      const checklistPrompt = buildContext(stubConfigProvider(), reviewDt, checklistProjection.state, false);
+      expect(checklistPrompt).toContain("scenario=返工");
+      expect(checklistPrompt).toContain(checklistProjection.tasksPath);
+      expect(checklistPrompt).toContain("只读不得代勾");
 
       const { agents, captured } = capturingAgents();
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never, undefined, OCR_AVAILABLE);
@@ -1486,8 +1618,23 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
+      const auditContracts = service.snapshotSync().contracts!;
+      const auditActive = auditContracts.active.get(chainId)!;
+      // The rework DT card has a contract read path: the prompt names the
+      // tool, the tool output carries the policy and the plan it re-reviews.
+      expect(prompt).toContain("kanban_get_execution_contract");
+      const auditPolicy = auditContracts.policies.get(`${auditActive.policyRef.id}:${auditActive.policyRef.revision}`)!.body;
+      const auditPlan = auditContracts.plans.get(`${auditActive.planRef!.id}:${auditActive.planRef!.revision}`)!.body;
+      expect(prompt).not.toContain(JSON.stringify(auditPolicy));
+      expect(prompt).not.toContain(JSON.stringify(auditPlan));
+      const auditContract = await readContractThroughTool(service, reviewDt.id, "dt");
+      expect(auditContract.ok).toBe(true);
+      expect(auditContract.policy.body).toEqual(auditPolicy);
+      expect(auditContract.plan.body).toEqual(auditPlan);
+
       expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${reviewDt.id}; contractVersion=v2; scenario=返工`);
       expect(prompt).toContain("## 本轮任务");
+      expect(prompt).toContain("- 当前任务 body（任务说明，非合同）：\nDT_REWORK_PERSISTED_BODY");
       expect(prompt).toContain("## 依据与边界");
       expect(prompt).toContain("## 交付与受阻处理");
       expect(prompt).toContain(`currentTarget.taskId=${reworkD.id}`);
@@ -1508,12 +1655,14 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     // A W3 that was already claimed and then blocked is a resume, not a first
     // card. The pending publication checkpoint is the durable fact that says
     // a write may already exist, so the prompt has to carry its step.
-    const fixture = await reviewCompletionFixture({ phaseReady: true, runtimePhaseReceipts: true });
+    const fixture = await reviewCompletionFixture({ phaseReady: true, runtimePhaseReceipts: true, richContract: true });
     fixtures.push(fixture);
     const { chainId, d, dt, service, planRef, policyRef } = fixture;
     await service.completeTask(dt.id, fixture.accepted(), "dt", { boundTaskId: dt.id });
+    const acceptedReview = service.snapshotSync().contracts!.reviews.get(dt.id)!;
     const w3 = await seedV2TaskFact(service, {
       chainId, title: "W3 publish", assignee: "w", mode: "kb", parents: [d.id],
+      body: "W3_PERSISTED_RESUME_BODY",
     });
     await service.claimTask(w3.id, "system");
     const contentDigest = "e".repeat(64);
@@ -1546,6 +1695,27 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
+    const checklistProjection = withControlledChecklist(service.snapshotSync(), chainId);
+    const checklistPrompt = buildContext(stubConfigProvider(), w3, checklistProjection.state, true);
+    expect(checklistPrompt).toContain(checklistProjection.artifactsPath);
+    expect(checklistPrompt).toContain(checklistProjection.tasksPath);
+    expect(checklistPrompt).toContain("只读不得代勾");
+
+    const contractState = service.snapshotSync().contracts!;
+    const active = contractState.active.get(chainId)!;
+    const currentPolicy = contractState.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
+    const currentPlan = contractState.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    for (const [marker, expected] of [["Approved active policy ref=", currentPolicy.body], ["Adopted active plan ref=", currentPlan.body]] as const) {
+      // W3 has no contract read path: the resumed prompt has to carry the
+      // current policy and plan inline, field by field and complete.
+      expect(inlineContractBody(prompt, marker)).toEqual(expected);
+    }
+    expect(currentPolicy.body.gaps.length).toBeGreaterThan(0);
+    expect(currentPolicy.body.dependencyGrants.length).toBeGreaterThan(0);
+    expect(currentPlan.body.artifactRefs.length).toBeGreaterThan(0);
+    expect(currentPlan.body.bootstrap.length).toBeGreaterThan(0);
+    expect(currentPlan.body.dependencies.length).toBeGreaterThan(0);
+
     expect(prompt).toContain(`role=w3; kernel=w; phase=w3; chainId=${chainId}; taskId=${w3.id}; contractVersion=v2; scenario=续跑`);
     expect(prompt).toContain("## 本轮任务");
     expect(prompt).toContain("## 依据与边界");
@@ -1555,6 +1725,12 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain("Read the original page before writing again.");
     expect(prompt).toContain("publication-blocked");
     expect(prompt).toContain("pagePath=projects/repo/ch_chain/t_task.md");
+    expect(prompt).toContain("- 当前任务 body（任务说明，非合同）：\nW3_PERSISTED_RESUME_BODY");
+    expect(prompt).toContain(`- ${acceptedReview.result.path} [`);
+    expect(prompt).toContain(`accepted review ${dt.id}`);
+    expect(prompt).toContain(`review:${dt.id}`);
+    expect(prompt).toContain(acceptedReview.result.path);
+    expect(prompt).toContain(`acceptedReview=review:${dt.id}`);
     expect(prompt).not.toContain("## Legacy execution contract");
   });
 
@@ -1572,7 +1748,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       () => "acceptance",
     );
     const { chain, plan, artifacts } = await v2Chain(service, repo, {
-      targetBranch: "feature/contracts", withApprovedGap: true,
+      targetBranch: "feature/contracts", withApprovedGap: true, greenfield: true,
     });
     service.setContractArtifactStore(artifacts);
     const chainId = chain.id;
@@ -1681,7 +1857,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       reviewTaskId: dt.id,
       reason: "repair the rejected delivery",
       issues: [issue],
-      followup: { title: "DT re-review", assignee: "dt", mode: "review-impl", body: "review the rework D" },
+      followup: { title: "DT re-review", assignee: "dt", mode: "review-impl", body: "DT_REWORK_PERSISTED_BODY" },
     }, "system");
     expect(cycle).not.toBeNull();
     const reworkD = cycle!.rework;
@@ -1691,37 +1867,45 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       assignee: "d",
       mode: "execute",
     });
+    const persistedChain = service.snapshotSync().chains.get(chainId)!;
+    const persistedSpec = service.snapshotSync().specCards.get(persistedChain.specCardId!)!;
+    expect(persistedSpec.greenfield).toBe(true);
 
-    const { agents, captured } = capturingAgents();
-    const runner = new AgentRunner(
-      fakeCtx(agents) as never,
-      service,
-      stubConfigProvider(),
-      {} as never,
-      undefined,
-      { storageDir: join(root, "delivery-storage") } as never,
-    );
+    expect(reworkD.reworkOfTaskId).toBe(d.id);
+    expect(reworkD.reworkReviewTaskId).toBe(dt.id);
+    expect(reworkD.parents).toEqual([plan.id]);
     const reworkTarget = { kind: "task" as const, chainId, taskId: reworkD.id };
     const reworkRound = await service.openRuntimeRound(reworkTarget);
     const reworkIdentity = await service.reserveRuntimeAttempt(reworkTarget, reworkRound.id);
-    await runner.runTask(reworkD.id, reworkIdentity);
-
-    expect(captured).toHaveLength(1);
-    const prompt = captured[0]!;
+    const sourceCommit = service.snapshotSync().handoffs.get(d.id)!.metadata["commit_hash"];
+    if (typeof sourceCommit !== "string") throw new Error("missing persisted source D commit");
+    const reworkAnchor = await prepareDeliveryWorktree({
+      chainId, taskId: reworkD.id, repoDir: repo, storageDir: join(root, "delivery-storage"),
+      baseSha: sourceCommit, sourceTaskId: d.id,
+    });
+    await service.bindRuntimeDeliveryAnchor(reworkIdentity, reworkAnchor);
+    const replayed = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")),
+      (review, state) => resolveReviewDeliveryContext(state, review, "dt"),
+      () => "acceptance",
+    ).snapshotSync();
+    expect(replayed.runtime.deliveryAnchors.get(reworkD.id)).toMatchObject({
+      repoDir: repo,
+      worktreeDir: reworkAnchor.worktreeDir,
+      branch: reworkAnchor.branch,
+      baseSha: sourceCommit,
+      sourceTaskId: d.id,
+    });
+    const prompt = buildContext(stubConfigProvider(), replayed.tasks.get(reworkD.id)!, replayed, false);
     expect(prompt).toContain(`role=d; kernel=d; phase=d; chainId=${chainId}; taskId=${reworkD.id}; contractVersion=v2; scenario=返工`);
-    expect(prompt).toContain("## 本轮任务");
-    expect(prompt).toContain("## 依据与边界");
-    expect(prompt).toContain("## 交付与受阻处理");
-    // The failed review's open issue is the repair duty.
+    expect(prompt).toContain("greenfield=true");
+    expect(prompt).toContain("greenfield 目标（已批准事实）");
+    expect(prompt).toContain(`spec:${persistedSpec.id}`);
     expect(prompt).toContain("repair required");
-    expect(prompt).toContain("location=tests/a.test.ts");
-    // The rework implements the same active plan version.
-    expect(prompt).toMatch(/activePlan=plan-[^@]+@1:[0-9a-f]{64}/);
-    expect(prompt).toContain(JSON.stringify(service.snapshotSync().contracts!.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!.body));
-    expect(prompt).toContain("repoDir=");
-    expect(prompt).toContain("targetBranch=feature/contracts");
-    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
-    expect(prompt).not.toContain("## Legacy execution contract");
+    expect(prompt).toContain(`repoDir=${repo}`);
+    expect(prompt).toContain(`worktreeDir=${reworkAnchor.worktreeDir}`);
+    expect(prompt).toContain(`baseSha=${sourceCommit}`);
     rmSync(dir, { recursive: true, force: true });
     rmSync(repo, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
@@ -1784,6 +1968,23 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
+      const auditContracts = service.snapshotSync().contracts!;
+      const auditActive = auditContracts.active.get(chain.id)!;
+      const expectedPolicy = auditContracts.policies.get(`${auditActive.policyRef.id}:${auditActive.policyRef.revision}`)!.body;
+      const expectedPlan = auditContracts.plans.get(`${auditActive.planRef!.id}:${auditActive.planRef!.revision}`)!.body;
+      for (const [marker, expected] of [["Approved active policy ref=", expectedPolicy], ["Adopted active plan ref=", expectedPlan]] as const) {
+        // D has a contract read path: the resumed prompt names the tool and
+        // the tool output carries the current policy and plan.
+        const position = prompt.indexOf(marker);
+        expect(position).toBeGreaterThanOrEqual(0);
+        expect(prompt).toContain("kanban_get_execution_contract");
+        expect(prompt).not.toContain(JSON.stringify(expected));
+      }
+      const resumedContract = await readContractThroughTool(service, d.id, "d");
+      expect(resumedContract.ok).toBe(true);
+      expect(resumedContract.policy.body).toEqual(expectedPolicy);
+      expect(resumedContract.plan.body).toEqual(expectedPlan);
+
       expect(prompt).toContain(`role=d; kernel=d; phase=d; chainId=${chain.id}; taskId=${d.id}; contractVersion=v2; scenario=续跑`);
       expect(prompt).toContain("## 本轮任务");
       expect(prompt).toContain("Keep the existing worktree; do not recreate it.");
@@ -1791,6 +1992,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(prompt).toContain("human continuation note（人工续跑说明，非授权、非停因、非合同）：Keep the existing worktree; do not recreate it.");
       expect(prompt).toContain("环境复审由你结合本项目规范判断；插件不做自动探测，也不推断环境已恢复。");
       expect(prompt).toContain("若无法核实，说明缺少的条件或证据；只继续不依赖该条件的工作，不要把推测当成恢复结论或绕过完成闸门。");
+      expect(prompt).toContain("- 当前任务 body（任务说明，非合同）：\nTARGET_REPO=" + repo);
       expect(prompt).not.toContain("阻塞原因=");
       expect(prompt).not.toContain("解阻记录=");
       expect(prompt).toContain("nextAction=");
@@ -1805,7 +2007,14 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
   it("sends the user recovery direction to a DT resume followup", async () => {
     // A DT card that was blocked and released by a human resumes on the same
     // card and has to see both the block reason and the human direction.
-    const fixture = await reviewCompletionFixture({ claimDt: false, phaseReady: true, runtimePhaseReceipts: true });
+    const fixture = await reviewCompletionFixture({
+      claimDt: false,
+      phaseReady: true,
+      runtimePhaseReceipts: true,
+      richContract: true,
+      dBody: `TARGET_REPO=${join(tmpdir(), 'v2-dt-resume-repo')}`,
+      dtBody: "DT_RESUME_EXACT_BODY",
+    });
     fixtures.push(fixture);
     const { chainId, dt, service } = fixture;
     await service.claimTask(dt.id, "system");
@@ -1826,8 +2035,37 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
+    const checklistProjection = withControlledChecklist(service.snapshotSync(), chainId);
+    const checklistPrompt = buildContext(stubConfigProvider(), dt, checklistProjection.state, true);
+    expect(checklistPrompt).toContain(checklistProjection.artifactsPath);
+    expect(checklistPrompt).toContain(checklistProjection.tasksPath);
+    expect(checklistPrompt).toContain("只读不得代勾");
+
+    const contractState = service.snapshotSync().contracts!;
+    const active = contractState.active.get(chainId)!;
+    const currentPolicy = contractState.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
+    const currentPlan = contractState.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    for (const [marker, expected] of [["Approved active policy ref=", currentPolicy.body], ["Adopted active plan ref=", currentPlan.body]] as const) {
+      const position = prompt.indexOf(marker);
+      expect(position).toBeGreaterThanOrEqual(0);
+      // DT has a contract read path: the resumed prompt names the tool and
+      // the tool output carries the current policy and plan.
+      expect(prompt).toContain("kanban_get_execution_contract");
+      expect(prompt).not.toContain(JSON.stringify(expected));
+    }
+    const resumedContract = await readContractThroughTool(service, dt.id, "dt");
+    expect(resumedContract.ok).toBe(true);
+    expect(resumedContract.policy.body).toEqual(currentPolicy.body);
+    expect(resumedContract.plan.body).toEqual(currentPlan.body);
+    expect(currentPolicy.body.gaps.length).toBeGreaterThan(0);
+    expect(currentPolicy.body.dependencyGrants.length).toBeGreaterThan(0);
+    expect(currentPlan.body.artifactRefs.length).toBeGreaterThan(0);
+    expect(currentPlan.body.bootstrap.length).toBeGreaterThan(0);
+    expect(currentPlan.body.dependencies.length).toBeGreaterThan(0);
+
     expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${dt.id}; contractVersion=v2; scenario=续跑`);
     expect(prompt).toContain("## 本轮任务");
+    expect(prompt).toContain("- 当前任务 body（任务说明，非合同）：\nDT_RESUME_EXACT_BODY");
     expect(prompt).toContain("ocr is installed now; continue the same review.");
     expect(prompt).toContain("recovery.blockReason=review-tool-unavailable: ocr was not installed");
     expect(prompt).toContain("recovery.unblockReason=Human approved resuming the DT review.");

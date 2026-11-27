@@ -1,6 +1,6 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { type ApprovalReceipt } from '../domain/execution-contract.js';
-import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionResult } from '../domain/runtime-execution.js';
+import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionResult, RuntimePolicySnapshot } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 export type RevisionApprovalControlResult = {
@@ -16,6 +16,15 @@ export declare class RuntimeControlService {
     private readonly kanban;
     private readonly continuationFlights;
     constructor(kanban: KanbanService);
+    /** Human board entry for the audited old-chain policy upgrade. */
+    upgradePolicyFromBoard(input: {
+        chainId: string;
+        requestId: string;
+        expectedPolicyDigest: string;
+        expectedInterruptionId?: string;
+        reason: string;
+        policySnapshot: RuntimePolicySnapshot;
+    }): Promise<RuntimePolicySnapshot>;
     continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;

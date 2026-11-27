@@ -41,7 +41,9 @@ describe('KANBAN_HANDOFF_RULE swarm 分叉', () => {
     expect(s).toContain('确认清单并开工');
     expect(s).not.toContain('提醒用户 ' + routes.openspec);
     expect(s).toContain('逐字复制'); // 叙述铁律两形态共有
-    expect(s).toContain('greenfield:true');
+    // greenfield 由 planning_checklist_save 的 captureDraftRepo 自动探测
+    // （src/tools/planning-tools.ts:46-72），规划文案不再要求 agent 手动声明。
+    expect(s).not.toContain('greenfield:true');
   });
   it('两形态澄清期均含 prd 采集 + 决策可追溯（来源三有）', () => {
     for (const s of [KANBAN_HANDOFF_RULE(routes, { swarm: true }), KANBAN_HANDOFF_RULE(routes)]) {
@@ -54,7 +56,7 @@ describe('KANBAN_HANDOFF_RULE swarm 分叉', () => {
     const s = KANBAN_HANDOFF_RULE(routes);
     expect(s).toContain('提醒用户 ' + routes.openspec);
     expect(s).not.toContain('intent');
-    expect(s).toContain('greenfield:true');
+    expect(s).not.toContain('greenfield:true');
   });
 });
 
@@ -65,7 +67,9 @@ describe('buildPlanningGuidance swarm 分叉', () => {
     expect(s).not.toContain(routes.openspec); // 不教旧命令，确认闸走 intent
     expect(s).toContain('确认闸');
     expect(s).toContain('草稿落库后展示清单摘要与 ref');
-    expect(s).toContain("kanban_route{intent:'openspec'}");
+    // 确认闸调用必须带 restoreRef：意图形式仍走 intent，但必须指向刚保存的那份草稿，
+    // 不能退回「取最近一份清单」。断言钉住完整调用形状，比旧的闭括号形式更严。
+    expect(s).toContain("kanban_route{intent:'openspec',restoreRef:ref}");
     expect(s).toContain('确认清单并开工');
     expect(s).toContain('不先索要聊天确认再重复弹卡');
     // 其余条目不动

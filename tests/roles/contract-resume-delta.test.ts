@@ -28,9 +28,12 @@ describe('V2 role contract continuation delta (design: 续跑增加本次恢复)
     expect(headings(render(viewOf('p', 'resume'), { resume: true }))).toEqual(['## 本轮任务', '## 依据与边界', '## 交付与受阻处理']);
   });
 
-  it('does not replay stable rule blocks on a continuation', () => {
-    expect(render(viewOf('p', 'resume'), { resume: true })).not.toContain('### OpenSpec 变更规格');
-    expect(render(viewOf('pt', 'resume'), { resume: true })).not.toContain('### OpenSpec 变更规格审查');
-    expect(render(viewOf('d', 'resume'), { resume: true })).not.toContain('### 包拆分与委派门槛');
+  it('replays the delivery shape, rules and stable role rules on a continuation', () => {
+    const p = render(viewOf('p', 'resume'), { resume: true });
+    expect(p).toContain('- shape example:');
+    expect(p).toContain('- delivery rules:');
+    expect(p).toContain('### OpenSpec 变更规格');
+    expect(render(viewOf('pt', 'resume'), { resume: true })).toContain('### OpenSpec 变更规格审查');
+    expect(render(viewOf('d', 'resume'), { resume: true })).toContain('### 包拆分与委派门槛');
   });
 });

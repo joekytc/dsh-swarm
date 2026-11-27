@@ -11,9 +11,9 @@ describe('runtime budget projection helpers', () => {
     const identity = { target, roundId: 'round-1', attemptId: 'attempt-1', sessionId: 'session-1' };
     const uses = new Map<string, { identity: typeof identity; use: {
       callId: string; tool: string; signatureDigest: string; contextDigest: string;
-      counterClass: 'ordinary' | 'read-only' | 'heartbeat';
+      counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
     } }>();
-    for (let index = 0; index < 20; index++) {
+    for (let index = 0; index < 50; index++) {
       uses.set(String(index), {
         identity,
         use: {
@@ -39,7 +39,7 @@ describe('runtime budget projection helpers', () => {
 
     const count = loaded.countToolUses(uses, target, 'round-1', 'kanban_comment');
 
-    expect(count).toBe(20);
+    expect(count).toBe(50);
     expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, count, 'ordinary')).toBe(false);
     expect(loaded.countToolUses(uses, target, 'round-1', 'kanban_show')).toBe(1);
     expect(loaded.countToolUses(uses, target, 'round-2', 'kanban_comment')).toBe(1);
@@ -52,6 +52,8 @@ describe('runtime budget projection helpers', () => {
 
     expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, 10_000, 'read-only')).toBe(true);
     expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, 10_000, 'heartbeat')).toBe(true);
+    expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, 10_000, 'host-owned')).toBe(true);
+    expect(loaded.isToolCallAllowed(loaded.DEFAULT_RUNTIME_POLICY, 50, 'closeout')).toBe(false);
   });
 
   it('classifies approved host exploration and query tools as exempt from the ordinary cap', async () => {
@@ -59,16 +61,20 @@ describe('runtime budget projection helpers', () => {
     expect(loaded.runtimeToolCounterClass('kanban_show')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('kanban_chain')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('kanban_list')).toBe('read-only');
+    expect(loaded.runtimeToolCounterClass('kanban_completion_descriptor')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('spec_card_view')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('wiki_read')).toBe('read-only');
     expect(loaded.runtimeToolCounterClass('wiki_search')).toBe('read-only');
-    for (const name of ['read', 'glob', 'grep', 'ls', 'find', 'ocr_review']) {
-      expect(loaded.runtimeToolCounterClass(name)).toBe('read-only');
+    expect(loaded.runtimeToolCounterClass('ocr_review')).toBe('read-only');
+    for (const name of ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'ls', 'find', 'subagent']) {
+      expect(loaded.runtimeToolCounterClass(name)).toBe('host-owned');
     }
     expect(loaded.runtimeToolCounterClass('kanban_heartbeat')).toBe('heartbeat');
-    for (const name of ['kanban_comment', 'kanban_create', 'kanban_complete', 'wiki_write', 'planning_checklist_save']) {
+    expect(loaded.runtimeToolCounterClass('kanban_complete')).toBe('closeout');
+    for (const name of ['kanban_comment', 'kanban_create', 'wiki_write', 'planning_checklist_save']) {
       expect(loaded.runtimeToolCounterClass(name)).toBe('ordinary');
     }
+    expect(loaded.DEFAULT_RUNTIME_POLICY.maxCallsPerToolPerRound).toBe(50);
   });
 
   it('caps automatic attempts at three ordinals including the first execution', async () => {

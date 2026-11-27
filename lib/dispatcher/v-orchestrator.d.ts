@@ -7,7 +7,7 @@ import type { AgentModelOptions } from './model-candidates.js';
 import { type AgentLike } from './v-session.js';
 import { R20_PHASE_EXPECT, type ChainOrchestration, type VPhase } from './phase-model.js';
 /** Render the V2 orchestrator contract from one persisted board snapshot. */
-export declare function buildV2VContext(input: {
+export declare function buildV2VContextDetailed(input: {
     state: BoardState;
     chainId: string;
     phase: VPhase;
@@ -19,7 +19,8 @@ export declare function buildV2VContext(input: {
     ptReason: string;
     ptSuggestions: ReviewEvidence['issues'];
     blockedTasks?: readonly Task[];
-}): string;
+}): import("./contract-context.js").RoleContractRenderResult;
+export declare function buildV2VContext(input: Parameters<typeof buildV2VContextDetailed>[0]): string;
 export declare class VOrchestrator {
     private readonly ctx;
     private readonly kanban;

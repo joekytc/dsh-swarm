@@ -122,6 +122,7 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'runtime/completion-intent': 'neutral',
   'runtime/finalization-pending': 'neutral',
   'runtime/finalization-settled': 'neutral',
+  'runtime/policy-upgraded': 'neutral',
 };
 
 export function timelineStatusOf(kind: EventKind): TimelineStatus {
@@ -220,6 +221,7 @@ const KIND_LABEL: Record<EventKind, string> = {
   'runtime/completion-intent': '交付意图已记录',
   'runtime/finalization-pending': '机械收尾待处理',
   'runtime/finalization-settled': '机械收尾已结算',
+  'runtime/policy-upgraded': '运行预算策略升级',
 };
 
 /** author id → 友好名（复用 ROLE_NAME 语义，system/human 另映射）。 */

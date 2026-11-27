@@ -3,6 +3,7 @@ import { canonicalDigest } from './execution-contract.js';
 
 export const RUNTIME_EVENT_KINDS = [
   'runtime/adopted',
+  'runtime/policy-upgraded',
   'runtime/round-opened',
   'runtime/phase-card-created',
   'runtime/attempt-reserved',
@@ -176,6 +177,21 @@ export interface RuntimeOcrCondition {
   checkedAt: number;
 }
 
+/** Resolution proof for a watchdog stale-reclaim block: no external condition
+ *  can be re-probed; the exact block epoch and settled runtime owner are the
+ *  proof, and Host quiescence is attached to the disposition control. */
+export interface RuntimeStaleReclaimCondition {
+  kind: 'runtime-stale-reclaimed';
+  binding: {
+    blockSeq: number;
+    identity: RuntimeIdentity;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition;
+
 export interface RuntimeRevisionApprovalProof {
   candidateId: string;
   candidateRef: { id: string; revision: number; digest: string };
@@ -188,7 +204,7 @@ export interface RuntimeRevisionApprovalProof {
 
 export interface RuntimeBlockedDispositionControl extends RuntimeBlockedDispositionInput {
   /** Absent only in historical disposition receipts predating condition proof. */
-  condition?: RuntimeOcrCondition;
+  condition?: RuntimeBlockedDispositionCondition;
   /** Present only for a persisted, exact user-approved D plan amendment. */
   revisionApproval?: RuntimeRevisionApprovalProof;
   target: RuntimeTargetTask;
@@ -263,7 +279,7 @@ export interface RuntimeToolUse {
   tool: string;
   signatureDigest: string;
   contextDigest: string;
-  counterClass: 'ordinary' | 'read-only' | 'heartbeat';
+  counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
 }
 
 export interface RuntimeToolResult {
@@ -535,6 +551,10 @@ export function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex {
 
 const PAYLOAD_FIELDS: Record<RuntimeEventKind, { required: string[]; optional?: string[] }> = {
   'runtime/adopted': { required: ['version', 'policySnapshot'] },
+  'runtime/policy-upgraded': {
+    required: ['previousPolicySnapshot', 'policySnapshot', 'reason', 'requestId'],
+    optional: ['interruptionId'],
+  },
   'runtime/round-opened': { required: ['target', 'roundId', 'previousRoundId', 'cause', 'controlRef', 'policySnapshot'] },
   'runtime/phase-card-created': { required: ['target', 'admissionId', 'phaseRevision', 'createRequestId', 'callId', 'taskId', 'assignee', 'mode', 'parentTaskIds'], optional: ['acceptanceCandidateDigest', 'acceptanceRound'] },
   'runtime/attempt-reserved': { required: ['identity', 'ordinal', 'launchRequestId'] },
@@ -710,6 +730,15 @@ export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts enve
     if (envelope.taskId !== null) throw new Error('runtime schema: runtime/adopted must be chain-scoped');
     return;
   }
+  if (envelope.kind === 'runtime/policy-upgraded') {
+    validateRuntimePolicySnapshot(payload['previousPolicySnapshot']);
+    validateRuntimePolicySnapshot(payload['policySnapshot']);
+    nonEmptyString(payload['reason'], 'policy upgrade reason');
+    nonEmptyString(payload['requestId'], 'policy upgrade requestId');
+    if (Object.hasOwn(payload, 'interruptionId')) nonEmptyString(payload['interruptionId'], 'policy upgrade interruptionId');
+    if (envelope.taskId !== null) throw new Error('runtime schema: runtime/policy-upgraded must be chain-scoped');
+    return;
+  }
 
   const validateTarget = (targetValue: unknown): RuntimeTarget => {
     const target = validateRuntimeTarget(targetValue);
@@ -871,7 +900,7 @@ export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts enve
       for (const key of ['callId', 'tool']) nonEmptyString(payload[key], key);
       digest(payload['signatureDigest'], 'signatureDigest');
       digest(payload['contextDigest'], 'contextDigest');
-      if (!['ordinary', 'read-only', 'heartbeat'].includes(String(payload['counterClass']))) throw new Error('runtime schema: invalid counterClass');
+      if (!['ordinary', 'closeout', 'read-only', 'heartbeat', 'host-owned'].includes(String(payload['counterClass']))) throw new Error('runtime schema: invalid counterClass');
       break;
     case 'runtime/tool-result':
       validateIdentity(payload['identity']);

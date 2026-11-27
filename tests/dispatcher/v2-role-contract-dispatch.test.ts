@@ -11,11 +11,25 @@ import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision, quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { parseContractBody } from '../../src/dispatcher/contract-body-render.js';
 
 const RISK_KEYS = [
   'security-data', 'shared-contract', 'state-concurrency',
   'runtime-impact', 'unit-coupling', 'verification',
 ] as const;
+
+/**
+ * The contract body the prompt inlines for a role without a contract read
+ * path, parsed back into the persisted value.
+ */
+function inlineContractBody(prompt: string, marker: string): unknown {
+  const position = prompt.indexOf(marker);
+  expect(position).toBeGreaterThanOrEqual(0);
+  const start = prompt.indexOf('body=', position) + 'body='.length;
+  const end = prompt.indexOf('\n}', start) + 2;
+  expect(end).toBeGreaterThan(start);
+  return parseContractBody(prompt.slice(start, end));
+}
 
 function clearRisk(policyRef: { id: string; revision: number; digest: string }, planRef: { id: string; revision: number; digest: string }) {
   return {
@@ -141,13 +155,21 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
       whenIdle: vi.fn(async () => { await Promise.all(pending); }),
       session: mockSession([]),
     };
+    // Mirror the host registry: setup registers the role surface, and the
+    // runner's completion gate reads it back for this same agent scope.
+    const registered = new Map<string, unknown>();
     const agentCtx = {
       get(name: string) {
         return name === 'agentPresets' ? { mount: async () => {} } : undefined;
       },
       tools: {
-        register() { return () => {}; },
-        get() { return undefined; },
+        register(definition: { name?: string }) {
+          const name = definition.name ?? '';
+          registered.set(name, definition);
+          return () => registered.delete(name);
+        },
+        get(name: string) { return registered.get(name); },
+        schemas() { return [...registered.keys()].map(name => ({ name })); },
         guard() { return () => {}; },
         restrict: () => () => {},
       },
@@ -303,7 +325,9 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('phase=w2');
       const activePlanRef = service.snapshotSync().contracts!.active.get(chain.id)!.planRef!;
       expect(prompt).toContain(`Adopted active plan ref=${activePlanRef.id}@${activePlanRef.revision} digest=${activePlanRef.digest}`);
-      expect(prompt).toContain(JSON.stringify(planBody));
+      // W2 has no contract read path, so the adopted plan stays inline and
+      // has to stay complete: the parsed body equals the persisted body.
+      expect(inlineContractBody(prompt, 'Adopted active plan ref=')).toEqual(planBody);
       expect(prompt).toContain(`plan:${activePlanRef.id}`);
       expect(prompt).toContain('kernel=w');
       // The legacy role duties must NOT be mixed into the v2 prompt.
@@ -351,7 +375,8 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('## 依据与边界');
       expect(prompt).toContain('## 交付与受阻处理');
       expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
-      expect(prompt).toContain('reviewPage or artifactsPath');
+      expect(prompt).toContain(`artifactsPath=${join(dir, 'openspec', 'changes', 'a')}`);
+      expect(prompt).not.toContain('reviewPage or artifactsPath');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });

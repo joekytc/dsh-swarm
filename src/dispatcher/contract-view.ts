@@ -1,3 +1,4 @@
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
@@ -10,8 +11,11 @@ import type {
   ContractIndex,
   ContractReviewRecord,
   PlanProposalRecord,
+  PlanBody,
   PolicyBody,
   Ref,
+  RunAssessment,
+  RunRecord,
   ReviewTarget,
 } from '../domain/execution-contract.js';
 import type {
@@ -23,7 +27,10 @@ import type {
   RoleContractView,
   RoleDeliveryContext,
 } from '../domain/role-contract.js';
+import { ptReviewArtifactInMetadata } from '../domain/role-contract.js';
 import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
+import { runtimeTargetKey } from '../domain/runtime-execution.js';
+import { renderContractBody } from './contract-body-render.js';
 
 export interface ContractViewFailure {
   ok: false;
@@ -189,16 +196,210 @@ function entry(
   return { id, text: value, sourceRefs, producer, status };
 }
 
-function runnerConstraintSummary(policy: PolicyBody): string {
-  if (policy.runnerConstraints.length === 0) return 'none declared';
-  return policy.runnerConstraints.map((value, index) => {
-    const kind = policy.runnerConstraintKinds?.[index] ?? 'user-requirement';
-    return `${index + 1}. ${kind}: ${value}`;
-  }).join('\n');
+function dPlanObligationFacts(
+  state: BoardState,
+  task: Task,
+  scenario: RoleContractView['scenario'],
+  policy: { ref: Ref; body: PolicyBody; sourceRefs: readonly string[] },
+  plan: { ref: Ref; body: PlanBody; sourceRefs: readonly string[] } | null,
+  contracts: ContractIndex,
+): { basis: ContentEntry[]; bindings: RoleContractBinding[] } {
+  if (!plan) return { basis: [], bindings: [] };
+  const items = plan.body.items;
+  const duplicateIds = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const item of items) {
+    if (seenIds.has(item.id)) duplicateIds.add(item.id);
+    seenIds.add(item.id);
+  }
+  const latestTaskEvent = (kinds: ReadonlySet<string>) => state.events
+    .filter(event => event.chainId === task.chainId && event.taskId === task.id && kinds.has(event.kind))
+    .at(-1);
+  const boundary = scenario === 'resume'
+    ? latestTaskEvent(new Set(['task/claimed', 'runtime/continue-requested']))
+    : latestTaskEvent(new Set(['task/created']));
+  const planRefValue = `${plan.ref.id}@${plan.ref.revision}:${plan.ref.digest}`;
+  const basis: ContentEntry[] = [];
+  const bindings: RoleContractBinding[] = [];
+
+  for (const item of items) {
+    const verificationRequirements = policy.body.verificationRequirements.filter(value =>
+      item.targetIds.includes(value.targetId));
+    const exactCoverage = !duplicateIds.has(item.id)
+      && item.targetIds.length > 0
+      && item.targetIds.every(targetId => policy.body.targets.some(target => target.id === targetId))
+      && verificationRequirements.length > 0
+      && item.targetIds.every(targetId => verificationRequirements.some(value =>
+        value.targetId === targetId && value.method === item.method))
+      && verificationRequirements.every(value => value.method === item.method);
+    const coverageText = `plan-item-coverage item=${item.id}; method=${item.method}; `
+      + `obligationIds=${item.obligationIds.join(',')}; targetIds=${item.targetIds.join(',')}; `
+      + `verificationRequirements=${JSON.stringify(verificationRequirements)}; tdd.items coverage=required`;
+    basis.push(entry(
+      `plan-item-coverage:${item.id}`,
+      exactCoverage ? coverageText : `${coverageText}; status=unknown (unbound or inconsistent current plan item)`,
+      [...plan.sourceRefs, ...policy.sourceRefs, `plan:${planRefValue}`],
+      'system',
+      exactCoverage ? 'current' : 'unknown',
+    ));
+    bindings.push({
+      name: `planItemCoverage:${item.id}`,
+      status: exactCoverage ? 'bound' : 'unknown',
+      value: exactCoverage ? coverageText : `${coverageText}; unknown`,
+    });
+
+    const eligibleRuns = boundary
+      ? [...contracts.runs.values()].filter(run => {
+          if (run.chainId !== task.chainId || run.taskId !== task.id || run.sessionId !== task.sessionId
+            || run.origin !== 'red-capture' || run.itemId !== item.id
+            || run.policyRef.id !== policy.ref.id || run.policyRef.revision !== policy.ref.revision
+            || run.policyRef.digest !== policy.ref.digest
+            || run.planRef.id !== plan.ref.id || run.planRef.revision !== plan.ref.revision
+            || run.planRef.digest !== plan.ref.digest
+            || !item.obligationIds.every(id => run.obligationIds.includes(id))) return false;
+          const recorded = state.events.find(event => event.kind === 'contract/run-recorded'
+            && event.chainId === task.chainId && event.taskId === task.id
+            && (event.payload['run'] as RunRecord | undefined)?.id === run.id);
+          const assessments = [...contracts.assessments.values()].filter(value => value.runId === run.id);
+          const assessment = assessments.length === 1 ? assessments[0] : undefined;
+          const assessmentEvents = assessment ? state.events.filter(event => event.kind === 'contract/run-assessed'
+            && event.chainId === task.chainId
+            && (event.payload['assessment'] as RunAssessment | undefined)?.id === assessment.id
+            && (event.payload['assessment'] as RunAssessment | undefined)?.runId === run.id) : [];
+          const assessed = assessmentEvents.length === 1 ? assessmentEvents[0] : undefined;
+          return Boolean(recorded && recorded.seq > boundary.seq && assessed && assessed.seq > recorded.seq
+            && assessment?.category === 'expected-red' && assessment.producer === 'system-adapter'
+            && assessment.authorTaskId === null && assessment.authorSessionId === run.sessionId
+            && run.process.exitCode !== 0 && !run.process.timedOut && !run.process.aborted
+            && run.process.signal === null && run.process.infrastructureError === null);
+        })
+      : [];
+    const assessmentByRun = eligibleRuns.map(run => ({
+      run,
+      assessment: [...contracts.assessments.values()].find(value => value.runId === run.id)!,
+    }));
+    const matching = assessmentByRun.filter(value => value.run.obligationIds.some(id => item.obligationIds.includes(id)));
+    const unique = matching.length === 1;
+    const executionText = unique
+      ? `execution-obligation item=${item.id}; run=${matching[0]!.run.id}; assessment=${matching[0]!.assessment.id}; `
+        + `category=${matching[0]!.assessment.category}; plan=${planRefValue}; `
+        + `codeDigest=${matching[0]!.run.after.inputDigest}`
+      : `execution-obligation item=${item.id}; unknown (no exact persisted current-task RED run and assessment for active plan ${planRefValue})`;
+    if (unique) {
+      const selected = matching[0]!;
+      const runEvent = state.events.find(event => event.kind === 'contract/run-recorded'
+        && (event.payload['run'] as RunRecord | undefined)?.id === selected.run.id)!;
+      const assessmentEvent = state.events.find(event => event.kind === 'contract/run-assessed'
+        && (event.payload['assessment'] as RunAssessment | undefined)?.id === selected.assessment.id)!;
+      basis.push(entry(
+        `execution-obligation:${item.id}:${selected.run.id}`,
+        executionText,
+        [`task:${task.id}`, `plan:${planRefValue}`, `run:${selected.run.id}`,
+          `assessment:${selected.assessment.id}`, `event:${runEvent.seq}`, `event:${assessmentEvent.seq}`],
+        'system',
+      ));
+    }
+    bindings.push({
+      name: `executionObligation:${item.id}`,
+      status: unique ? 'bound' : 'unknown',
+      value: executionText,
+    });
+  }
+  return { basis, bindings };
+}
+
+/**
+ * The contract read path decides whether the authoritative body may be
+ * summarized or has to stay inline.
+ *
+ * `kanban_get_execution_contract` returns the whole persisted contract
+ * (approved policy, adopted plan, runs, assessments) for the bound task, but
+ * it is installed for D and DT only. For every other role no tool exposes
+ * the plan or policy body, so the prompt must keep the body inline: a
+ * summary would hide execution facts that the role cannot read anywhere else.
+ */
+const CONTRACT_READ_PATH_ROLES: ReadonlySet<RoleContractRole> = new Set<RoleContractRole>(['d', 'dt']);
+const CONTRACT_READ_PATH_TOOL = 'kanban_get_execution_contract';
+
+function countOf(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+function idsOf(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(item => (isRecord(item) && typeof item['id'] === 'string' ? item['id'] : null))
+    .filter((id): id is string => typeof id === 'string');
+}
+
+/** Counts that the body summary keeps so the model can size the record. */
+function contractCounts(body: unknown): string {
+  if (!isRecord(body)) return '';
+  const items = countOf(body['items']);
+  const artifactRefs = countOf(body['artifactRefs']);
+  const constraintEvidence = countOf(body['constraintEvidence']);
+  if (items === 0 && artifactRefs === 0 && constraintEvidence === 0) return '';
+  return `items=${items}; artifactRefs=${artifactRefs}; constraintEvidence=${constraintEvidence};`;
+}
+
+/**
+ * A summary of the authoritative body: the identifiers, the scope ids and
+ * the counts. The values behind them stay reachable through the read path.
+ */
+function contractSummary(body: unknown): string {
+  if (!isRecord(body)) return '';
+  const parts: string[] = [];
+  const repo = body['repo'];
+  if (isRecord(repo)) {
+    parts.push(`repo=${String(repo['repoDir'] ?? 'unknown')}; baselineSha=${String(repo['baselineSha'] ?? 'unknown')}; targetBranch=${String(repo['targetBranch'] ?? 'unknown')}`);
+  }
+  const targetIds = idsOf(body['targets']);
+  if (targetIds.length > 0) parts.push(`targets=${targetIds.join(',')}`);
+  parts.push(`verificationRequirements=${countOf(body['verificationRequirements'])}`);
+  parts.push(`runnerConstraints=${countOf(body['runnerConstraints'])}`);
+  const kinds = body['runnerConstraintKinds'];
+  if (Array.isArray(kinds) && kinds.length > 0) parts.push(`runnerConstraintKinds=${kinds.join(',')}`);
+  parts.push(`dependencyGrants=${countOf(body['dependencyGrants'])}`);
+  parts.push(`environmentEffects=${countOf(body['environmentEffects'])}`);
+  parts.push(`exactFiles=${countOf(body['exactFiles'])}`);
+  parts.push(`gaps=${countOf(body['gaps'])}`);
+  if (typeof body['featurePushRequired'] === 'boolean') {
+    parts.push(`featurePushRequired=${String(body['featurePushRequired'])}`);
+  }
+  const itemIds = idsOf(body['items']);
+  if (itemIds.length > 0) parts.push(`itemIds=${itemIds.join(',')}`);
+  const policyRef = body['policyRef'];
+  if (isRecord(policyRef)) {
+    parts.push(`policyRef=${String(policyRef['id'] ?? 'unknown')}@${String(policyRef['revision'] ?? 'unknown')}:${String(policyRef['digest'] ?? 'unknown')}`);
+  }
+  return parts.join('; ');
+}
+
+/**
+ * The single authoritative rendering of a contract body for one role.
+ *
+ * Roles with a read path get a summary plus the tool name; roles without one
+ * get the complete body in the compact, field-by-field rendering.
+ */
+export function renderContractBasisBody(
+  role: RoleContractRole,
+  body: unknown,
+  options: { extra?: string } = {},
+): string {
+  const counts = contractCounts(body);
+  const countPart = counts ? counts + ' ' : '';
+  const extra = options.extra ? ' ' + options.extra : '';
+  if (CONTRACT_READ_PATH_ROLES.has(role)) {
+    return `${countPart}summary=${contractSummary(body)};${extra} full body: call ${CONTRACT_READ_PATH_TOOL} (approved policy, adopted plan, runs and assessments)`;
+  }
+  return `${countPart}body=${renderContractBody(body)}${extra}`;
 }
 
 function sameRef(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return isRecord(left) && isRecord(right)
+    && Object.keys(left).sort().join(',') === 'digest,id,revision'
+    && Object.keys(right).sort().join(',') === 'digest,id,revision'
+    && typeof left['id'] === 'string' && typeof left['revision'] === 'number' && typeof left['digest'] === 'string'
+    && left['id'] === right['id'] && left['revision'] === right['revision'] && left['digest'] === right['digest'];
 }
 
 export function resolveCurrentReviewTarget(
@@ -328,6 +529,29 @@ function planProposalForReviewTarget(
   return proposals.length === 1 ? proposals[0]! : null;
 }
 
+/** Resolve a same-chain P rework lineage without guessing through missing links. */
+function verifiedPLineageRoot(state: BoardState, source: Task, chainId: string): Task | null {
+  const visited = new Set<string>();
+  let current: Task | undefined = source;
+  while (current) {
+    if (current.chainId !== chainId || current.assignee !== 'p' || current.mode !== 'openspec' || visited.has(current.id)) return null;
+    visited.add(current.id);
+    if (!current.reworkOfTaskId) return current;
+    current = state.tasks.get(current.reworkOfTaskId);
+  }
+  return null;
+}
+
+/** Verify completion before the required boundary and any archive after rework creation. */
+function completedBefore(state: BoardState, task: Task, boundary: KanbanEvent | undefined, reworkCreated: KanbanEvent | undefined): boolean {
+  if (!boundary || !reworkCreated || (task.status !== 'done' && task.status !== 'archived')) return false;
+  const completed = state.events.some(event => event.chainId === task.chainId && event.taskId === task.id
+    && event.kind === 'task/completed' && event.seq < boundary.seq);
+  if (!completed) return false;
+  return task.status === 'done' || state.events.some(event => event.chainId === task.chainId && event.taskId === task.id
+    && event.kind === 'task/archived' && event.seq > reworkCreated.seq);
+}
+
 function deliveryContext(
   state: BoardState,
   task: Task,
@@ -409,8 +633,6 @@ function latestUnblocked(state: BoardState, taskId: string): KanbanEvent | undef
 export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssueRefs: readonly string[] = []): readonly RoleContractRecovery[] {
   const contracts = persistedContractIndex(state);
   if (!contracts) return [];
-  const checkpoint = contracts.recoveries.get(task.id)
-    ?? [...contracts.recoveries.values()].find(value => value.taskId === task.id);
   // The latest continuation request of this card carries the optional human
   // note. It is a note, not an authorization: it stays separate from the
   // system stop reason, the recovery checkpoint and the approved contract.
@@ -419,9 +641,18 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
       && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id)
     .at(-1) ?? null;
   const continuationNote = continuation?.continuationNote?.trim() ? continuation.continuationNote : null;
-  const interrupted = continuation
-    ? state.runtime.interruptions.get(continuation.expectedInterruptionId)
-    : undefined;
+  const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+  const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+  const currentInterruptionId = current?.interruptionId;
+  const latestReceipt = [...state.runtime.continueReceipts.values()]
+    .filter(receipt => receipt.target.kind === 'task'
+      && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id)
+    .at(-1);
+  const interrupted = state.runtime.interruptions.get(
+    currentInterruptionId
+      ?? (latestReceipt && current && latestReceipt.roundId === current.roundId
+        ? latestReceipt.expectedInterruptionId : ''),
+  );
   const runtimeInterruption = interrupted
     && interrupted.target.kind === 'task'
     && interrupted.target.chainId === task.chainId
@@ -431,8 +662,54 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
         code: interrupted.code,
         category: interrupted.category,
         detail: interrupted.detail,
+        scope: currentInterruptionId ? 'current' as const : 'previous' as const,
       }
     : null;
+  const currentInterruption = runtimeInterruption?.scope === 'current' ? runtimeInterruption : null;
+  const legalContinuation = latestReceipt
+    && latestReceipt.roundId === current?.roundId
+    && runtimeInterruption?.scope === 'previous'
+    && runtimeInterruption.id === latestReceipt.expectedInterruptionId
+    ? latestReceipt : null;
+  const boundCheckpoints = [...contracts.recoveries.values()].filter(value => value.taskId === task.id);
+  const activeCheckpoint = boundCheckpoints.filter(value =>
+    value.step === 'requested' || value.step === 'approved' || value.step === 'rebound' || value.step === 'ready').at(-1);
+  const revisionCheckpoint = activeCheckpoint ?? boundCheckpoints.at(-1) ?? null;
+  const selectedCheckpoint = currentInterruption
+      ? {
+          checkpoint: `interruption:${currentInterruption.id}`,
+          nextAction: 'Continue from the recorded current runtime interruption.',
+          sourceRefs: [
+            ...state.events
+              .filter(event => event.chainId === task.chainId && event.taskId === task.id
+                && event.kind === 'runtime/interrupted'
+                && event.payload['id'] === currentInterruption.id)
+              .map(event => `event:${event.seq}`),
+            `interruption:${currentInterruption.id}`,
+          ],
+        }
+      : revisionCheckpoint
+        ? {
+            checkpoint: revisionCheckpoint.step,
+            nextAction: 'Continue from the persisted recovery checkpoint.',
+            sourceRefs: [`recovery:${revisionCheckpoint.requestId}`],
+          }
+      : legalContinuation
+        ? {
+            checkpoint: `continue:${legalContinuation.requestId}`,
+            nextAction: 'Continue from the granted continuation receipt.',
+            sourceRefs: [
+              ...state.events
+                .filter(event => event.chainId === task.chainId && event.taskId === task.id
+                  && ((event.kind === 'runtime/interrupted'
+                    && event.payload['id'] === legalContinuation.expectedInterruptionId)
+                    || (event.kind === 'runtime/continue-requested'
+                      && event.payload['requestId'] === legalContinuation.requestId)))
+                .map(event => `event:${event.seq}`),
+              `continue:${legalContinuation.requestId}`,
+            ],
+          }
+        : null;
   const block = latestBlocked(state, task.id);
   const unblock = latestUnblocked(state, task.id);
   const recoveryStatusEvent = state.events
@@ -466,9 +743,9 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
     status: recoveryStatusEvent?.kind === 'task/blocked' ? 'blocked'
       : recoveryStatusEvent?.kind === 'task/failed' ? 'failed'
         : recoveryStatusEvent?.kind === 'task/unblocked' ? 'unblocked' : 'unknown',
-    checkpoint: checkpoint?.step ?? null,
-    nextAction: checkpoint
-      ? 'Continue from the persisted recovery checkpoint.'
+    checkpoint: selectedCheckpoint?.checkpoint ?? null,
+    nextAction: selectedCheckpoint
+      ? selectedCheckpoint.nextAction
       : userText.length > 0
         ? 'Apply the latest user recovery direction and recheck the current contract binding.'
         : 'Inspect the current task state before repeating any action.',
@@ -494,19 +771,17 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
       ...(unblock ? [`event:${unblock.seq}`] : []),
       ...(replacementArchive ? [`event:${replacementArchive.seq}`] : []),
       ...(replacementSourceBlock ? [`event:${replacementSourceBlock.seq}`] : []),
-      ...(continuation ? state.events
-        .filter(event => event.chainId === task.chainId
-          && event.taskId === task.id
-          && ((event.kind === 'runtime/interrupted' && event.payload['id'] === continuation.expectedInterruptionId)
-            || (event.kind === 'runtime/continue-requested' && event.payload['requestId'] === continuation.requestId)))
-        .map(event => `event:${event.seq}`) : []),
-      ...(checkpoint ? [`recovery:${checkpoint.requestId}`] : []),
+      ...(selectedCheckpoint?.sourceRefs ?? []),
     ],
     currentIssueRefs,
   }];
 }
 
-function currentIssues(state: BoardState, task: Task): { issues: RoleContractIssue[]; revisions: RoleContractView['revisions'] } {
+function currentIssues(
+  state: BoardState,
+  task: Task,
+  acceptedReviewTaskId?: string,
+): { issues: RoleContractIssue[]; revisions: RoleContractView['revisions'] } {
   // A rework review card points at the rework task, and the rework task points
   // at the failed review. The open issues of that review are the rework duty,
   // so the chain has to be followed instead of read off the review card only.
@@ -537,7 +812,14 @@ function currentIssues(state: BoardState, task: Task): { issues: RoleContractIss
       sourceRefs: review ? [`task:${review.id}`] : [],
     }];
   }) : [];
-  const revisions = task.reworkOfTaskId || reworkParent
+  const revisions = roleForTask(state, task) === 'w3'
+    ? {
+        active: acceptedReviewTaskId
+          ? [entry(`revision:${acceptedReviewTaskId}`, 'Current review guidance is bound to this rework.', [`task:${acceptedReviewTaskId}`], 'system')]
+          : [],
+        pending: [],
+      }
+    : task.reworkOfTaskId || reworkParent
     ? {
         active: review?.id
           ? [entry(`revision:${review.id}`, 'Current review guidance is bound to this rework.', [`task:${review.id}`], 'system')]
@@ -553,6 +835,40 @@ function pathBinding(value: unknown): RoleContractBinding {
   return resolved
     ? { name: 'pagePath', status: 'bound', value: resolved }
     : { name: 'pagePath', status: 'missing' };
+}
+
+function ptArtifactPathBinding(
+  state: BoardState,
+  producerTaskId: string,
+): RoleContractBinding | ContractViewFailure {
+  const handoff = state.handoffs.get(producerTaskId);
+  if (!handoff) {
+    return { name: 'artifactsPath', status: 'missing' };
+  }
+  if (handoff.metadata['artifacts_path'] !== undefined
+    && (typeof handoff.metadata['artifacts_path'] !== 'string'
+      || handoff.metadata['artifacts_path'].trim().length === 0)) {
+    return fail('pt-review-artifact-path-invalid', ['artifacts_path'], 'PT review artifacts_path must be a nonempty absolute path');
+  }
+  const location = ptReviewArtifactInMetadata(handoff.metadata);
+  if (!location || location.location !== 'artifacts_path' || typeof location.value !== 'string') {
+    return { name: 'artifactsPath', status: 'missing' };
+  }
+  const candidate = location.value;
+  if (!candidate || candidate.trim() !== candidate || candidate.includes('\0')
+    || !isAbsolute(candidate) || resolve(candidate) !== candidate) {
+    return fail('pt-review-artifact-path-invalid', ['artifacts_path'], 'PT review artifacts_path must be a normalized absolute path');
+  }
+  const producer = state.tasks.get(producerTaskId);
+  const workspace = producer ? state.chains.get(producer.chainId)?.workspaceDir : null;
+  if (!workspace || !isAbsolute(workspace)) {
+    return fail('pt-review-artifact-workspace-invalid', ['workspaceDir'], 'PT review artifact containment requires an absolute chain workspace');
+  }
+  const relation = relative(resolve(workspace), candidate);
+  if (!relation || relation === '..' || relation.startsWith(`..${sep}`) || isAbsolute(relation)) {
+    return fail('pt-review-artifact-path-invalid', ['artifacts_path'], 'PT review artifacts_path must remain inside the chain workspace');
+  }
+  return { name: 'artifactsPath', status: 'bound', value: candidate };
 }
 
 function artifactReviewEntry(record: ContractReviewRecord): ContentEntry {
@@ -702,10 +1018,6 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     : [];
   const context = deliveryContext(state, task, role, reviewTarget ?? undefined, proposedPlan);
   if ('ok' in context) return context;
-  const issuesAndRevisions = currentIssues(state, task);
-  const currentIssueRefs = issuesAndRevisions.issues
-    .filter(issue => issue.status === 'open' || issue.status === 'unknown')
-    .map(issue => issue.ref);
   const acceptedDelivery = role === 'w3' && resolved.value.plan
     ? resolveW3AcceptedDelivery(
         state,
@@ -716,6 +1028,16 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       )
     : null;
   if (acceptedDelivery && 'ok' in acceptedDelivery) return acceptedDelivery;
+  const issuesAndRevisions = currentIssues(
+    state,
+    task,
+    role === 'w3' && acceptedDelivery && 'review' in acceptedDelivery
+      ? acceptedDelivery.review.reviewTaskId
+      : undefined,
+  );
+  const currentIssueRefs = issuesAndRevisions.issues
+    .filter(issue => issue.status === 'open' || issue.status === 'unknown')
+    .map(issue => issue.ref);
   const acceptedReviews = acceptedDelivery ? [artifactReviewEntry(acceptedDelivery.review)] : [];
   const tddOrderAssessment = (() => {
     if (role !== 'dt' || !reviewTarget || !('target' in reviewTarget)
@@ -745,9 +1067,14 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       'system',
     );
   })();
+  const dPlanFacts = role === 'd'
+    ? dPlanObligationFacts(state, task, scenarioFor(task, state, resumeOverride),
+      resolved.value.policy, resolved.value.plan, contracts)
+    : { basis: [], bindings: [] };
   const bindings: RoleContractBinding[] = [
     { name: 'activePolicy', status: 'bound', value: `${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision}:${resolved.value.policy.ref.digest}` },
     { name: 'activePlan', status: resolved.value.plan ? 'bound' : 'missing', ...(resolved.value.plan ? { value: `${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision}:${resolved.value.plan.ref.digest}` } : {}) },
+    ...dPlanFacts.bindings,
   ];
   const approvedRevisionBasis: ContentEntry | null = (role === 'd' || role === 'dt') && resolved.value.plan
     ? (() => {
@@ -823,6 +1150,11 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       { name: 'commitHash', status: code?.headSha ? 'bound' : 'missing', ...(code?.headSha ? { value: code.headSha } : {}) },
     );
   }
+  if (role === 'pt' && reviewTarget && 'target' in reviewTarget) {
+    const artifact = ptArtifactPathBinding(state, reviewTarget.target.taskId);
+    if ('ok' in artifact) return artifact;
+    bindings.push(artifact);
+  }
   // greenfield 的角色义务归权威侧：批准事实为真时，系统把建仓前置写进合同视图，
   // 角色照此执行；marker 由工具按同一事实注入，角色不自行书写。
   const greenfieldBasis = role === 'd' && state.specCards.get(taskChain.specCardId ?? '')?.greenfield === true
@@ -838,40 +1170,58 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
   // The pending publication projection is keyed by requestId, not by taskId.
   // A resumed publication still knows its page path and step from it, so the
   // W3 does not have to re-derive them or publish blind.
-  const pendingPublication = role === 'w2' || role === 'w3'
-    ? [...(state.contracts?.pendingPublications.values() ?? [])]
-      .find(value => value.taskId === task.id)
+  const publicationEvent = role === 'w2' || role === 'w3'
+    ? [...state.events].reverse().find(event => event.chainId === task.chainId && event.taskId === task.id
+      && (event.kind === 'contract/publication-checkpoint' || event.kind === 'contract/publication-recorded'))
     : undefined;
+  const eventPublication = publicationEvent && isRecord(publicationEvent.payload['publication'])
+    ? publicationEvent.payload['publication'] : null;
+  const requestId = text(eventPublication?.['requestId']);
+  const pendingPublication = publicationEvent?.kind === 'contract/publication-checkpoint' && requestId
+    ? state.contracts?.pendingPublications.get(requestId) : undefined;
+  const matchingPending = pendingPublication && pendingPublication.taskId === task.id && pendingPublication.phase === role
+    ? pendingPublication : undefined;
+  const recordedPublication = publicationEvent?.kind === 'contract/publication-recorded'
+    ? state.contracts?.publications.get(task.id) : undefined;
+  const matchingRecorded = recordedPublication?.phase === role ? recordedPublication : undefined;
   if (role === 'w2' || role === 'w3') {
-    const page = state.contracts?.publications.get(task.id)?.pagePath
-      ?? pendingPublication?.pagePath
+    const page = matchingPending?.pagePath ?? matchingRecorded?.pagePath
       ?? state.handoffs.get(task.parents[0] ?? '')?.metadata['page_path'];
     bindings.push(pathBinding(page));
   }
   if (role === 'w3') {
-    // The W3 fail-closed rule needs both facts to be visible as bindings:
-    // the accepted delivery review that authorizes publication and the
-    // durable publication checkpoint that proves the write was verified.
-    // Absence stays "missing" — it is not a failure, it is the block reason.
-    // A resolved accepted delivery is `{ review, refs }`; the failure shape is
-    // the fail-closed `{ ok: false, ... }` result handled above.
     const accepted = acceptedDelivery && 'review' in acceptedDelivery ? acceptedDelivery.review : null;
     bindings.push({
       name: 'acceptedReview',
       status: accepted ? 'bound' : 'missing',
       ...(accepted ? { value: `review:${accepted.reviewTaskId}` } : {}),
     });
-    const publication = state.contracts?.publications.get(task.id);
-    const checkpoint = publication
-      ? { status: 'bound' as const, value: `verified:${publication.contentDigest}` }
-      : pendingPublication
-        ? { status: 'bound' as const, value: `${pendingPublication.step}:${pendingPublication.contentDigest}` }
-        : { status: 'missing' as const, value: undefined };
-    bindings.push({
-      name: 'publicationCheckpoint',
-      status: checkpoint.status,
-      ...(checkpoint.value ? { value: checkpoint.value } : {}),
+  }
+  if (role === 'w2' || role === 'w3') {
+    const checkpoint = matchingPending
+      ? `${matchingPending.step}:${matchingPending.contentDigest}`
+      : matchingRecorded ? `verified:${matchingRecorded.contentDigest}` : null;
+    bindings.push({ name: 'publicationCheckpoint', status: checkpoint ? 'bound' : 'missing',
+      ...(checkpoint ? { value: checkpoint } : {}) });
+    const writtenEvent = matchingPending && [...state.events].reverse().find(event => {
+      if (event.chainId !== task.chainId || event.taskId !== task.id || event.kind !== 'contract/publication-checkpoint') return false;
+      const value = event.payload['publication'];
+      return isRecord(value) && value['requestId'] === matchingPending.requestId
+        && value['taskId'] === task.id && value['phase'] === role && value['step'] === 'written'
+        && value['pagePath'] === matchingPending.pagePath && value['contentDigest'] === matchingPending.contentDigest
+        && canonicalDigest(value['sourceRefs']) === canonicalDigest(matchingPending.sourceRefs);
     });
+    const written = writtenEvent && isRecord(writtenEvent.payload['publication'])
+      && isRecord(writtenEvent.payload['publication']['result']) ? writtenEvent.payload['publication']['result'] : null;
+    const durableResult = matchingPending && written && written['path'] === matchingPending.pagePath
+      && written['sha256'] === matchingPending.contentDigest && written['complete'] === true ? written : null;
+    const result = matchingPending?.step === 'uncertain' ? durableResult : matchingPending?.result;
+    if (result) bindings.push({ name: 'publicationResult', status: 'bound',
+      value: `path=${result['path']}; sha256=${result['sha256']}; complete=${result['complete']}` });
+    if (matchingPending?.step === 'uncertain' && matchingPending.result) {
+      bindings.push({ name: 'publicationDiagnostic', status: 'bound',
+        value: `path=${matchingPending.result.path}; sha256=${matchingPending.result.sha256}; complete=${matchingPending.result.complete}` });
+    }
   }
   if (reviewTarget && 'target' in reviewTarget) {
     // The label names the review kind and target task. The exact versioned refs
@@ -883,6 +1233,29 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       value: `${reviewTarget.target.kind}:${reviewTarget.target.taskId}`,
     });
   }
+  const reworkReviewTask = role === 'p' && task.reworkReviewTaskId
+    ? state.tasks.get(task.reworkReviewTaskId) : undefined;
+  const reworkReview = reworkReviewTask ? contracts.reviews.get(reworkReviewTask.id) : undefined;
+  const reworkSource = task.reworkOfTaskId ? state.tasks.get(task.reworkOfTaskId) : undefined;
+  const reviewedTaskId = reworkReviewTask?.reworkOfTaskId ?? reworkReviewTask?.parents[0];
+  const reworkRoot = reworkSource ? verifiedPLineageRoot(state, reworkSource, task.chainId) : null;
+  const lastReviewEvent = reworkReviewTask && [...state.events].reverse().find(event => event.taskId === reworkReviewTask.id
+    && (event.kind === 'review/passed' || event.kind === 'review/failed' || event.kind === 'review/gave-up' || event.kind === 'review/waived'));
+  const reworkCreated = !task.replacementOfTaskId
+    ? state.events.find(event => event.taskId === task.id && event.kind === 'task/created') : undefined;
+  const validReworkReview = reworkReviewTask?.chainId === task.chainId
+    && reworkReviewTask.assignee === 'pt' && reworkReviewTask.mode === 'review-plan' && completedBefore(state, reworkReviewTask, reworkCreated, reworkCreated)
+    && reworkReview?.reviewTaskId === reworkReviewTask.id && reworkReview.reasonKind === 'plan-failure'
+    && reworkReview.result.complete === true && reworkReview.target.kind === 'plan'
+    && reworkSource?.chainId === task.chainId && reworkSource.assignee === 'p' && reworkSource.mode === 'openspec' && completedBefore(state, reworkSource, lastReviewEvent, reworkCreated)
+    && reworkSource.id === reworkReview.target.taskId && reviewedTaskId === reworkSource.id
+    && !!reworkRoot && lastReviewEvent?.kind === 'review/failed' && lastReviewEvent.chainId === task.chainId
+    && lastReviewEvent.author === 'system' && lastReviewEvent.payload['reviewTaskId'] === reworkReviewTask.id
+    && lastReviewEvent.payload['targetTaskId'] === reworkRoot.id
+    && reworkCreated?.chainId === task.chainId && reworkCreated.author === 'system' && reworkCreated.seq > lastReviewEvent.seq
+    && reworkCreated.payload['reworkOfTaskId'] === reworkSource.id && reworkCreated.payload['reworkReviewTaskId'] === reworkReviewTask.id;
+  const reworkProposal = validReworkReview && reworkReview?.target.kind === 'plan'
+    ? planProposalForReviewTarget(contracts, task.chainId, reworkReview.target) : null;
   const view: RoleContractView = {
     role,
     scenario: scenarioFor(task, state, resumeOverride),
@@ -893,33 +1266,51 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     basis: [
       entry(
         `policy:${resolved.value.policy.ref.id}`,
-        role === 'pt'
-          ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; body=${JSON.stringify(resolved.value.policy.body)}`
-          : role === 'd' || role === 'dt'
-            ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}`
-            : 'Approved active policy',
+        ['p', 'pt', 'w2', 'd', 'dt', 'w3'].includes(role)
+          ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; `
+            + renderContractBasisBody(role, resolved.value.policy.body, {
+              extra: (role === 'd' || role === 'dt') && !resolved.value.policy.body.runnerConstraintKinds
+                ? resolved.value.policy.body.runnerConstraints.map((_, index) => `runnerConstraintEffectiveKinds[${index}]=user-requirement (default)`).join(' ')
+                : '',
+            })
+          : 'Approved active policy',
         resolved.value.policy.sourceRefs,
         'user',
       ),
       ...(role === 'pt' && proposedPlan
         ? [entry(
           `plan:${proposedPlan.plan.ref.id}`,
-          `Proposed plan (not yet adopted) ref=${proposedPlan.plan.ref.id}@${proposedPlan.plan.ref.revision} digest=${proposedPlan.plan.ref.digest}; body=${JSON.stringify(proposedPlan.plan.body)}`,
+          `Proposed plan (not yet adopted) ref=${proposedPlan.plan.ref.id}@${proposedPlan.plan.ref.revision} digest=${proposedPlan.plan.ref.digest}; `
+            + renderContractBasisBody(role, proposedPlan.plan.body),
           [`task:${proposedPlan.producerTaskId}`, `policy:${proposedPlan.plan.body.policyRef.id}`, `plan:${proposedPlan.plan.ref.id}`],
           'agent',
         )]
         : resolved.value.plan
           ? [entry(
             `plan:${resolved.value.plan.ref.id}`,
-            role === 'w2' || role === 'd'
-              ? `Adopted active plan ref=${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision} digest=${resolved.value.plan.ref.digest}; body=${JSON.stringify(resolved.value.plan.body)}`
+            ['p', 'w2', 'd', 'dt', 'w3'].includes(role)
+              ? `Adopted active plan ref=${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision} digest=${resolved.value.plan.ref.digest}; `
+                + renderContractBasisBody(role, resolved.value.plan.body)
               : 'Adopted active plan',
             resolved.value.plan.sourceRefs,
             'agent',
           )]
           : []),
+      ...(role === 'p' && task.reworkReviewTaskId ? [reworkProposal
+        ? entry(
+          `reviewed-proposal:${reworkProposal.plan.ref.id}`,
+          resolved.value.plan && sameRef(reworkProposal.plan.ref, resolved.value.plan.ref)
+            ? `Proposal reviewed by linked PT ref=${reworkProposal.plan.ref.id}@${reworkProposal.plan.ref.revision} digest=${reworkProposal.plan.ref.digest}; same as current adopted plan above`
+            : `Proposal reviewed by linked PT (not asserted as active) ref=${reworkProposal.plan.ref.id}@${reworkProposal.plan.ref.revision} digest=${reworkProposal.plan.ref.digest}; `
+              + renderContractBasisBody(role, reworkProposal.plan.body),
+          [`task:${reworkProposal.producerTaskId}`, `task:${task.reworkReviewTaskId}`, ...reworkProposal.plan.sourceRefs],
+          'system',
+        )
+        : entry('reviewed-proposal:unknown', 'Reviewed proposal=unknown; current rework review target could not be resolved; do not guess.', [`task:${task.reworkReviewTaskId}`], 'system', 'unknown')]
+        : []),
       ...greenfieldBasis,
       ...(tddOrderAssessment ? [tddOrderAssessment] : []),
+      ...dPlanFacts.basis,
     ],
     delivery: role === 'dt' ? dtExecutionEntries : role === 'w3' ? acceptedReviews : [],
     upstream: task.parents.flatMap(parentId => {

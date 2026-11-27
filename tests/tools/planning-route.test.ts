@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
-import { registerMainSessionTools } from '../../src/tools/main-session-tools.js';
+import { planningBySession, registerMainSessionTools } from '../../src/tools/main-session-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
@@ -41,7 +41,13 @@ function planningRuntime(dir: string) {
 }
 
 describe('main-session planning route (v2)', () => {
-  afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
+  afterEach(() => {
+    Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 });
+    // planningBySession is module-level shared state keyed by the fixed
+    // 'session_main' slot; leaving a captured workspace behind leaks into the
+    // next test file that registers the main-session tools.
+    planningBySession.clear();
+  }); // 防线D 注入短超时后恢复默认
 
   it('/plan: 零建卡 + planning_checklist_save + /openspec: 建链→executing', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-'));
@@ -240,7 +246,13 @@ describe('main-session planning route (v2)', () => {
 });
 
 describe('swarm mode 端到端（intent 全程，无前缀）', () => {
-  afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); });
+  afterEach(() => {
+    Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 });
+    // planningBySession is module-level shared state keyed by the fixed
+    // 'session_main' slot; leaving a captured workspace behind leaks into the
+    // next test file that registers the main-session tools.
+    planningBySession.clear();
+  });
 
   it("intent:'plan' → checklist_save(带 nextStep) → 确认后 intent:'openspec' → executing", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-swarm-'));

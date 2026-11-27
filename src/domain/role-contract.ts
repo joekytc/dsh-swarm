@@ -88,7 +88,7 @@ export interface RoleContractRecovery {
    */
   continuationNote?: string | null;
   /** Persisted system stop fact for a runtime continuation; separate from the human note. */
-  runtimeInterruption?: { id: string; code: string; category: string; detail: string } | null;
+  runtimeInterruption?: { id: string; code: string; category: string; detail: string; scope?: 'current' | 'previous' } | null;
   /** Why the task was blocked. This is the block reason, not the unblock
    *  decision — the two are separate persisted facts. */
   blockReason?: string | null;
@@ -230,7 +230,12 @@ export function ptReviewArtifactInMetadata(metadata: unknown): {
   value: unknown;
 } | null {
   if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return null;
+  const record = metadata as Record<string, unknown>;
   for (const location of PT_REVIEW_ARTIFACT_LOCATIONS) {
+    if (record['artifacts_path'] !== undefined
+      && (typeof record['artifacts_path'] !== 'string' || record['artifacts_path'].trim().length === 0)) {
+      return null;
+    }
     const relativePath = location.metadataPath.slice('handoff.metadata.'.length).split('.');
     let value: unknown = metadata;
     for (const segment of relativePath) {
@@ -616,14 +621,21 @@ function schemaFor(role: RoleContractRole, context: DeliveryContext): RoleDelive
   }
 }
 
-const RULE_APPLIES: Record<DeliveryRuleId, (role: RoleContractRole, context: DeliveryContext) => boolean> = {
-  'plan-coverage': role => role === 'p' || role === 'd' || role === 'dt',
-  'review-target-current': role => role === 'pt' || role === 'dt',
-  'git-commit-real': role => role === 'd',
-  'push-when-required': (role, context) => role === 'd' && context.featurePushRequired,
-  'method-evidence': (role, context) => (role === 'd' || role === 'dt') && context.items.length > 0,
-  'publication-receipt-matches': role => role === 'w2' || role === 'w3',
+const DELIVERY_RULE_REGISTRY: Record<DeliveryRuleId, {
+  applies: (role: RoleContractRole, context: DeliveryContext) => boolean;
+  gloss: string;
+}> = {
+  'plan-coverage': { applies: role => role === 'p' || role === 'd' || role === 'dt', gloss: '交付与当前计划项及其验证要求对齐。' },
+  'review-target-current': { applies: role => role === 'pt' || role === 'dt', gloss: '评审绑定当前目标及版本。' },
+  'git-commit-real': { applies: role => role === 'd', gloss: '提交信息须有真实 Git 证据。' },
+  'push-when-required': { applies: (role, context) => role === 'd' && context.featurePushRequired, gloss: '当前合同要求推送时提供推送证据。' },
+  'method-evidence': { applies: (role, context) => (role === 'd' || role === 'dt') && context.items.length > 0, gloss: '按计划项的方法提供对应验证证据。' },
+  'publication-receipt-matches': { applies: role => role === 'w2' || role === 'w3', gloss: '交付中的发布回执须匹配系统记录。' },
 };
+
+export function describeDeliveryRule(id: DeliveryRuleId): string {
+  return DELIVERY_RULE_REGISTRY[id].gloss;
+}
 
 function roleBinding(context: RoleDeliveryContext, name: string): string | null {
   const binding = context.roleBindings?.find(candidate => candidate.name === name);
@@ -1268,8 +1280,123 @@ export function describeRoleDelivery(role: RoleContractRole, context: RoleDelive
     role,
     schema: schemaFor(role, context),
     examples: [exampleFor(role, context)],
-    ruleIds: DELIVERY_RULE_IDS.filter(id => RULE_APPLIES[id](role, context)),
+    ruleIds: DELIVERY_RULE_IDS.filter(id => DELIVERY_RULE_REGISTRY[id].applies(role, context)),
     itemCoverage,
     mount: 'metadata',
   };
+}
+
+function schemaSkeleton(schema: RoleDeliverySchema): unknown {
+  if (Object.prototype.hasOwnProperty.call(schema, 'const')) return schema.const;
+  if (schema.enum && schema.enum.length > 0) return schema.enum[0];
+  if (schema.anyOf && schema.anyOf.length > 0) return schemaSkeleton(schema.anyOf[0]!);
+  if (schema.oneOf && schema.oneOf.length > 0) return schemaSkeleton(schema.oneOf[0]!);
+  switch (schema.type) {
+    case 'object':
+      return Object.fromEntries(Object.entries(schema.properties ?? {}).map(([key, value]) => [key, schemaSkeleton(value)]));
+    case 'array':
+      return schema.items ? [schemaSkeleton(schema.items)] : [];
+    case 'string':
+      return '<value>';
+    case 'number':
+    case 'integer':
+      return 0;
+    case 'boolean':
+      return false;
+    case 'null':
+      return null;
+    default:
+      return null;
+  }
+}
+
+/**
+ * A complete shape the role can start from without inventing the outer keys.
+ *
+ * Semantic values are placeholders on purpose: the skeleton teaches structure,
+ * while the real plan/evidence still has to come from the task. Bindings that
+ * the system already owns are filled from the contract, never asked back from
+ * the model.
+ */
+export function buildDeliverySkeleton(
+  role: RoleContractRole,
+  context: RoleDeliveryContext,
+  descriptor: DeliveryDescriptor,
+): Readonly<Record<string, unknown>> {
+  if (role === 'p') {
+    const artifactsPath = roleBinding(context, 'artifactsPath') ?? '<absolute artifacts path>';
+    const tasksPath = roleBinding(context, 'tasksPath') ?? '<absolute tasks.md path>';
+    const itemProperties = ((descriptor.schema.properties?.['execution_plan'] as RoleDeliverySchema | undefined)
+      ?.properties?.['items'] as RoleDeliverySchema | undefined)?.items;
+    return {
+      artifacts_path: artifactsPath,
+      checklist_contract: {
+        checklistContractVersion: 1,
+        artifactsPath,
+        tasksPath,
+      },
+      execution_plan: {
+        items: itemProperties ? [schemaSkeleton(itemProperties)] : [],
+        constraintEvidence: [],
+        artifactRefs: [],
+        bootstrap: [],
+        dependencies: [],
+      },
+      pt_risk: {
+        items: ['security-data', 'shared-contract', 'state-concurrency', 'runtime-impact', 'unit-coupling', 'verification']
+          .map(key => ({
+            key, status: 'clear', materialUnknown: false, basisRefs: ['<basis ref>'],
+            reason: '<why this risk category is clear or hit>',
+          })),
+        lowRisk: {
+          goalClear: true,
+          localized: true,
+          noSharedImpact: true,
+          verificationSufficient: true,
+          noImportantUnknown: true,
+          reason: '<why the plan can skip PT>',
+        },
+      },
+      pt_decision: { needed: false, reason: '<decision reason; must agree with pt_risk>' },
+    };
+  }
+  if (role === 'd') {
+    return {
+      changed_files: ['<repo-relative path>'],
+      commit_hash: roleBinding(context, 'commitHash') ?? '<commit sha>',
+      branch: roleBinding(context, 'branch') ?? '<branch>',
+      worktree_dir: roleBinding(context, 'worktreeDir') ?? '<absolute worktree path>',
+      tdd: {
+        items: context.items.map(item => ({
+          itemId: item.id,
+          selectedFiles: ['<file covered by this item>'],
+          analysisEvidenceRefs: ['<evidence ref>'],
+          ...(item.method === 'automated' ? { greenRunRef: '<persisted GREEN run ref>' } : {}),
+        })),
+      },
+      ...(context.featurePushRequired
+        ? { push: { status: 'succeeded', evidenceRefs: ['<push receipt>'] } }
+        : {}),
+    };
+  }
+  if (role === 'w2' || role === 'w3') {
+    return {
+      page_path: roleBinding(context, 'pagePath') ?? '<publication page path>',
+      kb_url: roleBinding(context, 'kbUrl') ?? '<publication kb url>',
+      publication: {
+        sourceRefs: [{ id: '<source id>', revision: 1, digest: '<sha256>' }],
+        contentDigest: '<content digest from the publication tool>',
+        resultRef: { path: '<path>', sha256: '<sha256>', mediaType: 'text/markdown', complete: true },
+      },
+      ...(role === 'w3' ? {
+        report: {
+          requirement: '<requirement>', status: '<status>', branch: '<branch>',
+          acceptance: '<acceptance>', verification: '<verification>',
+        },
+      } : {}),
+    };
+  }
+  const example = descriptor.examples[0];
+  if (example && example['_copyable'] !== false) return structuredClone(example);
+  return schemaSkeleton(descriptor.schema) as Record<string, unknown>;
 }

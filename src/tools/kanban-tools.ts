@@ -1,7 +1,7 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
-import { KanbanService } from '../domain/kanban-service.js';
+import { completionPreflightRequiresAuthoritativeGate, KanbanService } from '../domain/kanban-service.js';
 import { describeRoleDelivery, type RoleContractRole } from '../domain/role-contract.js';
 import { can } from '../domain/permissions.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
@@ -188,6 +188,9 @@ export function describeDeliveryKeys(role?: RoleContractRole): { text: string; f
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
 export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole) {
   const deliveryKeys = describeDeliveryKeys(role).text;
+  const pCompletionShapeHint = role === 'p'
+    ? ' For execution-contract-v2 P, execution_plan.bootstrap must be an array (use [] when no bootstrap is planned); pt_risk.items must name each of the six risk categories exactly once; pt_risk.lowRisk must declare goalClear/localized/noSharedImpact/verificationSufficient/noImportantUnknown plus a non-empty reason; pt_decision.needed must agree with pt_risk and pt_decision.reason must be non-empty.'
+    : '';
   return [
     defineTool({
       name: 'kanban_show',
@@ -267,7 +270,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         chainId: { type: 'string', required: true, description: 'Chain id (ch_xxx)' },
         title: { type: 'string', required: true },
         body: { type: 'string', description: 'Task body; handoffs are injected via parents, not body' },
-        assignee: { type: 'string', enum: ['v', 'p', 'w', 'd', 'pt', 'dt'], required: true },
+        assignee: { type: 'string', enum: ['p', 'w', 'd', 'pt', 'dt'], required: true },
         mode: { type: 'string', enum: ['file', 'external', 'kb', 'openspec', 'align', 'execute', 'review-plan', 'review-impl'], required: true },
         parents: { type: 'array', items: { type: 'string' } },
       },
@@ -275,6 +278,12 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       async execute(args: { chainId: string; title: string; body?: string; assignee: Role; mode: TaskMode; parents?: string[] }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         guard('create-task', caller);
+        // V owns no completion tool, so a card assigned to V could never be
+        // closed through its own role surface. Refuse it at creation time
+        // instead of producing an unclosable card.
+        if (args.assignee === 'v') {
+          throw new Error('kanban_create rejected: a card assigned to v cannot be completed; use an execution role');
+        }
         const bindings = await assembleTargetBindings(service, args);
         // On an adopted V2 chain the stage card is created under a
         // server-issued phase admission: the server decides the assignee, the
@@ -301,15 +310,29 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       },
     }),
     defineTool({
+      name: 'kanban_completion_descriptor',
+      description: 'Read the current role completion contract: required keys, full skeleton, system-bound refs, delivery rules and a preflight of the currently empty metadata. Read-only; call before kanban_complete.',
+      parameters: {},
+      output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+      async execute(_args: Record<string, never>, exec?: ToolExecContext) {
+        const caller = getCaller(exec);
+        if (!caller.boundTaskId) throw new Error('kanban_completion_descriptor requires a bound task');
+        return (await service.completionDescriptor(caller.boundTaskId, caller.actor, {
+          boundTaskId: caller.boundTaskId,
+        })) as unknown as JsonValue;
+      },
+    }),
+    defineTool({
       name: 'kanban_complete',
       description: 'Complete a task with handoff summary and metadata.',
       parameters: {
         taskId: { type: 'string', required: true },
         summary: { type: 'string', required: true, description: 'Human-readable completion summary' },
+        dryRun: { type: 'boolean', description: 'Run the shared completion preflight and return all field errors without completing or advancing the task.' },
         // metadata 用官方 object schema（2026-09-21：{type:'json'} 不施加约束，模型双重编码字符串静默
         // 穿透到 delivery 闸才爆出误导性 "delivery required"——open object = 必须对象、键值任意，字符串
         // 由运行时 ToolArgsError "must be an object" 单轮拦截。additionalProperties 必填（DSL 硬规则）。
-        metadata: { type: 'object', additionalProperties: true, description: deliveryKeys + ' W3/kb may add report = { requirement, status, branch, acceptance, verification, leftovers?, todos? }; checklist task state is read from tasks.md and is not duplicated in this report. D(execute) on checklist-v1 chains also requires metadata.worktree_dir as a non-empty absolute execution-worktree path inside this object; a path in task body is not used. Pass the object itself — never a JSON-encoded string. Optional metadata.delegation (D(execute) 串行委派留痕) must be an object with packages (package boundaries), attempts (per-package child agent attempts), recovery (delegation fault recovery) and takeover (D direct takeover), and no extra keys — once provided it is strictly validated (invalid values are rejected, not ignored). For execution-contract-v2 D tasks, follow the system-provided D completion descriptor and its current-plan tdd.items; legacy v1 test_files/skipped declarations remain supported.', properties: {
+        metadata: { type: 'object', additionalProperties: true, description: deliveryKeys + pCompletionShapeHint + ' W3/kb may add report = { requirement, status, branch, acceptance, verification, leftovers?, todos? }; checklist task state is read from tasks.md and is not duplicated in this report. D(execute) on checklist-v1 chains also requires metadata.worktree_dir as a non-empty absolute execution-worktree path inside this object; a path in task body is not used. Pass the object itself — never a JSON-encoded string. Optional metadata.delegation (D(execute) 串行委派留痕) must be an object with packages (package boundaries), attempts (per-package child agent attempts), recovery (delegation fault recovery) and takeover (D direct takeover), and no extra keys — once provided it is strictly validated (invalid values are rejected, not ignored). For execution-contract-v2 D tasks, follow the system-provided D completion descriptor and its current-plan tdd.items; legacy v1 test_files/skipped declarations remain supported.', properties: {
           // L1 工具层：delegation 对象形态声明（宿主 dsh-tools 运行时递归校验对象类型/必填键/未声明键）。
           // 形状与总计划 v1.1 T12 的 `delegation: { packages, attempts, recovery, takeover }` 一致，
           // 与 D 角色合同的 descriptor（src/domain/role-contract.ts 的 delegationSchema）同源：
@@ -388,12 +411,40 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         } },
       },
       output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
-      async execute(args: { taskId: string; summary: string; metadata?: JsonValue }, exec?: ToolExecContext) {
+      async execute(args: { taskId: string; summary: string; metadata?: JsonValue; dryRun?: boolean }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         // 运行时诚实检查（纵深）：schema 已强制 object，此处拦截直调/回归路径——绝不静默强转字符串
         const meta: unknown = args.metadata;
         if (meta !== undefined && (typeof meta !== 'object' || Array.isArray(meta))) {
           throw new Error(`metadata must be a JSON object (got ${Array.isArray(meta) ? 'array' : typeof meta}) — pass the object itself, never a JSON-encoded string`);
+        }
+        const handoff = { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() };
+        if (args.dryRun === true) {
+          const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
+            ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
+            recordRejection: false,
+          });
+          return preflight as unknown as JsonValue;
+        }
+        const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
+          ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
+          recordRejection: true,
+        });
+        if (!preflight.ok) {
+          if (completionPreflightRequiresAuthoritativeGate(preflight)) {
+            // The formal receiver seals these failures into `blocked`. Keep the
+            // authoritative gate instead of downgrading it to a correction loop.
+            const done = await service.completeTask(args.taskId, {
+              summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now(),
+            }, caller.actor, { boundTaskId: caller.boundTaskId });
+            return done as unknown as JsonValue;
+          }
+          const detail = preflight.errors.map(error =>
+            `[${error.layer}] ${error.path}: expected ${error.expected}; received ${error.actual}; ${error.fix}`).join(' | ');
+          // A payload with many bad fields must stay readable: keep the structured
+          // prefix intact and bound the aggregate so one call cannot flood the model.
+          throw new Error('completion preflight failed: ' + detail.slice(0, 6000)
+            + (detail.length > 6000 ? ` | … ${preflight.errors.length} errors total; read kanban_completion_descriptor` : ''));
         }
         const done = await service.completeTask(args.taskId, { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() }, caller.actor, { boundTaskId: caller.boundTaskId });
         return done as unknown as JsonValue;

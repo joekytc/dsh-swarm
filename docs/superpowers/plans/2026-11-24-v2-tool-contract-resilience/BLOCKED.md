@@ -1,0 +1,138 @@
+# BLOCKED
+
+## 2026-11-27 当前裁决（下文旧条目按历史证据保留）
+
+- **legacy 分层口径已由用户新授权替换旧“全部 legacy 只停执行但仍统一可见”的解释。** 完整终态 legacy 保留只读查看/回放；异常未完成 legacy 从默认看板、活动投影、调度、恢复、重试及工具执行面退休，原始事件仍保留。旧 V2 链不因 policy=10/历史版本自动归 legacy。除第②项与 §11 历史口径外，其余七项及既有冻结分母不变。实现仍受 G2/G3.0 门禁约束。
+- **G2 非 Host 账本已统一重算为 29 CLOSED / 30 PARTIAL / 4 OPEN。** `g2-round2-independent-20261127/report.md` 的 21/38/4 与更早 16/43/4 为历史快照。分母仍 21 格 / 599 适用事实 / 84 缺口＝63 非 Host + 21 Host。新增关闭 W2 4、PT artifact 3、W3 guidance 1、D checkpoint 1，均有独立复审与主控复跑。仍非完整 G2 PASS，Host 21 格留 W5。
+- DT rework原10s时序风险仍开放：两次完整22/23，focused9218ms，最终串行23/23；不能将最后一次成功视为根因已解，下一步分段性能取证，不调阈值。
+- 本日预算正确性包已独立PASS并经主控复验（32/32，typecheck0；独立另71/71回归），仅实际布尔complete dryRun归只读，无新持久字段；下文“预算待main对照验证”已由此更新。构建尚未冻结，Host加载与W5仍未验。
+- D等待包业务目标2/2、9文件回归263/263、13 fixture消费者362/362；独立审查 PASS WITH FINDINGS，Critical/High=0。reserved W3 gate spy失败根因为沙箱 `/bin/ps` 生产准入探针不可执行，提权隔离复跑通过，未保留mock。剩余 Medium 仅是证据措辞与完整 worktree manifest 披露，不阻塞 D 行为；最终构建前必须补正。
+- jsdom当前是已声明lock25.0.1安装残缺，非新增依赖需求；共享依赖不动。离线精确缓存齐备，临时恢复/9个client suite验证正在实施；在实际结果前不关闭环境阻塞。
+
+- G2 源码实施放行尚未证明：16 CLOSED 为前次独立复核；第二轮实施者报告 21 CLOSED / 38 PARTIAL / 4 OPEN，报告已完整落盘，现正独立复核；不提前采用实施者计数。
+- 新批准解除 Host-only 对源码实施的单独阻塞：全部非 Host 项独立验收并经主控复验、且 G3.0 通过即可 W3；Host-only 21 仍保留原分母与 W5 证据要求。完整 G2 PASS 及默认 open 仍禁止提前宣告。
+- 仅 kanban_complete 真实布尔 dryRun=true 可归只读，正式 closeout 配额增量0；身份、权限、无变化失败仍约束。实现等价性待 main 对照及跨入口测试验证。
+- main 修复对照、候选源码冻结、lib 重建指纹及保护项复核尚待完成；不构成需要用户重复授权的阻塞。
+- 真实 Host 加载、同链 event log/session 及人工验收：pending-human/unavailable；本轮不部署、不重启、不代批准。
+
+## 2026-11-27 legacy 分层退休：真实阻塞与未知
+
+- **分类盘点已完成，源码退休仍阻塞。** 生产事件基线 2,451 条 / 21 链 / 129 任务 / 0 坏行；只读审计分类 12 完整终态 legacy、6 异常未完成 legacy、3 旧 V2、unknown 分类 0。证据 `legacy-retirement-20261127/legacy-retirement-inventory.{md,json}`。当前可删执行单元 0，目标上限 18；分类完成不等于执行面已封口或可删。
+- **G2 仍阻止 W3 源码实施。** 当前非 Host 29 CLOSED / 30 PARTIAL / 4 OPEN，仍有 34 非 Host 未闭合；21 Host-only 留 W5。legacy 新口径不解除 G2 或 G3.0 门禁。
+- **W3.0 原分母未完成封口。** 既有 20 入口 / 31 单元 / 11 V2 旧裁决边继续冻结；仅 I06 已知 sealed，多数入口 pending/unknown。新增 legacy-retirement 分类分母不得替代或缩减这些分母。
+- **完整终态只读面尚未证明。** 需要逐链实际 replay、reader/types/UI 消费证据和只读入口；仅链 status=completed 不足以证明无 active attempt/session、无待发布/uncertain、无待处理异常。
+- **异常未完成活动面尚未证明剔除。** 需要真实默认看板不可见测试及全执行入口拒绝、拒绝前后零副作用证据；按钮隐藏、文案删除或状态筛选不算执行封口。
+- **I19 startup re-wake 仍有实际执行证据。** 生产日志中异常 legacy `ch_1_mvuksyb9` 仍被执行中链重唤醒；必须优先封口，但仍受 G2/G3.0 门禁约束。该链另含 blocked D/DT 与 historical publication，不能当完整终态。
+- **legacy 清单绑定固定快照，live 已增量。** 2,451 事件 / 21 链的 12+6+3 分类只对 SHA-256 `425b01d...` 快照成立；之后 live events 持续增长，新增事件均属旧 V2 `ch_1_mwxcedmc`。构建/W5 前必须重新只读快照并增量 re-audit，不能把快照分类冒充实时状态。
+- **共享代码归属未闭合。** W3.0 的 U17/U18、prefetch、wiki ports、历史 decoder/types 等仍可能同时服务 V2 或完整终态只读；消费者清零前不可删除。
+- 事件库只读分析不修改原文件。物理清库、生产存储迁移或 seq/digest 重写不在本轮授权内；若后续需要，另列不可逆差异并等待明确批准。
+
+## 2026-11-27 docs-only / approved-gap D 完成闸：等待公共持久格式裁决
+
+- **BLOCKED：没有已批准的 docs-only / approved-gap 系统证据载体。** 当前候选只识别 automated item；零 automated 返回 `green-verification-unavailable`，正式完成器要求非空 GREEN run set。main 的 `DocsVerificationRecord` 只覆盖纯 docs 私有 gate，且新增 `contract/docs-verified` 事件与索引，超出原计划“不新增一套持久事件/状态”边界。
+- **不可原样移植 main。** mixed automated+docs-only 缺失 docs 证据；纯 approved-gap 无合法路径；automated+approved-gap 仍只依赖模型非空字符串；越界尝试可产生语义错误的 satisfied ID；session/base/item/gap digest stale 校验不完整；空 diff 可 satisfied；scope 记录先于 lint 持久化。上述均为 High/Medium 缺口。
+- **可选最小载体（待批准）。** 复用既有 `task/gate-passed` 和 `ContractArtifactStore`，扩展 `evidenceVersion`、`deliveryEvidenceRef: ArtifactRef`、`evidenceKinds`，并定义 `dsh-delivery-evidence/v1` artifact。该 envelope 统一覆盖 automated/docs-only/approved-gap，系统绑定 session/policy/plan/commit/base/diff/item/gap digest；reject/uncertain 不写 accepted ref。另一选择是新增 `contract/delivery-evidence-recorded`，持久面更大。
+- **必须由用户批准的差异。** 扩展 `task/gate-passed` 公共持久 payload 语义，或新增合同事件类型，均改变公共持久格式/消费者契约；本轮不擅自实施。权限矩阵、R20、既有七项业务语义和原 G2/W3.0 分母不因该方案调整。
+- **实施前置。** 获批后先补正式 `completeTask` 红测，覆盖纯 docs（空 diff、越界、base/session/commit 变化）、mixed docs+automated、纯 approved-gap、automated+gap、docs+gap、三类混合、合同修订、幂等、uncertain、重启 replay；再写最小实现，包后独立审查，主控复跑。
+- **当前非阻塞验证。** main docs 私有 gate 1/1、mixed coverage 3/3、main legacy docs 旧路径 1 失败（`legacy-chain-read-only`）、候选既有 lint/docs 各 1/1、两树 diff-check exit 0；均不等于候选 docs/approved-gap 完成验收。
+
+## 2026-11-27 G2 恢复后门禁状态
+
+- **D checkpoint selector 已加固并复审通过。** 当前 task 绑定、current interruption 优先、多 revision 非终态优先；独立 PASS WITH FINDINGS，D checkpoint 格建议 CLOSED。剩余 Medium 为跨 task/chain foreign checkpoint 直接反例补强，不反证已关闭格。
+- **g2-lifecycle 10s 时序风险仍在。** 主控并发复跑 D revision 正例 10.329s 超时，focused 2.86s 通过；独立复审全量 13/13。既有资源时序问题保留，不调阈值。
+
+- 无代码实施阻塞；P0–P4 已完成，P5 自动化验证通过（含复核后补充）。
+- 真实 DSH Web 链仍需人工验收，不能由自动化结果冒充。
+- 当前旧链 `ch_1_mwt23i2x` 的 policy 升级需要静默窗口；活动 attempt 存在时保持 fail-closed。
+- 本机 `dsh-swarm/node_modules` 三个包（esbuild/typescript/zod）安装内容损坏，已用离线 npm 缓存修复运行环境；不属于仓库改动，也未新增依赖。
+
+## 已知非阻塞偏离（人工验收时需知晓）
+
+1. `kanban_complete.metadata` 在工具传输层仍是开放对象。严格性由 descriptor、共享预检和正式接收器共同保证；开放对象是为了让一次预检能返回全部字段错误，而不是让宿主 schema 只报第一个。
+2. 旧链 policy 升级只有 HTTP 入口（`POST /kanban/action { type: "upgrade-runtime-policy" }`），Board 无按钮。验收需直接构造该请求。
+3. policy upgrade 按“人工 = 全局管理员”建模，未绑定 chain owner/peer。多操作者共享同一看板时需要额外 owner 校验。
+4. service 内部直调 `completeTask` 不经过共享预检；生产工具入口与 HTTP V2 complete 入口均已覆盖。
+5. 全量 `vitest run` 在本机沙箱下存在既有失败（基线 73 个、当前 69 个，当前集合是基线子集），集中在进程级会话准入探针与跨文件状态污染；单文件运行均通过。本轮改动未新增全量失败。
+
+## 第三轮审查后仍未处理的偏离
+
+6. **host-owned 工具不再计入插件 runtime 每轮预算**：`bash/write/edit/read/...` 由 DSH harness 约束，插件侧 `isToolCallAllowed` 对它们直接放行。这是 P1 的锁定设计（避免两层预算叠加误杀），但也意味着插件不再为最高危的写/执行工具提供每轮计数上限。若宿主侧没有等价预算，需要另行补宿主侧证据或恢复一层插件预算。
+7. **W1（`w:file`）的 `wiki_write` 放行是残留**：V2 链已不产生 `w:file` 卡，`publicationPhase === 'w1'` 分支实际不可达；保留是为了不误伤历史链。
+8. **`completionDescriptor` 会触发 checklist 钩子的 `readText`/`readCommitDiff`**：只读调用可能拉起 git 子进程，当前接受该成本以换取真实 `preflight`。
+9. **`agentCtx.agent` 回退仅用于旧宿主**：DSH 0.2 已移除 `ctx.agent`；回退分支在两者都缺失时已改为 fail-closed，但 `sessionId` 诊断字段仍为 `unknown`。
+10. **跨文件测试污染未修**：`v2-role-contract-dispatch` 与 `v2-role-prompt-dt-w3` 与其它文件同进程运行时失败（基线 HEAD 同样失败），单独运行全通过。属于既有测试隔离问题，不在本轮范围。
+
+## 2026-11-25 修订新增（W0–W5）
+
+11. **提示词双权威（P0，阻塞 W1）**：V body 写一套交付合同与规格/policy/plan 事实，系统又追加一套。真实 W2 续跑中 body 为 `required=[goal, increment]`，系统为 `required=[page_path, kb_url, publication]`；P/PT/W2 三张真实卡均复现。只修单角色无效。
+12. **中断续跑缺真实 stop（P0，阻塞 G1）**：W2 任务状态 `interrupted`，事件 2197 为 `closeout-missing/session-protocol`，但续跑提示词为 `recovery.status=unknown`。根因：无 `continueReceipt` 时不读取 interruption。
+13. **e2e 冒充 V2（P0，阻塞 G3）**：`tests/e2e/fake-agent-driver.ts` 的 checklist 无 `executionContract`，`/openspec` 走 legacy 建链；driver 直接调用 service，绕过 V 编排、prompt 与 preflight。e2e 绿不能证明 V2 提示词/闭环。
+14. **B 阶段前置未满足（P1，阻塞 B）**：`v-orchestrator.test.ts` 的 R20 phase-sequence 用例仍用 legacy 链做 fixture（`freshChain()` 无合同）。未迁移前删 legacy prompt 等于删掉 V2 行为的唯一覆盖。
+15. **V body 5k 重复（P1，阻塞 G2）**：真实 W2 body 5,181 字符，占续跑提示词 61%，包含完整规格/policy/plan；`resume` 砍掉的外层依据被 body 原样带回，续跑瘦身失效。
+16. **21 格快照不含真实链样本（P1，阻塞 G0/G1）**：现有 `prompt-attention-baseline.json` 是 fixture 渲染，不含真实 body、stop、publication checkpoint；W0 必须补真实 W2/P/D 提示词样本。
+17. **D 基线缺失（P0，阻塞 D 专属修改）**：D 提示词需要 `runtime.deliveryAnchors`，当前链卡在 W2，没有 D 卡/anchor。必须用受控临时 V2 链生成；无法生成则标 `uncollected` 并禁止改 D 专属逻辑，禁止假 anchor。
+18. **W3.0 fixture 迁移未做（P1，阻塞 B）**：`v-orchestrator.test.ts` 的 R20 phase-sequence 24 个用例仍用 legacy 链 fixture。未迁到 V2 fixture 并过 24/24 前，B 阶段不得删除 legacy prompt。
+19. **diff 分类规则缺失（P1，阻塞 G3）**：门禁写"diff 已分类"但没有 expected/regression 清单，等于靠人拍脑袋。已补 §10.6.1；执行时必须输出 `diff-report.md`，未分类 diff 按 regression 阻塞。
+
+## 2026-11-25 当前真实阻塞（覆盖上面已解决的历史条目 11/12/16/17/19）
+
+20a. **H1 恢复检查点 5 格（G2 非 Host 缺口）**：`RecoveryCheckpoint` 只由 revision checkpoint 事件产生（`src/domain/contract-projection.ts:480,528`；`src/dispatcher/contract-view.ts:519-520`），必须完成 requestRevision → amendment approval → rebound/ready → activation 全链才可观测；`blocked disposition continue` 另需真实 stale-reclaim identity 或真实 OCR proof（`src/services/runtime-control.ts:381-402`）。连续 18 轮同类失败后已停止尝试，未用合成 checkpoint 或 skip 伪装；需要一条完整真实 revision 恢复链，属 W5 真实链验收范围。
+
+20. **G2 未放行（阻塞进入 W3 源码断代）**：适用事实分母已冻结为 599 条、955 条显式不适用，证据缺口 84 条（tools 21、receipt/checkpoint 20、scope 13、issues 12、target 7、anchor 4、plan 4、checklist 3）；0/21 格证据齐全。独立缺口映射复算 `entries=84, closes=true=0, host_required=21`：现有证据可关闭 0/84；63 个非 Host 缺口需生产入口断言产物，21 个 tools 缺口只能由真实 Host 会话记录生效工具面（W5 范畴，插件侧无法闭合）。字符基线 High 已由 char-baseline 统一并逐行分类 95 expected/0 regression，不再是阻塞。
+21. **宿主工具面与加载状态 unknown**：`applyRoleToolRestriction` 依赖宿主 `tools.restrict`，插件侧无法证明运行时实际工具集；磁盘 `link:` 不能证明进程已加载当前构建。真实链与人工验收未发生。
+22. **session-admission 环境缺陷**：临时存储下 `acquireCreationAdmission` 偶发 `session-admission-failed: cannot create the cross-instance session admission placeholder`，使 runner 在 prompt 构造前退出；全量中 w1pf/dt-w3 多条失败源于此。反证为 targeted-run 8 文件 282/282，同一批测试在稳定环境下通过。不删断言，环境修复后重跑。
+23. **client 测试环境缺 jsdom**：8 个 client 测试文件报 `Cannot find package .../node_modules/jsdom/index.js`，非源码回归。不新增依赖；环境修复后重跑。
+24. **legacy 入口未封口**：W3.0 冻结 20 入口，当前仅 I06 sealed；16 pending，3 unknown（I16/I18/I20）。统一 gate 只有设计（`w3-g0/gate-design.md`），尚无源码实现；G2 未放行前不得接线。
+25. **两项 e2e 已分流（历史条目关闭）**：终审复跑 `tests/tools/dt-recheck-production.test.ts` 9/9 通过；`tests/e2e/full-chain.test.ts` 默认 10s/60s 超时，180s 下 1/1 通过（110711ms）。属慢测资源不稳定，不是断言回归；未改测试或阈值。
+
+## 2026-11-26 当前真实阻塞（覆盖上面第 20/21 条的旧计数，结论不变）
+
+26. **G2 仍 BLOCKED（非宿主范围 47 格未闭合）**：独立复审按冻结分母逐格重算，非宿主 63 格为
+    **16 CLOSED / 43 PARTIAL / 4 OPEN**，开放（含 PARTIAL）47 格。原「58/63」为类别级口径，已作废。
+    逐格账本 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-repair-review/recomputed-ledger.md`。
+    分母未缩小：21 格 / 599 适用事实 / 84 缺口。
+    当前按依赖推进：H1 激活时序修复（src 已改，待 F2/F3 定向修复 + lib 重建）→ H1-A checkpoint 回退源码包
+    → H1-B 五格证据 → 返工生命周期（测试侧）→ PT 落点 / D 执行义务（源码）→ W2 / W3 / P 剩余格。
+    在非宿主范围闭合前，W3 源码断代不启动。
+27. **`lib/` 构建产物滞后于 `src/`（阻塞 live 验收，不阻塞源码推进）**：`lib/` 最后构建于 2026-11-25 20:04，
+    `lib/dispatcher/agent-runner.js` 仍含旧的 spawn 后即时激活逻辑，`lib/dispatcher/runner-setup.js`
+    不含新的 pre-step 激活。H1 独立审查判定为 High。lib 由主控统一重建，重建前不得声明「运行产物已修复」，
+    也不得用当前 lib 做 live 验收（结论会与源码相反）。
+28. **宿主工具面 21 格仍为 W5 only**：`F22.tools.host-inherited` 依赖宿主 `tools.restrict`，
+    插件侧无法证明运行时实际可见工具集。真实宿主会话记录属人工验收范畴，自动化不得冒充。
+29. **H1 修复的两条 Medium 待定向修复**：激活写失败后任务停在 running + attempt active 无收口责任方（F2）；
+    ready 歧义在 claim 之后才暴露（F3）。二者都在 `src/dispatcher/runner-setup.ts`，不阻塞其余包，但不得带入交付。
+
+## 2026-11-27 H1 更新
+
+- **H1-A 源码包已 PASS。** checkpoint fallback 已按 revision → current interruption → legal continuation → null 单源派生；`recovery.status` 原语义、sourceRefs 同源、previous/current 边界均通过独立复审与主控亲跑。见 PROGRESS「H1-A」节。
+- **H1-B 仍 OPEN/PARTIAL。** 五格 `F20.checkpoint.recovery@p|pt|d|dt|w3/resume` 需要逐角色真实持久链和 G2 独立分类；源码 fallback 本身不等于五格证据关闭。21 Host-only 仍留 W5。
+- **`lib` 仍未包含 H1-A。** 当前 `lib/dispatcher/contract-view.js` 是旧逻辑；源码冻结后由主控统一构建、核对 src/lib 对应并记录指纹，构建前不得做 live 验收。
+- **D H1 selector 仍待加固。** 同一 D task 可多次申请 revision，projection 按 requestId 保留多个 checkpoint；`contract-view.ts:519-520` 当前取 Map 第一个匹配项，旧 `activated` 可能压过新 revision 或后续 current interruption。需先补 selector 反例与源码，再完成 D 的真实 revision 链；普通 continuation fallback 不能替代。
+- **8 格必须生产源码绑定。** PT artifact location 3 格、D delivery coverage 2 格、D execution obligation 3 格；只补测试不足以关闭。其余 34 格可由真实测试/fixture 生命周期补证，但当前尚未升格账本。
+- **T1 部分放行。** W2 四格经独立审查确认证据充分；W3 rework guidance 因缺 foreign/old guidance 负例保持 PARTIAL；D resume checkpoint 因缺真实 pre-step/ready 捕获与多 revision 选择器反例保持 OPEN。冻结账本须等 T1 round2、S1 复审后统一重算，不能部分改写。
+- **S1 PT artifact binding 待独立复审。** 实施日志最终 72/72、100/100，但初次 71/72 与 producer fixture 修正历史保留；复审前不关闭 3 格，不把实施建议当独立结论。
+- **S1 复审已完成且主控复跑通过。** PT artifact 三格证据可用；冻结账本仍待 T1 round2 后统一重算。宽回归唯一失败是既有 DT rework 10s 超时，隔离还原 S1 源码同超时，判非 S1 回归。
+- **T1 round2 暴露两个真实根因，必须修复后才升级账本。** W3 rework guidance 与 acceptedReview 不同源：新 acceptedReview 指向新 review，guidance 仍是旧 `revision:t_review_completion_dt`，负例实证失败；需源码最小修复，不可删负例。D revision 未进入真实 recovery/pre-step：candidate archive 被 production resolver 拒绝，报 `candidate must be version 1 with a complete planBody and optional policyBody`；多 revision 反例未完成。当前最终复跑 2 failed / 7 passed exit1，不能从 21 升格。
+- **W3 guidance 已修复并复审通过；D selector 仍有真实源码缺口。** D fixture 已走真实 `approveAndResume + agent/pre-step` 正例；但两条 G2 反例实证旧 `activated` 遮蔽新 `requested`、旧 terminal checkpoint 遮蔽当前 interruption。已派 selector-only 源码包修复，未修前 D checkpoint 格保持 OPEN。
+
+## W3-G0 gate 权威阻塞（2026-11-27）
+
+- 独立复审 BLOCKED：`src/domain/legacy-execution-gate.ts` 虽已四分类且 27/27 通过，chain-create 仍与 `KanbanService.createChain` 非同权威，且 gate 接受裸 classification 对象可绕过 classifier。两项修复完成并复审前，不接线任何生产入口。
+- 20 入口仍无七维零副作用证据；G3-G0 未通过。W3 legacy 执行清退继续停止。
+
+### W3-G0 分类事实信任根（2026-11-27）
+
+- 复审 BLOCKED：`classificationFacts` 由 caller 传入，纯 domain gate 无法证明 facts 来自可信 receiver；自造 trusted admission/open-mode 事实仍可 ADMIT。机械全绿不关闭此 High。
+- 不继续纯 gate 封装循环；修复必须随真实入口接线完成：由 receiver 从自身 snapshot 派生 facts，公共 API 无受控 provider 时拒绝。尚未开始该接线，因此不允许 W3 legacy 执行清退。
+
+## W3-G0 gate 信任根复审中（2026-11-27）
+
+- 已修复公共 chain-create 伪造、跨链 task 绕过、裸 classificationFacts 伪造三类 High；实施验证 127/127、typecheck 0、diff-check 0。
+- 独立复审 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-g0-gate-trust-root-review/report.md` 尚未完成。复审通过前，生产入口仍不接线，G3-G0 未通过，W3 legacy 执行清退继续停止。
+
+## I19 startup re-wake source 未验收（2026-11-27）
+
+- 当前共享树有 I19 source 接线尝试，但不纳入候选：2 文件 34/34 的定向测试只证明局部行为，`final-tsc.log` 有 8 条编译错误；独立复审进行中。`createReceiverClassificationSource` 的 adapter 身份来自公开字符串参数，不能仅凭拒绝其他字符串证明调用者不可伪造。
+- G2 仍为 29 CLOSED / 30 PARTIAL / 4 OPEN，G3.0 尚未通过；按原 §5，W3 source package 不能放行。源码复审需据实际 diff 裁决，不以子代理未完成报告代替。
+- 继续 G2 自身缺口闭合。下一包为 S2 D delivery coverage/execution obligation 生产绑定，报告和审查通过前账本保持冻结。

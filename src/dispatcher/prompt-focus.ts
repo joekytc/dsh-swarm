@@ -200,7 +200,7 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
       : '';
     const bindings = contextBindingFactLines(view, context);
     const matrixField = 'MATRIX_NAVIGATION_CUES.' + view.role + '.' + context.effectiveScenario;
-    const matrixCue = '导航提示（仅定位，不代表状态或授权）：' + matrixField + '；'
+    const matrixCue = '导航提示（仅定位，不代表状态或授权）：'
       + MATRIX_NAVIGATION_CUES[view.role][context.effectiveScenario];
     const vAction = view.role === 'v' ? view.task.find(entry => entry.id === 'allowed-action') : undefined;
     const bodyContent = firstTaskBodyContent(context.task.body);
@@ -241,7 +241,7 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
           sourceFields: nextSourceFields,
         },
         {
-          label: '边界', text: bindings.lines.join('; '), sourceRefs: [],
+          label: '边界', text: bindings.lines.join('\n'), sourceRefs: [],
           sourceFields: unique([
             'RoleContractView.bindings[].{name,status,value}', 'RoleContractView.errorRoutes[].condition', 'RoleDeliveryContext.currentTarget',
             ...(view.role === 'd' ? ['runtime.deliveryAnchors[taskId].repoDir', 'runtime.deliveryAnchors[taskId].worktreeDir', 'runtime.deliveryAnchors[taskId].branch', 'runtime.deliveryAnchors[taskId].baseSha'] : []),
@@ -285,8 +285,7 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
     : action?.sourceRefs ?? (recovery ? recovery.sourceRefs : fallbackObjective?.sourceRefs ?? []);
   const v2VMatrixField = v2V ? 'MATRIX_NAVIGATION_CUES.v.' + view.scenario : undefined;
   const v2VNavigationCue = v2VMatrixField
-    ? '导航提示（仅定位，不代表状态或授权）：' + v2VMatrixField + '；'
-      + MATRIX_NAVIGATION_CUES.v[view.scenario]
+    ? '导航提示（仅定位，不代表状态或授权）：' + MATRIX_NAVIGATION_CUES.v[view.scenario]
     : undefined;
   const nextText = [actionText, v2VNavigationCue].filter(Boolean).join('；');
   const nextSourceFields = v2VMatrixField
@@ -301,7 +300,7 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
       { label: '目标', text: fallbackObjective?.text ?? 'unknown', sourceRefs: fallbackObjective?.sourceRefs ?? [] },
       { label: '状态', text: recoveryState + '; ' + issues.text, sourceRefs: stateRefs },
       { label: '下一步', text: nextText, sourceRefs: actionRefs, ...(nextSourceFields ? { sourceFields: nextSourceFields } : {}) },
-      { label: '边界', text: bindings.lines.join('; '), sourceRefs: [], sourceFields: ['bindings', 'errorRoutes', 'deliveryContext.currentTarget'] },
+      { label: '边界', text: bindings.lines.join('\n'), sourceRefs: [], sourceFields: ['bindings', 'errorRoutes', 'deliveryContext.currentTarget'] },
     ],
     movedTaskEntryIds,
     movedBindingNames: unique(bindings.names),
@@ -309,12 +308,14 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
 }
 
 export function promptFocusLines(projection: PromptFocusProjection): string[] {
-  return projection.facts.map(fact => {
-    const sourceFields = fact.sourceFields?.map(field => 'sourceField=' + field).join(' ');
-    const provenance = fact.sourceRefs.length > 0
-      ? '[sourceRefs: ' + fact.sourceRefs.join(', ')
-        + (sourceFields ? '; ' + sourceFields : '') + ']'
-      : '[source fields: ' + (sourceFields || 'unknown') + ']';
-    return '- ' + fact.label + '：' + fact.text + ' ' + provenance;
-  });
+  const lines: string[] = [];
+  for (const fact of projection.facts) {
+    const [head, ...rest] = fact.text.split('\n');
+    lines.push('- ' + fact.label + '：' + head
+      + (fact.sourceRefs.length ? ' [sourceRefs: ' + fact.sourceRefs.join(', ') + ']' : ''));
+    // One fact per line: a 300+ character boundary line cannot be checked
+    // against the contract when the bindings and routes are merged into it.
+    for (const part of rest) lines.push('  - ' + part);
+  }
+  return lines;
 }

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ToolArgsError, validateJsonSchemaValue, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 
-const MAX_CALLS_PER_SIGNATURE = 3;
+const MAX_CALLS_PER_SIGNATURE = 50;
 const MAX_CALLS_PER_TOOL = 50;
 
 /**
@@ -14,11 +14,11 @@ const MAX_CALLS_PER_TOOL = 50;
  * a perfectly legal long task.
  *
  * Constant arguments alone do NOT justify an exemption. `kanban_show` and `kanban_chain`
- * are also constant-argument tools, but repeatedly inspecting the same card or chain is
- * the signature of a model stuck in an inspection loop, so the guard must keep limiting
- * them. `kanban_complete` takes summary/metadata that differ per call, so its 3-call
- * signature limit only trips on a verbatim retry of the same failing write — exactly the
- * behavior that must be preserved.
+ * are also constant-argument tools, so they stay under the ordinary per-signature
+ * ceiling: a model stuck inspecting the same card still trips it. The locked ceiling is
+ * 50 for every plugin-owned tool, so a legal closeout correction sequence is not
+ * mistaken for a runaway loop; `kanban_complete` still trips on a verbatim retry of the
+ * same failing write.
  *
  * Budget derivation (2026-10-29 round 2). The heartbeat's only effect on the board is
  * appending a timestamp to `task.heartbeats` (src/domain/kanban-service.ts), and the
@@ -233,7 +233,7 @@ async function handleLimit(
   ceiling: 'counted' | 'total' = 'counted',
 ): Promise<never> {
   const limitMessage = kind === 'signature'
-    ? `同一工具与同一组参数最多调用 ${MAX_CALLS_PER_SIGNATURE} 次（含首次调用）；${toolName} 已达到 3 次上限。`
+    ? `同一工具与同一组参数最多调用 ${MAX_CALLS_PER_SIGNATURE} 次（含首次调用）；${toolName} 已达到 ${MAX_CALLS_PER_SIGNATURE} 次上限。`
     : `每个工具在单个会话最多调用 ${policy.maxCallsPerTool} 次（含参数变化）；${toolName} 已达到 ${policy.maxCallsPerTool} 次上限。`;
   const budgetKind = policy.minIntervalMs === undefined
     ? ''

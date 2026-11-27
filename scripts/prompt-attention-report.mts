@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { renderRoleContractDetailed } from '../src/dispatcher/contract-context.js';
-import { buildV2VContext } from '../src/dispatcher/v-orchestrator.js';
+import { buildV2VContext, buildV2VContextDetailed } from '../src/dispatcher/v-orchestrator.js';
 import { R20_PHASE_EXPECT, type ChainOrchestration, type VPhase } from '../src/dispatcher/phase-model.js';
 import { installRoleTools } from '../src/roles/toolsets.js';
 import { FileEventStore } from '../src/domain/event-store.js';
@@ -185,11 +185,11 @@ export function countRepeatedLineClusters(text: string): number {
   }
   return [...counts.values()].reduce((sum, count) => sum + Math.max(0, count - 1), 0);
 }
-function renderedMetrics(text: string, sourceSha256: string, expectedFacts: readonly string[] = []): VPromptMetrics {
+function renderedMetrics(text: string, sourceSha256: string, expectedFacts: readonly string[] = [], diagnosticFields: readonly string[] = []): VPromptMetrics {
   const normalized = normalizeMetricText(text);
   const lines = normalized.length === 0 ? [] : normalized.split('\n');
   const references = sortedUnique(normalized.match(/(?:ref|task|event|chain|orchestration|spec|phase|policy|plan|review):[A-Za-z0-9_.:/-]+/g) ?? []);
-  const fields = sortedUnique([...normalized.matchAll(/sourceField=([^\s]+)/g)].map(match => match[1]!));
+  const fields = sortedUnique([...diagnosticFields, ...[...normalized.matchAll(/sourceField=([^\s]+)/g)].map(match => match[1]!)]);
   const focusLine = lines.findIndex(line => line.trim() === '### 本轮焦点');
   const focusPosition = focusLine < 0 ? null : lines.slice(0, focusLine + 1).filter(line => line.trim().length > 0).length;
   return {
@@ -208,9 +208,10 @@ function renderedMetrics(text: string, sourceSha256: string, expectedFacts: read
  * Returns raw text only to the caller; the report never prints or stores it.
  */
 export function renderProductionFollowup(input: Parameters<typeof buildV2VContext>[0]): { text: string; metrics: VPromptMetrics } {
-  const text = buildV2VContext(input);
+  const rendered = buildV2VContextDetailed(input);
+  const text = rendered.text;
   const sourceSha256 = sha256(stableJson(currentFingerprints().productionTs));
-  return { text, metrics: renderedMetrics(text, sourceSha256, []) };
+  return { text, metrics: renderedMetrics(text, sourceSha256, [], rendered.focusDiagnostics.flatMap(fact => fact.sourceFields ?? [])) };
 }
 
 export function measurePromptMetrics(
@@ -218,7 +219,7 @@ export function measurePromptMetrics(
   rendered = renderRoleContractDetailed(cell.view),
   sourceSha256 = sha256(stableJson(currentFingerprints().productionTs)),
 ): PromptCellMetrics {
-  const { duplicateLineClusterCount: _lineDuplicates, factCoverage: _renderedFactCoverage, ...metrics } = renderedMetrics(rendered.text, sourceSha256);
+  const { duplicateLineClusterCount: _lineDuplicates, factCoverage: _renderedFactCoverage, ...metrics } = renderedMetrics(rendered.text, sourceSha256, [], rendered.focusDiagnostics.flatMap(fact => fact.sourceFields ?? []));
   return {
     role: cell.role,
     scenario: cell.scenario,

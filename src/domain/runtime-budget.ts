@@ -9,7 +9,7 @@ import { runtimeTargetKey } from './runtime-execution.js';
 
 export const DEFAULT_RUNTIME_POLICY: RuntimePolicySnapshot = Object.freeze({
   maxAttemptsPerRound: 3,
-  maxCallsPerToolPerRound: 20,
+  maxCallsPerToolPerRound: 50,
   unchangedFailureLimit: 3,
   closeoutReminders: 1,
   maxTrueGreenFailures: 5,
@@ -25,14 +25,25 @@ export const DEFAULT_RUNTIME_POLICY: RuntimePolicySnapshot = Object.freeze({
 });
 
 const RUNTIME_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  'kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view', 'wiki_read', 'wiki_search',
-  'read', 'glob', 'grep', 'ls', 'find', 'ocr_review',
+  'kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor',
+  'spec_card_view', 'wiki_read', 'wiki_search',
+  'ocr_review',
+]);
+
+const HOST_OWNED_TOOLS: ReadonlySet<string> = new Set([
+  'read', 'write', 'edit', 'bash', 'glob', 'grep', 'ls', 'find', 'todo_write', 'working_directory',
+  'create_worktree', 'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
 ]);
 
 /** Exact reviewed tool names only; new tools default to the ordinary round cap. */
-export function runtimeToolCounterClass(toolName: string): BoundRuntimeToolUse['use']['counterClass'] {
+export function runtimeToolCounterClass(toolName: string, argumentsValue?: unknown): BoundRuntimeToolUse['use']['counterClass'] {
+  if (toolName === 'kanban_complete') {
+    return argumentsValue !== null && typeof argumentsValue === 'object' && !Array.isArray(argumentsValue)
+      && (argumentsValue as Record<string, unknown>)['dryRun'] === true ? 'read-only' : 'closeout';
+  }
   if (toolName === 'kanban_heartbeat') return 'heartbeat';
   if (RUNTIME_READ_ONLY_TOOLS.has(toolName)) return 'read-only';
+  if (HOST_OWNED_TOOLS.has(toolName)) return 'host-owned';
   return 'ordinary';
 }
 
@@ -45,10 +56,11 @@ export function countToolUses(
   target: RuntimeTarget,
   roundId: string,
   toolName: string,
+  counterClass: BoundRuntimeToolUse['use']['counterClass'] = 'ordinary',
 ): number {
   let count = 0;
   for (const entry of uses instanceof Map ? uses.values() : uses) {
-    if (entry.use.counterClass === 'ordinary'
+    if (entry.use.counterClass === counterClass
       && entry.identity.roundId === roundId
       && entry.use.tool === toolName
       && sameTarget(entry.identity.target, target)) count++;
@@ -62,7 +74,7 @@ export function isToolCallAllowed(
   counterClass: BoundRuntimeToolUse['use']['counterClass'],
 ): boolean {
   if (!Number.isSafeInteger(usedCalls) || usedCalls < 0) return false;
-  if (counterClass !== 'ordinary') return true;
+  if (counterClass !== 'ordinary' && counterClass !== 'closeout') return true;
   return usedCalls < policy.maxCallsPerToolPerRound;
 }
 

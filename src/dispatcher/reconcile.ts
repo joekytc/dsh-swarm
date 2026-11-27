@@ -1,6 +1,7 @@
 import { logToFile } from './dispatcher-log.js';
 import type { KanbanService } from '../domain/kanban-service.js';
-import type { Task } from '../domain/types.js';
+import type { BoardState, Task } from '../domain/types.js';
+import { createReceiverClassificationSource, evaluateLegacyExecutionGate } from '../domain/legacy-execution-gate.js';
 
 /** 启动 reconcile：剔除事件流中已不存在的链的编排 entry（历史残留/外部 purge）。
  *  原地删除并返回被移除的 chainId 列表（调用方负责持久化与日志）。 */
@@ -23,11 +24,20 @@ export function collectExecutingChains(snap: { chains: Map<string, { status: str
 
 /** Await startup re-wakes so reconciliation reports only after every executing chain was attempted. */
 export async function startupRewakeExecutingChains(
-  snap: { chains: Map<string, { status: string }> },
+  snap: BoardState,
   wakeV: (chainId: string) => Promise<void>,
   log: (message: string) => void,
 ): Promise<void> {
+  const trusted = createReceiverClassificationSource(snap, 'src/dispatcher/reconcile.ts');
   await Promise.all(collectExecutingChains(snap).map(async chainId => {
+    const decision = evaluateLegacyExecutionGate(
+      { site: 'v-wake', kind: 'chain', chainId },
+      trusted,
+    );
+    if (decision.action !== 'admit') {
+      log('[startup-rewake] refused chain=' + chainId + ' reason=' + decision.reason);
+      return;
+    }
     log('[startup-rewake] executing chain=' + chainId);
     try {
       await wakeV(chainId);

@@ -19,6 +19,8 @@ import { runtimeControlFor } from "../../src/services/runtime-control.js";
 import type { RuntimeQuiescenceHost } from "../../src/services/runtime-host-quiescence.js";
 import { resolveRoleContractView } from "../../src/dispatcher/contract-view.js";
 import { renderRoleContract } from "../../src/dispatcher/contract-context.js";
+import { createTaskSetup } from "../../src/dispatcher/runner-setup.js";
+import { runtimeAttemptKey, type RuntimeIdentity } from "../../src/domain/runtime-execution.js";
 
 const RISK_KEYS = [
   "security-data", "shared-contract", "state-concurrency",
@@ -46,10 +48,11 @@ async function v2Chain(
   artifacts: MemoryExecutionArtifacts = new MemoryExecutionArtifacts(),
   withRepoAttachment = false,
   claimDelivery = true,
+  baselineSha: string | null = null,
 ) {
   service.setContractArtifactStore(artifacts);
   const policyBody: PolicyBody = {
-    repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: "feature/contracts" },
+    repo: { repoDir: dir, commonGitDir: null, baselineSha, targetBranch: "feature/contracts" },
     targets: [{ id: "target-a", text: "Preserve behavior", mandatory: true }],
     runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
     verificationRequirements: [{ targetId: "target-a", layer: "unit", method: "automated", gapId: null }],
@@ -134,15 +137,17 @@ async function persistDRun(
   inputDigest: string,
   exitCode = 0,
 ) {
-  const task = service.snapshotSync().tasks.get(taskId)!;
-  const active = service.snapshotSync().contracts!.active.get(task.chainId)!;
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId)!;
+  const active = state.contracts!.active.get(task.chainId)!;
+  const activePolicy = state.contracts!.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
   const stdoutRef = {
     path: `runs/${runId}/stdout.log`,
     sha256: canonicalDigest({ runId, inputDigest }),
     mediaType: "text/plain", complete: true,
   };
   const codeState = {
-    repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: "feature/contracts" },
+    repo: activePolicy.body.repo,
     worktreeDir: dir, branch: "feature/contracts", headSha: "a".repeat(40),
     inputs: [stdoutRef], inputCoverage: "complete" as const, inputDigest,
   };
@@ -185,6 +190,84 @@ async function prepareRevisionControl(
   const prepared = await runtimeControlFor(service).prepareRevisionApproval(candidateId, approval, neverLaunchedHost());
   if (!prepared.ok) throw new Error(`revision approval control unavailable: ${prepared.code} ${prepared.detail}`);
   return prepared.control;
+}
+
+async function revisionPreStepRuntime(service: KanbanService, dir: string, identity: RuntimeIdentity) {
+  if (identity.target.kind !== "task") throw new Error("revision pre-step requires a task target");
+  const task = service.snapshotSync().tasks.get(identity.target.taskId);
+  if (!task) throw new Error("revision pre-step task is unavailable");
+  const tools = new Map<string, unknown>();
+  const toolRegistry = {
+    register(definition: { name?: string }) {
+      if (definition.name) tools.set(definition.name, definition);
+      return () => tools.delete(definition.name ?? "");
+    },
+    get(name: string) {
+      return tools.get(name);
+    },
+    schemas() {
+      return [...tools.keys()].map(name => ({ name }));
+    },
+    guard() {
+      return () => {};
+    },
+    restrict() {
+      return () => {};
+    },
+  };
+  const handlers = new Map<string, unknown>();
+  const agentCtx = {
+    tools: toolRegistry,
+    get(name: string) {
+      if (name === "tools") return toolRegistry;
+      if (name === "agentPresets") return { mount: async () => undefined };
+      return undefined;
+    },
+    on(name: string, handler: unknown) {
+      handlers.set(name, handler);
+      return () => handlers.delete(name);
+    },
+    effect(register: () => () => void) {
+      return register();
+    },
+  };
+  const setup = createTaskSetup({
+    ctx: { get: () => undefined } as never,
+    kanban: service,
+    wiki: {} as never,
+    configProvider: {
+      getEffective: () => ({ roles: { models: {} }, mode: "remote", wikiVault: {} }),
+      mode: "remote",
+    } as never,
+  }, {
+    task,
+    taskId: task.id,
+    isDExecute: true,
+    dRepo: dir,
+    sessionCwd: dir,
+    runtimeIdentity: identity,
+    getRuntimeActivationContext: () => ({
+      roleContextDigest: "a".repeat(64),
+      taskFactsDigest: "b".repeat(64),
+      contractRefs: [],
+    }),
+  });
+  const agent = {
+    id: identity.sessionId,
+    status: "idle" as "idle" | "running",
+    session: { header: { id: identity.sessionId }, seq: 20, append() {} },
+    cancel() {
+      this.status = "idle";
+    },
+    whenIdle: async () => undefined,
+  };
+  await setup(agentCtx as never, agent as never);
+  const preStep = handlers.get("agent/pre-step");
+  expect(preStep).toBeTypeOf("function");
+  return {
+    agent,
+    preStep: preStep as (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>,
+  };
 }
 
 describe("v2 D method revision request (T08 D-1)", () => {
@@ -436,7 +519,7 @@ describe("v2 D method revision request (T08 D-1)", () => {
     }
   });
 
-  it("drives the recovery service from the production ports (T08 D-3)", async () => {
+  it("drives the recovery service from production ports and activates only after Host pre-step (T08 D-3)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-recovery-ports-"));
     const service = new KanbanService(
       new FileEventStore(dir), undefined,
@@ -444,14 +527,15 @@ describe("v2 D method revision request (T08 D-1)", () => {
       undefined, () => "acceptance",
     );
     try {
-      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir);
+      const baseSha = "c".repeat(40);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, true, baseSha);
       // The current code digest comes from a persisted run for this D task.
       const stdoutRef = {
         path: "runs/ports/stdout.log", sha256: "d".repeat(64),
         mediaType: "text/plain", complete: true,
       };
       const codeState = {
-        repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: "feature/contracts" },
+        repo: { repoDir: dir, commonGitDir: null, baselineSha: baseSha, targetBranch: "feature/contracts" },
         worktreeDir: dir, branch: "feature/contracts", headSha: "a".repeat(40),
         inputs: [stdoutRef], inputCoverage: "complete" as const,
         inputDigest: "e".repeat(64),
@@ -574,15 +658,63 @@ describe("v2 D method revision request (T08 D-1)", () => {
         kanban: service, chainId: chain.id, taskId: d.id, role: "d",
         runtimeDispositionControl,
         activate: async request => {
-          // Stand in for the dispatcher's persisted claim event; the callback
-          // reports success only after KanbanService confirms the running task.
-          await service.claimTask(request.taskId, "system");
-          await service.recordRevisionActivation({ candidateId: candidate.id, outcome: "activated" }, "system");
-          return { claimed: service.snapshotSync().tasks.get(request.taskId)?.status === "running" };
+          const target = { kind: "task" as const, chainId: request.chainId, taskId: request.taskId };
+          const round = await service.openRuntimeRound(target);
+          const identity = await service.reserveRuntimeAttempt(target, round.id);
+          await service.bindRuntimeDeliveryAnchor(identity, {
+            repoDir: dir,
+            commonGitDir: join(dir, ".git"),
+            worktreeDir: dir,
+            branch: "feature/contracts",
+            baseSha,
+            sourceTaskId: d.reworkOfTaskId ?? null,
+            initialStatusSha256: "f".repeat(64),
+            initialFiles: [],
+          });
+          const runtime = await revisionPreStepRuntime(service, dir, identity);
+
+          // Session setup creates the Agent but must not certify activation.
+          expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready");
+          expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+          const signal = new AbortController().signal;
+          const payload = { agent: runtime.agent, turn: 1, step: 1, signal, messages: [] };
+          expect(await runtime.preStep(payload, async () => ({ kind: "reject" }))).toEqual({ kind: "reject" });
+          expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+          const cancelled = new AbortController();
+          cancelled.abort();
+          await expect(runtime.preStep({ ...payload, signal: cancelled.signal }, async () => ({ kind: "enter", messages: [] })))
+            .rejects.toThrow(/activation cancelled/);
+          expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+
+          const entered = await Promise.all([
+            runtime.preStep(payload, async () => ({ kind: "enter", messages: [] })),
+            runtime.preStep({ ...payload, step: 2 }, async () => ({ kind: "enter", messages: [] })),
+          ]);
+          expect(entered).toEqual([
+            expect.objectContaining({ kind: "enter" }),
+            expect.objectContaining({ kind: "enter" }),
+          ]);
+          const activated = service.snapshotSync();
+          expect(activated.tasks.get(d.id)?.status).toBe("running");
+          expect(activated.runtime.attempts.get(runtimeAttemptKey(identity))?.status).toBe("active");
+          expect(activated.events.filter(event => event.kind === "runtime/attempt-started")).toHaveLength(1);
+          expect(activated.contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("activated");
+          const activationEvents = activated.events.filter(event => event.kind === "contract/recovery-checkpoint"
+            && (event.payload as { checkpoint?: { requestId?: string; step?: string } }).checkpoint?.requestId === `revision:${candidate.id}`
+            && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "activated");
+          expect(activationEvents).toHaveLength(1);
+
+          expect(service.snapshotSync().events.filter(event => event.kind === "contract/recovery-checkpoint"
+            && (event.payload as { checkpoint?: { requestId?: string; step?: string } }).checkpoint?.requestId === `revision:${candidate.id}`
+            && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "activated")).toHaveLength(1);
+          return { claimed: true };
         },
       });
       const approvalRecovery = createContractRecovery(approvalPorts);
       const approvalResult = await approvalRecovery.approveAndResume(candidate.id, approval);
+      if (!approvalResult.ok) {
+        throw new Error(`revision activation failed: ${approvalResult.code} ${approvalResult.nextAction}`);
+      }
       expect(approvalResult).toMatchObject({ ok: true, value: { step: "activated" } });
 
       // The approval batch rebinds the blocked task to a claimable state.
@@ -595,6 +727,226 @@ describe("v2 D method revision request (T08 D-1)", () => {
       expect(await approvalPorts.readActivationStatus(activationRequest)).toEqual({
         kind: "claimed", activation: activationRequest,
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a ready checkpoint recoverable after activation failure and a late settled pre-step", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-late-pre-step-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")),
+      undefined, () => "acceptance",
+    );
+    try {
+      const baseSha = "c".repeat(40);
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, true, baseSha);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-late-pre-step", "run-late-pre-step", "a".repeat(64));
+      const newBody: PlanBody = {
+        ...planBody,
+        items: [{ ...planBody.items[0]!, argv: ["test", "--", "item-a.test.ts", "--late"] }],
+      };
+      const revisionProposal = { version: 1 as const, planBody: newBody };
+      const candidate: RevisionCandidateRecord = {
+        id: "rev-late-pre-step",
+        ref: { id: "rev-late-pre-step", revision: 1, digest: canonicalDigest(revisionProposal) },
+        artifact: await artifacts.putJson({
+          failureEvidence: "the approved method cannot be used after the late Host turn",
+          candidate: revisionProposal,
+          impact: "one verification command changes",
+          reason: "preserve the exact Host activation boundary",
+        }),
+        requestingTaskId: d.id,
+        policyRef,
+        planRef,
+        codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure" }, "d");
+      const approval = {
+        id: "approval-late-pre-step", requestId: "approval-request-late-pre-step",
+        candidateDigest: candidate.ref.digest,
+        context: {
+          kind: "amendment" as const, chainId: chain.id, taskId: d.id,
+          policyRef, planRef, codeDigest: candidate.codeDigest,
+        },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
+      const ports = createContractRecoveryPorts({
+        kanban: service,
+        chainId: chain.id,
+        taskId: d.id,
+        role: "d",
+        runtimeDispositionControl,
+      });
+      const pending = await createContractRecovery(ports).approveAndResume(candidate.id, approval);
+      expect(pending).toMatchObject({ ok: false, code: "activation-pending" });
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready");
+      expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.bindRuntimeDeliveryAnchor(identity, {
+        repoDir: dir,
+        commonGitDir: join(dir, ".git"),
+        worktreeDir: dir,
+        branch: "feature/contracts",
+        baseSha,
+        sourceTaskId: d.reworkOfTaskId ?? null,
+        initialStatusSha256: "f".repeat(64),
+        initialFiles: [],
+      });
+      const runtime = await revisionPreStepRuntime(service, dir, identity);
+      expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("ready");
+      expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+
+      await persistDRun(
+        service,
+        dir,
+        d.id,
+        newBody,
+        "request-late-pre-step-after-approval",
+        "run-late-pre-step-after-approval",
+        "d".repeat(64),
+      );
+      await expect(runtime.preStep({
+        agent: runtime.agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+      }, async () => ({ kind: "enter", messages: [] }))).rejects.toThrow(/request-bound current code digest/);
+      const failedActivation = service.snapshotSync();
+      expect(failedActivation.tasks.get(d.id)?.status).toBe("running");
+      expect(failedActivation.runtime.attempts.get(runtimeAttemptKey(identity))?.status).toBe("active");
+      expect(failedActivation.contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+
+      await service.interruptRuntime(identity, {
+        id: "late-revision-pre-step",
+        identity,
+        target,
+        code: "tool-limit",
+        category: "session-protocol",
+        source: "tool",
+        confidence: "verified",
+        detail: "revision activation must not follow a settled attempt",
+        evidenceRefs: [],
+      });
+      expect(service.snapshotSync().runtime.attempts.get(runtimeAttemptKey(identity))?.status).toBe("settled");
+
+      expect(await runtime.preStep({
+        agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [],
+      }, async () => ({ kind: "enter", messages: [] }))).toMatchObject({ kind: "enter" });
+      const state = service.snapshotSync();
+      expect(state.tasks.get(d.id)?.status).toBe("interrupted");
+      expect(state.contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+      expect(state.events.filter(event => event.kind === "contract/recovery-checkpoint"
+        && (event.payload as { checkpoint?: { requestId?: string; step?: string } }).checkpoint?.requestId === `revision:${candidate.id}`
+        && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "activated")).toHaveLength(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails loudly when multiple ready revision checkpoints target the same D task", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-multiple-ready-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")),
+      undefined, () => "acceptance",
+    );
+    try {
+      const baseSha = "c".repeat(40);
+      const { chain, d, artifacts, planBody } = await v2Chain(service, dir, undefined, false, true, baseSha);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-multiple-ready", "run-multiple-ready", "a".repeat(64));
+      let currentPlanBody = planBody;
+      const candidates: string[] = [];
+
+      for (const label of ["one", "two"] as const) {
+        const state = service.snapshotSync();
+        const active = state.contracts!.active.get(chain.id)!;
+        if (!active.planRef) throw new Error("multiple-ready fixture requires an active plan");
+        const nextBody: PlanBody = {
+          ...currentPlanBody,
+          items: [{
+            ...currentPlanBody.items[0]!,
+            argv: ["test", "--", "item-a.test.ts", "--" + label],
+          }],
+        };
+        const proposal = { version: 1 as const, planBody: nextBody };
+        const candidate: RevisionCandidateRecord = {
+          id: `rev-multiple-${label}`,
+          ref: { id: `rev-multiple-${label}`, revision: 1, digest: canonicalDigest(proposal) },
+          artifact: await artifacts.putJson({
+            failureEvidence: `the ${label} method cannot continue`,
+            candidate: proposal,
+            impact: "one verification command changes",
+            reason: "exercise multiple ready recovery checkpoints",
+          }),
+          requestingTaskId: d.id,
+          policyRef: active.policyRef,
+          planRef: active.planRef,
+          codeDigest: codeState.inputDigest,
+        };
+        await service.requestRevision({ taskId: d.id, candidate, reason: "method-failure " + label }, "d");
+        const approval = {
+          id: `approval-multiple-${label}`, requestId: `approval-request-multiple-${label}`,
+          candidateDigest: candidate.ref.digest,
+          context: {
+            kind: "amendment" as const,
+            chainId: chain.id,
+            taskId: d.id,
+            policyRef: active.policyRef,
+            planRef: active.planRef,
+            codeDigest: candidate.codeDigest,
+          },
+          decision: "approved" as const,
+          source: "userQuestions" as const,
+          answeredAt: 10,
+        };
+        const runtimeDispositionControl = await prepareRevisionControl(service, candidate.id, approval);
+        const ports = createContractRecoveryPorts({
+          kanban: service,
+          chainId: chain.id,
+          taskId: d.id,
+          role: "d",
+          runtimeDispositionControl,
+        });
+        const pending = await createContractRecovery(ports).approveAndResume(candidate.id, approval);
+        expect(pending).toMatchObject({ ok: false, code: "activation-pending" });
+        expect(service.snapshotSync().contracts!.recoveries.get(`revision:${candidate.id}`)?.step).toBe("ready");
+        candidates.push(candidate.id);
+        const approved = service.snapshotSync().contracts!.active.get(chain.id)!;
+        currentPlanBody = service.snapshotSync().contracts!.plans.get(
+          `${approved.planRef!.id}:${approved.planRef!.revision}`,
+        )!.body;
+      }
+
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.bindRuntimeDeliveryAnchor(identity, {
+        repoDir: dir,
+        commonGitDir: join(dir, ".git"),
+        worktreeDir: dir,
+        branch: "feature/contracts",
+        baseSha,
+        sourceTaskId: d.reworkOfTaskId ?? null,
+        initialStatusSha256: "f".repeat(64),
+        initialFiles: [],
+      });
+      const runtime = await revisionPreStepRuntime(service, dir, identity);
+      await expect(runtime.preStep({
+        agent: runtime.agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+      }, async () => ({ kind: "enter", messages: [] }))).rejects.toThrow(/multiple ready revision activations/);
+
+      const state = service.snapshotSync();
+      expect(state.tasks.get(d.id)?.status).toBe("running");
+      expect(state.runtime.attempts.get(runtimeAttemptKey(identity))?.status).toBe("active");
+      for (const candidateId of candidates) {
+        expect(state.contracts!.recoveries.get(`revision:${candidateId}`)?.step).toBe("ready");
+        expect(state.events.filter(event => event.kind === "contract/recovery-checkpoint"
+          && (event.payload as { checkpoint?: { requestId?: string; step?: string } }).checkpoint?.requestId === `revision:${candidateId}`
+          && (event.payload as { checkpoint?: { step?: string } }).checkpoint?.step === "activated")).toHaveLength(0);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

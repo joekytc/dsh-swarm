@@ -101,7 +101,7 @@ describe('C - V2 V tool surface has no self-block channel', () => {
   it('adopted V2 chain: V does not register kanban_block', async () => {
     expect(await vTools(2)).not.toContain('kanban_block');
   });
-  it('legacy chain: V keeps kanban_block', async () => {
-    expect(await vTools(null)).toContain('kanban_block');
+  it('legacy chain: V still has no self-block channel', async () => {
+    expect(await vTools(null)).not.toContain('kanban_block');
   });
 });

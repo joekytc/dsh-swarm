@@ -188,7 +188,7 @@ describe('runtime host quiescence', () => {
     })).rejects.toThrow(/descendant activity remains/i);
   });
 
-  it('drains old continuable children through the exact live parent and records released child ids', async () => {
+  it.each(['drainChildren', 'drainContinuableChildren'] as const)('uses %s on the exact live parent and records released child ids', async method => {
     const root = {
       id: 'kbn-task-runtime-parent',
       status: 'running' as 'running' | 'idle',
@@ -220,7 +220,8 @@ describe('runtime host quiescence', () => {
       },
       subagents: {
         listDescendants: async () => descendants.map(entry => ({ ...entry })),
-        drainContinuableChildren: async (parent: unknown, childIds: string[]) => {
+        [method]: async function (parent: unknown, childIds: string[]) {
+          expect(this).toBe(host.subagents);
           drained.push({ parent, childIds: [...childIds] });
           liveAgents = [root];
           descendants = descendants.map(entry => ({ ...entry, activity: 'inactive' }));

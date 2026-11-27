@@ -18,7 +18,7 @@ import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installe
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
 import { markRoleComposition, type SetupAgent } from './session-identity.js';
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
-import { runtimeAttemptKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
+import { runtimeAttemptKey, runtimeTargetKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
 import {
   bindRuntimeIdentity, bindRuntimeToolCall, clearRuntimeToolCall,
   runtimeIdentityForAgent, runtimeIdentityForToolCall,
@@ -99,6 +99,45 @@ export function createTaskSetup(
           evidenceRefs: [`session:${identity.sessionId}:call:${callId}`],
         });
       };
+      let revisionActivationInFlight: Promise<void> | undefined;
+      const activateReadyRevisionCheckpoint = (identity: RuntimeIdentity): Promise<void> => {
+        if (revisionActivationInFlight) return revisionActivationInFlight;
+        revisionActivationInFlight = (async () => {
+          if (task.assignee !== 'd' || task.mode !== 'execute' || identity.target.kind !== 'task'
+            || identity.target.chainId !== task.chainId || identity.target.taskId !== task.id) return;
+          const state = deps.kanban.snapshotSync();
+          const currentTask = state.tasks.get(task.id);
+          const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
+          const current = state.runtime.currentByTarget.get(runtimeTargetKey(identity.target));
+          if (!currentTask || currentTask.chainId !== task.chainId || currentTask.assignee !== 'd'
+            || currentTask.mode !== 'execute' || currentTask.status !== 'running'
+            || currentTask.sessionId !== identity.sessionId
+            || state.chains.get(task.chainId)?.executionContractVersion !== 2
+            || !attempt || attempt.status !== 'active'
+            || !current || current.roundId !== identity.roundId || current.attemptId !== identity.attemptId
+            || current.interruptionId || !state.contracts) return;
+          const readyRequests = [...state.contracts.revisionRequests.values()].filter(request => {
+            if (request.chainId !== task.chainId || request.taskId !== task.id) return false;
+            const recovery = state.contracts!.recoveries.get(`revision:${request.candidate.id}`);
+            return recovery?.step === 'ready'
+              && recovery.taskId === task.id
+              && recovery.candidateRef.id === request.candidate.ref.id
+              && recovery.candidateRef.revision === request.candidate.ref.revision
+              && recovery.candidateRef.digest === request.candidate.ref.digest;
+          });
+          if (readyRequests.length === 0) return;
+          if (readyRequests.length !== 1) {
+            throw new Error('multiple ready revision activations are pending for this D task');
+          }
+          await deps.kanban.recordRevisionActivation({
+            candidateId: readyRequests[0]!.candidate.id,
+            outcome: 'activated',
+          }, 'system');
+        })().finally(() => {
+          revisionActivationInFlight = undefined;
+        });
+        return revisionActivationInFlight;
+      };
       scoped.on('agent/pre-step', async (payload, next) => {
         const decision = await next();
         if (decision.kind !== 'enter') return decision;
@@ -112,6 +151,7 @@ export function createTaskSetup(
         await deps.kanban.activateRuntimeAttempt(
           identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
         );
+        await activateReadyRevisionCheckpoint(identity);
         return decision;
       });
       scoped.on('tools/execute', async (execution, next) => {
@@ -148,8 +188,8 @@ export function createTaskSetup(
             tool: execution.name,
             signatureDigest,
             contextDigest: runtimeContextDigest,
-            counterClass: runtimeToolCounterClass(execution.name),
-          });
+            counterClass: runtimeToolCounterClass(execution.name, execution.arguments),
+          }, execution.arguments);
           if (!admission.allowed) {
             if (admission.code === 'duplicate-call') await interruptToolProtocol(identity, callId, admission.detail);
             throw new Error(`[runtime:${admission.code}] ${admission.detail}`);

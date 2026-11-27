@@ -348,6 +348,36 @@ describe('KanbanService runtime lifecycle', () => {
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
   });
 
+  it('continues a stale-reclaim block using the runtime condition proof', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+    await service.settleRuntimeAttempt(identity, 'failure', [], {
+      code: 'task-blocked', category: 'session-protocol', detail: 'stale-reclaim',
+    });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+
+    const result = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'stale-reclaim-continue', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'heartbeat recovery verified',
+    }, 'authenticated-board-peer', host);
+
+    expect(result).toMatchObject({ ok: true, roundId: expect.any(String), disposition: 'continue' });
+    const receipt = service.snapshotSync().events.findLast(event => event.taskId === task.id && event.kind === 'task/unblocked');
+    expect(receipt?.payload.runtimeDisposition).toMatchObject({
+      blockEpochId: epoch,
+      condition: { kind: 'runtime-stale-reclaimed' },
+    });
+  });
+
   it('keeps a V2 card interrupted when its exact Host Agent is unavailable', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

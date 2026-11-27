@@ -6,6 +6,7 @@ import { matchesOcrBlockBinding, recheckOcrBlock } from './ocr-block-recheck.js'
 import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
+  RuntimePolicySnapshot, RuntimeStaleReclaimCondition,
   RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
@@ -87,7 +88,11 @@ function isVerifiedRevisionApprovalControl(control: RuntimeBlockedDispositionCon
 function isVerifiedBlockedDispositionControl(control: RuntimeBlockedDispositionControl, state?: BoardState): boolean {
   if (typeof control !== 'object' || control === null || !verifiedBlockedDispositions.has(control)) return false;
   if (control.revisionApproval) return !state || isVerifiedRevisionApprovalControl(control, state);
-  return !state || (!!control.condition && matchesOcrBlockBinding(state, control.condition.binding));
+  if (!state) return !!control.condition;
+  if (!control.condition) return false;
+  return control.condition.kind === 'ocr-preflight-available'
+    ? matchesOcrBlockBinding(state, control.condition.binding)
+    : true;
 }
 
 function replayContinueResult(
@@ -148,6 +153,18 @@ export class RuntimeControlService {
     this.kanban = kanban;
     kanban.setRuntimeControlVerifier(isVerifiedRuntimeControl);
     kanban.setRuntimeBlockedDispositionVerifier(isVerifiedBlockedDispositionControl);
+  }
+
+  /** Human board entry for the audited old-chain policy upgrade. */
+  upgradePolicyFromBoard(input: {
+    chainId: string;
+    requestId: string;
+    expectedPolicyDigest: string;
+    expectedInterruptionId?: string;
+    reason: string;
+    policySnapshot: RuntimePolicySnapshot;
+  }): Promise<RuntimePolicySnapshot> {
+    return this.kanban.upgradeRuntimePolicy(input, 'human');
   }
 
   continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
@@ -359,17 +376,34 @@ export class RuntimeControlService {
     if (!blockEvent || !blockEpoch || blockEpoch['id'] !== expectedBlockEpochId) {
       return { ok: false, code: 'stale-block', detail: 'the blocked task has a different current epoch' };
     }
-    // Re-run only the specific preflight that caused this block. A successful
-    // version probe is not evidence that a future OCR review will succeed.
-    const recheck = await recheckOcrBlock({ readAllSync: () => this.kanban.snapshotSync().events }, taskId);
-    if (!recheck.ok || !recheck.probe.binPath || !isAbsolute(recheck.probe.binPath) || !recheck.probe.version.trim()) {
-      return { ok: false, code: 'condition-unverified', detail: 'the current blocker has no verified resolution proof' };
-    }
-    const condition = {
-      kind: 'ocr-preflight-available' as const, binding: recheck.binding,
-      version: recheck.probe.version, binPath: recheck.probe.binPath, checkedAt: Date.now(),
-    };
     const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
+    const blockReason = String(blockEvent.payload['reason'] ?? '');
+    let condition: RuntimeStaleReclaimCondition | {
+      kind: 'ocr-preflight-available';
+      binding: ReturnType<typeof recheckOcrBlock> extends Promise<infer R> ? R extends { binding: infer B } ? B : never : never;
+      version: string;
+      binPath: string;
+      checkedAt: number;
+    };
+    if (blockReason.startsWith('stale-reclaim:')) {
+      if (!previousIdentity) {
+        return { ok: false, code: 'condition-unverified', detail: 'the stale-reclaim block has no runtime owner' };
+      }
+      condition = {
+        kind: 'runtime-stale-reclaimed',
+        binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
+        checkedAt: Date.now(),
+      };
+    } else {
+      const recheck = await recheckOcrBlock({ readAllSync: () => this.kanban.snapshotSync().events }, taskId);
+      if (!recheck.ok || !recheck.probe.binPath || !isAbsolute(recheck.probe.binPath) || !recheck.probe.version.trim()) {
+        return { ok: false, code: 'condition-unverified', detail: 'the current blocker has no verified resolution proof' };
+      }
+      condition = {
+        kind: 'ocr-preflight-available' as const, binding: recheck.binding,
+        version: recheck.probe.version, binPath: recheck.probe.binPath, checkedAt: Date.now(),
+      };
+    }
     let quiescence: RuntimeBlockedDispositionQuiescence;
     if (previousIdentity) {
       try {

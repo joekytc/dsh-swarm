@@ -77,6 +77,7 @@ export interface RoleContractRecovery {
         code: string;
         category: string;
         detail: string;
+        scope?: 'current' | 'previous';
     } | null;
     /** Why the task was blocked. This is the block reason, not the unblock
      *  decision — the two are separate persisted facts. */
@@ -252,6 +253,7 @@ export interface DeliveryDescriptor {
 /** 交付对象相对 handoff 的挂载位置。 */
 export type DeliveryMount = 'metadata';
 export declare const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema;
+export declare function describeDeliveryRule(id: DeliveryRuleId): string;
 /** Descriptor-bound P validation shared by completion tooling and production receivers. */
 export declare function validatePDeliveryAgainstDescriptor(payload: unknown, context: RoleDeliveryContext): string[];
 /** The W completion receipt must describe the publication recorded by the trusted writer. */
@@ -259,3 +261,12 @@ export declare function validatePublicationDeliveryAgainstDescriptor(role: 'w2' 
 /** Receives descriptor-bound P/D/PT/DT deliveries and applies the shared role rules. */
 export declare function validateV2RoleDelivery(role: V2ReceivingRole, payload: unknown, context: RoleDeliveryContext): string[];
 export declare function describeRoleDelivery(role: RoleContractRole, context: RoleDeliveryContext): DeliveryDescriptor;
+/**
+ * A complete shape the role can start from without inventing the outer keys.
+ *
+ * Semantic values are placeholders on purpose: the skeleton teaches structure,
+ * while the real plan/evidence still has to come from the task. Bindings that
+ * the system already owns are filled from the contract, never asked back from
+ * the model.
+ */
+export declare function buildDeliverySkeleton(role: RoleContractRole, context: RoleDeliveryContext, descriptor: DeliveryDescriptor): Readonly<Record<string, unknown>>;

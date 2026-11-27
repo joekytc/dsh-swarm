@@ -5,7 +5,7 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, KanbanEvent, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import type { RoleContractView } from '../domain/role-contract.js';
-import { renderRoleContract } from './contract-context.js';
+import { renderRoleContractDetailed } from './contract-context.js';
 import { handleReviewCompletion } from './review-convergence.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
@@ -268,7 +268,7 @@ function v2PublicationProjection(
 }
 
 /** Render the V2 orchestrator contract from one persisted board snapshot. */
-export function buildV2VContext(input: {
+export function buildV2VContextDetailed(input: {
   state: BoardState;
   chainId: string;
   phase: VPhase;
@@ -280,7 +280,7 @@ export function buildV2VContext(input: {
   ptReason: string;
   ptSuggestions: ReviewEvidence['issues'];
   blockedTasks?: readonly Task[];
-}): string {
+}) {
   const { state, chainId, phase, expect, parents, specCard, orch, configProvider, ptReason, ptSuggestions } = input;
   const blockedTasks = input.blockedTasks ?? [];
   const blockedReview = blockedTasks.length > 0;
@@ -417,7 +417,7 @@ export function buildV2VContext(input: {
       delivery: [
         vEntry('worker-body-contract', blockedReview
           ? 'No worker task body is created in this turn; comment only on blocked tasks.'
-          : 'Worker task body headings, in order: 本轮任务 → 依据与边界 → 交付与受阻处理. Use the current facts above; keep unknown values explicit.', [`phase:${phase}`]),
+          : 'Worker task body 只写阶段目标、范围、任务独有约束、验收或问题引用；不要复制 V 的 goal/increment 交付段、worker required/schema 或完整 policy/plan/spec。角色合同与绑定由系统提供；未知事实保持明确，不要猜测。', [`phase:${phase}`]),
         vEntry('stage-delivery', phaseInstruction || 'stage-specific delivery instruction=unknown', [`phase:${phase}`]),
         ...(!blockedReview && ptSuggestions.length > 0
           ? [vEntry('pt-nonblocking-advice', `## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n${formatIssues(ptSuggestions)}`, ['review:pt-pass'], 'agent', 'unknown')]
@@ -447,7 +447,11 @@ export function buildV2VContext(input: {
     ],
     specCard, policy, plan: planProjection, ...(publication ? { publication } : {}),
   });
-  return renderRoleContract(view);
+  return renderRoleContractDetailed(view);
+}
+
+export function buildV2VContext(input: Parameters<typeof buildV2VContextDetailed>[0]): string {
+  return buildV2VContextDetailed(input).text;
 }
 
 export class VOrchestrator {
@@ -952,6 +956,15 @@ export class VOrchestrator {
 
       // 语义父任务：从链上已终态任务推断当前阶段的输入来源（如 pt→p、w2→p、d→w2、dt→d），
       // 使 V 建卡显式携带 parents；即便 V 漏填，createTask 兜底也会自动补上（双保险）。
+      if (v2) {
+        const action = nextContractAction({ board: state, cursor: orch }, chainId);
+        if (action.kind === 'wait') {
+          orch.waitingOn = 'task/completed';
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          return;
+        }
+      }
       let parents = resolveTaskParents(state.tasks.values(), chainId, expect.assignee, expect.mode);
       if (v2 && orch.phase === 'w2') {
         const action = nextContractAction({ board: state, cursor: orch }, chainId);

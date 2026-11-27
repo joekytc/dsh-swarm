@@ -108,6 +108,14 @@ export function WorkflowRail(props: {
   const [mergeError, setMergeError] = useState<string | null>(null);
   const [mergeBusy, setMergeBusy] = useState(false);
   const [mergeOk, setMergeOk] = useState(false);
+  // The success auto-close timers must not fire after the rail unmounts: a
+  // late setState on a torn-down environment throws an unhandled error.
+  const reopenTimer = useRef<number | null>(null);
+  const mergeTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (reopenTimer.current !== null) window.clearTimeout(reopenTimer.current);
+    if (mergeTimer.current !== null) window.clearTimeout(mergeTimer.current);
+  }, []);
   const confirmingMergeView = confirmingMergeChainId ? props.chains.find((view) => view.chain.id === confirmingMergeChainId) : undefined;
   const reopeningView = reopeningChainId ? props.chains.find((v) => v.chain.id === reopeningChainId) : undefined;
   const closeReopen = () => {
@@ -128,7 +136,11 @@ export function WorkflowRail(props: {
     try {
       await props.onReopenChain?.(reopeningChainId, reopenReason.trim());
       setReopenOk(true); // 明确成功反馈，800ms 后自动关闭
-      window.setTimeout(() => closeReopen(), 800);
+      if (reopenTimer.current !== null) window.clearTimeout(reopenTimer.current);
+      reopenTimer.current = window.setTimeout(() => {
+        reopenTimer.current = null;
+        closeReopen();
+      }, 800);
     } catch (err) {
       setReopenError('恢复失败：' + String(err)); // 失败保留弹窗，理由可改后重试
     } finally {
@@ -152,7 +164,11 @@ export function WorkflowRail(props: {
     try {
       await props.onConfirmMerge?.(confirmingMergeChainId, mergeReason.trim());
       setMergeOk(true);
-      window.setTimeout(() => closeMerge(), 800);
+      if (mergeTimer.current !== null) window.clearTimeout(mergeTimer.current);
+      mergeTimer.current = window.setTimeout(() => {
+        mergeTimer.current = null;
+        closeMerge();
+      }, 800);
     } catch (error) {
       setMergeError('合入确认失败：' + String(error));
     } finally {

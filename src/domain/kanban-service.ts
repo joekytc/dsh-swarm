@@ -20,12 +20,12 @@ import { validateDelegation } from './delegation.js';
 import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
 import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js';
 import { validateReviewEvidence } from './review-evidence.js';
-import { resolveChainChecklistContract } from './openspec-checklist.js';
+import { resolveChainChecklistContract, validateOpenSpecChecklistContractV1 } from './openspec-checklist.js';
 import { resolveTaskParents, nonTerminalSemanticParents } from './task-parents.js';
 import { hasDeliverySuccessor, selectFinalDParent } from './w3-parent-selection.js';
 import { resolveDtDeliveryTask } from './dt-recheck.js';
 import { resolveReviewTarget } from './review-target.js';
-import { resolveDeliveryContractContext, resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
+import { resolveDeliveryContractContext, resolveReviewDeliveryContext, resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
@@ -49,6 +49,7 @@ import { readPlanningFactsArtifact, type PlanningPrefetchFacts } from './plannin
 import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import { countToolUses, countUnchangedFailures, DEFAULT_RUNTIME_POLICY, isRuntimeAttemptAllowed, runtimeToolCounterClass } from './runtime-budget.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
+import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 import {
   copyRuntimePolicy,
   isPlainRecord,
@@ -97,7 +98,14 @@ import {
   decideAcceptanceOutcome, humanAcceptanceScenariosOf, isHumanAcceptanceActor,
   validAcceptanceHumanSource, validateIssueSubmission,
 } from './human-acceptance.js';
-import { validatePDeliveryAgainstDescriptor, validatePublicationDeliveryAgainstDescriptor, validateV2RoleDelivery, type RoleDeliveryContext } from './role-contract.js';
+import {
+  buildDeliverySkeleton,
+  describeRoleDelivery,
+  validatePDeliveryAgainstDescriptor,
+  validatePublicationDeliveryAgainstDescriptor,
+  validateV2RoleDelivery,
+  type RoleDeliveryContext,
+} from './role-contract.js';
 import { latestRecordedCodeDigest } from './current-review-evidence.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
@@ -484,6 +492,95 @@ export function formatDeliveryRequiredReason(missing: readonly string[], metadat
   return 'delivery required: ' + missing.join(', ') + ' | ' + details.join(' | ');
 }
 
+export type CompletionPreflightLayer = 'delivery-keys' | 'checklist-contract' | 'checklist-lifecycle' | 'descriptor';
+
+export interface CompletionPreflightIssue {
+  layer: CompletionPreflightLayer;
+  path: string;
+  expected: string;
+  actual: string;
+  fix: string;
+  owner: string;
+}
+
+export interface CompletionPreflightResult {
+  taskId: string;
+  role: Role;
+  mode: TaskMode;
+  ok: boolean;
+  errors: CompletionPreflightIssue[];
+}
+
+export function formatCompletionPreflightReason(result: CompletionPreflightResult): string {
+  if (result.ok) return 'completion preflight passed';
+  const lines = result.errors.map((error, index) =>
+    `${index + 1}. [${error.layer}] ${error.path}: expected ${error.expected}; received ${error.actual}; fix: ${error.fix}`);
+  return `completion preflight failed (${result.errors.length}):\n` + lines.join('\n');
+}
+
+/**
+ * Some completion gates do not merely reject the payload: the formal receiver
+ * seals the task into `blocked` (an invalid D delivery, and the checklist
+ * lifecycle for D/DT/W3). A preflight-only short circuit would silently
+ * downgrade that authority to "correctable rejection and keep running", so
+ * those layers must still reach the formal completion path.
+ *
+ * W publication failures use a correctable fact and therefore only append a
+ * completion rejection in both paths; they keep the richer preflight message.
+ */
+export function completionPreflightRequiresAuthoritativeGate(result: CompletionPreflightResult): boolean {
+  if (result.ok) return false;
+  return result.errors.some(error =>
+    (error.layer === 'descriptor' && result.role === 'd')
+    || (error.layer === 'checklist-lifecycle' && result.role !== 'p'));
+}
+
+function valueAtMetadataPath(metadata: Readonly<Record<string, unknown>>, path: string): unknown {
+  let value: unknown = metadata;
+  for (const segment of path.split('.').filter(Boolean)) {
+    const key = segment.replace(/\[\d+\]$/, '');
+    if (!key) continue;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+    value = (value as Record<string, unknown>)[key];
+    const index = /\[(\d+)\]$/.exec(segment);
+    if (index) value = Array.isArray(value) ? value[Number(index[1])] : undefined;
+  }
+  return value;
+}
+
+/** Bound one preflight value before it reaches an error message or an event. */
+function describePreflightValue(value: unknown, max = 400): string {
+  if (value === undefined) return 'missing';
+  try {
+    return JSON.stringify(value).slice(0, max);
+  } catch {
+    return '<unserializable>';
+  }
+}
+
+function descriptorIssue(
+  role: Role,
+  metadata: Readonly<Record<string, unknown>>,
+  raw: string,
+): CompletionPreflightIssue {
+  const cleaned = raw.replace(/^\[contract-v2\]\s*/, '');
+  const match = /^(?:delivery\.)?([A-Za-z0-9_.[\]]+)/.exec(cleaned);
+  const path = match?.[1]?.replace(/\.+$/, '') || 'delivery';
+  const actual = path === 'delivery' ? '<invalid delivery>' : valueAtMetadataPath(metadata, path);
+  return {
+    layer: 'descriptor',
+    path: path === 'delivery' ? 'metadata' : `metadata.${path}`,
+    // The rule text is model-authored input only in the sense that it quotes metadata
+    // paths; bound its length so one bad field cannot flood the preflight response.
+    expected: (cleaned || 'a value matching the current role completion descriptor').slice(0, 400),
+    actual: describePreflightValue(actual),
+    fix: path === 'delivery'
+      ? 'Read kanban_completion_descriptor and submit an object with its required keys.'
+      : `Correct metadata.${path} using kanban_completion_descriptor.skeleton, then run kanban_complete dryRun.`,
+    owner: role,
+  };
+}
+
 /**
  * Classify one completion rejection into a failure fact.
  *
@@ -496,7 +593,7 @@ function completionFailureFact(
   code: string,
   fields: readonly string[],
 ): FailureFact {
-  const category: FailureFactCategory = /^(delivery required|D delivery invalid|delegation invalid|PT pass advice not transferred|checklist|checklist_contract|review evidence required|publication receipt invalid)/.test(reason)
+  const category: FailureFactCategory = /^(delivery required|completion preflight failed|D delivery invalid|delegation invalid|PT pass advice not transferred|checklist|checklist_contract|review evidence required|publication receipt invalid)/.test(reason)
     ? 'correctable-input'
     : /^contract-v2 (correctable|needs-evidence)/.test(reason)
       ? 'contract-evidence-missing'
@@ -3980,6 +4077,125 @@ export class KanbanService {
     return structuredClone(result);
   }
 
+  /**
+   * Append an audited policy upgrade for an already adopted chain.
+   *
+   * The adopted policy was frozen at adoption; continuing an old chain must not
+   * silently reuse an obsolete budget. The upgrade is a new event, never an
+   * in-place rewrite: historical rounds keep their own policy snapshot and only
+   * rounds opened after this event use the new one.
+   *
+   * Quiescence here means no Host activity can still execute under the old
+   * policy: no reserved/active attempt and no prepared/queued/claimed launch.
+   * A settled attempt with a current interruption is allowed only when the
+   * human names that exact interruption, so an unbound pending interruption is
+   * never silently upgraded around.
+   */
+  async upgradeRuntimePolicy(input: {
+    chainId: string;
+    requestId: string;
+    expectedPolicyDigest: string;
+    expectedInterruptionId?: string;
+    reason: string;
+    policySnapshot: RuntimePolicySnapshot;
+  }, actor: Actor): Promise<RuntimePolicySnapshot> {
+    if (actor !== 'human') throw new Error('permission denied: runtime policy upgrade is human-only');
+    const chainId = typeof input.chainId === 'string' ? input.chainId.trim() : '';
+    const requestId = typeof input.requestId === 'string' ? input.requestId.trim() : '';
+    const expectedPolicyDigest = typeof input.expectedPolicyDigest === 'string' ? input.expectedPolicyDigest.trim() : '';
+    const expectedInterruptionId = typeof input.expectedInterruptionId === 'string'
+      ? input.expectedInterruptionId.trim() : '';
+    const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
+    if (!chainId || !requestId || !expectedPolicyDigest || !reason) {
+      throw new Error('runtime policy upgrade requires chainId, requestId, expectedPolicyDigest and reason');
+    }
+    let result: RuntimePolicySnapshot | null = null;
+    await this.emitBatch(state => {
+      const chain = state.chains.get(chainId);
+      const adopted = state.runtime.adoptedChains.get(chainId);
+      if (!chain || chain.executionContractVersion !== 2 || !adopted) {
+        throw new Error('runtime policy upgrade requires an adopted V2 chain');
+      }
+      const prior = state.events.find(event => event.chainId === chainId
+        && event.kind === 'runtime/policy-upgraded'
+        && event.payload['requestId'] === requestId);
+      if (prior) {
+        const priorNext = prior.payload['policySnapshot'];
+        if (typeof priorNext !== 'object' || priorNext === null || Array.isArray(priorNext)
+          || canonicalDigest(priorNext) !== canonicalDigest(input.policySnapshot)
+          || prior.payload['reason'] !== reason
+          || (prior.payload['interruptionId'] ?? '') !== expectedInterruptionId) {
+          throw new Error('runtime policy upgrade requestId is already bound to a different policy or reason');
+        }
+        result = copyRuntimePolicy(adopted);
+        return null;
+      }
+      const priorUpgrade = state.events.find(event => event.chainId === chainId
+        && event.kind === 'runtime/policy-upgraded');
+      if (priorUpgrade) {
+        throw new Error('runtime policy upgrade is allowed once per chain');
+      }
+      if (canonicalDigest(adopted) !== expectedPolicyDigest) {
+        throw new Error('runtime policy upgrade expectedPolicyDigest does not match the adopted policy');
+      }
+      const interrupted = [...state.runtime.currentByTarget.values()]
+        .filter(current => current.target.chainId === chainId && current.interruptionId !== null);
+      if (interrupted.length > 0) {
+        if (!expectedInterruptionId || interrupted.length !== 1
+          || interrupted[0]?.interruptionId !== expectedInterruptionId) {
+          throw new Error('runtime policy upgrade requires the exact current interruptionId for an interrupted chain');
+        }
+      } else if (expectedInterruptionId) {
+        throw new Error('runtime policy upgrade names an interruption that is not current');
+      }
+      const next = copyRuntimePolicy({
+        ...input.policySnapshot,
+        deliveryAnchorVersion: adopted.deliveryAnchorVersion,
+        blockedDispositionVersion: adopted.blockedDispositionVersion,
+        blockedConditionVersion: adopted.blockedConditionVersion,
+      });
+      if (canonicalDigest(next) === canonicalDigest(adopted)) {
+        throw new Error('runtime policy upgrade does not change the adopted policy');
+      }
+      const expectedNext = copyRuntimePolicy({
+        ...adopted,
+        maxCallsPerToolPerRound: DEFAULT_RUNTIME_POLICY.maxCallsPerToolPerRound,
+      });
+      if (canonicalDigest(next) !== canonicalDigest(expectedNext)) {
+        throw new Error(`runtime policy upgrade may only raise maxCallsPerToolPerRound to ${DEFAULT_RUNTIME_POLICY.maxCallsPerToolPerRound}`);
+      }
+      for (const attempt of state.runtime.attempts.values()) {
+        if (attempt.identity.target.chainId !== chainId) continue;
+        if (attempt.status === 'reserved' || attempt.status === 'active') {
+          throw new Error('runtime policy upgrade requires a quiet chain: an attempt is reserved or active');
+        }
+      }
+      for (const launch of state.runtime.launches.values()) {
+        if (launch.identity.target.chainId !== chainId) continue;
+        if (launch.status === 'prepared' || launch.status === 'queued' || launch.status === 'claimed') {
+          throw new Error('runtime policy upgrade requires a quiet chain: a launch is still pending');
+        }
+      }
+      result = next;
+      return [{
+        chainId,
+        taskId: null,
+        kind: 'runtime/policy-upgraded',
+        payload: {
+          previousPolicySnapshot: copyRuntimePolicy(adopted),
+          policySnapshot: next,
+          reason,
+          requestId,
+          ...(expectedInterruptionId ? { interruptionId: expectedInterruptionId } : {}),
+        },
+        author: actor,
+        at: Date.now(),
+      }];
+    });
+    if (!result) throw new Error('runtime policy upgrade was not committed');
+    return structuredClone(result);
+  }
+
   /** Reserve one attempt without making the task appear to be running. */
   async reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string): Promise<RuntimeIdentity> {
     const target = validateRuntimeTarget(targetInput);
@@ -4149,6 +4365,12 @@ export class KanbanService {
         throw new Error('runtime attempt activation is stale');
       }
       if (attempt.status === 'active') return null; // Later pre-steps belong to the same attempt.
+      // A Host pre-step can arrive after a tool-limit interruption already
+      // settled this exact attempt. That is a late turn, not a new activation:
+      // treat it as a no-op so the dispatcher can finish the stale turn cleanly.
+      // Never revive it, and never accept a different current attempt (the
+      // stale check above still fails closed).
+      if (attempt.status === 'settled') return null;
       if (attempt.status !== 'reserved') throw new Error('runtime attempt is no longer reserved');
       const events: Array<Omit<KanbanEvent, 'seq'>> = [];
       if (identity.target.kind === 'task') {
@@ -4219,9 +4441,17 @@ export class KanbanService {
   }
 
   /** Reserve a real ToolExecution.callId against the current active attempt before its body runs. */
-  async recordRuntimeToolUse(identityInput: RuntimeIdentity, useInput: RuntimeToolUse): Promise<RuntimeToolUseAdmission> {
+  async recordRuntimeToolUse(identityInput: RuntimeIdentity, useInput: RuntimeToolUse, argumentsInput?: unknown): Promise<RuntimeToolUseAdmission> {
     const identity = validateRuntimeIdentity(identityInput);
     const use = structuredClone(useInput);
+    const hasInvocationArguments = arguments.length >= 3;
+    const invocationArguments = hasInvocationArguments ? argumentsInput : undefined;
+    const expectedCounterClass = runtimeToolCounterClass(use.tool, invocationArguments);
+    if (hasInvocationArguments && invocationArguments !== undefined
+      && use.tool === 'kanban_complete' && use.counterClass === 'read-only'
+      && canonicalDigest(invocationArguments) !== use.signatureDigest) {
+      throw new Error('runtime tool signature does not match the actual invocation arguments');
+    }
     let result: RuntimeToolUseAdmission = { allowed: false, code: 'stale-attempt', detail: 'runtime tool use was not recorded' };
     await this.emitBatch(state => {
       const key = runtimeAttemptKey(identity);
@@ -4250,7 +4480,7 @@ export class KanbanService {
         result = { allowed: false, code: 'stale-attempt', detail: 'trusted active context digest is unavailable' };
         return null;
       }
-      if (use.counterClass !== runtimeToolCounterClass(use.tool)) throw new Error('runtime tool counter class does not match the reviewed tool policy');
+      if (use.counterClass !== expectedCounterClass) throw new Error('runtime tool counter class does not match the reviewed tool policy');
       const useKey = runtimeToolUseKey(identity, use.callId);
       if (state.runtime.toolUses.has(useKey)) {
         result = { allowed: false, code: 'duplicate-call', detail: 'this host callId already has a persisted execution record; the tool body will not run again' };
@@ -4266,6 +4496,12 @@ export class KanbanService {
           >= round.policySnapshot.maxCallsPerToolPerRound) {
         limitCode = 'tool-limit';
         detail = `runtime per-round tool budget exhausted: ${use.tool}`;
+      }
+      if (use.counterClass === 'closeout'
+        && countToolUses(state.runtime.toolUses, identity.target, identity.roundId, use.tool, 'closeout')
+          >= round.policySnapshot.maxCallsPerToolPerRound) {
+        limitCode = 'tool-limit';
+        detail = `runtime closeout budget exhausted: ${use.tool}`;
       }
       if (use.counterClass === 'heartbeat') {
         const prior = [...state.runtime.toolUses.values()]
@@ -4820,6 +5056,349 @@ export class KanbanService {
     } finally {
       this.completingTasks.delete(taskId);
     }
+  }
+
+  /**
+   * Read-only completion preflight shared by the descriptor, dry-run and the
+   * formal tool entry.
+   *
+   * It deliberately runs every layer instead of returning at the first error:
+   * an open metadata object plus serial validation was the deadlock that made a
+   * role spend its whole budget rediscovering one missing field at a time.
+   * This method never advances task state; recording the rejection is audit
+   * only and happens solely when the caller asks for it.
+   */
+  async preflightCompletion(
+    taskId: string,
+    handoff: Handoff,
+    actor: Actor,
+    opts: { boundTaskId?: string; recordRejection?: boolean } = {},
+  ): Promise<CompletionPreflightResult> {
+    const task = this.state.tasks.get(taskId);
+    if (!task) throw new Error('unknown task: ' + taskId);
+    if (!can('complete', actor, task, opts)) throw new Error('permission denied');
+    const chain = this.state.chains.get(task.chainId);
+    if (!chain) throw new Error('unknown chain: ' + task.chainId);
+    const metadata = handoff.metadata && typeof handoff.metadata === 'object' && !Array.isArray(handoff.metadata)
+      ? handoff.metadata : {};
+    const errors: CompletionPreflightIssue[] = [];
+    const deliveryLayer = 'delivery-keys' as const;
+    if (!handoff.summary.trim()) {
+      errors.push({
+        layer: deliveryLayer, path: 'handoff.summary', expected: 'a non-empty completion summary',
+        actual: 'empty', fix: 'Add summary to kanban_complete.', owner: task.assignee,
+      });
+    }
+    const missing = missingDeliveryKeys(task.assignee, task.mode, handoff, this.getKbUrlBase?.() ?? undefined);
+    for (const key of missing) {
+      const actual = metadata[key];
+      errors.push({
+        layer: deliveryLayer, path: `metadata.${key}`, expected: 'a required non-empty delivery value',
+        actual: describePreflightValue(actual),
+        fix: `Add metadata.${key} at the top level of the completion metadata and retry.`,
+        owner: task.assignee,
+      });
+    }
+
+    if (task.assignee === 'p' && task.mode === 'openspec') {
+      const contractMissing = missingChecklistContractKeys(chain, handoff);
+      for (const key of contractMissing) {
+        errors.push({
+          layer: 'checklist-contract', path: `metadata.${key}`,
+          expected: 'a checklist-v1 contract with absolute, safe artifactsPath and tasksPath',
+          actual: describePreflightValue(valueAtMetadataPath(metadata, key)),
+          fix: `Add metadata.${key} using the checklist_contract skeleton in kanban_completion_descriptor.`,
+          owner: 'p',
+        });
+      }
+      const contractValue = metadata['checklist_contract'];
+      if (contractValue !== undefined) {
+        const validated = validateOpenSpecChecklistContractV1(contractValue);
+        if (!validated.ok) {
+          for (const error of validated.errors) {
+            errors.push({
+              layer: 'checklist-contract', path: 'metadata.checklist_contract',
+              expected: 'a checklist-v1 contract with absolute, safe artifactsPath and tasksPath',
+              actual: error,
+              fix: 'Correct metadata.checklist_contract using the descriptor skeleton.',
+              owner: 'p',
+            });
+          }
+        }
+      }
+    }
+
+    if (this.checklistLifecycleHook) {
+      let verdict: ChecklistLifecycleVerdict;
+      try {
+        verdict = await this.checklistLifecycleHook(task, handoff, this.state);
+      } catch (error) {
+        verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
+      }
+      if (verdict && !('legacy' in verdict) && !verdict.ok) {
+        errors.push({
+          layer: 'checklist-lifecycle', path: 'checklist.tasks',
+          expected: 'a valid tasks.md whose dsh-task items cover the declared targets',
+          actual: verdict.reason,
+          fix: /target-coverage-missing/.test(verdict.reason)
+            ? 'Name every execution_plan target in a tasks.md section heading or in a dsh-task item body, then retry.'
+            : 'Correct the checklist file or contract named in actual, then retry.',
+          owner: task.assignee,
+        });
+      }
+    }
+
+    if (chain.executionContractVersion === 2 && task.assignee !== 'v') {
+      try {
+        if (task.assignee === 'p' && task.mode === 'openspec') {
+          const active = this.state.contracts?.active.get(task.chainId);
+          const policy = active ? this.state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+          if (!active || !policy) {
+            errors.push({
+              layer: 'descriptor', path: 'contract.activePolicy', expected: 'the approved active policy',
+              actual: 'unavailable', fix: 'Repair the chain contract before completing P.', owner: 'system',
+            });
+          } else {
+            const descriptorErrors = validatePDeliveryAgainstDescriptor(metadata, {
+              phase: 'p',
+              items: [],
+              featurePushRequired: policy.body.featurePushRequired,
+              currentPolicy: {
+                ref: active.policyRef,
+                approvedGapIds: policy.body.gaps.map(gap => gap.id),
+              },
+            });
+            errors.push(...descriptorErrors.map(raw => descriptorIssue('p', metadata, raw)));
+            const rawPlan = metadata['execution_plan'];
+            if (isPlainRecord(rawPlan) && rawPlan['policyRef'] !== undefined
+              && canonicalDigest(rawPlan['policyRef']) !== canonicalDigest(active.policyRef)) {
+              errors.push(descriptorIssue('p', metadata,
+                'execution_plan.policyRef does not match the active policy'));
+            }
+            const planCandidate = isPlainRecord(rawPlan)
+              ? { ...rawPlan, policyRef: active.policyRef }
+              : rawPlan;
+            const planValidation = validatePlan(planCandidate, policy);
+            if (!planValidation.ok) {
+              errors.push(descriptorIssue('p', metadata,
+                `execution_plan.${planValidation.paths[0] ?? '$'} is invalid (${planValidation.code})`));
+            } else {
+              const planRef: Ref = {
+                id: 'plan-' + task.id,
+                revision: 1,
+                digest: canonicalDigest(planValidation.value),
+              };
+              const activePlan = active.planRef
+                ? this.state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
+                : null;
+              if (active.planRef) {
+                const proposal = this.state.contracts?.planProposals.get(
+                  `${active.planRef.id}:${active.planRef.revision}`,
+                );
+                if (!activePlan
+                  || proposal?.producerTaskId !== task.id
+                  || canonicalDigest(planValidation.value) !== canonicalDigest(activePlan.body)) {
+                  errors.push(descriptorIssue('p', metadata,
+                    'execution_plan cannot replace the effective plan; a revised plan must use the controlled amendment path'));
+                }
+              }
+              const sourceRefs = Array.from(new Set([
+                ...planValidation.value.items.flatMap(item => item.sourceRefs),
+                ...planValidation.value.constraintEvidence.flatMap(entry => entry.sourceRefs),
+              ]));
+              if (sourceRefs.length === 0) {
+                errors.push(descriptorIssue('p', metadata,
+                  'execution_plan.sourceRefs is required (plan items or constraint evidence must cite a source)'));
+              }
+              const rawRisk = metadata['pt_risk'];
+              if (isPlainRecord(rawRisk)) {
+                for (const [key, expected] of [['policyRef', active.policyRef], ['planRef', planRef]] as const) {
+                  if (rawRisk[key] !== undefined
+                    && canonicalDigest(rawRisk[key]) !== canonicalDigest(expected)) {
+                    errors.push(descriptorIssue('p', metadata,
+                      `pt_risk.${key} does not match the trusted reference`));
+                  }
+                }
+                const risk = evaluatePtRisk({ ...rawRisk, policyRef: active.policyRef, planRef } as never);
+                if (!risk.ok) {
+                  errors.push(descriptorIssue('p', metadata,
+                    `pt_risk.${risk.paths[0] ?? '$'} is invalid (${risk.code})`));
+                } else {
+                  const decision = metadata['pt_decision'];
+                  if (isPlainRecord(decision) && typeof decision['needed'] === 'boolean'
+                    && decision['needed'] !== risk.value.needed) {
+                    errors.push(descriptorIssue('p', metadata,
+                      'pt_decision.needed is inconsistent with the declared risk assessment'));
+                  }
+                  if (!risk.value.needed) {
+                    const priorProposalRequiresPt = [...(this.state.contracts?.planProposals.values() ?? [])]
+                      .some(proposal => proposal.chainId === task.chainId && proposal.producerTaskId !== task.id);
+                    const hasPtCard = [...this.state.tasks.values()].some(candidate =>
+                      candidate.chainId === task.chainId
+                      && candidate.assignee === 'pt' && candidate.mode === 'review-plan');
+                    if (priorProposalRequiresPt || task.reworkReviewTaskId || hasPtCard) {
+                      errors.push(descriptorIssue('p', metadata,
+                        'pt_risk.needed is false but this P rework requires the existing PT re-review'));
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else if (task.assignee === 'd') {
+          const context = resolveDeliveryContractContext(this.state, task);
+          if (!context) {
+            errors.push({
+              layer: 'descriptor', path: 'contract.currentPlan', expected: 'the adopted current plan',
+              actual: 'unavailable', fix: 'Repair the active plan binding before completing D.', owner: 'system',
+            });
+          } else {
+            // package_assessment is a system-generated soft view; the receiver
+            // excludes it from the hard descriptor just like the completion path.
+            const descriptorMetadata = { ...metadata };
+            delete descriptorMetadata['package_assessment'];
+            errors.push(...validateV2RoleDelivery('d', descriptorMetadata, context)
+              .map(raw => descriptorIssue('d', metadata, raw)));
+          }
+        } else if (task.assignee === 'pt' || task.assignee === 'dt') {
+          const context = this.reviewContext(task, this.state);
+          if (!context) {
+            errors.push({
+              layer: 'descriptor', path: 'contract.currentReviewTarget', expected: 'the exact current review target',
+              actual: 'unavailable', fix: 'Repair the current review target before completing this review.', owner: 'system',
+            });
+          } else {
+            errors.push(...validateV2RoleDelivery(task.assignee, metadata, context)
+              .map(raw => descriptorIssue(task.assignee, metadata, raw)));
+          }
+        } else if (task.assignee === 'w' && task.mode === 'kb') {
+          const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+          const publication = this.state.contracts?.publications.get(task.id) ?? null;
+          errors.push(...validatePublicationDeliveryAgainstDescriptor(phase, metadata, publication, task.id)
+            .map(raw => descriptorIssue('w', metadata, raw)));
+        }
+      } catch (error) {
+        errors.push({
+          layer: 'descriptor', path: 'contract.descriptor', expected: 'a resolvable role completion descriptor',
+          actual: String(error instanceof Error ? error.message : error),
+          fix: 'Repair the contract binding named in actual; do not guess fields around a missing descriptor.',
+          owner: 'system',
+        });
+      }
+    }
+
+    // An open metadata object can produce one issue per unknown key. Keep the
+    // structured contract readable: cap the list and say how many were dropped.
+    const MAX_PREFLIGHT_ERRORS = 50;
+    const bounded = errors.length > MAX_PREFLIGHT_ERRORS ? errors.slice(0, MAX_PREFLIGHT_ERRORS) : errors;
+    if (errors.length > MAX_PREFLIGHT_ERRORS) {
+      bounded.push({
+        layer: 'descriptor', path: 'metadata',
+        expected: 'metadata that matches the current role completion descriptor',
+        actual: `${errors.length - MAX_PREFLIGHT_ERRORS} further field errors omitted`,
+        fix: 'Read kanban_completion_descriptor, replace the metadata with its skeleton, then run kanban_complete dryRun.',
+        owner: task.assignee,
+      });
+    }
+    const result: CompletionPreflightResult = {
+      taskId: task.id, role: task.assignee, mode: task.mode, ok: errors.length === 0, errors: bounded,
+    };
+    if (bounded.length > 0 && opts.recordRejection && !completionPreflightRequiresAuthoritativeGate(result)) {
+      const fields = [...new Set(bounded.map(error => error.path))];
+      const reason = formatCompletionPreflightReason(result);
+      const priorRejections = this.state.events.filter(event =>
+        event.taskId === task.id && event.kind === 'task/completion-rejected').length;
+      const nextAction = 'Call kanban_completion_descriptor, correct every listed path, then run kanban_complete with dryRun before submitting.';
+      const fact = { ...completionFailureFact(reason, 'completion-preflight-failed', fields), nextAction };
+      await this.emit({
+        chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
+        payload: {
+          code: 'completion-preflight-failed', fields, reason, attempt: priorRejections + 1,
+          evidenceRefs: [], nextAction, failureFact: fact, errors: bounded,
+        },
+        author: 'system', at: Date.now(),
+      });
+    }
+    return result;
+  }
+
+  /** Read-only role completion descriptor for the current task binding. */
+  async completionDescriptor(taskId: string, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<Record<string, unknown>> {
+    const task = this.state.tasks.get(taskId);
+    if (!task) throw new Error('unknown task: ' + taskId);
+    if (!can('complete', actor, task, opts)) throw new Error('permission denied');
+    const resolved = resolveRoleContractView(this.state, task);
+    if (!resolved.ok) {
+      return {
+        taskId: task.id, chainId: task.chainId, role: task.assignee, mode: task.mode,
+        readyToComplete: false,
+        contractError: { code: resolved.code, message: resolved.message, paths: resolved.paths },
+      };
+    }
+    const view = resolved.view;
+    const context = { ...view.deliveryContext, roleBindings: view.bindings };
+    let descriptor: ReturnType<typeof describeRoleDelivery>;
+    try {
+      descriptor = describeRoleDelivery(view.role, context);
+    } catch (error) {
+      // A role contract that cannot render its own descriptor is a binding
+      // problem, not a model field error; surface it structurally.
+      return {
+        taskId: task.id, chainId: task.chainId, role: task.assignee, mode: task.mode,
+        readyToComplete: false,
+        contractError: {
+          code: 'descriptor-unavailable',
+          message: String(error instanceof Error ? error.message : error),
+          paths: [],
+        },
+      };
+    }
+    const preflight = await this.preflightCompletion(task.id, { summary: 'descriptor preflight', metadata: {}, completedAt: Date.now() }, actor, {
+      ...(opts.boundTaskId ? { boundTaskId: opts.boundTaskId } : {}),
+      recordRejection: false,
+    });
+    const current = this.state.runtime.currentByTarget.get(runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id }));
+    const attempt = current?.attemptId
+      ? [...this.state.runtime.attempts.values()].find(candidate => candidate.identity.attemptId === current.attemptId
+        && candidate.identity.roundId === current.roundId
+        && runtimeTargetKey(candidate.identity.target) === runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id }))
+      : undefined;
+    const checklist = resolveChainChecklistContract(this.state, task.chainId);
+    const publication = this.state.contracts?.publications.get(task.id) ?? null;
+    const active = this.state.contracts?.active.get(task.chainId);
+    return {
+      taskId: task.id,
+      chainId: task.chainId,
+      role: view.role,
+      mode: task.mode,
+      phase: view.role,
+      scenario: view.scenario,
+      contractVersion: view.contractVersion,
+      mount: descriptor.mount,
+      required: [...(descriptor.schema.required ?? [])],
+      properties: descriptor.schema.properties ?? {},
+      deliveryRules: [...descriptor.ruleIds],
+      skeleton: buildDeliverySkeleton(view.role, context, descriptor),
+      bindings: view.bindings,
+      systemFacts: {
+        policyRef: view.deliveryContext.currentPolicy?.ref ?? active?.policyRef ?? null,
+        planRef: view.deliveryContext.currentTarget?.planRef ?? active?.planRef ?? null,
+        currentTarget: view.deliveryContext.currentTarget ?? null,
+        taskId: task.id,
+        taskSessionId: task.sessionId,
+        sessionId: attempt?.identity.sessionId ?? null,
+        roundId: current?.roundId ?? null,
+        attemptId: current?.attemptId ?? null,
+        checklistContract: checklist.kind === 'v1' ? checklist.contract : checklist,
+        publication: publication ? {
+          pagePath: publication.pagePath, contentDigest: publication.contentDigest,
+          sourceRefs: publication.sourceRefs, result: publication.result,
+        } : null,
+      },
+      preflight: { ok: preflight.ok, errors: preflight.errors },
+      contractReady: true,
+      readyToComplete: preflight.ok,
+    };
   }
 
   private async completeTaskOnce(taskId: string, handoff: Handoff, actor: Actor, opts: { boundTaskId?: string }): Promise<Task> {
@@ -5863,8 +6442,12 @@ export class KanbanService {
         failure = { ok: false, code: 'stale-block', detail: 'the task has a different current blocked epoch' };
         return null;
       }
-      if (!authority.condition || !matchesPersistedOcrCondition(state, task, blockEvent, authority.condition)
-        || !this.runtimeBlockedDispositionVerifier?.(authority, state)) {
+      const conditionValid = authority.condition
+        ? authority.condition.kind === 'ocr-preflight-available'
+          ? matchesPersistedOcrCondition(state, task, blockEvent, authority.condition)
+          : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
+        : false;
+      if (!conditionValid || !this.runtimeBlockedDispositionVerifier?.(authority, state)) {
         failure = { ok: false, code: 'condition-unverified', detail: 'the blocked condition proof is missing or no longer current' };
         return null;
       }

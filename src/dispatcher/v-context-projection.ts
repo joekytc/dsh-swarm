@@ -107,6 +107,9 @@ function policyEntry(policy: VContextCurrentRecord<PolicyBody>): ContentEntry {
     ['targets[' + index + '].mandatory', target.mandatory],
   ])));
   lines.push(...list('policy.', 'runnerConstraints', body.runnerConstraints));
+  lines.push(...(body.runnerConstraintKinds
+    ? list('policy.', 'runnerConstraintKinds', body.runnerConstraintKinds)
+    : ['policy.runnerConstraintKinds=not-declared']));
   if (body.dependencyGrants.length === 0) lines.push('policy.dependencyGrants=[]');
   else body.dependencyGrants.forEach((grant, index) => lines.push(...fields('policy.', [
     ['dependencyGrants[' + index + '].name', grant.name],
