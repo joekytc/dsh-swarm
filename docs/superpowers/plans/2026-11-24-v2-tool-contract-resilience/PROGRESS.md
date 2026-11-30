@@ -2,7 +2,7 @@
 
 - 当前分支：`codex/v2-tool-contract-resilience`，跟踪 `origin/codex/v2-tool-contract-resilience`；该记录基于已推送 checkpoint `943ffa217d62b98501e8215212e4d52ee0082009` 之后的 W4/I15 源码与证据状态。未跟踪 `node_modules` 符号链接不纳入源码提交。
 - 当前策略：2026-11-30 用户批准按入口滚动推进 W3 legacy 核心清退；完整 G2 非 Host 与 G3.0 不再作为每个 W3 包的全局启动闸。原八项与安全边界不变；完整 G2/G3.0/G3-G0 与默认 open 仍按各自冻结标准验收。
-- 当前严格账本：G2 非 Host **36 CLOSED / 23 PARTIAL / 4 OPEN**；分母 21 格 / 599 facts / 84 gaps = 63 非 Host + 21 Host-only；完整 G2 PASS 与默认 open 未成立。W5 仍 pending-human/unavailable。
+- 当前严格账本：G2 非 Host **38 CLOSED / 21 PARTIAL / 4 OPEN**（25 行非 Host 未闭合）；分母 21 格 / 599 facts / 84 gaps = 63 非 Host + 21 Host-only 不变；完整 G2 PASS 与默认 open 未成立。W5 仍 pending-human/unavailable。
 - 续接状态：W4 uncertain publication 与 I15/W3-D 包均已实现、独立复审、主控复验。W4 publication 29/29、W2 receipt 消费者 1/1；I15 五文件 322/322，修正启动日志后 main-session 工具测试 58/58。Direct typecheck 仍因 W3-G0 gate/startup 10 条诊断 exit 2。I19 仍局部 blocked。
 
 ## 历史初始状态（2026-11-25）
@@ -609,3 +609,221 @@
 - I15/W3-D（U27/U28/U30 退出 main-session live surface；U29 保留并拒绝 V2 direct amendment）已完成包级验收。正式 `registerMainSessionTools` 只注册 `spec_card_view` 与批准的 `kanban_approve_tdd_revision`；V2 直接旧修订在 service serialized boundary 拒绝，非 V2 修订兼容保留。旧消费者迁移为拒绝断言，核对事件、完整 SpecCard、blocked 状态及 FileEventStore 重放不变。独立 review 初次 1 项 Low（注册日志过时），修正文案后定向复审 PASS，无未决 finding。主控 I15 五文件回归 **322/322，exit 0**；`tests/dispatcher/v2-revision-request.test.ts` **20/20，exit 0**；日志修正后 `tests/tools/main-session-tools.test.ts` **58/58，exit 0**；`git diff --check` exit 0。独立报告、实现和迁移原始日志在 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-rolling-audit/i15/`。本包未构建 lib，也未验证真实 Host/历史整链回放。
 - W4/W3-C uncertain publication：原 RED 证明 W3 changed-content retry 会把 writer calls 从 1 增至 2；本地实现只添加同任务/phase 的 pending W3 guard，W2 recovery 不变。两轮独立审查后为 **PASS**，无未决 finding。主控复验：`contract-publication-production.test.ts` **29/29，exit 0**；`tests/dispatcher/g2-lifecycle-evidence.test.ts -t 'publishes production-admitted W2 initial and rework cards with exact page and receipt facts'` **1 passed / 12 skipped，exit 0**；typecheck exit 2（10 条 W3-G0 gate/startup 诊断，无 W4 改动文件诊断）；`git diff --check` exit 0。实施、review、fix review 原始报告与日志在 `/private/tmp/dsh-v2-resilience-xbisgw8r/main-fusion-20261130/w-uncertain/`。
 - npm Vitest 脚本因 worktree `.bin` shim 缺失报 `vitest: command not found`，已安装 Node 入口可直接运行。禁止为此安装依赖或修改 lock；用 `node node_modules/vitest/vitest.mjs` 记录真实测试结果。
+- G2 `F07.task.body@pt/rework` + `pt/resume` 证据包（仅测试文件 `tests/dispatcher/g2-lifecycle-evidence.test.ts`）：首版断言按整段逐字包含持久 PT 正文，主控复跑 **RED（exit 1）**，差异为 renderer 的 `projectTaskBody` 把 task body 内标题降级（`##`→`#####`，上限 6 级，见 `src/dispatcher/contract-context.ts:135` 与既有规格 `tests/dispatcher/continuation-note.test.ts:275`），非标题行逐字保留。据此把断言口径改为规格化比较：非标题行逐字且有序相等，标题行只允许层级加深且标题文字相同，初始与续跑两份渲染结果要求一致，上一轮 PT 正文 `PT_INITIAL_EXACT_BODY` 与 `fixture.pt.body` 不得出现；resume 后持久 body 不变。分辨力检查：在 renderer 临时丢弃一行正文后新断言 RED（exit 1，明确指出缺失行），移除注入后 GREEN。**主控 fresh：`g2-lifecycle-evidence.test.ts` 13/13，exit 0；focused 用例 1/1，exit 0；`git diff --check` exit 0。** 未改生产源码（临时注入已移除，diff 仅测试文件）。**独立审查 PASS WITH FINDINGS，Critical/High=0**：审查对 renderer 做 5 个变异全部 RED（标题降级 +3→+2、去掉降级、丢一行正文、正文行重排、喂入外部 body），并排掉一个假阴性（把丢行变异放在只对两段合同副本区生效的 `contractRestatement` 里不红，挪到 `projectTaskBody` 才红），反证断言覆盖整个 body 而非局部。两条 Medium：M1 账本口径（候选同时覆盖 pt/rework 与 pt/resume）——主控裁定两行一起升 CLOSED 并显式记录，不静默留 PARTIAL；M2 续跑侧标题存在性靠等值传递 —— 已补：标题循环现在同时跑首轮与续跑渲染，补后 13/13 仍绿。Low：`+3` 偏移硬编码与既有规格 `tests/dispatcher/continuation-note.test.ts:284` 一致，属冻结门禁预期行为。**账本：38 CLOSED / 21 PARTIAL / 4 OPEN（25 行非 Host 未闭合），分母 21/599/84=63+21 不变，账本与算术核对在 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-pt-body-20261130/ledger/`。** 本包不构成完整 G2 PASS，不授权默认 `open`；21 Host-only 仍留 W5，真实 Host 工具面继承未证明。
+- **I19 trust-root 缺陷已修复（源码）。** 原缺陷：导出的 `registerReceiverClassificationFacts` 只比较调用方传入的字符串 `adapterModule`，外部传入字面量即可登记伪造 facts 并取得 `ADMIT`。修复后的信任边界：① 登记函数降为模块私有；② 引入模块级私有 token `RECEIVER_TRUST_TOKEN`，`createReceiverClassificationSource` 必须携带该 token；③ token 只能由**已注册的活 KanbanService 实例**签发——`KanbanService` 构造时调用 `registerTrustedBoardStateOwner(this)`，该函数用结构校验（构造函数名 + snapshotSync/snapshot/contractIndexSnapshot 三个真实方法）拒绝任何外来对象，`issueReceiverTrustToken` 对非注册对象返回 undefined；④ 死代码 `trustedClassificationSource()` 已删除；⑤ `RECEIVER_ADAPTERS` 字符串白名单已删除（字符串凭证本身即缺陷）。**测试从「注入手写 facts」改为「注入能证明该类别的持久事件」**：`snap()` 走真实服务签发 token，由 gate 自行派生 facts，legacy / abnormal / unknown / legal-V2 四类各由对应事件流证明——自封路径在结构上不再可达。**新增防护用例** `refuses a caller that tries to self-seal forged classification facts`：外部对象拿不到 token、伪造 token 被拒、伪造对象无法注册为受信 owner、持有真 token 时伪造链仍因缺 `trustedAdmissionEvidence` 被判 `legacy-execution-disabled`。**分辨力检查：** 临时移除 token 校验后该用例 RED（1 failed），还原后 33/33 绿。生产路径同步：`startupRewakeExecutingChains` 改收活服务实例并用它换 token，无 token 时记录 `classification-source-untrusted` 并拒绝全部链；`assembly.ts` 传入 `kanban`。**主控 fresh：gate 33/33、startup-rewake 4/4、g2-lifecycle 15/15、kanban-service 96/96、v-orchestrator 107/108（唯一失败为既有 `binds W3 admission to the accepted round`，与本轮无关）；typecheck exit 0；`git diff --check` exit 0。** 未构建 lib，真实 Host/生产链未验。
+- **I19 + gate 类型修复独立审查结论：PASS WITH FINDINGS（Critical/High=0，Medium 2，Low 2），四项发现逐条处置如下。** 报告 `/private/tmp/dsh-v2-resilience-xbisgw8r/i19-gate-review-20261130/report.md`。
+  - **M1（trust-root 自封）——缺陷属实，本轮文档结论已更正，但缺陷本身未修，仍是 I19 的阻塞项。** 导出的 `registerReceiverClassificationFacts` 只比较调用方传入的字符串 `adapterModule`，该参数不是能力凭证；外部传入字面量即可登记伪造 facts 并取得 `ADMIT`。先前主控探针结论「自封路径已不可用」有误（探针未走该路径），PROGRESS/BLOCKED 已改为「trust-root High 仍然成立」。修复需让信任边界不可由 caller 构造（模块私有 + 非字符串凭证），属未完成源码工作。
+  - **M2（I19 正向侧原本 RED）——已修。** 根因是 `reviewCompletionFixture` 默认把链的 `checklistContractVersion` 置为 null，而生产 `/openspec` 链固定为 1；legacy gate 只在 `executionContractVersion===2 && checklistContractVersion===1` 且存在 `contract/policy-approved` 事件时才认合法 V2，故真实 V2 链被判 legacy。修复：fixture 新增独立选项 `checklistContractVersion?: 1`（不改变既有 `checklistContract` 的连带语义），I19 正向用例改为交付真实 checklist 合同（真实 `tasks.md` + `checklistContract: { artifactsPath, tasksPath }`），该用例由 RED 转 GREEN（1 passed / 107 skipped，exit 0）。
+  - **L1（`+expect` 残留字面）——已修。** `tests/dispatcher/startup-rewake.test.ts` 中一处 diff 标记残留已删除。
+  - **L2（`oldPolicyVersion` 死字段）——已修，改为承载真实事实。** 该字段此前恒为 null、无人消费，「旧 V2 不因 policy=10 降级」没有任何代码保证；分类规格 `classification-spec.md` 明确它是 advisory evidence、`policy=10` 绝不构成 legacy 标记。现按持久 runtime round 的 `policySnapshot.maxCallsPerToolPerRound` 取该链历史最小值派生真实值，并补测试断言 `oldPolicyVersion === 10` 时分类仍为 `old-v2-legal`（分类判据不读该字段）。
+  - **既有失败登记：** `tests/dispatcher/v-orchestrator.test.ts` 的 `binds W3 admission to the accepted round for a reserved attempt` 失败与本轮改动无关——已用 stash 还原本轮两文件改动复跑确认同样失败，属既有失败，不计入本轮回归。该还原操作已立即 `stash pop` 复原，工作树改动完整。
+- **I19 startup re-wake 拒绝侧证据已补（仅测试文件 `tests/dispatcher/startup-rewake.test.ts`）。** 用真实 `KanbanService` + `FileEventStore` 造一条异常未完成 legacy 链（不传 `executionContractVersion`/`checklistContractVersion`、无 V2 admission，规格卡批准后进入 `executing`，任务 claim 后 block，形态对齐生产 `ch_1_mvuksyb9`：executing + blocked 任务），断言 startup re-wake 拒绝且 reason 可审计为 `legacy-execution-disabled`、**不出现** `executing chain=` 日志、wake 回调零调用；并逐维核对拒绝前后 chain/task/event/specCard/handoff/auditWarning/attempt/launch/interruption/currentByTarget/publication/pendingPublication/heartbeat/session 全部不变；再用 `FileEventStore` 重放同一事件日志验证重启后仍拒绝。**过程中修正两处真实错误**：① legacy 链创建后状态是 `planning`，须经 `approveSpecCard` 才进入 `executing`，否则根本不会进入 `collectExecutingChains`；② 首版断言只检查 `wake` 未被调用，无法区分「gate 拒绝」与「wake 空转」，改为记录 wake 实参并断言为空数组。**分辨力检查：** 在 `src/dispatcher/reconcile.ts` 临时把拒绝分支短路为 `false && ...` 后用例 RED（`woken` 出现该 legacy chainId），还原后 4/4 绿，`git diff --stat` 确认 `src/dispatcher/reconcile.ts` 无残留改动。**主控 fresh：startup-rewake 4/4，exit 0；四文件回归 144/144，exit 0；typecheck exit 0；`git diff --check` exit 0。** I19 的合法 V2 正向已有生产证据（`tests/dispatcher/v-orchestrator.test.ts:2601` 走真实 `service.snapshot()` + `wakeV` + 持久化 W3 卡），但该入口尚未由独立审查复核，故 I19 仍未宣告封口。
+- **W3-G0 gate/startup 类型错误已修复，typecheck 由 exit 2 变为 exit 0。** 根因是三处结构错位，不是行为问题：`oldPolicyVersion` 被写进 `creationProtocol` 内而接口把它定义为 `ChainClassHistoryFacts` 顶层字段（它正是“旧 V2 不因 policy=10 降级”的判据，属分类事实而非协议事实）；`PendingRunRecord.request` 是 `ResolvedRunRequest`，其 taskId 在 `request.request.taskId`，代码写成 `record.request.taskId`；`LegacyExecutionGateSnapshot` 三个字段全为必填而默认参数是 `{}`，故默认改为 `Partial<…>` 且取值加可选链，`LegacyClassificationSource` 的 `chains/tasks/classificationFacts` 改为 `Map` 以与受信源实际类型一致。测试侧同步：`chainCreate` 字段在 gate 恒定拒绝 chain-create 后已无意义，改为按 site/kind/chainId 与伪造 `v2Acceptance` 断言恒定拒绝；startup 夹具补齐 `specCards/handoffs/auditWarnings` 并显式标注只读快照 cast。**主控 fresh：typecheck exit 0（此前 exit 2，10 条诊断）；`legacy-execution-gate` + `startup-rewake` + `kanban-service` 130/130，exit 0；`git diff --check` exit 0。** 该修复只解决类型与结构一致性，未新增事件/状态机/依赖，未改权限矩阵或公共 schema。
+- **I19 trust-root 仍可自封（更正先前错误结论）。** 先前主控探针结论「自封路径已不可用」有误：探针未走 `registerReceiverClassificationFacts` 这条路径。独立审查实测：`registerReceiverClassificationFacts` 是导出函数，守卫只比较调用方传入的字符串 `adapterModule !== 'src/dispatcher/reconcile.ts'`，该参数不是能力凭证；外部传入字面量即可把自己的伪造 facts 登记进 `trustedClassificationFactMaps`，gate 返回 `{"action":"admit"}`。根因与旧报告一致：身份校验无法证明事实来源可信。`trustedClassificationSource()` 全仓无调用点，是死代码。**该缺陷先于本轮 diff 存在，但本轮写进文档的「已封口」结论是错的，现已更正。** 修复方向必须让信任边界不可由 caller 构造（模块私有 + 非字符串凭证），属未完成的源码工作；I19 在此之前不得接线，也不得宣告封口。
+
+## 2026-11-30 I19 第三轮修复：主控复核
+
+- **信任根修复（源码已改，独立复审待回）。** `KanbanService` 在构造时把 event store 收进 ECMAScript 私有槽 `#snapshotEventStore`，基类 `snapshotSync()` 只从该私有槽读取；`evaluateLiveLegacyExecutionGate` 另外校验 service 原型必须是 `KanbanService.prototype`、`snapshotSync` 未被覆写、store 必须是未被改写的 `FileEventStore`（`instanceof` + 原型 + `readAllSync` 身份），再用基类读取器取状态；读取抛错即 fail-closed 拒绝。分类器与事实构造器已降为模块私有，`LegacyExecutionGateInput` 不再接受调用方传入的 `class`。**未新增公共 service/tool 方法、事件类型、schema 或权限变更**（`src/domain/kanban-service.ts` diff 仅 4 行：私有字段、构造赋值、一处读取替换）。
+- **W3 admission 拒绝前移（源码已改）。** 只读 W3 blocker 从「session 持久化读取之后」前移到 runtime identity 校验之后、任何 `sessionPersistence.stat()` 之前；因此陈旧 W3 acceptance 下 `stat()` 不被触碰，也不会写入 blocked/interrupted 或改动 chain/task/attempt/current target/session/create/resume。原有的 create 前 race 复查保留。
+- **门禁覆盖恢复并扩展**：live gate 行为 16 项 + 分类器 18 项；断言是真实断言而非用例名——完整终态 legacy 与异常 legacy/unknown protocol 在每个执行站点均被拒，open-mode V2 与 acceptance 创建 V2 被准入，任务/链 ID 冲突被拒，结构伪造、子类覆写与「伪造外壳 + 调用方真实 `FileEventStore` 承载合法 V2 事件」均被拒（该项即本轮 RED→GREEN 的反例）。
+- **主控 fresh 复跑（原始输出在 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/main-v-orchestrator.log`、`main-tsc.log`、`escalated/agent-runner.log`）：**
+  - `legacy-execution-gate` + `startup-rewake`：**2 文件 / 40/40，exit 0**（22.45s）。
+  - `v-orchestrator`：**108/108，exit 0**（14.22s）。
+  - `agent-runner` + `session-admission-faults`（**提权复跑**）：**98/98，exit 0**（11.88s）。
+  - `tsc -p tsconfig.json --noEmit`：**exit 0**（此前 exit 2 的 10 条 W3-G0 诊断已清零）。
+  - `git diff --check`：**exit 0**。
+- **沙箱 16 项失败的归因已证实为环境限制**：沙箱内 `agent-runner` 报 79/95，失败集中在跨实例 session admission，日志显示 `/bin/ps` 返回 `EPERM`；同一套代码提权复跑为 95/95 全绿。**不得据此改动 session-admission 逻辑或其重试/归属策略。**
+- **状态：I19 源码与主控门禁已就绪，独立复审进行中。** 独立复审 brief 在 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/i19-round3-review/brief.md`，报告回写同目录 `report.md`。复审结论到达前不宣告 I19 封口。
+- **账本与分母不变**：G2 严格行账本仍为 **38 CLOSED / 21 PARTIAL / 4 OPEN**（25 条非 Host 未闭合，21 Host-only 留 W5）；本轮不涉及任何 G2 行。
+
+## 2026-11-30 main 异常审计与「完成接收器降负」包（W3-C-ERGO）
+
+- **主仓目标 session 的异常事实已对账**（来源：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/session-issue-mapping/report.md` 与 `session-regression-audit/report.md`）：
+  - `ch_1_mwt23i2x` / `t_1_mwz9npsw` 共 **8 次 `kanban_complete` 被拒**：`checklist-contract-required` ×1、`checklist-preflight-invalid` ×6、`delivery-required` ×1；其中 6 次的 `fields` 为 **空数组**，只有自由文本 `detail`，同一自由文本原因被重复记录 4 次——模型无法从反馈里学到该改哪个字段。
+  - 该链 5 轮 attempt、4 次 continue，最终 `runtime/interrupted`（`tool-limit` ×3、`closeout-missing` ×2）；没有证据证明发生插件重启或 provider 故障（9 个 `turn/end` 错误码只有 `UNKNOWN`）。相关链的 `RATE_LIMIT`/`SessionAlreadyOwnedError`/stale-reclaim 不并入本链。
+  - 该 worker session 158 对顶层调用、98 对 PTC 子调用；`runtime/tool-used` 只覆盖 94/158 顶层调用，PTC 子调用无独立 runtime tool 事件——**运行时工具账本不能代表完整工具副作用**，此边界不得在验收中夸大。
+- **主仓另一条经验（2026-11-26 P 卡事故）**：宿主逐字段传 metadata 时会把数字与空数组字符串化（`checklistContractVersion:"1"`、`constraintIndex:"0"`、`bootstrap:""`、`policyRef.revision:"1"`），13 条预检错误里 11 条来自这一个传输事实，模型靠改自己的答案无法修复。
+- **候选树对照结论（静态核对，非验收）**：候选**缺**传输类型还原、**缺**真实字段名切分（`missingChecklistContractKeys` 返回错误消息却被拼成 `metadata.${key}` 路径）、`validateGitDelivery` 仍返回泛化路径 `git`、**缺** W2/W3 发布回执由系统补齐；**已等价**的部分是布尔 `dryRun=true` 只读计数与 D 未完成时 V 等待。
+- **本轮新增包 W3-C-ERGO**（映射既有工作包 W1 / W3-C / W4，不新立计划）：C1 传输类型还原、C2 真实字段路径、C3 D git 逐字段路径、C4 W2/W3 回执由持久记录补齐、C5 在预检与正式接收器共用同一还原入口。**约束**：不改公共 schema、不改 descriptor `required` 输出、不改权限矩阵、不新增持久事件/状态/依赖、legacy 行为不变。简报：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-c-ergo/brief.md`；实施分两阶段（PHASE 1 纯模块与逐字段诊断，PHASE 2 才动 `src/domain/kanban-service.ts`，避免与 I19 独立复审并发改同一文件）。
+
+## 2026-11-30 后续跟进项（用户新增，本轮不实施）
+
+- **中继任务恢复入口的方向性纠正。** 用户明确：当出现「中继」任务状态时，**不要**用 `/kanban-continue` 在主 agent 里对中继任务卡注入提示词来继续 running；应当在**对应角色卡自己的对话**里直接恢复 running 状态。用户判定当前形态反直觉，且不是当初的设计意图。
+- **既有设计出处（说明该诉求与原设计同源，而非新需求）：** `docs/superpowers/plans/2026-11-18-d-test-method-alignment.md:23` 第 8 条（环境/方法不可用时「进入运行时中继」）、`personas/persona-d.md:12`（「进入运行时中断/中继等待用户选择」，不得把环境故障写成需求 blocked）、`docs/superpowers/specs/2026-11-19-environment-probe-auto-resume-design.md`、`docs/issue-checklist/2026-11-18-v2-blocked-recovery-audit.md:52,71,144`（缺可核查解除事实时保持中继/阻塞）。
+- **当前实现事实（源码已证实）：** 恢复入口只有主会话一条——`src/tools/main-session-tools.ts:272-305` 的 `kanban_continue` 要求 human 顶层会话、精确 `/kanban-continue <chainId> task <taskId> interruption <interruptionId>` 用户 RPC 与宿主 callId；`src/services/runtime-control.ts:237-249` 要求 `chain.ownerSessionId === proof.sessionId`，即**角色会话无法作为恢复凭证来源**；恢复后由系统向角色 Agent 注入 environment-unavailable 恢复上下文（`src/dispatcher/contract-context.ts`，回归 `tests/dispatcher/continuation-note.test.ts`）。
+- **登记位置：** `docs/issue-checklist/relay-resume-in-role-session-2026-11-30.md`，状态**待用户审阅**。本轮未改源码、未改测试、未改公共 schema / 权限矩阵 / 持久事件格式。
+- **为什么不在本轮实施：** 让角色会话可恢复一张卡，会改变「谁有权恢复卡」的授权判定，并可能触及 owner 会话语义、续跑说明来源、W4 恢复摘要与 W1 真实停因保留，属于已批准八项决策之外的业务语义差异；待用户裁决触发形态（角色会话直接发言 vs 显式确认）、主会话 `/kanban-continue` 是否降级为兜底或移除、凭证来源方式，以及与看板 continue / Ask Me 批准路径是否统一为同一套同卡恢复流程。
+- **已登记的同类排查待办（尚未取证）：** 看板侧 continue 入口是否同样只对 owner 会话开放；`kanban_approve_tdd_revision` 是否存在同类「主 agent 批准 → 注入角色卡」逆向操作；`watchdog.ts` / `stall-watchdog.ts` 的自动重唤醒是否会把中继卡拉回 running 而与「等待用户选择」冲突。
+
+## 2026-11-30 W3-C-ERGO 完成接收器降负包（主控复验通过，独立复审在途）
+
+- **实施者说明：** 本包的实施由**主控本人**完成，不是子智能体。原因是本轮子智能体通道连续被上游 502/限额打断（多次重试均失败）。单写入者与「包后独立审查」的纪律保持不变：实施由主控做，**独立复审仍是接收入口**，已换服务商重派。
+- **改动清单：**
+  - 新增 `src/domain/transport-coercion.ts`：`coerceTransportTypes(payload, properties)` 只按 descriptor 已声明且无歧义的类型还原（integer / number / boolean / 空数组 / 空对象 / 数值 const），不猜、不 JSON 解析字符串、不改入参。
+  - `src/domain/delivery-contract.ts`：新增 `deliveryFieldName(entry)`（把带括号说明的条目切成真实字段名）；`validateGitDelivery` 拆出 `commitHash` / `branch` / `worktreeDir`，不再返回泛化 `git`。
+  - `src/domain/role-contract.ts`：git 交付路径映射到模型真实提交的键（`commit_hash` / `branch` / `worktree_dir`）。
+  - `src/domain/kanban-service.ts`：新增 `restorePublicationReceipt`（W2/W3 回执由同任务同 phase 的持久发布记录补齐，模型显式值优先）与 `restoreTransportTypes`（先回执、再按 descriptor 还原类型，排除 `package_assessment` 软视图）；**预检与正式接收器共用同一还原入口**；delivery-keys 层改为报 `metadata.<真实字段>`（说明留在 `actual`）；checklist-contract 层改为在 `metadata.checklist_contract` 报一条结构化错误；`checklist-contract-required` 拒绝事件的字段改为 `metadata.checklist_contract`。
+  - 测试：新增 `tests/domain/transport-coercion.test.ts`、`tests/domain/delivery-field-name.test.ts`、`tests/domain/completion-ergonomics.test.ts`；`tests/services/contract-publication-production.test.ts` 重写 1 条、新增 2 条，并重排 W3 响应丢失用例（冲突回执仍拒绝，不回显回执的完成由持久记录补齐）。
+- **RED 证据（原始日志在 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-c-ergo/logs/`）：** phase1 **7 failed / 3 passed，exit 1**（模块缺失、`deliveryFieldName is not a function`、`expected [ 'git' ] to include 'commitHash'` 等）；phase2 **5 failed / 1 passed，exit 1**（字符串化合同版本被判错、bootstrap 空数组被判错、路径含括号、拒绝字段为 `metadata.[checklist-contract] …`、正式接收器把传输事实算成模型错误）；W 回执 **1 failed / 30 passed，exit 1**（`metadata.publication … is required`）。唯一一直通过的负例是「声明类型不允许的值仍被拒」。
+- **主控 fresh 复跑：** phase1 **17/17 exit 0**；phase1 回归 **65/65 exit 0**；phase2 **6/6 exit 0**；phase2 + 发布包 **37/37 exit 0**；宽回归 12 文件 **290/290 exit 0**（含 completion-preflight、delivery-contract、contract-fallback、im-delivery、kb-linkage、w3-expiry-activation、legacy-execution-gate、startup-rewake、v-orchestrator 与三个新文件）；`tsc -p tsconfig.json --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- **约束核对（主控逐条读 diff）：** 未改公共 schema / 工具参数 / descriptor `required` 输出；未改权限矩阵；未新增持久事件、状态字段或依赖；未改 `lib/`；legacy（v1）完成路径不受影响；还原不能让被拒提交变成通过（`'2'` 仍被拒、声明对象不 JSON 解析、不安全整数不还原）。
+- **状态：主控复验通过，独立复审在途。** 复审简报 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-c-ergo/review-brief.md`，报告目标 `.../w3-c-ergo/review/report.md`。复审通过前该包不算封口，**G2 账本不变（38/21/4），本包不单独关闭任何账本行**。
+- **行为变更（已批准范围内，需在 W5 真实链复核）：** W2/W3 完成不再要求模型回显持久发布回执；显式冲突值与「无持久记录」仍 fail-closed。此变更改写了 `tests/services/contract-publication-production.test.ts` 中两条既有期望（原先断言「缺回执即拒绝」），已按新合同重写并补齐负例。
+
+## 2026-11-30 生产链高频异常审计（主控只读取证）
+
+- 报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/main-recurring-error-audit/report.md`。生产基线：**events.jsonl 3427 条（max seq 4019）**、**dispatcher.log 2026-08-17 → 2026-11-30**。只读，未改生产存储、未启动实例。
+- **用户点名的 `stale-attempt` 在可取到的生产证据中未复现**：`events.jsonl` 中只出现 1 次且是在一条 `task/commented` 正文里，`dispatcher.log` 中 0 次。工具级错误只落在会话流，本次未做会话全量解压比对 → 结论是「未证实高频」，**不得写成不存在**。候选已有防线：`src/dispatcher/runner-setup.ts:163-167` 在 settled attempt 上取消 agent turn，避免模型把同一次拒绝读成「再试一次」。
+- **「`kanban_complete` 缺入参/调不进去」成立且可量化**：`task/completion-rejected` 共 24 条（`checklist-contract-required` ×2、`checklist-preflight-invalid` ×6、`delivery-required` ×1、`completion-preflight-failed` ×2、`d-delivery-invalid` ×1、`contract-v2-correctable` ×7、`contract-v2-input-binding-changed` ×5）；其中 **6 条 `fields` 为空数组**，**2 条 `fields` 是校验消息而非字段名**（`'[checklist-contract] checklistContractVersion must be 1'`）。这正是本轮 W3-C-ERGO 修掉的两类。
+- **参数超限未在生产证据中证实**：按 `too large / exceeds / too long / maximum / limit / 超限` 全量扫描命中的 144 条经核对均为自由文本误命中，**没有参数长度或体积超限的拒绝**；已知真实上限是每工具每轮 50 次调用预算。
+- **真正的高频项是 `closeout-missing`**：`runtime/interrupted` 共 20 条，`closeout-missing` **12 条（60%）**，detail 为「会话空转结束，既没完成也没正式阻塞」；另有 `tool-limit` ×3、`runtime-unavailable` ×4、`unknown` ×1。这与「卡住不流转 / 死锁 / 原地打转」直接对应。
+- **启动补扫重唤醒 304 次、零拒绝**：按冻结 legacy 分类交叉核对——**异常未完成 legacy 131 次**（`ch_1_mvuksyb9` ×125 等，应清退）、旧 V2 83 次（合法）、完整终态 legacy 20 次、快照未收录 70 次。目标链 `ch_1_mwt23i2x` 自身在 2 天内被重唤醒 **47 次**（它以 interrupted 结束，每次插件重启都被唤醒、每次都推进不了）。
+- **对目标 session 的归因更正**：插件侧 9 条 `UNKNOWN` turn-abort 的真实消息全部是 `working-directory: directory does not exist: /var/folders/.../T/e2e-checklist-XXXX/repo`，属 e2e 夹具临时目录被清理；**目标任务 `t_1_mwz9npsw` 在 `dispatcher.log` 中一次未出现**。因此 worker session 里那 9 个 `UNKNOWN` turn error 与插件侧那 9 条**不是同一批**，插件侧也未为该任务留任何 turn 级分类 → **该链的 turn 错误仍未归因**，不得写成「插件重启」或「provider 故障」。
+- **本轮未处理、需单独裁决的两项**（只登记不实施）：① `closeout-missing` 的空转判定语义（会话 idle 既未完成也未阻塞时如何判）——改动触及中断分类与恢复语义，超出已批准范围；② 合法 V2 链被重复重唤醒 47 次的停滞恢复语义。
+
+## 2026-11-30 G2 P 返工/续跑正文精确比对（主控复验通过，独立复审在途）
+
+- **目标行：** `F07.task.body@p/rework`、`F07.task.body@p/resume`（两行均因「只断言了持久正文的第二行、目标卡缺少完整生产返工/续跑正文比对」而保持 PARTIAL）。本包只加证据，**不改生产源码**。
+- **做法：** 在 `tests/dispatcher/g2-lifecycle-evidence.test.ts` 新增用例「binds the exact persisted body of a production P rework card to its initial and resumed prompts」：取生产 `createReworkCycle` 生成的 P 返工卡持久正文，按行比对初始返工提示词与续跑提示词里渲染出的正文——非标题行必须逐字且有序相等，标题行只允许层级加深（+3，封顶 6）且标题文字相同；首轮与续跑两份渲染结果必须完全一致；持久正文在续跑后不变。
+- **正文专属负例：** 源 P 卡正文 `P_INITIAL_EXACT_BODY` **不得**出现在返工提示词中，且渲染出的正文行集合不得等于源卡正文行集合（防止「任意正文都能满足断言」）。
+- **过程中修正的两处真实错误：** ① 误把 PT 返工体的特征串（`上一轮评审未通过 issues`）当成 P 返工体特征——P 返工体是系统生成的结构化正文（`## 返工性质` / `## 环境声明` / `## 源卡关键事实摘要` / `上轮被拒原因:`），断言已改为 P 自身的真实事实；② 正文块提取原先按 `- currentTarget.` 截断，而 P 卡没有 currentTarget，导致多吞一行（28 vs 27）——改为「以持久正文的最后一个非标题行为界」，提取方式不再依赖后续段落长相。
+- **分辨力检查：** 临时在 `src/dispatcher/contract-context.ts` 的 `projectTaskBody` 里丢弃含 `上轮被拒原因` 的一行，用例 **RED（exit 1）**；移除后 GREEN。`git diff --stat -- src/dispatcher/contract-context.ts` 为空，确认无残留改动。
+- **主控 fresh 复跑：** 聚焦用例 **1 passed / 15 skipped，exit 0**；`g2-lifecycle-evidence.test.ts` 全文件 **16/16，exit 0**（原 15 + 新 1）；`tsc -p tsconfig.json --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- **状态：主控复验通过，独立复审在途。** 复审通过前**不**把这两行升为 CLOSED，账本仍为 **38 CLOSED / 21 PARTIAL / 4 OPEN**（25 行非 Host 未闭合）。
+
+## 2026-11-30 G2 P 返工/续跑正文包：独立复审 PASS，账本升格
+
+- **独立复审：PASS，Critical 0 / High 0 / Medium 0 / Low 0**（报告 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/g2-p-body/review/report.md`）。复审逐条确认：A 生产返工链真实走 `handleReviewCompletion` → `createReworkCycle` → 系统 `task/created`；B 行级比对无法被「漏掉一行」蒙混（缺一行则序列不等）；C 首轮与续跑渲染块完全一致且持久正文未变；D 正文专属负例成立；E 分辨力变异后 RED 且 `git diff -- src/dispatcher/contract-context.ts` 为空；F 复跑 `g2-lifecycle-evidence.test.ts` **16/16 exit 0**、`tsc` exit 0、`git diff --check` exit 0；G 该文件改动纯新增（`git diff --numstat` 为 `336 0`，无删除、无弱化、无 skip）；H 账本 63 行、分母不变。
+- **账本升格（主控执行）：** `F07.task.body@p/rework`、`F07.task.body@p/resume` 两行由 PARTIAL 升为 **CLOSED**，账本更新为 **40 CLOSED / 19 PARTIAL / 4 OPEN**（63 行不变；非 Host 未闭合 23 行）。账本文件：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-pt-body-20261130/ledger/current-ledger.json`（改前已存 `.bak-before-pbody`）。**Host-only 21 行仍留 W5；完整 G2 仍未 PASS。**
+
+## 2026-11-30 W5 只读取证入口（新增脚本）
+
+- **新增 `scripts/collect-v2-evidence.mjs`**（只读，不写生产存储）：按 `chainId [taskId]` 输出结构化证据包——构建/配置（profile 依赖、已安装插件路径与 `lib/index.js` 的 mtime/大小）、链协议（executionContractVersion / checklistContractVersion / v2Acceptance / ownerSessionId / 终态）、任务清单（会话、返工来源、完成/阻塞 seq、**每次 `task/completion-rejected` 的 code 与 fields**、中断 code/category/detail、工具使用与 counterClass）、合同事实（policy 批准、plan 提案/采纳、run、assessment）、运行事实（round/attempt/continue/interruption/revision 激活）、发布事实（页路径与 contentDigest）、评审证据、交付事实（commit_hash / branch / worktree_dir / changed_files / page_path / kb_url / publication）、dispatcher 日志命中行、会话证据边界说明。
+- **已在生产上只读验证（目标链 `ch_1_mwt23i2x`）**：exit 0，事件 3427 条、该链 350 条；任务级 8 次拒绝的 code 与 fields 与事件账本一致，其中两条正是本轮修掉的形态——`checklist-contract-required` 的 fields 是 `['[checklist-contract] checklistContractVersion must be 1', …]`（消息而非字段名）、`checklist-preflight-invalid` 的 fields 是 `[]`（空）。取证样本：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/evidence-chain.json`。
+
+## 2026-11-30 W3-C-ERGO 第 1 轮独立复审：BLOCKED → 修复 → 第 2 轮复审在途
+
+- **第 1 轮独立复审判 BLOCKED**（Critical 1 / High 1 / Medium 1 / Low 2），报告 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-c-ergo/review/report.md`。两条阻断项**成立并已修**：
+  - **Critical 1**：`type: 'number'` 下 `"9007199254740993"` 被还原成 `9007199254740992`（不安全整数被静默取整，等于把被拒的值换成另一个值）。修复：字符串形式为整数且超出安全范围时**不还原**，字符串原样保留并继续被原校验器拒绝。新增用例 `never restores an unsafe integer under a declared number`；分辨力日志 `logs/mutation-critical-red.log`（无修复时 RED，exit 1）。
+  - **High 1**：预检把**原始** handoff 传给 checklist lifecycle 钩子，而正式接收器用**还原后**的 handoff → 字符串化 `"1"` 的 dryRun 仍失败、正式提交却会通过。修复：预检钩子改用同一份还原后的 delivery；用例断言升级为「checklist-lifecycle 报错不得提到 `checklistContractVersion`」；分辨力日志 `logs/mutation-high-red.log`（无修复时 RED，exit 1，报错原文为「the P delivery must declare checklist_contract with checklistContractVersion 1…」）。
+- **Medium 1（路径含数组下标 `[0]`）经判定口径修订后不改行为**：`[n]` 是 schema 校验器自带的字段路径写法（`src/domain/role-contract.ts:791`，本包未改），它指向**具体元素**，是可执行的定位；原判定口径「路径不得含括号」已修订为「路径不得含校验消息、括号、空格；可含数组下标 `[n]`」。原意（路径里不得有自由文本或虚构字段名）不变且仍在检查。
+- **Low 1**：`src/domain/kanban-service.ts` 的 `#snapshotEventStore` hunk 归属 **I19 包**（receiver 私有 event store 槽），不属于本包；工作树同时含两包的未提交改动，故该文件 diff 会同时出现两者。已在实施报告写明归属。
+- **Low 2**：RED 断言已分类——**分辨力断言**（缺模块、`deliveryFieldName is not a function`、泛化 `git` 路径、字符串化合同版本、字符串化空数组、路径含括号、拒绝字段为 `metadata.[checklist-contract] …`、正式接收器把传输事实算成模型错误、W2 不回显回执的完成）；**守卫断言**（`'2'` 仍被拒、W2 无记录仍被拒、显式冲突仍被拒）——后者按设计在实现前后都必须通过，**不计作 RED 证据**。
+- **修复后主控 fresh 复跑：** 4 个聚焦文件 **55/55 exit 0**；6 个回归文件 **119/119 exit 0**；合并 6 文件 **80/80 exit 0**；`tsc --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- **状态：第 2 轮独立复审在途**（报告目标 `.../w3-c-ergo/review/report-round2.md`）。复审 PASS 前该包不封口，账本不变（38/21/4）。
+
+## 2026-11-30 W3-C-ERGO 第 2 轮独立复审：PASS（包封口）
+
+- **判定 PASS，Critical 0 / High 0 / Medium 0 / Low 0**，无阻断验收的发现。报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-c-ergo/review/report-round2.md`。
+- 复审确认第 1 轮 Critical 1（`type: number` 下不安全整数被四舍五入）与 High 1（预检把原始 handoff 传给 checklist lifecycle）**已关闭**；按修订后的 G 条接受数组下标 `[n]` 的路径写法。
+- 复审自跑：聚焦 **55/55 exit 0**；回归 **119/119 exit 0**；`tsc --noEmit` exit 0；`git diff --check` exit 0；额外 legacy + role-contract **47/47 exit 0**。
+- **该包封口**（源码 + 自动化 + 独立复审齐备）。**但本包不单独关闭任何 G2 账本行**，账本仍为 40 CLOSED / 19 PARTIAL / 4 OPEN（由 P 正文包升格而来）；21 行 Host-only 仍留 W5。
+
+## 2026-11-30 I19 第 1 轮独立复审 High 1 → 信任根再设计（主控复验通过，第 2 轮复审在途）
+
+- **第 1 轮判定 BLOCKED（Critical 0 / High 1）**：导出的 `evaluateLiveLegacyExecutionGate` 是**接受 service 的自由函数**，而 `KanbanService` 构造器公开且可传入调用方自选的 `EventStore`；调用方可用「真实 KanbanService + 复制的合法 V2 事件」拿到 `admit`，没有任何接收者专属能力或身份绑定实例。报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/i19-round3-review/report.md`。
+- **再设计（把决策交给接收者自己）：**
+  - `src/domain/legacy-execution-gate.ts`：**移除** `evaluateLiveLegacyExecutionGate`（唯一接受 service 的导出函数）；`createReceiverClassificationSource` 改为纯函数 `buildLegacyClassificationFacts(state)`（只派生事实、不做判定）；导出判定函数改为 `decideLegacyExecution(input, facts | null)`，`facts === null`（读不到自己的持久状态）一律拒绝。该模块不再 import `KanbanService`/`FileEventStore`（同时消除循环依赖与基于原型的「真实性检查」）。
+  - `src/domain/kanban-service.ts`：新增方法 `evaluateLegacyExecution(input)`——经 `KanbanService.prototype.snapshotSync.call(this)` 读取（**基类原型读取器 + 本类私有 `#snapshotEventStore`**），只依据**自己的**持久事实判定；伪造外壳缺私有槽 → 抛错 → 拒绝。
+  - `src/dispatcher/reconcile.ts`：启动补扫改调 `service.evaluateLegacyExecution(...)`，自由函数 import 删除。
+- **测试重写并新增断言：** ① gate 模块**不再导出**任何接受 service/snapshot/source 的函数（`evaluateLiveLegacyExecutionGate` / `evaluateLegacyExecutionGate` / `createReceiverClassificationSource` 均不存在）；② 普通外来对象**根本没有判定方法**；③ 伪造原型外壳（假 store、真实调用方 `FileEventStore` + 合法 V2 事件）一律拒绝；④ 实例级 `snapshotSync` 覆写被绕过（读的是私有 store）；⑤ **复审 High 1 的字面复现**：调用方自建真实 service 承载复制来的合法 V2 链时，它**只能回答自己的数据**，而**接收者不受影响**——接收者对「只见于调用方副本」的链判 `v2-context-unresolved`，对自有链仍判 `admit`。
+- **主控 fresh 复跑：** gate + startup **43/43 exit 0**；`v-orchestrator` **108/108 exit 0**；提权 `agent-runner` + `session-admission-faults` **98/98 exit 0**；`tsc --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- **残留性质（如实记录）：** 同进程代码仍可构造**自己的** `KanbanService` 并询问它自己的 store；接收者从不询问别的实例，也没有任何导出函数能把外来事实变成接收者的判定。简报 G 条要求复审对此给出判断。
+- **状态：第 2 轮独立复审在途**（简报 `.../i19-round3-review/round2-brief.md`，报告目标 `.../i19-round3-review/report-round2.md`）。复审 PASS 前 I19 不封口，依赖该信任根的入口（I04/I05/I07/I08/I12）不接线。
+
+## 2026-11-30 I19 第 2 轮独立复审：PASS WITH FINDINGS（无阻断，可封口）
+
+- **判定 PASS_WITH_FINDINGS，Critical 0 / High 0 / Medium 1 / Low 0**，**无阻断 I19 接线的发现**。报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/i19-round3-review/report-round2.md`。
+- 复审确认第 1 轮 High 1 **已关闭**：不再有导出函数接受 service/snapshot/source，接收者只用自己的私有 store 派生事实；复审自跑 gate+startup **43/43 exit 0**、v-orchestrator **108/108 exit 0**、`tsc` **exit 0**、`git diff --check` **exit 0**；agent-runner + session-admission 沙箱复跑 81/98 与 `/bin/ps` EPERM 的环境限制一致（主控提权复跑 **98/98 exit 0**）。
+- **Medium 1（如实记录 + 已加守卫）**：导出的纯函数 `buildLegacyClassificationFacts` / `decideLegacyExecution` 仍可被调用方用手造事实推出 `admit`；当前生产接线只用接收者自己的判定方法，复审判定**不阻断**。为把误用面变成可回归的硬约束，新增守卫用例「has exactly one production call site: the receiver-owned decision」——扫描 `src/`（除 gate 模块与 `kanban-service.ts` 外）断言没有任何文件调用这两个纯函数；将来若有人在外层用外来事实做准入，这条用例会红。
+- **主控 fresh 复跑（守卫加入后）：** `legacy-execution-gate` **38/38 exit 0**（含新守卫）。
+- **状态：I19 源码 + 主控门禁 + 独立复审齐备，I19 封口。** 依赖该信任根的 W3 入口（I04/I05/I07/I08/I12）解除接线阻塞；下一包为 **W3-G0-WAKE**（I04/I05/I12 唤醒收敛），简报 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-g0-wake/brief.md`。
+
+## 2026-11-30 W3-G0-WAKE（I04/I05/I12 唤醒收敛）：源码完成，fixture 迁移在途
+
+- **源码改动（主控已读实际 diff）：**
+  - `src/dispatcher/v-orchestrator.ts`：`wakeVInner` **第一行**执行接收者自判 `this.kanban.evaluateLegacyExecution({ site: 'v-wake', kind: 'chain', chainId })`；拒绝则记 `[v-wake] refused chain=… reason=…` 并立即返回——位置在 `currentPhase()`（会改内存编排映射）之前，也在任何建卡/评论/封链/`onOrchChange` 持久化之前。
+  - `src/dispatcher/stall-watchdog.ts`（I12）：在任何重唤醒、`[create-failed]` 评论、`blockChain` **之前**执行同一接收者判定，legacy 链整条跳过（不留评论、不封链）。
+  - 新增 `tests/dispatcher/w3-g0-wake.test.ts`：**6 个用例**覆盖 I04（EventWaker 重唤醒 V2 链并建卡；legacy 被拒且全维度快照不变、完整终态历史仍可读）、I05（直接 wake：V2 准入、legacy 在任何持久化/编排变化前被拒）、I12（看门狗跳过 legacy：零重唤醒/评论/封链/快照变化；完整终态历史仍可读；V2 仍按原逻辑重唤醒）。RED **4 failed / 2 passed** → GREEN **6/6**；`tsc` exit 0；`git diff --check` exit 0；startup-rewake 回归 6/6。
+- **未完成项（不能验收的原因）：** 既有 `tests/dispatcher/v-orchestrator.test.ts` **108 个用例中 53 个失败**（主控复跑确认；实施者对照「临时去掉 gate」为 108/108，故失败全部由新 gate 引起）。根因两类：① 大量用例的夹具**名义 V2 实为 version-less**（只写 `executionContractVersion: 2`，缺 `checklistContractVersion: 1` 与持久化 policy 批准），被 gate 正确拒绝；② 另有本来就钉 legacy 行为的用例。已按冻结的 W3.0 迁移口径派回实施者：**V2 意图用例升级夹具为真 V2 链**（保持原断言不变），**legacy 意图用例转换为显式拒绝/只读断言**（不删除用例）。
+- **迁移前的失败集快照：** `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-g0-wake/logs/main-control-vorch-failures.log`。
+- **状态：迁移在途，本包未封口**；G2 账本不变（40 CLOSED / 19 PARTIAL / 4 OPEN），21 行 Host-only 仍留 W5。
+
+## 2026-11-30 W3-G0-WAKE 迁移完成：暴露两个真实 V2 缺陷（另立生产修复包）
+
+- **fixture 迁移完成度：** `tests/dispatcher/v-orchestrator.test.ts` 由 **53 个失败 → 2 个失败**（106/108 通过），`v-orchestrator-kbmode.test.ts` **9/9**、`w3-g0-wake.test.ts` **6/6**、`startup-rewake.test.ts` **6/6**、`legacy-execution-gate.test.ts` **38/38**；`tsc` exit 0、`git diff --check` exit 0。
+- **迁移手法（实施者按冻结 W3.0 口径执行，主控已读实际 diff）：** 把 `freshChain` 拆成**真 V2 夹具**（`checklistContractVersion: 1` + 持久化 policy 批准 + 合成能力快照）与保留的 `freshLegacyChain`；V2 意图用例改用真 V2 夹具且**原断言不变**；legacy 意图用例按冻结口径转成**显式拒绝/只读断言**（不删除用例）。逐条迁移清单 54 行记录在实施报告。
+- **剩余 2 个失败不是夹具问题，而是两个真实 V2 缺陷**（迁移前它们只在 legacy 路径下"看起来"通过）：
+  - **A 返工上限兜底在 V2 触发不了**：V2 完成路径原子结算活动 attempt，`interruptReworkLimit`（`src/domain/kanban-service.ts:4892`）随后找不到活动 attempt → 抛 `rework-limit: the current V2 runtime attempt is unavailable` → **`review/gave-up` + `[review-final]` 兜底根本不会发生**，链可以一直返工。
+  - **B 归档评审卡让链永久卡住**：`reviewPassed`（`src/dispatcher/phase-model.ts:349`）要求评审卡 `status === 'done'`；human 归档一张已完成的 PT 卡后状态变 `archived`（权威 `review/passed` 事件仍在）→ `nextContractAction` 返回 `pt-approval-required` → V 永远等待 → **正是用户报的「任务卡状态无法流转」**。
+- **处置：** 两项都属 V2 交接/恢复治理（W1/W4），且是 legacy 清退后 V2 必须自己走通的前提。已另立生产修复包 **V2-RECOVERY-GAPS**（简报 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/v2-recovery-gaps/brief.md`），约束：A 必须保留「终态评审处置只能针对本轮真实拥有的 attempt」，B 必须有四个负例（归档无 verdict / 归档 review-failed / 归档 reason kind 非 accepted / done 卡原行为不变），legacy v1 路径不受影响。
+- **状态：W3-G0-WAKE 源码与迁移完成，但因上述 2 项未绿**——本包**不封口**；V2-RECOVERY-GAPS 修绿并经独立复审后一并验收。G2 账本不变（40/19/4）。
+
+## 2026-11-30 V2-RECOVERY-GAPS 完成：两个真实 V2 缺陷已修（主控复验通过，两个独立复审在途）
+
+- **A 返工上限兜底（`src/domain/kanban-service.ts`）：** `interruptReworkLimit` 改为**原子产出事件**（attempt 仍 active 时补 `runtime/attempt-ended`，再写 `runtime/interrupted`（code `rework-limit`）、`review/gave-up`、`task/commented` 的 `[review-final]` 正文），一次提交；并新增「由**同一 completion** 结算的 attempt」例外——要求 attempt 已 settled 且 outcome `success`、评审卡已 `done`、存在**匹配的** `runtime.completionIntents` 条目、且存在该卡的 `task/completed` 事件，四项同时成立才算「本次拥有」。**归属规则未被削弱**：缺失/失败/已中断/其它轮次的 attempt 仍然原样拒绝。
+- **B 归档评审卡（`src/dispatcher/phase-model.ts` + `kanban-service.ts`）：** `reviewPassed` 与 `expectedPhaseCardOf` 接受评审卡状态为 `done` **或** `archived`，但仍必须同时具备 `review/passed` 事件与 `accepted` reason kind；四个负例（归档但无 verdict、归档但 `review/failed`、归档但 reason kind 非 accepted、`done` 卡原行为不变）已补。
+- **主控 fresh 复跑：** `v-orchestrator` + `w3-g0-wake` + `v-orchestrator-kbmode` + `startup-rewake` + `legacy-execution-gate` **171/171 exit 0**；提权 `agent-runner` + `session-admission-faults` **98/98 exit 0**；`tsc --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- **状态：两个独立复审在途**——① 源码行为面（`.../w3-g0-wake/review/report-source.md`）；② 测试迁移面（`.../w3-g0-wake/review/report-tests.md`，专查 54 条期望迁移有没有被弱化/删除/变空洞）。两份复审均通过后，W3-G0-WAKE 与 V2-RECOVERY-GAPS 一并封口。
+
+## 2026-12-01 W3-G0-WAKE 第 2 轮复审 BLOCKED（2 High）→ 第 3 轮修复完成，第 3 轮复审在途
+
+- 第 2 轮判定 **BLOCKED**（Critical 0 / High 2 / Medium 0 / Low 0），报告 `.../w3-g0-wake/review/report-round2.md`：
+  - **High-1**：两条「v2 active policy binding absent」用例的夹具无法证明创建协议（缺持久化 policy 批准），在 gate 处即被拒 → 原始 V2 守卫回归未被覆盖。
+  - **High-2**：带锚点的**合法 V2** `[create-failed]` 超限正向路径覆盖缺失（迁移把 HEAD 的 legacy 版夹具改成 V2 后，`svc.createTask` 被 V2 相位卡 admission 硬拦，该路径整体丢失）。
+  - LOW_FILTERED 处置：复审**接受当前处置**（V2 PT pass 携带全部未解决 severity，legacy 专用过滤分支随 legacy 清退删除），不改。
+- 修复（**只改 `tests/dispatcher/v-orchestrator.test.ts`**，生产源码零改动，报告 `.../w3-g0-wake/fix-tests/report.md`）：
+  - **事实认定并已核实**：`contract/policy-approved`（`src/domain/contract-projection.ts:847-849`）与 `contract/policy-delta-approved`（`:795-798`）落库时必然写 `index.active`，`resolveContract`（`src/domain/contract-policy.ts:210`）因此必然 ok → **gate 放行的链上「active policy binding missing」不可达**，gate 是它的严格前置。据此：两条 e2e 用例改名为「creation protocol cannot be proven」（断言不变），另**新增**守卫用例（合法 V2 历史 gate `admit` → 输入状态去掉 `contracts.active` → `buildV2VContext` 仍抛 `/active policy binding/i`；active 存在时不抛，作为反向对照）。
+  - **新增**合法 V2 锚点 `[create-failed]` 超限用例（gate `admit` + 持久锚点卡 + 5s/10s/15s backoff + 恰好一条评论 + 重复 wake 不重复发）；原 legacy 拒绝用例保留并改名（断言不变）。
+  - **红→绿**：两次生产源码 mutation（禁用锚点评论 / 禁用 active 守卫）分别让对应新增用例变红（exit 1），还原后与备份逐字相同。
+- 主控 fresh 复跑：目标 5 文件 **173/173 exit 0**（171 → +2）；`tsc --noEmit` **exit 0**；`git diff --check` **exit 0**。
+- 未验证：`interruptReworkLimit` 的四种 attempt 归属拒绝形态仍无动态负例（复审 E 项，只做源码条件核对）——如实登记为未验证项。
+- 状态：第 3 轮独立复审在途（简报 `.../w3-g0-wake/review/review-brief-round3.md`，报告目标 `.../w3-g0-wake/review/report-round3.md`）。复审 PASS 前该包不封口。
+
+## 2026-12-01 G2 账本逐行核对：40 CLOSED / 19 PARTIAL / 4 OPEN（JSON 的 counts 字段过期）
+
+- 逐行重算 `.../g2-pt-body-20261130/ledger/current-ledger.json` 的 `currentStatus`：**40 CLOSED / 19 PARTIAL / 4 OPEN**（63 行非 Host 分母不变，23 行未闭合）。同文件 `counts` 字段仍写 38/21/4（过期），`current-ledger.md` 的 Current 列与逐行一致 —— **以逐行为准**。
+- 未闭合 23 行分布：`F12.revisions.rework-guidance` × 5、`F10b.issues.review-content` × 6、`R-p.plan.adopted`/`R-p.checklist.authoring`/`R-p.target.plan-coverage` × 6、`F07.task.body@w2/rework` × 1、`F20.checkpoint.recovery` × 4（OPEN）。21 行 Host-only 仍留 W5。
+
+## 2026-12-01 Main 融合对照表状态刷新：9 项中 7 项已移植，2 项仍缺
+
+- 报告 `.../current-session-20261130/main-fusion-status/report.md`（基线对照表 `.../main-fusion-20261127/comparison.md`）。
+- **已移植**：传输类型归一化、D 字段错误、dryRun 只读预算、D 未完成时 V 等待、恢复动作适用条件、W2/W3 回执补齐、uncertain 恢复。
+- **仍缺（均在已批准的 main 融合 9 项范围内，待排包移植）**：
+  1. **KB 清单恢复** —— `src/tools/main-session-tools.ts` 缺 `resolveRemoteChecklistRef`；main 的「可信同源 URL → canonical 页面身份」比较未移植。
+  2. **同卡重绑** —— 当前树无 `priorAttemptTerminal`；main 的「先核当前 ready/reserved 精确身份，再按旧绑定 identity 查持久 attempt.status，仅 settled 放行」未移植到 `src/dispatcher/agent-runner.ts` / `src/domain/runtime-identity-binding.ts`。移植时保留旧 `callIdentities` 与 identity fencing，且业务层必须自己核对同卡/同会话，不得把「终态布尔」当跨卡授权。
+
+## 2026-12-01 main 最简 V2 链会话异常审计：stale-attempt 频次结论更正
+
+- 报告 `.../current-session-20261130/main-session-anomaly-audit/report.md`（只读；目标会话 `session-c8478fb6-4c31-485d-8c12-d302596eb64c`）。
+- **更正先前结论**：先前「stale-attempt 频次 ≈ 0」不成立。实测 **93 条**（`does not belong` 74 / `target is no longer a running task` 14 / `W3 admission rejected` 5），调用面是**工具执行准入**（`recordRuntimeToolUse`），触发链＝同 step 并行两个 read → 首条 tool-limit 结算 attempt → 同批次第二条被判 stale-attempt。
+- `kanban_complete`：该 P 会话 **13 次调用 / 13 失败 / 0 成功**；**无「参数体积超限」证据**；根因是事故期（11-23）尚无 `kanban_completion_descriptor` 与 `pCompletionShapeHint`（`e771bc6` 11-25 才引入）。
+- 卡不流转：`ch_1_mwt23i2x` 的 `task/completed` = 0，interrupted 5、continue-requested 4，其中 4 次是逐字相同的零进展拒绝；缺的是插件层明确拒绝封口，不是事件通道问题。
+- **减法清单 9 条**（A1 元数据免填 / A2 拒绝必带字段路径 / A3 强制先读 descriptor / A4 消除 presentation mode 翻面 / A5 同批次拒绝合并 / A6 closeout-missing 不空转开新 round / A7 kanban_continue 命令模板 / A8 lead 声明无交付工具 / A9 planning_checklist_save 传对象）。**A1 / A4 / A6 / A7 / A8 需用户拍板**（分别触及公共工具 schema、工具面/权限矩阵、中断分类+持久事件格式、公共工具描述、角色合同）。
+- 工作树相对 main 落后 2 个提交（`e771bc6 feat(runtime): harden V2 completion and recovery`、`bd17032 fix(ocr): preserve preserved workspace fixes`）：main 已有 stale-attempt `cancel-turn` 与 `deliveryFieldName`，工作树缺。
+
+## 2026-12-01 下一步：合并 main 两提交（融合交汇）
+
+- 顺序：① 第 3 轮复审 PASS → ② 本分支提交当前成果（保护工作成果并为合并做准备） → ③ 合并 main（`bd17032`）→ 解决冲突（`src/domain/kanban-service.ts`、`src/domain/role-contract.ts`、三份计划文档、`lib` 产物） → ④ 复跑门禁（typecheck + 关键套件 + diff-check） → ⑤ 独立复审融合结果 → ⑥ 推送本分支。
+- 冲突处置原则：计划文档以本分支为准（main 的同名文档是同源早期版本）；main 的 `src/` 改动在本分支未触碰文件上直接合入；`kanban-service.ts` / `role-contract.ts` 手工合并，**同时**保留本分支的 receiver 自判 gate 与 wake 顺序，以及 main 的 completion descriptor / cancel-turn / deliveryFieldName 硬化。
+- `lib/` 是构建产物：合并后由主控统一 `npm run build` 重建并记录指纹，不把 main 带入的旧产物当验收依据。
+
+## 2026-12-01 W3-G0 下一批入口接线图（只读勘察完成）
+
+- 报告 `.../current-session-20261130/w3-g0-next-map/report.md`：8 个入口（I10 reconcile、I11 watchdog、I13 kanban_create、I14 完成/控制族、I17 wiki_write、I01/I02/I03 建链三面）+ 3 个 unknown（I16/I18/I20 的实际定位）。
+- 建议顺序：**I13 → I07/I08 → I16 → I17+I20 → I18 → I14 → I11 → I10 → I02→I01→I03**（创建面最后接：一封即迫使 46 个 legacy 建链夹具改为事件回放）。
+- 规模事实：**69/75 个建链测试文件含至少一条会被新 gate 拒的链**（46 个 legacy + 30 个「声明 V2 但缺 `checklistContractVersion: 1`」）；后者只需补夹具字段。
+- 需拍板 6 条：新链创建权是否彻底关闭、legacy 链上人工评论算审计还是活动写入、I02 落服务层还是路由层、I18 拒在生产侧还是消费侧、legacy stale 卡「永久 running」的显示口径、I16 是工具整体退场还是仅禁 legacy。
+
+## 2026-12-01 中继任务恢复入口：登记待裁决（本轮不实施）
+
+- 文档 `docs/issue-checklist/relay-resume-in-role-session-2026-11-30.md`：中继卡**不得**经主 agent `/kanban-continue` 注入提示词续跑，应在角色卡自身对话恢复 running；已列现状与设计出处（`src/tools/main-session-tools.ts:272-305`、`src/services/runtime-control.ts:220-260`、`docs/superpowers/plans/2026-11-18-d-test-method-alignment.md:23`、`personas/persona-d.md:12`、`docs/issue-checklist/2026-11-18-v2-blocked-recovery-audit.md`）。
+- 未实施：会改「谁有权恢复卡」的授权判定，属已批准八项决策之外的业务语义差异，先取得用户裁决。
+
+## 2026-12-01 W3-G0-WAKE + V2-RECOVERY-GAPS 第 3 轮独立复审：PASS_WITH_FINDINGS（两包封口）
+
+- 判定 **PASS_WITH_FINDINGS**（Critical 0 / High 0 / Medium 0 / Low 4，**阻断项 0**）。报告 `.../w3-g0-wake/review/report-round3.md`。
+- 复审确认两项 High 均已关闭：① 两条改名用例断言未弱化（gate `v2-context-unresolved` + followup/create/resume 零调用 + 快照逐字相等 + 链上零任务），新增守卫用例断言 gate `admit`、active 存在时不抛、置空后抛 `/active policy binding/i`；② 新增合法 V2 锚点 `[create-failed]` 超限用例覆盖 gate admit、真实持久化锚点卡、5s/10s/15s backoff、恰好一条评论、重复 wake 不重复发。复审并独立核实「gate 放行 ⇒ 必有 policy 批准事件 ⇒ 投影必写 `active` ⇒ `resolveContract` 的 active 缺失分支不可达」这一事实认定成立。
+- 复审自跑：目标 5 文件 **173/173 exit 0**；`tsc --noEmit` exit 0；`git diff --check` exit 0；公共合同 diff 为空 exit 0；agent-runner 沙箱 81/98（`/bin/ps` 环境限制）、提权 **98/98 exit 0**。
+- **Low 4 项如实登记（不阻断）**：L-1 锚点命中回退分支而非终态卡分支；L-2 重复唤醒断言由链已 blocked 的早退满足，未直接触达代码内幂等守卫；L-3 修复报告行号过期（已更正）；L-4 「生产源码零改动」已补 sha256 直接证据（备份与当前文件同为 `29174d93…526b3a2d`）。
+- **两包封口**：W3-G0-WAKE（I04/I05/I12 唤醒收敛）+ V2-RECOVERY-GAPS（返工上限原子事件 + 归档评审卡放行）。G2 账本不变（40 CLOSED / 19 PARTIAL / 4 OPEN），21 行 Host-only 仍留 W5。下一包：**W3-G0-DISPATCH**（I07 AgentRunner.runTask + I08 HTTP retry + I09 HTTP complete），简报 `/private/tmp/dsh-v2-resilience-xbisgw8r/current-session-20261130/w3-g0-dispatch/brief.md`（须在合并 main 之后施工，避免与 main 对同一批 HTTP/工具文件的改动对撞）。
