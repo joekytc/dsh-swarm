@@ -488,7 +488,7 @@
   - PT artifact 3 格：initial/rework/resume，当前 producer handoff 唯一 `artifacts_path`，路径边界与错 producer fail closed。
   - W3 guidance 1 格：`F12.revisions.rework-guidance@w3/rework`，acceptedReview/delivery/references/guidance 同源；fail-closed 和同名 issue 反例通过。
   - D checkpoint 1 格：`F20.checkpoint.recovery@d/resume`，生产 resolver→recovery ports→approveAndResume→agent/pre-step 真链；多 revision/current interruption 反例 RED→GREEN。
-- 冻结账本从 **21 CLOSED / 38 PARTIAL / 4 OPEN** 更新为 **29 CLOSED / 30 PARTIAL / 4 OPEN**（非 Host 63 格）。分母不变：21 格 / 599 适用事实 / 84 缺口＝63 非 Host + 21 Host。Host-only 21 格仍 W5 pending，不宣告完整 G2 PASS。
+- 当时记录的快照数为 **29 CLOSED / 30 PARTIAL / 4 OPEN**；2026-11-30 精确行核算发现该增量少计 1 个 CLOSED，当前数值见本文最终账本裁决。分母始终不变：21 格 / 599 适用事实 / 84 缺口＝63 非 Host + 21 Host。
 - 关键源码：`src/dispatcher/contract-view.ts` 当前 SHA-256 `fdd589b0c8170cb6059ea4b964379125b460a16f8cf264c1bba34664d29a737d`。W3 guidance 同源 + D selector 均在此文件中；selector 按当前 task 绑定、current interruption 优先、多 revision 非终态优先。`src/domain/role-contract.ts` PT artifact fail-closed 保持 S1 哈希。
 - 独立复审：W3 `w3-guidance-source-review/report.md` PASS WITH FINDINGS；D `d-checkpoint-selector-review/report.md` PASS WITH FINDINGS。无 Critical/High；Medium 为 D foreign 反例只覆盖同 task foreign candidate，属补强建议，不反证已关闭格。
 - 主控复跑：g2-non-host 23/23、contract-view+v2-revision-request 105/105、S1 target 6/6、S1 contract/单源 100/100、typecheck/diff-check exit0。D 正例在并发全文件时出现一次 10.329s 超时，focused 2.86s 通过；作为既有资源时序风险保留，不调阈值。
@@ -521,7 +521,73 @@
 
 - 暂停前工作树出现 `src/dispatcher/reconcile.ts` 与 `tests/dispatcher/startup-rewake.test.ts` 的 I19 接线改动；实施报告未生成，不能记包完成。
 - 原始定向日志 `w3-g0-i19-wiring/final-targeted.log`：2 文件 34/34，exit 0；只覆盖启动重唤醒与 gate 单测。
-- `w3-g0-i19-wiring/final-tsc.log`：typecheck exit 1，含 8 条编译错误（分类历史字段、run target 字段、默认 snapshot、BoardState fixture、gate fixture 类型）。
-- 自封探针只试了未授权模块字符串；公开 adapter 仍以模块名字符串作身份参数，需验证 caller 伪造允许值。V2 startup fixture 没有证明 legal V2 re-wake 正向通过。
-- §5 的 G2 源码放行仍为 29 CLOSED / 30 PARTIAL / 4 OPEN；G3.0 未通过。因此 I19 source diff 暂不接受为候选，也不开始 W3 legacy 清退。独立审查路径：`/private/tmp/dsh-v2-resilience-xbisgw8r/w3-g0-i19-review2/report.md`。
-- 下一项继续 G2 S2：D plan-item delivery coverage 与当前 task 的 run/assessment execution obligation 绑定；不改公共 schema、持久事件、权限矩阵或 R20。审查完成前严格账本不变。
+- 独立审查 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-g0-i19-review2/report.md` 判 BLOCKED，3 项 High：公开 adapter 可用同一 allowlist 字符串自封；startup V2 正例被改成拒绝；缺七维前后副作用快照。实施 typecheck 日志早于当前源码快照，不能作为当前编译结果。
+- 主控 fresh typecheck：`tsc -p tsconfig.json --noEmit` exit 2，10 条诊断均在 `src/domain/legacy-execution-gate.ts`、`tests/domain/legacy-execution-gate.test.ts`、`tests/dispatcher/startup-rewake.test.ts`；S2 文件无诊断。I19 source diff 未验收，不纳入候选。
+- 该 2026-11-27 I19 checkpoint 记录的 G2 为 29/30/4；其后的 pre-P strict ledger 为 35/24/4。当前 36/23/4 见 2026-11-30 P T1 复审更新。G3.0 未通过，W3 legacy 清退仍停止。
+
+## G2 S2 earlier implementation checkpoints（historical; superseded 2026-11-30）
+
+- HEAD `19b64de6121b8af202471ca67683eae86b667c22` already contains `dPlanObligationFacts` and the target test; the following bullets record the earlier checkpoint only.
+- 独立审查 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-s2-d-plan-obligation-review/report.md`：PASS WITH FINDINGS。审查复跑 3 文件 103/103；全量 typecheck exit 2，10 条诊断只在上述 I19 文件；diff/show-check exit 0。
+- These initial/rework/resume synthetic-run findings were later closed by the real subprocess evidence and exact identity repair below. The resolver-level wrong-target boundary remains separately disclosed.
+- The frozen denominator is unchanged at 21 cells / 599 facts / 84 gaps; use the later 63-row reconciliation below for current counts.
+
+## 2026-11-30 G2 S2 最终证据与严格账本纠正
+
+- 定向包只改 `tests/dispatcher/g2-s2-d-plan-obligation.test.ts`；没有生产源码、公共 schema、持久事件、权限矩阵或 R20 改动。实施报告与 RED/GREEN 原始输出：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/implementation/`；identity/HEAD 修复报告与日志：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/repair/`。
+- D initial、系统创建的 rework、同卡 resume 三个正向场景都通过注册 `kanban_capture_tdd_red` 执行真实 Node assertion 子进程，并经过生产 ContractExecution、KanbanService 和 FileEventStore 持久化/重载。逐项断言 RunRecord 的 task/session、active policy/plan、item/obligation IDs、origin、requestId 及关联 system-adapter expected-red assessment；resume 还核对 request 到新 round/new attempt 的持久绑定，并验证 `redRun.after.headSha` 等于恢复 worktree 的实际 Git HEAD。
+- 独立复审首轮为 PASS WITH FINDINGS；补齐完整身份元组和 resume HEAD 对账后，定向复审 **PASS**。最终报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/repair-review/report.md`。合成 `fixture.appendRedRun` 仅用于“旧 RED 不得复用”的拒绝负例，不计作正向执行证据。
+- 主控 fresh 回归 3 文件 **106/106，exit 0**，原始日志：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/main-final/targeted-regression.log`。主控 typecheck exit 2，10 条诊断都在 I19 legacy gate/startup 文件，S2 文件无诊断；`git diff --check` exit 0。独立复审另复跑目标文件 **7/7、0 skipped，exit 0**。
+- 独立逐行审计发现此前 29/30/4 将首批增量少计 1。冻结账本 21/38/4；新增 W2 4、PT artifact 3、W3 guidance 1、D checkpoint 1 后为 30/29/4；再加 D coverage 2 后为 32/27/4；再加 D execution-obligation 3 后，在 S2 收口时为 **35 CLOSED / 24 PARTIAL / 4 OPEN**。2026-11-30 P T1 独立复审随后关闭一格；最新 63 行 ledger 与算术核验见 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-ledger-current-20261130-p1/`。
+- 冻结分母保持 21 格 / 599 条适用事实 / 84 个原始缺口＝63 个非 Host + 21 个 Host-only。仍有 28 条非 Host 未闭合；21 个 Host-only 留 W5。完整 G2 PASS、G2 源码实施放行和正式默认 open 均未成立。
+- Wrong-target 反例只覆盖 `resolveContract` resolver-level rejection，不代表完整 D service/tool receiver 证据。W3.0/G3.0 与 W3-G0 仍阻止 legacy 执行清退；docs-only/approved-gap 持久 payload 变化仍待用户明确授权；真实 Host/加载/人工验收/合入均为 pending-human/unavailable。
+- 下一包按冻结账本继续 P lifecycle（T1）非 Host 缺口；开工前核对精确行与最新源码，再按单写入者、包后独立审查推进。源码冻结后由主控统一构建 lib；本测试包不触发构建。
+
+
+## 2026-11-30 G2 T1 P lifecycle candidate（复审前快照，已由下节更新）
+
+- Added untracked `tests/dispatcher/g2-p-remaining-evidence.test.ts`; candidate SHA-256 `06b540ecab4dc16fb3eef34626b7d7d4fe21b077015799f03ffa7cb369f8a899`. No source/schema/event/permission/R20 changes.
+- Targeted P package + existing G2 lifecycle evidence: 2 files / 15 tests passed / exit 0; typecheck exit 2 with 10 diagnostics confined to pre-existing I19 gate/startup files; diff-check exit 0. Raw logs under `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-p-t1/verification/`.
+- Initial P formal completion successfully reads the canonical `artifactsPath/tasks.md`; missing-target and prose-only contents are each rejected through `completeTask`, leaving status running and writing no handoff, proposal or completion event. System-created P rework and current interrupt/continue prompt evidence are present.
+- The fixture combines a low-risk P plan that was auto-adopted with a later PT failure against that same proposal; the production receiver then refuses rework plan replacement. No active-plan/rework checklist rows are promoted from this contradictory history. The report lists exact per-row candidates and retains remaining rows.
+- At this checkpoint, independent review was pending at `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-p-t1/review-brief.md`; ledger was 35/24/4. The later review and one-row controller promotion are recorded below.
+
+## 2026-11-30 Main 修复融合对照表（第一项交付）
+
+- 对照基线：main HEAD `bd1703216d5678542820ab1074f7da0df65a0689`（dirty，约 118 项状态）；候选 HEAD `19b64de6121b8af202471ca67683eae86b667c22`。候选 `src/` 没有本轮 dirty source diff。只读逐项报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/main-live-diff-20261130/report.md`；main 未运行测试或 build，也未复制代码。本表映射到既有工作包，不另立计划。
+
+| main 修复项 | 原工作包 | 候选当前判定 | 融合裁决与验收边界 |
+|---|---|---|---|
+| KB 保存回包、canonical page identity 与恢复 | W3-F1 | 缺失：仍按原始 path 字符串相等比较 | 移植同页规范化比较，前提为可信同域、当前仓库 checklist 命名空间、保存后同页内容回读确认；错域/错仓/错页/内容变化拒绝，无孤儿链卡或重复清单。真实保存回包驱动下一工具；本地草稿 ref 与远端 pagePath 按来源读取。 |
+| descriptor 声明类型的传输归一化 | W1 / W3-C | 缺失 | 只还原 descriptor 声明且无歧义的类型；未知/非法值原样保留。preflight 与正式 complete 共用归一化，且转换不能让拒绝项通过；补真实正式接收器用例。 |
+| D 字段精确错误路径 | W1 / W3-C | 缺失：部分 git delivery 错误仍归为泛化 `git` | 细化字段诊断到 `metadata.commit_hash`、`metadata.branch`、`metadata.worktree_dir`；不扩公共 schema、不收窄已批准字段语义。验证 descriptor、preflight、正式接收器的错误路径一致及合法 D 回归。 |
+| 真实 `kanban_complete(dryRun=true)` 预算豁免 | W1 | 已等价：只接受实际调用参数中的布尔 `true`，无新增持久字段 | 复用候选已有生产工具/持久事件测试；保持身份、权限、终态及 unchanged-failure 限制。此前独立包证据在 `main-fusion-20261127/dryrun-port/`；当前 main 对照仅为静态确认，不能替代主控本轮复验。 |
+| 同卡 rebind 与旧 attempt / callId | W3-E / W4 | 部分覆盖：有同卡已静默后的路径，缺跨卡拒绝等边界 | 只允许同一 task/session 且旧 attempt settled 后按正式流程重绑；旧 callId 映射和迟到结果仍绑定旧 identity。跨卡、旧 attempt 活跃、重复 callId 均拒绝或幂等，额外副作用为 0；不扩大 admission。 |
+| D 未完成时 V 等待 | W3.0 / W3-B | 已等价：interrupted D 不触发 DT；合法完成只建一个正确父级 DT | 复用 `/private/tmp/dsh-v2-resilience-xbisgw8r/main-fusion-20261127/d-wait-round3-review/report.md` 与现有注册工具/持久 receipt 测试。证据覆盖生产编排/service 与受控 Host 端口，不是 live Host 验收；追加至完整候选 diff manifest。 |
+| 恢复动作展示的适用条件 | W3-B / W4 | 部分覆盖，需核对每个动作与当前持久 identity/interruption/receipt | 只依据可验证的当前持久事实生成动作，服务端再次校验；不移植 main 新增 environment-continue condition 或 Host 缺席 quiescence（涉及新持久/Host 语义）。 |
+| W2/W3 从持久发布回执补齐 completion 字段 | W1 / W3-C / W4 | 缺失：descriptor 仍要求模型回显完整 receipt | 先按 task、phase、sourceRefs、pagePath、digest 绑定 durable record，再由系统补缺字段；缺 record、跨卡、显式冲突均拒绝。禁止靠删必填或改公共 descriptor/schema 达成；若实现必须改变公共 required 输出，先列具体差异并停该子项。 |
+| uncertain publication 恢复 | W1 / W3-C / W4 | 部分覆盖：现有证据偏向写成功后回读失败，缺写已落盘但响应丢失的完整反例 | 补 writer 已持久写入后抛错/响应丢失的正式入口测试；重试先核对 durable `written` receipt、sourceRefs、page 与 digest。精确匹配时只补回执、额外 write=0；冲突/不可读仍 uncertain、write=0。不能把当前 readback-loss 用例报告成 write-response-loss。 |
+
+### Main-only 差异（本轮不移植）
+
+- main 把所有 legacy 写权限冻结；本次批准范围只退休异常未完成 legacy 活动面，完整终态保留只读，旧 V2 必须按事实识别且不能由 `policy=10` 降级。执行 gate 按原 §11.0 分类实施，不照搬全局 legacy 禁写规则。
+- main 为 docs-only/approved-gap 增加 `contract/docs-verified` 事件和索引；改变持久格式，当前 BLOCKED 记录列出的既有载体裁决未获授权，不实施。
+- main 增加 environment continue condition、Host 缺席 quiescence、bash 写护栏与模型错误分类行为；分别改变持久/Host/权限/重试语义，不移植。
+- main 改动 `kanban_complete` metadata schema 描述及 P/D 路径规则；这些公共 schema/字段语义不属于已批准差异，不移植。
+- main 持久化 `runtime/tool-used.dryRun`；候选按真实调用参数同步裁决已满足批准语义，不加字段。
+
+所有工具调用验收继续按同一 `callId` 对齐输入参数、返回、持久事件和最终状态。上述静态对照本身不计入代码行为验收；后续按工作包逐项红测、绿测、独立审查及主控复跑。
+
+## 2026-11-30 W3-G0 分类信任根独立复审
+
+- 最新独立报告 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-g0-gate-trust-root-review/report.md` 判 **BLOCKED**。此前裸 `classificationFacts` High 已关闭，但新只读红探针证明公开 `createLegacyClassificationSource` 可由 caller 用自造 chain/task/facts 调用并自封为 trusted source：`P3_OWN_SOURCE=ADMIT`，红测 `1 failed`。纯 gate/service 回归 `127/127`、typecheck exit 0、diff-check exit 0，不能覆盖此权威绕过。
+- 代码修复需把 source 生成移入 receiver 私有信任边界：调用方不得同时构造 snapshot 与信任源。最小红测要求相同 caller-forged source 得到 refuse；保留旧负反例与合法 V2 正向。未通过独立复审前不得接线 I19/I04/I05/I07/I08/I09、不得宣称 G3-G0，也不得开始 legacy 执行清退。
+- 本轮最新证据复核未改 `src/` 或 `lib/`；没有启动 DSH、没有真实 Host/生产链验收。W5 仍 pending-human/unavailable。
+
+## 2026-11-30 G2 T1 P lifecycle 独立复审与主控裁决
+
+- 独立复审 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-p-t1/review/report.md`：**PASS WITH FINDINGS，Critical=0，High=0**。只接受 `R-p.target.plan-coverage@p/initial` CLOSED；其余十行保留 PARTIAL/原状态。实施测试 SHA `06b540ecab4dc16fb3eef34626b7d7d4fe21b077015799f03ffa7cb369f8a899` 与报告一致。
+- 主控检查实际断言并复跑：P candidate + `g2-lifecycle-evidence` **2 文件 / 15/15，exit 0，6.89 秒**。正式 `completeTask` 使用 canonical `artifactsPath/tasks.md`；缺目标和 prose-only 均拒绝且无完成/handoff/proposal，合法文件成功持久化。
+- strict ledger 更新到 **36 CLOSED / 23 PARTIAL / 4 OPEN**，63 唯一行不变；分母仍 21 格 / 599 facts / 84 gaps = 63 非 Host + 21 Host-only。当前非 Host 未闭合 27；G2 源码实施放行仍 BLOCKED，W3.0/G3.0 未通过。更新账本在 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-ledger-current-20261130-p1/`。
+- S2 单文件第一次主控复跑与 P reviewer 测试运行时间重叠，结果 6/7；D resume 用例在现有 10 秒阈值处失败（实际 10.457 秒）。不提高阈值；该重叠只能说明存在并发时序风险，不能单凭相关性断定因果。reviewer 退出后，聚焦 resume 1/1（1.47 秒）与完整 S2 文件 7/7（3.41 秒测试用时、4.66 秒总用时），均 exit 0。保留前一次超时记录，不隐藏。
+- 主控 direct typecheck **exit 2**，10 条错误都在 `src/domain/legacy-execution-gate.ts`、`tests/domain/legacy-execution-gate.test.ts`、`tests/dispatcher/startup-rewake.test.ts`；P/T1 与 S2 文件无诊断。错误摘要和逐条输出在本轮执行记录，属于现存 W3-G0 阻塞，必须修复后才可源码冻结。
