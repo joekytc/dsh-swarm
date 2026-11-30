@@ -107,20 +107,46 @@ export type LegacyExecutionGateSite =
   | 'planning-tdd-tool'
   | 'finalization-obligation';
 
-export interface LegacyClassificationSource {
-  readonly chains: ReadonlyMap<string, Chain>;
-  readonly tasks: ReadonlyMap<string, Task>;
-  readonly classificationFacts: ReadonlyMap<string, LegacyChainClassificationInput>;
+interface LegacyClassificationSource {
+  readonly chains: Map<string, Chain>;
+  readonly tasks: Map<string, Task>;
+  readonly classificationFacts: Map<string, LegacyChainClassificationInput>;
 }
 
-export interface LegacyExecutionGateSnapshot extends LegacyClassificationSource {}
+/**
+ * The facts a receiver derived from its own persisted projection.
+ *
+ * They are produced by `buildLegacyClassificationFacts` and consumed by
+ * `decideLegacyExecution`; nothing else may hand a receiver a decision made
+ * from foreign facts.
+ */
+export type LegacyClassificationFacts = LegacyClassificationSource;
 
-const trustedClassificationSources = new WeakSet<object>();
+type LegacyExecutionGateSnapshot = LegacyClassificationFacts;
 
-const RECEIVER_ADAPTERS = new Set(['src/dispatcher/reconcile.ts']);
-const trustedClassificationFactMaps = new WeakSet<Map<string, LegacyChainClassificationInput>>();
+/**
+ * The oldest per-tool call budget this chain ever ran under.
+ *
+ * This is advisory evidence only: `policy=10` (the pre-upgrade
+ * maxCallsPerToolPerRound) must never contribute to a legacy classification.
+ * The field exists so a reviewer can see the historical budget and confirm
+ * that classification ignores it.
+ */
+function oldestPolicyBudget(
+  runtime: RuntimeIndex | undefined,
+  chainId: string,
+): number | null {
+  const budgets = [...(runtime?.rounds?.values() ?? [])]
+    .filter(round => round.target.chainId === chainId)
+    .map(round => round.policySnapshot?.maxCallsPerToolPerRound)
+    .filter((value): value is number => typeof value === 'number');
+  return budgets.length > 0 ? Math.min(...budgets) : null;
+}
 
-function classificationEvents(state: Pick<BoardState, 'chains' | 'tasks' | 'events'>, chainId: string): {
+function classificationEvents(
+  state: Pick<BoardState, 'chains' | 'tasks' | 'events' | 'runtime'>,
+  chainId: string,
+): {
   creationProtocol: ChainClassHistoryFacts['creationProtocol'];
   terminalEvent: { seq: number; kind: string | null } | null;
   laterExecutionFacts: readonly { seq: number; kind: string }[];
@@ -130,6 +156,7 @@ function classificationEvents(state: Pick<BoardState, 'chains' | 'tasks' | 'even
   postTerminalPublication: boolean;
   postTerminalAcceptance: boolean;
   taskHistory: ChainClassHistoryFacts['taskHistory'];
+  oldPolicyVersion: number | null;
 } {
   const chainEvents: readonly KanbanEvent[] = (state.events ?? [])
     .filter(event => event.chainId === chainId)
@@ -181,7 +208,7 @@ function classificationEvents(state: Pick<BoardState, 'chains' | 'tasks' | 'even
     postTerminalAcceptance: chainEvents.some(event => event.seq > (terminal?.seq ?? 0)
       && event.kind.startsWith('acceptance/')),
     taskHistory,
-    oldPolicyVersion: null,
+    oldPolicyVersion: oldestPolicyBudget(state.runtime, chainId),
   };
 }
 
@@ -218,8 +245,8 @@ function contractFacts(state: Pick<BoardState, 'tasks'>, contracts: ContractInde
       .map(record => ({ taskId: record.taskId, resultKnown: !!record.result, uncertain: false })),
     pendingPublicationUncertain: [...contracts.pendingPublications.values()]
       .some(record => record.step === 'uncertain'),
-    pendingRunsPresent: [...contracts.pendingRuns.values()].some(record => record.request.taskId
-      && state.tasks.get(record.request.taskId)?.chainId === chainId),
+    pendingRunsPresent: [...contracts.pendingRuns.values()].some(record => record.request.request.taskId
+      && state.tasks.get(record.request.request.taskId)?.chainId === chainId),
     technicalRecoveryPresent: [...contracts.technicalRecoveries.values()]
       .some(record => state.tasks.get(record.taskId)?.chainId === chainId),
   };
@@ -256,24 +283,16 @@ function runtimeFacts(runtime: RuntimeIndex, chainId: string): ChainClassRuntime
   };
 }
 
-/** Receiver-only adapter: derives classification facts from the current trusted BoardState. */
-export function registerReceiverClassificationFacts(
-  facts: ReadonlyMap<string, LegacyChainClassificationInput>,
-  adapterModule: string,
-): void {
-  if (adapterModule !== 'src/dispatcher/reconcile.ts' || !RECEIVER_ADAPTERS.has(adapterModule)) {
-    throw new TypeError('classification source is receiver-only');
-  }
-  if (facts instanceof Map) trustedClassificationFactMaps.add(facts as Map<string, LegacyChainClassificationInput>);
-}
-
-export function createReceiverClassificationSource(
+/**
+ * Derive the classification facts of every chain in one board projection.
+ *
+ * This is a pure function of a projection: it decides nothing on its own. The
+ * receiver that owns the persisted state calls it with its own projection, so
+ * no caller can hand the gate a source it made up.
+ */
+export function buildLegacyClassificationFacts(
   state: Pick<BoardState, 'chains' | 'tasks' | 'events' | 'runtime' | 'acceptances' | 'contracts'>,
-  adapterModule: string,
-): LegacyClassificationSource {
-  if (adapterModule !== 'src/dispatcher/reconcile.ts' || !RECEIVER_ADAPTERS.has(adapterModule)) {
-    throw new TypeError('classification source is receiver-only');
-  }
+): LegacyClassificationFacts {
   const chains = state.chains;
   const tasks = state.tasks;
   const facts = new Map<string, LegacyChainClassificationInput>();
@@ -288,17 +307,8 @@ export function createReceiverClassificationSource(
       runtime,
       identity: { chainId },
     });
-    registerReceiverClassificationFacts(facts, adapterModule);
   }
-  const source = Object.freeze({ chains, tasks, classificationFacts: facts });
-  trustedClassificationSources.add(source);
-  return source;
-}
-
-function trustedClassificationSource(
-  source: LegacyClassificationSource | undefined,
-): source is LegacyClassificationSource {
-  return !!source && trustedClassificationSources.has(source);
+  return Object.freeze({ chains, tasks, classificationFacts: facts });
 }
 
 export interface LegacyExecutionGateInput {
@@ -327,8 +337,6 @@ export type LegacyExecutionGateDecision =
     readonly chainId: string | null;
     readonly taskId: string | null;
   };
-
-const ADMIT: LegacyExecutionGateDecision = { action: 'admit', reason: null };
 
 export function classifyLegacyChain(input: LegacyChainClassificationInput): LegacyChainClassification {
   const incomplete: string[] = [];
@@ -412,72 +420,4 @@ export function classifyLegacyChain(input: LegacyChainClassificationInput): Lega
     return { class: 'complete-terminal-read-only', reason: 'legacy-complete-terminal', evidence: { incomplete, contradictory, currentActivity } };
   }
   return { class: 'abnormal-unfinished', reason: 'legacy-abnormal-unfinished', evidence: { incomplete, contradictory, currentActivity } };
-}
-
-function refuse(
-  input: LegacyExecutionGateInput,
-  reason: LegacyExecutionGateReason,
-  chainId: string | null,
-): LegacyExecutionGateDecision {
-  return {
-    action: 'refuse',
-    reason,
-    site: input.site,
-    chainId,
-    taskId: input.taskId ?? input.task?.id ?? null,
-  };
-}
-
-/** Pure admission predicate shared by executable legacy entry points. */
-export function evaluateLegacyExecutionGate(
-  input: LegacyExecutionGateInput,
-  snapshot: LegacyExecutionGateSnapshot = {},
-): LegacyExecutionGateDecision {
-  if (input.site === 'chain-create' && input.kind === 'create-chain') {
-    return refuse(input, 'v2-admission-required', null);
-  }
-
-  if (input.chainId !== undefined && input.site !== 'chain-create') {
-    const chain = input.chainId ? snapshot.chains?.get(input.chainId) : undefined;
-    if (!chain) return refuse(input, 'v2-context-unresolved', input.chainId ?? null);
-  }
-  let targetChainId: string | null = input.chainId ?? null;
-  if (input.site !== 'chain-create') {
-    let taskId = input.taskId;
-    let resolvedChainId = input.chainId ?? null;
-    let resolvedTask: Task | undefined;
-    if (taskId || input.task) {
-      resolvedTask = taskId ? snapshot.tasks?.get(taskId) : undefined;
-      if (input.task && !taskId) {
-        for (const [id, candidate] of snapshot.tasks ?? []) {
-          if (candidate === input.task || candidate.id === input.task.id) { resolvedTask = candidate; taskId = id; break; }
-        }
-      }
-      if (!resolvedTask || !taskId || (input.task?.id && input.task.id !== taskId)
-        || (input.task?.chainId && input.task.chainId !== resolvedTask.chainId)) {
-        return refuse(input, 'v2-context-unresolved', null);
-      }
-      if (input.chainId && resolvedTask.chainId !== input.chainId) {
-        return refuse(input, 'v2-context-unresolved', null);
-      }
-    }
-    const chainId = input.chainId ?? resolvedTask?.chainId ?? null;
-    targetChainId = chainId;
-    const chain = chainId ? snapshot.chains?.get(chainId) : undefined;
-    if (!chainId || !chain) return refuse(input, 'v2-context-unresolved', null);
-  }
-
-  const facts = targetChainId ? snapshot.classificationFacts.get(targetChainId) : undefined;
-  if (!facts || !(snapshot.classificationFacts instanceof Map)
-    || !trustedClassificationFactMaps.has(snapshot.classificationFacts)) {
-    return refuse(input, 'v2-context-unresolved', null);
-  }
-  const resolvedClass = classifyLegacyChain(facts).class;
-  if (resolvedClass !== 'old-v2-legal') {
-    return refuse(input, 'legacy-execution-disabled', input.chainId ?? null);
-  }
-  if (input.site === 'planning-tdd-tool') {
-    return refuse(input, 'legacy-surface-disabled', input.chainId ?? null);
-  }
-  return ADMIT;
 }

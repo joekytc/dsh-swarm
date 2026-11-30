@@ -17,7 +17,16 @@ import { lintableChangedFiles } from './delivery-lint-gate.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { validateDelegation } from './delegation.js';
-import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
+import { deliveryFieldName, missingDeliveryKeys, missingChecklistContractKeys, publicationKbUrl } from './delivery-contract.js';
+import { coerceTransportTypes } from './transport-coercion.js';
+import {
+  buildLegacyClassificationFacts,
+  classifyLegacyChain,
+  type LegacyExecutionGateDecision,
+  type LegacyExecutionGateInput,
+  type LegacyClassificationFacts,
+  type LegacyExecutionGateReason,
+} from './legacy-execution-gate.js';
 import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import { resolveChainChecklistContract, validateOpenSpecChecklistContractV1 } from './openspec-checklist.js';
@@ -680,7 +689,8 @@ function expectedPhaseCardOf(
     if (decision && typeof decision === 'object' && !Array.isArray(decision)
       && (decision as Record<string, unknown>)['needed'] === true) {
       const pt = [...state.tasks.values()].filter(task => task.chainId === chainId
-        && task.assignee === 'pt' && task.mode === 'review-plan' && task.status === 'done'
+        && task.assignee === 'pt' && task.mode === 'review-plan'
+        && (task.status === 'done' || task.status === 'archived')
         && task.parents.includes(p!.id)).at(-1);
       const review = pt ? contracts.reviews.get(pt.id) : undefined;
       const terminal = pt ? state.events.filter(event => event.chainId === chainId && event.taskId === pt.id
@@ -806,8 +816,97 @@ export function resolveDeclaredRunner(
   return null;
 }
 
+const LEGACY_ADMIT: LegacyExecutionGateDecision = { action: 'admit', reason: null };
+
+/**
+ * Refuse one legacy execution site.
+ *
+ * The reason and the resolved target are part of the decision so the caller
+ * can report them; the caller never supplies them.
+ */
+function refuseLegacyExecution(
+  input: LegacyExecutionGateInput,
+  reason: LegacyExecutionGateReason,
+  chainId: string | null,
+): LegacyExecutionGateDecision {
+  return {
+    action: 'refuse',
+    reason,
+    site: input.site,
+    chainId,
+    taskId: input.taskId ?? input.task?.id ?? null,
+  };
+}
+
+/**
+ * Decide one legacy execution site from the facts the receiver derived.
+ *
+ * This lives next to the receiver on purpose: the decision must not be
+ * reachable with facts somebody else made up. The module-level gate exports
+ * only the pure classification helpers, so no exported function can turn
+ * caller-owned facts into an admission.
+ */
+function decideLegacyExecution(
+  input: LegacyExecutionGateInput,
+  facts: LegacyClassificationFacts | null,
+): LegacyExecutionGateDecision {
+  if (!facts) {
+    return refuseLegacyExecution(input, 'v2-context-unresolved', input.chainId ?? null);
+  }
+  if (input.site === 'chain-create' && input.kind === 'create-chain') {
+    return refuseLegacyExecution(input, 'v2-admission-required', null);
+  }
+  if (input.chainId !== undefined && input.site !== 'chain-create') {
+    const chain = input.chainId ? facts.chains.get(input.chainId) : undefined;
+    if (!chain) return refuseLegacyExecution(input, 'v2-context-unresolved', input.chainId ?? null);
+  }
+  let targetChainId: string | null = input.chainId ?? null;
+  if (input.site !== 'chain-create') {
+    let taskId = input.taskId;
+    let resolvedTask: Task | undefined;
+    if (taskId || input.task) {
+      resolvedTask = taskId ? facts.tasks.get(taskId) : undefined;
+      if (input.task && !taskId) {
+        for (const [id, candidate] of facts.tasks) {
+          if (candidate === input.task || candidate.id === input.task.id) { resolvedTask = candidate; taskId = id; break; }
+        }
+      }
+      if (!resolvedTask || !taskId || (input.task?.id && input.task.id !== taskId)
+        || (input.task?.chainId && input.task.chainId !== resolvedTask.chainId)) {
+        return refuseLegacyExecution(input, 'v2-context-unresolved', null);
+      }
+      if (input.chainId && resolvedTask.chainId !== input.chainId) {
+        return refuseLegacyExecution(input, 'v2-context-unresolved', null);
+      }
+    }
+    const chainId = input.chainId ?? resolvedTask?.chainId ?? null;
+    targetChainId = chainId;
+    const chain = chainId ? facts.chains.get(chainId) : undefined;
+    if (!chainId || !chain) return refuseLegacyExecution(input, 'v2-context-unresolved', null);
+  }
+
+  const chainFacts = targetChainId ? facts.classificationFacts.get(targetChainId) : undefined;
+  if (!chainFacts) {
+    return refuseLegacyExecution(input, 'v2-context-unresolved', null);
+  }
+  if (classifyLegacyChain(chainFacts).class !== 'old-v2-legal') {
+    // A chain that declares the V2 contract but cannot prove its creation
+    // protocol is not a legacy chain: its V2 context is unresolved. The
+    // distinction keeps the fail-closed signal truthful for both cases.
+    const declaredV2 = chainFacts.board.executionContractVersion === 2;
+    return refuseLegacyExecution(input,
+      declaredV2 ? 'v2-context-unresolved' : 'legacy-execution-disabled',
+      input.chainId ?? null);
+  }
+  if (input.site === 'planning-tdd-tool') {
+    return refuseLegacyExecution(input, 'legacy-surface-disabled', input.chainId ?? null);
+  }
+  return LEGACY_ADMIT;
+}
+
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export class KanbanService {
+  #snapshotEventStore: EventStore;
   private state: BoardState;
   private readonly store: EventStore;
   private readonly reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null;
@@ -863,6 +962,7 @@ export class KanbanService {
     reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null,
     getV2AdmissionMode: () => V2AdmissionMode = () => 'closed',
   ) {
+    this.#snapshotEventStore = store;
     this.planningStore = planningStore;
     this.store = store;
     this.getKbUrlBase = getKbUrlBase ?? null;
@@ -1304,7 +1404,7 @@ export class KanbanService {
 
   /** Execution guards require a synchronous read of persisted task state. */
   snapshotSync(): BoardState {
-    return project(this.store.readAllSync());
+    return project(this.#snapshotEventStore.readAllSync());
   }
 
   private async emitBatch(
@@ -1875,6 +1975,80 @@ export class KanbanService {
    * contract fails closed: the delivery cannot be judged against an unknown
    * plan, and the model text must never stand in for that fact.
    */
+  /**
+   * Fill the W2/W3 publication receipt from the durable publication record.
+   *
+   * The record is a trusted fact the system already owns, so the model does
+   * not have to echo it back for the card to be completable. A value the model
+   * did supply always wins and is still judged by the receipt validation, so
+   * an explicit conflict keeps failing exactly as before. Without a record
+   * bound to this task and phase nothing is filled.
+   */
+  private restorePublicationReceipt(task: Task, handoff: Handoff): Handoff {
+    if (task.assignee !== 'w' || task.mode !== 'kb') return handoff;
+    if (this.state.chains.get(task.chainId)?.executionContractVersion !== 2) return handoff;
+    const metadata = handoff.metadata;
+    if (metadata !== undefined && (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata))) {
+      return handoff;
+    }
+    const record = this.state.contracts?.publications.get(task.id);
+    if (!record) return handoff;
+    const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+    if (record.taskId !== task.id || record.phase !== phase) return handoff;
+    const baseUrl = this.getKbUrlBase?.() ?? '';
+    let kbUrl: string;
+    try {
+      kbUrl = publicationKbUrl(baseUrl ? 'remote' : 'local', baseUrl, record.pagePath);
+    } catch {
+      return handoff;
+    }
+    const derived: Record<string, unknown> = {
+      page_path: record.pagePath,
+      kb_url: kbUrl,
+      publication: {
+        sourceRefs: record.sourceRefs,
+        contentDigest: record.contentDigest,
+        resultRef: record.result,
+      },
+    };
+    // A model-supplied value always wins; the receipt validation judges it.
+    const filled: Record<string, unknown> = { ...derived, ...(metadata ?? {}) };
+    return { ...handoff, metadata: filled };
+  }
+
+  /**
+   * Restore the transport representation of one handoff.
+   *
+   * The host serialises numbers and empty arrays as strings; those are
+   * transport facts, not model mistakes, and a model cannot repair them by
+   * editing its own answer. Only the types the role descriptor already
+   * declares are restored, so a wrong value still fails the same way.
+   */
+  private restoreTransportTypes(task: Task, handoff: Handoff): Handoff {
+    const withReceipt = this.restorePublicationReceipt(task, handoff);
+    const metadata = withReceipt.metadata;
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return withReceipt;
+    const resolved = resolveRoleContractView(this.state, task);
+    if (!resolved.ok) return withReceipt;
+    let properties: unknown;
+    try {
+      properties = describeRoleDelivery(resolved.view.role, {
+        ...resolved.view.deliveryContext, roleBindings: resolved.view.bindings,
+      }).schema.properties;
+    } catch {
+      return withReceipt;
+    }
+    // package_assessment is a system-generated soft view: a malformed value
+    // must stay malformed, otherwise the real defect is hidden.
+    const soft = metadata['package_assessment'];
+    const { package_assessment: _excluded, ...restorable } = metadata;
+    const coercion = coerceTransportTypes(restorable, properties);
+    if (coercion.coerced.length === 0) return withReceipt;
+    const restored = coercion.value as Record<string, unknown>;
+    if (soft !== undefined) restored['package_assessment'] = soft;
+    return { ...withReceipt, metadata: restored };
+  }
+
   private v2DDeliveryErrors(task: Task, handoff: Handoff): {
     errors: string[]; category: 'correctable' | 'blocked';
     /** The plan items whose TDD order is not proven by a persisted RED run. */
@@ -4345,6 +4519,25 @@ export class KanbanService {
     return task ? this.w3AdmissionBlockerOf(state, task) : 'W3 task is unavailable';
   }
 
+  /**
+   * Decide whether one legacy execution site may run, from this service's own
+   * persisted facts.
+   *
+   * The receiver owns the decision: there is no entry point that accepts a
+   * caller-provided service, snapshot or source, so nobody can steer it with
+   * facts they made up. The read goes through the base prototype reader, so a
+   * forged shell without this class's private brand fails closed, and an
+   * instance that swaps its own store cannot change what is read here.
+   */
+  evaluateLegacyExecution(input: LegacyExecutionGateInput): LegacyExecutionGateDecision {
+    try {
+      const state = KanbanService.prototype.snapshotSync.call(this);
+      return decideLegacyExecution(input, buildLegacyClassificationFacts(state));
+    } catch {
+      return decideLegacyExecution(input, null);
+    }
+  }
+
   /** Activate a reserved attempt only after the host pre-step admits this exact turn. */
   async activateRuntimeAttempt(
     identityInput: RuntimeIdentity,
@@ -4771,29 +4964,86 @@ export class KanbanService {
     reviewRootId: string;
     detail: string;
   }): Promise<void> {
-    const target = { kind: 'task' as const, chainId: input.chainId, taskId: input.taskId };
-    const state = this.snapshotSync();
-    if (!state.runtime.adoptedChains.has(input.chainId)) return;
-    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
-    const identity = current?.attemptId
-      ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-        && attempt.identity.roundId === current.roundId
-        && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-      : undefined;
-    const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-    if (!identity || !attempt || attempt.status !== 'active' || current?.interruptionId) {
-      // A previous successful interruption is an idempotent recovery state, not an error.
+    const target: RuntimeTarget = { kind: 'task', chainId: input.chainId, taskId: input.taskId };
+    await this.emitBatch(state => {
+      if (!state.runtime.adoptedChains.has(input.chainId)) return null;
+      const targetKey = runtimeTargetKey(target);
+      const current = state.runtime.currentByTarget.get(targetKey);
+      const identity = current?.attemptId
+        ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
+          && attempt.identity.roundId === current.roundId
+          && runtimeTargetKey(attempt.identity.target) === targetKey)?.identity
+        : undefined;
+      const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
       if (current?.interruptionId) {
         const prior = state.runtime.interruptions.get(current.interruptionId);
-        if (prior?.code === 'rework-limit' && prior.category === 'real-quality-failure') return;
+        // A previously committed rework-limit disposition is an idempotent recovery state.
+        if (prior?.code === 'rework-limit' && prior.category === 'real-quality-failure') return null;
       }
-      throw new Error('rework-limit: the current V2 runtime attempt is unavailable; refusing to claim a terminal review disposition');
-    }
-    await this.interruptRuntime(identity, {
-      id: randomUUID(), identity, target, code: 'rework-limit', category: 'real-quality-failure',
-      source: 'gate', confidence: 'verified',
-      detail: input.detail,
-      evidenceRefs: [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`],
+      const reviewTask = state.tasks.get(input.taskId);
+      const completionRequestId = identity ? `completion:${input.taskId}:${identity.attemptId}` : '';
+      const completionIntent = completionRequestId
+        ? state.runtime.completionIntents.get(completionRequestId)
+        : undefined;
+      const settledByThisCompletion = !!identity && !!current && !!attempt && attempt.status === 'settled'
+        && attempt.outcome === 'success' && reviewTask?.status === 'done'
+        && completionIntent?.requestId === completionRequestId
+        && runtimeAttemptKey(completionIntent.identity) === runtimeAttemptKey(identity)
+        && state.events.some(event => event.chainId === input.chainId && event.taskId === input.taskId
+          && event.kind === 'task/completed');
+      if (!identity || !attempt || !current || current.interruptionId
+        || (attempt.status !== 'active' && !settledByThisCompletion)) {
+        throw new Error('rework-limit: the current V2 runtime attempt is unavailable; refusing to claim a terminal review disposition');
+      }
+      const interruption = {
+        id: randomUUID(), identity, target, code: 'rework-limit' as const,
+        category: 'real-quality-failure' as const, source: 'gate' as const, confidence: 'verified' as const,
+        detail: input.detail,
+        evidenceRefs: [`rework-root:${input.reviewRootId}`, `rework-role:${input.role}`],
+      };
+      const events: Array<Omit<KanbanEvent, 'seq'>> = [];
+      if (attempt.status === 'active') {
+        events.push({
+          chainId: input.chainId, taskId: input.taskId, kind: 'runtime/attempt-ended',
+          payload: {
+            identity, outcome: 'failure',
+            failure: { code: interruption.code, category: interruption.category, detail: interruption.detail },
+            evidenceRefs: [...interruption.evidenceRefs],
+          },
+          author: 'system', at: Date.now(),
+        });
+      }
+      events.push({
+        chainId: input.chainId, taskId: input.taskId, kind: 'runtime/interrupted',
+        payload: { ...interruption, identity },
+        author: 'system', at: Date.now(),
+      });
+      events.push({
+        chainId: input.chainId, taskId: input.taskId, kind: 'review/gave-up',
+        payload: {
+          reviewTaskId: input.taskId, targetTaskId: input.reviewRootId,
+          reason: `rework-limit: ${input.role} review lineage exhausted`,
+        },
+        author: 'system', at: Date.now(),
+      });
+      const timeline = state.events
+        .filter(event => event.chainId === input.chainId
+          && (event.taskId === input.reviewRootId || event.taskId === input.taskId))
+        .map(event => `  - seq=${event.seq} ${event.kind} at=${event.at}`)
+        .join('\n') || '  - (no review events)';
+      events.push({
+        chainId: input.chainId, taskId: input.taskId, kind: 'task/commented',
+        payload: {
+          body: [
+            `[review-final] Review limit reached (${input.role} gave-up); no further rework will be created.`,
+            '## Review timeline',
+            timeline,
+            `Final reason: ${input.detail}`,
+          ].join('\n'),
+        },
+        author: 'system', at: Date.now(),
+      });
+      return events;
     });
   }
 
@@ -5082,8 +5332,12 @@ export class KanbanService {
     if (!can('complete', actor, task, opts)) throw new Error('permission denied');
     const chain = this.state.chains.get(task.chainId);
     if (!chain) throw new Error('unknown chain: ' + task.chainId);
-    const metadata = handoff.metadata && typeof handoff.metadata === 'object' && !Array.isArray(handoff.metadata)
-      ? handoff.metadata : {};
+    // The transport representation is restored before any layer reads the
+    // metadata, so the dry run and the formal receiver judge the same
+    // delivery and a stringified number is never reported as a model error.
+    const effective = this.restoreTransportTypes(task, handoff);
+    const metadata = effective.metadata && typeof effective.metadata === 'object' && !Array.isArray(effective.metadata)
+      ? effective.metadata : {};
     const errors: CompletionPreflightIssue[] = [];
     const deliveryLayer = 'delivery-keys' as const;
     if (!handoff.summary.trim()) {
@@ -5092,29 +5346,33 @@ export class KanbanService {
         actual: 'empty', fix: 'Add summary to kanban_complete.', owner: task.assignee,
       });
     }
-    const missing = missingDeliveryKeys(task.assignee, task.mode, handoff, this.getKbUrlBase?.() ?? undefined);
-    for (const key of missing) {
+    const missing = missingDeliveryKeys(task.assignee, task.mode, effective, this.getKbUrlBase?.() ?? undefined);
+    for (const entry of missing) {
+      // The entry may carry a parenthetical explanation; only the leading
+      // identifier is a field the model can actually fill.
+      const key = deliveryFieldName(entry);
+      const detail = entry === key ? '' : entry.slice(key.length).trim();
       const actual = metadata[key];
       errors.push({
         layer: deliveryLayer, path: `metadata.${key}`, expected: 'a required non-empty delivery value',
-        actual: describePreflightValue(actual),
+        actual: detail ? `${describePreflightValue(actual)} (${detail})` : describePreflightValue(actual),
         fix: `Add metadata.${key} at the top level of the completion metadata and retry.`,
         owner: task.assignee,
       });
     }
 
     if (task.assignee === 'p' && task.mode === 'openspec') {
-      const contractMissing = missingChecklistContractKeys(chain, handoff);
-      for (const key of contractMissing) {
+      const contractMissing = missingChecklistContractKeys(chain, effective);
+      const contractValue = metadata['checklist_contract'];
+      if (contractMissing.length > 0 && contractValue === undefined) {
         errors.push({
-          layer: 'checklist-contract', path: `metadata.${key}`,
+          layer: 'checklist-contract', path: 'metadata.checklist_contract',
           expected: 'a checklist-v1 contract with absolute, safe artifactsPath and tasksPath',
-          actual: describePreflightValue(valueAtMetadataPath(metadata, key)),
-          fix: `Add metadata.${key} using the checklist_contract skeleton in kanban_completion_descriptor.`,
+          actual: 'missing',
+          fix: 'Add metadata.checklist_contract using the checklist_contract skeleton in kanban_completion_descriptor.',
           owner: 'p',
         });
       }
-      const contractValue = metadata['checklist_contract'];
       if (contractValue !== undefined) {
         const validated = validateOpenSpecChecklistContractV1(contractValue);
         if (!validated.ok) {
@@ -5134,7 +5392,9 @@ export class KanbanService {
     if (this.checklistLifecycleHook) {
       let verdict: ChecklistLifecycleVerdict;
       try {
-        verdict = await this.checklistLifecycleHook(task, handoff, this.state);
+        // The same restored delivery the formal receiver judges: a dry run
+        // must not fail on a transport artefact the receiver would accept.
+        verdict = await this.checklistLifecycleHook(task, effective, this.state);
       } catch (error) {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
@@ -5411,6 +5671,10 @@ export class KanbanService {
     if (!contractChain || contractChain.id !== t.chainId) throw new Error('unknown chain: ' + t.chainId);
     const executionContractMode = executionContractModeOf(contractChain.executionContractVersion);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');
+    // The formal receiver judges the same restored delivery the preflight
+    // judged, so a dry run that passed cannot fail again on a stringified
+    // number or on a receipt the system already owns.
+    handoff = this.restoreTransportTypes(t, handoff);
     if (executionContractMode === 'v2' && ((t.assignee === 'd' && t.mode === 'execute') || (t.assignee === 'p' && t.mode === 'openspec')) && t.status === 'done') {
       const stored = this.state.handoffs.get(taskId);
       if (stored && sameV2CompletionRequest(handoff, stored, t.assignee !== 'p')) return t;
@@ -5621,8 +5885,10 @@ export class KanbanService {
       if (!chain) throw new Error('unknown chain: ' + t.chainId);
       const missing = missingChecklistContractKeys(chain, handoff);
       if (chain.checklistContractVersion === 1 && missing.length > 0) {
+        // The validator returns messages, not field names. Report the real
+        // metadata field so the model can correct it.
         const reason = 'checklist_contract required: ' + missing.join(', ');
-        await this.rejectCompletion(t, 'checklist-contract-required', missing, reason);
+        await this.rejectCompletion(t, 'checklist-contract-required', ['metadata.checklist_contract'], reason);
       }
       if (chain.checklistContractVersion !== 1 && !this.state.events.some((event) => event.chainId === t.chainId && event.kind === 'chain/checklist-legacy')) {
         await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: {}, author: 'system', at: Date.now() });

@@ -123,6 +123,14 @@ export class AgentRunner {
         throw new Error('runtime dispatch identity is stale or does not match the V2 task');
       }
     }
+    if (runtimeIdentity && taskIsV2
+      && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1
+      && task.assignee === 'w' && task.mode === 'kb'
+      && [...state.runtime.phaseCards.values()].some(receipt =>
+        receipt.target.chainId === task.chainId && receipt.taskId === task.id && receipt.target.phase === 'w3')) {
+      const w3Blocker = this.kanban.runtimeW3AdmissionBlocker(taskId);
+      if (w3Blocker) return;
+    }
     const blockBeforeExecution = async (reason: string, category?: RuntimeFailureCategory,
       blocker?: { kind: 'ocr-preflight-unavailable'; cwd: string }): Promise<void> => {
       if (runtimeIdentity) {

@@ -351,7 +351,7 @@ function reviewPassed(state: ContractActionState, chainId: string, role: 'pt' | 
   const expect = R20_PHASE_EXPECT[phase]!;
   const task = latestTask(state, chainId, expect.assignee, expect.mode);
   const event = task ? latestReviewEvent(state, chainId, task.id) : undefined;
-  return !!task && task.status === 'done' && event?.kind === 'review/passed'
+  return !!task && (task.status === 'done' || task.status === 'archived') && event?.kind === 'review/passed'
     && reviewReasonKind(state, chainId, task.id, role) === 'accepted';
 }
 

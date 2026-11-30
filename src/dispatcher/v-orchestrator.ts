@@ -36,6 +36,7 @@ import { acceptanceAppliesTo } from '../domain/human-acceptance.js';
 import { humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
 import { executionContractModeOf } from '../domain/execution-contract-version.js';
 import { legacyVInstruction } from './legacy-role-instructions.js';
+import { logToDispatcherLog } from './dispatcher-log.js';
 
 function acceptedDeliveryReviewCount(state: BoardState, chainId: string, taskId: string): number {
   return [...(state.contracts?.reviews.values() ?? [])].filter(review =>
@@ -653,6 +654,11 @@ export class VOrchestrator {
   }
 
   private async wakeVInner(chainId: string): Promise<void> {
+    const decision = this.kanban.evaluateLegacyExecution({ site: 'v-wake', kind: 'chain', chainId });
+    if (decision.action !== 'admit') {
+      logToDispatcherLog(this.configProvider, `[v-wake] refused chain=${chainId} reason=${decision.reason}`);
+      return;
+    }
     const orch = this.currentPhase(chainId);
     let state = await this.kanban.snapshot();
     const chain = state.chains.get(chainId);

@@ -605,6 +605,17 @@ function findNestedDeliveryKey(m: Record<string, unknown>, key: string): string 
   return undefined;
 }
 
+/**
+ * A delivery key entry may carry a parenthetical explanation, for example
+ * `kb_url (host prefix must be https://kb.example)`. Only the leading
+ * identifier is a real field name: a path built from the whole entry names a
+ * field that does not exist, so the model can never satisfy it.
+ */
+export function deliveryFieldName(entry: string): string {
+  const match = /^[A-Za-z_][A-Za-z0-9_.]*/.exec(entry.trim());
+  return match ? match[0] : entry.trim();
+}
+
 export function missingChecklistContractKeys(chain: Chain, handoff: Handoff | undefined): string[] {
   if (chain.checklistContractVersion !== 1) return [];
   const result = validateOpenSpecChecklistContractV1(handoff?.metadata?.['checklist_contract']);
@@ -671,9 +682,11 @@ export function validateGitDelivery(value: unknown, requiredPush: boolean): Oper
   const text = (candidate: unknown): candidate is string => typeof candidate === 'string'
     && candidate.length > 0 && candidate.trim() === candidate && !/[\u0000-\u001f\u007f]/.test(candidate);
   if (!isPlainRecord(value) || !exact(value, ['commitHash', 'branch', 'worktreeDir', 'push'])) return invalidGitDelivery('$');
-  if (!text(value['commitHash']) || !text(value['branch']) || !text(value['worktreeDir']) || !isAbsolute(value['worktreeDir'])) {
-    return invalidGitDelivery('git');
-  }
+  // Name the failing field instead of one generic "git" path: the delivery
+  // payload uses snake_case keys and the model can only correct a real field.
+  if (!text(value['commitHash'])) return invalidGitDelivery('commitHash');
+  if (!text(value['branch'])) return invalidGitDelivery('branch');
+  if (!text(value['worktreeDir']) || !isAbsolute(value['worktreeDir'])) return invalidGitDelivery('worktreeDir');
   const push = value['push'];
   if (!isPlainRecord(push) || !exact(push, ['required', 'status', 'evidenceRefs'])) return invalidGitDelivery('push');
   if (push['required'] !== requiredPush) return invalidGitDelivery('push.required');

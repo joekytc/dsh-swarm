@@ -1208,7 +1208,14 @@ function validateDescriptorDelivery(
         evidenceRefs: push?.['evidenceRefs'] ?? [],
       },
     }, context.featurePushRequired);
-    if (!gitDelivery.ok) errors.push(...gitDelivery.paths.map(path => `[contract-v2] ${path}`));
+    if (!gitDelivery.ok) {
+      // The delivery payload uses snake_case keys while the git contract
+      // reports camelCase paths. Point at the key the model actually sent so
+      // the correction is applicable.
+      const fields: Record<string, string> = { commitHash: 'commit_hash', worktreeDir: 'worktree_dir', $: 'delivery' };
+      errors.push(...gitDelivery.paths.map(path =>
+        `[contract-v2] ${fields[path] ?? path} must match the Git delivery contract`));
+    }
     // A D delivery has to show either a real code change or the evidence
     // bundle of a delivery that changed no code. A bare checklist change is
     // neither.

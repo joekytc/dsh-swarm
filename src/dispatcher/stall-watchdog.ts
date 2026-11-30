@@ -29,6 +29,11 @@ export class ChainStallWatchdog {
     if (!this.stallProbe) return;
     for (const chain of state.chains.values()) {
       if (chain.status !== 'executing') { this.stallState.delete(chain.id); continue; }
+      const decision = this.kanban.evaluateLegacyExecution({ site: 'chain-stall-terminal', kind: 'chain', chainId: chain.id });
+      if (decision.action !== 'admit') {
+        logToFile(this.logFile, `[stall-watchdog] refused chain=${chain.id} reason=${decision.reason}`);
+        continue;
+      }
       const orch = this.stallProbe.orchestrationOf(chain.id);
       if (!orch || orch.phase === 'summary') { this.stallState.delete(chain.id); continue; }
       const seen = this.stallState.get(chain.id) ?? { ticks: 0, rewakes: 0, lastSeq: -1 };

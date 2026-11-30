@@ -70,7 +70,7 @@ describe('v-orchestrator 消费点接线（D9 修复轮）', () => {
     };
   }
 
-  it('local 模式端到端：V 上下文产出 w2 local 指令（消费点接线）；kb_url="" 的 W2 交付经 baseUrl 透传不阻塞 D 建卡（透传接线）', async () => {
+  it('local versionless chain wake is refused before producing a V context or local phase card', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vorch-kbwire-'));
     try {
       // getKbUrlBase=()=>'':completeTask 交付闸与 V 前置校验同走 strict local（否则 kb_url="" 在闸处即被拦，测不到下游透传）
@@ -111,30 +111,16 @@ describe('v-orchestrator 消费点接线（D9 修复轮）', () => {
         resume: vi.fn(async () => ({ agent })),
       };
       const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, localConfigProvider, new Map(), {} as unknown as WikiVaultClient);
-
-      // p 建卡（local 模式 p 回落 remote 原文）
+      const decision = svc.evaluateLegacyExecution({ site: 'v-wake', kind: 'chain', chainId: chain.id });
+      expect(decision).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
+      const before = await svc.snapshot();
       await orch.wakeV(chain.id);
-      expect(lastCreated).toEqual({ assignee: 'p', mode: 'openspec' });
-
-      // P 完成（needed=false）→ 跳过 PT → w2 建卡轮：V 上下文应含 w2 local 指令（Critical-1 消费点接线）
-      const pTask = [...(await svc.snapshot()).tasks.values()].find((t) => t.assignee === 'p' && t.mode === 'openspec')!;
-      await svc.claimTask(pTask.id, 'system');
-      await svc.completeTask(pTask.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 0 }, 'p', { boundTaskId: pTask.id });
-      await orch.wakeV(chain.id);
-      expect(lastCreated).toEqual({ assignee: 'w', mode: 'kb' });
-      expect(lastContext).toContain('wiki/sources/' + chain.id + '/t_<你的任务ID>.md');
-      expect(lastContext).toContain('kb_url=""');
-      expect(lastContext).not.toContain('## W2 阶段任务体要求'); // remote 模板不得出现
-
-      // W2 以 local 交付物完成（kb_url='' + 本地库相对路径）
-      const w2 = [...(await svc.snapshot()).tasks.values()].find((t) => t.assignee === 'w' && t.mode === 'kb')!;
-      await svc.claimTask(w2.id, 'system');
-      await svc.completeTask(w2.id, { summary: 'synced', metadata: { kb_url: '', page_path: `wiki/sources/${chain.id}/${w2.id}.md` }, completedAt: 0 }, 'w', { boundTaskId: w2.id });
-
-      // D 建卡轮：missingParentDelivery 透传 baseUrl('') → strict local 认可 kb_url="" → D 卡正常创建（Critical-2 透传接线；
-      // 若未透传则宽松校验判 kb_url 缺失 → [delivery-required] 且不建 D 卡）
-      await orch.wakeV(chain.id);
-      expect(lastCreated).toEqual({ assignee: 'd', mode: 'execute' });
+      expect(await svc.snapshot()).toEqual(before);
+      expect(lastCreated).toEqual({ assignee: '', mode: '' });
+      expect(lastContext).toBe('');
+      expect(events).toEqual([]);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

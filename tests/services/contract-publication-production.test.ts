@@ -421,18 +421,48 @@ describe('trusted v2 publication coordinator', () => {
       .toEqual(receipt.publication);
   });
 
-  it('keeps W2 fail-closed when the caller drops the trusted publication receipt', async () => {
+  it('completes W2 from the durable publication record when the caller does not echo the receipt', async () => {
     const fixture = await w2Fixture();
     const tools = await localPublicationTools(fixture);
     const receipt = await tools.publish('# published without a complete echo\n');
-    await expect(tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url }))
-      .rejects.toThrow(/publication.*required/);
+    // The publication record is the trusted fact the system already owns: the
+    // model does not have to echo it back for the card to be completable.
+    await tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url });
+    const state = fixture.service.snapshotSync();
+    const recorded = state.contracts!.publications.get(fixture.task.id)!;
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('done');
+    expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
+    expect(state.handoffs.get(fixture.task.id)?.metadata['publication']).toEqual({
+      sourceRefs: recorded.sourceRefs, contentDigest: recorded.contentDigest, resultRef: recorded.result,
+    });
+    expect(new KanbanService(new FileEventStore(fixture.dir)).snapshotSync()
+      .handoffs.get(fixture.task.id)?.metadata['publication']).toEqual(receipt.publication);
+  });
+
+  it('keeps W2 fail-closed when no durable publication record exists', async () => {
+    const fixture = await w2Fixture();
+    const tools = await localPublicationTools(fixture);
+    await expect(tools.complete({})).rejects.toThrow(/delivery required|publication.*required/);
     const state = fixture.service.snapshotSync();
     // S2: a missing publication receipt is correctable input evidence.
     expect(state.tasks.get(fixture.task.id)?.status).toBe('running');
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
     const rejection = state.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
     expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
+    expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/completed')).toEqual([]);
+  });
+
+  it('rejects an explicitly conflicting receipt even though the record could fill the gap', async () => {
+    const fixture = await w2Fixture();
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# published against a conflicting echo\n');
+    await expect(tools.complete({
+      page_path: 'wiki/sources/some-other-page.md',
+      kb_url: receipt.kb_url,
+      publication: receipt.publication,
+    })).rejects.toThrow(/publication receipt/i);
+    const state = fixture.service.snapshotSync();
+    expect(state.tasks.get(fixture.task.id)?.status).not.toBe('done');
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/completed')).toEqual([]);
   });
 
@@ -741,21 +771,6 @@ describe('trusted v2 publication coordinator', () => {
           summary: completionArgs.summary,
           metadata: { page_path: receipt.page_path, kb_url: receipt.kb_url },
         };
-        await expect(registered.invoke('kanban_complete', 'w3-complete-missing-receipt', missingReceiptArgs))
-          .rejects.toThrow(/publication.*required/i);
-        const missingReceiptInvocation = registered.invocations.at(-1)!;
-        expect(missingReceiptInvocation.callId).toBe('w3-complete-missing-receipt');
-        expect(missingReceiptInvocation.tool).toBe('kanban_complete');
-        expect(missingReceiptInvocation.args).toEqual(missingReceiptArgs);
-        expect(missingReceiptInvocation.result).toBeUndefined();
-        expect(missingReceiptInvocation.error).toMatch(/publication.*required/i);
-        const afterMissingReceipt = fixture.service.snapshotSync();
-        expect(afterMissingReceipt.tasks.get(fixture.task.id)?.status).toBe('running');
-        expect(afterMissingReceipt.events.filter(event => event.taskId === fixture.task.id
-          && event.kind === 'task/blocked')).toEqual([]);
-        expect(afterMissingReceipt.events.filter(event => event.taskId === fixture.task.id
-          && event.kind === 'task/completed')).toEqual([]);
-
         const conflictArgs = {
           ...completionArgs,
           metadata: { ...completionArgs.metadata, page_path: 'projects/conflicting-page.md' },
@@ -775,20 +790,25 @@ describe('trusted v2 publication coordinator', () => {
         expect(afterConflict.events.filter(event => event.taskId === fixture.task.id
           && event.kind === 'task/completed')).toEqual([]);
 
+        // The recovered publication record is a trusted fact the system owns:
+        // the completion does not have to echo it back.
         const completionResult = await registered.invoke(
-          'kanban_complete', 'w3-complete-recovered-receipt', completionArgs,
+          'kanban_complete', 'w3-complete-without-receipt-echo', missingReceiptArgs,
         );
         const completedInvocation = registered.invocations.at(-1)!;
-        expect(completedInvocation.callId).toBe('w3-complete-recovered-receipt');
+        expect(completedInvocation.callId).toBe('w3-complete-without-receipt-echo');
         expect(completedInvocation.tool).toBe('kanban_complete');
-        expect(completedInvocation.args).toEqual(completionArgs);
+        expect(completedInvocation.args).toEqual(missingReceiptArgs);
         expect(completedInvocation.result).toEqual(completionResult);
         expect(completedInvocation.error).toBeUndefined();
         const completedState = fixture.service.snapshotSync();
         expect(completedState.tasks.get(fixture.task.id)?.status).toBe('done');
         expect(completedState.events.filter(event => event.taskId === fixture.task.id
           && event.kind === 'task/completed')).toHaveLength(1);
-        for (const invocation of registered.invocations.slice(-3)) {
+        expect(completedState.handoffs.get(fixture.task.id)?.metadata['publication']).toEqual({
+          sourceRefs: recovered.sourceRefs, contentDigest: recovered.contentDigest, resultRef: recovered.result,
+        });
+        for (const invocation of registered.invocations.slice(-2)) {
           expect(invocation.callId).toBeDefined();
           expect(invocation.args).toBeDefined();
         }

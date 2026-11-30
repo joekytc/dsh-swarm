@@ -159,6 +159,13 @@ export async function reviewCompletionFixture(options: {
     artifactsPath: string;
     tasksPath: string;
   };
+  /**
+   * Chain-level checklist contract version. Production /openspec chains always
+   * carry 1; the legacy execution gate only treats a chain as legal V2 when
+   * both contract versions match, so fixtures that exercise the gate must opt
+   * in explicitly instead of relying on the historical null default.
+   */
+  checklistContractVersion?: 1;
   /** Real runner and argv used by a production execution fixture. */
   executionRunner?: { runner: string; argv: readonly string[] };
 } = {}): Promise<ReviewCompletionFixture> {
@@ -345,7 +352,8 @@ export async function reviewCompletionFixture(options: {
       specCardId: null,
       ownerSessionId: 'owner',
       workspaceDir: base.tempDir,
-      checklistContractVersion: options.checklistContract ? 1 : null,
+      checklistContractVersion: options.checklistContractVersion
+        ?? (options.checklistContract ? 1 : null),
       executionContractVersion: 2,
       capabilities: options.capabilities ?? null,
       createdAt: 1,

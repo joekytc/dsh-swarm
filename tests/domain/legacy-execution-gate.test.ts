@@ -1,35 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  evaluateLegacyExecutionGate,
   classifyLegacyChain,
-  createReceiverClassificationSource,
-  registerReceiverClassificationFacts,
   type ChainClassBoardFacts,
   type ChainClassContractFacts,
   type ChainClassHistoryFacts,
   type ChainClassRuntimeFacts,
   type LegacyChainClassificationInput,
   type LegacyExecutionGateInput,
-  type LegacyExecutionGateSnapshot,
 } from '../../src/domain/legacy-execution-gate.js';
+import * as legacyExecutionGate from '../../src/domain/legacy-execution-gate.js';
 import type { Chain, Task } from '../../src/domain/types.js';
-
-function chain(overrides: Partial<Chain> = {}): Chain {
-  return {
-    id: 'ch_1', title: 'chain', status: 'executing', rootTaskId: null, specCardId: null,
-    ownerSessionId: 'owner', workspaceDir: '/repo', executionContractVersion: 2,
-    checklistContractVersion: 1, createdAt: 1, ...overrides,
-  };
-}
-
-function task(overrides: Partial<Task> = {}): Task {
-  return {
-    id: 't_1', chainId: 'ch_1', title: 'task', body: '', assignee: 'd', mode: 'execute',
-    status: 'ready', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0,
-    heartbeats: [], sessionId: 'kbn-t_1', reworkOfTaskId: null, resumeSessionId: null,
-    reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null, ...overrides,
-  };
-}
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 
 function board(overrides: Partial<ChainClassBoardFacts> = {}): ChainClassBoardFacts {
   return {
@@ -81,24 +71,194 @@ function v2Facts(overrides: Partial<LegacyChainClassificationInput> = {}): Legac
   return { ...base, ...overrides, board: { ...base.board, ...overrides.board } };
 }
 
-function snap(facts: LegacyChainClassificationInput = v2Facts(), overrides: Partial<LegacyExecutionGateSnapshot> = {}): LegacyExecutionGateSnapshot {
-  const snapshot: LegacyExecutionGateSnapshot = {
-    chains: new Map([[chain().id, chain()]]),
-    tasks: new Map([[task().id, task()]]),
-    classificationFacts: new Map([[chain().id, facts]]),
-    ...overrides,
-  };
-  registerReceiverClassificationFacts(snapshot.classificationFacts, 'src/dispatcher/reconcile.ts');
-  return {
-    chains: snapshot.chains,
-    tasks: snapshot.tasks,
-    classificationFacts: snapshot.classificationFacts,
-  } as LegacyExecutionGateSnapshot;
+interface LiveGateFixture {
+  service: KanbanService;
+  acceptedService: KanbanService;
+  v2ChainId: string;
+  v2TaskId: string;
+  acceptedChainId: string;
+  legacyChainId: string;
+  terminalLegacyChainId: string;
+  terminalLegacyTaskId: string;
+  unknownChainId: string;
+  dispose(): void;
 }
 
-function input(overrides: Partial<LegacyExecutionGateInput> = {}): LegacyExecutionGateInput {
-  return { site: 'v-wake', kind: 'chain', chainId: 'ch_1', ...overrides };
+async function createLiveGateFixture(): Promise<LiveGateFixture> {
+  const dir = mkdtempSync(join(tmpdir(), 'legacy-gate-live-'));
+  const store = new FileEventStore(dir);
+  const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+  const contract = contractFixture();
+  const originalApproval = contract.index.approvals.get('approval-a')!;
+  const approval = {
+    ...originalApproval,
+    context: { kind: 'planning' as const, sessionId: 'gate-owner', repoDir: contract.tempDir },
+  };
+  const policy = {
+    ...contract.policy,
+    ref: { ...contract.policy.ref, id: 'gate-policy' },
+    sourceRefs: [approval.id],
+  };
+  const admission = approvedPolicyAdmission(policy, approval, 'open');
+  const v2Chain = await service.createChain({
+    title: 'persisted legal V2',
+    ownerSessionId: 'gate-owner',
+    workspaceDir: contract.tempDir,
+    checklistContractVersion: 1,
+    executionContractVersion: 2,
+    v2Admission: admission.v2Admission,
+    approvedPolicy: admission.approvedPolicy,
+  }, 'human');
+  const idempotencyKey = `planning:${canonicalDigest(approval)}`;
+  const specCard = await service.createSpecCard(v2Chain.id, {
+    problem: 'Persisted V2 gate fixture',
+    solution: 'Create from formal open-mode admission',
+    user_stories: [],
+    impl_decisions: [],
+    testing: 'Exercise the live gate',
+    out_of_scope: 'No other behavior',
+  }, 'human', undefined, undefined, undefined, idempotencyKey);
+  await service.approveSpecCard(specCard.id, 'human', idempotencyKey);
+
+  const legacyChain = await service.createChain({
+    title: 'persisted legacy',
+    ownerSessionId: 'legacy-owner',
+    workspaceDir: contract.tempDir,
+  }, 'human');
+  const legacyCard = await service.createSpecCard(legacyChain.id, {
+    problem: 'Legacy gate fixture',
+    solution: 'Use the legacy lifecycle',
+    user_stories: [],
+    impl_decisions: [],
+    testing: 'Exercise refusal',
+    out_of_scope: 'No other behavior',
+  }, 'human');
+  await service.approveSpecCard(legacyCard.id, 'human');
+  const v2Task: Task = {
+    id: 't_gate_v2', chainId: v2Chain.id, title: 'persisted legal V2 task', body: '',
+    assignee: 'd', status: 'todo', mode: 'execute', priority: 1, parents: [], children: [],
+    createdBy: 'human', attempts: 0, heartbeats: [], sessionId: 'kbn-t_gate_v2',
+    reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0,
+    reviewStatus: 'not-required', capabilities: null,
+  };
+  await store.append({
+    chainId: v2Chain.id, taskId: v2Task.id, kind: 'task/created',
+    payload: v2Task as unknown as Record<string, unknown>, author: 'human', at: Date.now(),
+  });
+  const terminalLegacyChainId = 'ch_gate_terminal_legacy';
+  const terminalLegacyTaskId = 't_gate_terminal_legacy';
+  await store.append({
+    chainId: terminalLegacyChainId, taskId: null, kind: 'chain/created',
+    payload: {
+      id: terminalLegacyChainId, title: 'terminal legacy', ownerSessionId: 'legacy-owner',
+      workspaceDir: contract.tempDir, rootTaskId: terminalLegacyTaskId, specCardId: null,
+      createdAt: 1,
+    },
+    author: 'human', at: 1,
+  });
+  await store.append({
+    chainId: terminalLegacyChainId, taskId: null, kind: 'chain/executing',
+    payload: {}, author: 'human', at: 2,
+  });
+  const terminalTask: Task = {
+    id: terminalLegacyTaskId, chainId: terminalLegacyChainId, title: 'terminal task', body: '',
+    assignee: 'd', status: 'running', mode: 'execute', priority: 1, parents: [], children: [],
+    createdBy: 'human', attempts: 0, heartbeats: [], sessionId: 'kbn-t_gate_terminal_legacy',
+    reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0,
+    reviewStatus: 'not-required', capabilities: null,
+  };
+  await store.append({
+    chainId: terminalLegacyChainId, taskId: terminalTask.id, kind: 'task/created',
+    payload: terminalTask as unknown as Record<string, unknown>, author: 'human', at: 3,
+  });
+  await store.append({
+    chainId: terminalLegacyChainId, taskId: terminalTask.id, kind: 'task/completed',
+    payload: { summary: 'completed', metadata: {}, completedAt: 4 }, author: 'd', at: 4,
+  });
+  await store.append({
+    chainId: terminalLegacyChainId, taskId: null, kind: 'chain/completed',
+    payload: { mergeSkipped: true }, author: 'system', at: 5,
+  });
+
+  const unknownChainId = 'ch_gate_unknown_protocol';
+  await store.append({
+    chainId: unknownChainId, taskId: null, kind: 'chain/created',
+    payload: {
+      id: unknownChainId, title: 'unknown protocol', ownerSessionId: 'unknown-owner',
+      workspaceDir: contract.tempDir, executionContractVersion: 2, checklistContractVersion: null,
+      createdAt: 6,
+    },
+    author: 'human', at: 6,
+  });
+  await store.append({
+    chainId: unknownChainId, taskId: null, kind: 'chain/executing',
+    payload: {}, author: 'human', at: 7,
+  });
+  await service.snapshot();
+
+  const acceptedDir = mkdtempSync(join(tmpdir(), 'legacy-gate-accepted-v2-'));
+  const acceptedStore = new FileEventStore(acceptedDir);
+  const acceptedArtifacts = new MemoryExecutionArtifacts();
+  const acceptedService = new KanbanService(
+    acceptedStore, undefined, new PlanningScanJournal(join(acceptedDir, 'planning-journal')),
+    undefined, () => 'acceptance',
+  );
+  acceptedService.setContractArtifactStore(acceptedArtifacts);
+  const acceptedContract = contractFixture();
+  const acceptedOriginalApproval = acceptedContract.index.approvals.get('approval-a')!;
+  const acceptedApproval = {
+    ...acceptedOriginalApproval,
+    context: { kind: 'planning' as const, sessionId: 'accepted-gate-owner', repoDir: acceptedContract.tempDir },
+  };
+  const acceptedPolicy = {
+    ...acceptedContract.policy,
+    ref: { ...acceptedContract.policy.ref, id: 'accepted-gate-policy' },
+    sourceRefs: [acceptedApproval.id],
+  };
+  const acceptedAdmission = approvedPolicyAdmission(acceptedPolicy, acceptedApproval, 'acceptance');
+  await persistFixtureAcceptanceDecision(acceptedService, acceptedAdmission.v2Admission, acceptedArtifacts);
+  const acceptedChain = await acceptedService.createChain({
+    title: 'persisted acceptance V2',
+    ownerSessionId: 'accepted-gate-owner',
+    workspaceDir: acceptedContract.tempDir,
+    checklistContractVersion: 1,
+    executionContractVersion: 2,
+    v2Admission: acceptedAdmission.v2Admission,
+    approvedPolicy: acceptedAdmission.approvedPolicy,
+  }, 'human');
+  const acceptedIdempotencyKey = acceptedAdmission.v2Admission.acceptance!.requestId;
+  const acceptedCard = await acceptedService.createSpecCard(acceptedChain.id, {
+    problem: 'Persisted acceptance V2 gate fixture',
+    solution: 'Create from formal acceptance-mode admission',
+    user_stories: [],
+    impl_decisions: [],
+    testing: 'Exercise accepted V2 gate',
+    out_of_scope: 'No other behavior',
+  }, 'human', undefined, undefined, undefined, acceptedIdempotencyKey);
+  await acceptedService.approveSpecCard(acceptedCard.id, 'human', acceptedIdempotencyKey);
+
+  return {
+    service,
+    acceptedService,
+    v2ChainId: v2Chain.id,
+    v2TaskId: v2Task.id,
+    acceptedChainId: acceptedChain.id,
+    legacyChainId: legacyChain.id,
+    terminalLegacyChainId,
+    terminalLegacyTaskId,
+    unknownChainId,
+    dispose() {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(acceptedDir, { recursive: true, force: true });
+      void contract.dispose();
+      void acceptedContract.dispose();
+    },
+  };
 }
+
+let gateFixture: LiveGateFixture;
+beforeEach(async () => { gateFixture = await createLiveGateFixture(); });
+afterEach(() => { gateFixture?.dispose(); });
 
 describe('classifyLegacyChain', () => {
   it('T01 classifies complete terminal legacy from durable facts', () => {
@@ -138,7 +298,6 @@ describe('classifyLegacyChain', () => {
   it('T10 classifies executing legacy as abnormal and never wakes V2', () => {
     const facts = legacyFacts({ board: board({ finalStatus: 'executing' }), history: { ...legacyFacts().history!, terminalEvent: null } });
     expect(classifyLegacyChain(facts).class).toBe('abnormal-unfinished');
-    expect(evaluateLegacyExecutionGate(input({ site: 'v-wake' }), snap(facts))).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
   });
   it('T11 classifies acceptance-created V2 as old V2 legal', () => {
     const facts = v2Facts({
@@ -177,119 +336,283 @@ describe('classifyLegacyChain', () => {
   it('T18 ignores caller-supplied class and execution surface strings', () => {
     const facts = legacyFacts({ class: 'complete-terminal-read-only', executionSurface: 'historical-read-only' });
     expect(classifyLegacyChain(facts).class).toBe('complete-terminal-read-only');
-    expect(evaluateLegacyExecutionGate(input(), snap())).toEqual({ action: 'admit', reason: null });
-    expect(evaluateLegacyExecutionGate(input(), snap(legacyFacts()))).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
   });
 });
 
-describe('evaluateLegacyExecutionGate', () => {
-  it('chain-create is receiver-only and never admits at the public predicate', () => {
-    for (const chainCreate of [
-      { executionContractVersion: 2 as const, checklistContractVersion: 1 as const },
-      { executionContractVersion: 2 as const, checklistContractVersion: undefined },
-      { executionContractVersion: undefined, checklistContractVersion: 1 as const },
-      {},
-    ]) {
-      expect(evaluateLegacyExecutionGate({ site: 'chain-create', kind: 'create-chain', chainId: 'ch_1', chainCreate })).toMatchObject({ action: 'refuse', reason: 'v2-admission-required' });
+/**
+ * The decision is produced by the receiver that owns the persisted facts:
+ * the service exposes it as its own method, and no exported gate accepts a
+ * caller-provided service, snapshot or source.
+ */
+const liveGate = (
+  input: LegacyExecutionGateInput,
+  service: Pick<KanbanService, 'evaluateLegacyExecution'>,
+): ReturnType<KanbanService['evaluateLegacyExecution']> => service.evaluateLegacyExecution(input);
+
+describe('the receiver-owned legacy execution gate', () => {
+  const executionSites: LegacyExecutionGateInput['site'][] = [
+    'v-wake', 'task-dispatch', 'task-write', 'task-heartbeat', 'task-comment',
+    'task-fail', 'chain-stall-terminal', 'kb-publication', 'role-runtime-guard',
+    'planning-tdd-tool', 'finalization-obligation',
+  ];
+  const v2AdmissionSites = executionSites.filter(site => site !== 'planning-tdd-tool');
+  const liveInput = (site: LegacyExecutionGateInput['site'], chainId: string, taskId?: string) => ({
+    site,
+    kind: taskId ? 'task' as const : 'chain' as const,
+    chainId,
+    ...(taskId ? { taskId } : {}),
+  });
+
+  it('does not export a gate that accepts caller-owned classification snapshots', () => {
+    expect('evaluateLegacyExecutionGate' in legacyExecutionGate).toBe(false);
+  });
+
+  it('admits persisted open-mode V2 through the real service receiver', () => {
+    expect(liveGate({
+      site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId,
+    }, gateFixture.service)).toEqual({ action: 'admit', reason: null });
+  });
+
+  it('admits persisted acceptance-created V2 through the live service gate', () => {
+    expect(liveGate({
+      site: 'v-wake', kind: 'chain', chainId: gateFixture.acceptedChainId,
+    }, gateFixture.acceptedService)).toEqual({ action: 'admit', reason: null });
+  });
+
+  it('keeps chain creation receiver-only', () => {
+    expect(liveGate({
+      site: 'chain-create', kind: 'create-chain', chainId: gateFixture.v2ChainId,
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-admission-required' });
+    expect(liveGate({
+      site: 'chain-create', kind: 'create-chain', v2Acceptance: { requestId: 'caller' } as never,
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-admission-required' });
+  });
+
+  it('resolves tasks by ID and refuses missing task or chain IDs', () => {
+    expect(liveGate({
+      site: 'task-dispatch', kind: 'task', taskId: gateFixture.v2TaskId,
+    }, gateFixture.service)).toEqual({ action: 'admit', reason: null });
+    expect(liveGate({
+      site: 'v-wake', kind: 'chain', chainId: 'missing-chain',
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+    expect(liveGate({
+      site: 'task-dispatch', kind: 'task', taskId: 'missing-task',
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('refuses input task whose ID does not match taskId', () => {
+    expect(liveGate({
+      site: 'task-dispatch', kind: 'task', taskId: gateFixture.v2TaskId,
+      task: { id: 't_other', chainId: gateFixture.v2ChainId },
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('refuses input task whose chain does not match the persisted task', () => {
+    expect(liveGate({
+      site: 'task-dispatch', kind: 'task', taskId: gateFixture.v2TaskId,
+      task: { id: gateFixture.v2TaskId, chainId: gateFixture.legacyChainId },
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('refuses explicit chainId that conflicts with the persisted task chain', () => {
+    expect(liveGate({
+      site: 'task-dispatch', kind: 'task',
+      chainId: gateFixture.legacyChainId, taskId: gateFixture.v2TaskId,
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('admits task writes for open and acceptance-created V2 with or without acceptance input', () => {
+    for (const [service, chainId] of [
+      [gateFixture.service, gateFixture.v2ChainId],
+      [gateFixture.acceptedService, gateFixture.acceptedChainId],
+    ] as const) {
+      expect(liveGate({
+        site: 'task-write', kind: 'chain', chainId,
+      }, service)).toEqual({ action: 'admit', reason: null });
+      expect(liveGate({
+        site: 'task-write', kind: 'chain', chainId,
+        v2Acceptance: { requestId: 'untrusted-input' } as never,
+      }, service)).toEqual({ action: 'admit', reason: null });
     }
   });
-  it('resolves a task target only from a trusted snapshot without a bare chain', () => {
-    expect(evaluateLegacyExecutionGate({ site: 'task-dispatch', kind: 'task', taskId: 't_1' }, snap())).toEqual({ action: 'admit', reason: null });
-    expect(evaluateLegacyExecutionGate({ site: 'task-dispatch', kind: 'task', taskId: 'missing' }, snap())).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+
+  it('admits legal V2 execution sites and blocks the legacy TDD surface', () => {
+    for (const site of v2AdmissionSites) {
+      expect(liveGate(
+        liveInput(site, gateFixture.v2ChainId,
+          site === 'v-wake' || site === 'chain-stall-terminal' ? undefined : gateFixture.v2TaskId),
+        gateFixture.service,
+      )).toEqual({ action: 'admit', reason: null });
+    }
+    expect(liveGate({
+      site: 'planning-tdd-tool', kind: 'task', taskId: gateFixture.v2TaskId,
+    }, gateFixture.service)).toMatchObject({ action: 'refuse', reason: 'legacy-surface-disabled' });
   });
-  it('rejects identity conflicts and ignores bare input chains', () => {
-    expect(evaluateLegacyExecutionGate({ site: 'v-wake', kind: 'chain', chainId: 'ch_missing' }, snap())).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
-    expect(evaluateLegacyExecutionGate({ site: 'task-dispatch', kind: 'task', taskId: 't_1', task: task({ chainId: 'ch_other' }) }, snap())).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
-    expect(evaluateLegacyExecutionGate({ site: 'task-dispatch', kind: 'task', taskId: 't_1', task: task({ id: 't_other' }) }, snap())).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+
+  it('refuses every execution site for complete-terminal legacy', () => {
+    for (const site of executionSites) {
+      expect(liveGate(
+        liveInput(site, gateFixture.terminalLegacyChainId,
+          site === 'v-wake' || site === 'chain-stall-terminal' ? undefined : gateFixture.terminalLegacyTaskId),
+        gateFixture.service,
+      )).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
+    }
   });
-  it('rejects an explicit chainId that conflicts with the snapshot task chain', () => {
-    const state = snap(v2Facts(), {
-      tasks: new Map([[task().id, task()], ['t_other', task({ id: 't_other', chainId: 'ch_other' })]]),
-      chains: new Map([[chain().id, chain()], ['ch_other', chain({ id: 'ch_other' })]]),
-    });
-    expect(evaluateLegacyExecutionGate({ site: 'task-dispatch', kind: 'task', chainId: 'ch_1', taskId: 't_other' }, state)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+
+  it('refuses every execution site for abnormal legacy and unknown protocol', () => {
+    for (const site of executionSites) {
+      expect(liveGate(liveInput(site, gateFixture.legacyChainId), gateFixture.service))
+        .toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
+      // The unknown-protocol fixture declares the V2 contract but cannot prove
+      // its creation protocol: its V2 context is unresolved, which is a
+      // different (and truthful) reason than a legacy chain being retired.
+      expect(liveGate(liveInput(site, gateFixture.unknownChainId), gateFixture.service))
+        .toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+    }
   });
-  it('task-write admits open V2 without v2Acceptance and leaves completion to formal authorities', () => {
-    expect(evaluateLegacyExecutionGate(input({ site: 'task-write', kind: 'task', taskId: 't_1', v2Acceptance: undefined }), snap())).toEqual({ action: 'admit', reason: null });
-    expect(evaluateLegacyExecutionGate(input({ site: 'task-write', kind: 'task', taskId: 't_1', v2Acceptance: { requestId: 'req' } as never }), snap())).toEqual({ action: 'admit', reason: null });
+
+  it('refuses unresolved chain identities for every execution site', () => {
+    for (const site of executionSites) {
+      expect(liveGate(liveInput(site, 'missing-chain'), gateFixture.service).action)
+        .toBe('refuse');
+    }
   });
-  it('legacy-only surfaces refuse on V2 targets while V2-only guards admit', () => {
-    expect(evaluateLegacyExecutionGate(input({ site: 'planning-tdd-tool' }), snap())).toMatchObject({ action: 'refuse', reason: 'legacy-surface-disabled' });
-    expect(evaluateLegacyExecutionGate(input({ site: 'role-runtime-guard' }), snap())).toEqual({ action: 'admit', reason: null });
-    expect(evaluateLegacyExecutionGate(input({ site: 'role-runtime-guard' }), snap(legacyFacts()))).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
+
+  it('exports no gate that accepts a caller-provided service, snapshot or source', () => {
+    // The decision is the receiver's own method: a caller cannot hand the
+    // gate a source it built itself, because there is no entry point that
+    // takes one.
+    expect('evaluateLiveLegacyExecutionGate' in legacyExecutionGate).toBe(false);
+    expect('evaluateLegacyExecutionGate' in legacyExecutionGate).toBe(false);
+    expect('createReceiverClassificationSource' in legacyExecutionGate).toBe(false);
+    // The module must not export any decision function either: an admission
+    // may only be produced by the receiver that owns the persisted facts.
+    expect('decideLegacyExecution' in legacyExecutionGate).toBe(false);
+    // The only functions the module may export are the two pure helpers:
+    // classifying one chain's facts and deriving facts from a projection.
+    const exportedFunctions = Object.entries(legacyExecutionGate)
+      .filter(([, value]) => typeof value === 'function')
+      .map(([name]) => name)
+      .sort();
+    expect(exportedFunctions).toEqual(['buildLegacyClassificationFacts', 'classifyLegacyChain']);
   });
-  it('all execution sites refuse terminal, abnormal, and unknown legacy classes', () => {
-    const sites: LegacyExecutionGateInput['site'][] = ['v-wake', 'task-dispatch', 'task-write', 'task-heartbeat', 'task-comment', 'task-fail', 'chain-stall-terminal', 'kb-publication', 'role-runtime-guard', 'planning-tdd-tool', 'finalization-obligation'];
-    const unknown = v2Facts({ history: { ...v2Facts().history!, creationProtocol: { executionContractVersion: null, checklistContractVersion: null, v2AcceptanceOnCreation: false, trustedAdmissionEvidence: false, legacyCreationProven: false, openModeAdmission: false } } });
-    for (const site of sites) {
-      for (const facts of [legacyFacts(), legacyFacts({ board: board({ finalStatus: 'executing' }) }), unknown]) {
-        expect(evaluateLegacyExecutionGate(input({ site }), snap(facts)).action).toBe('refuse');
+
+  it('has exactly one production call site: the receiver-owned decision', () => {
+    // The pure helpers stay exported for the receiver, but no other production
+    // code may call them: a foreign source must never decide an admission.
+    const srcDir = join(process.cwd(), 'src');
+    const offenders: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(path);
+          continue;
+        }
+        if (!entry.name.endsWith('.ts')) continue;
+        if (path.endsWith(join('domain', 'legacy-execution-gate.ts'))) continue;
+        if (path.endsWith(join('domain', 'kanban-service.ts'))) continue;
+        const source = readFileSync(path, 'utf8');
+        if (source.includes('decideLegacyExecution(') || source.includes('buildLegacyClassificationFacts(')) {
+          offenders.push(path);
+        }
       }
-    }
+    };
+    walk(srcDir);
+    expect(offenders).toEqual([]);
   });
-  it('old V2 admits execution sites other than legacy-only surfaces', () => {
-    for (const site of ['v-wake', 'task-dispatch', 'task-write', 'task-heartbeat', 'task-comment', 'task-fail', 'chain-stall-terminal', 'kb-publication', 'role-runtime-guard', 'finalization-obligation'] as const) {
-      expect(evaluateLegacyExecutionGate(input({ site }), snap())).toEqual({ action: 'admit', reason: null });
-    }
-    expect(evaluateLegacyExecutionGate(input({ site: 'planning-tdd-tool' }), snap())).toMatchObject({ action: 'refuse', reason: 'legacy-surface-disabled' });
-  });
-  it('refuses when classification facts are missing for the target', () => {
-    expect(evaluateLegacyExecutionGate(input(), snap(v2Facts(), { classificationFacts: new Map() }))).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
-  });
-  it('refuses caller-forged classification facts for a non-existent target', () => {
-    const forgedChain = chain({ id: 'ch_forged' });
-    const forgedTask = task({ id: 't_forged', chainId: 'ch_forged' });
-    const forgedFacts = v2Facts({
-      board: board({
-        chainId: 'ch_forged', finalStatus: 'planning', executionContractVersion: 2,
-        checklistContractVersion: 1, finalStatusSeq: null, finalStatusKind: null,
-        tasks: [{ taskId: 't_forged', finalStatus: 'todo', heartbeats: [] }],
-      }),
-      history: {
-        ...v2Facts().history!,
-        taskHistory: [{ taskId: 't_forged', finalStatus: 'todo', terminalHistory: [], failureHistory: [] }],
-      },
-    });
+
+  it('refuses a foreign object that cannot answer as the receiver at all', () => {
     const forged = {
-      chains: new Map([[forgedChain.id, forgedChain]]),
-      tasks: new Map([[forgedTask.id, forgedTask]]),
-      classificationFacts: new Map([[forgedChain.id, forgedFacts]]),
+      chains: new Map(),
+      tasks: new Map(),
+      classificationFacts: new Map(),
+      snapshotSync: () => gateFixture.service.snapshotSync(),
     };
-    expect(evaluateLegacyExecutionGate(
-      { site: 'task-dispatch', kind: 'task', chainId: 'ch_forged', taskId: 't_forged' },
-      forged,
-    )).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+    const input = { site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId } as const;
+
+    // A plain object is not a receiver: it has no decision method at all.
+    expect(() => liveGate(input, forged as never)).toThrow();
   });
-  it('recomputes from current snapshot facts instead of reusing a caller verdict', () => {
-    const state = snap(v2Facts());
-    expect(evaluateLegacyExecutionGate(input(), state)).toEqual({ action: 'admit', reason: null });
-    const refreshed = createReceiverClassificationSource(
-      { chains: state.chains, tasks: state.tasks, events: [], runtime: {} as never },
-      'src/dispatcher/reconcile.ts',
-    );
-    expect(evaluateLegacyExecutionGate(input(), refreshed)).toMatchObject({ action: 'refuse', reason: 'legacy-execution-disabled' });
-  });
-  it('refuses a copied or mismatched trust source, and only current source facts count', () => {
-    const state = snap(v2Facts());
-    const copied = { ...state };
-    expect(evaluateLegacyExecutionGate(input(), copied))
-      .toEqual({ action: 'admit', reason: null });
-    const forgedReader = {
-      ...state,
-      classificationFacts: new Map([['ch_other', v2Facts()]]),
-    };
-    expect(evaluateLegacyExecutionGate(input(), forgedReader))
-      .toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
-    expect(evaluateLegacyExecutionGate(input(), state)).toEqual({ action: 'admit', reason: null });
-  });
-  it('keeps V2 open/acceptance and policy=10 admission unchanged', () => {
-    const acceptance = v2Facts({
-      board: board({ finalStatus: 'planning', executionContractVersion: 2, checklistContractVersion: 1, v2Acceptance: { requestId: 'req' } as never, finalStatusSeq: null, finalStatusKind: null, tasks: [{ taskId: 't_1', finalStatus: 'todo', heartbeats: [] }] }),
-      history: { ...v2Facts().history!, creationProtocol: { ...v2Facts().history!.creationProtocol, v2AcceptanceOnCreation: true, openModeAdmission: false }, oldPolicyVersion: 10 },
+
+  it('reads through the base prototype reader, so an instance override cannot change it', () => {
+    const subclass = new class extends KanbanService {
+      override snapshotSync() { return gateFixture.service.snapshotSync(); }
+    }(new FileEventStore(mkdtempSync(join(tmpdir(), 'legacy-gate-subclass-'))));
+    const overridden = Object.assign(Object.create(KanbanService.prototype), {
+      snapshotSync: () => gateFixture.service.snapshotSync(),
     });
-    for (const facts of [v2Facts(), acceptance]) {
-      expect(classifyLegacyChain(facts).class).toBe('old-v2-legal');
-      expect(evaluateLegacyExecutionGate(input({ site: 'task-write', kind: 'task', taskId: 't_1' }), snap(facts))).toEqual({ action: 'admit', reason: null });
+    const input = { site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId } as const;
+
+    // The overridden reader is bypassed: the decision comes from the private
+    // store of the instance itself, which knows no chain here.
+    expect(liveGate(input, subclass).action).toBe('refuse');
+    expect(liveGate(input, overridden as never))
+      .toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('refuses an object that forges the KanbanService prototype and a fake store', () => {
+    const counterfeit = Object.create(KanbanService.prototype) as KanbanService;
+    Object.defineProperty(counterfeit, 'store', {
+      value: { readAllSync: () => gateFixture.service.snapshotSync().events },
+    });
+
+    expect(liveGate({
+      site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId,
+    }, counterfeit)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+  });
+
+  it('refuses a forged service shell backed by a real caller FileEventStore with legal V2 events', () => {
+    const callerDir = mkdtempSync(join(tmpdir(), 'legacy-gate-caller-store-'));
+    try {
+      const events = gateFixture.service.snapshotSync().events;
+      writeFileSync(join(callerDir, 'events.jsonl'), events.map(event => JSON.stringify(event)).join('\n') + '\n');
+      const counterfeit = Object.create(KanbanService.prototype) as KanbanService;
+      Object.defineProperty(counterfeit, 'store', { value: new FileEventStore(callerDir) });
+
+      expect(liveGate({
+        site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId,
+      }, counterfeit)).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
+    }
+  });
+
+  it('decides from its own store, so a caller-copied event log cannot steer the receiver', () => {
+    const callerDir = mkdtempSync(join(tmpdir(), 'legacy-gate-caller-real-store-'));
+    try {
+      const events = gateFixture.service.snapshotSync().events;
+      const foreignChainId = 'ch_1_caller_only';
+      // The caller copies the receiver's legal V2 chain under a new identity,
+      // so the copy is a self-consistent legal chain in the caller's store.
+      const copied = events
+        .filter(event => event.chainId === gateFixture.v2ChainId)
+        .map(event => JSON.parse(
+          JSON.stringify(event).split(gateFixture.v2ChainId).join(foreignChainId),
+        ) as { kind: string; payload?: Record<string, unknown> })
+        .map(event => event.kind === 'chain/created'
+          ? { ...event, payload: { ...event.payload, id: foreignChainId } }
+          : event)
+        .map(event => JSON.stringify(event));
+      writeFileSync(join(callerDir, 'events.jsonl'), copied.join('\n') + '\n');
+
+      // A caller-constructed service answers about ITS OWN store, which now
+      // holds a chain the receiver has never seen.
+      const foreign = new KanbanService(new FileEventStore(callerDir));
+      expect(foreign.evaluateLegacyExecution({
+        site: 'v-wake', kind: 'chain', chainId: foreignChainId,
+      })).toEqual({ action: 'admit', reason: null });
+
+      // The receiver is unaffected: it decides from its own persisted facts
+      // and knows nothing about the caller's chain.
+      expect(gateFixture.service.evaluateLegacyExecution({
+        site: 'v-wake', kind: 'chain', chainId: foreignChainId,
+      })).toMatchObject({ action: 'refuse', reason: 'v2-context-unresolved' });
+      expect(gateFixture.service.evaluateLegacyExecution({
+        site: 'v-wake', kind: 'chain', chainId: gateFixture.v2ChainId,
+      })).toEqual({ action: 'admit', reason: null });
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
     }
   });
 });

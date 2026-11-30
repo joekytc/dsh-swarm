@@ -529,7 +529,7 @@ function startDispatcherInner(
       // （销服一体 V3.0 链实测：PT done 后 W2 永不建卡）。启动时对全部 executing 链补一次 wakeV
       // （幂等：wakeV 按 orchestration/链快照决策 + 在途合并；无可推进阶段时无害空转）。
       await startupRewakeExecutingChains(
-        snap,
+        kanban,
         (chainId) => vOrch.wakeV(chainId),
         (message) => logToFile(logFile, message),
       );

@@ -134,6 +134,28 @@ function planFor(policyRef: PlanBody['policyRef'], assertion = 'Preserve the app
   };
 }
 
+/**
+ * F12: the rework guidance entry must carry the persisted review task as its
+ * own source. The rendered reference line names both the source reference and
+ * the origin that produced it, so this binding can only hold when the
+ * guidance was derived from that exact persisted review relation.
+ */
+function expectGuidanceBoundToReview(
+  prompt: string,
+  reviewTaskId: string,
+  origin: 'active-revision' | 'current-active-revision',
+): void {
+  const line = prompt.split('\n')
+    .find(value => value.startsWith(`- task:${reviewTaskId} [`) && value.includes('revision:'));
+  expect(line, `reference line for the persisted review ${reviewTaskId}`).toBeDefined();
+  const origins = line!
+    .slice(line!.indexOf('[') + 1, line!.lastIndexOf(']'))
+    .split(', ')
+    .map(value => value.trim());
+  expect(origins, `origins bound to the persisted review ${reviewTaskId}`)
+    .toContain(`${origin}:revision:${reviewTaskId}`);
+}
+
 async function createPhaseTask(
   service: KanbanService,
   chainId: string,
@@ -963,6 +985,10 @@ describe('G2 production lifecycle evidence', () => {
     expect(initialReworkPrompt).toContain('target-a approved behavior');
     expect(initialReworkPrompt).toContain(`revision:${fixture.pt!.id}`);
     expect(initialReworkPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the guidance entry's own sourceRefs must bind the persisted review
+    // task. The reference line names the source and the origin that produced
+    // it, so a foreign or stale review cannot satisfy this assertion.
+    expectGuidanceBoundToReview(initialReworkPrompt, fixture.pt!.id, 'active-revision');
     expect(initialReworkPrompt).toContain('activePlan=missing');
     expect(initialReworkPrompt).toContain('Proposal reviewed by linked PT');
     expect(initialReworkPrompt).not.toContain('same as current adopted plan above');
@@ -1030,6 +1056,9 @@ describe('G2 production lifecycle evidence', () => {
     expect(resumedPrompt).toContain('This old issue was already fixed.');
     expect(resumedPrompt).toContain(`revision:${fixture.pt!.id}`);
     expect(resumedPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the resumed prompt keeps the same persisted review binding, and the
+    // continuation reference line names the source of the guidance entry.
+    expectGuidanceBoundToReview(resumedPrompt, fixture.pt!.id, 'current-active-revision');
     expect(resumedPrompt).toContain(
       `checkpoint=continue:g2-lifecycle-continuation:${reworkP.id}`,
     );
@@ -1040,12 +1069,119 @@ describe('G2 production lifecycle evidence', () => {
     expect(reviewPt.body).toContain('上一轮评审未通过 issues');
   });
 
+  it('binds the exact persisted body of a production P rework card to its initial and resumed prompts', async () => {
+    const fixture = await productionFixture('rework');
+    const reworkP = fixture.reworkP!;
+    const state = fixture.service.snapshotSync();
+    const persistedReworkBody = state.tasks.get(reworkP.id)!.body;
+    const originalPBody = fixture.p.body;
+    expect(originalPBody).toBe('P_INITIAL_EXACT_BODY');
+    expect(persistedReworkBody).not.toBe(originalPBody);
+    // The system-created rework card carries its own structured body: the
+    // rework nature, the environment declaration and the rejected reason of
+    // the source card.
+    expect(persistedReworkBody).toContain('## 返工性质');
+    expect(persistedReworkBody).toContain('上轮被拒原因:');
+    expect(persistedReworkBody).toContain(`source=${fixture.p.id}`);
+
+    // The renderer keeps task-authored body lines verbatim but demotes its
+    // headings, so the persisted body is compared line by line: plain lines
+    // must be identical and ordered, headings may only gain depth.
+    const bodyLines = persistedReworkBody.split('\n');
+    const plainBodyLines = bodyLines.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line));
+    const headingBodyLines = bodyLines.filter(line => /^ {0,3}#{1,6}(?=\s|$)/.test(line));
+    const renderedBodyLines = (prompt: string): string[] => {
+      const lines = prompt.split('\n');
+      const start = lines.findIndex(line => line === '- 当前任务 body（任务说明，非合同）：');
+      if (start < 0) throw new Error('rendered prompt has no task body section');
+      const collected: string[] = [];
+      // The body block ends with the last persisted plain line: what follows
+      // in the prompt (current target, recovery checkpoint) is not body.
+      let plain = 0;
+      for (const line of lines.slice(start + 1)) {
+        collected.push(line);
+        if (!/^ {0,3}#{1,6}(?=\s|$)/.test(line)) {
+          plain += 1;
+          if (plain === plainBodyLines.length) break;
+        }
+      }
+      return collected;
+    };
+    const headingDepth = (line: string): number => /^ {0,3}(#{1,6})(?=\s|$)/.exec(line)![1]!.length;
+    const headingText = (line: string): string => line.replace(/^ {0,3}#{1,6}\s*/, '');
+    const expectPersistedHeadings = (rendered: string[], scenario: string) => {
+      for (const heading of headingBodyLines) {
+        const match = rendered.find(line =>
+          /^ {0,3}#{1,6}(?=\s|$)/.test(line)
+          && headingDepth(line) === Math.min(6, headingDepth(heading) + 3)
+          && headingText(line) === headingText(heading));
+        expect(match, `rendered body heading for ${headingText(heading)} in ${scenario}`).toBeDefined();
+      }
+    };
+
+    const initialPrompt = buildContext(
+      { mode: 'remote', getEffective: () => ({}) } as never,
+      reworkP,
+      state,
+      false,
+    );
+    expect(initialPrompt).toContain(
+      `role=p; kernel=p; phase=p; chainId=${fixture.chainId}; taskId=${reworkP.id}; contractVersion=v2; scenario=返工`,
+    );
+    const renderedInitialBody = renderedBodyLines(initialPrompt);
+    expect(renderedInitialBody.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)))
+      .toEqual(plainBodyLines);
+    expectPersistedHeadings(renderedInitialBody, 'initial');
+    // F07: the earlier P card body must not appear in the rework prompt, and
+    // the rendered body must not be satisfiable by that foreign body.
+    expect(initialPrompt).not.toContain(originalPBody);
+    expect(renderedInitialBody.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)))
+      .not.toEqual(originalPBody.split('\n').filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)));
+
+    const identity = await interruptAndContinue(fixture.service, fixture.chainId, reworkP.id);
+    const capture = capturingAgents();
+    await runner(fixture.service, capture, join(fixture.root, 'storage')).runTask(reworkP.id, identity);
+    expect(capture.captured).toHaveLength(1);
+    const resumedPrompt = capture.captured[0]!;
+    expect(resumedPrompt).toContain(
+      `role=p; kernel=p; phase=p; chainId=${fixture.chainId}; taskId=${reworkP.id}; contractVersion=v2; scenario=续跑`,
+    );
+    const renderedResumedBody = renderedBodyLines(resumedPrompt);
+    expect(renderedResumedBody).toEqual(renderedInitialBody);
+    expect(renderedResumedBody.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)))
+      .toEqual(plainBodyLines);
+    expectPersistedHeadings(renderedResumedBody, 'resume');
+    expect(resumedPrompt).not.toContain(originalPBody);
+    expect(fixture.service.snapshotSync().tasks.get(reworkP.id)!.body).toBe(persistedReworkBody);
+  });
+
   it('binds production-created PT rework and resume prompts to the exact body, open issue, review target and checkpoint', async () => {
     const fixture = await productionFixture('rework');
     const reviewPt = fixture.reviewPt!;
     const revised = await completeReworkProposal(fixture);
     const state = fixture.service.snapshotSync();
     const persistedReview = state.tasks.get(reviewPt.id)!;
+    expect(fixture.pt!.body).not.toBe(persistedReview.body);
+    // The renderer keeps task-authored body lines verbatim but demotes its
+    // headings, so the persisted body is compared line by line: plain lines
+    // must be identical and ordered, headings may only gain depth.
+    const bodyLines = persistedReview.body.split('\n');
+    const plainBodyLines = bodyLines.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line));
+    const headingBodyLines = bodyLines.filter(line => /^ {0,3}#{1,6}(?=\s|$)/.test(line));
+    const renderedBodyLines = (prompt: string): string[] => {
+      const lines = prompt.split('\n');
+      const start = lines.findIndex(line => line === '- 当前任务 body（任务说明，非合同）：');
+      if (start < 0) throw new Error('rendered prompt has no task body section');
+      const collected: string[] = [];
+      for (const line of lines.slice(start + 1)) {
+        if (/^- currentTarget\./.test(line)) break;
+        if (/^#{1,3} /.test(line)) break;
+        collected.push(line);
+      }
+      return collected;
+    };
+    const headingDepth = (line: string): number => /^ {0,3}(#{1,6})(?=\s|$)/.exec(line)![1]!.length;
+    const headingText = (line: string): string => line.replace(/^ {0,3}#{1,6}\s*/, '');
     const reviewPrompt = buildContext(
       { mode: 'remote', getEffective: () => ({}) } as never,
       persistedReview,
@@ -1055,6 +1191,20 @@ describe('G2 production lifecycle evidence', () => {
     expect(reviewPrompt).toContain(
       `role=pt; kernel=pt; phase=pt; chainId=${fixture.chainId}; taskId=${reviewPt.id}; contractVersion=v2; scenario=返工`,
     );
+    const renderedReviewBody = renderedBodyLines(reviewPrompt);
+    expect(renderedReviewBody.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)))
+      .toEqual(plainBodyLines);
+    const expectPersistedHeadings = (rendered: string[], scenario: string) => {
+      for (const heading of headingBodyLines) {
+        const match = rendered.find(line =>
+          /^ {0,3}#{1,6}(?=\s|$)/.test(line)
+          && headingDepth(line) === Math.min(6, headingDepth(heading) + 3)
+          && headingText(line) === headingText(heading));
+        expect(match, `rendered body heading for ${headingText(heading)} in ${scenario}`).toBeDefined();
+      }
+    };
+    expectPersistedHeadings(renderedReviewBody, 'initial');
+    expect(reviewPrompt).not.toContain(fixture.pt!.body);
     expect(reviewPrompt).toContain('- 当前任务 body（任务说明，非合同）：');
     expect(reviewPrompt).toContain('上一轮评审未通过 issues');
     expect(reviewPrompt).toContain('Plan omits the exact boundary');
@@ -1065,6 +1215,10 @@ describe('G2 production lifecycle evidence', () => {
     );
     expect(reviewPrompt).toContain(`revision:${fixture.pt!.id}`);
     expect(reviewPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the PT re-review card derives its guidance from the persisted
+    // review relation of its rework parent, so the sourceRefs must bind that
+    // exact review task.
+    expectGuidanceBoundToReview(reviewPrompt, fixture.pt!.id, 'active-revision');
     expect(reviewPrompt).toContain(
       `artifactsPath=${join(fixture.workspace, 'openspec', 'changes', 'g2')}`,
     );
@@ -1083,6 +1237,14 @@ describe('G2 production lifecycle evidence', () => {
     expect(resumedPrompt).toContain(
       `role=pt; kernel=pt; phase=pt; chainId=${fixture.chainId}; taskId=${reviewPt.id}; contractVersion=v2; scenario=续跑`,
     );
+    const renderedResumedBody = renderedBodyLines(resumedPrompt);
+    expect(renderedResumedBody).toEqual(renderedReviewBody);
+    expect(renderedResumedBody.filter(line => !/^ {0,3}#{1,6}(?=\s|$)/.test(line)))
+      .toEqual(plainBodyLines);
+    expectPersistedHeadings(renderedResumedBody, 'resume');
+    expect(resumedPrompt).not.toContain(fixture.pt!.body);
+    expect(fixture.service.snapshotSync().tasks.get(reviewPt.id)!.body)
+      .toBe(persistedReview.body);
     expect(resumedPrompt).toContain('Plan omits the exact boundary');
     expect(resumedPrompt).toContain('target-a approved behavior');
     expect(resumedPrompt).toContain(`currentTarget.taskId=${fixture.reworkP!.id}`);
@@ -1091,6 +1253,7 @@ describe('G2 production lifecycle evidence', () => {
     );
     expect(resumedPrompt).toContain(`revision:${fixture.pt!.id}`);
     expect(resumedPrompt).toContain('Current review guidance is bound to this rework.');
+    expectGuidanceBoundToReview(resumedPrompt, fixture.pt!.id, 'current-active-revision');
     expect(resumedPrompt).toContain(
       `checkpoint=continue:g2-lifecycle-continuation:${reviewPt.id}`,
     );
@@ -1400,6 +1563,65 @@ describe('G2 production lifecycle evidence', () => {
     expect(prompt).not.toContain('Current review guidance is bound to this rework.');
   });
 
+  it('does not fabricate rework guidance without a persisted review relation', () => {
+    const fixture = contractFixture();
+    const chainId = fixture.chainId;
+    const d = reviewTask({
+      id: 't_f12_no_review_d', chainId, assignee: 'd', mode: 'execute', status: 'done',
+    });
+    // The card claims a rework lineage, but the review task it names was never
+    // persisted. The guidance must stay empty instead of borrowing the source
+    // card or any other review that happens to exist in the chain.
+    const reworkD = reviewTask({
+      id: 't_f12_no_review_rework_d', chainId, assignee: 'd', mode: 'execute', status: 'running',
+      reworkOfTaskId: d.id,
+      reworkReviewTaskId: 't_f12_missing_review',
+    });
+    const unrelatedReview = reviewTask({
+      id: 't_f12_unrelated_review', chainId, assignee: 'dt', mode: 'review-impl', status: 'done',
+      parents: [d.id],
+    });
+    const index = structuredClone(fixture.index);
+    const chain = {
+      id: chainId, title: 'contract', status: 'executing' as const, rootTaskId: null,
+      specCardId: null, ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+      checklistContractVersion: null, executionContractVersion: 2 as const,
+      capabilities: null, createdAt: 1,
+    };
+    const state: BoardState = {
+      chains: new Map([[chainId, chain]]),
+      tasks: new Map([d, reworkD, unrelatedReview].map(task => [task.id, task])),
+      specCards: new Map(),
+      handoffs: new Map([
+        [unrelatedReview.id, {
+          summary: 'an unrelated review',
+          metadata: {
+            review_evidence: {
+              issues: [{
+                title: 'Unrelated issue', resolved: false, refs: ['target-a'],
+                problem: 'This review must not become the rework guidance.',
+              }],
+            },
+          },
+          completedAt: 1,
+        }],
+      ]),
+      auditWarnings: new Map(), runtime: emptyRuntimeIndex(),
+      events: [], contracts: index,
+    };
+    const view = resolveRoleContractView(state, reworkD);
+    expect(view.ok).toBe(true);
+    if (!view.ok) return;
+    expect(view.view.revisions.active).toEqual([]);
+    const prompt = renderRoleContract(view.view, {
+      resume: false, task: { title: reworkD.title, body: reworkD.body, status: reworkD.status },
+    });
+    expect(prompt).not.toContain('Current review guidance is bound to this rework.');
+    expect(prompt).not.toContain(`revision:${unrelatedReview.id}`);
+    expect(prompt).not.toContain('revision:t_f12_missing_review');
+    expect(prompt).not.toContain('This review must not become the rework guidance.');
+  });
+
   it('does not treat an identical issue ref as shared W3 guidance provenance', async () => {
     const fixture = await reviewCompletionFixture({
       artifactStore: true,
@@ -1645,6 +1867,9 @@ describe('G2 production lifecycle evidence', () => {
     expect(reworkPrompt).not.toContain('This old DT issue was resolved.');
     expect(reworkPrompt).toContain(`revision:${dt.id}`);
     expect(reworkPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the DT re-review card binds its guidance to the persisted failed
+    // DT review, not to the rework card itself.
+    expectGuidanceBoundToReview(reworkPrompt, dt.id, 'active-revision');
 
     const identity = await interruptAndContinue(
       service,
@@ -1663,6 +1888,7 @@ describe('G2 production lifecycle evidence', () => {
     expect(resumedPrompt).toContain('The first delivery omitted the exact DT rework obligation.');
     expect(resumedPrompt).toContain(`revision:${dt.id}`);
     expect(resumedPrompt).toContain('Current review guidance is bound to this rework.');
+    expectGuidanceBoundToReview(resumedPrompt, dt.id, 'current-active-revision');
     expect(resumedPrompt).toContain(
       `checkpoint=continue:g2-lifecycle-continuation:${cycle.review.id}`,
     );
@@ -1670,6 +1896,113 @@ describe('G2 production lifecycle evidence', () => {
       `checkpoint=interruption:g2-lifecycle-interruption:${cycle.review.id}`,
     );
     expect(resumedPrompt).not.toContain('checkpoint=unknown');
+  });
+
+  it('binds a production-created D rework prompt to the exact persisted review guidance', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'g2-lifecycle-d-rework-')));
+    temporaryDirs.push(root);
+    const { repo, baselineSha } = createDeliveryRepo(root);
+    const fixture = await reviewCompletionFixture({
+      artifactStore: true,
+      claimDt: false,
+      phaseReady: true,
+      richContract: true,
+      adoptRuntime: true,
+      deliveryRepo: { repoDir: repo, baselineSha, branch: 'main', sourceCommitSha: baselineSha },
+    });
+    const { service, chainId, d, dt } = fixture;
+    const issue = {
+      severity: 'high' as const,
+      title: 'D production rework issue',
+      resolved: false,
+      location: 'tests/a.test.ts',
+      basis: 'approved target target-a',
+      problem: 'The first delivery omitted the exact D rework obligation.',
+      suggestion: 'Carry the persisted D issue into the repair.',
+      refs: ['target-a'],
+    };
+    const failed = fixture.accepted({
+      verdict: 'fail',
+      acceptance: 'rejected',
+      issues: [issue],
+    });
+    failed.metadata.reviewMode = {
+      actual: 'managed',
+      engineStatus: 'completed',
+      evidenceRefs: ['run:run-review-1'],
+    };
+    await service.claimTask(dt.id, 'system');
+    await service.completeTask(dt.id, failed, 'dt', { boundTaskId: dt.id });
+    await service.recordReview(dt.id, d.id, { verdict: 'fail', issues: [issue] }, 'system');
+    const cycle = await service.createReworkCycle({
+      sourceTaskId: d.id,
+      reviewTaskId: dt.id,
+      reason: 'create the production D rework',
+      issues: [issue],
+      followup: {
+        title: 'D production rework re-review',
+        assignee: 'dt',
+        mode: 'review-impl',
+        body: 'D_PRODUCTION_REWORK_REVIEW_BODY',
+      },
+    }, 'system');
+    if (!cycle) throw new Error('production D rework cycle was not created');
+    const reworkD = cycle.rework;
+    expect(reworkD).toMatchObject({
+      assignee: 'd',
+      mode: 'execute',
+      reworkOfTaskId: d.id,
+      reworkReviewTaskId: dt.id,
+    });
+    const created = service.snapshotSync().events.find(event =>
+      event.taskId === reworkD.id && event.kind === 'task/created')!;
+    expect(created.author).toBe('system');
+    expect(created.payload).toMatchObject({
+      reworkOfTaskId: d.id,
+      reworkReviewTaskId: dt.id,
+    });
+
+    // The D card only accepts a prompt with a persisted delivery anchor, so
+    // the rework card needs its own real worktree bound to the completed
+    // source D commit.
+    const target = { kind: 'task' as const, chainId, taskId: reworkD.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    const sourceCommit = service.snapshotSync().handoffs.get(d.id)!.metadata['commit_hash'];
+    if (typeof sourceCommit !== 'string') throw new Error('missing persisted source D commit');
+    const anchor = await prepareDeliveryWorktree({
+      chainId,
+      taskId: reworkD.id,
+      repoDir: repo,
+      storageDir: join(root, 'delivery-storage'),
+      baseSha: sourceCommit,
+      sourceTaskId: d.id,
+    });
+    await service.bindRuntimeDeliveryAnchor(identity, anchor);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64),
+      taskFactsDigest: 'b'.repeat(64),
+      contractRefs: [],
+    });
+
+    const state = service.snapshotSync();
+    const reworkPrompt = buildContext(
+      { mode: 'remote', getEffective: () => ({}) } as never,
+      state.tasks.get(reworkD.id)!,
+      state,
+      false,
+    );
+    expect(reworkPrompt).toContain(
+      `role=d; kernel=d; phase=d; chainId=${chainId}; taskId=${reworkD.id}; contractVersion=v2; scenario=返工`,
+    );
+    expect(reworkPrompt).toContain('D production rework issue');
+    expect(reworkPrompt).toContain('The first delivery omitted the exact D rework obligation.');
+    expect(reworkPrompt).toContain(`revision:${dt.id}`);
+    expect(reworkPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the D rework card's guidance sourceRefs bind the persisted failed
+    // DT review that created the rework.
+    expectGuidanceBoundToReview(reworkPrompt, dt.id, 'active-revision');
+    expect(reworkPrompt).toContain(`worktreeDir=${anchor.worktreeDir}`);
   });
 
   it('binds production-created DT and W3 resume prompts to current review issues and recovery checkpoints', async () => {
@@ -2467,6 +2800,9 @@ describe('G2 production lifecycle evidence', () => {
     expect(reworkPrompt).toContain('target-a approved behavior');
     expect(reworkPrompt).toContain(`revision:${rework.pt!.id}`);
     expect(reworkPrompt).toContain('Current review guidance is bound to this rework.');
+    // F12: the W2 rework card reaches its review through the persisted rework
+    // parent relation, so the guidance sourceRefs bind that review task.
+    expectGuidanceBoundToReview(reworkPrompt, rework.pt!.id, 'active-revision');
     expect(reworkPrompt).toContain(`pagePath=${reworkRecord.pagePath}`);
     expect(reworkPrompt).toContain(`publicationCheckpoint=verified:${reworkRecord.contentDigest}`);
     expect(reworkPrompt).not.toContain(`pagePath=${initialRecord.pagePath}`);
