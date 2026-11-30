@@ -3538,7 +3538,7 @@ export class KanbanService {
       }
       let resumeTask: Task | undefined;
       if (opts?.resumeTaskId) {
-        if (chain.executionContractVersion === 2 && state.runtime.adoptedChains.get(chain.id)?.deliveryAnchorVersion === 1) {
+        if (chain.executionContractVersion === 2) {
           throw new Error('verified V2 blocked disposition control is unavailable');
         }
         resumeTask = state.tasks.get(opts.resumeTaskId);
@@ -3554,6 +3554,9 @@ export class KanbanService {
         if (!blockReason.startsWith('tdd-plan-review-required:') && !blockReason.startsWith('gave_up: gate bounced ')) {
           throw new Error('TDD plan recovery only applies to a plan-review block or exhausted TDD gate budget');
         }
+      }
+      if (chain.executionContractVersion === 2) {
+        throw new Error('legacy SpecCard TDD amendment is unavailable for V2 chains; use the approved contract revision workflow');
       }
       const previousPlanSha256 = tddPlanSha256(card.tddPlan ?? null);
       const tddPlanSha256Next = tddPlanSha256(checked.value);

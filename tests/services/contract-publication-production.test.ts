@@ -265,6 +265,48 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   };
 }
 
+async function remotePublicationTools(
+  fixture: Awaited<ReturnType<typeof w2Fixture>> | Awaited<ReturnType<typeof acceptedW3Fixture>>,
+  writer: PublicationWriter,
+) {
+  const publication = new ContractPublicationService({
+    kanban: fixture.service,
+    artifacts: fixture.artifacts,
+    mode: 'remote',
+    ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+  });
+  const tools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+  const registry = {
+    register: (tool: { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => {
+      tools.set(tool.name, tool);
+      return () => tools.delete(tool.name);
+    },
+  };
+  const ctx = { tools: registry, get: (name: string) => name === 'kanban'
+    ? { contractPublicationService: () => publication } : undefined };
+  await installRoleTools(ctx as never, 'w', {
+    kanban: fixture.service, wiki: writer as never, taskId: fixture.task.id, kbMode: 'remote',
+  });
+  const agent = { id: `kbn-${fixture.task.id}`, session: { header: {
+    id: `kbn-${fixture.task.id}`, cwd: fixture.dir, agentPreset: 'kanban-w',
+  } } };
+  markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
+  const invocations: Array<{ callId: string; tool: string; args: unknown; result?: unknown; error?: string }> = [];
+  const invoke = async (toolName: string, callId: string, args: unknown): Promise<unknown> => {
+    const tool = tools.get(toolName);
+    if (!tool) throw new Error(`registered W tool is unavailable: ${toolName}`);
+    try {
+      const result = await tool.execute(args, { agent, callId });
+      invocations.push({ callId, tool: toolName, args, result });
+      return result;
+    } catch (error) {
+      invocations.push({ callId, tool: toolName, args, error: error instanceof Error ? error.message : String(error) });
+      throw error;
+    }
+  };
+  return { publication, tools, agent, invocations, invoke };
+}
+
 describe('trusted v2 publication coordinator', () => {
   it('publishes the exact adopted structured plan along with W2 commentary', async () => {
     const fixture = await w2Fixture();
@@ -606,6 +648,229 @@ describe('trusted v2 publication coordinator', () => {
     await tools.get('kanban_complete')!.execute({ taskId: fixture.task.id, summary: 'published', metadata }, { agent });
     expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
     expect(sink.calls).toEqual({ write: 1, read: 1 });
+  });
+
+  it.each(['w2', 'w3'] as const)(
+    'recovers a durable %s page after the registered writer response is lost',
+    async phase => {
+      const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture(false, true);
+      const sink = memoryWriter();
+      let loseFirstWriteResponse = true;
+      const writer: PublicationWriter = {
+        baseUrl: sink.writer.baseUrl,
+        async write(pagePath, content) {
+          const result = await sink.writer.write(pagePath, content);
+          if (loseFirstWriteResponse) {
+            loseFirstWriteResponse = false;
+            throw new Error('simulated write response loss after durable page write');
+          }
+          return result;
+        },
+        read: sink.writer.read.bind(sink.writer),
+      };
+      const registered = await remotePublicationTools(fixture, writer);
+      const content = `# ${phase} durable page with lost response\n`;
+      const firstCallId = `${phase}-publication-response-lost-1`;
+      await expect(registered.invoke('contract_publish', firstCallId, { content }))
+        .rejects.toThrow(/simulated write response loss/);
+
+      const uncertainState = fixture.service.snapshotSync();
+      const pending = [...uncertainState.contracts!.pendingPublications.values()]
+        .find(value => value.taskId === fixture.task.id);
+      expect(pending).toMatchObject({ phase, step: 'uncertain' });
+      if (!pending) throw new Error(`the first ${phase} call did not persist its uncertain checkpoint`);
+      expect(sink.calls.write).toBe(1);
+      expect(sink.pages.get(pending.pagePath)).toBeDefined();
+      expect(sink.pages.get(pending.pagePath)).toContain(content);
+      expect(uncertainState.contracts!.publications.has(fixture.task.id)).toBe(false);
+      expect(registered.invocations.at(-1)).toMatchObject({
+        callId: firstCallId,
+        tool: 'contract_publish',
+        args: { content },
+        error: expect.stringContaining('simulated write response loss'),
+      });
+
+      const retryCallId = `${phase}-publication-response-lost-2`;
+      const receipt = await registered.invoke('contract_publish', retryCallId, { content }) as PublishedToolReceipt & {
+        path: string;
+      };
+      const recoveredState = fixture.service.snapshotSync();
+      const recovered = recoveredState.contracts!.publications.get(fixture.task.id)!;
+      expect(recovered).toMatchObject({
+        taskId: fixture.task.id,
+        phase,
+        pagePath: pending.pagePath,
+        contentDigest: pending.contentDigest,
+        result: { path: pending.pagePath, sha256: pending.contentDigest, complete: true },
+      });
+      expect(recoveredState.contracts!.pendingPublications.get(pending.requestId))
+        .toMatchObject({ step: 'verified', result: recovered.result });
+      expect(recoveredState.events.filter(event => event.taskId === fixture.task.id
+        && event.kind === 'contract/publication-recorded')).toHaveLength(1);
+      expect(receipt.page_path).toBe(recovered.pagePath);
+      expect(receipt.publication).toEqual({
+        sourceRefs: recovered.sourceRefs,
+        contentDigest: recovered.contentDigest,
+        resultRef: recovered.result,
+      });
+      expect(new KanbanService(new FileEventStore(fixture.dir)).snapshotSync()
+        .contracts!.publications.get(fixture.task.id)).toEqual(recovered);
+      expect(registered.invocations.at(-1)).toMatchObject({
+        callId: retryCallId,
+        tool: 'contract_publish',
+        args: { content },
+        result: expect.objectContaining({ page_path: recovered.pagePath, publication: receipt.publication }),
+      });
+
+      await registered.invoke('contract_publish', `${phase}-publication-duplicate`, { content });
+      expect(sink.calls.write).toBe(1);
+      expect(fixture.service.snapshotSync().contracts!.publications.get(fixture.task.id)).toEqual(recovered);
+
+      if (phase === 'w3') {
+        const completionArgs = {
+          taskId: fixture.task.id,
+          summary: 'complete using the recovered publication receipt',
+          metadata: {
+            page_path: receipt.page_path,
+            kb_url: receipt.kb_url,
+            publication: receipt.publication,
+          },
+        };
+        const missingReceiptArgs = {
+          taskId: fixture.task.id,
+          summary: completionArgs.summary,
+          metadata: { page_path: receipt.page_path, kb_url: receipt.kb_url },
+        };
+        await expect(registered.invoke('kanban_complete', 'w3-complete-missing-receipt', missingReceiptArgs))
+          .rejects.toThrow(/publication.*required/i);
+        const missingReceiptInvocation = registered.invocations.at(-1)!;
+        expect(missingReceiptInvocation.callId).toBe('w3-complete-missing-receipt');
+        expect(missingReceiptInvocation.tool).toBe('kanban_complete');
+        expect(missingReceiptInvocation.args).toEqual(missingReceiptArgs);
+        expect(missingReceiptInvocation.result).toBeUndefined();
+        expect(missingReceiptInvocation.error).toMatch(/publication.*required/i);
+        const afterMissingReceipt = fixture.service.snapshotSync();
+        expect(afterMissingReceipt.tasks.get(fixture.task.id)?.status).toBe('running');
+        expect(afterMissingReceipt.events.filter(event => event.taskId === fixture.task.id
+          && event.kind === 'task/blocked')).toEqual([]);
+        expect(afterMissingReceipt.events.filter(event => event.taskId === fixture.task.id
+          && event.kind === 'task/completed')).toEqual([]);
+
+        const conflictArgs = {
+          ...completionArgs,
+          metadata: { ...completionArgs.metadata, page_path: 'projects/conflicting-page.md' },
+        };
+        await expect(registered.invoke('kanban_complete', 'w3-complete-conflicting-receipt', conflictArgs))
+          .rejects.toThrow(/publication receipt/i);
+        const conflictingReceiptInvocation = registered.invocations.at(-1)!;
+        expect(conflictingReceiptInvocation.callId).toBe('w3-complete-conflicting-receipt');
+        expect(conflictingReceiptInvocation.tool).toBe('kanban_complete');
+        expect(conflictingReceiptInvocation.args).toEqual(conflictArgs);
+        expect(conflictingReceiptInvocation.result).toBeUndefined();
+        expect(conflictingReceiptInvocation.error).toMatch(/publication receipt/i);
+        const afterConflict = fixture.service.snapshotSync();
+        expect(afterConflict.tasks.get(fixture.task.id)?.status).toBe('running');
+        expect(afterConflict.events.filter(event => event.taskId === fixture.task.id
+          && event.kind === 'task/blocked')).toEqual([]);
+        expect(afterConflict.events.filter(event => event.taskId === fixture.task.id
+          && event.kind === 'task/completed')).toEqual([]);
+
+        const completionResult = await registered.invoke(
+          'kanban_complete', 'w3-complete-recovered-receipt', completionArgs,
+        );
+        const completedInvocation = registered.invocations.at(-1)!;
+        expect(completedInvocation.callId).toBe('w3-complete-recovered-receipt');
+        expect(completedInvocation.tool).toBe('kanban_complete');
+        expect(completedInvocation.args).toEqual(completionArgs);
+        expect(completedInvocation.result).toEqual(completionResult);
+        expect(completedInvocation.error).toBeUndefined();
+        const completedState = fixture.service.snapshotSync();
+        expect(completedState.tasks.get(fixture.task.id)?.status).toBe('done');
+        expect(completedState.events.filter(event => event.taskId === fixture.task.id
+          && event.kind === 'task/completed')).toHaveLength(1);
+        for (const invocation of registered.invocations.slice(-3)) {
+          expect(invocation.callId).toBeDefined();
+          expect(invocation.args).toBeDefined();
+        }
+      }
+    },
+  );
+
+  it('does not supersede an uncertain W3 write with changed content', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const sink = memoryWriter();
+    let loseFirstWriteResponse = true;
+    const writer: PublicationWriter = {
+      baseUrl: sink.writer.baseUrl,
+      async write(pagePath, content) {
+        const result = await sink.writer.write(pagePath, content);
+        if (loseFirstWriteResponse) {
+          loseFirstWriteResponse = false;
+          throw new Error('simulated write response loss after durable page write');
+        }
+        return result;
+      },
+      read: sink.writer.read.bind(sink.writer),
+    };
+    const registered = await remotePublicationTools(fixture, writer);
+    expect(registered.tools.has('wiki_write')).toBe(false);
+    expect(registered.tools.has('contract_publish')).toBe(true);
+    const taskId = fixture.task.id;
+    const originalContent = '# W3 final response whose write response is lost\n';
+    const callId = 'w3-publication-response-lost-1';
+
+    await expect(registered.invoke('contract_publish', callId, { content: originalContent }))
+      .rejects.toThrow(/simulated write response loss/);
+    const afterResponseLoss = fixture.service.snapshotSync();
+    const pending = [...afterResponseLoss.contracts!.pendingPublications.values()]
+      .find(value => value.taskId === taskId);
+    expect(pending).toMatchObject({ phase: 'w3', step: 'uncertain' });
+    if (!pending) throw new Error('the first W3 call did not persist its uncertain checkpoint');
+    const originalPendingIdentity = {
+      sourceRefs: pending.sourceRefs,
+      pagePath: pending.pagePath,
+      contentDigest: pending.contentDigest,
+    };
+    expect(sink.calls.write).toBe(1);
+    expect(sink.pages.get(pending.pagePath)).toBe(originalContent);
+    expect(afterResponseLoss.contracts!.publications.has(taskId)).toBe(false);
+    expect(registered.invocations.at(-1)).toMatchObject({
+      callId,
+      tool: 'contract_publish',
+      args: { content: originalContent },
+      error: expect.stringContaining('simulated write response loss'),
+    });
+
+    const changedContent = '# W3 changed content after uncertain publication\n';
+    const retryCallId = 'w3-publication-response-lost-2';
+    let retryError: unknown;
+    try {
+      await registered.invoke('contract_publish', retryCallId, { content: changedContent });
+    } catch (error) {
+      retryError = error;
+    }
+
+    expect(sink.calls.write).toBe(1);
+    expect(retryError).toBeInstanceOf(Error);
+    const finalState = fixture.service.snapshotSync();
+    const unchangedPending = finalState.contracts!.pendingPublications.get(pending.requestId);
+    expect(unchangedPending?.step).toBe('uncertain');
+    expect({
+      sourceRefs: unchangedPending?.sourceRefs,
+      pagePath: unchangedPending?.pagePath,
+      contentDigest: unchangedPending?.contentDigest,
+    }).toEqual(originalPendingIdentity);
+    expect(finalState.contracts!.publications.has(taskId)).toBe(false);
+    expect(finalState.events.filter(event => event.taskId === taskId
+      && event.kind === 'contract/publication-recorded')).toEqual([]);
+    expect(finalState.events.filter(event => event.taskId === taskId && event.kind === 'task/completed')).toEqual([]);
+    expect(finalState.tasks.get(taskId)?.status).toBe('running');
+    expect(registered.invocations.at(-1)).toMatchObject({
+      callId: retryCallId,
+      tool: 'contract_publish',
+      args: { content: changedContent },
+      error: expect.any(String),
+    });
   });
 
   it('writes, checkpoints, reads back, and records a W2 publication once', async () => {

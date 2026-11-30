@@ -295,9 +295,16 @@ describe("v2 D method revision request (T08 D-1)", () => {
         const replayed = new KanbanService(new FileEventStore(dir)).snapshotSync();
         expect(replayed.events).toEqual(before.events);
         expect(replayed.tasks.get(d.id)?.status).toBe("blocked");
-        const amended = await service.amendSpecCardTddPlan(card.id, card.tddPlanRevision ?? 0, plan, "confirmed", "human", { approval });
-        expect(amended.tddPlanRevision).toBe(1);
-        expect(service.snapshotSync().tasks.get(d.id)?.status).toBe("blocked");
+        await expect(service.amendSpecCardTddPlan(card.id, card.tddPlanRevision ?? 0, plan, "confirmed", "human", { approval }))
+          .rejects.toThrow(/legacy SpecCard TDD amendment is unavailable for V2 chains/i);
+        const afterDirectAmendment = service.snapshotSync();
+        expect(afterDirectAmendment.events).toEqual(before.events);
+        expect(afterDirectAmendment.specCards.get(card.id)).toEqual(card);
+        expect(afterDirectAmendment.tasks.get(d.id)?.status).toBe("blocked");
+        const replayedAfterDirectAmendment = new KanbanService(new FileEventStore(dir)).snapshotSync();
+        expect(replayedAfterDirectAmendment.events).toEqual(before.events);
+        expect(replayedAfterDirectAmendment.specCards.get(card.id)).toEqual(card);
+        expect(replayedAfterDirectAmendment.tasks.get(d.id)?.status).toBe("blocked");
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
   );

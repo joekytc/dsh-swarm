@@ -483,14 +483,16 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
       const route = scopedTools.get('kanban_route')!;
-      expect(scopedTools.has('spec_card_tdd_preflight')).toBe(true);
-      expect(scopedTools.has('spec_card_amend_tdd_plan')).toBe(true);
+      expect(scopedTools.has('spec_card_tdd_preflight')).toBe(false);
+      expect(scopedTools.has('spec_card_amend_tdd_plan')).toBe(false);
+      expect(scopedTools.has('spec_card_view')).toBe(true);
       expect(scopedTools.has('kanban_approve_tdd_revision')).toBe(true);
       expect(roleTools.has('spec_card_tdd_preflight')).toBe(false);
       expect(roleTools.has('spec_card_amend_tdd_plan')).toBe(false);
       expect(roleTools.has('kanban_approve_tdd_revision')).toBe(false);
       expect(globalTools.has('spec_card_tdd_preflight')).toBe(false);
       expect(globalTools.has('spec_card_amend_tdd_plan')).toBe(false);
+      expect(globalTools.has('spec_card_view')).toBe(false);
       expect(globalTools.has('kanban_approve_tdd_revision')).toBe(false);
 
       await expect(route.execute({ message: false }, { agent })).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);

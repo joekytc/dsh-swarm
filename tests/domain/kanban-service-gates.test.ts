@@ -1657,6 +1657,40 @@ describe('completeTask gateHook（实测闸）', () => {
 });
 
 describe('completeTask contract-v2 gate boundary', () => {
+  it('refuses legacy SpecCard TDD amendment on an admitted V2 chain without persistent side effects', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, chain } = fixture;
+    try {
+      const before = await svc.snapshot();
+      const cardId = before.chains.get(chain.id)!.specCardId!;
+      const card = before.specCards.get(cardId)!;
+      const candidate = {
+        version: 1 as const,
+        mode: 'tdd' as const,
+        existingRunner: {
+          runner: 'Vitest', command: ['npm', 'test'], source: 'package.json#scripts.test',
+          testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#scripts.test'],
+        },
+      };
+      const approval = {
+        source: 'userQuestions' as const, chainId: chain.id, specCardId: cardId,
+        revision: card.tddPlanRevision ?? 0, planSha256: tddPlanSha256(candidate),
+      };
+
+      await expect(svc.amendSpecCardTddPlan(
+        cardId, card.tddPlanRevision ?? 0, candidate,
+        'valid scoped approval must not restore legacy V2 authority', 'human', { approval },
+      )).rejects.toThrow(/legacy.*V2|V2.*legacy/i);
+
+      const after = await svc.snapshot();
+      expect(after.events).toEqual(before.events);
+      expect(after.chains).toEqual(before.chains);
+      expect(after.tasks).toEqual(before.tasks);
+      expect(after.specCards).toEqual(before.specCards);
+      expect(after.runtime).toEqual(before.runtime);
+    } finally { fixture.dispose(); }
+  });
+
   it('fails closed instead of treating a legacy green verdict as contract-v2 verification', async () => {
     const fixture = await realV2DGateFixture();
     const { svc, task, handoff } = fixture;

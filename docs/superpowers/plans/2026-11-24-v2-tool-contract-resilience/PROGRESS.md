@@ -1,8 +1,15 @@
 # PROGRESS
 
-- 状态：P0–P4 已实施，P5 自动化验证完成；真实 DSH Web 链待人工验收。
-- 分支：`main`；基线 HEAD：`85b713b`。
-- 未提交改动全部保留：Windows OCR 三文件、checklist 标题覆盖、runner 完成工具硬闸，以及本轮 V2 合同/预算改动。
+- 当前分支：`codex/v2-tool-contract-resilience`，跟踪 `origin/codex/v2-tool-contract-resilience`；该记录基于已推送 checkpoint `943ffa217d62b98501e8215212e4d52ee0082009` 之后的 W4/I15 源码与证据状态。未跟踪 `node_modules` 符号链接不纳入源码提交。
+- 当前策略：2026-11-30 用户批准按入口滚动推进 W3 legacy 核心清退；完整 G2 非 Host 与 G3.0 不再作为每个 W3 包的全局启动闸。原八项与安全边界不变；完整 G2/G3.0/G3-G0 与默认 open 仍按各自冻结标准验收。
+- 当前严格账本：G2 非 Host **36 CLOSED / 23 PARTIAL / 4 OPEN**；分母 21 格 / 599 facts / 84 gaps = 63 非 Host + 21 Host-only；完整 G2 PASS 与默认 open 未成立。W5 仍 pending-human/unavailable。
+- 续接状态：W4 uncertain publication 与 I15/W3-D 包均已实现、独立复审、主控复验。W4 publication 29/29、W2 receipt 消费者 1/1；I15 五文件 322/322，修正启动日志后 main-session 工具测试 58/58。Direct typecheck 仍因 W3-G0 gate/startup 10 条诊断 exit 2。I19 仍局部 blocked。
+
+## 历史初始状态（2026-11-25）
+
+- 首轮基线状态记录为 P0–P4 已实施、P5 自动化验证完成；真实 DSH Web 链待人工验收。
+- 首轮分支 `main`、基线 HEAD `85b713b`。
+- 首轮记录的未提交改动包括 Windows OCR 三文件、checklist 标题覆盖、runner 完成工具硬闸及当时 V2 合同/预算改动；后续保护均以当前指纹复核。
 
 ## 阶段记录
 
@@ -261,9 +268,9 @@
 - 候选证据被排除的原因：合成 fixture、错误格、旧/失败测试 diff、只证明 schema/规则、或没有真实持久化值绑定；没有靠放宽判定或缩小分母关闭缺口。
 - tools 21 项需逐格记录生效 `tools.restrict`、角色组合后工具集、模型实际可见工具名/schema，属 W5 真实 Host 验收；63 项可由后续生产入口断言产物补齐。
 
-### 当前调度（G2 收口优先）
+### 历史调度（当时 G2 收口优先；已由 2026-11-30 授权取代）
 
-- W3 源码断代已停止，满足「G2 未通过不得进入 W3」。W3.0 只读盘点与 W3-G0 只读设计已完成，不等待 G2 的部分继续推进。
+- 当时 W3 源码断代已停止；2026-11-30 用户明确取消该全局前置条件，最新滚动策略见本文件开头及末尾。此历史段仅记录当时裁决。
 - G2 阻塞拆分：21 个 tools 缺口必须真实 Host（W5）；63 个非 Host 缺口派实施子智能体补生产入口断言。补证完成前不重新宣告 G2；补证后仍需独立复审。
 - 字符基线 High 已关闭；两条 e2e 已分流为环境/慢测；基线轨引导文案与跨文件状态污染已修；原工作树保护项未被覆盖。
 
@@ -539,7 +546,7 @@
 - 独立复审首轮为 PASS WITH FINDINGS；补齐完整身份元组和 resume HEAD 对账后，定向复审 **PASS**。最终报告：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/repair-review/report.md`。合成 `fixture.appendRedRun` 仅用于“旧 RED 不得复用”的拒绝负例，不计作正向执行证据。
 - 主控 fresh 回归 3 文件 **106/106，exit 0**，原始日志：`/private/tmp/dsh-v2-resilience-xbisgw8r/g2-real-red-path-audit/main-final/targeted-regression.log`。主控 typecheck exit 2，10 条诊断都在 I19 legacy gate/startup 文件，S2 文件无诊断；`git diff --check` exit 0。独立复审另复跑目标文件 **7/7、0 skipped，exit 0**。
 - 独立逐行审计发现此前 29/30/4 将首批增量少计 1。冻结账本 21/38/4；新增 W2 4、PT artifact 3、W3 guidance 1、D checkpoint 1 后为 30/29/4；再加 D coverage 2 后为 32/27/4；再加 D execution-obligation 3 后，在 S2 收口时为 **35 CLOSED / 24 PARTIAL / 4 OPEN**。2026-11-30 P T1 独立复审随后关闭一格；最新 63 行 ledger 与算术核验见 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-ledger-current-20261130-p1/`。
-- 冻结分母保持 21 格 / 599 条适用事实 / 84 个原始缺口＝63 个非 Host + 21 个 Host-only。仍有 28 条非 Host 未闭合；21 个 Host-only 留 W5。完整 G2 PASS、G2 源码实施放行和正式默认 open 均未成立。
+- 冻结分母保持 21 格 / 599 条适用事实 / 84 个原始缺口＝63 个非 Host + 21 个 Host-only。该 S2 收口时有 28 条非 Host 未闭合；P T1 后续关闭一行，当前为 27；21 个 Host-only 留 W5。完整 G2 PASS 和正式默认 open 均未成立。
 - Wrong-target 反例只覆盖 `resolveContract` resolver-level rejection，不代表完整 D service/tool receiver 证据。W3.0/G3.0 与 W3-G0 仍阻止 legacy 执行清退；docs-only/approved-gap 持久 payload 变化仍待用户明确授权；真实 Host/加载/人工验收/合入均为 pending-human/unavailable。
 - 下一包按冻结账本继续 P lifecycle（T1）非 Host 缺口；开工前核对精确行与最新源码，再按单写入者、包后独立审查推进。源码冻结后由主控统一构建 lib；本测试包不触发构建。
 
@@ -591,3 +598,14 @@
 - strict ledger 更新到 **36 CLOSED / 23 PARTIAL / 4 OPEN**，63 唯一行不变；分母仍 21 格 / 599 facts / 84 gaps = 63 非 Host + 21 Host-only。当前非 Host 未闭合 27；G2 源码实施放行仍 BLOCKED，W3.0/G3.0 未通过。更新账本在 `/private/tmp/dsh-v2-resilience-xbisgw8r/g2-ledger-current-20261130-p1/`。
 - S2 单文件第一次主控复跑与 P reviewer 测试运行时间重叠，结果 6/7；D resume 用例在现有 10 秒阈值处失败（实际 10.457 秒）。不提高阈值；该重叠只能说明存在并发时序风险，不能单凭相关性断定因果。reviewer 退出后，聚焦 resume 1/1（1.47 秒）与完整 S2 文件 7/7（3.41 秒测试用时、4.66 秒总用时），均 exit 0。保留前一次超时记录，不隐藏。
 - 主控 direct typecheck **exit 2**，10 条错误都在 `src/domain/legacy-execution-gate.ts`、`tests/domain/legacy-execution-gate.test.ts`、`tests/dispatcher/startup-rewake.test.ts`；P/T1 与 S2 文件无诊断。错误摘要和逐条输出在本轮执行记录，属于现存 W3-G0 阻塞，必须修复后才可源码冻结。
+
+## 2026-11-30 用户批准：W3 按入口滚动清退
+
+- 顺序裁决：不再要求全部 63 个非 Host G2 行和完整 G3.0 全表先通过才开始任何 W3 源码包。W3 每个独立入口在其自身 fixture 迁移、可信 gate/receiver、合法 V2 正向、异常 legacy 七维零副作用反向、历史只读与独立审查/主控复验完成后，可封口并清理其专用执行分支。G2 未解决但与该入口直接相关的事实必须随包处理；无依赖 G2 与 W3 包可并行。
+- 全局结果不因顺序变化而提前达成：63 项非 Host 全部闭合、21 项 Host-only 真实 W5 证据、完整 G3.0/G3-G0、W3 全入口与删除分母仍分别核算；未齐不得宣布完整 G2 PASS、G3.0/G3-G0 完成、默认 open 或全计划完成。
+- 调度规则：单一共享工作树写入者；每包实施后由未参与实施者独立审查，主控检查实际 diff 和原始日志并复跑门禁。单包 Critical/High、V2 回归、历史读取损坏或副作用不明只停止该包与依赖，不停止无关入口。I19 优先，但其信任根阻塞不冻结独立包。
+- I19 startup re-wake 仍是最高优先入口；公开 `createReceiverClassificationSource` 信任根可被 caller 以伪造 facts 自封，I19 与复用该 trust seam 的 V wake/runner/watchdog 入口至少 I04/I05/I07/I08/I12 在 receiver-private 信任边界、合法 V2 正向和七维拒绝证据通过复审前局部 blocked。该缺口不阻止无依赖入口。
+- W3.0 只读审计报告 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-rolling-audit/report.md`：20 entries / 31 units / 11 edges 冻结值与 1 sealed / 16 pending / 3 unknown 状态可复核；原 component fixture/unit/edge 清单和 132 raw Vitest lists 缺失，计数不得缩小且完整 G3.0 暂不能宣告。
+- I15/W3-D（U27/U28/U30 退出 main-session live surface；U29 保留并拒绝 V2 direct amendment）已完成包级验收。正式 `registerMainSessionTools` 只注册 `spec_card_view` 与批准的 `kanban_approve_tdd_revision`；V2 直接旧修订在 service serialized boundary 拒绝，非 V2 修订兼容保留。旧消费者迁移为拒绝断言，核对事件、完整 SpecCard、blocked 状态及 FileEventStore 重放不变。独立 review 初次 1 项 Low（注册日志过时），修正文案后定向复审 PASS，无未决 finding。主控 I15 五文件回归 **322/322，exit 0**；`tests/dispatcher/v2-revision-request.test.ts` **20/20，exit 0**；日志修正后 `tests/tools/main-session-tools.test.ts` **58/58，exit 0**；`git diff --check` exit 0。独立报告、实现和迁移原始日志在 `/private/tmp/dsh-v2-resilience-xbisgw8r/w3-rolling-audit/i15/`。本包未构建 lib，也未验证真实 Host/历史整链回放。
+- W4/W3-C uncertain publication：原 RED 证明 W3 changed-content retry 会把 writer calls 从 1 增至 2；本地实现只添加同任务/phase 的 pending W3 guard，W2 recovery 不变。两轮独立审查后为 **PASS**，无未决 finding。主控复验：`contract-publication-production.test.ts` **29/29，exit 0**；`tests/dispatcher/g2-lifecycle-evidence.test.ts -t 'publishes production-admitted W2 initial and rework cards with exact page and receipt facts'` **1 passed / 12 skipped，exit 0**；typecheck exit 2（10 条 W3-G0 gate/startup 诊断，无 W4 改动文件诊断）；`git diff --check` exit 0。实施、review、fix review 原始报告与日志在 `/private/tmp/dsh-v2-resilience-xbisgw8r/main-fusion-20261130/w-uncertain/`。
+- npm Vitest 脚本因 worktree `.bin` shim 缺失报 `vitest: command not found`，已安装 Node 入口可直接运行。禁止为此安装依赖或修改 lock；用 `node node_modules/vitest/vitest.mjs` 记录真实测试结果。

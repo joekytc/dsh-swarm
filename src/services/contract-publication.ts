@@ -681,6 +681,17 @@ export class ContractPublicationService {
         throw fail('a different W2 publication is already pending; reconcile the original page before retrying');
       }
     }
+    if (context.phase === 'w3') {
+      const expectedRequest = `publication:${taskId}:w3:${context.contentDigest}`;
+      const otherPending = [...(state.contracts?.pendingPublications.values() ?? [])].find(pending =>
+        pending.taskId === taskId && pending.phase === 'w3' && pending.requestId !== expectedRequest);
+      if (otherPending) {
+        if (!sameRefs(otherPending.sourceRefs, context.sourceRefs)) {
+          throw fail('pending publication sources do not match the current task contract');
+        }
+        throw fail('a different W3 publication is already pending; reconcile the original page before retrying');
+      }
+    }
     const existing = state.contracts?.publications.get(taskId);
     if (existing) {
       if (existing.phase !== context.phase

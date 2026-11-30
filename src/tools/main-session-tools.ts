@@ -236,7 +236,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   const contractPolicyApprovalAvailable = Boolean(deps.contractArtifactStore && typeof userQuestions?.ask === 'function');
   const mainTools: ToolDefinition[] = [];
   const openingChecklists = new Map<string, { owner: string; operation: Promise<JsonValue> }>();
-  const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'kanban_continue', 'kanban_submit_acceptance', 'sms_send', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision']);
+  const mainOnly = new Set(['kanban_waive_review', 'kanban_reopen_chain', 'kanban_route', 'kanban_continue', 'kanban_submit_acceptance', 'sms_send', 'spec_card_view', 'kanban_approve_tdd_revision']);
   const registry = {
     register(tool: ToolDefinition) {
       const guarded = guardToolDefinition(tool);
@@ -491,9 +491,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       } as unknown as JsonValue;
     },
   }));
-  // 规格卡只读 + TDD 预检/已确认后的审计修订入口；修订工具只进入顶层主会话，不进入任何角色工具面。
+  // 规格卡仅提供只读查看；V2 修订只走经用户批准的合同修订入口。
   for (const tool of buildSpecCardTools(service, caller, preflightTddPlan, userQuestions)) {
-    if (['spec_card_view', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan'].includes((tool as { name?: string }).name ?? '')) registry.register(tool);
+    if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
   }
 
   registry.register(defineTool({
@@ -1219,7 +1219,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   }));
   registerPlanningChildToolScope(ctx);
   registerMainToolScopes(ctx, globalRegistry, mainTools);
-  console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec/TDD preflight-amend + read-only kanban + explicit runtime continue)');
+  console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + read-only SpecCard view + approved contract revision + read-only kanban + explicit runtime continue)');
 }
 
 /** 需求调查子代理工具面裁剪：agent/created 时按统一身份判定裁剪继承工具面。 */
