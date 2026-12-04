@@ -34,6 +34,11 @@ const RISK_KEYS = [
   "runtime-impact", "unit-coupling", "verification",
 ] as const;
 
+/** The project test script a real plan approves instead of naming a runner token. */
+const PROJECT_METHOD_REF = "package.json#scripts.test";
+const PROJECT_METHOD_CONSTRAINT =
+  'runner=vitest; source=package.json#scripts.test; command=["vitest","run"]';
+
 const fixtures: ReviewCompletionFixture[] = [];
 
 /** Seed V2 phase facts for prompt/gate tests; admission behavior is tested separately. */
@@ -204,7 +209,10 @@ function createFixtureCommit(cwd: string, branch: string, message: string, paren
   return commit;
 }
 
-function createRegisteredFixtureRepo(root: string): { repo: string; worktree: string } {
+function createRegisteredFixtureRepo(
+  root: string,
+  scripts?: Record<string, string>,
+): { repo: string; worktree: string } {
   const repo = join(root, "repo");
   const worktree = join(root, "feature");
   mkdirSync(repo);
@@ -213,7 +221,7 @@ function createRegisteredFixtureRepo(root: string): { repo: string; worktree: st
   git(repo, "config", "user.email", "fixture@example.invalid");
   mkdirSync(join(repo, "tests"));
   writeFileSync(join(repo, "tests", "a.test.ts"), "assert(true);\n");
-  writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: {
+  writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: scripts ?? {
     test: "node -e \\\"process.exit(0)\\\"",
     lint: "echo 0 errors; echo 0 warnings",
   } }));
@@ -347,6 +355,10 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
   withSpecCard?: boolean;
   targetBranch?: string;
   withApprovedGap?: boolean;
+  /** Plan items name only anchors (policy/spec/openspec), as a real adopted plan does. */
+  anchorOnlySourceRefs?: boolean;
+  /** The approved project test script, executed through the recorded method source. */
+  projectMethod?: boolean;
 }) {
   const artifacts = new MemoryExecutionArtifacts();
   service.setContractArtifactStore(artifacts);
@@ -363,7 +375,9 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
       { id: "target-a", text: "Preserve behavior", mandatory: true },
       ...(opts.withApprovedGap ? [{ id: "gap-target", text: "Approved verification gap", mandatory: false }] : []),
     ],
-    runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+    runnerConstraints: opts.projectMethod ? [PROJECT_METHOD_CONSTRAINT] : [],
+    ...(opts.projectMethod ? { runnerConstraintKinds: ["project-recommendation" as const] } : {}),
+    dependencyGrants: [], environmentEffects: [],
     verificationRequirements: [
       { targetId: "target-a", layer: "unit", method: "automated", gapId: null },
       ...(opts.withApprovedGap ? [{ targetId: "gap-target", layer: "unit", method: "approved-gap" as const, gapId: "gap-approved" }] : []),
@@ -376,7 +390,12 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     featurePushRequired: false,
   };
   const policyRef = { id: "policy-a", revision: 1, digest: canonicalDigest(policyBody) };
-  const policy = { ref: policyRef, body: policyBody, previous: null, sourceRefs: ["approval-a"] };
+  const policy = {
+    ref: policyRef,
+    body: policyBody,
+    previous: null,
+    sourceRefs: ["approval-a", ...(opts.projectMethod ? ["package.json", PROJECT_METHOD_REF] : [])],
+  };
   const approval = {
     id: "approval-a", requestId: "approval-request-a", candidateDigest: policyRef.digest,
     context: { kind: "planning" as const, sessionId: "owner", repoDir },
@@ -400,10 +419,14 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     }, "v");
     await service.approveSpecCard(card.id, "human");
   }
+  const itemSourceRefs = opts.anchorOnlySourceRefs
+    ? [`policy:${policyRef.id}@${policyRef.revision}#target-a`, "spec:sc-1#user_stories[0]",
+       "openspec:openspec/changes/a/tasks.md#story-1"]
+    : ["tests/a.test.ts"];
   const item: PlanBody["items"][number] = {
     id: "item-a", obligationIds: ["obligation-a"], targetIds: ["target-a"],
     method: "automated", layer: "unit", runner: "npm", argv: ["test", "--", "tests/a.test.ts"],
-    cwd: ".", sourceRefs: ["tests/a.test.ts"],
+    cwd: ".", sourceRefs: itemSourceRefs,
     selection: { kind: "files", values: ["tests/a.test.ts"] },
     expectedAssertions: ["Preserves behavior"], evidenceRequirements: ["Complete report"],
     gapId: null,
@@ -413,11 +436,14 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     items: [item, ...(opts.withApprovedGap ? [{
       id: "item-gap", obligationIds: ["obligation-gap"], targetIds: ["gap-target"],
       method: "approved-gap" as const, layer: "unit" as const, runner: null, argv: [], cwd: ".",
-      sourceRefs: ["tests/a.test.ts"], selection: { kind: "discovery" as const, values: [] },
+      sourceRefs: itemSourceRefs, selection: { kind: "discovery" as const, values: [] },
       expectedAssertions: ["DT reviews the approved verification gap"],
       evidenceRequirements: ["Review approved gap"], gapId: "gap-approved",
     }] : [])],
-    constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
+    constraintEvidence: opts.projectMethod
+      ? [{ constraintIndex: 0, sourceRefs: [PROJECT_METHOD_REF], explanation: "The project test script is the approved runner for this verification." }]
+      : [],
+    artifactRefs: [], bootstrap: [], dependencies: [],
   };
   const plan = await seedV2TaskFact(service, {
     chainId: chain.id, title: "P", assignee: "p", mode: "openspec",
@@ -1338,6 +1364,91 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
       } finally {
         await anchoredExecution.dispose();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the D completion snapshot verifiable when the plan names only anchor references", async () => {
+    // A real adopted plan names anchors (policy/spec/openspec), not files. The
+    // files the run actually consumed are its approved selection and its
+    // method source, so the completion snapshot must stay verifiable.
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-anchor-snapshot-")));
+    try {
+      const { repo } = createRegisteredFixtureRepo(root, {
+        test: "vitest run",
+        lint: "echo 0 errors; echo 0 warnings",
+      });
+      const service = new KanbanService(
+        new FileEventStore(join(root, "events")), undefined,
+        new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance",
+      );
+      const { chain, plan, artifacts } = await v2Chain(service, repo, {
+        targetBranch: "main",
+        anchorOnlySourceRefs: true,
+        projectMethod: true,
+      });
+      const d = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "D anchored", assignee: "d", mode: "execute",
+        body: `TARGET_REPO=${repo}`, parents: [plan.id],
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const baseSha = git(repo, "rev-parse", "HEAD").trim();
+      const anchor = await prepareDeliveryWorktree({
+        chainId: chain.id, taskId: d.id, repoDir: repo, storageDir: join(root, "storage"),
+        baseSha, sourceTaskId: null,
+      });
+      await service.bindRuntimeDeliveryAnchor(identity, anchor);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: "a".repeat(64), taskFactsDigest: "b".repeat(64), contractRefs: [],
+      });
+      const state = service.snapshotSync();
+      const active = state.contracts!.active.get(chain.id)!;
+      const ctx = new Context();
+      ctx.provide("shell" as never, {
+        resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
+        execute: async () => ({
+          kill: () => true,
+          result: async () => ({
+            exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
+            stdout: { text: "Tests: 1 passed", truncated: false },
+            stderr: { text: "", truncated: false },
+          }),
+        }),
+      } as never);
+      const execution = await createContractProductionExecution({
+        service, ctx, artifacts, timeoutMs: () => 60_000,
+      }, { taskId: d.id, sessionId: d.sessionId, agentCwd: anchor.worktreeDir, action: "d-gate" });
+      try {
+        const result = await execution.run({
+          requestId: "anchor-only-sources", chainId: chain.id, taskId: d.id, itemId: "item-a",
+          origin: "d-gate", expectedPolicyRef: active.policyRef, expectedPlanRef: active.planRef!,
+          selectedFiles: ["tests/a.test.ts"], methodSourceRef: PROJECT_METHOD_REF,
+        });
+        expect(result.ok, JSON.stringify(result)).toBe(true);
+        if (!result.ok) throw new Error(JSON.stringify(result));
+        // The method source and the approved selection are the recorded inputs.
+        expect(result.value.after.inputs.map(input => input.sha256)).toHaveLength(2);
+        expect(await execution.verifyCurrentInputs(result.value)).toBe(true);
+        expect(await execution.verifyCompletionSnapshot(result.value)).toBe(true);
+        // The checklist copy in the delivery worktree is untracked by design;
+        // it is not part of the delivered commit.
+        const untracked = join(anchor.worktreeDir, "openspec", "changes", "a", "tasks.md");
+        mkdirSync(join(anchor.worktreeDir, "openspec", "changes", "a"), { recursive: true });
+        writeFileSync(untracked, "- [ ] Preserve behavior for target-a\n");
+        expect(await execution.verifyCompletionSnapshot(result.value)).toBe(true);
+        unlinkSync(untracked);
+        const tracked = join(anchor.worktreeDir, "tests", "a.test.ts");
+        const original = readFileSync(tracked);
+        writeFileSync(tracked, "changed after verification");
+        expect(await execution.verifyCompletionSnapshot(result.value)).toBe(false);
+        writeFileSync(tracked, original);
+        expect(await execution.verifyCompletionSnapshot(result.value)).toBe(true);
+      } finally {
+        await execution.dispose();
       }
     } finally {
       rmSync(root, { recursive: true, force: true });

@@ -282,6 +282,13 @@ describe('production DT recheck', () => {
       }
       await expect(execute(args, { agent: { ...agent, session: { header: { ...agent.session.header, id: 'kbn-forged' } } } }))
         .rejects.toThrow('host session is not bound to this task');
+      if (outcome === 'passing') {
+        // The P checklist copy in the delivery worktree is untracked by design;
+        // it is not part of the delivered commit and must not invalidate the
+        // targeted re-verification.
+        mkdirSync(join(worktree, 'openspec', 'changes', 'a'), { recursive: true });
+        writeFileSync(join(worktree, 'openspec', 'changes', 'a', 'tasks.md'), '- [ ] verified\n');
+      }
       const controller = new AbortController();
       const executionPromise = execute(args, { agent, signal: controller.signal });
       if (outcome === 'late' || outcome === 'restart-pending' || outcome === 'canceled' || outcome === 'changed-during-run') {
@@ -292,7 +299,10 @@ describe('production DT recheck', () => {
         const identity = service.currentDtRecheckRuntimeIdentityForTask(dt.id, dt.sessionId)!;
         expect(identity).toBeTruthy();
         if (outcome === 'changed-during-run') {
-          writeFileSync(join(worktree, 'unrelated-changed.js'), 'changed while review ran\n');
+          // A tracked change during the review invalidates the binding. An
+          // untracked file — the P checklist copy — is not part of the
+          // delivered commit and does not.
+          writeFileSync(join(worktree, 'tests', 'example.test.ts'), 'changed while review ran\n');
         } else if (outcome === 'canceled') {
           controller.abort();
         } else if (outcome === 'late') {

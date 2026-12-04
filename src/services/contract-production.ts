@@ -314,7 +314,10 @@ export async function createContractProductionExecution(deps: ContractProduction
       const deliveredCommit = deliveryMetadata?.['commit_hash'];
       const [head, status] = await Promise.all([
         runGit(checked.workdir, ['rev-parse', 'HEAD'], signal),
-        runGit(checked.workdir, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], signal),
+        // The delivery commit defines the reviewed code, so only tracked changes
+        // can invalidate it. Untracked files — the P checklist copy, for
+        // example — are not part of the commit and carry their own verification.
+        runGit(checked.workdir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], signal),
       ]);
       if (typeof deliveredBranch !== 'string' || deliveredBranch !== checked.branch
         || typeof deliveredCommit !== 'string' || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i.test(deliveredCommit)
