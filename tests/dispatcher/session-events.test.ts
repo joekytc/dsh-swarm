@@ -56,6 +56,12 @@ describe('isRunCodeDispatchEvent（run_code 派发子调用事件新旧宿主双
 });
 
 describe('turnEndOf / lastTurnEnd（环境中止与协议违规区分的 turn 读取）', () => {
+  it('preserves the actual user cancellation cause without confusing hooks', () => {
+    expect(turnEndOf({ type: 'turn/end', data: { turn: 4, reason: { kind: 'aborted', reason: { kind: 'user' } } } }))
+      .toMatchObject({ kind: 'aborted', cancellationSource: 'user' });
+    expect(turnEndOf({ type: 'turn/end', data: { turn: 4, reason: { kind: 'aborted', reason: { kind: 'hook' } } } }))
+      .toMatchObject({ kind: 'aborted', cancellationSource: 'hook' });
+  });
   it('落盘形态：turn/end error 读出 kind/code/message', () => {
     const ev = { type: 'turn/end', seq: 13, time: 1, data: { turn: 1, reason: { kind: 'error', error: { message: 'pi-ai provider "jz" has no configured model "x"', code: 'UNKNOWN_MODEL' } } } };
     expect(turnEndOf(ev)).toEqual({ turn: 1, kind: 'error', code: 'UNKNOWN_MODEL', message: 'pi-ai provider "jz" has no configured model "x"' });

@@ -2,10 +2,9 @@ import { resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
-  currentReviewEvidenceDigests,
+  currentReviewDeliveryCommit,
   selectCurrentReviewEvidence,
 } from '../domain/current-review-evidence.js';
-import { codeStateInputDigest } from '../services/contract-execution.js';
 import type {
   ContractIndex,
   ContractReviewRecord,
@@ -280,69 +279,11 @@ export function resolveCurrentReviewTarget(
   if (typeof deliveryCommit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(deliveryCommit)) {
     return fail('delivery-code-digest-unavailable', ['codeDigest'], 'DT requires the completed D delivery commit');
   }
-  const selected = selectCurrentReviewEvidence(
-    state,
-    task.chainId,
-    sourceD.id,
-    policyRef,
-    planRef,
-  );
-  const afterDigests = currentReviewEvidenceDigests(selected);
-  if (afterDigests.length !== 1) {
-    const planItems = contracts.plans.get(`${planRef.id}:${planRef.revision}`)?.body.items ?? [];
-    const docsOnly = planItems.length > 0 && planItems.every(item => item.method === 'docs-only');
-    if (docsOnly) {
-      const sourceHandoff = state.handoffs.get(sourceD.id);
-      const commitDigest = sourceHandoff?.metadata?.['commit_hash'];
-      if (typeof commitDigest === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitDigest)) {
-        return {
-          target: { kind: 'delivery', taskId: sourceD.id, policyRef, planRef, codeDigest: commitDigest },
-          refs: [sourceD.id, policyRef.id, planRef.id],
-        };
-      }
-      return fail('delivery-code-digest-unavailable', ['codeDigest'], 'DT requires a unique recorded 40/64-hex commit digest for docs-only deliveries');
-    }
-  }
-  if (afterDigests.length !== 1) {
-    const planItems = contracts.plans.get(`${planRef.id}:${planRef.revision}`)?.body.items ?? [];
-    const docsOnly = planItems.length > 0 && planItems.every(item => item.method === 'docs-only');
-    if (!docsOnly) {
-      return fail('delivery-code-digest-unavailable', ['codeDigest'], 'DT requires a unique current code digest from recorded runs');
-    }
-    const sourceHandoff = state.handoffs.get(sourceD.id);
-    const commitDigest = sourceHandoff?.metadata?.['commit_hash'];
-    if (typeof commitDigest !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitDigest)) {
-      return fail('delivery-code-digest-unavailable', ['codeDigest'], 'DT requires a unique recorded 40/64-hex commit digest for docs-only deliveries');
-    }
-    return {
-      target: { kind: 'delivery', taskId: sourceD.id, policyRef, planRef, codeDigest: commitDigest },
-      refs: [sourceD.id, policyRef.id, planRef.id],
-    };
-  }
-  for (const run of selected!.runs) {
-    for (const code of [run.before, run.after]) {
-      if (code.inputCoverage !== 'complete'
-        || code.inputs.length === 0
-        || code.inputs.some(input => !input.complete)
-        || code.inputDigest !== codeStateInputDigest(code)) {
-        return fail(
-          'delivery-code-digest-unavailable',
-          ['codeDigest'],
-          'DT requires complete current CodeState evidence for every automated item',
-        );
-      }
-    }
-    if (run.before.inputDigest !== run.after.inputDigest
-      || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) {
-      return fail(
-        'delivery-code-digest-unavailable',
-        ['codeDigest'],
-        'DT current run inputs changed during execution',
-      );
-    }
+  if (currentReviewDeliveryCommit(state, task.chainId, sourceD.id, policyRef, planRef) !== deliveryCommit) {
+    return fail('delivery-code-digest-unavailable', ['codeDigest'], 'DT requires current, complete run evidence bound to the delivery commit');
   }
   return {
-    target: { kind: 'delivery', taskId: sourceD.id, policyRef, planRef, codeDigest: afterDigests[0]! },
+    target: { kind: 'delivery', taskId: sourceD.id, policyRef, planRef, codeDigest: deliveryCommit },
     refs: [sourceD.id, policyRef.id, planRef.id],
   };
 }
@@ -619,19 +560,8 @@ function resolveW3AcceptedDelivery(
   if (finalD.mode !== 'execute' || finalD.status !== 'done') {
     return fail('w3-final-delivery-incomplete', ['parents'], 'W3 final D must be a completed execute task');
   }
-  const selected = selectCurrentReviewEvidence(
-    state,
-    task.chainId,
-    finalD.id,
-    policyRef,
-    planRef,
-  );
-  const afterDigests = currentReviewEvidenceDigests(selected);
-  if (afterDigests.length > 1) {
-    return fail('w3-delivery-code-digest-ambiguous', ['codeDigest'], 'W3 final D has multiple current code digests');
-  }
-  if (afterDigests.length === 0) return null;
-  const codeDigest = afterDigests[0]!;
+  const codeDigest = currentReviewDeliveryCommit(state, task.chainId, finalD.id, policyRef, planRef);
+  if (!codeDigest) return null;
   const matching: ContractReviewRecord[] = [];
   for (const record of contracts.reviews.values()) {
     if (record.reasonKind !== 'accepted' || record.target.kind !== 'delivery') continue;

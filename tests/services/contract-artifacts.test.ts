@@ -32,6 +32,13 @@ it('copies complete spill bytes and rejects symlinks', async () => {
  await symlink(spill,join(root,'link')); await expect(store.putOutput('other','stdout',{text:'',truncated:true,spillPath:join(root,'link')})).rejects.toThrow();
 });
 
+it('verifies output identity and rejects changed or missing bytes', async () => {
+ const {root,store}=await fixture(); const ref=await store.putOutput('verified','stdout',{text:'test result',truncated:false});
+ expect(await store.verifyOutput('verified','stdout',ref)).toBe(true);
+ expect(await store.verifyOutput('other','stdout',ref)).toBe(false);
+ await writeFile(join(root,ref.path),'replaced');
+ expect(await store.verifyOutput('verified','stdout',ref)).toBe(false);
+});
 it('rejects extra reference fields', async () => { const {store}=await fixture(); const ref=await store.putJson({a:1}); await expect(store.readJson({...ref, extra:true} as typeof ref)).rejects.toThrow(); });
 
 it('accepts the operating system temporary directory alias', async () => {

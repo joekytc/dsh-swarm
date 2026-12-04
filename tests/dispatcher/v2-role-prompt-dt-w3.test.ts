@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1316,6 +1316,24 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         if (!result.ok) throw new Error(JSON.stringify(result));
         expect(result.value.before.worktreeDir).toBe(anchor.worktreeDir);
         expect(await anchoredExecution.verifyCurrentInputs(result.value)).toBe(true);
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(true);
+        const stdoutKey = `${result.value.id}/stdout`;
+        const stdout = artifacts.output.get(stdoutKey)!;
+        artifacts.output.delete(stdoutKey);
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
+        artifacts.output.set(stdoutKey, stdout);
+        const untracked = join(anchor.worktreeDir, "untracked-review-input.txt");
+        writeFileSync(untracked, "uncommitted change");
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
+        unlinkSync(untracked);
+        const tracked = join(anchor.worktreeDir, "tests/a.test.ts");
+        const original = readFileSync(tracked);
+        writeFileSync(tracked, "changed after verification");
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
+        writeFileSync(tracked, original);
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(true);
+        git(anchor.worktreeDir, "commit", "--allow-empty", "-m", "Advance delivery head");
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
       } finally {
         await anchoredExecution.dispose();
       }

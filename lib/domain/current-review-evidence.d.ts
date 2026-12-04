@@ -12,4 +12,6 @@ export declare function selectCurrentReviewEvidence(state: BoardState, chainId: 
     runs: readonly RunRecord[];
     assessments: readonly RunAssessment[];
 } | null;
+/** Resolve the delivered commit while keeping every run's input evidence independent. */
+export declare function currentReviewDeliveryCommit(state: BoardState, chainId: string, taskId: string, policyRef: Ref, planRef: Ref): string | null;
 export declare function currentReviewEvidenceDigests(selected: ReturnType<typeof selectCurrentReviewEvidence>): readonly string[];

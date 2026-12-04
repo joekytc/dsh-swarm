@@ -1196,6 +1196,23 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       expect(accepted.outcome.docsVerificationIds).toHaveLength(1);
       expect(provider.service.snapshotSync().contracts?.docsVerifications.size).toBe(1);
 
+      const state = provider.service.snapshotSync();
+      state.tasks.set(task.id, { ...state.tasks.get(task.id)!, status: 'done', body: `TARGET_REPO=${repo}` });
+      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, specCardId: 'docs-spec' });
+      state.specCards.set('docs-spec', { id: 'docs-spec', chainId: chain.id, status: 'approved',
+        attachments: [{ name: 'repository', kind: 'file-prefetch', ref: repo }] } as never);
+      state.handoffs.set(task.id, { summary: 'delivered', completedAt: Date.now(), metadata: {
+        commit_hash: scope.commitHash, worktree_dir: worktree, branch: 'feature',
+      } });
+      const reviewer = { ...task, id: 'docs-review', assignee: 'dt' as const,
+        mode: 'review-impl' as const, parents: [task.id] };
+      const snapshot = vi.spyOn(provider.service, 'snapshotSync').mockReturnValue(state);
+      expect(await provider.service.verifyReviewInputs(reviewer)).toBeNull();
+      writeFileSync(join(worktree, 'untracked.txt'), 'uncommitted');
+      expect(await provider.service.verifyReviewInputs(reviewer)).toMatchObject({ code: 'review-current-input-mismatch' });
+      unlinkSync(join(worktree, 'untracked.txt'));
+      snapshot.mockRestore();
+
       writeFileSync(join(worktree, 'src.ts'), 'export const leaked = true;\n');
       execFileSync('git', ['-C', worktree, 'add', 'src.ts']);
       execFileSync('git', ['-C', worktree, 'commit', '-m', 'out of scope']);

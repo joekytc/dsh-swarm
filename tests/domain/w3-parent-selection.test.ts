@@ -197,7 +197,7 @@ async function completePersistedDelivery(
       taskId: delivery.id,
       policyRef: active.policyRef,
       planRef: active.planRef!,
-      codeDigest: code.inputDigest,
+      codeDigest: commitHash,
     },
     evidenceRefs: [`run:${runId}`, assessmentId],
   });
@@ -207,7 +207,7 @@ async function completePersistedDelivery(
     evidenceRefs: [`run:${runId}`, assessmentId],
   };
   await f.service.completeTask(reviewTask.id, accepted, 'dt', { boundTaskId: reviewTask.id });
-  return { delivery, reviewTask, runId, codeDigest: code.inputDigest };
+  return { delivery, reviewTask, runId, codeDigest: commitHash };
 }
 
 function expectCompletePersistedReview(
@@ -231,7 +231,7 @@ function expectCompletePersistedReview(
     target: {
       kind: 'delivery',
       taskId: deliveryId,
-      codeDigest: run?.after.inputDigest,
+      codeDigest: run?.after.headSha,
     },
   });
   expect(state.events.filter(event =>

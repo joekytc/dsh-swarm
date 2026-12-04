@@ -246,6 +246,9 @@ export declare class KanbanService {
     setReviewCompletionPreflight(hook: ((task: Task) => Promise<Extract<GateV2Outcome, {
         ok: false;
     }> | null>) | null): void;
+    verifyReviewInputs(task: Task): Promise<Extract<GateV2Outcome, {
+        ok: false;
+    }> | null>;
     /** Inject the reviewed content-addressed store used to persist immutable DT ReviewResults. */
     setContractArtifactStore(store: ContractArtifactStore | null): void;
     /** Inject the configured D true-failure budget used by plan adoption snapshots. */

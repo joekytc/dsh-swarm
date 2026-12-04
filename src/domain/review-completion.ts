@@ -13,7 +13,7 @@ import type { BoardState, Handoff, Task } from './types.js';
 import type { RoleDeliveryContext } from './role-contract.js';
 import { validateContractReview } from './review-result-validation.js';
 import {
-  currentReviewEvidenceDigests,
+  currentReviewDeliveryCommit,
   normalizedReviewCodeDigest,
   selectCurrentReviewEvidence,
 } from './current-review-evidence.js';
@@ -59,6 +59,27 @@ function reviewReasonKind(review: ContractReviewResult): ContractReviewRecord['r
   if (review.acceptance === 'rejected') return 'implementation-failure';
   if (review.acceptance === 'method-revision-required') return 'method-revision';
   return 'evidence-supplement';
+}
+
+/** A referenced DT recheck remains evidence only while its output is readable and intact. */
+export async function verifyReferencedRecheckOutputs(
+  state: BoardState, reviewTaskId: string, evidenceRefs: readonly string[], artifacts: ContractArtifactStore | null,
+): Promise<boolean> {
+  const referencedAssessments = new Set([...(state.contracts?.assessments.values() ?? [])]
+    .filter(assessment => evidenceRefs.includes(assessment.id)).map(assessment => assessment.runId));
+  const runs = [...(state.contracts?.runs.values() ?? [])].filter(run => run.origin === 'dt-recheck'
+    && run.taskId === reviewTaskId && (referencedAssessments.has(run.id)
+      || evidenceRefs.some(ref => ref === run.id || ref === `run:${run.id}`
+        || ref === `${run.id}:stdout` || ref === `${run.id}:stderr`)));
+  if (runs.length === 0) return true;
+  if (!artifacts?.verifyOutput) return false;
+  try {
+    for (const run of runs) {
+      if (!await artifacts.verifyOutput(run.id, 'stdout', run.stdout)
+        || !await artifacts.verifyOutput(run.id, 'stderr', run.stderr)) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 function availableReviewReferences(
@@ -113,7 +134,7 @@ function availableReviewReferences(
       value: {
         evidenceRefs: [...evidenceRefs],
         approvedGapIds: policy.body.gaps.map(gap => gap.id),
-        requirementRefs: plan.body.items.flatMap(item => item.targetIds),
+        requirementRefs: [...new Set(plan.body.items.flatMap(item => item.targetIds))],
       },
     };
   }
@@ -153,12 +174,12 @@ function availableReviewReferences(
       value: {
         evidenceRefs: [...evidenceRefs],
         approvedGapIds: policy.body.gaps.map(gap => gap.id),
-        requirementRefs: plan.body.items.flatMap(item => item.targetIds),
+        requirementRefs: [...new Set(plan.body.items.flatMap(item => item.targetIds))],
       },
     };
   }
   if (!selected || typeof target.codeDigest !== 'string'
-    || !currentReviewEvidenceDigests(selected).includes(target.codeDigest)) {
+    || currentReviewDeliveryCommit(state, task.chainId, target.taskId, target.policyRef, target.planRef) !== target.codeDigest) {
     return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
       'Restore the current recorded run evidence before completing the review');
   }
@@ -170,16 +191,44 @@ function availableReviewReferences(
     evidenceRefs.add(assessment.id);
   }
   const deliveryCommit = state.handoffs.get(target.taskId)?.metadata?.['commit_hash'];
-  const expectedDigest = normalizedReviewCodeDigest(selected.runs[0]!.after);
+  if (verdict !== 'fail') {
+    const latestRechecks = new Map<string, RunRecord>();
+    for (const run of contracts.runs.values()) {
+      const item = plan.body.items.find(value => value.id === run.itemId && value.method === 'automated');
+      if (run.origin === 'dt-recheck' && run.taskId === task.id && run.sessionId === task.sessionId
+        && run.chainId === task.chainId && canonicalDigest(run.policyRef) === canonicalDigest(target.policyRef)
+        && canonicalDigest(run.planRef) === canonicalDigest(target.planRef) && item
+        && canonicalDigest(run.obligationIds) === canonicalDigest(item.obligationIds)
+        && run.before.headSha === deliveryCommit && run.after.headSha === deliveryCommit
+        && selected.runs.some(baseline => baseline.itemId === run.itemId
+          && canonicalDigest(run.after.repo) === canonicalDigest(baseline.after.repo)
+          && run.after.worktreeDir === baseline.after.worktreeDir && run.after.branch === baseline.after.branch)
+        && validateCurrentReviewCodeState(run, normalizedReviewCodeDigest(run.after)).length === 0) {
+        latestRechecks.set(run.itemId, run);
+      }
+    }
+    if ([...latestRechecks.values()].some(run => {
+      const assessments = [...contracts.assessments.values()].filter(assessment =>
+        assessment.runId === run.id && assessment.producer === 'system-adapter'
+        && assessment.authorSessionId === run.sessionId);
+      return !assessments.some(assessment => assessment.category === 'satisfied')
+        || assessments.some(assessment => assessment.category === 'true-test-failure' || assessment.category === 'stale');
+    })) {
+      return fail('needs-evidence', 'current-review-recheck-failed', ['evidenceRefs'],
+        'Resolve the current DT recheck failure before accepting this delivery');
+    }
+  }
   for (const run of contracts.runs.values()) {
     const item = plan.body.items.find(value => value.id === run.itemId);
+    const baselines = selected.runs.filter(value => value.itemId === run.itemId);
     if (run.origin !== 'dt-recheck' || run.taskId !== task.id || run.sessionId !== task.sessionId
       || run.chainId !== task.chainId || canonicalDigest(run.policyRef) !== canonicalDigest(target.policyRef)
       || canonicalDigest(run.planRef) !== canonicalDigest(target.planRef)
       || !item || item.method !== 'automated'
       || canonicalDigest(run.obligationIds) !== canonicalDigest(item.obligationIds)
       || typeof deliveryCommit !== 'string' || run.before.headSha !== deliveryCommit
-      || run.after.headSha !== deliveryCommit || validateCurrentReviewCodeState(run, expectedDigest).length > 0) continue;
+      || run.after.headSha !== deliveryCommit
+      || !baselines.some(baseline => validateCurrentReviewCodeState(run, normalizedReviewCodeDigest(baseline.after)).length === 0)) continue;
     const assessments = [...contracts.assessments.values()].filter(value =>
       value.runId === run.id && value.authorSessionId === run.sessionId && value.producer === 'system-adapter');
     if (assessments.some(value => value.category === 'stale'
@@ -205,7 +254,7 @@ function availableReviewReferences(
     value: {
       evidenceRefs: [...evidenceRefs],
       approvedGapIds: policy.body.gaps.map(gap => gap.id),
-      requirementRefs: plan.body.items.flatMap(item => item.targetIds),
+      requirementRefs: [...new Set(plan.body.items.flatMap(item => item.targetIds))],
     },
   };
 }
@@ -310,7 +359,7 @@ export async function prepareContractReviewCompletion(
     const docsOnlyTarget = !!targetPlan?.body.items.length
       && targetPlan.body.items.every(item => item.method === 'docs-only');
     for (const run of docsOnlyTarget ? [] : selectedForCodeState?.runs ?? []) {
-      const errors = validateCurrentReviewCodeState(run, review.target.codeDigest);
+      const errors = validateCurrentReviewCodeState(run, normalizedReviewCodeDigest(run.after));
       if (errors.length > 0) {
         return fail('correctable', 'current-review-evidence-invalid', errors,
           'Restore the exact current CodeState and run binding before completing DT');
@@ -325,6 +374,12 @@ export async function prepareContractReviewCompletion(
   if (referenceErrors.length > 0) {
     return fail('correctable', 'invalid-review-references', referenceErrors,
       'Reference only current recorded runs, approved gaps, and planned requirements');
+  }
+
+  if (review.target.kind === 'delivery'
+    && !await verifyReferencedRecheckOutputs(state, task.id, review.evidenceRefs, artifacts)) {
+    return fail('needs-evidence', 'review-run-output-unavailable', ['evidenceRefs'],
+      'Restore the referenced DT recheck output before completing the review');
   }
 
   if (!artifacts) {

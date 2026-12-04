@@ -36,6 +36,12 @@ export class MemoryExecutionArtifacts implements ContractArtifactStore {
   readonly spillContent = new Map<string, string>();
   failOutputWrites = false;
 
+  async verifyOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean> {
+    const value = this.output.get(`${runId}/${stream}`);
+    return value !== undefined && ref.path === `runs/${runId}/${stream}.log`
+      && ref.complete && ref.mediaType === 'text/plain' && hash(value) === ref.sha256;
+  }
+
   async putJson(value: unknown): Promise<ArtifactRef> {
     // The production artifact store addresses canonical JSON, so the sha256
     // must be the canonical digest. Using plain JSON.stringify here made every

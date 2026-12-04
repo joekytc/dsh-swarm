@@ -77,14 +77,14 @@ export function isGuardSynthesizedReply(e: unknown): boolean {
  *  落盘形态 {"type":"turn/end","seq":N,"data":{"turn":T,"reason":{"kind":"completed"} |
  *  {"kind":"error","error":{"code":"UNKNOWN_MODEL","message":"…"}}}}；
  *  live 顶层展开形态经顶层 turn/reason 兜底兼容。非 turn/end 或 reason 不可读 → null。 */
-export interface TurnEndInfo { turn: number; kind: string; code: string | null; message: string | null }
+export interface TurnEndInfo { turn: number; kind: string; code: string | null; message: string | null; cancellationSource?: string }
 
 export function turnEndOf(e: unknown): TurnEndInfo | null {
   const rec = e as {
     type?: unknown;
-    data?: { type?: unknown; turn?: unknown; reason?: { kind?: unknown; error?: { code?: unknown; message?: unknown } } };
+    data?: { type?: unknown; turn?: unknown; reason?: { kind?: unknown; reason?: { kind?: unknown }; error?: { code?: unknown; message?: unknown } } };
     turn?: unknown;
-    reason?: { kind?: unknown; error?: { code?: unknown; message?: unknown } };
+    reason?: { kind?: unknown; reason?: { kind?: unknown }; error?: { code?: unknown; message?: unknown } };
   } | null;
   const t = rec?.type ?? rec?.data?.type;
   if (t !== 'turn/end') return null;
@@ -96,6 +96,8 @@ export function turnEndOf(e: unknown): TurnEndInfo | null {
     kind,
     code: typeof reason?.error?.code === 'string' ? reason.error.code : null,
     message: typeof reason?.error?.message === 'string' ? reason.error.message : null,
+    ...(kind === 'aborted' && typeof reason?.reason?.kind === 'string'
+      ? { cancellationSource: reason.reason.kind } : {}),
   };
 }
 

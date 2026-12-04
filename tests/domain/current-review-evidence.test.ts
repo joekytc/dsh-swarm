@@ -3,7 +3,7 @@ import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { validateCurrentReviewCodeState } from '../../src/domain/review-completion.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
-import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { codeStateInputDigest } from '../../src/services/contract-execution.js';
 
 describe('T09 current review CodeState receiver boundary', () => {
@@ -141,6 +141,53 @@ describe('T09 current review CodeState receiver boundary', () => {
 });
 
 describe('T09 current review assessment provenance', () => {
+  it('resolves a docs-only delivery from its own current verification records', () => {
+    const f = contractFixture();
+    try {
+      const item = { ...f.item, method: 'docs-only' as const, runner: null, argv: [] };
+      const plan = { ...f.plan, body: { ...f.plan.body, items: [item] } };
+      const contracts = emptyContractIndex();
+      contracts.active.set(f.chainId, { policyRef: f.policy.ref, planRef: plan.ref });
+      contracts.policies.set(`${f.policy.ref.id}:${f.policy.ref.revision}`, f.policy);
+      contracts.plans.set(`${plan.ref.id}:${plan.ref.revision}`, plan);
+      const commit = f.code.headSha!;
+      contracts.docsVerifications.set('docs', { id: 'docs', chainId: f.chainId, taskId: f.run.taskId,
+        sessionId: f.run.sessionId, policyRef: f.policy.ref, planRef: plan.ref, itemId: item.id,
+        category: 'satisfied', changedFiles: ['tests/a.test.ts'], approvedFiles: ['tests/a.test.ts'],
+        expectedAssertions: item.expectedAssertions, commitHash: commit, baseSha: commit, evidenceRefs: [], explanation: 'verified' });
+      const state = { contracts, tasks: new Map([[f.run.taskId, { id: f.run.taskId, chainId: f.chainId,
+        assignee: 'd', mode: 'execute', status: 'done', sessionId: f.run.sessionId }]]), handoffs: new Map([[f.run.taskId,
+        { metadata: { commit_hash: commit, worktree_dir: f.code.worktreeDir, branch: f.code.branch } }]]) } as never;
+      expect(currentReviewDeliveryCommit(state, f.chainId, f.run.taskId, f.policy.ref, plan.ref)).toBe(commit);
+      contracts.docsVerifications.clear();
+      expect(currentReviewDeliveryCommit(state, f.chainId, f.run.taskId, f.policy.ref, plan.ref)).toBeNull();
+    } finally { void f.dispose(); }
+  });
+  it('does not use an older success when a later run for the same item fails', () => {
+    const f = contractFixture();
+    try {
+      const contracts = emptyContractIndex();
+      contracts.plans.set(`${f.plan.ref.id}:${f.plan.ref.revision}`, f.plan);
+      const latest = { ...f.run, id: 'later-failure' };
+      contracts.runs.set(f.run.id, f.run);
+      contracts.runs.set(latest.id, latest);
+      const assessment = { id: 'success', runId: f.run.id, category: 'satisfied' as const,
+        producer: 'system-adapter' as const, failureObligationIds: [], authorTaskId: null,
+        authorSessionId: f.run.sessionId, caseCount: 1, observedFiles: [], evidenceRefs: [], explanation: 'executed' };
+      contracts.assessments.set(assessment.id, assessment);
+      contracts.assessments.set('failure', { ...assessment, id: 'failure', runId: latest.id, category: 'true-test-failure' });
+      const state = { contracts, handoffs: new Map([[f.run.taskId, { metadata: { commit_hash: f.run.after.headSha } }]]) } as never;
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+      contracts.assessments.delete('failure');
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+      contracts.assessments.set('stale', { ...assessment, id: 'stale', runId: latest.id, category: 'stale' });
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+      contracts.runs.set(latest.id, { ...latest, before: { ...latest.before, headSha: 'b'.repeat(40) },
+        after: { ...latest.after, headSha: 'b'.repeat(40) } });
+      contracts.assessments.set('stale', { ...assessment, id: 'stale', runId: latest.id, category: 'unknown' });
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+    } finally { void f.dispose(); }
+  });
   it('excludes a satisfied run after it has been marked stale', () => {
     const f = contractFixture();
     try {

@@ -159,6 +159,23 @@ export class FileContractArtifactStore implements ContractArtifactStore {
     if (canonical(value) !== bytes.toString('utf8')) throw new Error('Invalid canonical artifact');
     return value;
   }
+  async verifyOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean> {
+    try {
+      this.assertRootIdentity();
+      if (!/^[A-Za-z0-9_-]+$/.test(runId) || !['stdout', 'stderr'].includes(stream)
+        || ref.complete !== true || ref.mediaType !== 'text/plain'
+        || !/^[a-f0-9]{64}$/.test(ref.sha256) || ref.path !== `runs/${runId}/${stream}.log`) return false;
+      const path = join(this.root, ref.path);
+      await this.safe(path);
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (!(await file.stat()).isFile()) return false;
+        const hash = createHash('sha256');
+        for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+        return hash.digest('hex') === ref.sha256;
+      } finally { await file.close(); }
+    } catch { return false; }
+  }
   async putOutput(runId: string, stream: 'stdout' | 'stderr', input: {text: string; truncated: boolean; spillPath?: string}): Promise<ArtifactRef> {
     this.assertRootIdentity();
     if (!/^[A-Za-z0-9_-]+$/.test(runId) || !['stdout','stderr'].includes(stream) || typeof input.text !== 'string' || typeof input.truncated !== 'boolean') throw new Error('Invalid output input');

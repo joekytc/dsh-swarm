@@ -1,4 +1,4 @@
-import { type ContractArtifactStore, type PublicationRecord, type Ref } from '../domain/execution-contract.js';
+import { type ContractArtifactStore, type PublicationRecord, type Ref, type RunRecord } from '../domain/execution-contract.js';
 import { type GitDelivery } from '../domain/delivery-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -58,6 +58,7 @@ export interface ContractPublicationDependencies {
     mode: 'remote' | 'local';
     pagePrefix?: string;
     readGitEvidence?: GitEvidenceReader;
+    verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }
 export declare function resolveTrustedPublicationContext(input: {
     state: BoardState;
@@ -67,6 +68,7 @@ export declare function resolveTrustedPublicationContext(input: {
     pagePrefix?: string;
     artifacts: ContractArtifactStore | null;
     readGitEvidence?: GitEvidenceReader;
+    verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }): Promise<TrustedPublicationContext>;
 /**
  * 已完成的 W3 发布需要独立复核：发布记录绑定正式 D/DT 评审来源，且发布页面当前可读、内容未变。
@@ -81,6 +83,7 @@ export declare function verifyCompletedW3Publication(input: {
         rawMd: string;
     }>;
     readGitEvidence?: GitEvidenceReader;
+    verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }): Promise<boolean>;
 export declare function readAuthoritativeGitDelivery(input: {
     state: BoardState;

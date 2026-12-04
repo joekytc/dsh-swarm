@@ -2,7 +2,11 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
+import { Config, type KanbanConfig } from '../../src/config.js';
+import { ConfigProvider } from '../../src/services/config-provider.js';
+import { KanbanProvider } from '../../src/services/kanban-provider.js';
 import { reviewCompletionFixture, v2PDelivery } from '../helpers/contract-review-completion-fixture.js';
 import {
   ContractPublicationService,
@@ -23,7 +27,7 @@ import { installRoleTools } from '../../src/roles/toolsets.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { buildPhaseInstruction } from '../../src/dispatcher/phase-model.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
-import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
@@ -59,9 +63,13 @@ function memoryWriter(baseUrl = 'https://kb.example.test') {
 
 async function acceptedW3Fixture(staleHistory = false, canonicalDParent = false) {
   const fixture = await rekeyedReviewFixture(staleHistory);
+  // Establish the accepted DT fixture; W3 verification is tested separately.
+  fixture.service.setReviewCompletionPreflight(async () => null);
+  const accepted = fixture.accepted(staleHistory ? { evidenceRefs: ['run:run-publication-current'] } : {});
+  if (staleHistory) accepted.metadata.reviewMode.evidenceRefs = ['run:run-publication-current'];
   await fixture.service.completeTask(
     fixture.dt.id,
-    fixture.accepted(),
+    accepted,
     'dt',
     { boundTaskId: fixture.dt.id },
   );
@@ -144,6 +152,7 @@ async function rekeyedReviewFixture(staleHistory = false, deliveryState: 'comple
       digest: 'e'.repeat(64),
       assessment: 'stale',
     });
+    await source.appendRun({ id: 'run-publication-current' });
   }
   const dir = mkdtempSync(join(tmpdir(), 'publication-events-'));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -239,7 +248,7 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   const wiki = new LocalWikiClient(join(root, 'kb'));
   const publication = new ContractPublicationService({
     kanban: fixture.service, artifacts, mode: 'local',
-    ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+    ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
   });
   const tools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
   const ctx = {
@@ -355,7 +364,7 @@ describe('trusted v2 publication coordinator', () => {
     };
     const publication = new ContractPublicationService({
       kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
-      ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
     });
     await expect(publication.publishForTask(fixture.task.id, '# first\n', writer)).rejects.toThrow();
     await expect(publication.publishForTask(fixture.task.id, '# different\n', writer)).rejects.toThrow(/different W[23] publication.*pending/i);
@@ -549,7 +558,7 @@ describe('trusted v2 publication coordinator', () => {
     const sink = memoryWriter();
     const publication = new ContractPublicationService({
       kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
-      ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
     });
     const tools = new Map<string, { execute: (args: unknown, exec?: unknown) => Promise<unknown> }>();
     const registry = { register: (tool: { name: string; execute: (args: unknown, exec?: unknown) => Promise<unknown> }) => {
@@ -704,7 +713,7 @@ describe('trusted v2 publication coordinator', () => {
       kanban: fixture.service,
       artifacts: null,
       mode: 'remote',
-      readGitEvidence: async () => fixture.git,
+      readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true,
     });
     await expect(service.publishForTask(fixture.task.id, '# final\n', sink.writer))
       .rejects.toThrow(/safe ReviewResult artifact reader is unavailable/i);
@@ -724,7 +733,7 @@ describe('trusted v2 publication coordinator', () => {
     const acceptedDigest = acceptedReview.target.codeDigest;
     const currentRun = [...contracts.runs.values()].find(run =>
       run.taskId === fixture.d.id
-      && run.after.inputDigest === acceptedDigest)!;
+      && run.id === 'run-publication-current' && run.after.headSha === acceptedDigest)!;
     expect(currentRun).toBeDefined();
     expect(contracts.runs.get('run-publication-history-stale')?.after.inputDigest)
       .toBe('e'.repeat(64));
@@ -738,20 +747,81 @@ describe('trusted v2 publication coordinator', () => {
       active.policyRef,
       active.planRef!,
     );
-    expect(currentReviewEvidenceDigests(selected)).toEqual([acceptedDigest]);
+    expect(selected?.runs).toContainEqual(currentRun);
+    expect(currentReviewDeliveryCommit(state, fixture.chainId, fixture.d.id, active.policyRef, active.planRef!)).toBe(acceptedDigest);
 
     const sink = memoryWriter();
     const result = await new ContractPublicationService({
       kanban: fixture.service,
       artifacts: fixture.artifacts,
       mode: 'remote',
-      readGitEvidence: async () => fixture.git,
+      readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true,
     }).publishForTask(fixture.task.id, '# final current\n', sink.writer);
     expect(result.publication.phase).toBe('w3');
     expect(result.publication.sourceRefs.map(ref => ref.id)).toContain(
       `review:${acceptedReview.reviewTaskId}`,
     );
     expect(sink.calls).toEqual({ write: 1, read: 1 });
+  });
+
+  it('fails closed when W3 run input verification is unavailable or rejects', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const sink = memoryWriter();
+    const deps = { kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' as const,
+      readGitEvidence: async () => fixture.git };
+    await expect(new ContractPublicationService(deps).publishForTask(fixture.task.id, '# final', sink.writer))
+      .rejects.toThrow(/run input verification/i);
+    await expect(new ContractPublicationService({ ...deps, verifyRunInputs: async () => false })
+      .publishForTask(fixture.task.id, '# final', sink.writer)).rejects.toThrow(/run input verification/i);
+    await expect(new ContractPublicationService({ ...deps, verifyRunInputs: async () => { throw new Error('unavailable'); } })
+      .publishForTask(fixture.task.id, '# final', sink.writer)).rejects.toThrow(/run input verification/i);
+    expect(sink.calls.write).toBe(0);
+  });
+
+  it('checks every selected run and rejects a later stale input before publication and during audit', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const snapshot = fixture.service.snapshotSync();
+    const active = snapshot.contracts!.active.get(fixture.chainId)!;
+    const first = selectCurrentReviewEvidence(snapshot, fixture.chainId, fixture.d.id, active.policyRef, active.planRef!)!.runs[0]!;
+    const assessment = [...snapshot.contracts!.assessments.values()].find(value => value.runId === first.id && value.category === 'satisfied')!;
+    const second = { ...first, id: `${first.id}-second` };
+    const contracts = { ...snapshot.contracts!, runs: new Map(snapshot.contracts!.runs).set(second.id, second),
+      assessments: new Map(snapshot.contracts!.assessments).set(`${assessment.id}-second`, { ...assessment, id: `${assessment.id}-second`, runId: second.id }) };
+    const state = { ...snapshot, contracts };
+    const checked: string[] = [];
+    const verifyRunInputs = async (run: typeof first) => { checked.push(run.id); return run.id !== second.id; };
+    await expect(resolveTrustedPublicationContext({ state, taskId: fixture.task.id, content: '# final', mode: 'remote',
+      artifacts: fixture.artifacts, readGitEvidence: async () => fixture.git, verifyRunInputs })).rejects.toThrow(/run input verification failed/i);
+    expect(checked).toEqual([second.id]);
+  });
+
+  it('wires the provider completion snapshot verifier into W3 publication and completed audit', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const ctx = new Context();
+    const config = { ...Config({} as KanbanConfig), storageDir: fixture.dir };
+    const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, fixture.dir), fixture.artifacts);
+    const verify = vi.fn(async () => false);
+    const dispose = vi.fn(async () => {});
+    const execution = vi.spyOn(provider, 'contractExecutionForTool').mockResolvedValue({ verifyCompletionSnapshot: verify, dispose } as never);
+    const sink = memoryWriter();
+    await expect(provider.contractPublicationService().publishForTask(fixture.task.id, '# final', sink.writer))
+      .rejects.toThrow(/run input verification failed/i);
+    expect(verify).toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalled();
+    expect(sink.calls.write).toBe(0);
+    execution.mockRestore();
+    await expect(provider.contractPublicationService().publishForTask(fixture.task.id, '# final', sink.writer))
+      .rejects.toThrow(/run input verification failed/i);
+    expect(sink.calls.write).toBe(0);
+    vi.spyOn(provider, 'contractExecutionForTool').mockResolvedValue({ verifyCompletionSnapshot: verify, dispose } as never);
+    await new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+      readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true })
+      .publishForTask(fixture.task.id, '# final', sink.writer);
+    const snapshot = fixture.service.snapshotSync();
+    const done = { ...snapshot, tasks: new Map(snapshot.tasks).set(fixture.task.id, { ...fixture.task, status: 'done' as const }) };
+    verify.mockClear();
+    expect(await provider.verifyCompletedW3Publication(done, fixture.task.id, sink.writer.read)).toBe(false);
+    expect(verify).toHaveBeenCalled();
   });
 
   it('publishes a canonical D-parented W3 using its persisted accepted DT review', async () => {
@@ -762,7 +832,7 @@ describe('trusted v2 publication coordinator', () => {
       kanban: fixture.service,
       artifacts: fixture.artifacts,
       mode: 'remote',
-      readGitEvidence: async () => fixture.git,
+      readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true,
     }).publishForTask(fixture.task.id, '# canonical final\n', sink.writer);
     expect(result.publication.phase).toBe('w3');
     expect(result.publication.sourceRefs.map(ref => ref.id)).toContain(`review:${fixture.dt.id}`);
@@ -774,15 +844,16 @@ describe('trusted v2 publication coordinator', () => {
     const sink = memoryWriter();
     await new ContractPublicationService({
       kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
-      readGitEvidence: async () => fixture.git,
+      readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true,
     }).publishForTask(fixture.task.id, '# canonical final\n', sink.writer);
     const snapshot = fixture.service.snapshotSync();
     const state = {
       ...snapshot,
       tasks: new Map(snapshot.tasks).set(fixture.task.id, { ...fixture.task, status: 'done' as const }),
     };
-    const input = { state, taskId: fixture.task.id, artifacts: fixture.artifacts, readPage: sink.writer.read, readGitEvidence: async () => fixture.git };
+    const input = { state, taskId: fixture.task.id, artifacts: fixture.artifacts, readPage: sink.writer.read, readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true };
     expect(await verifyCompletedW3Publication(input)).toBe(true);
+    expect(await verifyCompletedW3Publication({ ...input, verifyRunInputs: undefined })).toBe(false);
     expect(await verifyCompletedW3Publication({ ...input, readPage: async path => ({ path, rawMd: 'changed' }) })).toBe(false);
     expect(await verifyCompletedW3Publication({ ...input, readPage: async () => { throw new Error('unavailable'); } })).toBe(false);
     const auditor = new ChainAuditor({
@@ -816,7 +887,7 @@ describe('trusted v2 publication coordinator', () => {
       kanban: fixture.service,
       artifacts: fixture.artifacts,
       mode: 'remote',
-      readGitEvidence: async () => ({ ...fixture.git, commitInHead: false }),
+      readGitEvidence: async () => ({ ...fixture.git, commitInHead: false }), verifyRunInputs: async () => true,
     });
     await expect(service.publishForTask(fixture.task.id, '# final\n', sink.writer))
       .rejects.toThrow(/git|commit|worktree/i);
@@ -930,7 +1001,7 @@ describe('trusted v2 publication coordinator', () => {
     };
     const service = new ContractPublicationService({
       kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
-      ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
     });
     const taskId = fixture.task.id;
     await expect(service.publishForTask(taskId, '# plan\n', writer)).rejects.toThrow(/readback/i);

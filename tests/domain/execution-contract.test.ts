@@ -59,6 +59,30 @@ it('validates policy structure and explicit boundary mappings', () => {
 });
 
 import { validatePlan } from '../../src/domain/contract-policy.js';
+it('identifies the unapproved target within the plan item', () => {
+ const f = contractFixture();
+ const bad = { ...f.plan.body, items: [{ ...f.item, targetIds: ['v13-1-1'] }] };
+ expect(validatePlan(f.plan.body, f.policy).ok).toBe(true);
+ expect(validatePlan(bad, f.policy)).toMatchObject({
+  ok: false, paths: ['items[0].targetIds[0]'],
+  nextAction: expect.stringContaining('target-a'),
+ });
+});
+it('identifies the particular runner constraint and item selection that need correction', () => {
+ const f = contractFixture();
+ expect(validatePlan({ ...f.plan.body, constraintEvidence: [
+  { constraintIndex: 99, sourceRefs: ['source'], explanation: 'runner' },
+ ] }, f.policy)).toMatchObject({ ok: false, paths: ['constraintEvidence[0].constraintIndex'] });
+ expect(validatePlan({ ...f.plan.body, items: [
+  { ...f.item, selection: { kind: 'files', values: [] } },
+ ] }, f.policy)).toMatchObject({ ok: false, paths: ['items[0].selection'] });
+});
+it.each(['method', 'layer', 'gapId'] as const)('locates a mismatched verification %s for an approved target', field => {
+ const f = contractFixture();
+ const value = field === 'method' ? 'docs-only' : field === 'layer' ? 'integration' : 'unapproved-gap';
+ const bad = { ...f.plan.body, items: [{ ...f.item, [field]: value }] };
+ expect(validatePlan(bad, f.policy)).toMatchObject({ ok: false, paths: [`items[0].${field}`] });
+});
 it('binds plans to policy and enforces explicit limits', () => {
  const f = contractFixture();
  try {

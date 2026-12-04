@@ -14,6 +14,8 @@ export interface PreparedReviewCompletion {
     result: ArtifactRef;
     record: ContractReviewRecord;
 }
+/** A referenced DT recheck remains evidence only while its output is readable and intact. */
+export declare function verifyReferencedRecheckOutputs(state: BoardState, reviewTaskId: string, evidenceRefs: readonly string[], artifacts: ContractArtifactStore | null): Promise<boolean>;
 export declare function validateCurrentReviewCodeState(run: RunRecord, expectedDigest: string): string[];
 /**
  * Validates one DT completion against persisted contract facts and stores its immutable result.

@@ -61,7 +61,6 @@ export function selectCurrentReviewEvidence(
     run.chainId === chainId
     && run.taskId === taskId
     && run.origin === 'd-gate'
-    && (!handoff || (run.before.headSha === deliveredCommit && run.after.headSha === deliveredCommit))
     && sameRef(run.policyRef, policyRef)
     && sameRef(run.planRef, planRef));
   const selectedRuns: RunRecord[] = [];
@@ -71,27 +70,63 @@ export function selectCurrentReviewEvidence(
       .filter(run => run.itemId === item.id
         && run.obligationIds.length === item.obligationIds.length
         && run.obligationIds.every((id, index) => id === item.obligationIds[index]));
-    const applicable = itemRuns.flatMap(run => {
-      const runAssessments = [...contracts.assessments.values()].filter(assessment => assessment.runId === run.id);
-      if (runAssessments.some(assessment => assessment.category === 'stale')) return [];
-      const assessments = runAssessments
-        .filter(assessment => assessment.authorSessionId === run.sessionId
-          && (assessment.producer !== 'agent-analysis'
-            || assessment.authorTaskId === run.taskId)
-          && CURRENT_EVIDENCE_CATEGORIES.has(assessment.category));
-      return assessments.map(assessment => ({ run, assessment }));
-    });
-    // More than one applicable digest is ambiguous. Runs with the same digest
-    // are equivalent evidence and do not create a second current target.
-    const applicableRuns = applicable.map(value => value.run);
-    if (currentReviewEvidenceDigests({ runs: applicableRuns, assessments: [] }).length !== 1) return null;
-    if (applicable.length === 0) return null;
-    for (const selected of applicable) {
-      selectedRuns.push(selected.run);
-      selectedAssessments.push(selected.assessment);
-    }
+    const latest = itemRuns.at(-1);
+    if (!latest) return null;
+    if (handoff && (latest.before.headSha !== deliveredCommit || latest.after.headSha !== deliveredCommit)) return null;
+    const assessments = [...contracts.assessments.values()].filter(assessment => assessment.runId === latest.id
+      && assessment.authorSessionId === latest.sessionId
+      && (assessment.producer !== 'agent-analysis' || assessment.authorTaskId === latest.taskId));
+    const assessment = assessments.at(-1);
+    if (!assessment || !CURRENT_EVIDENCE_CATEGORIES.has(assessment.category)) return null;
+    selectedRuns.push(latest);
+    selectedAssessments.push(assessment);
   }
   return { runs: selectedRuns, assessments: selectedAssessments };
+}
+
+/** Resolve the delivered commit while keeping every run's input evidence independent. */
+export function currentReviewDeliveryCommit(
+  state: BoardState, chainId: string, taskId: string, policyRef: Ref, planRef: Ref,
+): string | null {
+  const task = state.tasks.get(taskId);
+  const active = state.contracts?.active.get(chainId);
+  if (!task || task.chainId !== chainId || task.assignee !== 'd' || task.mode !== 'execute'
+    || task.status !== 'done' || !active?.planRef || !sameRef(active.policyRef, policyRef)
+    || !sameRef(active.planRef, planRef)) return null;
+  const handoff = state.handoffs.get(taskId);
+  const commit = handoff?.metadata?.['commit_hash'];
+  if (typeof commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit)) return null;
+  const policy = state.contracts?.policies.get(`${policyRef.id}:${policyRef.revision}`);
+  if (!policy || !sameRef(policy.ref, policyRef)) return null;
+  const worktree = handoff?.metadata?.['worktree_dir'];
+  const branch = handoff?.metadata?.['branch'];
+  if (typeof worktree !== 'string' || !worktree || typeof branch !== 'string' || !branch) return null;
+  const plan = state.contracts?.plans.get(`${planRef.id}:${planRef.revision}`);
+  if (!plan || !sameRef(plan.ref, planRef)) return null;
+  if (plan.body.items.length > 0 && plan.body.items.every(item => item.method === 'docs-only')) {
+    const records = [...state.contracts!.docsVerifications.values()];
+    return plan.body.items.every(item => records.some(record => record.chainId === chainId
+      && record.taskId === taskId && record.sessionId === task.sessionId && record.itemId === item.id
+      && record.category === 'satisfied' && record.commitHash === commit
+      && sameRef(record.policyRef, policyRef) && sameRef(record.planRef, planRef))) ? commit : null;
+  }
+  const selected = selectCurrentReviewEvidence(state, chainId, taskId, policyRef, planRef);
+  if (!selected || selected.runs.length === 0) return null;
+  const first = selected.runs[0]!.before;
+  for (const run of selected.runs) {
+    for (const code of [run.before, run.after]) {
+      const digest = canonicalDigest({ repo: code.repo, worktreeDir: code.worktreeDir,
+        branch: code.branch, inputs: code.inputs, inputCoverage: code.inputCoverage });
+      if (code.headSha !== commit || code.inputCoverage !== 'complete' || code.inputs.length === 0
+        || code.inputs.some(input => !input.complete) || digest !== code.inputDigest
+        || canonicalDigest(code.repo) !== canonicalDigest(policy.body.repo)
+        || code.worktreeDir !== first.worktreeDir || code.branch !== first.branch
+        || code.worktreeDir !== worktree || code.branch !== branch) return null;
+    }
+    if (run.before.inputDigest !== run.after.inputDigest
+      || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return null;
+  }
+  return commit;
 }
 
 export function currentReviewEvidenceDigests(

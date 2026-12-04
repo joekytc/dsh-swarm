@@ -41,6 +41,7 @@ import {
   type Versioned,
 } from '../domain/execution-contract.js';
 import { resolveContract } from '../domain/contract-policy.js';
+import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
 import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
@@ -343,6 +344,7 @@ export class KanbanProvider extends Service {
   ): Promise<boolean> {
     return verifyCompletedW3Publication({
       state, taskId, artifacts: this.runtimeContractArtifacts ?? this.contractArtifacts ?? null, readPage,
+      verifyRunInputs: run => this.verifyCompletionContractInputs(run),
     });
   }
 
@@ -466,6 +468,7 @@ export class KanbanProvider extends Service {
       artifacts: this.runtimeContractArtifacts ?? this.contractArtifacts ?? null,
       mode: this.runtimeConfigProvider.mode,
       pagePrefix: this.runtimeConfigProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
+      verifyRunInputs: run => this.verifyCompletionContractInputs(run),
     });
   }
 
@@ -508,18 +511,30 @@ export class KanbanProvider extends Service {
             nextAction: 'Restore one completed same-chain D and current docs verification for every active docs-only item',
           };
         }
+        const repo = resolveTargetRepoDir(sourceD, state);
+        const worktree = handoff?.metadata?.['worktree_dir'];
+        const branch = handoff?.metadata?.['branch'];
+        const policy = active && state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+        const binding = repo.kind === 'resolved' && typeof worktree === 'string' && policy
+          ? await checkRegisteredWorktree({ targetRepoDir: repo.repoDir, worktreeDir: worktree,
+            targetBranch: policy.body.repo.targetBranch }) : null;
+        const head = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['rev-parse', 'HEAD']) : null;
+        const status = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=all']) : null;
+        if (!active?.planRef || currentReviewDeliveryCommit(state, task.chainId, sourceD.id, active.policyRef, active.planRef) !== commitHash
+          || binding?.kind !== 'registered' || binding.workdir !== worktree || binding.branch !== branch
+          || head?.code !== 0 || head.stdout.trim() !== commitHash || status?.code !== 0 || status.stdout.length > 0) {
+          return {
+            ok: false, kind: 'needs-evidence', code: 'review-current-input-mismatch', paths: ['worktree'],
+            evidenceRefs: [], nextAction: 'Restore the delivered commit and a clean registered worktree before reviewing',
+          };
+        }
         return null;
       }
-      const runs = [...(state.contracts?.runs.values() ?? [])]
-        .filter(run => run.chainId === task.chainId && run.taskId === sourceD?.id
-          && run.origin === 'd-gate'
-          && active?.planRef
-          && canonicalDigest(run.policyRef) === canonicalDigest(active.policyRef)
-          && canonicalDigest(run.planRef) === canonicalDigest(active.planRef)
-          && automated.some(item => item.id === run.itemId));
-      const runsByItem = new Map(runs.map(run => [run.itemId, run]));
-      if (sourceD?.status !== 'done' || automated.length === 0
-        || automated.some(item => !runsByItem.has(item.id))) {
+      const selected = sourceD && active?.planRef
+        ? selectCurrentReviewEvidence(state, task.chainId, sourceD.id, active.policyRef, active.planRef) : null;
+      if (sourceD?.status !== 'done' || automated.length === 0 || !selected
+        || !active?.planRef
+        || !currentReviewDeliveryCommit(state, task.chainId, sourceD.id, active.policyRef, active.planRef)) {
         return {
           ok: false,
           kind: 'needs-evidence',
@@ -529,7 +544,7 @@ export class KanbanProvider extends Service {
           nextAction: 'Restore one completed same-chain D and current evidence for every active automated item',
         };
       }
-      for (const run of automated.map(item => runsByItem.get(item.id)!)) {
+      for (const run of selected.runs) {
         try {
           const execution = await this.contractExecutionForTool({
             taskId: run.taskId,
@@ -550,7 +565,7 @@ export class KanbanProvider extends Service {
               code: 'review-current-input-mismatch',
               paths: ['run'],
               evidenceRefs: [`run:${run.id}`],
-              nextAction: 'Re-run the approved verification after the D inputs changed',
+              nextAction: 'Restore the delivered commit, clean worktree, and recorded run artifacts; use a controlled D rework if the delivery must change',
             };
           }
         } catch (error) {

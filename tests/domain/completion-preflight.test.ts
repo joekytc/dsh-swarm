@@ -64,6 +64,23 @@ function pMetadata(fixture: ReturnType<typeof contractFixture>, planBody: PlanBo
 }
 
 describe('shared completion preflight', () => {
+  it('reports the exact unapproved target through the P completion entry', async () => {
+    const f = await pFixture();
+    const body = f.fixture.plan.body;
+    const metadata = pMetadata(f.fixture, { ...body, items: [
+      { ...body.items[0]!, targetIds: ['unknown-target'] },
+      ...body.items.slice(1),
+    ] });
+    const result = await f.service.preflightCompletion(f.task.id, {
+      summary: 'plan target', metadata, completedAt: Date.now(),
+    }, 'p', { boundTaskId: f.task.id, recordRejection: false });
+    expect(result.ok).toBe(false);
+    expect(result.errors).toEqual(expect.arrayContaining([expect.objectContaining({
+      path: 'metadata.execution_plan.items[0].targetIds[0]',
+      expected: expect.stringContaining(f.fixture.policy.body.targets[0]!.id),
+      actual: '"unknown-target"',
+    })]));
+  });
   it('never reports a non-existent field name built from an error message (2026-11-26 P card)', async () => {
     // 真实事故：missingChecklistContractKeys 返回错误消息，代码把它当字段名拼路径，
     // 产出 `metadata.[checklist-contract] checklistContractVersion must be 1`。

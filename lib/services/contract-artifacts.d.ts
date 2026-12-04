@@ -17,6 +17,7 @@ export declare class FileContractArtifactStore implements ContractArtifactStore 
     private spill;
     putJson(value: unknown): Promise<ArtifactRef>;
     readJson(ref: ArtifactRef): Promise<unknown>;
+    verifyOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean>;
     putOutput(runId: string, stream: 'stdout' | 'stderr', input: {
         text: string;
         truncated: boolean;

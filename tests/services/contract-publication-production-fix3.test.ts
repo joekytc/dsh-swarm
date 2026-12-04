@@ -279,6 +279,8 @@ async function rekeyedReviewFixture() {
 
 async function acceptedW3Fixture() {
   const fixture = await rekeyedReviewFixture();
+  // Establish the accepted DT fixture; W3 verification is tested separately.
+  fixture.service.setReviewCompletionPreflight(async () => null);
   await fixture.service.completeTask(
     fixture.dt.id,
     fixture.source.accepted(),
@@ -406,7 +408,7 @@ describe('Fix3 W2/W3 authority and recovery', () => {
       content: '# final\n',
       mode: 'remote',
       artifacts: fixture.artifacts,
-      readGitEvidence: async () => trustedGit(fixture.chainId),
+      readGitEvidence: async () => trustedGit(fixture.chainId), verifyRunInputs: async () => true,
     });
     expect(context.phase).toBe('w3');
     expect(context.sourceRefs.map(ref => ref.id)).toContain(`review:${fixture.dt.id}`);
@@ -442,7 +444,7 @@ describe('Fix3 W2/W3 authority and recovery', () => {
       content: '# final\n',
       mode: 'remote',
       artifacts: fixture.artifacts,
-      readGitEvidence: async () => trustedGit(fixture.chainId),
+      readGitEvidence: async () => trustedGit(fixture.chainId), verifyRunInputs: async () => true,
     })).rejects.toThrow(/DT parent|DT review|exactly one.*DT/i);
   });
 

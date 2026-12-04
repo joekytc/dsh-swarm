@@ -86,7 +86,8 @@ describe('prompt attention projection', () => {
       expect(focusLines.join('\n')).toContain('正文首条内容（原文）=' + cell.task.body);
     }
     expect(focusLines.join('\n')).not.toContain('按当前任务正文要求执行');
-    expect(rendered).toContain('- 当前任务 body（权威快照）：' + cell.task.body);
+    const bodyLabel = cell.role === 'p' || cell.role === 'pt' ? '建卡时任务说明；当前状态和合同以系统信息为准' : '权威快照';
+    expect(rendered).toContain(`- 当前任务 body（${bodyLabel}）：` + cell.task.body);
     expect(focusLines.join('\n')).toContain('environment=unknown');
     expect(focusLines.join('\n')).not.toContain('missing-binding 当前命中');
     if (dAnchor) {

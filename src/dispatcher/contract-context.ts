@@ -23,6 +23,41 @@ export function describeDeliveryMount(mount: DeliveryMount): string {
   return `- 交付对象挂载位置：handoff.${mount} 的**顶层键**（键名见下方 schema；不要放进 metadata.handoff 或其它嵌套层）`;
 }
 
+/** Project a known copied V contract without deleting task-specific prose or code fences. */
+function projectPTaskBody(body: string, role: 'p' | 'pt'): string {
+  const lines = body.split('\n');
+  let fence = '';
+  let copiedDelivery = false;
+  return lines.flatMap(line => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker) {
+      if (!fence) fence = marker[0]!;
+      else if (marker[0] === fence) fence = '';
+      return [line];
+    }
+    if (fence) return [line];
+    if (new RegExp(`^- identity: role=${role}; kernel=v;.*scenario=`).test(line)) return [];
+    if (role === 'pt' && /^- \[current; producer=system\].*\(id=(?:worker-body-contract|stage-delivery|create-recovery)\)$/.test(line)) return [];
+    if (/^- delivery keys（required=declared）：goal、increment。$/.test(line)) {
+      copiedDelivery = true;
+      return [];
+    }
+    if (copiedDelivery && /^- shape：\{"goal":.*"increment":.*\}$/.test(line)) return [];
+    if (copiedDelivery && (line === '- delivery rules：none applicable。' || line === '- delivery rules: none applicable。')) {
+      copiedDelivery = false;
+      return [];
+    }
+    copiedDelivery = false;
+    if (/^- 交付对象挂载位置：handoff\.metadata 的顶层键；不得放进 metadata\.handoff 或其它嵌套层。$/.test(line)) return [];
+    const projected = role === 'pt' ? line
+      .replace('复核 pt_decision.needed=true 的三项实质风险后给出 pt_decision', '复核 P 的 pt_decision.needed=true 和三项实质风险后提交 review_evidence')
+      .replace('创建结果不明时先查持久化任务再重试，不重复请求；', '')
+      .replace('，V 不代为确认合入', '')
+      .replace('需 PT 定口径。', '需 PT 记录冲突并交既定确认流程，不得自行变更已批准口径。') : line;
+    return [/^## (?:本轮任务|依据与边界|交付与受阻处理)$/.test(projected) ? `#### ${projected.slice(3)}` : projected];
+  }).join('\n');
+}
+
 /**
  * Delivery key names are derived from the same descriptor the receiver
  * validates against. Printing the whole schema JSON into the prompt made a
@@ -148,8 +183,9 @@ const PLAN_EXPECTED_ABSENT_AT_INITIAL = new Set<RoleContractView['role']>(['p', 
 function isExpectedAbsentPlan(view: RoleContractView, binding: { name: string; status: string }): boolean {
   return binding.name === 'activePlan'
     && binding.status === 'missing'
-    && view.scenario === 'initial'
-    && PLAN_EXPECTED_ABSENT_AT_INITIAL.has(view.role);
+    && ((view.scenario === 'initial' && PLAN_EXPECTED_ABSENT_AT_INITIAL.has(view.role))
+      || (view.contractVersion === 'v2' && view.role === 'p'
+        && view.bindings.some(item => item.name === 'activePolicy' && item.status === 'bound' && !!item.value)));
 }
 
 function bindingLines(view: RoleContractView, movedNames: ReadonlySet<string> = new Set()): string[] {
@@ -249,6 +285,7 @@ const P_OPENSPEC_DELTA_GUIDANCE = [
   '- 每个 `### Requirement:` 用 `SHALL` / `MUST` 描述外部可观察行为，并至少有一个可验证的 `#### Scenario:`。遵循项目要求的完整 **GIVEN / WHEN / THEN**；每个 Requirement 至少覆盖一个正常场景和一个异常/边界场景，预期结果必须明确可验收。',
   '- 审查/验收要能对账：proposal capability、spec Requirement、design 决策与 tasks 验证项相互对应；保留项目已有 review 与 TDD 标准。spec 写行为 WHAT，不写实现步骤 HOW；纯实现改动不得编造行为 Requirement。',
   '- 若交付 `execution_plan.items[].targetIds`，每个 target id 必须逐字出现在 `tasks.md` 的对应章节标题或 `dsh-task` 条目正文；只出现在其他文档或非任务段落不算覆盖。',
+  '- `execution_plan.items[].targetIds` 必须使用当前批准策略中的目标 ID；任务细分编号不能替代策略目标。按批准策略的 layer、method 和 gap 填写。',
   '- 这是 OpenSpec 变更包里的补充规范产物，不新增 DSH handoff 字段或机器完成门禁；现有 P 交付 schema 和 required metadata 保持不变。',
 ].join('\n');
 const PT_OPENSPEC_DELTA_REVIEW = [
@@ -327,8 +364,10 @@ export function renderRoleContractDetailed(
   const missingBindings = renderView.bindings.some(binding => binding.status === 'missing' && !isExpectedAbsentPlan(renderView, binding))
     || (renderView.role !== 'v' && renderView.taskId === null);
 
-  const focusProjection = projectPromptFocus(renderView, options.task && renderView.contractVersion === 'v2'
-    ? { task: options.task, effectiveScenario: effective, ...(options.dAnchor ? { dAnchor: options.dAnchor } : {}) }
+  const task = options.task && renderView.contractVersion === 'v2' && (renderView.role === 'p' || renderView.role === 'pt')
+    ? { ...options.task, body: projectPTaskBody(options.task.body, renderView.role) } : options.task;
+  const focusProjection = projectPromptFocus(renderView, task && renderView.contractVersion === 'v2'
+    ? { task, effectiveScenario: effective, ...(options.dAnchor ? { dAnchor: options.dAnchor } : {}) }
     : undefined);
   const movedTaskEntries = new Set(focusProjection.movedTaskEntryIds);
   const movedBindings = new Set(focusProjection.movedBindingNames);
@@ -337,7 +376,8 @@ export function renderRoleContractDetailed(
     ? entryLines(remainingTaskEntries, 'task=unknown')
     : options.task && renderView.contractVersion === 'v2' ? [] : entryLines([], 'task=unknown');
   if (options.task && renderView.contractVersion === 'v2') {
-    taskDetails.push('- 当前任务 body（权威快照）：' + (options.task.body || 'unknown (empty in current Task snapshot)'));
+    const label = renderView.role === 'p' || renderView.role === 'pt' ? '建卡时任务说明；当前状态和合同以系统信息为准' : '权威快照';
+    taskDetails.push(`- 当前任务 body（${label}）：` + (task?.body || 'unknown (empty in current Task snapshot)'));
   }
   const taskSection = [
     ...emit('identity', [
@@ -351,6 +391,8 @@ export function renderRoleContractDetailed(
       : taskDetails),
     ...emit('current-target', currentTargetLines(renderView)),
     ...emit('recovery', recoveryLines(renderView, Boolean(options.task && renderView.contractVersion === 'v2' && continuation))),
+    ...(renderView.role === 'p' && continuation && renderView.contractVersion === 'v2'
+      ? ['- 续跑：先核对现有产物和当前批准目标；读取 kanban_completion_descriptor 与最近预检结果，修正候选后再 dryRun。预检通过不代表已正式交付；证据不可读时保持未知。'] : []),
   ];
 
   const basisSection = [
@@ -376,8 +418,12 @@ export function renderRoleContractDetailed(
 
   const deliverySection = [
     ...emit('delivery-entries', entryLines(renderView.delivery, 'delivery=unknown')),
-    ...emit('delivery-mount', [describeDeliveryMount(descriptor.mount)]),
+    ...emit('delivery-mount', [renderView.contractVersion === 'v2' && (renderView.role === 'p' || renderView.role === 'pt')
+      ? `- 交付对象挂载位置：handoff.${descriptor.mount} 的**顶层键**（格式以 kanban_completion_descriptor 为准；不要放进 metadata.handoff 或其它嵌套层）`
+      : describeDeliveryMount(descriptor.mount)]),
     ...emit('delivery-keys', [deliveryKeysLine(descriptor.schema)]),
+    ...(renderView.contractVersion === 'v2' && renderView.role === 'pt'
+      ? ['- PT 必须提交 review_evidence，以及 artifacts_path 或 reviewPage 其中一项。评审开始时已绑定的目标由系统提供；目标变化必须重新评审。'] : []),
     ...emit('shape-example', [
       '- shape example: ' + (descriptor.examples[0]?._exampleStatus === 'analysis-required'
         && descriptor.examples[0]?._copyable === false
@@ -387,6 +433,8 @@ export function renderRoleContractDetailed(
     ...emit('delivery-rules', [
       '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds.join(', ') : 'none applicable'),
     ]),
+    ...(renderView.contractVersion === 'v2' && renderView.role !== 'v'
+      ? ['- 正式完成成功后，在当前对话自然说明结果、证据和下一步；使用中学生能理解的语言。完成任务卡不会结束对话；后续问题可继续回答。'] : []),
     ...emit('condition-routes', ['条件路由（仅命中时生效）：', ...routeLines]),
     ...emit('dt-package-assessment', renderView.role === 'dt' ? [
       '',

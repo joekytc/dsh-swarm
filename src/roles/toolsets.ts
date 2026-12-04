@@ -527,6 +527,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
 }
 
 const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'spec_card_view']);
+export function isCompletedRoleReadTool(name: string): boolean { return ROLE_READ_TOOLS.has(name); }
 
 type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
 

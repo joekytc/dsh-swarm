@@ -120,7 +120,7 @@ async function createAdmittedW2(service: KanbanService, chainId: string, title: 
  * object the runner reuses) and the created session cwd is recorded for the
  * session-persistence fake.
  */
-function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>, activate = false) {
+function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>, activate = false, cancellation?: 'user' | 'hook') {
   const sessions = new Map<string, string>();
   const makeAgent = async (options: unknown) => {
     const opts = options as {
@@ -130,6 +130,7 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
     };
     if (opts.sessionId) sessions.set(opts.sessionId, opts.meta?.cwd ?? '');
     const pending: Promise<void>[] = [];
+    const events: unknown[] = [];
     const handlers = new Map<string, (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>>();
     const followup = followupFactory
       ? followupFactory()
@@ -141,6 +142,9 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
             await handlers.get('agent/pre-step')?.({
               agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
             }, async () => ({ kind: 'enter', messages: [] }));
+            if (cancellation) events.push({
+              type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: cancellation } } },
+            });
           })
           : Promise.resolve());
       });
@@ -148,7 +152,7 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
       id: opts.sessionId,
       followup,
       whenIdle: vi.fn(async () => { await Promise.all(pending); }),
-      session: { ...mockSession([]), header: { id: opts.sessionId } },
+      session: { ...mockSession(events), header: { id: opts.sessionId } },
     };
     // Mirror the host registry: setup registers the role surface, and the
     // runner's completion gate reads it back for this same agent scope.
@@ -459,6 +463,115 @@ describe('v2 role contract reaches the real model prompt', () => {
         kind: 'delivery', taskId: fixture.d.id, policyRef: fixture.policyRef,
         planRef: fixture.planRef, codeDigest: fixture.codeDigest,
       });
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('interrupts DT before the first review prompt when delivery inputs cannot be verified', async () => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      fixture.service.setReviewCompletionPreflight(async () => ({ ok: false, kind: 'needs-evidence',
+        code: 'review-current-input-mismatch', paths: ['run'], evidenceRefs: [], nextAction: 'Restore the delivery' }));
+      const captured: string[] = [];
+      const { agents } = v2Agents(captured, undefined, true);
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      const identity = await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id);
+      await runner.runTask(fixture.dt.id, identity);
+      expect(captured).toHaveLength(0);
+      expect(fixture.service.snapshotSync().events.some(event => event.taskId === fixture.dt.id
+        && event.kind === 'runtime/attempt-started')).toBe(false);
+    } finally { await fixture.dispose(); }
+  });
+
+  it.each([
+    ['user', 'user-cancelled'],
+    ['hook', 'closeout-missing'],
+  ] as const)('records %s cancellation through the V2 P runner as %s', async (cause, expected) => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-p-stop-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      (review, state) => resolveReviewDeliveryContext(state, review, 'pt'),
+      () => 'acceptance',
+    );
+    try {
+      const { chain } = await v2Chain(service, dir, true);
+      const plan = [...service.snapshotSync().tasks.values()].find(task => task.assignee === 'p')!;
+      const pCard = await createDownstreamFixtureTask(service, {
+        chainId: chain.id, title: 'P stopped', assignee: 'p', mode: 'openspec', parents: [plan.id],
+      }, 'v');
+      const { agents } = v2Agents([], undefined, true, cause);
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider({ storageDir: dir }),
+        {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(pCard.id, await reserveAttempt(service, chain.id, pCard.id));
+      const stop = service.snapshotSync().events.findLast(event => event.kind === 'runtime/interrupted' && event.taskId === pCard.id);
+      expect(stop?.payload.code, JSON.stringify(stop?.payload)).toBe(expected);
+      expect(service.snapshotSync().events.some(event => event.kind === 'task/completed' && event.taskId === pCard.id)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['pt', 'w2'] as const)('records a user stop through the V2 %s runner', async role => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-role-stop-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      (review, state) => resolveReviewDeliveryContext(state, review, 'pt'),
+      () => 'acceptance',
+    );
+    try {
+      const { chain, plan } = await v2Chain(service, dir, role === 'pt');
+      const task = role === 'pt'
+        ? await createDownstreamFixtureTask(service, {
+          chainId: chain.id, title: 'PT stopped', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
+        }, 'v')
+        : await createAdmittedW2(service, chain.id, 'W2 stopped');
+      const { agents } = v2Agents([], undefined, true, 'user');
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider({ storageDir: dir }),
+        {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(task.id, await reserveAttempt(service, chain.id, task.id));
+      const stop = service.snapshotSync().events.findLast(event => event.kind === 'runtime/interrupted' && event.taskId === task.id);
+      expect(stop?.payload.code, JSON.stringify(stop?.payload)).toBe('user-cancelled');
+      expect(service.snapshotSync().events.some(event => event.kind === 'task/completed' && event.taskId === task.id)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records a user stop through the V2 DT runner without completing review', async () => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      const { agents } = v2Agents([], undefined, true, 'user');
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(fixture.dt.id, await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id));
+      const state = fixture.service.snapshotSync();
+      const stop = state.events.findLast(event => event.kind === 'runtime/interrupted' && event.taskId === fixture.dt.id);
+      expect(stop?.payload.code, JSON.stringify(stop?.payload)).toBe('user-cancelled');
+      expect(state.events.some(event => event.kind === 'task/completed' && event.taskId === fixture.dt.id)).toBe(false);
+    } finally {
+      await fixture.dispose();
+    }
+  });
+
+  it('records a user stop through the V2 W3 runner without completing publication', async () => {
+    const fixture = await reviewCompletionFixture({ phaseReady: true, runtimePhaseReceipts: true });
+    try {
+      await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
+      const w3 = await createDownstreamFixtureTask(fixture.service, {
+        chainId: fixture.chainId, title: 'W3 stopped', assignee: 'w', mode: 'kb', parents: [fixture.d.id],
+      }, 'v');
+      const { agents } = v2Agents([], undefined, true, 'user');
+      const runner = new AgentRunner(fakeCtx(agents) as never, fixture.service,
+        stubConfigProvider({ storageDir: fixture.eventDir }), {} as never, { provider: 'test', model: 'test-model' });
+      await runner.runTask(w3.id, await reserveAttempt(fixture.service, fixture.chainId, w3.id));
+      const state = fixture.service.snapshotSync();
+      const stop = state.events.findLast(event => event.kind === 'runtime/interrupted' && event.taskId === w3.id);
+      expect(stop?.payload.code, JSON.stringify(stop?.payload)).toBe('user-cancelled');
+      expect(state.events.some(event => event.kind === 'task/completed' && event.taskId === w3.id)).toBe(false);
     } finally {
       await fixture.dispose();
     }

@@ -199,7 +199,11 @@ describe('role contract prompt matrix', () => {
     // 交付对象的挂载位置必须是系统事实并出现在每格提示词里 —— 否则模型只能猜层级，
     // 猜错时报出与真因不符的「缺键」错误（2026-10-29 t_7_mvsg59r7 实测事故）。
     expect(descriptor.mount).toBe('metadata');
-    expect(rendered).toContain(describeDeliveryMount(descriptor.mount));
+    if ((role === 'p' || role === 'pt') && view.contractVersion === 'v2') {
+      expect(rendered).toContain('格式以 kanban_completion_descriptor 为准');
+    } else {
+      expect(rendered).toContain(describeDeliveryMount(descriptor.mount));
+    }
     expect(rendered).toContain('交付对象挂载位置：handoff.metadata 的**顶层键**');
     expect(rendered).toContain(`kernel=${role === 'w2' || role === 'w3' ? 'w' : role}`);
     const issues = view.issues as Array<{

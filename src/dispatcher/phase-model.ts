@@ -108,7 +108,7 @@ function reviewTargetOf(value: unknown): ReviewTarget | null {
     return { kind: 'plan', taskId: value['taskId'], policyRef: value['policyRef'], planRef: value['planRef'] };
   }
   if (value['kind'] === 'delivery' && hasExactKeys(value, ['kind', 'taskId', 'policyRef', 'planRef', 'codeDigest'])
-    && typeof value['codeDigest'] === 'string' && SHA256_PATTERN.test(value['codeDigest'])) {
+    && typeof value['codeDigest'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value['codeDigest'])) {
     return {
       kind: 'delivery', taskId: value['taskId'], policyRef: value['policyRef'],
       planRef: value['planRef'], codeDigest: value['codeDigest'],

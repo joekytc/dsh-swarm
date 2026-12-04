@@ -254,6 +254,7 @@ export interface PtDecision {
 export interface ContractArtifactStore {
   putJson(value: unknown): Promise<ArtifactRef>;
   readJson(ref: ArtifactRef): Promise<unknown>;
+  verifyOutput?(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean>;
   putOutput(runId: string, stream: 'stdout' | 'stderr',
     input: { text: string; truncated: boolean; spillPath?: string }
   ): Promise<ArtifactRef>;

@@ -193,6 +193,53 @@ describe('runtime pre-step activation', () => {
     expect(after.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
   });
 
+  it('explains the board continuation route when ordinary chat reaches a settled attempt', async () => {
+    const runtime = await runtimeSetup();
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: 'user-stopped', identity: runtime.identity, target: runtime.identity.target,
+      code: 'user-cancelled', category: 'session-protocol', source: 'host',
+      confidence: 'verified', detail: 'user stopped', evidenceRefs: [],
+    });
+    const cancel = vi.spyOn(runtime.agent, 'cancel');
+    await expect(runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
+        content: [{ type: 'text', text: '为什么停止？' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).rejects.toThrow(/terminal-attempt/);
+    expect(cancel).toHaveBeenCalledWith(
+      { kind: 'hook', reason: '本轮执行已结束；继续执行请使用本卡看板的「继续」。' },
+      { keepInbox: false },
+    );
+  });
+  it('continues conversation after a completed task without reopening the attempt', async () => {
+    const runtime = await runtimeSetup();
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: 'prior-stop', identity: runtime.identity, target: runtime.identity.target,
+      code: 'user-cancelled', category: 'session-protocol', source: 'host',
+      confidence: 'verified', detail: 'user stopped', evidenceRefs: [],
+    });
+    const snapshot = runtime.service.snapshotSync.bind(runtime.service);
+    vi.spyOn(runtime.service, 'snapshotSync').mockImplementation(() => {
+      const state = snapshot();
+      state.tasks.set(runtime.task.id, { ...state.tasks.get(runtime.task.id)!, status: 'done' });
+      return state;
+    });
+    const cancel = vi.spyOn(runtime.agent, 'cancel');
+    await expect(runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
+      messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
+        content: [{ type: 'text', text: '查看结果' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    expect(cancel).not.toHaveBeenCalled();
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const exec = { agent: runtime.agent, signal: new AbortController().signal, callId: 'done-chat', arguments: {} };
+    const allowed = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    await expect(execute({ ...exec, name: 'kanban_chain' }, allowed)).resolves.toMatchObject({ isError: false });
+    const denied = vi.fn();
+    await expect(execute({ ...exec, callId: 'done-write', name: 'kanban_complete' }, denied)).rejects.toThrow(/任务已完成/);
+    expect(denied).not.toHaveBeenCalled();
+  });
+
   it('continues the interrupted task from natural language in its own card session', async () => {
     const runtime = await runtimeSetup();
     const interruptionId = 'card-local-natural-continue';

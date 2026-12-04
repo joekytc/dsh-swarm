@@ -11,7 +11,7 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools } from '../roles/toolsets.js';
+import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools, isCompletedRoleReadTool } from '../roles/toolsets.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { installCleanFsTools } from '../roles/clean-fs-tools.js';
 import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installer.js';
@@ -107,6 +107,10 @@ export function createTaskSetup(
         const identity = resolveRuntimeIdentity(payload.agent);
         if (sessionId !== identity.sessionId) throw new Error('runtime pre-step session identity mismatch');
         const state = deps.kanban.snapshotSync();
+        const boundTask = state.tasks.get(taskId);
+        if (boundTask?.chainId === task.chainId && (boundTask.status === 'done' || boundTask.status === 'archived')) {
+          return next();
+        }
         const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
         const current = state.runtime.currentByTarget.get(runtimeTargetKey(identity.target));
         if (attempt?.status === 'settled'
@@ -122,7 +126,8 @@ export function createTaskSetup(
           const command = latestUser ? parseRoleRuntimeContinueCommand(latestUser) : null;
           const natural = latestUser ? parseRoleRuntimeNaturalContinue(latestUser) : null;
           const roleContinue = command ?? natural;
-          if (roleContinue && interruptionId) {
+          const taskStatus = state.tasks.get(task.id)?.status;
+          if (roleContinue && interruptionId && taskStatus === 'interrupted') {
             const source = userMessage as { id?: unknown; source?: { kind?: unknown; rpcId?: unknown } } | undefined;
             const messageId = typeof source?.id === 'string' ? source.id : '';
             const rpcId = typeof source?.source?.rpcId === 'string' ? source.source.rpcId : '';
@@ -156,7 +161,11 @@ export function createTaskSetup(
             return { kind: 'reject' };
           }
           (payload.agent as { cancel?: (cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) => void }).cancel?.({
-            kind: 'hook', reason: 'runtime attempt is terminal; continue in this card to open a new attempt',
+            kind: 'hook', reason: taskStatus === 'done' || taskStatus === 'archived'
+              ? '本卡已完成，请查看完成回执或看板。'
+              : taskStatus === 'interrupted' && interruptionId
+                ? '本轮执行已结束；继续执行请使用本卡看板的「继续」。'
+                : '本轮执行已结束，请查看看板上的任务状态。',
           }, { keepInbox: false });
           throw new Error('[runtime:terminal-attempt] runtime attempt is terminal; continue in this role card to open a new attempt');
         }
@@ -190,6 +199,14 @@ export function createTaskSetup(
         }
         const identity = resolveRuntimeIdentity(executionAgent);
         if (executionSessionId !== identity.sessionId) throw new Error('runtime tool execution identity mismatch');
+        const completedState = deps.kanban.snapshotSync();
+        const completedTask = completedState.tasks.get(taskId);
+        if (completedTask?.chainId === task.chainId && (completedTask.status === 'done' || completedTask.status === 'archived')) {
+          if (!isCompletedRoleReadTool(execution.name)) throw new Error('任务已完成，当前角色会话不能修改任务或执行写操作。');
+          const denial = buildCompletedRoleSessionGuard(deps.kanban)({ name: execution.name, arguments: execution.arguments, agent: executionAgent });
+          if (denial) throw new Error(denial);
+          return next();
+        }
         const callId = String(execution.callId);
         const callKey = `${runtimeAttemptKey(identity)}:${callId}`;
         const signatureDigest = toolArgsDigest(execution.arguments);

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { createBoardStore, type BoardStore } from './board-store.js';
 import { useKanbanBoard } from './useKanbanBoard.js';
-import { nextHandlerOf } from './workflow-model.js';
+import { buildRuntimeView } from '../src/dispatcher/runtime-view.js';
 import type { createBoardConnectionScope } from './KanbanTab.js';
 
 interface CompletionReceiptProps {
@@ -25,19 +25,16 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
     sessionId === `kbn-${task.id}` || task.sessionId === sessionId || task.resumeSessionId === sessionId);
   if (matching.length !== 1) return null;
   const task = matching[0]!;
-  if (task.status !== 'done') return null;
-  const handoff = board.handoffs.get(task.id);
-  const completed = board.events.some(event =>
-    event.kind === 'task/completed' && event.taskId === task.id && event.chainId === task.chainId);
-  if (!handoff || !completed) return null;
-  const next = nextHandlerOf(task, board.events);
-  return (
-    <section className="dsh-kb-completion-receipt" role="status" aria-label="完成回执">
-      <strong>任务已完成</strong>
-      <p>{handoff.summary}</p>
-      <p>{next ? `下一处理方：${next.assignee.toUpperCase()}（${next.taskId}）` : '后续流转请查看看板。'}</p>
-    </section>
-  );
+  const runtime = buildRuntimeView(board, task);
+  if (runtime.lifecycle === 'interrupted' && runtime.actions.some(action => action.kind === 'continue')) {
+    return (
+      <section className="dsh-kb-completion-receipt" role="status" aria-label="任务中断">
+        <strong>本轮执行已停止</strong>
+        <p>继续执行请打开看板，在本卡点击「继续」。</p>
+      </section>
+    );
+  }
+  return null;
 }
 
 export function CompletionReceipt({ session, store }: CompletionReceiptProps) {

@@ -669,6 +669,12 @@ export class AgentRunner {
             'execution-contract-v2 latest task snapshot unavailable or changed role identity; refusing stale or legacy prompt fallback');
         }
         const contextState = contextSnapshot ?? state;
+        if (taskIsV2 && contextTask.assignee === 'dt' && contextTask.mode === 'review-impl') {
+          const inputFailure = await this.kanban.verifyReviewInputs(contextTask);
+          if (inputFailure) {
+            throw new ContractContextUnavailableError(`${inputFailure.code}: ${inputFailure.nextAction}`);
+          }
+        }
         context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
         if (runtimeIdentity && taskIsV2 && (contextTask.assignee === 'pt' || contextTask.assignee === 'dt')) {
           context += '\n\n本轮评审目标由系统在执行开始时绑定；kanban_complete 的 review_evidence 无需填写 target。目标发生变化时必须重新评审。';
@@ -764,13 +770,15 @@ export class AgentRunner {
               id: randomUUID(),
               identity: runtimeIdentity,
               target: runtimeIdentity.target,
-              code: isReserved ? 'activity-unknown' : 'closeout-missing',
+              code: isReserved ? 'activity-unknown' : runtimeTurnInfo?.cancellationSource === 'user' ? 'user-cancelled' : 'closeout-missing',
               category: isReserved ? 'session-protocol' : 'session-protocol',
               source: 'host',
               confidence: isReserved || !runtimeTurnInfo ? 'unknown' : 'verified',
               detail: isReserved
                 ? 'Host returned idle without an admitted pre-step; no model execution is recorded.'
-                : 'The admitted session returned idle without a task completion or formal blocker.',
+                : runtimeTurnInfo?.cancellationSource === 'user'
+                  ? 'The user stopped the active session before task completion.'
+                  : 'The admitted session returned idle without a task completion or formal blocker.',
               evidenceRefs,
             });
           }

@@ -187,23 +187,33 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
  if (!validatePolicy(policy.body).ok) return planError('policy');
  if (!unique(plan.items.map(item => item.id))) return planError('items');
  if (!unique(plan.constraintEvidence.map(value => String(value.constraintIndex)))) return planError('constraintEvidence');
- for (const evidence of plan.constraintEvidence) {
-  if (evidence.constraintIndex >= policy.body.runnerConstraints.length) return planError('constraintEvidence');
-  if (!evidence.sourceRefs.length) return planError('constraintEvidence', 'needs-evidence');
+ for (const [index, evidence] of plan.constraintEvidence.entries()) {
+  if (evidence.constraintIndex >= policy.body.runnerConstraints.length) return planError(`constraintEvidence[${index}].constraintIndex`);
+  if (!evidence.sourceRefs.length) return planError(`constraintEvidence[${index}].sourceRefs`, 'needs-evidence');
  }
  if (policy.body.runnerConstraints.some((_, i) => !plan.constraintEvidence.some(value => value.constraintIndex === i))) return planError('constraintEvidence', 'needs-evidence');
  for (const dependency of plan.dependencies) {
   if (!policy.body.dependencyGrants.some(value => canonicalDigest(value) === canonicalDigest(dependency.grant))) return planError('dependencies', 'needs-approval');
  }
- for (const item of plan.items) {
+ for (const [itemIndex, item] of plan.items.entries()) {
   if (!item.targetIds.length || !unique(item.targetIds) || !item.obligationIds.length || !unique(item.obligationIds)) return planError('items');
   if (!item.sourceRefs.length || !item.expectedAssertions.length || !item.evidenceRequirements.length) return planError('items', 'needs-evidence');
   if (item.method === 'automated' && (!item.runner || !item.argv.length)) return planError('items');
   if (item.argv.some(arg => /\{testFiles?\}/.test(arg) && arg !== '{testFile}' && arg !== '{testFiles}')) return planError('items.argv');
-  if (item.selection.kind === 'files' && (!item.selection.values.length || item.selection.values.some(value => !file(value)))) return planError('items.selection');
-  if (item.selection.values.some(value => !relative(value))) return planError('items.selection');
-  for (const targetId of item.targetIds) {
-   if (!policy.body.verificationRequirements.some(value => value.targetId === targetId && value.layer === item.layer && value.method === item.method && value.gapId === item.gapId)) return planError('items');
+  if (item.selection.kind === 'files' && (!item.selection.values.length || item.selection.values.some(value => !file(value)))) return planError(`items[${itemIndex}].selection`);
+  if (item.selection.values.some(value => !relative(value))) return planError(`items[${itemIndex}].selection`);
+  for (const [targetIndex, targetId] of item.targetIds.entries()) {
+   if (!policy.body.verificationRequirements.some(value => value.targetId === targetId && value.layer === item.layer && value.method === item.method && value.gapId === item.gapId)) {
+    const allowed = policy.body.verificationRequirements.map(value => value.targetId);
+    const forTarget = policy.body.verificationRequirements.filter(value => value.targetId === targetId);
+    const mismatch = forTarget.length === 0 ? `targetIds[${targetIndex}]`
+      : !forTarget.some(value => value.layer === item.layer) ? 'layer'
+      : !forTarget.some(value => value.layer === item.layer && value.method === item.method) ? 'method'
+      : 'gapId';
+    return { ok: false, kind: 'correctable', code: 'invalid-plan',
+      paths: [`items[${itemIndex}].${mismatch}`], evidenceRefs: [],
+      nextAction: `Use an approved target and its required layer/method/gap. Approved targets: ${[...new Set(allowed)].join(', ').slice(0, 500)}` };
+   }
   }
  }
  for (const requirement of policy.body.verificationRequirements) {

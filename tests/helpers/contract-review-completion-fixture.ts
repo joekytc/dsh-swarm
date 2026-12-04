@@ -21,6 +21,8 @@ export class MemoryReviewArtifacts implements ContractArtifactStore {
   readonly json = new Map<string, unknown>();
   putJsonCalls = 0;
 
+  async verifyOutput(): Promise<boolean> { return true; }
+
   async putJson(value: unknown): Promise<ArtifactRef> {
     this.putJsonCalls++;
     const sha256 = canonicalDigest(value);
@@ -584,6 +586,8 @@ export async function reviewCompletionFixture(options: {
       dt = await createRuntimePhaseFixtureTask(service, base.chainId, 'dt', 'Delivery review');
     }
   }
+  // Domain fixtures exercise review logic; production input verification is tested separately.
+  service.setReviewCompletionPreflight(async () => null);
   if (options.claimDt !== false) await service.claimTask(dt.id, 'system');
 
   return {
@@ -593,7 +597,7 @@ export async function reviewCompletionFixture(options: {
     d,
     dt,
     worktreeDir: code.worktreeDir,
-    codeDigest: code.inputDigest,
+    codeDigest: code.headSha!,
     policyRef,
     planRef,
     planBody,
@@ -609,7 +613,7 @@ export async function reviewCompletionFixture(options: {
           taskId: d.id,
           policyRef,
           planRef,
-          codeDigest: code.inputDigest,
+          codeDigest: code.headSha!,
         },
         verdict: 'pass',
         acceptance: 'accepted',

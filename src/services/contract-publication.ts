@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { contractW3PublicationBlockers } from '../domain/review-target.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
-import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
+import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import {
   canonicalDigest,
   type ArtifactRef,
@@ -11,6 +12,7 @@ import {
   type PublicationRecord,
   type PendingPublicationRecord,
   type Ref,
+  type RunRecord,
 } from '../domain/execution-contract.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { buildRepoSlug } from '../domain/memory.js';
@@ -113,6 +115,7 @@ export interface ContractPublicationDependencies {
   mode: 'remote' | 'local';
   pagePrefix?: string;
   readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }
 
 function fail(message: string): Error {
@@ -235,21 +238,21 @@ function recordForW3(state: BoardState, task: Task): {
   if (!contracts || !active?.policyRef || !active.planRef || !finalD) {
     throw fail('active contract or final D binding is unavailable');
   }
-  const codeDigests = currentReviewEvidenceDigests(selectCurrentReviewEvidence(
+  const codeDigest = currentReviewDeliveryCommit(
     state,
     task.chainId,
     finalD.id,
     active.policyRef,
     active.planRef,
-  ));
-  if (codeDigests.length !== 1) throw fail('exactly one current final D code digest is required');
+  );
+  if (!codeDigest) throw fail('current final D delivery commit is required');
   const matching = [...contracts.reviews.values()].filter(record =>
     record.reasonKind === 'accepted'
     && record.target.kind === 'delivery'
     && record.target.taskId === finalD.id
     && sameRef(record.target.policyRef, active.policyRef)
     && sameRef(record.target.planRef, active.planRef!)
-    && record.target.codeDigest === codeDigests[0]);
+    && record.target.codeDigest === codeDigest);
   if (matching.length !== 1) {
     throw fail('exactly one accepted contract delivery review is required');
   }
@@ -283,6 +286,7 @@ async function resolveW3Sources(
   artifacts: ContractArtifactStore | null,
   requiredPush: boolean,
   readGitEvidence: GitEvidenceReader,
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>,
 ): Promise<Ref[]> {
   if (!artifacts) throw fail('safe ReviewResult artifact reader is unavailable');
   const dParents = task.parents
@@ -290,6 +294,18 @@ async function resolveW3Sources(
     .filter((parent): parent is Task => parent?.assignee === 'd' && parent.mode === 'execute');
   if (dParents.length !== 1) throw fail('exactly one final D parent is required');
   const finalD = dParents[0]!;
+  const active = state.contracts?.active.get(task.chainId);
+  const commit = active?.planRef && currentReviewDeliveryCommit(state, task.chainId, finalD.id, active.policyRef, active.planRef);
+  if (!commit || !active?.planRef) throw fail('current final D delivery commit is required');
+  const plan = state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
+  const docsOnly = !!plan?.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
+  const selected = selectCurrentReviewEvidence(state, task.chainId, finalD.id, active.policyRef, active.planRef);
+  if (!docsOnly && (!verifyRunInputs || !selected?.runs.length)) throw fail('run input verification is unavailable');
+  for (const run of selected?.runs ?? []) {
+    let valid = false;
+    try { valid = await verifyRunInputs!(run); } catch { /* Verification failures must block publication. */ }
+    if (!valid) throw fail('run input verification failed for ' + run.id);
+  }
   const dtParents = task.parents
     .map(parentId => state.tasks.get(parentId))
     .filter((parent): parent is Task => parent?.assignee === 'dt' && parent.mode === 'review-impl');
@@ -315,6 +331,9 @@ async function resolveW3Sources(
   }
   const validatedReview = validateContractReviewResult(artifact, reviewTarget);
   if (!validatedReview.ok) throw fail('accepted contract review artifact is invalid');
+  if (!await verifyReferencedRecheckOutputs(state, dt.id, validatedReview.value.evidenceRefs, artifacts)) {
+    throw fail('referenced DT recheck output is unavailable or changed');
+  }
 
   const handoff = state.handoffs.get(finalD.id);
   const completed = [...state.events].reverse().find(event =>
@@ -368,6 +387,7 @@ export async function resolveTrustedPublicationContext(input: {
   pagePrefix?: string;
   artifacts: ContractArtifactStore | null;
   readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }): Promise<TrustedPublicationContext> {
   const { state, taskId, content, mode, artifacts } = input;
   if (typeof taskId !== 'string' || !taskId.trim()) throw fail('trusted bound taskId is required');
@@ -412,6 +432,7 @@ export async function resolveTrustedPublicationContext(input: {
       artifacts,
       requiredPush,
       input.readGitEvidence ?? readAuthoritativeGitDelivery,
+      input.verifyRunInputs,
     ),
     pagePath,
     contentDigest,
@@ -428,6 +449,7 @@ export async function verifyCompletedW3Publication(input: {
   artifacts: ContractArtifactStore | null;
   readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>;
   readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }): Promise<boolean> {
   const task = input.state.tasks.get(input.taskId);
   const publication = input.state.contracts?.publications.get(input.taskId);
@@ -445,7 +467,7 @@ export async function verifyCompletedW3Publication(input: {
     if (content.endsWith('\n')) hashes.push(sha256Utf8(content.slice(0, -1)));
     if (!hashes.includes(publication.contentDigest)) return false;
     const sources = await resolveW3Sources(input.state, task, input.artifacts,
-      resolved.value.policy.body.featurePushRequired, input.readGitEvidence ?? readAuthoritativeGitDelivery);
+      resolved.value.policy.body.featurePushRequired, input.readGitEvidence ?? readAuthoritativeGitDelivery, input.verifyRunInputs);
     return canonicalDigest(sources) === canonicalDigest(publication.sourceRefs);
   } catch {
     return false;
@@ -569,6 +591,10 @@ export async function readAuthoritativeGitDelivery(input: {
   const headSha = head.code === 0 ? head.stdout.trim() : '';
   const headExact = resolvedCommit === headSha;
   if (!headExact) throw fail('recorded Git commit is not the exact accepted HEAD');
+  const status = await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  if (status.classification !== 'ok' || status.stdout.length > 0) {
+    throw fail('delivery worktree contains uncommitted changes or cannot be verified');
+  }
 
   const targetRef = `refs/heads/${targetBranch}`;
   const targetRemote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', targetRef]);
@@ -662,6 +688,7 @@ export class ContractPublicationService {
       pagePrefix: this.deps.pagePrefix,
       artifacts: this.deps.artifacts,
       readGitEvidence: this.deps.readGitEvidence,
+      verifyRunInputs: this.deps.verifyRunInputs,
     });
     if (context.phase === 'w2') {
       const prior = state.contracts?.publications.get(taskId);

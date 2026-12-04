@@ -1427,6 +1427,14 @@ export class KanbanService {
     this.reviewCompletionPreflight = hook;
   }
 
+  async verifyReviewInputs(task: Task): Promise<Extract<GateV2Outcome, { ok: false }> | null> {
+    if (!this.reviewCompletionPreflight) return {
+      ok: false, kind: 'needs-evidence', code: 'review-current-input-verification-unavailable',
+      paths: ['verification'], evidenceRefs: [], nextAction: 'Restore the production review input verifier',
+    };
+    return this.reviewCompletionPreflight(task);
+  }
+
   /** Inject the reviewed content-addressed store used to persist immutable DT ReviewResults. */
   setContractArtifactStore(store: ContractArtifactStore | null): void {
     this.contractArtifacts = store;
@@ -5385,7 +5393,7 @@ export class KanbanService {
             const planValidation = validatePlan(planCandidate, policy);
             if (!planValidation.ok) {
               errors.push(descriptorIssue('p', metadata,
-                `execution_plan.${planValidation.paths[0] ?? '$'} is invalid (${planValidation.code})`));
+                `execution_plan.${planValidation.paths[0] ?? '$'} is invalid (${planValidation.code}). ${planValidation.nextAction}`));
             } else {
               const planRef: Ref = {
                 id: 'plan-' + task.id,
@@ -5756,6 +5764,9 @@ export class KanbanService {
           : null
       );
       if (executionContractV2 && (t.assignee === 'pt' || t.assignee === 'dt')) {
+        if (t.assignee === 'dt' && !this.reviewCompletionPreflight) {
+          throw new Error('contract-v2 needs-evidence: review-current-input-verification-unavailable — Restore the production review input verifier');
+        }
         const providerPreflight = await this.reviewCompletionPreflight?.(t) ?? null;
         if (providerPreflight) {
           throw new Error(`contract-v2 ${providerPreflight.kind}: ${providerPreflight.code} — ${providerPreflight.nextAction}`);

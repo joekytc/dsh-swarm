@@ -1,7 +1,7 @@
 import type { BoardState, Task } from './types.js';
 import type { Ref } from './execution-contract.js';
 import { canonicalDigest } from './execution-contract.js';
-import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from './current-review-evidence.js';
+import { currentReviewDeliveryCommit } from './current-review-evidence.js';
 import { contractW3PublicationBlockers } from './review-target.js';
 import { isReplacedTask } from './task-parents.js';
 
@@ -85,8 +85,8 @@ export function selectFinalDParent(
     const probeState = { ...state, tasks: new Map(state.tasks).set(probeId, probe) };
     const blockers = contractW3PublicationBlockers(probeState, probeId);
     if (blockers.length !== 1 || !blockers[0]!.includes('cannot be independently read')) return false;
-    const digests = currentReviewEvidenceDigests(selectCurrentReviewEvidence(state, chainId, parent.id, policyRef, planRef));
-    if (digests.length !== 1 || record.target.kind !== 'delivery' || record.target.codeDigest !== digests[0]) return false;
+    const commit = currentReviewDeliveryCommit(state, chainId, parent.id, policyRef, planRef);
+    if (!commit || record.target.kind !== 'delivery' || record.target.codeDigest !== commit) return false;
     const events = state.events.filter(event => event.chainId === chainId && event.taskId === dt.id
       && event.kind === 'contract/review-recorded');
     const payload = events[0]?.payload as { review?: unknown } | undefined;
