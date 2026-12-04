@@ -46,6 +46,7 @@ export interface TurnEndInfo {
     kind: string;
     code: string | null;
     message: string | null;
+    cancellationSource?: string;
 }
 export declare function turnEndOf(e: unknown): TurnEndInfo | null;
 /** 会话内最后一次 agent-preset/selected 的 preset id（如 'kanban-w'）；无该事件返回 null。 */

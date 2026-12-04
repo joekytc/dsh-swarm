@@ -7,6 +7,8 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { approvedPolicyAdmission, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 
 async function runningTask() {
   const dir = mkdtempSync(join(tmpdir(), 'wd-'));
@@ -46,29 +48,64 @@ describe('Watchdog', () => {
       expect(state.tasks.get(t.id)!.status).toBe('failed');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  it('circuit-breaks after max retries via dispatcher re-dispatch (P0-5 semantics)', async () => {
+  /** Legacy chains are frozen: a stale legacy card becomes `failed` once and is
+   *  never re-dispatched or circuit-broken, because the dispatcher no longer
+   *  starts work on non-V2 chains. */
+  it('does not re-dispatch or circuit-break a stale legacy card', async () => {
     const { svc, dir, t } = await runningTask();
     try {
       const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 2 });
       const dispatcher = makeDispatcher(svc, dir, wd, 2);
-      // 第 1 次：stale → failed（attempts=1，未达上限，不熔断）
       await wd.tick(Date.now() + 200_000);
       let state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('failed');
       expect(state.tasks.get(t.id)!.attempts).toBe(1);
-      // 调度器重派：failed → claim → running（真实重派路径，不再手工 claimTask）
+
       await dispatcher.tick();
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('running');
-      // 第 2 次：stale → failed（attempts=2）→ 达上限熔断 blocked(gave_up)
       await wd.tick(Date.now() + 400_000);
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('failed');
       await dispatcher.tick();
       state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-      expect(blockEv!.payload['reason']).toContain('gave_up');
+      // Frozen history: no re-dispatch, no gave_up block.
+      expect(state.tasks.get(t.id)!.status).toBe('failed');
+      expect(state.events.filter((e) => e.taskId === t.id && e.kind === 'task/blocked')).toEqual([]);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  /** Adopted V2 chains reject task/failed in projection. A stale V2 task must
+   *  become a runtime block, not throw out of the watchdog tick: the throw would
+   *  abort the whole dispatch round and leave every other task unscheduled. */
+  it('blocks a stale adopted-V2 task instead of throwing task/failed at projection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wd-v2-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'v2 watchdog', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, checklistContractVersion: 1,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const task = await seedV2TaskStateForDownstreamTest(svc, {
+        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await svc.claimTask(task.id, 'system');
+
+      const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 3 });
+      await expect(wd.tick(Date.now() + 200_000)).resolves.toBeUndefined();
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)!.status).toBe('blocked');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/failed')).toEqual([]);
+      const blocked = state.events.find(event => event.taskId === task.id && event.kind === 'task/blocked')!;
+      expect(String(blocked.payload['reason'])).toContain('stale-reclaim');
+      // The V2 block must carry the disposition epoch the projection requires.
+      expect(blocked.payload['blockEpoch']).toMatchObject({ reasonDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,8 +1,7 @@
 // src/dispatcher/model-chain.ts
 import type { KanbanConfig } from '../config.js';
 import type { Role } from '../domain/types.js';
-import type { AgentModelOptions } from './dispatcher.js';
-import { buildModelCandidates } from './model-candidates.js';
+import { buildModelCandidates, type AgentModelOptions } from './model-candidates.js';
 import { agentPresetSelected } from './session-events.js';
 
 export interface ModelChainState {
@@ -85,7 +84,12 @@ export function installModelChainHooks(scope: unknown, deps: ModelChainHookDeps)
     const state = resolveState(agent, deps.getConfig());
     const cur = state?.candidates[state.index];
     if (!cur) return resolved;
-    return { ...resolved, provider: cur.provider, model: cur.model, reasoningEffort: cur.reasoningEffort ?? 'high' };
+    // 候选未带 thinking 等级 = 模型不接受该参数：剥掉上游已放置的 effort（回落 'high' 会被硬拒）。
+    if (cur.reasoningEffort === undefined) {
+      const { reasoningEffort: _stale, ...rest } = resolved;
+      return { ...rest, provider: cur.provider, model: cur.model };
+    }
+    return { ...resolved, provider: cur.provider, model: cur.model, reasoningEffort: cur.reasoningEffort };
   });
   const disposeError = scoped.on('agent/request-error', async (payload, next) => {
     const p = payload as { agent?: unknown; failure?: { code?: string; message?: string; status?: number } };

@@ -17,6 +17,38 @@ describe('task state machine', () => {
   it('rejects illegal transition', () => {
     expect(() => transitionTask('done', 'task/claimed')).toThrow(/illegal transition/);
   });
+  it('blocked illegal transitions relay the reason and wait for task-level human unblock', () => {
+    try {
+      transitionTask('blocked', 'task/completed');
+      throw new Error('expected transition to reject');
+    } catch (error) {
+      const message = String(error);
+      expect(message).toContain('blocked');
+      expect(message).toContain('kanban_comment');
+      expect(message).toContain('原因');
+      expect(message).toContain('所需操作');
+      expect(message).toContain('任务级人工恢复');
+      expect(message).toContain('先 claim 进入 running');
+      expect(message).toContain('不要重试');
+      expect(message).not.toContain('链级恢复');
+    }
+  });
+  it('ready cannot complete until it is claimed into running', () => {
+    try {
+      transitionTask('ready', 'task/completed');
+      throw new Error('expected transition to reject');
+    } catch (error) {
+      expect(String(error)).toContain('先 claim 进入 running 再 complete');
+    }
+  });
+  it('runtime interruption and retry keep V2 recovery transitions explicit', () => {
+    expect(transitionTask('running', 'runtime/interrupted')).toBe('interrupted');
+    expect(transitionTask('ready', 'runtime/interrupted')).toBe('interrupted');
+    expect(transitionTask('interrupted', 'runtime/round-opened')).toBe('ready');
+    expect(transitionTask('running', 'runtime/retry-scheduled')).toBe('ready');
+    expect(() => transitionTask('done', 'runtime/interrupted')).toThrow(/illegal transition/);
+    expect(() => transitionTask('blocked', 'runtime/round-opened')).toThrow(/illegal transition/);
+  });
 });
 
 describe('chain and spec card machines', () => {
@@ -24,6 +56,11 @@ describe('chain and spec card machines', () => {
     expect(transitionChain('planning', 'chain/executing')).toBe('executing');
     expect(transitionChain('executing', 'chain/completed')).toBe('completed');
     expect(() => transitionChain('planning', 'chain/completed')).toThrow(/illegal transition/);
+  });
+  it('requires an awaiting confirmation state before a D chain can complete', () => {
+    expect(transitionChain('executing', 'chain/merge-requested')).toBe('awaiting-merge-confirm');
+    expect(transitionChain('awaiting-merge-confirm', 'chain/completed')).toBe('completed');
+    expect(() => transitionChain('awaiting-merge-confirm', 'chain/blocked')).toThrow(/illegal transition/);
   });
   it('spec card draft → approved', () => {
     expect(transitionSpecCard('draft', 'spec-card/approved')).toBe('approved');

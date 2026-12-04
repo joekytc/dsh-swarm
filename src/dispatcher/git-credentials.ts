@@ -1,5 +1,6 @@
 // src/dispatcher/git-credentials.ts
 import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 
 /**
  * D(execute) git 凭据注入：使 D 会话的 git ls-remote/push 可用。
@@ -58,9 +59,31 @@ export function gitAuthHeader(pat: string): string {
  * D 仍可执行；用户自带凭据/SSH 的仓库不受影响）。
  */
 export function injectGitCredentials(repoDir: string, pat: string): { ok: boolean; detail: string } {
+  let canonicalRepoDir: string;
+  try {
+    canonicalRepoDir = realpathSync(repoDir);
+  } catch {
+    return { ok: false, detail: 'target directory is missing or unresolved (no http remote origin)' };
+  }
+
+  let canonicalGitRoot: string;
+  try {
+    const gitRoot = execFileSync('git', ['-C', canonicalRepoDir, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    canonicalGitRoot = realpathSync(gitRoot);
+  } catch {
+    return { ok: false, detail: 'target is not a resolvable git repository root (no http remote origin)' };
+  }
+  // Reject nested directories before Git can inherit an ancestor repository's origin/config.
+  if (canonicalGitRoot !== canonicalRepoDir) {
+    return { ok: false, detail: 'target is not the exact git repository root' };
+  }
+
   const targets: string[] = [];
   try {
-    const url = execFileSync('git', ['-C', repoDir, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
+    const url = execFileSync('git', ['-C', canonicalRepoDir, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
     if (url.startsWith('http://') || url.startsWith('https://')) targets.push(url);
   } catch {
     // 非 git 仓库或无 origin：注入目标为空
@@ -70,7 +93,7 @@ export function injectGitCredentials(repoDir: string, pat: string): { ok: boolea
     const header = gitAuthHeader(pat);
     for (const target of targets) {
       // git config <section>.<subsection>.<variable>：http.<url>.extraheader
-      execFileSync('git', ['-C', repoDir, 'config', '--local', `http.${target}.extraheader`, header]);
+      execFileSync('git', ['-C', canonicalRepoDir, 'config', '--local', `http.${target}.extraheader`, header]);
     }
     return { ok: true, detail: targets.join(',') };
   } catch (err) {

@@ -1,0 +1,650 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import type { KanbanEvent } from '../../src/domain/types.js';
+import {
+  runtimeAttemptKey, runtimeTargetKey,
+  type RuntimeActivationContext, type RuntimeIdentity, type RuntimeInterruption, type RuntimeTarget, type RuntimeRound,
+} from '../../src/domain/runtime-execution.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
+import { bindRuntimeIdentity, markRuntimeAgentQuiescent } from '../../src/services/runtime-identity-binding.js';
+import { RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.js';
+import { reconcileOrphanRunningTasks } from '../../src/dispatcher/reconcile.js';
+import { classifyTurnError } from '../../src/dispatcher/agent-runner.js';
+import type { RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
+
+const temporaryDirs: string[] = [];
+
+function fakeQuiescenceHost(sessionId: string, present = true) {
+  const agent = {
+    id: sessionId,
+    status: 'running' as string,
+    cancelCount: 0,
+    cancelOptions: undefined as { keepInbox?: boolean } | undefined,
+    cancel(_cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) {
+      this.cancelCount += 1;
+      this.cancelOptions = options;
+      this.status = 'idle';
+    },
+    whenIdle: async () => undefined,
+  };
+  const host: RuntimeQuiescenceHost = {
+    agents: {
+      get: id => present && id === agent.id ? agent : undefined,
+      list: () => present ? [agent] : [],
+      isOwnedBy: () => false,
+    },
+    ...(present ? { terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false } } : {}),
+    jobs: {
+      list: () => [],
+      kill: () => 'already-finished',
+      wait: async (id, _timeout, owner) => ({ id, owner, status: 'completed' }),
+    },
+    subagents: { listDescendants: async () => [] },
+  };
+  return { host, agent };
+}
+
+class RecordingEventStore extends FileEventStore {
+  readonly batches: Array<Array<Omit<KanbanEvent, 'seq'>>> = [];
+
+  override async appendBatch(events: Omit<KanbanEvent, 'seq'>[]): Promise<KanbanEvent[]> {
+    this.batches.push([...events]);
+    return super.appendBatch(events);
+  }
+}
+
+async function v2TaskService() {
+  const dir = mkdtempSync(join(tmpdir(), 'runtime-control-'));
+  temporaryDirs.push(dir);
+  const fixture = contractFixture();
+  temporaryDirs.push(fixture.tempDir);
+  const store = new RecordingEventStore(join(dir, 'events'));
+  const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+  const approval = {
+    ...fixture.index.approvals.get('approval-a')!,
+    candidateDigest: fixture.policy.ref.digest,
+    context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+  };
+  const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+  const chain = await service.createChain({
+    title: 'runtime recovery target',
+    ownerSessionId: 'owner',
+    workspaceDir: fixture.tempDir,
+    executionContractVersion: 2,
+    v2Admission: admission.v2Admission,
+    approvedPolicy: admission.approvedPolicy,
+  }, 'human');
+  const card = await service.createSpecCard(chain.id, {
+    problem: 'Runtime recovery', solution: 'Continue the same V2 task safely',
+    user_stories: [], impl_decisions: [], testing: 'Automated service checks', out_of_scope: 'Legacy migration',
+  }, 'human');
+  await service.approveSpecCard(card.id, 'human');
+  const task = await createDownstreamFixtureTask(service, {
+    chainId: chain.id, title: 'PT task', assignee: 'pt', mode: 'review-plan',
+  }, 'v');
+  return { service, store, eventDir: join(dir, 'events'), chain, task, target: { kind: 'task' as const, chainId: chain.id, taskId: task.id } };
+}
+
+afterEach(() => {
+  for (const dir of temporaryDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('KanbanService runtime lifecycle', () => {
+  it('continues an unknown-confidence interruption only after verifying the exact host is quiet', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.interruptRuntime(identity, {
+      id: 'unknown-reservation', identity, target, code: 'activity-unknown',
+      category: 'runtime-assembly', source: 'host', confidence: 'unknown',
+      detail: 'Conflicting attempt reservations require host activity verification.', evidenceRefs: [],
+    });
+    const input = { requestId: 'unknown-continue', target, expectedInterruptionId: 'unknown-reservation' };
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const unavailableHost = { ...host, agents: { ...host.agents, get: () => { throw new Error('unavailable'); } } };
+    const before = store.readAllSync();
+    expect(await runtimeControlFor(service).continueFromBoard(input, unavailableHost)).toMatchObject({
+      ok: false, code: 'activity-unknown',
+    });
+    expect(store.readAllSync()).toEqual(before);
+    expect(await runtimeControlFor(service).continueFromBoard(input, host)).toMatchObject({ ok: true });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+    expect(service.snapshotSync().events.findLast(event => event.kind === 'runtime/continue-requested')?.payload)
+      .toMatchObject({ quiescence: { kind: 'host-agent', evidence: { sessionId: identity.sessionId } } });
+  });
+
+  it('reserves one attempt across two services sharing an event file', async () => {
+    const { service, eventDir, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const other = new KanbanService(new FileEventStore(eventDir), undefined, undefined, undefined, () => 'open');
+    const results = await Promise.all([
+      service.reserveRuntimeAttempt(target, round.id),
+      other.reserveRuntimeAttempt(target, round.id),
+    ]);
+    expect(results[0]).toEqual(results[1]);
+    expect(service.snapshotSync().events.filter(event => event.kind === 'runtime/attempt-reserved')).toHaveLength(1);
+  });
+
+  it('continues an interrupted card from its bound role session after Host quiescence', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'card-local-continue';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'gate', confidence: 'verified',
+      detail: 'lint coverage adapter unavailable', evidenceRefs: [],
+    });
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+
+    const result = await runtimeControlFor(service).continueFromRoleUser({
+      sessionId: identity.sessionId,
+      rpcId: 'role-rpc-1',
+      messageId: 'role-message-1',
+      target,
+      expectedInterruptionId: interruptionId,
+      continuationNote: '继续本卡',
+    }, host);
+
+    expect(result).toMatchObject({ ok: true, roundId: expect.any(String), delivery: 'dispatch' });
+    const state = service.snapshotSync();
+    expect(state.runtime.attempts.get(runtimeAttemptKey(identity))?.status).toBe('settled');
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    expect(current).toMatchObject({ roundId: (result as { roundId: string }).roundId, attemptId: null, interruptionId: null });
+    const receipt = state.runtime.continueReceipts.get('role-user:role-rpc-1:role-message-1');
+    expect(receipt).toMatchObject({
+      sourceKind: 'role-user', expectedInterruptionId: interruptionId,
+      continuationNote: '继续本卡', roundId: (result as { roundId: string }).roundId,
+    });
+    expect(receipt?.quiescence?.kind).toBe('host-agent');
+    expect(agent.cancelCount).toBe(1);
+    expect(state.tasks.get(task.id)?.status).toBe('ready');
+  });
+
+  it('rejects card-local continuation from a session not bound to the task', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'wrong-card-session';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'gate', confidence: 'verified',
+      detail: 'adapter unavailable', evidenceRefs: [],
+    });
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+
+    const result = await runtimeControlFor(service).continueFromRoleUser({
+      sessionId: 'another-role-session', rpcId: 'role-rpc-2', messageId: 'role-message-2',
+      target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: false, code: 'permission-denied' });
+    expect(agent.cancelCount).toBe(0);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+  });
+
+  it.each(['runner-interrupted: process restarted', 'model-unavailable: insufficient balance'])('continues the exact historical environment block: %s', async reason => {
+    const { service, task, target, eventDir } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, reason, 'system');
+    const block = service.snapshotSync().events.findLast(event => event.taskId === task.id && event.kind === 'task/blocked')!;
+    const epoch = (block.payload.blockEpoch as { id: string }).id;
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId, !reason.startsWith('runner-interrupted'));
+    bindRuntimeIdentity(agent, identity);
+    const input = { requestId: 'environment-continue', taskId: task.id, expectedBlockEpochId: epoch,
+      disposition: 'continue' as const, reason: 'Environment restored; retry the original task' };
+    const control = runtimeControlFor(service);
+    expect(await control.applyBlockedDispositionFromBoard(input, 'board-peer', host)).toMatchObject({ ok: true });
+    expect(await control.applyBlockedDispositionFromBoard(input, 'board-peer', host)).toMatchObject({ ok: true });
+    expect(service.snapshotSync().events.filter(event => event.taskId === task.id && event.kind === 'task/unblocked')).toHaveLength(1);
+    expect(new KanbanService(new FileEventStore(eventDir)).snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+  });
+
+  it('records a restart as an interruption and continues the original session', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await reconcileOrphanRunningTasks(service, service.snapshotSync().tasks.values(), '/private/tmp/dsh-restart-test.log');
+    const state = service.snapshotSync();
+    expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+    expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
+    const interruption = state.runtime.currentByTarget.get(JSON.stringify(['task', task.chainId, task.id]))?.interruptionId;
+    expect(interruption).toBeTruthy();
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    expect(await runtimeControlFor(service).continueFromBoard({ requestId: 'restart-continue', target,
+      expectedInterruptionId: interruption! }, host)).toMatchObject({ ok: true });
+    expect(service.snapshotSync().tasks.get(task.id)?.sessionId).toBe(identity.sessionId);
+  });
+
+  it.each(['insufficient balance', '402 payment required', '余额不足', 'credit balance is too low'])('classifies provider billing failures as recoverable: %s', message => {
+    expect(classifyTurnError(null, message)).toBe('transient');
+  });
+  it('refuses to persist a generic environment blocker that has no release path', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+
+    // A generic environment obstacle is an interruption, not a blocked card:
+    // the blocked-disposition path has no verified condition adapter for it,
+    // so a blocked card would have no release route at all.
+    await expect(service.blockRuntimeTask(identity, 'host-side work must stop before retry', 'environment-unavailable'))
+      .rejects.toThrow(/environment-unavailable.*interruption|must be recorded as an interruption/i);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).not.toBe('blocked');
+  });
+
+  it('persists ready → reserved → active → interrupted without pre-reporting running', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const runtime = service as unknown as {
+      openRuntimeRound(target: RuntimeTarget): Promise<RuntimeRound>;
+      reserveRuntimeAttempt(target: RuntimeTarget, roundId: string): Promise<RuntimeIdentity>;
+      activateRuntimeAttempt(identity: RuntimeIdentity, turn: number, step: number, sessionStartSeq: number, signal: AbortSignal, context: RuntimeActivationContext): Promise<void>;
+      interruptRuntime(identity: RuntimeIdentity, reason: RuntimeInterruption): Promise<void>;
+    };
+    expect(runtime.openRuntimeRound).toBeTypeOf('function');
+    expect(runtime.reserveRuntimeAttempt).toBeTypeOf('function');
+    expect(runtime.activateRuntimeAttempt).toBeTypeOf('function');
+    expect(runtime.interruptRuntime).toBeTypeOf('function');
+
+    const round = await runtime.openRuntimeRound(target);
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+
+    const identity = await runtime.reserveRuntimeAttempt(target, round.id);
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+    expect((await service.snapshot()).runtime.attempts.get(JSON.stringify([
+      JSON.stringify(['task', target.chainId, task.id]), round.id, identity.attemptId, identity.sessionId,
+    ]))?.status).toBe('reserved');
+
+    await runtime.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('running');
+    expect(store.batches.at(-1)?.map(event => event.kind)).toEqual(['task/claimed', 'runtime/attempt-started']);
+
+    const interruption: RuntimeInterruption = {
+      id: 'interrupt-cancelled',
+      identity,
+      target,
+      code: 'user-cancelled',
+      category: 'environment-unavailable',
+      source: 'host',
+      confidence: 'verified',
+      detail: 'cancelled by user',
+      evidenceRefs: ['host:turn-1'],
+    };
+    await runtime.interruptRuntime(identity, interruption);
+
+    const state = await service.snapshot();
+    expect(state.tasks.get(task.id)?.status).toBe('interrupted');
+    expect(state.runtime.attempts.get(JSON.stringify([
+      JSON.stringify(['task', target.chainId, task.id]), round.id, identity.attemptId, identity.sessionId,
+    ]))?.status).toBe('settled');
+    expect(store.batches.at(-1)?.map(event => event.kind)).toEqual(['runtime/attempt-ended', 'runtime/interrupted']);
+
+    runtimeControlFor(service);
+    const forged = {
+      controlId: 'board:forged',
+      origin: 'board',
+      action: 'continue-runtime',
+      ownerSessionId: 'owner',
+      messageId: 'forged',
+      target,
+      expectedInterruptionId: interruption.id,
+      qualityScope: [],
+    };
+    const denied = await service.continueRuntime({
+      requestId: 'forged',
+      target,
+      expectedInterruptionId: interruption.id,
+    }, forged as never);
+    expect(denied).toMatchObject({ ok: false, code: 'permission-denied' });
+    expect((await service.snapshot()).runtime.rounds.size).toBe(1);
+  });
+
+  it('continues from a current main-session RPC and rejects a different session owner', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruption: RuntimeInterruption = {
+      id: 'main-user-interruption', identity, target, code: 'user-cancelled',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'cancelled by user', evidenceRefs: [],
+    };
+    await service.interruptRuntime(identity, interruption);
+    const events = new RuntimeUserInputEvidence();
+    events.observe('owner', {
+      type: 'user/message', seq: 20,
+      data: { id: 'user-message-20', role: 'user', source: { kind: 'user', rpcId: 'rpc-20' },
+        content: [{ type: 'text', text: `/kanban-continue ${target.chainId} task ${task.id} interruption ${interruption.id}` }] },
+    });
+    events.observe('owner', {
+      type: 'tool/call', seq: 21,
+      data: { turn: 2, step: 1, callId: 'call-21', name: 'kanban_continue', arguments: '{}' },
+    });
+    const control = runtimeControlFor(service);
+    const proof = events.resolve('owner', 'call-21', 'kanban_continue');
+    expect(proof).not.toBeNull();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const denied = await control.continueFromMainUser({
+      ...proof!, sessionId: 'other-session',
+    }, host);
+    expect(denied).toMatchObject({ ok: false, code: 'permission-denied' });
+
+    const result = await control.continueFromMainUser(proof!, host);
+    expect(result).toMatchObject({ ok: true, delivery: 'dispatch' });
+    expect(agent.cancelCount).toBe(1);
+    const replay = await control.continueFromMainUser(proof!, host);
+    expect(replay).toMatchObject({ ok: true, roundId: expect.any(String) });
+    if (!result.ok || !replay.ok) throw new Error('main-session continuation replay must succeed');
+    expect(replay.roundId).toBe(result.roundId);
+    expect(agent.cancelCount).toBe(1);
+    const state = await service.snapshot();
+    expect(state.tasks.get(task.id)?.status).toBe('ready');
+    expect(state.runtime.continueReceipts.get(proof!.rpcId)).toMatchObject({ sourceKind: 'main-user' });
+  });
+
+  it('exposes raw user text only for the exact latest user message and matching tool call', () => {
+    const events = new RuntimeUserInputEvidence();
+    const resolveMessage = (events as unknown as { resolveMessage?: (sessionId: string, callId: string, toolName: string) => unknown }).resolveMessage;
+    expect(resolveMessage).toBeTypeOf('function');
+    events.observe('owner', {
+      type: 'user/message', seq: 30,
+      data: { id: 'approval-message-30', role: 'user', source: { kind: 'user', rpcId: 'rpc-30' },
+        content: [{ type: 'text', text: '确认本次策略补充' }] },
+    });
+    events.observe('owner', {
+      type: 'tool/call', seq: 31,
+      data: { callId: 'save-31', name: 'planning_checklist_save', arguments: '{}' },
+    });
+    expect(resolveMessage?.call(events, 'owner', 'save-31', 'planning_checklist_save')).toEqual({
+      sessionId: 'owner', rpcId: 'rpc-30', messageId: 'approval-message-30', callId: 'save-31',
+      toolName: 'planning_checklist_save', userSeq: 30, callSeq: 31, text: '确认本次策略补充',
+    });
+    expect(resolveMessage?.call(events, 'other-session', 'save-31', 'planning_checklist_save')).toBeNull();
+    expect(resolveMessage?.call(events, 'owner', 'save-31', 'planning_prefetch')).toBeNull();
+
+    events.observe('owner', {
+      type: 'user/message', seq: 32,
+      data: { id: 'question-reply-32', role: 'user', source: { kind: 'user-question-reply', callId: 'old-question' },
+        content: [{ type: 'text', text: '确认本次策略补充' }] },
+    });
+    events.observe('owner', {
+      type: 'tool/call', seq: 33,
+      data: { callId: 'save-33', name: 'planning_checklist_save', arguments: '{}' },
+    });
+    expect(resolveMessage?.call(events, 'owner', 'save-33', 'planning_checklist_save')).toBeNull();
+  });
+
+  it('continues an environment interruption on the same card through the board continuation path', async () => {
+    const { service, store, eventDir, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    // An environment obstacle is an interruption, so the same card continues on
+    // itself: the user confirms the continuation and the card gets a new runtime
+    // round. No condition-resolution proof is required, but old Host activity
+    // must be stopped and recorded before the new round opens.
+    const interruptionId = 'interruption-env-1';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
+
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const control = runtimeControlFor(service) as unknown as {
+      continueFromBoard(input: {
+        requestId: string;
+        target: RuntimeTarget;
+        expectedInterruptionId: string;
+        continuationNote?: string;
+      }, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; roundId?: string; code?: string }>;
+    };
+    const input = {
+      requestId: 'board-continue-1',
+      target,
+      expectedInterruptionId: interruptionId,
+      continuationNote: 'Resume with the recorded diagnosis and continue fixing the task.',
+    };
+    const beforeStale = store.batches.length;
+    const stale = await control.continueFromBoard({ ...input, expectedInterruptionId: 'unknown-interruption' }, host);
+    expect(stale).toMatchObject({ ok: false, code: 'stale-interruption' });
+    expect(agent.cancelCount).toBe(0);
+    expect(store.batches).toHaveLength(beforeStale);
+
+    const result = await control.continueFromBoard(input, host);
+    expect(result).toMatchObject({ ok: true, roundId: expect.any(String) });
+    expect(agent.cancelCount).toBe(1);
+    const eventCount = store.readAllSync().length;
+    const replay = await control.continueFromBoard(input, host);
+    // Replaying the same requestId is idempotent: it returns the same round
+    // and does not open a second one.
+    expect(replay).toMatchObject({ ok: true, roundId: result.roundId });
+    expect(agent.cancelCount).toBe(1);
+    expect(store.readAllSync()).toHaveLength(eventCount);
+
+    const state = await service.snapshot();
+    expect(state.tasks.get(task.id)?.status).toBe('ready');
+    expect(state.tasks.get(task.id)?.attempts).toBe(0);
+    expect(state.runtime.rounds.size).toBe(2);
+    expect(store.batches.at(-1)?.map(event => event.kind)).toEqual(['runtime/continue-requested', 'runtime/round-opened']);
+    const continuation = state.events.at(-2);
+    expect(continuation?.kind).toBe('runtime/continue-requested');
+    expect(continuation?.payload).toMatchObject({
+      requestId: 'board-continue-1', target, expectedInterruptionId: interruptionId,
+      sourceKind: 'board', continuationNote: input.continuationNote,
+      quiescence: { kind: 'host-agent', evidence: { sessionId: identity.sessionId, agentId: identity.sessionId, liveDescendantAgentIds: [] } },
+    });
+
+    const restored = new KanbanService(new FileEventStore(eventDir), undefined, undefined, undefined, () => 'open');
+    const replayed = await restored.snapshot();
+    expect(replayed.tasks.get(task.id)?.status).toBe('ready');
+    expect(replayed.runtime.rounds.size).toBe(2);
+    expect(replayed.events.at(-2)?.payload).toEqual(continuation?.payload);
+  });
+
+  it('does not release an unverified permission blocker merely because the Host is quiet', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockRuntimeTask(identity, 'required permission has not been granted', 'permission-denied');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const result = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'unverified-permission', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Try despite the missing permission',
+    }, 'authenticated-board-peer', host);
+    expect(result).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(agent.cancelCount).toBe(0);
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+  });
+
+  it('continues a stale-reclaim block using the runtime condition proof', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+    await service.settleRuntimeAttempt(identity, 'failure', [], {
+      code: 'task-blocked', category: 'session-protocol', detail: 'stale-reclaim',
+    });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+
+    const result = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'stale-reclaim-continue', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'heartbeat recovery verified',
+    }, 'authenticated-board-peer', host);
+
+    expect(result).toMatchObject({ ok: true, roundId: expect.any(String), disposition: 'continue' });
+    const receipt = service.snapshotSync().events.findLast(event => event.taskId === task.id && event.kind === 'task/unblocked');
+    expect(receipt?.payload.runtimeDisposition).toMatchObject({
+      blockEpochId: epoch,
+      condition: { kind: 'runtime-stale-reclaimed' },
+    });
+  });
+
+  it('keeps a V2 card interrupted when its exact Host Agent is unavailable', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-env-missing-agent';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    const control = runtimeControlFor(service) as unknown as {
+      continueFromBoard(input: {
+        requestId: string;
+        target: RuntimeTarget;
+        expectedInterruptionId: string;
+        continuationNote?: string;
+      }, host: RuntimeQuiescenceHost): Promise<{ ok: boolean; code?: string }>;
+    };
+    const before = store.readAllSync();
+    // A continuation does not need a verified condition: the user decides
+    // whether the environment is usable again. The absent Agent is accepted
+    // only after the Host job and descendant inventories are checked.
+    const result = await control.continueFromBoard({
+      requestId: 'board-continue-missing-agent', target, expectedInterruptionId: interruptionId,
+      continuationNote: 'Try only after Host is quiet.',
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+    expect((await service.snapshot()).runtime.rounds.size).toBe(2);
+    expect(store.readAllSync().length).toBeGreaterThan(before.length);
+    expect(service.snapshotSync().runtime.continueReceipts.get('board-continue-missing-agent')?.quiescence)
+      .toMatchObject({ kind: 'host-agent', evidence: { agentPresence: 'absent', stoppedJobIds: [] } });
+  });
+
+  it('keeps a card interrupted when a missing Agent still has an unsettled owned job', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-orphan-job';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'host-side work must stop before retry', evidenceRefs: [],
+    });
+    const job = { id: 'bash-orphan', owner: identity.sessionId, status: 'running' };
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    host.jobs = {
+      list: owner => owner === identity.sessionId ? [{ ...job }] : [],
+      kill: () => 'requested',
+      wait: async id => ({ id, owner: identity.sessionId, status: 'running' }),
+    };
+    const before = service.snapshotSync().events.length;
+    const control = runtimeControlFor(service);
+    const result = await control.continueFromBoard({
+      requestId: 'board-continue-orphan-job', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: false, code: 'activity-unknown' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
+  it('continues when the same Host Agent has already rebound to a newer attempt', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-rebound-agent';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'tool-limit',
+      category: 'session-protocol', source: 'tool', confidence: 'verified',
+      detail: 'runtime per-round tool budget exhausted', evidenceRefs: [],
+    });
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    const nextIdentity = { ...identity, roundId: 'round-after-rebind', attemptId: 'attempt-after-rebind' };
+    bindRuntimeIdentity(agent, identity);
+    expect(markRuntimeAgentQuiescent(agent, identity)).toBe(true);
+    bindRuntimeIdentity(agent, nextIdentity);
+
+    const result = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'board-continue-after-rebind', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+  });
+
+  it('continues after plugin reload loses the in-memory attempt binding', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const interruptionId = 'interruption-after-reload';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'tool-limit',
+      category: 'session-protocol', source: 'tool', confidence: 'verified',
+      detail: 'runtime per-round tool budget exhausted', evidenceRefs: [],
+    });
+    const { host } = fakeQuiescenceHost(identity.sessionId);
+
+    const result = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'board-continue-after-reload', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect((await service.snapshot()).tasks.get(task.id)?.status).toBe('ready');
+  });
+});

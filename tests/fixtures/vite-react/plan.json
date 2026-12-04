@@ -1,0 +1,25 @@
+{
+  "runner": "vitest",
+  "command": ["npx", "vitest", "run", "{testFile}"],
+  "source": "vitest.config.ts#test.include",
+  "devDependencies": {
+    "vitest": "3.2.4",
+    "@vitejs/plugin-react": "5.1.0",
+    "@testing-library/react": "16.1.0",
+    "jsdom": "26.1.0"
+  },
+  "writeFiles": [
+    {
+      "path": "vitest.config.ts",
+      "content": "import react from '@vitejs/plugin-react';\nexport default {\n  plugins: [react()],\n  test: { environment: 'jsdom', include: ['src/**/*.spec.ts'] },\n};\n",
+      "sha256": "26165056e0ec927b88ed238d289d6fe4eab5e1d89ab4953e7109d66226a288b4"
+    }
+  ],
+  "testFiles": ["src/greeting.spec.ts"],
+  "testSkeleton": "src/greeting.spec.ts",
+  "installCommand": [
+    "npm", "install", "--save-dev",
+    "vitest@3.2.4", "@vitejs/plugin-react@5.1.0", "@testing-library/react@16.1.0", "jsdom@26.1.0"
+  ],
+  "probeCommand": ["npx", "vitest", "--version"]
+}

@@ -1,0 +1,32 @@
+import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { expect, it } from 'vitest';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { KanbanService } from '../../src/domain/kanban-service.js';
+import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
+import { PlanningFactsStore } from '../../src/services/planning-facts-store.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+
+it('binds server-generated generations and verified artifacts to a session across restart', async () => {
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'facts-service-')));
+  const artifacts=new FileContractArtifactStore(root);
+  const make=()=>{ const s=new KanbanService(new FileEventStore(join(root,'kanban')), undefined, new PlanningScanJournal(join(root,'journal'))); s.setContractArtifactStore(artifacts); return s; };
+  const service=make(); const scope=await service.beginPlanningFacts('session-a','/repo');
+  const facts=new PlanningFactsStore(artifacts);
+  const partial={ok:true as const, manifest:{repo:{localPath:'/repo',dirtyFiles:[]},files:[]},tasks:[],partial:true,failedTasks:[{scope:'x',attempts:2,error:'failed'}]};
+  const a=await facts.save(scope,partial);
+  const b=await facts.save(scope,{...partial,degraded:['warning']});
+  await Promise.all([service.recordPlanningFacts(scope,a,'session-a'),service.recordPlanningFacts(scope,b,'session-a')]);
+  const recovered=await make().readPlanningFacts('session-a','/repo');
+  expect(recovered?.results).toEqual([partial,{...partial,degraded:['warning']}]);
+  expect(await service.readPlanningFacts('session-b','/repo')).toBeNull();
+  await expect(service.recordPlanningFacts(scope,a,'session-b')).rejects.toThrow();
+  const newer=await service.beginPlanningFacts('session-a','/repo');
+  expect(newer.generation).not.toBe(scope.generation);
+  await expect(service.recordPlanningFacts(scope,a,'session-a')).rejects.toThrow();
+  const ref=await facts.save(newer,partial);
+  await service.recordPlanningFacts(newer,ref,'session-a');
+  writeFileSync(join(root,ref.path),'{}');
+  await expect(make().readPlanningFacts('session-a','/repo')).rejects.toThrow();
+});

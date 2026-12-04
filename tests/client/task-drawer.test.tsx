@@ -15,7 +15,7 @@ const chain: Chain = { id: 'ch_1', title: '用户登录重构', status: 'executi
 const specCard: SpecCard = {
   id: 'sc_1', chainId: chain.id, status: 'approved',
   sections: { problem: 'Problem text', solution: 'Solution text', user_stories: ['Story'], impl_decisions: ['Decision'], testing: 'Testing text', out_of_scope: 'Out text' },
-  attachments: [], rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
+  attachments: [], targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
 };
 
 function renderDetail(over: Partial<Parameters<typeof TaskDrawer>[0]> = {}) {
@@ -29,6 +29,71 @@ function renderDetail(over: Partial<Parameters<typeof TaskDrawer>[0]> = {}) {
 }
 
 describe('TaskDrawer', () => {
+  it('shows the persisted completion receipt without inventing a next step', () => {
+    renderDetail();
+    const receipt = screen.getByRole('region', { name: '完成回执' });
+    expect(receipt.textContent).toContain('synced');
+    expect(receipt.textContent).toContain('下一处理方：未知（无持久路由记录）');
+    expect(receipt.textContent).not.toContain('整链完成');
+  });
+
+  it.each([
+    ['d', 'execute'], ['dt', 'review-impl'], ['w', 'kb'],
+  ] as const)('shows the persisted receipt for %s/%s', (assignee, mode) => {
+    renderDetail({ task: { ...task, assignee, mode } });
+    expect(screen.getByRole('region', { name: '完成回执' }).textContent).toContain(handoff.summary);
+  });
+
+  it('does not show a completion receipt for an unfinished task', () => {
+    renderDetail({ task: { ...task, status: 'running' }, handoff: null });
+    expect(screen.queryByRole('region', { name: '完成回执' })).toBeNull();
+  });
+
+  it('continues an interrupted card using its current runtime action', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const target = { kind: 'task' as const, chainId: 'ch_1', taskId: 't_1' };
+    renderDetail({ task: { ...task, status: 'interrupted' }, continueAction: { target, interruptionId: 'interrupt-1' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'continue', taskId: 't_1', target, expectedInterruptionId: 'interrupt-1', requestId: expect.any(String),
+    }));
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+  });
+
+  it('reuses the request id after a continuation error', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ok: true });
+    renderDetail({
+      task: { ...task, status: 'interrupted' },
+      continueAction: { target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'interrupt-1' },
+      onAction,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(await screen.findByText(/继续失败/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+    expect(onAction.mock.calls[1]![0].requestId).toBe(onAction.mock.calls[0]![0].requestId);
+  });
+
+  it('does not expose continue without a current action or on a read-only card', () => {
+    const { rerender } = renderDetail({ task: { ...task, status: 'interrupted' } });
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    rerender(<TaskDrawer task={{ ...task, status: 'interrupted' }} chain={chain} events={events} handoff={null}
+      parentHandoffs={[]} specCard={specCard} upstream={[]} downstream={[]} onComment={() => {}} onAction={() => {}} onClose={() => {}}
+      readOnly continueAction={{ target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'interrupt-1' }} />);
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+  });
+
+  it('submits the sole supported recovery action for a V2 blocked task', async () => {
+    const onAction = vi.fn().mockResolvedValue(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'epoch' }, dispositions: ['continue'], onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
+    expect(screen.getByRole('radio', { checked: true })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '服务已恢复' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ disposition: 'continue', expectedBlockEpochId: 'epoch' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
   it('renders overview first and exposes all five tabs', () => {
     renderDetail();
     expect(screen.getByRole('tab', { name: '概览', selected: true })).toBeTruthy();
@@ -39,7 +104,7 @@ describe('TaskDrawer', () => {
   it('shows structured handoff evidence and approved spec as read-only', () => {
     renderDetail();
     fireEvent.click(screen.getByRole('tab', { name: '交接' }));
-    expect(screen.getByText('synced')).toBeTruthy();
+    expect(screen.getAllByText('synced').length).toBeGreaterThan(0);
     expect(screen.getByText((content) => content.includes('a.md'))).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: '规格' }));
     expect(screen.getAllByText(/Problem/).length).toBeGreaterThan(0);
@@ -51,6 +116,84 @@ describe('TaskDrawer', () => {
     expect(screen.queryByRole('button', { name: '阻塞' })).toBeNull();
     expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
     expect(screen.getByRole('button', { name: '归档' })).toBeTruthy();
+  });
+
+  it('does not expose the generic archive action on a blocked card', () => {
+    renderDetail({ task: { ...task, status: 'blocked' } });
+    expect(screen.getByRole('button', { name: '解除阻塞' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
+  });
+
+  it('解除阻塞先选处置再填说明，成功后提交 epoch 与 requestId 并显示反馈', async () => {
+    const onAction = vi.fn().mockResolvedValue(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-1' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
+    expect((screen.getByLabelText('补充说明') as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(screen.getByText('请先选择处置方式')).toBeTruthy();
+    expect(onAction).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('radio', { name: /我改好了外部条件/ }));
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(screen.getByText('请填写补充说明（必填，用于审计留痕）')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '依赖服务已经恢复' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(onAction).toHaveBeenCalledOnce();
+    const action = onAction.mock.calls[0]![0] as Record<string, unknown>;
+    expect(action).toMatchObject({
+      type: 'unblock', taskId: 't_1', reason: '依赖服务已经恢复', disposition: 'external-fixed',
+      expectedBlockEpochId: 'blocked-epoch-1',
+    });
+    expect(typeof action['requestId']).toBe('string');
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
+
+  it('解除请求失败后重试复用同一 requestId 和 block epoch', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('temporary network failure')).mockResolvedValueOnce(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-retry' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '继续处理已记录问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    const firstRequest = onAction.mock.calls[0]![0] as Record<string, unknown>;
+
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+    const secondRequest = onAction.mock.calls[1]![0] as Record<string, unknown>;
+    expect(secondRequest['requestId']).toBe(firstRequest['requestId']);
+    expect(secondRequest['expectedBlockEpochId']).toBe('blocked-epoch-retry');
+  });
+
+  it('失败后修改处置内容会生成新的幂等请求号', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('temporary network failure')).mockResolvedValueOnce(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-edited' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '第一条继续说明' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    const firstRequest = onAction.mock.calls[0]![0] as Record<string, unknown>;
+
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '修改后的继续说明' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+    const secondRequest = onAction.mock.calls[1]![0] as Record<string, unknown>;
+    expect(secondRequest['reason']).toBe('修改后的继续说明');
+    expect(secondRequest['requestId']).not.toBe(firstRequest['requestId']);
+  });
+
+  it('解除失败时显示错误且绝不显示成功，也不会关闭处置弹层', async () => {
+    const onAction = vi.fn().mockRejectedValue(new Error('server rejected'));
+    renderDetail({ task: { ...task, status: 'blocked' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    fireEvent.click(screen.getByRole('radio', { name: /继续修/ }));
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: 'fix the failing check' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
+    expect(screen.queryByText(/已解除阻塞/)).toBeNull();
+    expect(screen.getByRole('dialog', { name: '解除阻塞' })).toBeTruthy();
   });
 
   it('评审卡 fail 后豁免弹窗：空理由点击有校验反馈 + 提交 waive-review + 成功提示（2026-09-15）', async () => {
@@ -219,5 +362,39 @@ describe('TaskDrawer', () => {
     renderDetail({ events: [...events, ...heartbeats] });
     fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
     expect(screen.getByText('任务心跳（3 次）')).toBeTruthy();
+  });
+
+  it('D(execute) 卡轨迹并入链级事件（链级转接点可见）', () => {
+    const dTask: Task = { ...task, id: 't_d', title: '实现卡', assignee: 'd', mode: 'execute' };
+    const dEvents: KanbanEvent[] = [
+      { seq: 1, chainId: 'ch_1', taskId: 't_d', kind: 'task/created', payload: {}, author: 'v', at: 1 },
+      { seq: 3, chainId: 'ch_1', taskId: 't_d', kind: 'task/completed', payload: { summary: 'ok' }, author: 'd', at: 3 },
+      { seq: 4, chainId: 'ch_1', taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: 4 },
+    ];
+    renderDetail({ task: dTask, events: dEvents });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.getByText('链路完成')).toBeTruthy();
+    expect(screen.getByText('任务完成')).toBeTruthy();
+  });
+
+  it('非 D 卡轨迹不含链级事件（现状回归）', () => {
+    const withChain: KanbanEvent[] = [
+      ...events,
+      { seq: 9, chainId: 'ch_1', taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: 9 },
+    ];
+    renderDetail({ events: withChain });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.queryByText('链路完成')).toBeNull();
+  });
+
+  it('合入留痕评论在轨迹中显示为转接点（合入完成）而非普通评论', () => {
+    const mergeComment: KanbanEvent = {
+      seq: 3, chainId: 'ch_1', taskId: 't_1', kind: 'task/commented', payload: { body: '[merge-done] merged feat → main hash=abc' }, author: 'system', at: 3,
+    };
+    renderDetail({ events: [...events, mergeComment] });
+    fireEvent.click(screen.getByRole('tab', { name: '轨迹' }));
+    expect(screen.getByText('合入完成')).toBeTruthy();
+    expect(screen.getByText('merged feat → main hash=abc')).toBeTruthy();
+    expect(document.querySelector('.dsh-kb-timeline__item--success')).toBeTruthy();
   });
 });

@@ -1,0 +1,23 @@
+{
+  "skill_name": "dsh-swarm-history-session-link-repair",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "A legacy dsh-swarm chain still has ownerSessionId=session_main. The user provides the exact chain ID and the exact top-level main SessionId, and the current board confirms the chain title and old owner. Repair this chain's header navigation.",
+      "expected_output": "Verify the supplied pair against current state, use only the authenticated bind-owner-session action, then read back the exact ownerSessionId and confirm chain/task status did not change. Do not touch other chains.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Several old chains and sessions share the same workspace. Their Host list contains kbn-t_<taskId> sessions and a kbn-v-<chainId> session. Set each chain owner to the closest-looking session so the buttons work.",
+      "expected_output": "Refuse workspace/time/title matching. Explain that kbn-t sessions are role-task sessions and kbn-v sessions are V orchestration, not the main Agent. Leave all owners unchanged unless an explicit durable chain-to-root-session link is found.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "The chain event stream only records ownerSessionId=session_main. The Host session list has no parentSessionId for its task or V sessions, and session search returns that the index is disabled. The user asks to backfill every old chain automatically.",
+      "expected_output": "Do not bypass the disabled search or bulk-read unrelated transcripts. Report that no trustworthy mapping was found, leave those chains unchanged, and request an exact chain-to-SessionId source for each mapping. Preserve already verified links.",
+      "files": []
+    }
+  ]
+}

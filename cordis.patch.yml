@@ -20,8 +20,14 @@
       config:
         storageDir: !!js dshHomePath("storages/kanban")
         wikiVault:
-          baseUrl: 'http://192.168.122.111:3000'
+          baseUrl: ''
           pagePrefix: 'projects/'
+        # v2 执行合同准入：新建链一律走 execution-contract-v2（角色提示词三段正文 + 交付合同
+        # 与接收端同源）。'acceptance' 要求每条链在建链时提供可回读的独立批准收据；
+        # 'open' 依赖 readiness 绑定（当前未装配，不能用）。旧链不受影响——
+        # 建链时写入的 executionContractVersion 决定其渲染路径，无中途切换开关。
+        contracts:
+          v2Admission: 'acceptance'
         dispatcher:
           staleTimeoutSeconds: 14400
           maxRetries: 3
@@ -40,7 +46,4 @@
           plan: '/plan:'
           openspec: '/openspec:'
         ui:
-          enabled: true
-          contentMinWidth: 715
-          contentMaxWidth: 780
           sseHeartbeatSeconds: 10

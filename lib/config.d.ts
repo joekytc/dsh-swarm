@@ -1,5 +1,6 @@
 import Schema from '@deepseek-ai/schemastery';
 import type { Role } from './domain/types.js';
+import type { V2AdmissionMode } from './domain/execution-contract-version.js';
 /** 斜杠命令前缀路由（单一事实源）：plan/openspec/learning/send 已实现，run/changeset/archive 待落地时追加。 */
 export interface PrefixRoutes {
     plan: string;
@@ -13,6 +14,9 @@ export interface KanbanConfig {
     wikiVault: {
         baseUrl: string;
         pagePrefix: string;
+    };
+    contracts?: {
+        v2Admission: V2AdmissionMode;
     };
     roles: {
         models: Partial<Record<Role, {
@@ -51,17 +55,14 @@ export interface KanbanConfig {
         maxIndexEntries: number;
     };
     ui: {
-        enabled: boolean;
-        /** 看板宽度下界（px）。 */
-        contentMinWidth: number;
-        /** 看板宽度上界（px）。 */
-        contentMaxWidth: number;
         sseHeartbeatSeconds: number;
     };
     gates: {
         enabled: boolean;
         /** 单条命令超时（ms）。默认 600000（10min，vitest 冷启动余量）。到点 SIGKILL，非实际耗时。 */
         timeoutMs: number;
+        /** D 同一义务的真实 GREEN 失败预算；耗尽后等待人工裁决。默认 5。 */
+        maxTrueGreenFailures: number;
         /** 命令黑名单子串（命中即拒执行）。纵深防御：派生命令由系统从 tdd 生成，正常不触黑名单。 */
         forbidden: string[];
     };
@@ -104,5 +105,10 @@ export interface KanbanConfig {
      *  宿主 preset 体系演化/部署自定义模式 id 时改配置即可，无需改代码。
      *  写面仍由 wiki_write 工具内 assertAllowedWikiPagePath 六类命名空间白名单硬约束。 */
     wikiWritePresets: string[];
+    /** TDD bootstrap 只对 spike 验证过的栈自动执行；其余栈只回填计划，由 D 手动执行。 */
+    tddBootstrap: {
+        enabled: boolean;
+        verifiedStacks: string[];
+    };
 }
 export declare const Config: Schema<KanbanConfig>;

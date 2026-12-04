@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createBoardStore, type EventSourceLike } from '../../client/board-store.js';
 import type { Task } from '../../src/domain/types.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 
 function baseline(lastSeq = 0) {
   return { chains: [], tasks: [], specCards: [], handoffs: [], auditWarnings: [], events: [], lastSeq };
@@ -52,6 +53,43 @@ describe('board store', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it('hydrates persisted runtime adoption before folding the next SSE round event', async () => {
+    let source: EventSourceLike | undefined;
+    const runtime = {
+      adoptedChains: [['ch_v2', DEFAULT_RUNTIME_POLICY]],
+      rounds: [], attempts: [], retrySchedules: [], currentByTarget: [], interruptions: [],
+      continueReceipts: [], phaseCards: [], toolUses: [], toolResults: [], launches: [],
+      qualityWindows: [], qualityRunBindings: [], reworkBindings: [], completionIntents: [], finalization: [],
+    };
+    const wire = {
+      chains: [{
+        id: 'ch_v2', title: 'V2', status: 'executing', rootTaskId: null, specCardId: null,
+        ownerSessionId: 'owner', workspaceDir: '/repo', executionContractVersion: 2, createdAt: 1,
+      }],
+      tasks: [], specCards: [], handoffs: [], auditWarnings: [], events: [],
+      runtime, lastSeq: 10,
+    };
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify(wire), { status: 200 }));
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    await store.start();
+    source!.onmessage?.({
+      data: JSON.stringify({
+        seq: 11, chainId: 'ch_v2', taskId: null, kind: 'runtime/round-opened',
+        payload: {
+          target: { kind: 'orchestration', chainId: 'ch_v2', phase: 'p' },
+          roundId: 'round-p-1', previousRoundId: null, cause: 'initial',
+          controlRef: 'initial:phase-p', policySnapshot: DEFAULT_RUNTIME_POLICY,
+        },
+        author: 'system', at: 11,
+      }),
+      lastEventId: '11',
+    } as MessageEvent);
+
+    expect(store.getSnapshot().board?.runtime.rounds.get('round-p-1')?.target).toEqual({
+      kind: 'orchestration', chainId: 'ch_v2', phase: 'p',
+    });
+  });
+
   it('ignores duplicates and resyncs a seq gap', async () => {
     let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn()
@@ -77,21 +115,19 @@ describe('board store', () => {
   });
 
   it('stops and does not accept late events', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify(baseline(0)), { status: 200 }));
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     store.stop();
     expect(store.getSnapshot().lastSeq).toBe(0);
   });
 
   it('applies optimistic status and rolls back on failure', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
       if (String(url).startsWith('/kanban/board')) return new Response(JSON.stringify(baselineWithRunningTask()), { status: 200 });
       throw new Error('action failed');
     });
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     await expect(store.postAction({ type: 'block', taskId: 't_1' })).rejects.toThrow('action failed');
     expect(store.getSnapshot().board?.tasks.get('t_1')?.status).toBe('running');
@@ -100,12 +136,11 @@ describe('board store', () => {
   });
 
   it('keeps the optimistic status when the action succeeds', async () => {
-    let source: EventSourceLike | undefined;
     const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
       if (String(url).startsWith('/kanban/board')) return new Response(JSON.stringify(baselineWithRunningTask()), { status: 200 });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     });
-    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => (source = fakeSource(url)) });
+    const store = createBoardStore({ fetchImpl, eventSourceFactory: (url) => fakeSource(url) });
     await store.start();
     await store.postAction({ type: 'block', taskId: 't_1' });
     expect(store.getSnapshot().board?.tasks.get('t_1')?.status).toBe('blocked');

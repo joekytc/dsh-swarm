@@ -1,0 +1,1068 @@
+import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { contractW3PublicationBlockers } from '../domain/review-target.js';
+import { validateContractReviewResult } from '../domain/review-result-validation.js';
+import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
+import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import {
+  canonicalDigest,
+  type ArtifactRef,
+  type ContractArtifactStore,
+  type ContractReviewRecord,
+  type PublicationRecord,
+  type PendingPublicationRecord,
+  type Ref,
+  type RunRecord,
+} from '../domain/execution-contract.js';
+import { resolveContract } from '../domain/contract-policy.js';
+import { buildRepoSlug } from '../domain/memory.js';
+import {
+  publicationKbUrl,
+  validateGitDelivery,
+  versionedPublicationPagePath,
+  type GitDelivery,
+} from '../domain/delivery-contract.js';
+import { isLocalKbPagePath } from '../wiki/page-path.js';
+import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
+import { WikiError } from '../wiki/wiki-vault-client.js';
+import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
+import { isSafeBranchName } from '../domain/gate-policy.js';
+import { redactGitError } from '../dispatcher/merge-git.js';
+import { resolveApprovedTargetBranch, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { checkRegisteredWorktree } from './worktree-binding.js';
+import type { BoardState, Task } from '../domain/types.js';
+import type { KanbanService } from '../domain/kanban-service.js';
+
+export type PublicationPhase = 'w2' | 'w3';
+
+/**
+ * 远端 KB writer 回读时可能在正文末尾补一个换行。比较写目标与回读正文时，
+ * 只容忍最多一个末尾 \n 差异；不 trim 空格/其它字符，避免掩盖真实内容改动。
+ */
+function samePublicationBody(written: string, readback: string): boolean {
+  if (written === readback) return true;
+  return written + '\n' === readback || written === readback + '\n';
+}
+
+/** 查找某次请求已落库的 written 检查点。 */
+function writtenPublicationOf(state: BoardState, taskId: string, requestId: string): PendingPublicationRecord | null {
+  const event = [...state.events].reverse().find(candidate =>
+    candidate.taskId === taskId
+    && candidate.kind === 'contract/publication-checkpoint'
+    && isRecord(candidate.payload)
+    && isRecord(candidate.payload['publication'])
+    && candidate.payload['publication']['requestId'] === requestId
+    && candidate.payload['publication']['step'] === 'written');
+  if (!event || !isRecord(event.payload) || !isRecord(event.payload['publication'])) return null;
+  const publication = event.payload['publication'] as unknown as PendingPublicationRecord;
+  const result = publication.result;
+  if (result?.complete !== true || result.path !== publication.pagePath || result.sha256 !== publication.contentDigest) return null;
+  return publication;
+}
+
+export interface PublicationWriter {
+  readonly baseUrl?: string;
+  write(pagePath: string, content: string): Promise<{ path: string }>;
+  read(pagePath: string): Promise<{ path: string; rawMd: string }>;
+}
+
+export interface TrustedGitEvidence {
+  delivery: GitDelivery;
+  resolvedCommit: string;
+  headSha: string;
+  branchMatchesHead: boolean;
+  commitInHead: boolean;
+  targetRepo: string;
+  targetBranch: string;
+  featureBranch: string;
+  targetRepoBound: boolean;
+  featureBranchVerified: boolean;
+  headExact: boolean;
+  changeSetExact: boolean;
+  remoteFeatureRef: string | null;
+  remoteCommit: string | null;
+  remoteFeatureExact: boolean | null;
+  chainBound: boolean;
+  remoteContainsCommit: boolean | null;
+}
+
+export type GitEvidenceReader = (input: {
+  state: BoardState;
+  chainId: string;
+  finalD: Task;
+  metadata: Readonly<Record<string, unknown>>;
+  requiredPush: boolean;
+}) => Promise<TrustedGitEvidence>;
+
+export interface TrustedPublicationContext {
+  task: Task;
+  phase: PublicationPhase;
+  sourceRefs: readonly Ref[];
+  pagePath: string;
+  contentDigest: string;
+}
+
+export interface PublicationResult {
+  pagePath: string;
+  kbUrl: string;
+  publication: PublicationRecord;
+  replayed: boolean;
+}
+
+export interface ContractPublicationDependencies {
+  kanban: Pick<KanbanService, 'snapshot' | 'appendContractEvent'>;
+  artifacts: ContractArtifactStore | null;
+  mode: 'remote' | 'local';
+  pagePrefix?: string;
+  readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
+}
+
+function fail(message: string): Error {
+  return new Error('contract-v2 publication blocked: ' + message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function sameRef(left: Ref, right: Ref): boolean {
+  return left.id === right.id
+    && left.revision === right.revision
+    && left.digest === right.digest;
+}
+
+function sameRefs(left: readonly Ref[], right: readonly Ref[]): boolean {
+  return left.length === right.length
+    && left.every((value, index) => sameRef(value, right[index]!));
+}
+
+function requireRunningW(k: Task, state: BoardState): void {
+  if (k.chainId !== state.chains.get(k.chainId)?.id) throw fail('task belongs to a different chain');
+  if (state.chains.get(k.chainId)?.executionContractVersion !== 2) {
+    throw fail('trusted publication requires execution-contract-v2');
+  }
+  if (k.assignee !== 'w' || k.mode !== 'kb') throw fail('trusted publication requires a W/kb task');
+  if (k.status !== 'running') throw fail('publication requires the bound W task to be running');
+}
+
+function publicationPhase(state: BoardState, task: Task): PublicationPhase {
+  const parents = task.parents.map(parentId => state.tasks.get(parentId));
+  if (parents.some((parent): parent is undefined => !parent)) {
+    throw fail('publication parent task is unavailable');
+  }
+  const planParents = parents.filter(parent => parent?.assignee === 'p' && parent.mode === 'openspec');
+  const deliveryParents = parents.filter(parent => parent?.assignee === 'd' && parent.mode === 'execute');
+  if (planParents.length === 1 && deliveryParents.length === 0 && parents.length === 1) {
+    const plan = planParents[0]!;
+    if (plan.chainId !== task.chainId || (plan.status !== 'done' && plan.status !== 'archived')
+      || !state.handoffs.has(plan.id)) {
+      throw fail('exactly one terminal P plan parent is required');
+    }
+    return 'w2';
+  }
+  const dtParents = parents.filter(parent => parent?.assignee === 'dt' && parent.mode === 'review-impl');
+  if (deliveryParents.length === 1 && dtParents.length > 1) {
+    throw fail('multiple direct DT parents are ambiguous');
+  }
+  if (deliveryParents.length === 1
+    && (parents.length === 1 || (parents.length === 2 && dtParents.length === 1))) {
+    const finalD = deliveryParents[0]!;
+    const directDt = dtParents[0];
+    if (finalD.chainId !== task.chainId
+      || (finalD.status !== 'done' && finalD.status !== 'archived')
+      || !state.handoffs.has(finalD.id)) {
+      throw fail('W3 requires exactly one completed final D parent');
+    }
+    if (directDt && (directDt.chainId !== task.chainId
+      || (directDt.status !== 'done' && directDt.status !== 'archived')
+      || !state.handoffs.has(directDt.id))) {
+      throw fail('W3 direct DT parent is not a completed same-chain review');
+    }
+    return 'w3';
+  }
+  if (deliveryParents.length === 1) {
+    throw fail('W3 parent set contains an unexpected or ambiguous task');
+  }
+  throw fail('task parents do not identify exactly one W2 plan or W3 delivery phase');
+}
+
+function requireW2PlanProducer(state: BoardState, task: Task): void {
+  const planTask = task.parents
+    .map(parentId => state.tasks.get(parentId))
+    .find(parent => parent?.assignee === 'p' && parent.mode === 'openspec');
+  const active = state.contracts?.active.get(task.chainId);
+  if (!planTask || !active?.planRef || !state.contracts) {
+    throw fail('exactly one terminal P plan parent is required');
+  }
+  const key = `${active.planRef.id}:${active.planRef.revision}`;
+  const proposal = state.contracts.planProposals.get(key);
+  if (!proposal || proposal.chainId !== task.chainId
+    || proposal.producerTaskId !== planTask.id) {
+    throw fail('active plan producer does not match the terminal P parent');
+  }
+}
+
+function remotePagePath(
+  pagePrefix: string,
+  state: BoardState,
+  task: Task,
+  contentDigest: string,
+): string {
+  const workspaceDir = state.chains.get(task.chainId)?.workspaceDir;
+  if (!workspaceDir) throw fail('chain workspaceDir is unavailable');
+  return versionedPublicationPagePath(
+    pagePrefix,
+    buildRepoSlug(workspaceDir),
+    task.chainId,
+    task.id,
+    contentDigest,
+  );
+}
+
+function localPagePath(task: Task, contentDigest: string): string {
+  const pagePath = `wiki/sources/${task.chainId}/${task.id}_${contentDigest}.md`;
+  if (!isLocalKbPagePath(pagePath)) throw fail('derived local page path is outside wiki/**');
+  return pagePath;
+}
+
+function recordForW3(state: BoardState, task: Task): {
+  record: ContractReviewRecord;
+  eventSeq: number;
+} {
+  const contracts = state.contracts;
+  const active = contracts?.active.get(task.chainId);
+  const finalD = task.parents
+    .map(parentId => state.tasks.get(parentId))
+    .find(parent => parent?.assignee === 'd' && parent.mode === 'execute');
+  if (!contracts || !active?.policyRef || !active.planRef || !finalD) {
+    throw fail('active contract or final D binding is unavailable');
+  }
+  const codeDigest = currentReviewDeliveryCommit(
+    state,
+    task.chainId,
+    finalD.id,
+    active.policyRef,
+    active.planRef,
+  );
+  if (!codeDigest) throw fail('current final D delivery commit is required');
+  const matching = [...contracts.reviews.values()].filter(record =>
+    record.reasonKind === 'accepted'
+    && record.target.kind === 'delivery'
+    && record.target.taskId === finalD.id
+    && sameRef(record.target.policyRef, active.policyRef)
+    && sameRef(record.target.planRef, active.planRef!)
+    && record.target.codeDigest === codeDigest);
+  if (matching.length !== 1) {
+    throw fail('exactly one accepted contract delivery review is required');
+  }
+  const record = matching[0]!;
+  const reviewTaskId = record.reviewTaskId;
+  if (!record.result || record.result.complete !== true) {
+    throw fail('accepted contract review record is missing');
+  }
+  const stored = record.result;
+  const event = [...state.events].reverse().find(candidate =>
+    candidate.chainId === task.chainId
+    && candidate.kind === 'contract/review-recorded'
+    && candidate.taskId === reviewTaskId
+    && candidate.payload
+    && typeof candidate.payload === 'object'
+    && !Array.isArray(candidate.payload)
+    && (candidate.payload as Record<string, unknown>)['review']
+    && typeof (candidate.payload as Record<string, unknown>)['review'] === 'object'
+    && (candidate.payload as { review?: { reviewTaskId?: unknown } }).review?.reviewTaskId === reviewTaskId);
+  if (!event) throw fail('accepted contract review event is missing');
+  const eventRecord = (event.payload as { review?: ContractReviewRecord }).review;
+  if (!eventRecord || canonicalDigest(eventRecord) !== canonicalDigest(record)) {
+    throw fail('accepted contract review event does not match its persisted record');
+  }
+  return { record, eventSeq: event.seq };
+}
+
+async function resolveW3Sources(
+  state: BoardState,
+  task: Task,
+  artifacts: ContractArtifactStore | null,
+  requiredPush: boolean,
+  readGitEvidence: GitEvidenceReader,
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>,
+): Promise<Ref[]> {
+  if (!artifacts) throw fail('safe ReviewResult artifact reader is unavailable');
+  const dParents = task.parents
+    .map(parentId => state.tasks.get(parentId))
+    .filter((parent): parent is Task => parent?.assignee === 'd' && parent.mode === 'execute');
+  if (dParents.length !== 1) throw fail('exactly one final D parent is required');
+  const finalD = dParents[0]!;
+  const active = state.contracts?.active.get(task.chainId);
+  const commit = active?.planRef && currentReviewDeliveryCommit(state, task.chainId, finalD.id, active.policyRef, active.planRef);
+  if (!commit || !active?.planRef) throw fail('current final D delivery commit is required');
+  const plan = state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`);
+  const docsOnly = !!plan?.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
+  const selected = selectCurrentReviewEvidence(state, task.chainId, finalD.id, active.policyRef, active.planRef);
+  if (!docsOnly && (!verifyRunInputs || !selected?.runs.length)) throw fail('run input verification is unavailable');
+  for (const run of selected?.runs ?? []) {
+    let valid = false;
+    try { valid = await verifyRunInputs!(run); } catch { /* Verification failures must block publication. */ }
+    if (!valid) throw fail('run input verification failed for ' + run.id);
+  }
+  const dtParents = task.parents
+    .map(parentId => state.tasks.get(parentId))
+    .filter((parent): parent is Task => parent?.assignee === 'dt' && parent.mode === 'review-impl');
+  if (dtParents.length > 1) throw fail('multiple direct DT parents are ambiguous');
+  const blockers = contractW3PublicationBlockers(state, task.id);
+  const allowedBlocker = blockers.length === 1
+    && /accepted ReviewResult artifact cannot be independently read without the safe T03 artifact store/i.test(blockers[0]!);
+  if (blockers.length > 0 && !allowedBlocker) throw fail(blockers.join('; '));
+  const accepted = recordForW3(state, task);
+  const dt = state.tasks.get(accepted.record.reviewTaskId);
+  if (!dt || dt.chainId !== task.chainId || dt.assignee !== 'dt'
+    || dt.mode !== 'review-impl' || dt.status !== 'done'
+    || (dtParents.length === 1 && dtParents[0]!.id !== dt.id)) {
+    throw fail('W3 DT parent does not match the accepted DT review');
+  }
+  const artifact = await artifacts.readJson(accepted.record.result);
+  if (canonicalDigest(artifact) !== accepted.record.result.sha256) {
+    throw fail('safe ReviewResult readback does not match the accepted artifact');
+  }
+  const reviewTarget = accepted.record.target;
+  if (reviewTarget.kind !== 'delivery') {
+    throw fail('W3 publication requires a delivery review target');
+  }
+  const validatedReview = validateContractReviewResult(artifact, reviewTarget);
+  if (!validatedReview.ok) throw fail('accepted contract review artifact is invalid');
+  if (!await verifyReferencedRecheckOutputs(state, dt.id, validatedReview.value.evidenceRefs, artifacts)) {
+    throw fail('referenced DT recheck output is unavailable or changed');
+  }
+
+  const handoff = state.handoffs.get(finalD.id);
+  const completed = [...state.events].reverse().find(event =>
+    event.chainId === task.chainId && event.taskId === finalD.id && event.kind === 'task/completed');
+  if (!handoff || !completed) throw fail('final D delivery completion evidence is unavailable');
+
+  const git = await readGitEvidence({
+    state,
+    chainId: task.chainId,
+    finalD,
+    metadata: (handoff.metadata ?? {}) as Readonly<Record<string, unknown>>,
+    requiredPush,
+  });
+  const validatedGit = validateGitDelivery(git.delivery, requiredPush);
+  if (!validatedGit.ok) throw fail('authoritative Git delivery is invalid: ' + validatedGit.paths.join(', '));
+  if (!git.resolvedCommit || !git.headSha || !git.branchMatchesHead || !git.commitInHead) {
+    throw fail('recorded Git delivery is not verified in the D worktree and feature branch');
+  }
+  if (!git.chainBound || !git.targetRepoBound || !git.featureBranchVerified
+    || !git.headExact || !git.changeSetExact) {
+    throw fail('recorded Git delivery is not bound to the trusted chain, repository, feature, accepted HEAD, and change set');
+  }
+  if (requiredPush && git.remoteFeatureExact !== true) {
+    throw fail('required feature push is not visible at the configured remote feature ref');
+  }
+
+  return [
+    {
+      id: `delivery:${finalD.id}`,
+      revision: completed.seq,
+      digest: canonicalDigest(handoff),
+    },
+    {
+      id: `review:${accepted.record.reviewTaskId}`,
+      revision: accepted.eventSeq,
+      digest: accepted.record.result.sha256,
+    },
+    {
+      id: `git-delivery:${finalD.id}`,
+      revision: completed.seq,
+      digest: canonicalDigest(git),
+    },
+  ];
+}
+
+export async function resolveTrustedPublicationContext(input: {
+  state: BoardState;
+  taskId: string;
+  content: string;
+  mode: 'remote' | 'local';
+  pagePrefix?: string;
+  artifacts: ContractArtifactStore | null;
+  readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
+}): Promise<TrustedPublicationContext> {
+  const { state, taskId, content, mode, artifacts } = input;
+  if (typeof taskId !== 'string' || !taskId.trim()) throw fail('trusted bound taskId is required');
+  const task = state.tasks.get(taskId);
+  if (!task) throw fail('trusted bound task is unavailable');
+  requireRunningW(task, state);
+  const phase = publicationPhase(state, task);
+  const contentDigest = sha256Utf8(content);
+  const pagePrefix = input.pagePrefix ?? 'projects/';
+  const pagePath = mode === 'local'
+    ? localPagePath(task, contentDigest)
+    : remotePagePath(pagePrefix, state, task, contentDigest);
+
+  if (phase === 'w2') {
+    const contracts = state.contracts;
+    if (!contracts) throw fail('contract index is unavailable');
+    const resolved = resolveContract(contracts, task.chainId);
+    if (!resolved.ok || !resolved.value.plan) {
+      throw fail('active adopted plan is unavailable');
+    }
+    requireW2PlanProducer(state, task);
+    return {
+      task,
+      phase,
+      sourceRefs: [resolved.value.plan.ref],
+      pagePath,
+      contentDigest,
+    };
+  }
+
+  const contracts = state.contracts;
+  const active = contracts?.active.get(task.chainId);
+  const resolved = contracts ? resolveContract(contracts, task.chainId) : null;
+  if (!resolved?.ok || !resolved.value.plan) throw fail('active adopted plan is unavailable');
+  const requiredPush = resolved.value.policy.body.featurePushRequired;
+  return {
+    task,
+    phase,
+    sourceRefs: await resolveW3Sources(
+      state,
+      task,
+      artifacts,
+      requiredPush,
+      input.readGitEvidence ?? readAuthoritativeGitDelivery,
+      input.verifyRunInputs,
+    ),
+    pagePath,
+    contentDigest,
+  };
+}
+
+/**
+ * 已完成的 W3 发布需要独立复核：发布记录绑定正式 D/DT 评审来源，且发布页面当前可读、内容未变。
+ * 审计与自动收尾用它证明发布事实，不再把「无法读取」当成评审缺失。
+ */
+export async function verifyCompletedW3Publication(input: {
+  state: BoardState;
+  taskId: string;
+  artifacts: ContractArtifactStore | null;
+  readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>;
+  readGitEvidence?: GitEvidenceReader;
+  verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
+}): Promise<boolean> {
+  const task = input.state.tasks.get(input.taskId);
+  const publication = input.state.contracts?.publications.get(input.taskId);
+  if (!task || task.status !== 'done' || task.assignee !== 'w' || task.mode !== 'kb'
+    || !publication || publication.taskId !== task.id || publication.phase !== 'w3'
+    || !publication.result.complete || publication.result.path !== publication.pagePath
+    || publication.result.sha256 !== publication.contentDigest) return false;
+  const resolved = input.state.contracts ? resolveContract(input.state.contracts, task.chainId) : null;
+  if (!resolved?.ok || !resolved.value.plan) return false;
+  try {
+    const page = await input.readPage(publication.pagePath);
+    if (page.path !== publication.pagePath || typeof page.rawMd !== 'string') return false;
+    const content = page.rawMd;
+    const hashes = [sha256Utf8(content), sha256Utf8(`${content}\n`)];
+    if (content.endsWith('\n')) hashes.push(sha256Utf8(content.slice(0, -1)));
+    if (!hashes.includes(publication.contentDigest)) return false;
+    const sources = await resolveW3Sources(input.state, task, input.artifacts,
+      resolved.value.policy.body.featurePushRequired, input.readGitEvidence ?? readAuthoritativeGitDelivery, input.verifyRunInputs);
+    return canonicalDigest(sources) === canonicalDigest(publication.sourceRefs);
+  } catch {
+    return false;
+  }
+}
+
+function diagnosticArtifact(
+  pagePath: string,
+  expectedSha256: string,
+  detail: string,
+  observed: string | null,
+): ArtifactRef {
+  const sha256 = canonicalDigest({ pagePath, expectedSha256, detail, observed });
+  return {
+    path: `objects/${sha256}.json`,
+    sha256,
+    mediaType: 'application/json',
+    complete: false,
+  };
+}
+
+async function probeGit(worktreeDir: string, args: readonly string[]): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  classification: 'ok' | 'nonzero' | 'timeout' | 'spawn';
+}> {
+  return await new Promise(resolve => {
+    try {
+      execFile('git', ['-C', worktreeDir, ...args], {
+        encoding: 'utf8',
+        timeout: 5_000,
+        maxBuffer: 64 * 1024,
+        killSignal: 'SIGKILL',
+      }, (error, stdout, stderr) => {
+        const timedOut = !!error && typeof error === 'object'
+          && (('killed' in error && error.killed === true) || ('signal' in error && error.signal === 'SIGKILL'));
+        resolve({
+          code: error ? (typeof error.code === 'number' ? error.code : null) : 0,
+          stdout: redactGitError(stdout),
+          stderr: redactGitError(stderr || (error ? error.message : '')),
+          classification: !error ? 'ok' : timedOut ? 'timeout' : 'nonzero',
+        });
+      });
+    } catch (error) {
+      resolve({ code: null, stdout: '', stderr: redactGitError(error), classification: 'spawn' });
+    }
+  });
+}
+
+function exactRemoteRef(stdout: string, expectedRef: string): string | null {
+  const rows = stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (rows.length !== 1) return null;
+  const match = rows[0]!.match(/^([0-9a-f]{40,64})\t(.+)$/);
+  return match?.[2] === expectedRef ? match[1]! : null;
+}
+
+export async function readAuthoritativeGitDelivery(input: {
+  state: BoardState;
+  chainId: string;
+  finalD: Task;
+  metadata: Readonly<Record<string, unknown>>;
+  requiredPush: boolean;
+}): Promise<TrustedGitEvidence> {
+  const metadata = input.metadata;
+  const commitHash = typeof metadata['commit_hash'] === 'string' ? metadata['commit_hash'].trim() : '';
+  const branch = typeof metadata['branch'] === 'string' ? metadata['branch'].trim() : '';
+  const worktreeDir = typeof metadata['worktree_dir'] === 'string' ? metadata['worktree_dir'].trim() : '';
+  const rawPush = metadata['push'];
+  const push = rawPush && typeof rawPush === 'object' && !Array.isArray(rawPush)
+    ? rawPush as Record<string, unknown>
+    : {};
+  const delivery: GitDelivery = {
+    commitHash,
+    branch,
+    worktreeDir,
+    push: {
+      required: input.requiredPush,
+      status: push['status'] === 'succeeded' || push['status'] === 'failed'
+        ? push['status']
+        : 'not-required',
+      evidenceRefs: Array.isArray(push['evidenceRefs'])
+        ? push['evidenceRefs'].filter((value): value is string => typeof value === 'string')
+        : [],
+    },
+  };
+  const valid = validateGitDelivery(delivery, input.requiredPush);
+  if (!valid.ok) throw fail('invalid Git handoff metadata: ' + valid.paths.join(', '));
+  if (!/^[0-9a-f]{4,64}$/i.test(commitHash)) throw fail('invalid Git commit hash');
+
+  const target = resolveTargetRepoDir(input.finalD, input.state);
+  if (target.kind !== 'resolved') throw fail('trusted target repository is unavailable: ' + target.reason);
+  const chain = input.state.chains.get(input.chainId);
+  // v2 链只有一个分支权威：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
+  // D 卡 body 文本是模型自报，二者都不能在这里另立来源。
+  const targetBranch = resolveApprovedTargetBranch(input.state, input.chainId);
+  if (!targetBranch || !isSafeBranchName(targetBranch)) {
+    throw fail('trusted target branch is missing or invalid');
+  }
+  if (!isSafeBranchName(branch)) throw fail('declared feature branch is invalid');
+  if (branch !== targetBranch) throw fail('declared delivery branch does not match the approved targetBranch');
+  const binding = await checkRegisteredWorktree({
+    targetRepoDir: target.repoDir,
+    worktreeDir,
+    targetBranch,
+  });
+  if (binding.kind !== 'registered') throw fail('worktree is not registered to the trusted repository: ' + binding.reason);
+  if (binding.branch !== branch) throw fail('registered worktree feature branch does not match the accepted delivery');
+  const bindingCanonical = realpathSync(binding.workdir);
+  if (bindingCanonical !== realpathSync(target.repoDir)) throw fail('delivery execution directory must equal the approved repository root');
+
+  const resolved = await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', `${commitHash}^{commit}`]);
+  const head = await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  const currentBranch = await probeGit(binding.workdir, ['branch', '--show-current']);
+  if (resolved.classification !== 'ok' || head.classification !== 'ok' || currentBranch.classification !== 'ok') {
+    const failed = [resolved, head, currentBranch].find(value => value.classification !== 'ok')!;
+    throw fail(`Git probe ${failed.classification}: ${failed.stderr || failed.stdout}`);
+  }
+  const resolvedCommit = resolved.code === 0 ? resolved.stdout.trim() : '';
+  const headSha = head.code === 0 ? head.stdout.trim() : '';
+  const headExact = resolvedCommit === headSha;
+  if (!headExact) throw fail('recorded Git commit is not the exact accepted HEAD');
+  const status = await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  if (status.classification !== 'ok' || status.stdout.length > 0) {
+    throw fail('delivery worktree contains uncommitted changes or cannot be verified');
+  }
+
+  const targetRef = `refs/heads/${targetBranch}`;
+  const targetRemote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', targetRef]);
+  if (targetRemote.classification !== 'ok') {
+    throw fail(`Git probe ${targetRemote.classification}: ${targetRemote.stderr || targetRemote.stdout}`);
+  }
+  const targetRemoteCommit = exactRemoteRef(targetRemote.stdout, targetRef);
+  if (!targetRemoteCommit) throw fail('configured remote target ref is missing or ambiguous');
+
+  const changedFiles = Array.isArray(metadata['changed_files'])
+    ? metadata['changed_files'].filter((value): value is string => typeof value === 'string')
+    : [];
+  if (changedFiles.length === 0 || changedFiles.some(path => !path || path.startsWith('/')
+    || path.split('/').includes('..'))) {
+    throw fail('accepted changed_files are missing or invalid');
+  }
+  const base = await probeGit(binding.workdir, ['merge-base', headSha, targetRemoteCommit]);
+  const changed = base.classification === 'ok'
+    ? await probeGit(binding.workdir, ['diff', '--name-only', '--no-renames', `${base.stdout.trim()}...${headSha}`])
+    : base;
+  if (changed.classification !== 'ok') {
+    throw fail(`Git probe ${changed.classification}: ${changed.stderr || changed.stdout}`);
+  }
+  const observed = changed.stdout.split(/\r?\n/).map(value => value.trim()).filter(Boolean).sort();
+  const expected = [...new Set(changedFiles)].sort();
+  const changeSetExact = observed.length === expected.length
+    && observed.every((path, index) => path === expected[index]);
+  if (!changeSetExact) throw fail('accepted changed_files do not match the exact feature change set');
+
+  let remoteFeatureRef: string | null = null;
+  let remoteCommit: string | null = null;
+  let remoteFeatureExact: boolean | null = null;
+  if (input.requiredPush) {
+    remoteFeatureRef = `refs/heads/${branch}`;
+    const remote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', remoteFeatureRef]);
+    if (remote.classification !== 'ok') {
+      throw fail(`Git probe ${remote.classification}: ${remote.stderr || remote.stdout}`);
+    }
+    remoteCommit = exactRemoteRef(remote.stdout, remoteFeatureRef);
+    remoteFeatureExact = remoteCommit === resolvedCommit;
+    if (!remoteFeatureExact) throw fail('required push did not publish the exact accepted commit to the configured remote feature ref');
+  }
+  return {
+    delivery: valid.value,
+    resolvedCommit,
+    headSha,
+    branchMatchesHead: currentBranch.stdout.trim() === delivery.branch,
+    commitInHead: headExact,
+    targetRepo: target.repoDir,
+    targetBranch,
+    featureBranch: branch,
+    targetRepoBound: true,
+    featureBranchVerified: true,
+    headExact,
+    changeSetExact,
+    remoteFeatureRef,
+    remoteCommit,
+    remoteFeatureExact,
+    chainBound: input.finalD.chainId === input.chainId && chain?.id === input.chainId,
+    remoteContainsCommit: remoteFeatureExact,
+  };
+}
+
+export class ContractPublicationService {
+  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly deps: ContractPublicationDependencies;
+
+  constructor(deps: ContractPublicationDependencies) {
+    this.deps = deps;
+  }
+
+  publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult> {
+    const previous = this.queues.get(taskId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(() => this.publishOnce(taskId, content, writer));
+    this.queues.set(taskId, current);
+    return current.finally(() => {
+      if (this.queues.get(taskId) === current) this.queues.delete(taskId);
+    });
+  }
+
+  private async publishOnce(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult> {
+    const state = await this.deps.kanban.snapshot();
+    if (this.deps.mode === 'remote') {
+      publicationKbUrl('remote', writer.baseUrl ?? '', 'projects/placeholder.md');
+    }
+    let context = await resolveTrustedPublicationContext({
+      state,
+      taskId,
+      content,
+      mode: this.deps.mode,
+      pagePrefix: this.deps.pagePrefix,
+      artifacts: this.deps.artifacts,
+      readGitEvidence: this.deps.readGitEvidence,
+      verifyRunInputs: this.deps.verifyRunInputs,
+    });
+    if (context.phase === 'w2') {
+      const prior = state.contracts?.publications.get(taskId);
+      const legacyRequest = `publication:${taskId}:w2:${context.contentDigest}`;
+      const legacyPending = state.contracts?.pendingPublications.get(legacyRequest);
+      const legacyMatch = (prior?.phase === 'w2' && prior.contentDigest === context.contentDigest
+        && sameRefs(prior.sourceRefs, context.sourceRefs))
+        || (legacyPending?.phase === 'w2' && legacyPending.taskId === taskId
+          && sameRefs(legacyPending.sourceRefs, context.sourceRefs));
+      if (!legacyMatch) {
+        const resolved = state.contracts ? resolveContract(state.contracts, context.task.chainId) : null;
+        if (!resolved?.ok || !resolved.value.plan) throw fail('active adopted plan is unavailable');
+        const plan = resolved.value.plan;
+        const body = JSON.stringify(plan.body, null, 2).split('\n').map(line => `    ${line}`).join('\n');
+        content += `\n\n## 已采纳结构化计划（系统快照）\n\n- plan: ${plan.ref.id}@${plan.ref.revision}\n- digest: ${plan.ref.digest}\n\n${body}\n`;
+        context = await resolveTrustedPublicationContext({
+          state, taskId, content, mode: this.deps.mode, pagePrefix: this.deps.pagePrefix,
+          artifacts: this.deps.artifacts, readGitEvidence: this.deps.readGitEvidence,
+        });
+      }
+    }
+    {
+      const expectedRequest = `publication:${taskId}:${context.phase}:${context.contentDigest}`;
+      const otherPending = [...(state.contracts?.pendingPublications.values() ?? [])].find(pending =>
+        pending.taskId === taskId && pending.phase === context.phase && pending.requestId !== expectedRequest);
+      if (otherPending) {
+        // 同一阶段的在途发布若来源不同，就是一次真正的冲突发布，必须停下让用户核对；
+        // 来源相同则说明是同一次发布的重试，可以按已落库的检查点恢复。
+        if (!sameRefs(otherPending.sourceRefs, context.sourceRefs)) {
+          throw fail('pending publication sources do not match the current task contract');
+        }
+        // 已写入的发布页带有系统补充的持久内容。重试只带原始笔记时摘要会不同，
+        // 不能据此判定为冲突发布：只要先前检查点确实写过且页面仍可读，就恢复那次发布，
+        // 而不是再写一次。
+        const page = await this.observeOriginal(writer, otherPending.pagePath);
+        const writtenEvent = [...state.events].reverse().find(event =>
+          event.taskId === taskId && event.kind === 'contract/publication-checkpoint'
+          && isRecord(event.payload)
+          && isRecord(event.payload['publication'])
+          && event.payload['publication']['requestId'] === otherPending.requestId
+          && event.payload['publication']['step'] === 'written');
+        const writtenPublication = writtenEvent && isRecord(writtenEvent.payload)
+          && isRecord(writtenEvent.payload['publication'])
+          ? writtenEvent.payload['publication'] as unknown as PendingPublicationRecord
+          : null;
+        const durableResult = writtenPublication?.result?.complete === true
+          && writtenPublication.result.path === writtenPublication.pagePath
+          && writtenPublication.result.sha256 === writtenPublication.contentDigest
+          ? writtenPublication.result
+          : null;
+        // 回读正文允许最多一个末尾换行差异，与写入侧的容忍规则一致。
+        const exactDigestMatch = page.kind === 'matching'
+          && sha256Utf8(page.rawMd) === durableResult?.sha256;
+        const oneTrailingNewlineDigestMatch = page.kind === 'matching'
+          && page.rawMd.endsWith('\n')
+          && sha256Utf8(page.rawMd.slice(0, -1)) === durableResult?.sha256;
+        const pageMatchesWrittenDigest = exactDigestMatch || oneTrailingNewlineDigestMatch;
+        if (pageMatchesWrittenDigest && durableResult && writtenPublication) {
+          const verified: PendingPublicationRecord = { ...otherPending, step: 'verified', result: durableResult };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-checkpoint',
+            chainId: context.task.chainId,
+            publication: verified,
+          }, taskId);
+          const publication: PublicationRecord = {
+            taskId,
+            phase: otherPending.phase,
+            sourceRefs: otherPending.sourceRefs,
+            pagePath: otherPending.pagePath,
+            contentDigest: otherPending.contentDigest,
+            result: durableResult,
+          };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-recorded',
+            chainId: context.task.chainId,
+            publication,
+          }, taskId);
+          return {
+            pagePath: publication.pagePath,
+            kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', publication.pagePath),
+            publication,
+            replayed: true,
+          };
+        }
+        throw fail(`a different ${context.phase.toUpperCase()} publication is already pending; reconcile the original page before retrying`);
+      }
+    }
+    const existing = state.contracts?.publications.get(taskId);
+    if (existing) {
+      if (existing.phase !== context.phase
+        || existing.pagePath !== context.pagePath
+        || existing.contentDigest !== context.contentDigest
+        || !sameRefs(existing.sourceRefs, context.sourceRefs)) {
+        throw fail('a different publication is already recorded for this task');
+      }
+      return {
+        pagePath: existing.pagePath,
+        kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', existing.pagePath),
+        publication: existing,
+        replayed: true,
+      };
+    }
+
+    const requestId = `publication:${taskId}:${context.phase}:${context.contentDigest}`;
+    const requested: PendingPublicationRecord = {
+      requestId,
+      taskId,
+      phase: context.phase,
+      sourceRefs: context.sourceRefs,
+      pagePath: context.pagePath,
+      contentDigest: context.contentDigest,
+      step: 'requested',
+      result: null,
+    };
+    let pending = state.contracts?.pendingPublications.get(requestId);
+    if (pending && (pending.taskId !== taskId || pending.phase !== context.phase
+      || pending.pagePath !== context.pagePath
+      || pending.contentDigest !== context.contentDigest
+      || !sameRefs(pending.sourceRefs, context.sourceRefs))) {
+      throw fail('requestId is bound to different publication content');
+    }
+
+    if (!pending) {
+      await this.deps.kanban.appendContractEvent({
+        type: 'contract/publication-checkpoint',
+        chainId: context.task.chainId,
+        publication: requested,
+      }, taskId);
+      pending = requested;
+    } else {
+      if (pending.step === 'verified') {
+        const publication: PublicationRecord = {
+          taskId,
+          phase: context.phase,
+          sourceRefs: context.sourceRefs,
+          pagePath: context.pagePath,
+          contentDigest: context.contentDigest,
+          result: pending.result!,
+        };
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-recorded',
+          chainId: context.task.chainId,
+          publication,
+        }, taskId);
+        return {
+          pagePath: context.pagePath,
+          kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', context.pagePath),
+          publication,
+          replayed: true,
+        };
+      }
+      let observed: Awaited<ReturnType<ContractPublicationService['observeOriginal']>> | null = null;
+      // 不确定的在途发布以页面为准：重试可能带着不同的交接渲染（例如完整的 W2 笔记正文），
+      // 不能要求它复现写入时的摘要。先看已落库的 written 检查点与页面是否一致。
+      if (pending.step === 'uncertain') {
+        const writtenPublication = writtenPublicationOf(state, taskId, pending.requestId);
+        observed = await this.observeOriginal(writer, pending.pagePath);
+        const pageMatchesWritten = writtenPublication !== null
+          && observed.kind === 'matching'
+          && (sha256Utf8(observed.rawMd) === writtenPublication.contentDigest
+            || (observed.rawMd.endsWith('\n')
+              && sha256Utf8(observed.rawMd.slice(0, -1)) === writtenPublication.contentDigest));
+        if (pageMatchesWritten && writtenPublication) {
+          const verified: PendingPublicationRecord = { ...pending, step: 'verified', result: writtenPublication.result };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-checkpoint',
+            chainId: context.task.chainId,
+            publication: verified,
+          }, taskId);
+          const publication: PublicationRecord = {
+            taskId,
+            phase: pending.phase,
+            sourceRefs: pending.sourceRefs,
+            pagePath: pending.pagePath,
+            contentDigest: pending.contentDigest,
+            result: writtenPublication.result!,
+          };
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-recorded',
+            chainId: context.task.chainId,
+            publication,
+          }, taskId);
+          return {
+            pagePath: publication.pagePath,
+            kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', publication.pagePath),
+            publication,
+            replayed: true,
+          };
+        }
+      }
+      observed ??= await this.observeOriginal(writer, context.pagePath);
+      if (observed.kind === 'read-failed') {
+        await this.markUncertain(context.task.chainId, taskId, pending,
+          'publication read result is unknown; retry must inspect the fixed page before writing', observed.detail);
+        throw fail('pending publication is uncertain; read the original page before retrying');
+      }
+      if (observed.kind === 'mismatch') {
+        await this.markUncertain(context.task.chainId, taskId, pending,
+          'existing publication did not match; no repeated write was attempted', observed.rawMd);
+        throw fail('pending publication is uncertain; read the original page before retrying');
+      }
+      if (observed.kind === 'matching'
+        && (observed.rawMd === content || samePublicationBody(content, observed.rawMd))) {
+        const observedReceipt: ArtifactRef = {
+          path: context.pagePath,
+          sha256: context.contentDigest,
+          mediaType: 'text/markdown',
+          complete: true,
+        };
+        if (pending.step === 'requested') {
+          await this.deps.kanban.appendContractEvent({
+            type: 'contract/publication-checkpoint',
+            chainId: context.task.chainId,
+            publication: { ...pending, step: 'written', result: observedReceipt },
+          }, taskId);
+          pending = { ...pending, step: 'written', result: observedReceipt };
+        } else if (pending.step === 'uncertain') {
+          pending = { ...pending, result: observedReceipt };
+        }
+      } else if (observed.kind === 'matching') {
+        if (pending.step !== 'uncertain') {
+          await this.markUncertain(context.task.chainId, taskId, pending,
+            'existing publication did not match; no repeated write was attempted', observed.rawMd);
+        }
+        throw fail('pending publication is uncertain; read the original page before retrying');
+      } else if (pending.step === 'written') {
+        await this.markUncertain(context.task.chainId, taskId, pending,
+          'written checkpoint page is missing; no repeated write was attempted', null);
+        throw fail('pending publication is uncertain; read the original page before retrying');
+      }
+    }
+
+    if (!pending.result) {
+      let writeResult: { path: string };
+      try {
+        writeResult = await writer.write(context.pagePath, content);
+      } catch (error) {
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint',
+          chainId: context.task.chainId,
+          publication: {
+            ...pending,
+            step: 'uncertain',
+            result: diagnosticArtifact(
+              context.pagePath,
+              context.contentDigest,
+              'publication write result is unknown',
+              String(error),
+            ),
+          },
+        }, taskId);
+        throw error;
+      }
+      if (writeResult.path !== context.pagePath) {
+        const abnormalReceipt: ArtifactRef = {
+          path: writeResult.path,
+          sha256: context.contentDigest,
+          mediaType: 'text/markdown',
+          complete: false,
+        };
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint',
+          chainId: context.task.chainId,
+          publication: {
+            ...pending,
+            step: 'uncertain',
+            result: abnormalReceipt,
+          },
+        }, taskId);
+        throw fail('publication writer returned a different page path');
+      }
+      const receipt: ArtifactRef = {
+        path: context.pagePath,
+        sha256: context.contentDigest,
+        mediaType: 'text/markdown',
+        complete: true,
+      };
+      try {
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint',
+          chainId: context.task.chainId,
+          publication: { ...pending, step: 'written', result: receipt },
+        }, taskId);
+      } catch (error) {
+        await this.deps.kanban.appendContractEvent({
+          type: 'contract/publication-checkpoint',
+          chainId: context.task.chainId,
+          publication: {
+            ...pending,
+            step: 'uncertain',
+            result: diagnosticArtifact(
+              context.pagePath,
+              context.contentDigest,
+              'publication write succeeded but written receipt was not durably recorded',
+              redactGitError(error),
+            ),
+          },
+        }, taskId);
+        throw fail('publication written receipt was lost; fixed page must be read before retry');
+      }
+      pending = { ...pending, step: 'written', result: receipt };
+    }
+
+    const readback = await this.observeOriginal(writer, context.pagePath);
+    if (readback.kind !== 'matching') {
+      await this.markUncertain(context.task.chainId, taskId, pending,
+        'publication readback did not match',
+        readback.kind === 'mismatch' ? readback.rawMd : readback.kind === 'read-failed' ? readback.detail : null);
+      throw fail('publication readback is unknown or mismatched');
+    }
+
+    const verified: PendingPublicationRecord = { ...pending, step: 'verified' };
+    await this.deps.kanban.appendContractEvent({
+      type: 'contract/publication-checkpoint',
+      chainId: context.task.chainId,
+      publication: verified,
+    }, taskId);
+    const publication: PublicationRecord = {
+      taskId,
+      phase: context.phase,
+      sourceRefs: context.sourceRefs,
+      pagePath: context.pagePath,
+      contentDigest: context.contentDigest,
+      result: verified.result!,
+    };
+    await this.deps.kanban.appendContractEvent({
+      type: 'contract/publication-recorded',
+      chainId: context.task.chainId,
+      publication,
+    }, taskId);
+    return {
+      pagePath: context.pagePath,
+      kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', context.pagePath),
+      publication,
+      replayed: false,
+    };
+  }
+
+  private async markUncertain(
+    chainId: string,
+    taskId: string,
+    pending: PendingPublicationRecord,
+    detail: string,
+    observed: string | null,
+  ): Promise<void> {
+    if (pending.step === 'uncertain') return;
+    await this.deps.kanban.appendContractEvent({
+      type: 'contract/publication-checkpoint',
+      chainId,
+      publication: {
+        ...pending,
+        step: 'uncertain',
+        result: diagnosticArtifact(pending.pagePath, pending.contentDigest, detail, observed),
+      },
+    }, taskId);
+  }
+
+  private async observeOriginal(writer: PublicationWriter, pagePath: string): Promise<
+    | { kind: 'matching'; rawMd: string }
+    | { kind: 'missing' }
+    | { kind: 'mismatch'; rawMd: string }
+    | { kind: 'read-failed'; detail: string }
+  > {
+    try {
+      const page = await writer.read(pagePath);
+      if (page.path !== pagePath) return { kind: 'mismatch', rawMd: `unexpected path: ${page.path}` };
+      return { kind: 'matching', rawMd: page.rawMd };
+    } catch (error) {
+      if (error instanceof LocalKbPageNotFoundError && error.pagePath === pagePath) {
+        return { kind: 'missing' };
+      }
+      if (error instanceof WikiError && error.code === 'kb-unreachable' && error.status === 404) {
+        return { kind: 'missing' };
+      }
+      return { kind: 'read-failed', detail: redactGitError(error) };
+    }
+  }
+}

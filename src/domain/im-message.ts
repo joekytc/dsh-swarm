@@ -1,11 +1,12 @@
 // src/domain/im-message.ts
-// IM 投递消息渲染（纯函数）：W3 收尾判据 + markdown 模板（企微保守语法子集）+ 阻塞建议映射。
+// IM 投递消息渲染（纯函数）：已完成链的 W3 判据 + markdown 模板（企微保守语法子集）+ 阻塞建议映射。
 import type { BoardState, Handoff, KanbanEvent, Task } from './types.js';
 import { hasDeliveryEvidence } from './delivery-evidence.js';
 
 /** W3 收尾判据（镜像 kanban-service.completeTask 机械规则，但不含 dEvidenceOk 与链状态要求）：
  *  完成卡为 w+kb、链上无未终态卡、它是最后完成的卡、且链上存在 done 的 D 卡（防 W2 中间态误投）。 */
 export function isFinalW3Completion(state: BoardState, chainId: string, completedTaskId: string): boolean {
+  if (state.chains.get(chainId)?.status !== 'completed') return false;
   const task = state.tasks.get(completedTaskId);
   if (!task || task.chainId !== chainId || task.assignee !== 'w' || task.mode !== 'kb') return false;
   const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
@@ -26,13 +27,11 @@ function strMeta(handoff: Handoff | undefined, key: string): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
-/** 交付汇报结构化字段（W agent 收尾时写入 W3 交接 metadata.report；内容有出处=任务卡，渲染器只定骨架）。 */
+/** 交付汇报结构化字段（W agent 收尾时写入 W3 交接 metadata.report；任务勾选态以 tasks.md 为准）。 */
 export interface ChainReportFields {
   requirement: string;
   status: string;
   branch: string;
-  /** 功能清单：openspec/changes/<id>/tasks.md 勾选态逐条映射（done=已勾）。 */
-  tasks: Array<{ text: string; done: boolean }>;
   acceptance: string;
   verification: string;
   leftovers: string[];
@@ -53,7 +52,8 @@ function reportLines(v: unknown): string[] {
   return out;
 }
 
-/** 校验并归一 metadata.report：任一必需字段缺失/形状不符 → null（渲染回退机械格式，绝不渲染半残骨架）。 */
+/** 校验并归一 metadata.report：任一必需字段缺失/形状不符 → null（渲染回退机械格式，绝不渲染半残骨架）。
+ *  任务勾选态由 tasks.md 承载，report 不再重复功能清单。 */
 export function parseChainReport(raw: unknown): ChainReportFields | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Record<string, unknown>;
@@ -63,16 +63,12 @@ export function parseChainReport(raw: unknown): ChainReportFields | null {
   const acceptance = reportText(r['acceptance']);
   const verification = reportText(r['verification']);
   if (!requirement || !status || !branch || !acceptance || !verification) return null;
-  if (!Array.isArray(r['tasks']) || r['tasks'].length === 0) return null;
-  const tasks: Array<{ text: string; done: boolean }> = [];
-  for (const entry of r['tasks']) {
-    if (typeof entry !== 'object' || entry === null) return null;
-    const text = reportText((entry as Record<string, unknown>)['text']);
-    const done = (entry as Record<string, unknown>)['done'];
-    if (!text || typeof done !== 'boolean') return null;
-    tasks.push({ text, done });
-  }
-  return { requirement, status, branch, tasks, acceptance, verification, leftovers: reportLines(r['leftovers']), todos: reportLines(r['todos']) };
+  return { requirement, status, branch, acceptance, verification, leftovers: reportLines(r['leftovers']), todos: reportLines(r['todos']) };
+}
+
+/** chain/version-aware 版：report 形状与链版本无关（任务状态统一读 tasks.md）。 */
+export function parseChainReportForChain(_state: BoardState, _chainId: string, raw: unknown): ChainReportFields | null {
+  return parseChainReport(raw);
 }
 
 /** 人工关注点：TDD 跳过声明、D 证据缺失（链完成门禁拦截）、审计警告状态。 */
@@ -99,8 +95,6 @@ function renderDeliveryReport(
   lines.push(`需求：${report.requirement}`);
   lines.push(`状态：${report.status}`);
   lines.push(`分支：${report.branch}`);
-  lines.push('功能清单：');
-  for (const t of report.tasks) lines.push(`- ${t.done ? '✅' : '❌'} ${t.text}`);
   lines.push(`验收：${report.acceptance}`);
   lines.push(`验证：${report.verification}`);
   if (report.leftovers.length > 0) {
@@ -130,7 +124,7 @@ export function buildCompletionMessage(state: BoardState, chainId: string, compl
   const pTask = [...chainTasks].reverse().find((t) => t.assignee === 'p' && t.status === 'done');
   const artifacts = strMeta(pTask ? state.handoffs.get(pTask.id) : undefined, 'artifacts_path');
   const attention = completionAttention(state, chainId, dHandoff);
-  const report = parseChainReport((wHandoff?.metadata ?? {})['report']);
+  const report = parseChainReportForChain(state, chainId, (wHandoff?.metadata ?? {})['report']);
   if (report) return renderDeliveryReport(chain, chainId, report, wHandoff, attention);
   const lines: string[] = [];
   lines.push(`**【DSH 需求完成】${chain.title}**`);
@@ -165,7 +159,7 @@ const SUGGESTION_TABLE: ReadonlyArray<{ pattern: RegExp; lines: readonly string[
     pattern: /\[stall-watchdog\]/,
     lines: [
       '链持续无进展且重唤醒耗尽：查 dispatcher.log [stall-watchdog] 行与 orchestration.json 的 phase/stallCount',
-      '检查最后一张卡会话（kbn-<taskId>）session.jsonl 是否空壳（仅 4 行骨架）——空壳需人工清理后删链重跑',
+      '检查最后一张卡会话（kbn-<taskId>）session.jsonl 是否空壳（仅 4 行骨架）——空壳需人工清理后用 kanban_reopen_chain 恢复该链',
     ],
   },
 ];
@@ -177,7 +171,7 @@ export function suggestionsFor(reason: string): string[] {
   }
   if (out.length === 0) {
     out.push('查 events.jsonl 最近事件定位阻塞前最后一个动作');
-    out.push('GUI 打开该链逐卡核对状态；人工恢复 = 删链重跑');
+    out.push('GUI 打开该链逐卡核对状态；链级恢复 = kanban_reopen_chain，卡级恢复 = 对该卡的四项处置');
   }
   return out;
 }

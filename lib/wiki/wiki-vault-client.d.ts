@@ -19,11 +19,11 @@ export declare class WikiVaultClient {
     get baseUrl(): string;
     private request;
     search(q: string): Promise<WikiSearchResult[]>;
-    read(pagePath: string): Promise<{
+    read(pagePath: string, signal?: AbortSignal): Promise<{
         path: string;
         rawMd: string;
     }>;
-    write(pagePath: string, content: string): Promise<{
+    write(pagePath: string, content: string, signal?: AbortSignal): Promise<{
         path: string;
     }>;
 }

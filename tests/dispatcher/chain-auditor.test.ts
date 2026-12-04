@@ -195,6 +195,22 @@ describe('ChainAuditor (D23 链完成验收核对)', () => {
     expect(evidence[0].paths[0]).toContain(writeCmd);
   });
 
+  // R5：语言工具链动词只服务链审计的越权写识别（不进只读护栏）
+  it('audit toolchain marker: bash `go test` referencing workspaces → evidence; 非工具链只读命令仍不产生证据', async () => {
+    const toolchainCmd = 'cd ' + wsRoot + ' && go test ./...';
+    const readCmd = 'cd ' + wsRoot + ' && go vet ./...'; // go vet 不在 build|test|mod 之内
+    const agents = [
+      { id: 's_pool', session: { events: [{ type: 'tool/call', data: { callId: 'g1', name: 'bash', arguments: { command: toolchainCmd } } }] } },
+      { id: 's_vet', session: { events: [{ type: 'tool/call', data: { callId: 'g2', name: 'bash', arguments: { command: readCmd } } }] } },
+    ];
+    const auditor = new ChainAuditor({ kanban: svc, workspacesRoot: wsRoot, listLiveAgents: () => agents as never });
+    const evidence = await auditor.check(chainId);
+    expect(evidence.length).toBe(1);
+    expect(evidence[0].source).toContain('main-session');
+    expect(String(evidence[0].detail)).toContain('s_pool');
+    expect(evidence[0].paths[0]).toContain('go test');
+  });
+
   // ── 修复轮 7：作用域收窄 ──
 
   it('scope: session whose header.cwd is OUTSIDE chain workspaceDir is skipped even with write evidence', async () => {

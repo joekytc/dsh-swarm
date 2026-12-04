@@ -1,6 +1,6 @@
 // src/services/im-delivery.ts
 // IM 主动投递装配层（企微，2026-09-07 评审决议）：订阅 KanbanService 多播事件，
-// W3 收尾 → 完成汇报；chain/blocked → 阻塞通知。经 dsh-im 宿主服务（ctx.get('dshIm')）发送。
+// chain/completed → 完成汇报；merge-requested / chain/blocked → 人工提醒。经 dsh-im 宿主服务发送。
 // 0.1.2 教训红线：宿主服务形状运行时守卫 + 缺失显式降级留痕，禁静默 skip。
 // /sms 手动投递（2026-09-07）：消息正文必须由领域函数（buildCompletionMessage/buildBlockMessage）
 // 渲染、系统代码发送；主会话模型只转述投递状态，绝不复述/撰写消息正文。
@@ -46,6 +46,7 @@ export interface ImDeliveryOptions {
 
 const RETRYABLE_CODES = new Set(['bot-not-connected', 'delivery-failed']);
 const DEFAULT_RETRY_DELAYS_MS = [5_000, 10_000, 15_000];
+const MERGE_ALERT_PREFIXES = ['[merge-failed]', '[ff-conflict]', '[merge-cleanup-failed]'] as const;
 /** 机器人交互选择等待上限（5 分钟）：到点 abort 信号 + 竞速超时，按「未选择」fail-closed 不投。 */
 const ASK_TIMEOUT_MS = 300_000;
 /** 「设为默认」选项文案：提问与应答解析共用一处，改文案两处同步（字符串比对，无 id 兜底）。 */
@@ -555,17 +556,30 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
   const log = opts.log ?? makeDefaultLog(storageDir);
   const deliver = createSender(ctx, kanban, configProvider, opts);
 
+  const mergeReminder = (title: string, chainId: string): string =>
+    `【待人工确认合入】${title || chainId}\n链路已完成 W3，代码尚未合入。请在看板 GUI 查看差异并填写确认理由；系统不会自动合入。`;
+
   const handle = (ev: KanbanEvent): void => {
     void (async () => {
       const cfg = configProvider.getEffective().imDelivery;
       if (!cfg?.enabled) return; // 功能关闭：零开销早退（非异常，不留痕）
-      // 仅 task/completed（带 taskId）/ chain/blocked / review/gave-up 关心事件流；其余早退，避免每个无关事件触发 snapshot 全量重放。
-      // 2026-09-15：+ review/gave-up（评审超限待裁决）——不再静默等看门狗 block，人工在 gave-up 时刻即获通知与两条出口。
-      if (!((ev.kind === 'task/completed' && ev.taskId) || ev.kind === 'chain/blocked' || ev.kind === 'review/gave-up')) return;
+      const mergeError = ev.kind === 'task/commented' && ev.author === 'system'
+        ? String(ev.payload['body'] ?? '')
+        : '';
+      const isMergeAlert = MERGE_ALERT_PREFIXES.some((prefix) => mergeError.startsWith(prefix));
+      // 成功汇报只在 chain/completed 后发；merge-requested 与合入错误走独立通知。
+      if (!(ev.kind === 'chain/completed' || ev.kind === 'chain/merge-requested' || isMergeAlert || ev.kind === 'chain/blocked' || ev.kind === 'review/gave-up')) return;
       const state = await kanban.snapshot();
-      if (ev.kind === 'task/completed' && ev.taskId) {
-        const msg = buildCompletionMessage(state, ev.chainId, ev.taskId, Date.now());
+      if (ev.kind === 'chain/completed') {
+        const lastCompleted = state.events.filter((event) => event.chainId === ev.chainId && event.kind === 'task/completed' && event.taskId).at(-1);
+        const msg = lastCompleted?.taskId ? buildCompletionMessage(state, ev.chainId, lastCompleted.taskId, Date.now()) : null;
         if (msg) await deliver(ev.chainId, msg);
+      } else if (ev.kind === 'chain/merge-requested') {
+        const chain = state.chains.get(ev.chainId);
+        if (chain) await deliver(ev.chainId, mergeReminder(chain.title, chain.id));
+      } else if (isMergeAlert) {
+        const chain = state.chains.get(ev.chainId);
+        if (chain) await deliver(ev.chainId, `【合入处理需要人工处理】${chain.title || chain.id}\n${mergeError}\n请在看板查看任务轨迹，处理原因后再确认。`);
       } else if (ev.kind === 'chain/blocked') {
         const chain = state.chains.get(ev.chainId);
         if (!chain) return;
@@ -589,5 +603,14 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
     })().catch((err) => log('[im-delivery] handler failed ev=' + ev.kind + ': ' + String(err)));
   };
 
-  return kanban.subscribe(handle);
+  const unsubscribe = kanban.subscribe(handle);
+  // 启动补扫：订阅注册时重发存量提醒，防进程重启期间错过 chain/merge-requested。
+  void (async () => {
+    if (!configProvider.getEffective().imDelivery?.enabled) return;
+    const state = await kanban.snapshot();
+    for (const chain of state.chains.values()) {
+      if (chain.status === 'awaiting-merge-confirm') await deliver(chain.id, mergeReminder(chain.title, chain.id));
+    }
+  })().catch((error) => log('[im-delivery] startup merge reminder scan failed: ' + String(error)));
+  return unsubscribe;
 }

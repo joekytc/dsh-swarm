@@ -7,9 +7,50 @@ export interface PrefetchFileEntry {
   note?: string;
 }
 
+/** 源码证据锚：路径 + 行区间 + 原文片段。这是「源码为据」的最小可核验单位：
+ *  excerpt 必须是仓库原文（非概括），lines 用 "12" 或 "12-28" 形式。 */
+export interface PrefetchEvidence {
+  path: string;
+  lines?: string;
+  excerpt: string;
+}
+
+/** 事实点结论：scope 里每个需要查证的问题对应一条 finding。
+ *  evidence 为空 = 仓库里确认不到，此时 conclusion 必须写明「未找到/不存在」，禁止猜。 */
+export interface PrefetchFinding {
+  question: string;
+  conclusion: string;
+  evidence: PrefetchEvidence[];
+}
+
 export interface PrefetchManifest {
   repo: { localPath: string; remoteUrl?: string; branch?: string; dirtyFiles: string[] };
   files: PrefetchFileEntry[];
+  findings?: PrefetchFinding[];
+}
+
+/** 预取已核验过的仓库路径集合（files 基线 + findings 证据锚）：供清单引用做反查。 */
+export function collectManifestPaths(raw: unknown): Set<string> {
+  const paths = new Set<string>();
+  if (typeof raw !== 'object' || raw === null) return paths;
+  const m = raw as Record<string, unknown>;
+  if (Array.isArray(m['files'])) {
+    for (const f of m['files']) {
+      const p = (f as Record<string, unknown> | null)?.['path'];
+      if (typeof p === 'string' && p.trim()) paths.add(p);
+    }
+  }
+  if (Array.isArray(m['findings'])) {
+    for (const f of m['findings']) {
+      const evidence = (f as Record<string, unknown> | null)?.['evidence'];
+      if (!Array.isArray(evidence)) continue;
+      for (const e of evidence) {
+        const p = (e as Record<string, unknown> | null)?.['path'];
+        if (typeof p === 'string' && p.trim()) paths.add(p);
+      }
+    }
+  }
+  return paths;
 }
 
 /** prefetch 子代理结构化输出的 JSON Schema（经 ctx.subagents.start 的 outputSchema 传入，
@@ -40,11 +81,132 @@ export const PREFETCH_MANIFEST_SCHEMA: ObjectJsonSchema = {
         required: ['path', 'expected'],
       },
     },
+    findings: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          question: { type: 'string' },
+          conclusion: { type: 'string' },
+          evidence: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                path: { type: 'string' },
+                lines: { type: 'string' },
+                excerpt: { type: 'string' },
+              },
+              required: ['path', 'excerpt'],
+            },
+          },
+        },
+        required: ['question', 'conclusion', 'evidence'],
+      },
+    },
   },
   required: ['repo', 'files'],
 };
 
 const EXPECTED_VALUES = new Set(['exists', 'absent', 'content-hash']);
+
+/** 单条 evidence 最多展开的行号段数：逗号列表是常见写法，全收会让证据体失控。 */
+const MAX_LINES_PER_EVIDENCE = 8;
+
+/** 路径形态判定：命令串（`ls -la`、`git status`）和空串不算证据锚。
+ *  子代理偶尔把「执行了什么」写成 path，导致清单引用一个不存在的文件锚。 */
+function isPathLike(path: string): boolean {
+  const text = path.trim();
+  if (!text) return false;
+  if (/\s/.test(text)) return false;
+  return !/^(?:ls|ll|git|grep|rg|find|cat|head|tail|wc|sed|awk|echo|printf)\b/i.test(text);
+}
+
+/** 行号宽松识别：`12`、`12-28` 原样；`147,151,154`、`24 40` 拆成多段；无法识别的返回 null（保留 path 锚）。 */
+function normalizeLines(raw: unknown): string[] | null {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  if (/^\d+(-\d+)?$/.test(text)) return [text];
+  const valid = text.split(/[,，、;；\s]+/).filter((t) => /^\d+(-\d+)?$/.test(t));
+  return valid.length > 0 ? valid.slice(0, MAX_LINES_PER_EVIDENCE) : null;
+}
+
+export interface PrefetchNormalization {
+  manifest: PrefetchManifest;
+  /** 被修正/丢弃的字段与原因：随返回体透出，可追溯但不阻断整批预取。 */
+  degraded: string[];
+}
+
+/** 子代理输出的机械纠偏：只修可安全修复的格式问题（行号写法、命令当路径、缺 excerpt），
+ *  不猜内容；修不了的字段丢弃并留痕，让其余事实照常进入聚合。 */
+export function normalizePrefetchManifest(raw: unknown): PrefetchNormalization {
+  const degraded: string[] = [];
+  if (typeof raw !== 'object' || raw === null) {
+    return { manifest: { repo: { localPath: '', dirtyFiles: [] }, files: [] }, degraded: ['manifest is not an object'] };
+  }
+  const m = raw as Record<string, unknown>;
+  const repoRaw = (typeof m['repo'] === 'object' && m['repo'] !== null ? m['repo'] : {}) as Record<string, unknown>;
+  const repo = {
+    localPath: typeof repoRaw['localPath'] === 'string' ? repoRaw['localPath'] : '',
+    ...(typeof repoRaw['remoteUrl'] === 'string' ? { remoteUrl: repoRaw['remoteUrl'] } : {}),
+    ...(typeof repoRaw['branch'] === 'string' ? { branch: repoRaw['branch'] } : {}),
+    dirtyFiles: Array.isArray(repoRaw['dirtyFiles'])
+      ? repoRaw['dirtyFiles'].filter((f): f is string => typeof f === 'string')
+      : [],
+  };
+  const files: PrefetchFileEntry[] = [];
+  if (Array.isArray(m['files'])) {
+    for (const [i, f] of m['files'].entries()) {
+      if (typeof f !== 'object' || f === null) { degraded.push(`files[${i}] dropped: not an object`); continue; }
+      const e = f as Record<string, unknown>;
+      const path = typeof e['path'] === 'string' ? e['path'].trim() : '';
+      const expected = e['expected'];
+      if (!isPathLike(path)) { degraded.push(`files[${i}] dropped: non-path ${JSON.stringify(e['path'])}`); continue; }
+      if (typeof expected !== 'string' || !EXPECTED_VALUES.has(expected)) {
+        degraded.push(`files[${i}] (${path}) dropped: invalid expected ${JSON.stringify(expected)}`);
+        continue;
+      }
+      files.push({ path, expected: expected as PrefetchFileEntry['expected'], ...(typeof e['note'] === 'string' ? { note: e['note'] } : {}) });
+    }
+  }
+  const findings: PrefetchFinding[] = [];
+  if (Array.isArray(m['findings'])) {
+    for (const [i, f] of m['findings'].entries()) {
+      if (typeof f !== 'object' || f === null) { degraded.push(`findings[${i}] dropped: not an object`); continue; }
+      const finding = f as Record<string, unknown>;
+      const question = typeof finding['question'] === 'string' ? finding['question'].trim() : '';
+      const conclusion = typeof finding['conclusion'] === 'string' ? finding['conclusion'].trim() : '';
+      if (!question || !conclusion) {
+        degraded.push(`findings[${i}] dropped: empty question/conclusion`);
+        continue;
+      }
+      const evidence: PrefetchEvidence[] = [];
+      const rawEvidence = Array.isArray(finding['evidence']) ? finding['evidence'] : [];
+      if (!Array.isArray(finding['evidence'])) degraded.push(`findings[${i}].evidence reset to []: not an array`);
+      for (const [j, e] of rawEvidence.entries()) {
+        if (typeof e !== 'object' || e === null) { degraded.push(`findings[${i}].evidence[${j}] dropped: not an object`); continue; }
+        const ev = e as Record<string, unknown>;
+        const path = typeof ev['path'] === 'string' ? ev['path'].trim() : '';
+        const excerpt = typeof ev['excerpt'] === 'string' ? ev['excerpt'] : '';
+        if (!isPathLike(path)) { degraded.push(`findings[${i}].evidence[${j}] dropped: non-path ${JSON.stringify(ev['path'])}`); continue; }
+        if (!excerpt.trim()) { degraded.push(`findings[${i}].evidence[${j}] (${path}) dropped: empty excerpt`); continue; }
+        const ranges = normalizeLines(ev['lines']);
+        if (ev['lines'] !== undefined && ranges === null) {
+          degraded.push(`findings[${i}].evidence[${j}] (${path}) lines dropped: ${JSON.stringify(ev['lines'])}`);
+        }
+        if (ranges === null || ranges.length === 0) {
+          evidence.push({ path, excerpt });
+        } else {
+          for (const lines of ranges) evidence.push({ path, lines, excerpt });
+        }
+      }
+      findings.push({ question, conclusion, evidence });
+    }
+  }
+  return { manifest: { repo, files, ...(findings.length > 0 ? { findings } : {}) }, degraded };
+}
+
 
 /** 需求澄清清单 manifest schema 校验（planning-checklist 复用本 schema）：返回错误列表（空数组 = 合法）。 */
 export function validatePrefetchManifest(raw: unknown): string[] {
@@ -81,6 +243,41 @@ export function validatePrefetchManifest(raw: unknown): string[] {
       }
     }
     errors.push(...tallyIdentical(fileErrors));
+  }
+  // findings（可选段）：存在则逐条锁形状。空 evidence 合法（= 仓库里确认不到），
+  // 但 excerpt 必须非空——没有原文就不算证据，防止模型拿概括冒充实证。
+  if (m['findings'] !== undefined) {
+    if (!Array.isArray(m['findings'])) {
+      errors.push('manifest.findings must be an array when present');
+    } else {
+      m['findings'].forEach((f, i) => {
+        if (typeof f !== 'object' || f === null) { errors.push(`manifest.findings[${i}] must be an object`); return; }
+        const finding = f as Record<string, unknown>;
+        for (const key of ['question', 'conclusion'] as const) {
+          if (typeof finding[key] !== 'string' || (finding[key] as string).trim() === '') {
+            errors.push(`manifest.findings[${i}].${key} must be a non-empty string (got: ${JSON.stringify(finding[key])})`);
+          }
+        }
+        const evidence = finding['evidence'];
+        if (!Array.isArray(evidence)) {
+          errors.push(`manifest.findings[${i}].evidence must be an array (empty [] when the fact is absent)`);
+          return;
+        }
+        evidence.forEach((e, j) => {
+          if (typeof e !== 'object' || e === null) { errors.push(`manifest.findings[${i}].evidence[${j}] must be an object`); return; }
+          const ev = e as Record<string, unknown>;
+          if (typeof ev['path'] !== 'string' || (ev['path'] as string).trim() === '') {
+            errors.push(`manifest.findings[${i}].evidence[${j}].path must be repo-relative and non-empty (got: ${JSON.stringify(ev['path'])})`);
+          }
+          if (typeof ev['excerpt'] !== 'string' || (ev['excerpt'] as string).trim() === '') {
+            errors.push(`manifest.findings[${i}].evidence[${j}].excerpt must be verbatim source text, not a summary (got: ${JSON.stringify(ev['excerpt'])})`);
+          }
+          if (ev['lines'] !== undefined && (typeof ev['lines'] !== 'string' || !/^\d+(-\d+)?$/.test(ev['lines'] as string))) {
+            errors.push(`manifest.findings[${i}].evidence[${j}].lines must be "12" or "12-28" (got: ${JSON.stringify(ev['lines'])})`);
+          }
+        });
+      });
+    }
   }
   return errors;
 }

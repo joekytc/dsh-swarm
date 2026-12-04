@@ -1,6 +1,6 @@
 // tests/wiki/page-path.test.ts
 import { describe, it, expect } from 'vitest';
-import { isAllowedWikiPagePath, isLearningsPath, buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, assertAllowedWikiPagePath } from '../../src/wiki/page-path.js';
+import { isAllowedWikiPagePath, isAllowedRepoEvidencePagePath, isLearningsPath, buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, assertAllowedWikiPagePath, parseTrustedPlanningKbPageUrl } from '../../src/wiki/page-path.js';
 
 describe('page-path whitelist (repoSlug dimension)', () => {
   it('accepts namespaces under projects/<repoSlug>/', () => {
@@ -39,6 +39,41 @@ describe('page-path whitelist (repoSlug dimension)', () => {
     expect(buildChecklistSlug('Vue Admin 登录')).toBe('vue-admin');
     expect(buildChecklistSlug('纯中文需求')).toBe('req');
     expect(buildChecklistSlug('')).toBe('req');
+  });
+});
+
+describe('repository-scoped remote evidence paths', () => {
+  it('allows current-repository evidence namespaces only', () => {
+    for (const path of [
+      'projects/repo/checklists/req.md',
+      'projects/repo/source-docs/req-part-01.md',
+      'projects/repo/learnings/lesson.md',
+      'projects/repo/ch_chain/t_task.md',
+      'projects/repo/ch_chain/review/dt.md',
+      'projects/repo/reviews/auth-flow-2026-09-08/report.md',
+    ]) {
+      expect(isAllowedRepoEvidencePagePath(path, 'repo')).toBe(true);
+    }
+  });
+
+  it('rejects sibling-repository, global atomic-memory, and non-evidence paths', () => {
+    for (const path of [
+      'projects/sibling/checklists/req.md',
+      'projects/global/memories/atomic.md',
+      'projects/repo/unrelated/page.md',
+    ]) {
+      expect(isAllowedRepoEvidencePagePath(path, 'repo')).toBe(false);
+    }
+  });
+
+  it('honors a configured page prefix while keeping the same repo scope', () => {
+    expect(isAllowedRepoEvidencePagePath('tenant/repo/checklists/req.md', 'repo', 'tenant/')).toBe(true);
+    expect(isAllowedRepoEvidencePagePath('tenant/sibling/checklists/req.md', 'repo', 'tenant/')).toBe(false);
+    expect(isAllowedRepoEvidencePagePath(
+      'projects/global/memories/repo/checklists/atomic.md',
+      'repo',
+      'projects/global/memories/',
+    )).toBe(false);
   });
 });
 
@@ -108,5 +143,33 @@ describe('local KB page path (双模式 D5)', () => {
   it('常量导出', () => {
     expect(LOCAL_CHECKLIST_PREFIX).toBe('wiki/queries/checklists/');
     expect(LOCAL_LEARNING_BASE).toBe('wiki/synthesis/learnings/');
+  });
+});
+
+describe('trusted planning KB page URL', () => {
+  const config = { baseUrl: 'https://kb.example/wiki/', repoSlug: 'repo' };
+
+  it('accepts an exact configured origin and authorized checklist or source-docs page', () => {
+    expect(parseTrustedPlanningKbPageUrl('https://kb.example/wiki/#/page/projects/repo/checklists/ready.md', config))
+      .toEqual({ canonicalUrl: 'https://kb.example/wiki/#/page/projects/repo/checklists/ready.md', pagePath: 'projects/repo/checklists/ready.md' });
+    expect(parseTrustedPlanningKbPageUrl('https://kb.example/wiki/#/page/projects/repo/source-docs/prd.md', config)?.pagePath)
+      .toBe('projects/repo/source-docs/prd.md');
+    expect(parseTrustedPlanningKbPageUrl('https://kb.example/wiki/#/page/projects/repo/checklists/current', config)?.pagePath)
+      .toBe('projects/repo/checklists/current');
+  });
+
+  it('returns null for an external origin even when its page path matches', () => {
+    expect(parseTrustedPlanningKbPageUrl('https://other.example/wiki/#/page/projects/repo/source-docs/prd.md', config)).toBeNull();
+  });
+
+  it.each([
+    'https://kb.example/wiki/#/page/projects/dsh-dashboard-copy/source-docs/prd.md',
+    'https://kb.example/wiki/#/page/projects/repo/source-docs/%2e%2e/checklists/prd.md',
+    'https://kb.example/wiki/#/page/projects/repo/source-docs/%E0%A4%A.md',
+    'https://kb.example/wiki/#/page/projects/repo/source-docs/prd.md#/page/other',
+    'https://kb.example/outside/#/page/projects/repo/source-docs/prd.md',
+    'https://kb.example/wiki/?route=unexpected#/page/projects/repo/source-docs/prd.md',
+  ])('rejects same-origin page outside the strict route/path contract: %s', (url) => {
+    expect(() => parseTrustedPlanningKbPageUrl(url, config)).toThrow(/kb-rejected/);
   });
 });

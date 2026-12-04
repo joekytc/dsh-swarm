@@ -11,12 +11,13 @@ function base(): KanbanConfig {
     storageDir: '/tmp/kb', wikiVault: { baseUrl: 'http://10.0.0.1:3000', pagePrefix: 'projects/' },
     roles: { models: {}, chainFallback: { provider: '', model: '', reasoningEffort: 'high' } }, dispatcher: { staleTimeoutSeconds: 1, maxRetries: 1, heartbeatIntervalSeconds: 1, maxProtocolViolations: 2, maxReworksPerRole: { pt: 2, dt: 3 } },
     prefixRoutes: { plan: '/plan:', openspec: '/openspec:', learning: '/learning', send: '/sms' },
-    memory: { enabled: true, maxIndexEntries: 8 }, ui: { enabled: true, contentMinWidth: 715, contentMaxWidth: 780, sseHeartbeatSeconds: 20 },
-    gates: { enabled: true, timeoutMs: 600000, forbidden: ['rm -rf /', 'git push'] },
+    memory: { enabled: true, maxIndexEntries: 8 }, ui: { sseHeartbeatSeconds: 20 },
+    gates: { enabled: true, timeoutMs: 600000, maxTrueGreenFailures: 5, forbidden: ['rm -rf /', 'git push'] },
     evidenceReplay: { enabled: false, timeoutMs: 600000, allowPrefixes: [] },
     imDelivery: { enabled: false, botId: '', targetId: '', dmTargetId: '', fallbackBotId: '' },
     reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } },
     wikiWritePresets: ['swarm', 'kanban-w', 'ptc'],
+    tddBootstrap: { enabled: true, verifiedStacks: ['vite-vue', 'vite-react'] },
   };
 }
 

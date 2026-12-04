@@ -2,13 +2,16 @@ import type { Role, Task } from './types.js';
 
 export type KanbanAction =
   | 'create-task' | 'create-chain' | 'claim' | 'complete' | 'block' | 'unblock'
-  | 'comment' | 'heartbeat' | 'archive'
+  | 'comment' | 'view' | 'heartbeat' | 'archive'
   | 'spec-approve' | 'spec-edit' | 'spec-attach' | 'wiki-write' | 'wiki-read' | 'prefetch'
   | 'audit-confirm' // 链完成验收核对确认（仅 human）
   | 'update-title' // 链/任务标题改名（仅 human，GUI）
+  | 'bind-owner-session' // 旧链主 Agent 会话显式绑定（仅 human，已认证 GUI）
   | 'delete-chain' // 整链硬删除（含角色卡；仅 human，GUI 二次确认）
   | 'create-rework-task' // 评审失败返工卡创建（仅 system）
-  | 'reopen-chain' | 'waive-review'; // 人工恢复/评审豁免（仅 human；角色工具面零暴露）
+  | 'reopen-chain' | 'waive-review' // 人工恢复/评审豁免（仅 human；角色工具面零暴露）
+  | 'request-acceptance' // 链级人工验收准入（仅 system；DT 通过后由编排发起）
+  | 'draft-acceptance' | 'submit-acceptance'; // 验收草稿/提交/接受（仅 human；模型不可自证）
 
 export type Actor = Role | 'human' | 'system';
 
@@ -31,6 +34,8 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
     case 'heartbeat':
       return bound;
     case 'comment':
+      return actor === 'human' || actor === 'system' || actor === 'v' || bound;
+    case 'view':
       return true;
     case 'unblock':
       return actor === 'human';
@@ -48,8 +53,8 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
       // 交付质量链：w 写 KB 正文；dt 仅写 projects/<repoSlug>/<chain>/review/ 评审命名空间（ToolGuard 层再收窄路径）
       return actor === 'w' || actor === 'dt';
     case 'wiki-read':
-      // w/d 读 KB 正文；dt 需读 KB 校验（评审只读）；pt 无 wiki 工具面
-      return actor === 'w' || actor === 'd' || actor === 'dt';
+      // Recognized main sessions and P/W/D/DT may read KB content; PT has no wiki access.
+      return actor === 'human' || actor === 'w' || actor === 'd' || actor === 'p' || actor === 'dt';
     case 'prefetch':
       return actor === 'w';
     case 'audit-confirm':
@@ -57,6 +62,8 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
       return actor === 'human';
     case 'update-title':
       // 链/任务标题改名仅 human（GUI）；V/角色均不可（防角色伪造链/卡标题）
+      return actor === 'human';
+    case 'bind-owner-session':
       return actor === 'human';
     case 'delete-chain':
       // 整链硬删除仅 human（GUI 二次确认）；V/角色/system 均不可
@@ -67,6 +74,13 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
     case 'reopen-chain':
     case 'waive-review':
       // 人工恢复/豁免：仅 human（人工为信任锚；角色与 system 一律拒，防角色越权恢复）
+      return actor === 'human';
+    case 'request-acceptance':
+      // 验收准入由编排发起（system）；角色与 human 不能自行开验收闸。
+      return actor === 'system';
+    case 'draft-acceptance':
+    case 'submit-acceptance':
+      // 验收草稿/提交/接受：仅 human。模型声称"用户已通过"不是凭据。
       return actor === 'human';
   }
 }

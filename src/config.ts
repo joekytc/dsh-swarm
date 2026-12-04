@@ -1,5 +1,6 @@
 import Schema from '@deepseek-ai/schemastery';
 import type { Role } from './domain/types.js';
+import type { V2AdmissionMode } from './domain/execution-contract-version.js';
 
 /** 斜杠命令前缀路由（单一事实源）：plan/openspec/learning/send 已实现，run/changeset/archive 待落地时追加。 */
 export interface PrefixRoutes {
@@ -19,6 +20,9 @@ export const DEFAULT_PREFIX_ROUTES: PrefixRoutes = {
 export interface KanbanConfig {
   storageDir: string;
   wikiVault: { baseUrl: string; pagePrefix: string };
+  contracts?: {
+    v2Admission: V2AdmissionMode;
+  };
   roles: {
     models: Partial<Record<Role, {
       provider: string;
@@ -45,17 +49,14 @@ export interface KanbanConfig {
     maxIndexEntries: number;
   };
   ui: {
-    enabled: boolean;
-    /** 看板宽度下界（px）。 */
-    contentMinWidth: number;
-    /** 看板宽度上界（px）。 */
-    contentMaxWidth: number;
     sseHeartbeatSeconds: number;
   };
   gates: {
     enabled: boolean;
     /** 单条命令超时（ms）。默认 600000（10min，vitest 冷启动余量）。到点 SIGKILL，非实际耗时。 */
     timeoutMs: number;
+    /** D 同一义务的真实 GREEN 失败预算；耗尽后等待人工裁决。默认 5。 */
+    maxTrueGreenFailures: number;
     /** 命令黑名单子串（命中即拒执行）。纵深防御：派生命令由系统从 tdd 生成，正常不触黑名单。 */
     forbidden: string[];
   };
@@ -95,6 +96,11 @@ export interface KanbanConfig {
    *  宿主 preset 体系演化/部署自定义模式 id 时改配置即可，无需改代码。
    *  写面仍由 wiki_write 工具内 assertAllowedWikiPagePath 六类命名空间白名单硬约束。 */
   wikiWritePresets: string[];
+  /** TDD bootstrap 只对 spike 验证过的栈自动执行；其余栈只回填计划，由 D 手动执行。 */
+  tddBootstrap: {
+    enabled: boolean;
+    verifiedStacks: string[];
+  };
 }
 
 const modelItemSchema = () =>
@@ -115,6 +121,9 @@ export const Config: Schema<KanbanConfig> = Schema.object({
     baseUrl: Schema.string().default(''),
     pagePrefix: Schema.string().default('projects/'),
   }),
+  contracts: Schema.object({
+    v2Admission: Schema.union(['closed', 'acceptance', 'open']).default('closed'),
+  }).default({ v2Admission: 'closed' }),
   roles: Schema.object({
     // 角色系统提示词经 personas/kanban-{v,p,w,d}/agent.cordis.yml 组合装配（agentPresets.mount），
     // 随包安装到 $DSH_HOME/.agent-presets/（preset-installer），不再经 config 引用 md 文本。
@@ -147,16 +156,14 @@ export const Config: Schema<KanbanConfig> = Schema.object({
     maxIndexEntries: Schema.number().min(1).max(20).default(8),
   }).default({ enabled: true, maxIndexEntries: 8 }),
   ui: Schema.object({
-    enabled: Schema.boolean().default(true),
-    contentMinWidth: Schema.number().min(320).max(960).default(715), // 看板最小宽度 715px
-    contentMaxWidth: Schema.number().min(320).max(960).default(780), // 看板最大宽度 780px
     sseHeartbeatSeconds: Schema.number().min(5).default(20),
   }),
   gates: Schema.object({
     enabled: Schema.boolean().default(true),
     timeoutMs: Schema.number().min(1000).default(600000),
+    maxTrueGreenFailures: Schema.number().step(1).min(1).default(5),
     forbidden: Schema.array(Schema.string()).default(['rm -rf /', 'git push']),
-  }).default({ enabled: true, timeoutMs: 600000, forbidden: ['rm -rf /', 'git push'] }),
+  }).default({ enabled: true, timeoutMs: 600000, maxTrueGreenFailures: 5, forbidden: ['rm -rf /', 'git push'] }),
   evidenceReplay: Schema.object({
     enabled: Schema.boolean().default(false),
     timeoutMs: Schema.number().min(1000).default(600000),
@@ -182,4 +189,8 @@ export const Config: Schema<KanbanConfig> = Schema.object({
     }),
   }).default({ mode: 'delegate', managed: { provider: '', model: '' } }),
   wikiWritePresets: Schema.array(Schema.string()).default(['swarm', 'kanban-w', 'ptc']),
+  tddBootstrap: Schema.object({
+    enabled: Schema.boolean().default(true),
+    verifiedStacks: Schema.array(Schema.string()).default(['vite-vue', 'vite-react']),
+  }).default({ enabled: true, verifiedStacks: ['vite-vue', 'vite-react'] }),
 });

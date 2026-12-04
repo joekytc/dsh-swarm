@@ -2,61 +2,122 @@ import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import type { Role } from '../domain/types.js';
+import type { RoleContractRole } from '../domain/role-contract.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import { isRoleComposed } from '../dispatcher/agent-runner.js';
+import { isRoleComposed } from '../dispatcher/session-identity.js';
 export { isRoleComposed };
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
-export declare function isReviewNamespacePath(pagePath: string, chainId: string): boolean;
+export declare function isReviewNamespacePath(pagePath: string, chainId: string, repoSlug?: string, prefix?: string): boolean;
 /**
  * DT 写护栏 = PT 只读护栏（源码/git/写标记 bash 拒绝）+ wiki_write 仅 review namespace 收窄。
  * repoRoot 为 D 目标仓库；chainId 用于 wiki 评审命名空间校验。
  */
-export declare function buildDTWriteGuard(repoRoot: string, chainId: string): (execution: {
+export declare function buildDTWriteGuard(repoRoot: string, chainId: string, prefix?: string | (() => string)): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
-export declare function buildReadOnlyWriteGuard(_repoRoot: string): (execution: {
+export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
+    skipGitCheck?: boolean;
+    allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean;
+}): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
  *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
- *  审查修订：extractWriteTargets 保持既有双参签名（cmd, redirectRe），按入口分流
- *  传 BASH_REDIRECT_TARGET_RE / CODE_REDIRECT_TARGET_RE（与 buildPlanWriteGuard 同款）——
- *  单参调用会在首个写意图命令上 TypeError。 */
+ *  bash 目标提取走共享分析器（src/roles/bash-write-analysis.ts）：与 P 写护栏同一套
+ *  写意图/写目标判定，heredoc 正文与引号内的 `>` 不再被当成重定向。 */
 export declare function buildKbWriteGuard(kbRoot: string): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash/run_code 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
- *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
- *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
+ *  bash 命令 → 写意图与写目标分开判定（src/roles/bash-write-analysis.ts）：
+ *  重定向目标 / 写 API 实参 / 原位编辑器文件逐条经 resolve+isPlanTarget 校验
+ *  （杀 openspec/changes/../.. 穿越写源码），相对路径按命令的有效工作目录解析。
+ *  源码/src/lib/tests 等写不入——"禁止改动源码"为工具级硬约束，非 prompt 软约束；
+ *  但目标无法解析时只能说"无法确认写入目标"，不得断言越界（2026-11-26 P 卡事故修正）。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
 export declare function buildPlanWriteGuard(workspaceRoot: string): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
+export declare function roleDescriptorKey(role: Role): RoleContractRole | undefined;
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
- *  所有 kanban 工具从工具工厂选取 + getCaller 闭包（actor=role、boundTaskId=taskId）。
+ *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
 export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     kanban: KanbanService;
     wiki: WikiVaultClient;
     taskId?: string;
+    chainId?: string;
     kbMode?: 'remote' | 'local';
+    getPagePrefix?: () => string;
+    tddBootstrap?: () => {
+        enabled?: boolean;
+        verifiedStacks?: string[];
+    } | undefined;
+    runtimeIdentity?: RuntimeIdentity;
 }): Promise<void>;
+export declare function isCompletedRoleReadTool(name: string): boolean;
+/** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
+ *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */
+export declare function applyRoleToolRestriction(agentCtx: unknown, role: Role, opts?: RoleToolRestrictionOptions): {
+    mode: 'allow' | 'deny' | 'none';
+    names: string[];
+};
+export interface RoleToolRestrictionOptions {
+    mcpAllow?: string[];
+    warn?: (msg: string) => void;
+}
+/** Global execution boundary for persisted kbn task sessions and their children. */
+export declare function buildCompletedRoleSessionGuard(kanban: KanbanService, opts?: {
+    kbMode?: 'remote' | 'local';
+    pagePrefix?: string | (() => string);
+    trustedPublication?: boolean;
+}): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export declare function registerDtTaskChain(taskId: string, chainId: string): void;
 export declare function unregisterDtTaskChain(taskId: string): void;
+/** Planning child native read-only tools; this list excludes every workflow/write surface. */
+export declare const PLANNING_CHILD_BASE_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch"];
+/** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
+export declare const PLANNING_CHILD_MCP_TOOLS: readonly ["mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects"];
+/** Huashu CDP read-only tools. Tabs actions are constrained by the planning-child guard. */
+export declare const PLANNING_CHILD_CDP_TOOLS: readonly ["mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+export declare const PLANNING_CHILD_ALLOWED_TOOLS: readonly ["bash", "read", "grep", "glob", "working_directory", "skill", "web_search", "web_fetch", "mcp__codegraph__codegraph_search", "mcp__yapi-auto-mcp__yapi_global_search", "mcp__yapi-auto-mcp__yapi_search_apis", "mcp__yapi-auto-mcp__yapi_get_api_desc", "mcp__yapi-auto-mcp__yapi_get_categories", "mcp__yapi-auto-mcp__yapi_list_projects", "mcp__huashu-chrome__tabs", "mcp__huashu-chrome__navigate", "mcp__huashu-chrome__read_text", "mcp__huashu-chrome__query", "mcp__huashu-chrome__snapshot", "mcp__huashu-chrome__scroll", "mcp__huashu-chrome__wait", "mcp__huashu-chrome__screenshot"];
+/** 需求调查子代理身份判定的注入面。preset 读面必须由调用方注入统一 activeSessionPresetOf，
+ *  不得用含 defaultId 回退的 sessionPresetOf；父代理解析失败即不在范围内（回退宿主 sandbox）。 */
+export interface PlanningChildGuardDeps {
+    readPreset?(agent: unknown): string;
+    readParentPreset?(agent: unknown): string;
+    resolveParentAgent?(sessionId: string): unknown;
+}
+/** 统一身份判定：origin=subagent、child live preset=standard、父会话可解析且
+ *  parent live preset=swarm，四者全中才算受 planning child 约束。parentSession 是创建事实。 */
+export declare function isPlanningResearchChild(agent: unknown, deps: PlanningChildGuardDeps): boolean;
+/** 全局 planning child 写护栏：身份成立时先复用 swarm 主会话硬闸
+ *  （扩权参数、git 反选、只读基座），再按工具白名单及 CDP 参数约束判定，不复制任何 swarm 规则；
+ *  身份不成立恒放行，回退宿主 sandbox。 */
+export declare function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export interface SubagentGuardDeps {
     /** kbn-<taskId> → chainId 同步解析（缺省用 module 缓存；测试注入用）。 */
     getTaskChainId?(taskId: string): string | undefined;
     /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
      *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
     readPreset?(agent: unknown): string;
+    getPagePrefix?(): string;
 }
 /** 全局子代理写护栏：仅 DT 角色会话的"子代理"（preset === 'kanban-dt' 且
  *  header.parentSession 为 kbn-<taskId> 前缀）应用 buildDTWriteGuard。判据：parentSession
@@ -79,7 +140,7 @@ export declare function buildSubagentTreeGuard(deps?: SubagentGuardDeps): (execu
  *  死循环——独立 DT 同款拦截）+ git 反选（与独立 DT 共用 GIT_MUTATION_VERBS/dualVerbGitDenyReason，
  *  buildPlanWriteGuard 同款分段提取判定，跳过 git 全局选项、提取不到动词 fail-closed，先行判定——
  *  git 变更动词多数同时命中只读基座的写标记，须以 swarm-guard 文案优先返回）+ 只读基座
- *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash/run_code 写标记）。其余会话恒放行
+ *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash 写标记）。其余会话恒放行
  *  （角色会话自有 agent scope 护栏兜底，双保险不叠加）。 */
 export declare function buildSwarmSessionGuard(deps?: SubagentGuardDeps): (execution: {
     name?: string;
@@ -94,8 +155,8 @@ export declare function buildSwarmSessionGuard(deps?: SubagentGuardDeps): (execu
  *  id 时）id 非 kbn- 前缀。不满足 → 不走独立规则。
  *  独立模式规则（按序）：
  *  1. kanban 写工具（complete/block/comment/heartbeat/create）→ 拒（独立评审不挂任务链）；
- *  2. bash/run_code/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
- *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash/run_code
+ *  2. bash/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
+ *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash
  *     再过 git 反选（swarm-guard 同款分段提取：&&/||/;/|/换行 分段、跳过全局选项、提取不到
  *     动词 fail-closed 拒）：仅禁变更动词与双态动词的变更子形态（见 GIT_STANDALONE_DENY_VERBS
  *     /standaloneGitDenyReason），查询、clone/fetch、裸 checkout/switch 放行；非 git 段不因
@@ -120,7 +181,20 @@ export interface StandaloneDtGuardDeps {
     /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
      *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
     readPreset?(agent: unknown): string;
+    getPagePrefix?(): string;
 }
+export declare function buildStandaloneWGuard(deps?: StandaloneDtGuardDeps & {
+    kbMode?: 'remote' | 'local';
+}): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
+export declare function buildStandalonePtGuard(deps?: StandaloneDtGuardDeps): (execution: {
+    name?: string;
+    arguments?: unknown;
+    agent?: unknown;
+}) => string | undefined;
 export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (execution: {
     name?: string;
     arguments?: unknown;
@@ -128,7 +202,7 @@ export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (e
 }) => string | undefined;
 /** 独立评审工具全局注册：ocr_review + wiki 三原语（wiki_read/wiki_search/wiki_write）。
  *  独立评审不经 agent-runner 角色组合，角色工具面不存在，故在插件全局 ctx 注册；
- *  caller 固定 actor='dt'（can('wiki-write','dt')=true），wiki_write 的会话级收紧由
+ *  caller 从 exec.agent 解析实际身份，wiki_write 的会话级收紧由
  *  buildStandaloneDtGuard 完成（链上组合会话/swarm 主会话/W preset 会话放行，
  *  main/未知 GUI 拒绝）。
  *  wiki 客户端按 kbMode 构造（与 registerMainSessionTools 同源：remote 优先 ctx.get('wiki')
@@ -137,5 +211,5 @@ export declare function buildStandaloneDtGuard(deps?: StandaloneDtGuardDeps): (e
  *  工具边界只放行 projects/... 命名空间——双锁死（任何路径都写不进）。与链上 DT local
  *  行为一致（走 skill/fs 工具而非 wiki 原语）；wiki_read/wiki_search 不受写路径白名单
  *  约束，照常注册。
- *  registry 缺失（测试裸 Context）→ return，与 registerMainSessionTools 同款防御。 */
-export declare function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider): void;
+ *  registry 缺失会阻止 dispatcher 启动，避免无守卫的独立评审工具面。 */
+export declare function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider, holdDisposer?: (dispose: () => void) => void): () => void;

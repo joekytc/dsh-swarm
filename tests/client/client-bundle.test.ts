@@ -41,7 +41,7 @@ describe('client bundle (ModuleLoader format)', () => {
         inject(key: string, cb: () => () => void) {
           registrations.push({ kind: 'inject', key });
           // T9：apply 允许 conversation.view（看板 tab）+ settings.section（Swarm 配置面板）两处注入
-          expect(['conversation.view', 'settings.section']).toContain(key);
+          expect(['conversation.view', 'settings.section', 'conversation.input.dock']).toContain(key);
           cb(); // 声明已存在 → 立即执行注册
           return () => {};
         },
@@ -56,6 +56,9 @@ describe('client bundle (ModuleLoader format)', () => {
     const reg = registrations.find((r) => r.kind === 'register');
     expect(reg?.opts).toMatchObject({ name: 'conversation.view', id: 'kanban', order: 20, label: '看板' });
     expect(reg?.hasComponent).toBe(true);
+    expect(registrations.some((row) => row.kind === 'register'
+      && row.opts?.name === 'conversation.input.dock'
+      && row.opts?.id === 'kanban-completion-receipt' && row.hasComponent)).toBe(true);
     expect(registrations.some((row) => ['shell.overlay', 'sidebar', 'details'].some((n) => row.opts?.name === n))).toBe(false);
   });
 });

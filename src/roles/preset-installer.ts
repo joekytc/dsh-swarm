@@ -1,9 +1,12 @@
 // src/roles/preset-installer.ts
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { JSON_SCHEMA, load as loadYaml, Type } from 'js-yaml';
+import { dump as dumpYaml, JSON_SCHEMA, load as loadYaml, Type } from 'js-yaml';
+import type { Context } from '@deepseek-ai/cordis';
+import { registerRoleRuntimeCleanup } from './runtime-lifecycle.js';
 
 /**
  * 角色裁剪 preset 的双路安装：
@@ -16,10 +19,11 @@ import { JSON_SCHEMA, load as loadYaml, Type } from 'js-yaml';
  * 即在 Service.init 中 yield register(config)），无任何目录发现。本插件经 ctx 取 agentPresets
  * 服务（未就绪则短轮询等待），把与目录写同一份 yml 解析出的定义注册进去，两个路径语义同源。
  *
- * 幂等：目录写覆盖同名文件；运行时注册遇宿主 "Duplicate agent preset" 视为已注册成功。
+ * 幂等：目录写覆盖同名文件；角色 preset 的重复注册仅在宿主当前声明与 canonical 内核一致、且 persona 行已挂载可用时视为就绪。
+ * 无法检查或发现陈旧/不可用挂载时拒绝安装，让 dispatcher 启动门阻断；非角色 swarm preset 保留 registry 的重复注册语义。
  * 尽力而为：单 preset 目录写/注册失败仅告警不阻断插件启动，后续挂载失败由 runner 降级日志兜底。
  */
-const PRESET_IDS = ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm'] as const;
+export const PRESET_IDS = ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm'] as const;
 
 /** 等待 agentPresets 服务就绪的超时（宿主组合启动期服务装配可能晚于插件 apply）。 */
 const REGISTER_WAIT_MS = 60000;
@@ -32,6 +36,21 @@ export function packagePresetsDir(): string {
 /** $DSH_HOME/.agent-presets（0.1.7-rc.x 宿主用户预设根；DSH_HOME 缺省 ~/.dsh）。 */
 export function userPresetsRoot(): string {
   return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), '.agent-presets');
+}
+
+/** 上报已安装 preset id（用户目录与包内目录取并集，只读，不改安装语义）。 */
+export function listInstalledPresets(opts?: { dstRoot?: string; pkgDir?: string }): string[] {
+  const ids = new Set<string>();
+  for (const root of [opts?.dstRoot ?? userPresetsRoot(), opts?.pkgDir ?? packagePresetsDir()]) {
+    try {
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory() && existsSync(join(root, entry.name, 'agent.cordis.yml'))) ids.add(entry.name);
+      }
+    } catch {
+      // 目录不可读：忽略该来源
+    }
+  }
+  return [...ids].sort();
 }
 
 /** 单条 preset 组合行（官方 PresetDefinition.plugins 行的结构面：cordis entry list）。 */
@@ -51,9 +70,86 @@ export interface PresetDefinitionLike {
   readonly plugins: readonly PresetPluginRow[];
 }
 
-/** 宿主 agentPresets registry 的结构面（本插件只消费 register）。 */
+const PERSONA_PLUGIN_NAME = '@deepseek-ai/dsh-persona';
+const ROLE_PERSONAS: Readonly<Record<string, string>> = {
+  'kanban-v': 'v',
+  'kanban-p': 'p',
+  'kanban-pt': 'pt',
+  'kanban-w': 'w',
+  'kanban-d': 'd',
+  'kanban-dt': 'dt',
+};
+const ACTIVE_FIBER_STATE = 2; // Cordis compositionInventory reports FiberState.ACTIVE as 2.
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function clonePresetValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (Array.isArray(value)) {
+    const existing = seen.get(value);
+    if (existing !== undefined) return existing as T;
+    const clone: unknown[] = [];
+    seen.set(value, clone);
+    for (const entry of value) clone.push(clonePresetValue(entry, seen));
+    return clone as T;
+  }
+  if (!isRecord(value)) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const existing = seen.get(value);
+  if (existing !== undefined) return existing as T;
+  const clone = Object.create(prototype) as Record<string, unknown>;
+  seen.set(value, clone);
+  for (const [key, entry] of Object.entries(value)) clone[key] = clonePresetValue(entry, seen);
+  return clone as T;
+}
+
+function collectPersonaRows(rows: unknown, presetId: string, personas: Array<Record<string, unknown>>): void {
+  if (!Array.isArray(rows)) throw new Error(`preset ${presetId} must contain a list of plugin rows`);
+  for (const [index, candidate] of rows.entries()) {
+    if (!isRecord(candidate) || typeof candidate.name !== 'string' || candidate.name.length === 0) {
+      throw new Error(`preset ${presetId} row ${index + 1} is malformed`);
+    }
+    if (candidate.name === PERSONA_PLUGIN_NAME) personas.push(candidate);
+    if (candidate.group === true && candidate.config !== undefined) {
+      if (!Array.isArray(candidate.config)) {
+        throw new Error(`preset ${presetId} group row ${index + 1} config must be a plugin row list`);
+      }
+      collectPersonaRows(candidate.config, presetId, personas);
+    }
+  }
+}
+
+/** Clone a preset definition and replace only its unique canonical persona prefix. */
+export function composeRoleKernel(definition: PresetDefinitionLike, personaText: string): PresetDefinitionLike {
+  if (!isRecord(definition) || !Array.isArray(definition.plugins)) {
+    throw new Error('preset definition must contain a plugin row list');
+  }
+  if (typeof personaText !== 'string') throw new Error('canonical persona text must be a string');
+
+  const composed = clonePresetValue(definition);
+  const personaRows: Array<Record<string, unknown>> = [];
+  collectPersonaRows(composed.plugins, definition.id, personaRows);
+  if (personaRows.length !== 1) {
+    throw new Error(`preset ${definition.id} must contain exactly one ${PERSONA_PLUGIN_NAME} row; found ${personaRows.length}`);
+  }
+
+  const persona = personaRows[0]!;
+  const config = persona.config;
+  if (!isRecord(config) || typeof config.prefix !== 'string') {
+    throw new Error(`preset ${definition.id} ${PERSONA_PLUGIN_NAME} config.prefix must be a string`);
+  }
+
+  persona.config = { ...config, prefix: personaText };
+  return composed;
+}
+
+/** 宿主 registry 的最小结构面；重复角色只在可检查时接受。 */
 export interface PresetRegistryLike {
   register(definition: PresetDefinitionLike): Promise<() => Promise<void>>;
+  readDocument?(id: string): Promise<unknown>;
+  compositionInventory?(): Promise<unknown>;
 }
 
 /** 安装期 ctx 的最小面（只需可选 get）。 */
@@ -68,6 +164,8 @@ const JS_EXPR_TAG = new Type('tag:yaml.org,2002:js', {
   kind: 'scalar',
   resolve: (data: string) => typeof data === 'string',
   construct: (data: string) => ({ __jsExpr: data }),
+  predicate: (value: object) => isRecord(value) && typeof value.__jsExpr === 'string',
+  represent: (value: object) => (value as { __jsExpr: string }).__jsExpr,
 });
 const ENTRY_LIST_SCHEMA = JSON_SCHEMA.extend(JS_EXPR_TAG);
 
@@ -119,6 +217,15 @@ export function readPresetDefinition(pkgDir: string, id: string): PresetDefiniti
   return definition;
 }
 
+/** Both installation paths compose the role definition from the same canonical persona file. */
+function readInstallPresetDefinition(pkgDir: string, id: string): PresetDefinitionLike | undefined {
+  const definition = readPresetDefinition(pkgDir, id);
+  const role = ROLE_PERSONAS[id];
+  if (!definition || role === undefined) return definition;
+  const personaText = readFileSync(join(pkgDir, `persona-${role}.md`), 'utf8');
+  return composeRoleKernel(definition, personaText);
+}
+
 /** 路径一：目录写（0.1.7-rc.x 宿主发现根）。返回成功写入的 preset id 列表。 */
 function writeUserDirPresets(): string[] {
   const src = packagePresetsDir();
@@ -130,7 +237,18 @@ function writeUserDirPresets(): string[] {
     try {
       const dstDir = join(dstRoot, id);
       mkdirSync(dstDir, { recursive: true });
-      copyFileSync(srcFile, join(dstDir, 'agent.cordis.yml'));
+      const dstFile = join(dstDir, 'agent.cordis.yml');
+      if (ROLE_PERSONAS[id] !== undefined) {
+        const definition = readInstallPresetDefinition(src, id);
+        if (!definition) continue;
+        writeFileSync(dstFile, dumpYaml(definition.plugins, {
+          schema: ENTRY_LIST_SCHEMA,
+          lineWidth: -1,
+          noRefs: true,
+        }), 'utf8');
+      } else {
+        copyFileSync(srcFile, dstFile);
+      }
       const meta = join(src, id, 'preset.yml');
       if (existsSync(meta)) copyFileSync(meta, join(dstDir, 'preset.yml'));
       written.push(id);
@@ -147,15 +265,26 @@ export async function registerRolePresets(
   registry: PresetRegistryLike,
   ids: readonly string[],
   pkgDir = packagePresetsDir(),
+  signal?: AbortSignal,
 ): Promise<{ registered: string[]; failed: string[]; disposers: Array<() => Promise<void>> }> {
   const registered: string[] = [];
   const failed: string[] = [];
   const disposers: Array<() => Promise<void>> = [];
   for (const id of ids) {
-    const definition = readPresetDefinition(pkgDir, id);
+    if (signal?.aborted) break;
+    const definition = readInstallPresetDefinition(pkgDir, id);
     if (!definition) continue;
     try {
-      disposers.push(await registry.register(definition));
+      const dispose = await registry.register(definition);
+      if (signal?.aborted) {
+        try { await dispose(); }
+        catch (err) {
+          disposers.push(dispose);
+          console.warn('[dsh-swarm] role preset cancellation cleanup failed ' + id + ': ' + String(err));
+        }
+        break;
+      }
+      disposers.push(dispose);
       registered.push(id);
     } catch (err) {
       // 插件重 apply 时定义已在 registry：与首次注册语义等价，按成功计
@@ -171,20 +300,140 @@ export async function registerRolePresets(
 }
 
 /** 短轮询等待宿主 agentPresets 服务就绪；超时返回 undefined（降级仅目录写）。 */
-async function waitForPresets(ctx: PresetCtxLike, timeoutMs: number): Promise<PresetRegistryLike | undefined> {
+async function waitForPresets(ctx: PresetCtxLike, timeoutMs: number, signal?: AbortSignal): Promise<PresetRegistryLike | undefined> {
+  if (signal?.aborted) return undefined;
   const started = Date.now();
   return new Promise((resolve) => {
-    const poll = setInterval(() => {
-      const found = ctx.get?.('agentPresets');
+    let settled = false;
+    let poll: ReturnType<typeof setInterval>;
+    const finish = (registry: PresetRegistryLike | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(poll);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(registry);
+    };
+    const onAbort = () => finish(undefined);
+    poll = setInterval(() => {
+      let found: unknown;
+      try { found = ctx.get?.('agentPresets'); }
+      catch { finish(undefined); return; }
       if (found) {
-        clearInterval(poll);
-        resolve(found as PresetRegistryLike);
+        finish(found as PresetRegistryLike);
       } else if (Date.now() - started >= timeoutMs) {
-        clearInterval(poll);
-        resolve(undefined);
+        finish(undefined);
       }
     }, 500);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
+}
+
+async function withRegistryInspectionTimeout<T>(
+  description: string,
+  read: () => Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(read),
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error(description + ' timed out after ' + timeoutMs + 'ms')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function inspectRegistryWithRetry<T>(description: string, read: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + REGISTER_WAIT_MS;
+  let lastError: unknown;
+  let attempts = 0;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    attempts += 1;
+    try { return await withRegistryInspectionTimeout(description, read, remainingMs); }
+    catch (error) { lastError = error; }
+  }
+  const attemptLabel = attempts === 1 ? ' inspection attempt' : ' inspection attempts';
+  throw new Error(description + ' failed after ' + attempts + attemptLabel + ' within '
+    + REGISTER_WAIT_MS + 'ms: ' + String(lastError ?? 'inspection deadline expired'));
+}
+
+async function verifyDuplicateRoleReadiness(
+  registry: PresetRegistryLike,
+  duplicateIds: readonly string[],
+  pkgDir: string,
+): Promise<void> {
+  const roleIds = duplicateIds.filter(id => ROLE_PERSONAS[id] !== undefined);
+  if (roleIds.length === 0) return;
+  if (typeof registry.readDocument !== 'function' || typeof registry.compositionInventory !== 'function') {
+    throw new Error('cannot verify duplicate role preset readiness: Host registry inspection APIs are unavailable');
+  }
+
+  for (const id of roleIds) {
+    const expected = readInstallPresetDefinition(pkgDir, id);
+    if (!expected) throw new Error('cannot verify duplicate role preset ' + id + ': canonical definition is unavailable');
+    let document: unknown;
+    try {
+      document = await inspectRegistryWithRetry(
+        'Host registry readDocument(' + id + ')',
+        () => registry.readDocument!(id),
+      );
+    } catch (error) {
+      throw new Error('cannot read duplicate role preset ' + id + ' from Host registry: ' + String(error));
+    }
+    if (!isRecord(document) || document.agentPreset !== id || typeof document.content !== 'string') {
+      throw new Error('cannot verify duplicate role preset ' + id + ': Host registry returned an invalid declaration');
+    }
+    let currentPlugins: unknown;
+    try {
+      currentPlugins = loadYaml(document.content, { schema: ENTRY_LIST_SCHEMA });
+    } catch (error) {
+      throw new Error('cannot parse duplicate role preset ' + id + ' declaration: ' + String(error));
+    }
+    if (document.name !== expected.name
+      || document.description !== expected.description
+      || !isDeepStrictEqual(currentPlugins, expected.plugins)) {
+      throw new Error('duplicate role preset ' + id + ' is not mounted from the canonical role kernel');
+    }
+  }
+
+  let inventory: unknown;
+  try {
+    inventory = await inspectRegistryWithRetry(
+      'Host registry compositionInventory()',
+      () => registry.compositionInventory!(),
+    );
+  } catch (error) {
+    throw new Error('cannot inspect duplicate role preset mounts: ' + String(error));
+  }
+  if (!Array.isArray(inventory)) throw new Error('cannot verify duplicate role preset mounts: Host registry returned an invalid inventory');
+
+  for (const id of roleIds) {
+    const composition = inventory.find(row => isRecord(row) && row.id === id);
+    if (!isRecord(composition) || composition.broken !== undefined || !Array.isArray(composition.rows)) {
+      throw new Error('duplicate role preset ' + id + ' has no usable mounted composition');
+    }
+    const persona = composition.rows.find(row => isRecord(row) && row.moduleName === PERSONA_PLUGIN_NAME);
+    if (!isRecord(persona) || persona.enabled !== true || persona.fiberState !== ACTIVE_FIBER_STATE) {
+      throw new Error('duplicate role preset ' + id + ' has no active, enabled persona mount');
+    }
+  }
+}
+
+async function disposeNewPresetRegistrations(disposers: Array<() => Promise<void>>): Promise<string[]> {
+  const errors: string[] = [];
+  for (let index = disposers.length - 1; index >= 0; index--) {
+    try {
+      await disposers[index]!();
+      disposers.splice(index, 1);
+    } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
+  }
+  return errors;
 }
 
 /** 安装结果（如实区分两条路径，不假阳性）。 */
@@ -196,30 +445,65 @@ export interface RolePresetInstallReport {
   /** 运行时注册失败的 preset id。 */
   runtimeFailed: string[];
   /** 路径二实际形态：runtime=已注册；unavailable=宿主无 agentPresets 服务（仅目录写生效）。 */
-  runtimeMode: 'runtime' | 'unavailable';
+  runtimeMode: 'runtime' | 'unavailable' | 'aborted';
 }
 
 /**
  * 双路安装入口。目录写同步完成并即时留痕；运行时注册等服务就绪后完成并留痕。
  * 返回前目录写已落盘；注册部分异步收敛（fire-and-forget 调用方须 catch）。
  */
-export async function installRolePresets(ctx: PresetCtxLike, opts: { registerWaitMs?: number } = {}): Promise<RolePresetInstallReport> {
+export async function installRolePresets(ctx: PresetCtxLike, opts: { registerWaitMs?: number; signal?: AbortSignal } = {}): Promise<RolePresetInstallReport> {
+  if (opts.signal?.aborted) return { dirWritten: [], runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
   const dirWritten = writeUserDirPresets();
   console.info('[dsh-swarm] role preset dir write: ' + (dirWritten.length ? dirWritten.join(',') : 'none'));
-  const registry = await waitForPresets(ctx, opts.registerWaitMs ?? REGISTER_WAIT_MS);
+  if (opts.signal?.aborted) return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
+  const registry = await waitForPresets(ctx, opts.registerWaitMs ?? REGISTER_WAIT_MS, opts.signal);
+  if (opts.signal?.aborted) {
+    console.info('[dsh-swarm] role preset runtime registration cancelled after dispose');
+    return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'aborted' };
+  }
   if (!registry) {
     console.warn('[dsh-swarm] role presets installed: dir-write=' + (dirWritten.join(',') || 'none')
       + ' runtime-register=none (agentPresets service unavailable; directory write only)');
     return { dirWritten, runtimeRegistered: [], runtimeFailed: [], runtimeMode: 'unavailable' };
   }
-  const { registered, failed, disposers } = await registerRolePresets(registry, PRESET_IDS);
+  const duplicateIds = new Set<string>();
+  const observedRegistry: PresetRegistryLike = {
+    register: async definition => {
+      try { return await registry.register(definition); }
+      catch (error) {
+        if (String(error).includes('Duplicate agent preset')) duplicateIds.add(definition.id);
+        throw error;
+      }
+    },
+  };
+  const { registered, failed, disposers } = await registerRolePresets(observedRegistry, PRESET_IDS, packagePresetsDir(), opts.signal);
+  // Keep ownership even when cancellation or readiness validation rejects installation.
+  registerRoleRuntimeCleanup(ctx as Context, async () => {
+    const errors = await disposeNewPresetRegistrations(disposers);
+    for (const error of errors) console.warn('[dsh-swarm] role preset runtime cleanup failed: ' + error);
+    if (errors.length > 0) throw new Error(errors.join('; '));
+  });
+  if (opts.signal?.aborted) {
+    const cleanupErrors = await disposeNewPresetRegistrations(disposers);
+    for (const error of cleanupErrors) console.warn('[dsh-swarm] role preset cancellation cleanup failed: ' + error);
+    console.info('[dsh-swarm] role preset runtime registration cancelled after dispose');
+    return { dirWritten, runtimeRegistered: [], runtimeFailed: failed, runtimeMode: 'aborted' };
+  }
+  if (duplicateIds.size > 0) {
+    try {
+      await verifyDuplicateRoleReadiness(registry, [...duplicateIds], packagePresetsDir());
+    } catch (error) {
+      const cleanupErrors = await disposeNewPresetRegistrations(disposers);
+      if (cleanupErrors.length > 0) {
+        throw new Error('role preset readiness rejected: ' + String(error) + '; registration cleanup failed: ' + cleanupErrors.join('; '));
+      }
+      throw error;
+    }
+  }
   console.info('[dsh-swarm] role presets installed: dir-write=' + (dirWritten.join(',') || 'none')
     + ' runtime-register=' + (registered.join(',') || 'none')
     + (failed.length ? ' failed=' + failed.join(',') : ''));
-  // 插件卸载/重载时撤销注册，避免宿主 registry 留下失效定义（官方 register 契约：声明方持有 disposer）。
-  (ctx as unknown as { on?(name: string, fn: () => void): unknown }).on?.('dispose', () => {
-    for (const dispose of disposers.splice(0)) void dispose().catch(() => {});
-  });
   const report: RolePresetInstallReport = { dirWritten, runtimeRegistered: registered, runtimeFailed: failed, runtimeMode: 'runtime' };
   return report;
 }
