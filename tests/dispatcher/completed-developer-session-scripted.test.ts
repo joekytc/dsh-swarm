@@ -14,7 +14,6 @@ import { ConfigProvider } from '../../src/services/config-provider.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
 import { KanbanProvider } from '../../src/services/kanban-provider.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
-import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
@@ -155,8 +154,6 @@ describe('completed developer session with scripted model output', () => {
     expect(green, JSON.stringify(green)).toMatchObject({ ok: true });
 
     const commitHash = git(anchor.worktreeDir, 'rev-parse', 'HEAD').trim();
-    const completionTool = buildKanbanTools(service, () => ({ actor: 'd', boundTaskId: d.id }))
-      .find(tool => (tool as { name?: string }).name === 'kanban_complete')!;
     const completion = {
       taskId: d.id, summary: 'D delivered the story',
       metadata: {
@@ -198,8 +195,7 @@ describe('completed developer session with scripted model output', () => {
     expect(await enter(1, 1)).toMatchObject({ kind: 'enter' });
     const complete = await execute({ agent, name: 'kanban_complete', arguments: completion, callId: 'complete-d',
       rootCallId: 'complete-d', signal } as never,
-      async () => ({ isError: false, value: await (completionTool as { execute(args: unknown, exec?: unknown): Promise<unknown> })
-        .execute(completion, { agent, signal }), content: [] }));
+      async () => ({ isError: false, value: await registered.get('kanban_complete')!.execute(completion, { agent, signal }), content: [] }));
     expect(complete).toMatchObject({ isError: false });
     const completed = structuredClone(service.snapshotSync().tasks.get(d.id));
     const handoff = structuredClone(service.snapshotSync().handoffs.get(d.id));
