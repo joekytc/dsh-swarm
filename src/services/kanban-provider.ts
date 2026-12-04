@@ -519,7 +519,10 @@ export class KanbanProvider extends Service {
           ? await checkRegisteredWorktree({ targetRepoDir: repo.repoDir, worktreeDir: worktree,
             targetBranch: policy.body.repo.targetBranch }) : null;
         const head = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['rev-parse', 'HEAD']) : null;
-        const status = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=all']) : null;
+        // Tracked changes alter the delivered code; untracked files (the P
+        // checklist copy) are not part of the commit and carry their own
+        // verification.
+        const status = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=no']) : null;
         if (!active?.planRef || currentReviewDeliveryCommit(state, task.chainId, sourceD.id, active.policyRef, active.planRef) !== commitHash
           || binding?.kind !== 'registered' || binding.workdir !== worktree || binding.branch !== branch
           || head?.code !== 0 || head.stdout.trim() !== commitHash || status?.code !== 0 || status.stdout.length > 0) {

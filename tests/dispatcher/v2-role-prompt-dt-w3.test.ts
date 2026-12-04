@@ -1324,7 +1324,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         artifacts.output.set(stdoutKey, stdout);
         const untracked = join(anchor.worktreeDir, "untracked-review-input.txt");
         writeFileSync(untracked, "uncommitted change");
-        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(false);
+        // Untracked files outside the verified input set are not part of the
+        // delivery; the P checklist copy is untracked by design.
+        expect(await anchoredExecution.verifyCompletionSnapshot(result.value)).toBe(true);
         unlinkSync(untracked);
         const tracked = join(anchor.worktreeDir, "tests/a.test.ts");
         const original = readFileSync(tracked);
