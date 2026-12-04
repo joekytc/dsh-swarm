@@ -1,4 +1,5 @@
 import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, RiskInput, PtDecision } from './execution-contract.js';
+export declare function canonicalExecutionSourceRefs(refs: readonly string[]): string[];
 export declare function validatePolicy(raw: unknown): OperationResult<PolicyBody>;
 export declare function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody>;
 export declare function resolveContract(index: ContractIndex, chainId: string): OperationResult<ResolvedContract>;

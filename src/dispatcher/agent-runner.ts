@@ -15,6 +15,7 @@ import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import { classifyPathContainment, resolveTargetRepoDir } from './target-repo.js';
 import { buildContext, ContractContextUnavailableError } from './task-context.js';
+import { resolveCurrentReviewTarget } from './contract-view.js';
 import { createTaskSetup } from './runner-setup.js';
 import type { AgentLike } from './session-identity.js';
 import { resumeOrReuse } from './session-identity.js';
@@ -22,7 +23,7 @@ import { acquireCreationAdmission, type CreationAdmission } from './session-admi
 import type { RuntimeActivationContext, RuntimeFailureCategory, RuntimeIdentity, RuntimeInterruption } from '../domain/runtime-execution.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { prepareDeliveryWorktree } from '../services/delivery-worktree.js';
-import { bindRuntimeIdentity, hasRuntimeIdentityBinding } from '../services/runtime-identity-binding.js';
+import { bindRuntimeIdentity, hasRuntimeIdentityBinding, runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 
 /** 目标仓库在会话工作空间外、已 claim+block 等待用户授权且尚未建会话的任务集合（key=taskId）。
  *  人工放行后再次调度会重新询问；已授权后从集合移除。仅进程内记忆，重启后从事件日志恢复（block 事件仍在）。 */
@@ -40,7 +41,7 @@ class W3AcceptancePendingError extends Error {}
 
 /** 瞬时基础设施错误（会话 live 锁/网络超时）与任务质量失败区分——infra 不计入 attempts 重试预算。 */
 function isInfraError(err: unknown): boolean {
-  return /cannot prepare session|while it is live|timeout|ETIMEDOUT|ECONNREFUSED|ECONNRESET|socket/i.test(String(err));
+  return /cannot prepare session|while it is live|timeout|ETIMEDOUT|ECONNREFUSED|ECONNRESET|socket|INACTIVE_EFFECT|cannot create effect on inactive context/i.test(String(err));
 }
 
 /** turn 级错误分类（环境中止 ≠ 角色不收敛）：config（模型/effort/模板变量，重派必撞 → block 等人工修）/
@@ -49,7 +50,7 @@ function isInfraError(err: unknown): boolean {
 export function classifyTurnError(code: string | null, message: string): 'config' | 'transient' | 'unknown' {
   if (code === 'UNKNOWN_MODEL' || code === 'UNSUPPORTED_REASONING_EFFORT' || code === 'INVALID_REQUEST') return 'config';
   if (/UNKNOWN_MODEL|UNSUPPORTED_REASONING_EFFORT|unknown prompt variable|no configured model|model-unavailable|不支持 reasoningEffort|模板变量/i.test(message)) return 'config';
-  if ((code ?? '').includes('QUOTA') || /quota|rate.?limit|\b429\b|insufficient balance/i.test(message) || isInfraError(message)) return 'transient';
+  if ((code ?? '').includes('QUOTA') || /quota|rate.?limit|\b429\b|\b402\b|insufficient balance|payment required|credit balance.*low|余额不足|欠费/i.test(message) || isInfraError(message)) return 'transient';
   return 'unknown';
 }
 
@@ -87,21 +88,6 @@ export class AgentRunner {
     this.storageDir = deps?.storageDir;
   }
 
-  private async persistRevisionActivationAfterSpawn(taskId: string, chainId: string, assignee: string, mode: string): Promise<void> {
-    if (assignee !== 'd' || mode !== 'execute') return;
-    const state = this.kanban.snapshotSync();
-    if (state.chains.get(chainId)?.executionContractVersion !== 2 || !state.contracts) return;
-    const readyRequests = [...state.contracts.revisionRequests.values()].filter(request =>
-      request.chainId === chainId && request.taskId === taskId
-      && state.contracts!.recoveries.get(`revision:${request.candidate.id}`)?.step === 'ready');
-    if (readyRequests.length === 0) return;
-    if (readyRequests.length !== 1) throw new Error('multiple approved revision activations are pending for this D task');
-    await this.kanban.recordRevisionActivation({
-      candidateId: readyRequests[0]!.candidate.id,
-      outcome: 'activated',
-    }, 'system');
-  }
-
   async runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void> {
     let state = await this.kanban.snapshot();
     const task = state.tasks.get(taskId);
@@ -110,6 +96,7 @@ export class AgentRunner {
     if (task.status !== 'ready' && task.status !== 'todo' && task.status !== 'failed') throw new Error('task not schedulable: ' + task.status);
     const taskChain = state.chains.get(task.chainId);
     const taskIsV2 = taskChain?.executionContractVersion === 2;
+    if (!taskIsV2) throw new Error('legacy-chain-read-only: ' + task.chainId);
     if (taskIsV2 && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1 && !runtimeIdentity) {
       throw new Error('new V2 task dispatch requires a reserved runtime identity');
     }
@@ -425,6 +412,7 @@ export class AgentRunner {
               userInputs: [...runtimeUserInputs.entries()],
             })).digest('hex'),
             contractRefs: runtimeContext.contractRefs,
+            ...(runtimeContext.reviewTarget ? { reviewTarget: runtimeContext.reviewTarget } : {}),
           };
         },
       });
@@ -541,7 +529,15 @@ export class AgentRunner {
           if (!hasRuntimeIdentityBinding(candidate as unknown as object)) {
             throw new Error('live runtime Agent has no identity-aware setup binding; refusing blind reuse');
           }
-          bindRuntimeIdentity(candidate as unknown as object, runtimeIdentity);
+          // 旧 attempt 已 settled 时无需再等 Host quiescence：它已无在跑工作。
+          // 这正是 2026-11-26 P 卡的死锁点（attempt settled、session 还活着）。
+          const prior = runtimeIdentityForAgent(candidate as unknown as object);
+          const priorAttempt = prior
+            ? this.kanban.snapshotSync().runtime.attempts.get(runtimeAttemptKey(prior))
+            : undefined;
+          bindRuntimeIdentity(candidate as unknown as object, runtimeIdentity, {
+            priorAttemptTerminal: priorAttempt?.status === 'settled',
+          });
           return candidate;
         };
         if (candidates.length === 0) {
@@ -624,7 +620,6 @@ export class AgentRunner {
           logToDispatcherLog(this.configProvider, '[session-start] task=' + taskId + ' created and flushed session=' + sessionId);
         }
         // 会话已落盘并写下回执 → 占位由外层 finally 释放，后续轮次按回执走 resume。
-        if (agent) await this.persistRevisionActivationAfterSpawn(taskId, task.chainId, task.assignee, task.mode);
       } catch (err) {
         if (err instanceof W3AcceptancePendingError) return;
         // claim/buildContext/spawn 失败也走 failed（attempts 递增）→ 调度器重派/看门狗熔断；不再让任务永久 claimed
@@ -675,6 +670,9 @@ export class AgentRunner {
         }
         const contextState = contextSnapshot ?? state;
         context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
+        if (runtimeIdentity && taskIsV2 && (contextTask.assignee === 'pt' || contextTask.assignee === 'dt')) {
+          context += '\n\n本轮评审目标由系统在执行开始时绑定；kanban_complete 的 review_evidence 无需填写 target。目标发生变化时必须重新评审。';
+        }
         if (ocrUnavailable) context += '\n\n## OCR unavailable\nOCR 本轮不可用，不要重复调用 OCR preview/rule。根据批准的目标版本和 git diff、源码调用链及真实 TDD/测试证据独立审查；在评审交付中如实记录 OCR 未执行和实际依据。证据不足不得自动通过。';
         if (runtimeIdentity) {
           const activationState = contextSnapshot ?? await this.kanban.snapshot();
@@ -684,6 +682,12 @@ export class AgentRunner {
               .map(ref => `${ref.id}@${ref.revision}:${ref.digest}`)
             : [];
           const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+          const reviewTarget = contextTask.assignee === 'pt' || contextTask.assignee === 'dt'
+            ? resolveCurrentReviewTarget(contextState, contextTask, contextTask.assignee)
+            : null;
+          if (reviewTarget && !('target' in reviewTarget)) {
+            throw new Error('runtime review target is unavailable before activation');
+          }
           runtimeContext = {
             roleContextDigest: digest({ role: contextTask.assignee, mode: contextTask.mode, context }),
             taskFactsDigest: digest({
@@ -692,6 +696,7 @@ export class AgentRunner {
               contractRefs, context,
             }),
             contractRefs,
+            ...(reviewTarget && 'target' in reviewTarget ? { reviewTarget: reviewTarget.target } : {}),
           };
         }
         agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
@@ -922,7 +927,7 @@ export class AgentRunner {
       });
       return;
     }
-    const infrastructure = isInfraError(error);
+    const infrastructure = classifyTurnError(null, detail) === 'transient';
     const interruption: RuntimeInterruption = {
       id: randomUUID(),
       identity,

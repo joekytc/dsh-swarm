@@ -6,7 +6,7 @@ import { matchesOcrBlockBinding, recheckOcrBlock } from './ocr-block-recheck.js'
 import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
-  RuntimePolicySnapshot, RuntimeStaleReclaimCondition,
+  RuntimePolicySnapshot, RuntimeStaleReclaimCondition, RuntimeEnvironmentContinuationCondition,
   RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
@@ -140,6 +140,21 @@ function continuationPreflight(service: KanbanService, target: RuntimeTarget): C
   return undefined;
 }
 
+function roleUserContinuationPreflight(service: KanbanService, target: RuntimeTarget, sessionId: string): ContinueRuntimeResult | undefined {
+  if (target.kind !== 'task') {
+    return { ok: false, code: 'permission-denied', detail: 'card-local continuation is task-scoped only' };
+  }
+  const state = service.snapshotSync();
+  const task = state.tasks.get(target.taskId);
+  if (!task || task.chainId !== target.chainId) {
+    return { ok: false, code: 'unavailable', detail: 'runtime task is unavailable' };
+  }
+  if (task.sessionId !== sessionId && task.resumeSessionId !== sessionId) {
+    return { ok: false, code: 'permission-denied', detail: 'card-local continuation requires the bound task session' };
+  }
+  return continuationPreflight(service, target);
+}
+
 export type RevisionApprovalControlResult =
   | { ok: true; control: RuntimeBlockedDispositionControl }
   | { ok: false; code: 'unavailable' | 'stale-block' | 'activity-unknown' | 'permission-denied'; detail: string };
@@ -230,6 +245,85 @@ export class RuntimeControlService {
       continuationNote: proof.continuationNote ?? '',
     });
     return this.withContinuationFlight(`main-user:${rpcId}`, digest, () => this.continueFromMainUserOnce(proof, host));
+  }
+
+  continueFromRoleUser(input: {
+    sessionId: string;
+    rpcId: string;
+    messageId: string;
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    continuationNote?: string;
+  }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
+    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : '';
+    const rpcId = typeof input?.rpcId === 'string' ? input.rpcId.trim() : '';
+    const messageId = typeof input?.messageId === 'string' ? input.messageId.trim() : '';
+    if (!sessionId || !rpcId || !messageId || !input?.expectedInterruptionId?.trim()) {
+      return Promise.resolve({ ok: false, code: 'permission-denied', detail: 'card-local user message evidence is required' });
+    }
+    const digest = canonicalDigest({
+      sessionId, rpcId, messageId, target: input.target,
+      expectedInterruptionId: input.expectedInterruptionId,
+      continuationNote: input.continuationNote ?? '',
+    });
+    return this.withContinuationFlight(`role-user:${sessionId}:${rpcId}`, digest,
+      () => this.continueFromRoleUserOnce({ ...input, sessionId, rpcId, messageId }, host));
+  }
+
+  private async continueFromRoleUserOnce(input: {
+    sessionId: string;
+    rpcId: string;
+    messageId: string;
+    target: RuntimeTarget;
+    expectedInterruptionId: string;
+    continuationNote?: string;
+  }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
+    const { sessionId, rpcId, messageId } = input;
+    let target: ReturnType<typeof validateRuntimeTarget>;
+    try { target = validateRuntimeTarget(input.target); }
+    catch (error) {
+      return { ok: false, code: 'ambiguous-target', detail: String(error instanceof Error ? error.message : error) };
+    }
+    const requestId = `role-user:${rpcId}:${messageId}`;
+    const controlRef = `role-user:${rpcId}:${messageId}:${input.expectedInterruptionId}`;
+    const state = this.kanban.snapshotSync();
+    const replay = replayContinueResult({
+      requestId,
+      target,
+      expectedInterruptionId: input.expectedInterruptionId,
+      ...(input.continuationNote === undefined ? {} : { continuationNote: input.continuationNote }),
+    }, state.runtime.continueReceipts.get(requestId), 'role-user', controlRef);
+    if (replay) return replay;
+    const preflight = roleUserContinuationPreflight(this.kanban, target, sessionId);
+    if (preflight) return preflight;
+    const interruption = state.runtime.interruptions.get(input.expectedInterruptionId);
+    if (!interruption || runtimeTargetKey(interruption.target) !== runtimeTargetKey(target)) {
+      return { ok: false, code: 'stale-interruption', detail: 'the persisted interruption does not match the requested target' };
+    }
+    if (interruption.identity && interruption.identity.sessionId !== sessionId) {
+      return { ok: false, code: 'permission-denied', detail: 'interrupted attempt belongs to another session' };
+    }
+    const replayInput: ContinueRuntimeInput = {
+      requestId,
+      target,
+      expectedInterruptionId: interruption.id,
+      ...(input.continuationNote === undefined ? {} : { continuationNote: input.continuationNote }),
+    };
+    const quiescence = await this.quiesceForContinuation(target, interruption.id, host);
+    if (!quiescence.ok) return quiescence;
+    return this.continueWithAuthority(replayInput, Object.freeze({
+      controlId: controlRef,
+      origin: 'role-user' as const,
+      action: 'continue-runtime' as const,
+      ownerSessionId: sessionId,
+      messageId,
+      rpcId,
+      target,
+      expectedInterruptionId: interruption.id,
+      qualityScope: this.kanban.runtimeQualityScopeForInterruption(target, interruption.id),
+      quiescence: quiescence.evidence,
+      [VERIFIED_RUNTIME_CONTROL]: true as const,
+    }) satisfies VerifiedRuntimeControl);
   }
 
   private async continueFromMainUserOnce(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult> {
@@ -378,7 +472,7 @@ export class RuntimeControlService {
     }
     const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
     const blockReason = String(blockEvent.payload['reason'] ?? '');
-    let condition: RuntimeStaleReclaimCondition | {
+    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | {
       kind: 'ocr-preflight-available';
       binding: ReturnType<typeof recheckOcrBlock> extends Promise<infer R> ? R extends { binding: infer B } ? B : never : never;
       version: string;
@@ -391,6 +485,12 @@ export class RuntimeControlService {
       }
       condition = {
         kind: 'runtime-stale-reclaimed',
+        binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
+        checkedAt: Date.now(),
+      };
+    } else if (/^(runner-interrupted|model-unavailable):/.test(blockReason) && blockEvent.author === 'system') {
+      condition = {
+        kind: 'runtime-environment-continue-requested',
         binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
@@ -407,7 +507,9 @@ export class RuntimeControlService {
     let quiescence: RuntimeBlockedDispositionQuiescence;
     if (previousIdentity) {
       try {
-        const evidence = await quiesceRuntimeAgent(previousIdentity.sessionId, host, {
+        const quiesce = condition.kind === 'runtime-environment-continue-requested' && !host.agents.get(previousIdentity.sessionId)
+          ? quiesceMissingRuntimeAgent : quiesceRuntimeAgent;
+        const evidence = await quiesce(previousIdentity.sessionId, host, {
           reason: `V2 blocked task ${taskId} continue request ${requestId}`,
           identity: previousIdentity,
         });

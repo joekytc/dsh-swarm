@@ -654,6 +654,7 @@ export class VOrchestrator {
     const chain = state.chains.get(chainId);
     if (!chain && orch.phase === 'summary') return;
     if (!chain) throw new Error('unknown chain: ' + chainId);
+    if (chain.executionContractVersion !== 2) return;
     const specCard = chain.specCardId ? state.specCards.get(chain.specCardId) : null;
     if (chain.status === 'completed' || chain.status === 'aborted' || chain.status === 'blocked') return;
     if (chain.executionContractVersion === 2 && !chain.capabilities) {
@@ -929,11 +930,19 @@ export class VOrchestrator {
         : chainTasks.find(t => t.assignee === expect.assignee && t.mode === expect.mode
           && !isVoidReview(t, state.events));
       if (v2 && existing && orch.phase !== 'pt' && orch.phase !== 'dt') {
+        if (!terminal.includes(existing.status)) {
+          // V2 phase must not leave an admitted card before it has a terminal
+          // delivery. Advancing here made downstream phases open rounds with
+          // no parent delivery and produced DT/W3 create-failed loops.
+          orch.waitingOn = 'task/completed';
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          return;
+        }
         orch.phase = this.advance(orch.phase);
         orch.waitingOn = 'task/completed';
         orch.stallCount = 0;
         this.onOrchChange?.();
-        if (!terminal.includes(existing.status)) return;
         continue;
       }
       if (existing && !terminal.includes(existing.status)) return;
@@ -952,6 +961,15 @@ export class VOrchestrator {
 
       // 语义父任务：从链上已终态任务推断当前阶段的输入来源（如 pt→p、w2→p、d→w2、dt→d），
       // 使 V 建卡显式携带 parents；即便 V 漏填，createTask 兜底也会自动补上（双保险）。
+      if (v2) {
+        const action = nextContractAction({ board: state, cursor: orch }, chainId);
+        if (action.kind === 'wait') {
+          orch.waitingOn = 'task/completed';
+          orch.stallCount = 0;
+          this.onOrchChange?.();
+          return;
+        }
+      }
       let parents = resolveTaskParents(state.tasks.values(), chainId, expect.assignee, expect.mode);
       if (v2 && orch.phase === 'w2') {
         const action = nextContractAction({ board: state, cursor: orch }, chainId);
@@ -1009,6 +1027,7 @@ export class VOrchestrator {
       if (chain.executionContractVersion === 2 && state.runtime.adoptedChains.has(chain.id)) {
         await this.openOrchestrationRound(chainId, orch.phase as RuntimePhase);
         state = await this.kanban.snapshot();
+        if (state.runtime.currentByTarget.get(runtimeTargetKey({ kind: 'orchestration', chainId, phase: orch.phase as RuntimePhase }))?.interruptionId) return;
       }
 
       // 2026-09-03 P/PT 定位决议：D 卡创建上下文注入 PT pass 留档的非阻塞建议（评审遗留建议随卡传递）。
@@ -1104,6 +1123,18 @@ export class VOrchestrator {
         ? { code: (turnError as { code?: string }).code ?? null, message: String(turnError) }
         : agent ? lastTurnErrorOf(agent) : null;
       const configError = turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) === 'config' ? turnAbort : null;
+      if (committedState && !committedReceipt && turnAbort && classifyTurnError(turnAbort.code, turnAbort.message) !== 'unknown') {
+        const target = { kind: 'orchestration' as const, chainId, phase: orch.phase as RuntimePhase };
+        const current = committedState.runtime.currentByTarget.get(runtimeTargetKey(target));
+        const identity = [...committedState.runtime.attempts.values()].find(attempt =>
+          attempt.identity.roundId === current?.roundId && attempt.identity.attemptId === current?.attemptId
+          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity ?? null;
+        if (!current?.interruptionId) await this.kanban.interruptRuntime(identity, {
+          id: randomUUID(), identity, target, code: 'model-unavailable', category: 'environment-unavailable',
+          source: 'host', confidence: 'verified', detail: turnAbort.message.slice(0, 2000), evidenceRefs: [],
+        });
+        return;
+      }
       if (configError && !committedReceipt) {
         const detail = (configError.code ?? 'UNKNOWN') + ': ' + (configError.message || 'unknown turn error');
         console.error('[dsh-swarm][debug] V config error (fail-fast) chain=' + chainId + ' phase=' + orch.phase + ': ' + detail);

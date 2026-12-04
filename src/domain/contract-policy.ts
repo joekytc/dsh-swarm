@@ -29,6 +29,20 @@ const strings = list(text);
 const relative: Check = value => text(value) && typeof value === 'string' && !value.startsWith('/') && !value.includes('\\') && !/^[a-zA-Z]:/.test(value) && value.split('/').every(part => part !== '..' && part !== '');
 const file: Check = value => relative(value) && value !== '.' && typeof value === 'string' && !value.split('/').includes('.');
 const absolute: Check = value => text(value) && typeof value === 'string' && value.startsWith('/');
+const executionSourceScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+export function canonicalExecutionSourceRefs(refs: readonly string[]): string[] {
+  const canonical: string[] = [];
+  for (const ref of refs) {
+    if (typeof ref !== 'string') continue;
+    const value = ref.trim();
+    if (!value || executionSourceScheme.test(value)) continue;
+    const withoutFragment = value.split('#', 1)[0] ?? '';
+    const path = withoutFragment.replace(/:\d+(?:-\d+)?$/, '');
+    if (file(path) && !canonical.includes(path)) canonical.push(path);
+  }
+  return canonical;
+}
 function shape(fields: Record<string, Check>): Check {
   return withPath(value => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -164,7 +178,10 @@ function planError(path: string, kind: 'correctable' | 'needs-evidence' | 'needs
 }
 export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody> {
  try { canonicalDigest(raw); } catch { return planError('$'); }
- if (!planShape(raw)) return planError('$');
+ // Report the exact failing field instead of `$`: a bare `$` left the model with
+ // no way to locate a real content error (2026-11-26 P card: an absolute
+ // `items[0].cwd` was reported as `execution_plan.$ is invalid`).
+ if (!planShape(raw)) return planError(planShape.pathOf?.(raw, '') || '$');
  const plan = raw as PlanBody;
  if (canonicalDigest(plan.policyRef) !== canonicalDigest(policy.ref)) return planError('policyRef');
  if (!validatePolicy(policy.body).ok) return planError('policy');

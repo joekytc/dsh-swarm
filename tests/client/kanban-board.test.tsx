@@ -9,6 +9,7 @@ import type { BoardClientSnapshot } from '../../client/board-store.js';
 import type { BoardState, KanbanEvent } from '../../src/domain/types.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import type { GreenFailureEntry, RunAssessment, RunRecord } from '../../src/domain/execution-contract.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { workflowFixture } from './workflow-fixtures.js';
 import {
   contractReviewEvent, reviewFailureFacts, reviewTask, taskCreatedEvent,
@@ -738,7 +739,9 @@ describe('KanbanBoard', () => {
 
   it('仅首次展开第一条并在看板挂载期间记住每链状态', () => {
     history.replaceState({}, '');
-    const props = { snapshot: snapshot(), postAction: async () => ({}) };
+    const board = workflowFixture();
+    for (const chain of board.chains.values()) chain.executionContractVersion = 2;
+    const props = { snapshot: snapshot({ board }), postAction: async () => ({}) };
     const first = render(<KanbanBoard {...props} />);
     const titles = [...document.querySelectorAll<HTMLElement>('.dsh-kb-chain__title')];
     expect(titles).toHaveLength(3);
@@ -755,7 +758,9 @@ describe('KanbanBoard', () => {
 
   it('toggles chain expansion when the title is clicked again', () => {
     history.replaceState({}, '');
-    render(<KanbanBoard snapshot={snapshot()} postAction={async () => ({})} />);
+    const board = workflowFixture();
+    for (const chain of board.chains.values()) chain.executionContractVersion = 2;
+    render(<KanbanBoard snapshot={snapshot({ board })} postAction={async () => ({})} />);
     const title = document.querySelector<HTMLElement>('.dsh-kb-chain__title')!;
     expect(title.getAttribute('aria-expanded')).toBe('true');
     fireEvent.click(title);
@@ -776,21 +781,23 @@ describe('KanbanBoard', () => {
     unmount();
   });
 
-  it('posts human merge confirmation with its required reason', async () => {
+  it('shows the pending merge state without a manual confirmation button', () => {
     history.replaceState({}, '');
     const fixture = workflowFixture();
     fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
     const postAction = vi.fn(async () => ({}));
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
-    fireEvent.click(screen.getByRole('button', { name: '确认合入' }));
-    fireEvent.change(screen.getByLabelText('合入确认理由'), { target: { value: 'checked diff' } });
-    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
-    expect(await screen.findByText(/已确认，合入开始/)).toBeTruthy();
-    expect(postAction).toHaveBeenCalledWith({ type: 'confirm-merge', chainId: 'ch_running', reason: 'checked diff' });
+    expect(screen.getAllByText('合入待处理').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByRole('button', { name: '确认合入' })).toBeNull();
+    expect(postAction).not.toHaveBeenCalled();
   });
   it('propagates a rejected unblock so the drawer cannot show false success', async () => {
     history.replaceState({ kanbanTaskId: 't_blocked' }, '');
     const fixture = workflowFixture();
+    // 解除阻塞是已采纳 V2 链的能力；旧链只读，不提供恢复入口。
+    fixture.chains.get('ch_blocked')!.executionContractVersion = 2;
+    fixture.runtime.adoptedChains.set('ch_blocked', DEFAULT_RUNTIME_POLICY);
     const postAction = vi.fn(async () => { throw new Error('server rejected'); });
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
     fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));

@@ -1,6 +1,20 @@
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
-/** Bind one exact Agent incarnation to the currently reserved task attempt. */
-export declare function bindRuntimeIdentity(agent: object, identityInput: RuntimeIdentity): number;
+/**
+ * Bind one exact Agent incarnation to the currently reserved task attempt.
+ *
+ * Rebinding a different identity on the same Agent requires either verified
+ * Host quiescence of the previous attempt, or an explicit statement that the
+ * previous attempt is already terminal (`priorAttemptTerminal`). A settled
+ * attempt has nothing left running under it, so the fence is unnecessary and
+ * was what turned a live session into a permanently rejected one
+ * (2026-11-26 P card: attempt settled, session alive, 68 tool calls rejected
+ * as stale). A live attempt still requires quiescence, because its work may
+ * genuinely still be running and its late calls must not be attributed to the
+ * new attempt.
+ */
+export declare function bindRuntimeIdentity(agent: object, identityInput: RuntimeIdentity, opts?: {
+    priorAttemptTerminal?: boolean;
+}): number;
 /** True once this Agent incarnation has used the identity-aware runner setup, including while quiesced. */
 export declare function hasRuntimeIdentityBinding(agent: object): boolean;
 /** Resolve the mutable identity for existing Agent hooks; null means the Agent is fenced. */

@@ -1,8 +1,9 @@
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { KanbanEvent } from './types.js';
 
 export interface EventStore<E extends { seq: number } = KanbanEvent> {
+  readonly coordinationKey?: string;
   append(ev: Omit<E, 'seq'>): Promise<E>;
   /** Persist all events as one visible batch or leave the existing log untouched. */
   appendBatch(events: Omit<E, 'seq'>[]): Promise<E[]>;
@@ -17,10 +18,12 @@ export interface EventStore<E extends { seq: number } = KanbanEvent> {
 /** JSONL 事件存储：追加即持久化；batch 通过同目录 rename 提交；重启回放由 readAll 提供。 */
 export class FileEventStore<E extends { seq: number } = KanbanEvent> implements EventStore<E> {
   private readonly file: string;
+  readonly coordinationKey: string;
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
     this.file = join(dir, 'events.jsonl');
+    this.coordinationKey = resolve(realpathSync(dir), 'events.jsonl');
     // 启动即校验事件流可解析：文件不存在（首次运行）或为空属合法；
     // 损坏时转存现场并抛错，避免以静默空看板启动。
     this.readAllSync();

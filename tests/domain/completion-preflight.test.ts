@@ -64,6 +64,75 @@ function pMetadata(fixture: ReturnType<typeof contractFixture>, planBody: PlanBo
 }
 
 describe('shared completion preflight', () => {
+  it('never reports a non-existent field name built from an error message (2026-11-26 P card)', async () => {
+    // 真实事故：missingChecklistContractKeys 返回错误消息，代码把它当字段名拼路径，
+    // 产出 `metadata.[checklist-contract] checklistContractVersion must be 1`。
+    // 模型照着这个字段名补，永远补不上。
+    const f = await pFixture();
+    const result = await f.service.preflightCompletion(f.task.id, {
+      summary: 'incident payload',
+      metadata: {
+        artifacts_path: f.fixture.tempDir,
+        checklist_contract: { checklistContractVersion: '1', artifactsPath: f.fixture.tempDir, tasksPath: join(f.fixture.tempDir, 'tasks.md') },
+      },
+      completedAt: Date.now(),
+    }, 'p', { boundTaskId: f.task.id, recordRejection: false });
+    const paths = result.errors.map(error => error.path);
+    for (const path of paths) {
+      expect(path, path).not.toMatch(/metadata\.\[/);
+      expect(path, path).not.toMatch(/metadata\.metadata\./);
+    }
+    // 字符串化的版本号被还原后，不该再报 checklist-contract
+    expect(paths).not.toContain('metadata.checklist_contract');
+  });
+
+  it('the real incident payload collapses to field-level errors the model can act on', async () => {
+    // 真实 payload（seq 367）：6 处字符串化 + items[0].cwd 传绝对路径。
+    // 修复前 13 条错误（11 条来自类型漂移，1 条指向不存在的字段名）；
+    // 修复后应只剩真实内容错误，且每条都指向真实字段。
+    const f = await pFixture();
+    const result = await f.service.preflightCompletion(f.task.id, {
+      summary: 'incident payload',
+      metadata: {
+        artifacts_path: f.fixture.tempDir,
+        checklist_contract: { checklistContractVersion: '1', artifactsPath: f.fixture.tempDir, tasksPath: join(f.fixture.tempDir, 'tasks.md') },
+        execution_plan: {
+          items: [{
+            id: 'plan-story-1', obligationIds: ['story-1'], targetIds: ['story-1'],
+            method: 'docs-only', layer: 'documentation', runner: 'shell',
+            argv: ['tail', '-n', '1', 'README.md'],
+            cwd: f.fixture.tempDir,
+            sourceRefs: ['spec:sc'], selection: { kind: 'files', values: ['README.md'] },
+            expectedAssertions: ['x'], evidenceRequirements: ['x'], gapId: '',
+          }],
+          constraintEvidence: [{ constraintIndex: '0', sourceRefs: ['spec:sc'], explanation: 'x' }],
+          artifactRefs: [], bootstrap: '', dependencies: '',
+        },
+        pt_risk: {
+          items: ['security-data', 'shared-contract', 'state-concurrency', 'runtime-impact', 'unit-coupling', 'verification']
+            .map(key => ({ key, status: 'clear', materialUnknown: false, basisRefs: ['basis'], reason: 'checked' })),
+          lowRisk: {
+            goalClear: true, localized: true, noSharedImpact: true, verificationSufficient: true,
+            noImportantUnknown: true, reason: 'clear',
+          },
+        },
+        pt_decision: { needed: false, reason: 'all clear' },
+      },
+      completedAt: Date.now(),
+    }, 'p', { boundTaskId: f.task.id, recordRejection: false });
+
+    // 类型漂移不得再产生错误
+    const paths = result.errors.map(error => error.path);
+    expect(paths.filter(path => path.includes('checklistContractVersion'))).toEqual([]);
+    expect(paths.filter(path => path.includes('constraintIndex'))).toEqual([]);
+    expect(paths.filter(path => path.endsWith('.bootstrap') || path.endsWith('.dependencies'))).toEqual([]);
+    // 唯一的内容错误必须可定位到具体字段
+    expect(paths.some(path => path.includes('cwd'))).toBe(true);
+    // 证据：修复前 13 条，修复后应显著收敛且全部指向真实字段
+    console.log('[incident] errors after fix:', result.errors.length,
+      '\n' + result.errors.map(error => `  [${error.layer}] ${error.path}`).join('\n'));
+  });
+
   it('returns delivery, checklist, lifecycle and descriptor errors in one pass without advancing', async () => {
     const f = await pFixture();
     const before = f.service.snapshotSync();

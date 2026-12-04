@@ -228,6 +228,31 @@ export type OperationResult<T> = {
     evidenceRefs: readonly string[];
     nextAction: string;
 };
+/**
+ * System-side verification of a docs-only plan item.
+ *
+ * A docs-only item has no command to execute, so it produces no RunRecord.
+ * This record is the separate evidence type for that case: the trusted Git
+ * difference of the bound commit, the approved scope it stayed inside, and
+ * the assertions the plan declared. It never claims a command ran.
+ */
+export type DocsVerificationRecord = Readonly<{
+    id: string;
+    chainId: string;
+    taskId: string;
+    sessionId: string;
+    policyRef: Ref;
+    planRef: Ref;
+    itemId: string;
+    category: 'satisfied' | 'scope-violation' | 'unverifiable';
+    changedFiles: readonly string[];
+    approvedFiles: readonly string[];
+    expectedAssertions: readonly string[];
+    commitHash: string;
+    baseSha: string;
+    evidenceRefs: readonly string[];
+    explanation: string;
+}>;
 export interface RevisionApprovalBinding {
     chainId: string;
     candidateRef: Ref;
@@ -261,6 +286,8 @@ export interface ContractIndex {
     }>;
     runs: Map<string, RunRecord>;
     assessments: Map<string, RunAssessment>;
+    /** System-side verification of docs-only items; separate from command runs. */
+    docsVerifications: Map<string, DocsVerificationRecord>;
     /** Approval id -> canonical digest of the exact consumed ApprovalReceipt. */
     consumedApprovals: Map<string, string>;
     failureLedger: Map<string, GreenFailureEntry>;
@@ -289,6 +316,8 @@ export type GateV2Outcome = {
     semanticUnknowns: readonly string[];
     /** Content-addressed lint report refs produced by the verified delivery gate. */
     lintEvidenceRefs?: readonly string[];
+    /** System-side verification records for docs-only items; no command ran. */
+    docsVerificationIds?: readonly string[];
     completionGuard?: GateV2CompletionGuard;
 } | {
     kind: 'true-failure';
@@ -551,6 +580,10 @@ export type ContractEvent = {
     type: 'contract/run-assessed';
     chainId: string;
     assessment: RunAssessment;
+} | {
+    type: 'contract/docs-verified';
+    chainId: string;
+    verification: DocsVerificationRecord;
 } | {
     type: 'contract/failure-correction-approved';
     chainId: string;

@@ -4,8 +4,9 @@ import { type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import type { CapabilitySnapshot } from './capability.js';
 import { type FailureFact } from './failure-fact.js';
+import { type TransportCoercion } from './transport-coercion.js';
 import { type TddPlanV1 } from './tdd-plan.js';
-import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
+import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type DocsVerificationRecord, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
 import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
 import { type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
 import { type PlanningPrefetchFacts } from './planning-facts.js';
@@ -96,6 +97,8 @@ export interface CompletionPreflightResult {
     mode: TaskMode;
     ok: boolean;
     errors: CompletionPreflightIssue[];
+    /** Transport-level type restorations applied before validation (numbers/arrays sent as strings). */
+    coerced?: TransportCoercion[];
 }
 export declare function formatCompletionPreflightReason(result: CompletionPreflightResult): string;
 /**
@@ -131,7 +134,6 @@ export type EvidenceCheckSummary = {
  * 全部都没有 → null（validateReviewEvidence 回落 'vitest'，现网兼容）。 */
 export declare const MAX_RUNNER_LOOKBACK_HOPS = 3;
 export declare function resolveDeclaredRunner(parents: readonly string[], handoffs: ReadonlyMap<string, Handoff>, tasks: ReadonlyMap<string, Task>): string | null;
-/** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
 export declare class KanbanService {
     private state;
     private readonly store;
@@ -154,11 +156,22 @@ export declare class KanbanService {
     private checklistLifecycleHook;
     private readonly planningStore?;
     private readonly getV2AdmissionMode;
+    /**
+     * Test-only escape hatch for legacy-chain fixtures.
+     *
+     * Production assembly never sets it: a new chain must be V2, and historical
+     * chains stay read-only. Legacy execution tests still need to build the
+     * legacy shapes they exercise, so they opt in explicitly here instead of
+     * the guard being weakened for everyone.
+     */
+    private allowLegacyChainCreationForTests;
     /** Configured D true-failure budget per obligation; the service owns the limit. */
     private greenFailureLimit?;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined, planningStore?: EventStore<PlanningJournalEvent>, reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null, getV2AdmissionMode?: () => V2AdmissionMode);
     /** Bind the service-only control authority verifier once during plugin assembly. */
     setRuntimeControlVerifier(verifier: (receipt: RuntimeControlReceipt) => boolean): void;
+    /** Legacy-chain fixtures opt in explicitly; production assembly never calls this. */
+    allowLegacyChainCreationInTests(): void;
     setRuntimeBlockedDispositionVerifier(verifier: (control: RuntimeBlockedDispositionControl, state?: BoardState) => boolean): void;
     private planningQueue;
     /** Session identity must be derived from the authenticated execution context by the caller. */
@@ -182,6 +195,7 @@ export declare class KanbanService {
     approvePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approval: PlanningApprovalBinding, sessionId: string): Promise<PendingRunnerScan>;
     intendPendingRunnerScanWrite(scope: PlanningScope, ref: ArtifactRef, intent: PlanningWriteIntent, sessionId: string): Promise<PendingRunnerScan>;
     consumePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approvalRef: string, savedRef: string, sessionId: string, checklistArtifact: ArtifactRef): Promise<PendingRunnerScan>;
+    private assertWritableChain;
     private emit;
     /** A correctable completion rejection is feedback on the same round. It must not
      *  terminalize the task: the role keeps ownership and can resubmit immediately. */
@@ -251,6 +265,14 @@ export declare class KanbanService {
     archiveCompletionIntent(content: unknown): Promise<ArtifactRef>;
     /** Persist and read back a trusted delivery-lint result before an event references it. */
     archiveDeliveryLintEvidence(content: unknown): Promise<string>;
+    /**
+     * Persist one system-side verification of a docs-only plan item.
+     *
+     * A docs-only item runs no command, so this record is the only delivery
+     * evidence it can have. It is bound to the current adopted plan and the
+     * task's own session, and it never claims that a command ran.
+     */
+    recordDocsVerification(record: DocsVerificationRecord): Promise<void>;
     /** Bind one trusted completion request to the current active attempt in the runtime index. */
     recordCompletionIntent(input: {
         requestId: string;
@@ -352,6 +374,18 @@ export declare class KanbanService {
     /** Read and verify the immutable ReviewResult bound by a persisted review record. */
     readContractReviewResult(reviewTaskId: string): Promise<ContractReviewResult | null>;
     private reviewContext;
+    private reviewAttemptTarget;
+    private reviewAttemptTargetError;
+    /**
+     * Restore transport-level type drift, for both the read-only preflight and the
+     * formal completion.
+     *
+     * 宿主逐字段传 metadata 时会把数字与空数组字符串化；还原只按 descriptor 已声明的
+     * 类型（它同时是提示词、工具示例与接收器三方共用的一份描述），不猜、不补值。
+     * `coerced` 是审计记录；空数组表示 handoff 未被改动。
+     */
+    private restorePublicationReceipt;
+    private restoreTransportTypes;
     /**
      * Validate a v2 D delegation against the shared role contract.
      *
@@ -663,6 +697,14 @@ export declare class KanbanService {
     confirmMerge(chainId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
     /** 合入已由 dispatcher 验证成功，完成等待确认的链。 */
     completeChainMerge(chainId: string): Promise<KanbanEvent>;
+    recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: {
+        repoDir: string;
+        targetBranch: string;
+        featureBranch: string;
+        worktreeDir: string;
+        deliveryCommit: string;
+        originDigest: string;
+    }, evidenceDigest?: string): Promise<KanbanEvent>;
     /** 链完成验收核对发警告（仅 system/dispatcher 可发）；只记录审计视图，不改变链状态。 */
     auditWarning(chainId: string, evidence: AuditEvidence[], actor: Actor): Promise<KanbanEvent>;
     /** 用户确认产物归属（仅 human，GUI confirm-audit action）；最终汇报仍须等 chain/completed。 */

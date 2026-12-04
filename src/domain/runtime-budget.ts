@@ -35,9 +35,22 @@ const HOST_OWNED_TOOLS: ReadonlySet<string> = new Set([
   'create_worktree', 'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
 ]);
 
-/** Exact reviewed tool names only; new tools default to the ordinary round cap. */
-export function runtimeToolCounterClass(toolName: string): BoundRuntimeToolUse['use']['counterClass'] {
-  if (toolName === 'kanban_complete') return 'closeout';
+/**
+ * Exact reviewed tool names only; new tools default to the ordinary round cap.
+ *
+ * `dryRun` is a read-only probe, not a submission: it never advances the task
+ * (preflightCompletion with recordRejection:false). Counting it as closeout
+ * made every diagnostic probe spend the same budget as a real submission, so a
+ * model that probed its payload could exhaust the budget before it ever
+ * submitted (2026-11-26 P card: 15 dryRun calls, 1 real submission).
+ */
+export function runtimeToolCounterClass(
+  toolName: string,
+  args?: Readonly<Record<string, unknown>> | null,
+): BoundRuntimeToolUse['use']['counterClass'] {
+  if (toolName === 'kanban_complete') {
+    return args?.['dryRun'] === true ? 'read-only' : 'closeout';
+  }
   if (toolName === 'kanban_heartbeat') return 'heartbeat';
   if (RUNTIME_READ_ONLY_TOOLS.has(toolName)) return 'read-only';
   if (HOST_OWNED_TOOLS.has(toolName)) return 'host-owned';

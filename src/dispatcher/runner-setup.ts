@@ -18,11 +18,13 @@ import { mountOrRecompose, type PresetMountLike } from '../roles/preset-installe
 import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js';
 import { assertCompletionToolVisible, markRoleComposition, setupAgentSessionId, type SetupAgent } from './session-identity.js';
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
-import { runtimeAttemptKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
+import { runtimeAttemptKey, runtimeTargetKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
 import {
   bindRuntimeIdentity, bindRuntimeToolCall, clearRuntimeToolCall,
   runtimeIdentityForAgent, runtimeIdentityForToolCall,
 } from '../services/runtime-identity-binding.js';
+import { parseRoleRuntimeContinueCommand, parseRoleRuntimeNaturalContinue, userMessageText } from '../services/runtime-user-input.js';
+import { runtimeControlFor } from '../services/runtime-control.js';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import { runtimeToolCounterClass } from '../domain/runtime-budget.js';
@@ -100,18 +102,84 @@ export function createTaskSetup(
         });
       };
       scoped.on('agent/pre-step', async (payload, next) => {
-        const decision = await next();
-        if (decision.kind !== 'enter') return decision;
         const sessionId = payload.agent.session.header.id;
         if (sessionId !== scope.runtimeIdentity!.sessionId) throw new Error('runtime pre-step session identity mismatch');
         const identity = resolveRuntimeIdentity(payload.agent);
         if (sessionId !== identity.sessionId) throw new Error('runtime pre-step session identity mismatch');
+        const state = deps.kanban.snapshotSync();
+        const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
+        const current = state.runtime.currentByTarget.get(runtimeTargetKey(identity.target));
+        if (attempt?.status === 'settled'
+          || !current || current.roundId !== identity.roundId || current.attemptId !== identity.attemptId) {
+          const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+          const interruptionId = current?.interruptionId ?? null;
+          const userMessage = [...payload.messages].reverse().find(message => {
+            if (!userMessageText(message) || !message || typeof message !== 'object') return false;
+            const row = message as { id?: unknown; source?: { rpcId?: unknown } };
+            return typeof row.id === 'string' && typeof row.source?.rpcId === 'string' && !!row.source.rpcId;
+          });
+          const latestUser = userMessage ? userMessageText(userMessage) : null;
+          const command = latestUser ? parseRoleRuntimeContinueCommand(latestUser) : null;
+          const natural = latestUser ? parseRoleRuntimeNaturalContinue(latestUser) : null;
+          const roleContinue = command ?? natural;
+          if (roleContinue && interruptionId) {
+            const source = userMessage as { id?: unknown; source?: { kind?: unknown; rpcId?: unknown } } | undefined;
+            const messageId = typeof source?.id === 'string' ? source.id : '';
+            const rpcId = typeof source?.source?.rpcId === 'string' ? source.source.rpcId : '';
+            if (!messageId || !rpcId) throw new Error('[runtime:role-continue-rejected] current user message is missing its session identity');
+            const continueHost = {
+              agents: deps.ctx.get('agents') as never,
+              terminals: deps.ctx.get('terminals') as never,
+              jobs: deps.ctx.get('jobs') as never,
+              subagents: deps.ctx.get('subagents') as never,
+            };
+            const agent = payload.agent;
+            agent.cancel({ kind: 'hook', reason: 'card-local continuation is draining the previous runtime attempt' }, { keepInbox: false });
+            void agent.whenIdle().then(async () => {
+              const result = await runtimeControlFor(deps.kanban).continueFromRoleUser({
+                sessionId, rpcId, messageId, target,
+                expectedInterruptionId: interruptionId,
+                ...(roleContinue.continuationNote === undefined ? {} : { continuationNote: roleContinue.continuationNote }),
+              }, continueHost);
+              if (!result.ok) {
+                await deps.kanban.comment(task.id,
+                  `[runtime:role-continue-rejected] ${result.code}: ${result.detail}`, 'system');
+              }
+            }).catch(async error => {
+              const detail = String(error instanceof Error ? error.message : error);
+              try {
+                await deps.kanban.comment(task.id, `[runtime:role-continue-rejected] ${detail}`, 'system');
+              } catch (commentError) {
+                console.error('[dsh-swarm][runtime-role-continue] ' + detail + '; comment failed: ' + String(commentError));
+              }
+            });
+            return { kind: 'reject' };
+          }
+          (payload.agent as { cancel?: (cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) => void }).cancel?.({
+            kind: 'hook', reason: 'runtime attempt is terminal; continue in this card to open a new attempt',
+          }, { keepInbox: false });
+          throw new Error('[runtime:terminal-attempt] runtime attempt is terminal; continue in this role card to open a new attempt');
+        }
+        const decision = await next();
+        if (decision.kind !== 'enter') return decision;
         const activation = scope.getRuntimeActivationContext?.(payload.messages);
         if (!activation) throw new Error('runtime pre-step context evidence is unavailable');
         runtimeContextDigest = activation.taskFactsDigest;
         await deps.kanban.activateRuntimeAttempt(
           identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
         );
+        const activeState = deps.kanban.snapshotSync();
+        const activeTask = activeState.tasks.get(taskId);
+        if (activeTask?.assignee === 'd' && activeTask.mode === 'execute'
+          && activeState.chains.get(activeTask.chainId)?.executionContractVersion === 2 && activeState.contracts) {
+          const requests = [...activeState.contracts.revisionRequests.values()].filter(request =>
+            request.chainId === activeTask.chainId && request.taskId === taskId
+            && activeState.contracts!.recoveries.get(`revision:${request.candidate.id}`)?.step === 'ready');
+          if (requests.length > 1) throw new Error('multiple approved revision activations are pending for this D task');
+          if (requests.length === 1) {
+            await deps.kanban.recordRevisionActivation({ candidateId: requests[0]!.candidate.id, outcome: 'activated' }, 'system');
+          }
+        }
         return decision;
       });
       scoped.on('tools/execute', async (execution, next) => {
@@ -143,15 +211,28 @@ export function createTaskSetup(
         const pending = (async () => {
           if (execution.signal.aborted) throw new Error('runtime tool execution cancelled before accounting');
           if (!runtimeContextDigest) throw new Error('runtime tool context digest is unavailable');
+          const toolArguments = execution.arguments as Readonly<Record<string, unknown>> | undefined;
+          const dryRun = execution.name === 'kanban_complete' && toolArguments?.['dryRun'] === true;
           const admission = await deps.kanban.recordRuntimeToolUse(identity, {
             callId,
             tool: execution.name,
             signatureDigest,
             contextDigest: runtimeContextDigest,
-            counterClass: runtimeToolCounterClass(execution.name),
+            counterClass: runtimeToolCounterClass(execution.name, toolArguments),
+            ...(dryRun ? { dryRun: true } : {}),
           });
           if (!admission.allowed) {
             if (admission.code === 'duplicate-call') await interruptToolProtocol(identity, callId, admission.detail);
+            // A settled attempt can never admit another call, so every retry is
+            // guaranteed to fail. Cancel the turn instead of returning a
+            // retryable-looking tool error: the model otherwise re-reads the
+            // same rejection as "try again" (2026-11-26 P card: 68 identical
+            // retries across two turns, zero progress).
+            if (admission.code === 'stale-attempt') {
+              (executionAgent as { cancel?(cause: unknown): void }).cancel?.({
+                kind: 'hook', reason: 'runtime attempt settled; no further tool calls can be admitted',
+              });
+            }
             throw new Error(`[runtime:${admission.code}] ${admission.detail}`);
           }
           bindRuntimeToolCall(executionAgent, callId, identity);

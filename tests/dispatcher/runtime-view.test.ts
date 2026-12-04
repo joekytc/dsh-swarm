@@ -76,18 +76,18 @@ describe('shared runtime view', () => {
     });
   });
 
-  it('keeps the four historical dispositions on a legacy blocked card', async () => {
-    const { service, taskId } = await chainFixture({ adopted: false });
+  it('replays a historical chain but refuses new legacy chains, writes and deletion', async () => {
+    const { service, taskId } = await chainFixture({ adopted: false, version: null });
     const state = await service.snapshot();
     const blocked = { ...state.tasks.get(taskId)!, status: 'blocked' as const };
     const view = buildRuntimeView({ ...state, tasks: new Map(state.tasks).set(taskId, blocked) }, blocked);
 
     expect(view.v2).toBe(false);
-    expect(view.actions[0]).toMatchObject({
-      kind: 'disposition',
-      reasonRequired: true,
-      dispositions: ['continue', 'external-fixed', 'redirect', 'abandon'],
-    });
+    expect(view.actions).toEqual([{ kind: 'none' }]);
+    await expect(service.createChain({ title: 'old', ownerSessionId: 'owner' }, 'human')).rejects.toThrow('execution-contract-v2-required');
+    await expect(service.comment(taskId, 'edit history', 'human')).rejects.toThrow('legacy-chain-read-only');
+    await expect(service.deleteChain(blocked.chainId, 'human')).rejects.toThrow('legacy-chain-read-only');
+    expect(service.snapshotSync().events).toEqual(state.events);
   });
 
   it('never reads a failure as a success', async () => {

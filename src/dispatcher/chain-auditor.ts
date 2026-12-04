@@ -39,6 +39,7 @@ export interface ChainAuditorPresetDeps {
 export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   kanban: KanbanService;
   workspacesRoot: string;
+  verifyPublication?: (state: BoardState, taskId: string) => Promise<boolean>;
   /** 活 agent 注册表快照（dispatcher 注入 ctx.agents.list 的适配）；测试可伪造。 */
   listLiveAgents?: () => Array<{
     id: string;
@@ -198,10 +199,12 @@ export class ChainAuditor {
     session?: { events: unknown[]; header?: { cwd?: string; agentPreset?: string } };
   }>;
   private readonly readPreset: (agent: unknown) => string;
+  private readonly verifyPublication?: ChainAuditorDeps['verifyPublication'];
 
   constructor(deps: ChainAuditorDeps) {
     this.kanban = deps.kanban;
     this.workspacesRoot = deps.workspacesRoot;
+    this.verifyPublication = deps.verifyPublication;
     this.listLiveAgents = deps.listLiveAgents ?? (() => []);
     this.readPreset = deps.readPreset ?? headerPresetOf;
   }
@@ -228,7 +231,15 @@ export class ChainAuditor {
       const hit = sessionWriteEvidence(String(agent.id), this.workspacesRoot, sessionEvents);
       if (hit) evidence.push(hit);
     }
-    evidence.push(...contractPublicationAuditEvidence(await this.kanban.snapshot(), chainId));
+    const publicationState = await this.kanban.snapshot();
+    for (const finding of contractPublicationAuditEvidence(publicationState, chainId)) {
+      const taskId = finding.paths[0];
+      let verified = false;
+      if (taskId && this.verifyPublication) {
+        try { verified = await this.verifyPublication(publicationState, taskId); } catch { verified = false; }
+      }
+      if (!verified) evidence.push(finding);
+    }
     // 源 2：产物归属核对——链工作区根下非任务 id 的无主条目
     const orphan = await this.reconcileArtifacts(chainId);
     if (orphan.length > 0) {

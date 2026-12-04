@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ArtifactRef,
@@ -15,7 +15,7 @@ import type {
   VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
-import { resolveContract } from '../domain/contract-policy.js';
+import { canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { runtimeAttemptKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
@@ -94,41 +94,6 @@ async function regularFileInside(root: string, relativePath: string): Promise<bo
   }
 }
 
-async function discoverPatternFiles(root: string, patterns: readonly string[]): Promise<string[] | null> {
-  if (!patterns.length) return null;
-  const found = new Set<string>();
-  const visit = async (relativeDir: string): Promise<boolean> => {
-    const absoluteDir = relativeDir ? join(root, relativeDir) : root;
-    let entries;
-    try {
-      if (!isInside(root, await realpath(absoluteDir))) return false;
-      entries = await readdir(absoluteDir, { withFileTypes: true });
-    } catch {
-      return false;
-    }
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      if (entry.name === '.git') continue;
-      const path = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) {
-        if (matchesTddTestPattern(path, patterns)) return false;
-        continue;
-      }
-      if (entry.isDirectory()) {
-        if (!await visit(path)) return false;
-      } else if (entry.isFile() && matchesTddTestPattern(path, patterns)) {
-        if (!await regularFileInside(root, path)) return false;
-        found.add(path);
-      } else if (!entry.isFile() && !entry.isDirectory()) {
-        continue;
-      }
-    }
-    return true;
-  };
-  if (!await visit('')) return null;
-  return found.size > 0 ? [...found].sort() : null;
-}
-
 function runGit(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise(resolveGit => {
     execFile('git', ['-C', cwd, ...args], {
@@ -163,7 +128,7 @@ function runGitBytes(cwd: string, args: readonly string[], signal?: AbortSignal)
 
 function sourcePath(ref: string, root: string): string | null {
   if (!ref || ref.includes('\0') || isAbsolute(ref) || ref.includes('\\') || /^[a-zA-Z]:/.test(ref)) return null;
-  const value = ref.split('#', 1)[0]!;
+  const value = ref.split('#', 1)[0]!.replace(/:\d+(?:-\d+)?$/, '');
   if (!value || value.split('/').some(part => !part || part === '.' || part === '..')) return null;
   const absolute = resolve(root, value);
   return isInside(root, absolute) ? absolute : null;
@@ -172,7 +137,7 @@ function sourcePath(ref: string, root: string): string | null {
 function sourceRelativePath(ref: string, root: string): string | null {
   const target = sourcePath(ref, root);
   if (!target) return null;
-  const value = ref.split('#', 1)[0]!;
+  const value = ref.split('#', 1)[0]!.replace(/:\d+(?:-\d+)?$/, '');
   return resolve(root, value) === target ? value : null;
 }
 
@@ -375,16 +340,17 @@ export async function createContractProductionExecution(deps: ContractProduction
       const current = await resolveCurrent();
       if (!current.ok) return new Map();
     }
-    const allowed = new Set(currentPlan.items.flatMap(item => item.sourceRefs));
+    const allowed = new Set(canonicalExecutionSourceRefs(currentPlan.items.flatMap(item => item.sourceRefs)));
     const result = new Map<string, ArtifactRef>();
     for (const ref of refs) {
-      if (!allowed.has(ref)) return new Map();
+      const normalized = canonicalExecutionSourceRefs([ref])[0];
+      if (!normalized || !allowed.has(normalized)) return new Map();
       const root = worktreeDir;
       if (!root) return new Map();
-      const target = sourcePath(ref, root);
+      const target = sourcePath(normalized, root);
       if (!target) return new Map();
       try {
-        result.set(ref, await sourceArtifactFor(target, ref, artifacts, root));
+        result.set(normalized, await sourceArtifactFor(target, normalized, artifacts, root));
       } catch {
         return new Map();
       }
@@ -404,7 +370,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     const head = await runGit(input.worktreeDir, ['rev-parse', 'HEAD']);
     if (head.code !== 0 || !head.stdout.trim()) throw new Error('HEAD unavailable');
     const files = new Set<string>(input.selectedFiles);
-    for (const item of input.plan.items) for (const ref of item.sourceRefs) files.add(ref);
+    for (const item of input.plan.items) for (const ref of canonicalExecutionSourceRefs(item.sourceRefs)) files.add(ref);
     for (const ref of input.policy.exactFiles) files.add(ref);
     if (input.request.methodSourceRef) files.add(input.request.methodSourceRef.split('#', 1)[0]!);
     const inputsByDigest = new Map<string, ArtifactRef>();
@@ -658,7 +624,7 @@ export async function createContractProductionExecution(deps: ContractProduction
         || !await matchesDeliveryAnchor(current, sourceTask, checked.workdir, checked.branch)) return false;
       const expectedPaths = new Set([
         ...requested.selectedFiles,
-        ...currentPlan.body.items.flatMap(planItem => planItem.sourceRefs),
+        ...canonicalExecutionSourceRefs(currentPlan.body.items.flatMap(planItem => planItem.sourceRefs)),
         ...currentPolicy.body.exactFiles,
         ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
       ]);
@@ -686,8 +652,9 @@ export async function createContractProductionExecution(deps: ContractProduction
         committedSourceRefs.add(source.relativePath);
       }
       if ([...expectedPaths].some(ref => !committedSourceRefs.has(ref))) return false;
-      const sources = await resolveCurrentItemSources(currentPlan.body, item.sourceRefs);
-      const sourceArtifacts = item.sourceRefs.map(ref => sources.get(ref));
+      const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs);
+      const sources = await resolveCurrentItemSources(currentPlan.body, executionSourceRefs);
+      const sourceArtifacts = executionSourceRefs.map(ref => sources.get(ref));
       if (sourceArtifacts.some(artifact => !artifact?.complete)) return false;
       let currentState: CodeState;
       try {

@@ -1176,6 +1176,24 @@ describe('adopted V2 phase creation receipts', () => {
     return service.createPhaseTask({ admission, chainId, title: 'P', createRequestId: request.createRequestId, callId: request.callId }, 'v');
   }
 
+  it('keeps a V2 orchestration interruption on billing failure until user continuation', async () => {
+    const fixture = await setup();
+    const agents = fakeVTurnEnd({ kind: 'error', error: { code: '402', message: 'insufficient balance' } });
+    const orch = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), new Map(), {} as never);
+    try {
+      await orch.wakeV(fixture.chain.id);
+      await orch.wakeV(fixture.chain.id);
+      expect(agents.followup).toHaveBeenCalledTimes(1);
+      expect(fixture.svc.snapshotSync().events.findLast(event => event.kind === 'runtime/interrupted')?.payload)
+        .toMatchObject({ code: 'model-unavailable', target: { kind: 'orchestration', phase: 'p' } });
+      expect(fixture.svc.snapshotSync().chains.get(fixture.chain.id)?.status).toBe('executing');
+    } finally {
+      orch.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
   it('does not advance when a matching create call has no persisted receipt', async () => {
     const fixture = await setup();
     const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } },
@@ -1225,6 +1243,24 @@ describe('adopted V2 phase creation receipts', () => {
       const state = await fixture.svc.snapshot();
       expect(state.runtime.phaseCards.get('p-request')?.target).toMatchObject({ chainId: fixture.chain.id, phase: 'p' });
       expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'pt', waitingOn: 'task/completed', stallCount: 0 });
+    } finally {
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
+  it('keeps V2 phase on a non-terminal persisted card', async () => {
+    const fixture = await setup();
+    const cursors = new Map<string, ChainOrchestration>();
+    const agents = agentsFor(async () => {}, []);
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      const created = await phaseCard(fixture.svc, fixture.chain.id);
+      expect(fixture.svc.snapshotSync().tasks.get(created.id)?.status).toBe('todo');
+      await orchestrator.wakeV(fixture.chain.id);
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', waitingOn: 'task/completed', stallCount: 0 });
+      expect(agents.create).not.toHaveBeenCalled();
     } finally {
       orchestrator.dispose();
       rmSync(fixture.dir, { recursive: true, force: true });
@@ -2647,6 +2683,41 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
           .rejects.toThrow(/no expected card|phase/i);
         expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].some(receipt =>
           receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toBe(false);
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
+    it.each(['running', 'blocked', 'interrupted'] as const)('waits for an unfinished D (%s) without waking a DT creator', async status => {
+      const fixture = await reviewCompletionFixture({ phaseReady: true, runtimePhaseReceipts: true, capabilities: contractCapabilitySnapshot });
+      try {
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        const state = fixture.service.snapshotSync();
+        state.tasks.set(fixture.d.id, { ...state.tasks.get(fixture.d.id)!, status });
+        state.tasks.delete(fixture.dt.id);
+        for (const [key, receipt] of state.runtime.phaseCards) {
+          if (receipt.target.phase === 'dt') state.runtime.phaseCards.delete(key);
+        }
+        if (status === 'blocked') {
+          state.events.push({ chainId: fixture.chainId, taskId: fixture.d.id, seq: 100_000,
+            kind: 'task/blocked', author: 'system', at: 1, payload: { reason: 'runner-interrupted: restart' } });
+          state.events.push({ chainId: fixture.chainId, taskId: fixture.d.id, seq: 100_001,
+            kind: 'task/commented', author: 'v', at: 2, payload: { body: '[blocked-review] waiting for recovery' } });
+        }
+        vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
+        const cursors = new Map<string, ChainOrchestration>([[fixture.chainId, {
+          chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed', stallCount: 3,
+        }]]);
+        const agents = authorityAgents([]);
+        const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.service, agents as never, stubConfigProvider(), cursors, {} as never);
+        try {
+          await orchestrator.wakeV(fixture.chainId);
+          expect(agents.followup).not.toHaveBeenCalled();
+          expect(cursors.get(fixture.chainId)?.stallCount).toBe(0);
+          expect(fixture.service.snapshotSync().events.some(event => event.kind === 'chain/blocked')).toBe(false);
+        } finally {
+          orchestrator.dispose();
+        }
       } finally {
         await fixture.dispose();
       }

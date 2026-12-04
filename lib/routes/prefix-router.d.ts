@@ -1,6 +1,6 @@
 import { KanbanService } from '../domain/kanban-service.js';
-import { type CapabilitySnapshot } from '../domain/capability.js';
-import { type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
+import type { CapabilitySnapshot } from '../domain/capability.js';
+import type { TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { type ContractArtifactStore } from '../domain/execution-contract.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
 import { type V2AcceptanceUserQuestions } from '../services/v2-chain-acceptance.js';

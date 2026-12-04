@@ -3,9 +3,54 @@ import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { validateCurrentReviewCodeState } from '../../src/domain/review-completion.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
-import { selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { currentReviewEvidenceDigests, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { codeStateInputDigest } from '../../src/services/contract-execution.js';
 
 describe('T09 current review CodeState receiver boundary', () => {
+  it('treats reordered identical inputs as one delivery and rejects actual changes', () => {
+    const f = contractFixture();
+    try {
+      const inputs = [f.run.stdout, { ...f.run.stderr, path: 'other-input', sha256: 'd'.repeat(64) }];
+      const createState = (values: typeof inputs) => {
+        const value = { ...f.code, headSha: 'a'.repeat(40), inputs: values, inputCoverage: 'complete' as const };
+        return { ...value, inputDigest: codeStateInputDigest(value) };
+      };
+      const first = createState(inputs);
+      const reversed = createState([...inputs].reverse());
+      const firstRun = { ...f.run, before: first, after: first };
+      const secondRun = { ...f.run, id: 'second-run', before: reversed, after: reversed };
+      const selected = { runs: [firstRun, secondRun], assessments: [] };
+      const digests = currentReviewEvidenceDigests(selected);
+      expect(digests).toHaveLength(1);
+      expect(validateCurrentReviewCodeState(firstRun, digests[0]!)).toEqual([]);
+      expect(validateCurrentReviewCodeState(secondRun, digests[0]!)).toEqual([]);
+      const changed = createState([{ ...inputs[0]!, sha256: 'e'.repeat(64) }, inputs[1]!]);
+      expect(currentReviewEvidenceDigests({
+        runs: [firstRun, { ...secondRun, before: changed, after: changed }], assessments: [],
+      })).toHaveLength(2);
+      const otherCommit = { ...reversed, headSha: 'b'.repeat(40) };
+      expect(currentReviewEvidenceDigests({
+        runs: [firstRun, { ...secondRun, before: otherCommit, after: otherCommit }], assessments: [],
+      })).toHaveLength(2);
+      const sameInputsOtherCommit = { ...first, headSha: 'b'.repeat(40) };
+      expect(currentReviewEvidenceDigests({
+        runs: [firstRun, { ...secondRun, before: sameInputsOtherCommit, after: sameInputsOtherCommit }], assessments: [],
+      })).toHaveLength(0);
+      expect(validateCurrentReviewCodeState({
+        ...firstRun, after: sameInputsOtherCommit,
+      }, first.inputDigest)).toContain('run.commitBinding');
+      const missingCommit = { ...first, headSha: null };
+      expect(currentReviewEvidenceDigests({
+        runs: [{ ...firstRun, before: missingCommit, after: missingCommit }], assessments: [],
+      })).toEqual([]);
+      expect(validateCurrentReviewCodeState({
+        ...firstRun, before: missingCommit, after: missingCommit,
+      }, first.inputDigest)).toContain('run.commitBinding');
+    } finally {
+      void f.dispose();
+    }
+  });
+
   it('accepts the exact navigable state produced for a run', () => {
     const f = contractFixture();
     try {
@@ -96,6 +141,36 @@ describe('T09 current review CodeState receiver boundary', () => {
 });
 
 describe('T09 current review assessment provenance', () => {
+  it('excludes a satisfied run after it has been marked stale', () => {
+    const f = contractFixture();
+    try {
+      const contracts = emptyContractIndex();
+      contracts.plans.set(`${f.plan.ref.id}:${f.plan.ref.revision}`, f.plan);
+      contracts.runs.set(f.run.id, f.run);
+      const assessment = {
+        id: 'assessment-satisfied', runId: f.run.id, category: 'satisfied' as const,
+        producer: 'system-adapter' as const, failureObligationIds: [], authorTaskId: null,
+        authorSessionId: f.run.sessionId, caseCount: 1, observedFiles: [],
+        evidenceRefs: [], explanation: 'executed',
+      };
+      contracts.assessments.set(assessment.id, assessment);
+      const state = {
+        contracts,
+        handoffs: new Map([[f.run.taskId, { metadata: { commit_hash: f.run.after.headSha } }]]),
+      } as never;
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)?.runs)
+        .toHaveLength(1);
+      const wrongDelivery = {
+        contracts, handoffs: new Map([[f.run.taskId, { metadata: { commit_hash: 'b'.repeat(40) } }]]),
+      } as never;
+      expect(selectCurrentReviewEvidence(wrongDelivery, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+      contracts.assessments.set('assessment-stale', { ...assessment, id: 'assessment-stale', category: 'stale' });
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, f.plan.ref)).toBeNull();
+    } finally {
+      void f.dispose();
+    }
+  });
+
   it('rejects an agent assessment whose author task/session does not own the run', () => {
     const f = contractFixture();
     try {

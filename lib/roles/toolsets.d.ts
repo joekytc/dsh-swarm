@@ -27,16 +27,20 @@ export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
 }) => string | undefined;
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
- *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。 */
+ *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
+ *  bash 目标提取走共享分析器（src/roles/bash-write-analysis.ts）：与 P 写护栏同一套
+ *  写意图/写目标判定，heredoc 正文与引号内的 `>` 不再被当成重定向。 */
 export declare function buildKbWriteGuard(kbRoot: string): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
- *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
- *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
+ *  bash 命令 → 写意图与写目标分开判定（src/roles/bash-write-analysis.ts）：
+ *  重定向目标 / 写 API 实参 / 原位编辑器文件逐条经 resolve+isPlanTarget 校验
+ *  （杀 openspec/changes/../.. 穿越写源码），相对路径按命令的有效工作目录解析。
+ *  源码/src/lib/tests 等写不入——"禁止改动源码"为工具级硬约束，非 prompt 软约束；
+ *  但目标无法解析时只能说"无法确认写入目标"，不得断言越界（2026-11-26 P 卡事故修正）。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
 export declare function buildPlanWriteGuard(workspaceRoot: string): (execution: {
     name?: string;

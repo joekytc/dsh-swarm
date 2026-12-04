@@ -311,7 +311,12 @@ export function registerKanbanHttp(
             const taskId = body.taskId == null ? '' : String(body.taskId);
             const task = state.tasks.get(taskId);
             const chainIds = [body.chainId == null ? null : String(body.chainId).trim(), task?.chainId ?? null];
-            const requiresAdmission = body.type === 'bind-owner-session' || chainIds.some(id => id !== null
+            if (chainIds.some(id => id && state.chains.has(id) && state.chains.get(id)?.executionContractVersion !== 2)) {
+              json(res, 409, { error: 'legacy-chain-read-only' });
+              return;
+            }
+            const requiresAdmission = body.type === 'bind-owner-session' || body.type === 'retry-closeout'
+              || body.type === 'confirm-merge' || chainIds.some(id => id !== null
               && state.chains.get(id)?.executionContractVersion === 2
               && state.runtime.adoptedChains.get(id)?.deliveryAnchorVersion === 1);
             if (requiresAdmission) {
@@ -457,6 +462,37 @@ export function registerKanbanHttp(
             if (!chainId) { json(res, 400, { error: 'chainId required' }); return; }
             await provider.service.confirmAudit(chainId, 'human');
             json(res, 200, { ok: true });
+            return;
+          }
+          if (body.type === 'retry-closeout') {
+            const chainId = String(body.chainId ?? '').trim();
+            if (!chainId) { json(res, 400, { error: 'chainId required' }); return; }
+            if (!provider.onMergeConfirmed) { json(res, 503, { error: 'dispatcher merge handler not ready' }); return; }
+            let flight = mergeFlights.get(chainId);
+            if (!flight) {
+              flight = (async () => {
+                const state = await provider.service.snapshot();
+                const chain = state.chains.get(chainId);
+                if (!chain) return { ok: false as const, status: 404, error: 'unknown chain: ' + chainId };
+                if (chain.executionContractVersion !== 2 || chain.status !== 'awaiting-merge-confirm') {
+                  return { ok: false as const, status: 409, error: 'only a V2 chain awaiting closeout can be retried' };
+                }
+                try {
+                  const result = await provider.onMergeConfirmed!(chainId);
+                  return result === 'failed'
+                    ? { ok: false as const, status: 409, error: 'closeout remains incomplete; inspect the chain details before retrying' }
+                    : { ok: true as const, result };
+                } catch {
+                  return { ok: false as const, status: 409, error: 'closeout retry failed; inspect the chain details' };
+                }
+              })();
+              mergeFlights.set(chainId, flight);
+            }
+            const currentFlight = flight;
+            const result = await currentFlight;
+            if (mergeFlights.get(chainId) === currentFlight) mergeFlights.delete(chainId);
+            if (!result.ok) { json(res, result.status, { error: result.error }); return; }
+            json(res, 200, { ok: true, result: result.result });
             return;
           }
           if (body.type === 'confirm-merge') {

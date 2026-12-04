@@ -52,6 +52,7 @@ export interface RuntimeQuiescenceHost {
         }>;
     };
     subagents: {
+        drainChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
         drainContinuableChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
         listDescendants(rootSessionId: string): Promise<RuntimeQuiescenceDescendant[]>;
     };

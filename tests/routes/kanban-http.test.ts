@@ -1444,6 +1444,91 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('retries V2 closeout without recording a new human merge confirmation', async () => {
+    const confirmMerge = vi.fn();
+    const state = {
+      chains: new Map([['chain', { status: 'awaiting-merge-confirm', executionContractVersion: 2 }]]),
+      tasks: new Map(), runtime: { adoptedChains: new Map() },
+    };
+    const svc = {
+      snapshot: async () => state,
+      snapshotSync: () => state,
+      confirmMerge,
+    } as unknown as KanbanService;
+    const merge = vi.fn(async () => 'merged' as const);
+    const route = await routeFor(svc, undefined, undefined, merge, undefined, {
+      operator: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }),
+    });
+    const response = await postAction(route, { type: 'retry-closeout', chainId: 'chain' });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({ ok: true, result: 'merged' });
+    expect(merge).toHaveBeenCalledWith('chain');
+    expect(confirmMerge).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 'completed', executionContractVersion: 2 },
+    { status: 'awaiting-merge-confirm', executionContractVersion: null },
+  ])('rejects closeout retry for non-awaiting or legacy chains', async chain => {
+    const state = { chains: new Map([['chain', chain]]), tasks: new Map(), runtime: { adoptedChains: new Map() } };
+    const svc = { snapshot: async () => state, snapshotSync: () => state } as unknown as KanbanService;
+    const merge = vi.fn(async () => 'merged' as const);
+    const route = await routeFor(svc, undefined, undefined, merge, undefined, {
+      operator: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }),
+    });
+    const response = await postAction(route, { type: 'retry-closeout', chainId: 'chain' });
+    expect(response.status).toBe(409);
+    expect(merge).not.toHaveBeenCalled();
+  });
+
+  it('returns an error when the closeout retry remains blocked', async () => {
+    const state = {
+      chains: new Map([['chain', { status: 'awaiting-merge-confirm', executionContractVersion: 2 }]]),
+      tasks: new Map(), runtime: { adoptedChains: new Map() },
+    };
+    const svc = {
+      snapshot: async () => state,
+      snapshotSync: () => state,
+    } as unknown as KanbanService;
+    const route = await routeFor(svc, undefined, undefined, async () => 'failed', undefined, {
+      operator: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }),
+    });
+    const response = await postAction(route, { type: 'retry-closeout', chainId: 'chain' });
+    expect(response.status).toBe(409);
+    expect(response.body.error).toContain('closeout remains incomplete');
+  });
+
+  it.each([true, false])('requires the authenticated browser peer for V2 retry (adopted=%s)', async adopted => {
+    const state = {
+      chains: new Map([['chain', { status: 'awaiting-merge-confirm', executionContractVersion: 2 }]]),
+      tasks: new Map(),
+      runtime: { adoptedChains: new Map(adopted ? [['chain', { deliveryAnchorVersion: 1 }]] : []) },
+    };
+    const svc = { snapshot: async () => state, snapshotSync: () => state } as unknown as KanbanService;
+    const merge = vi.fn(async () => 'merged' as const);
+    const route = await routeFor(svc, undefined, undefined, merge, undefined, {
+      operator: { id: 'operator' }, admit: () => ({ peer: { id: 'other' } }),
+    });
+    const response = await postAction(route, { type: 'retry-closeout', chainId: 'chain' });
+    expect(response.status).toBe(403);
+    expect(merge).not.toHaveBeenCalled();
+  });
+
+  it('requires an authenticated browser peer for the legacy confirmation route', async () => {
+    const state = {
+      chains: new Map([['chain', { status: 'awaiting-merge-confirm', executionContractVersion: 2 }]]),
+      tasks: new Map(), runtime: { adoptedChains: new Map() },
+    };
+    const svc = { snapshot: async () => state, snapshotSync: () => state } as unknown as KanbanService;
+    const merge = vi.fn(async () => 'merged' as const);
+    const route = await routeFor(svc, undefined, undefined, merge, undefined, {
+      operator: { id: 'operator' }, admit: () => ({ peer: { id: 'other' } }),
+    });
+    const response = await postAction(route, { type: 'confirm-merge', chainId: 'chain', reason: 'reviewed' });
+    expect(response.status).toBe(403);
+    expect(merge).not.toHaveBeenCalled();
+  });
+
   it('confirm-merge requires a reason, records it, and completes only after the injected merge succeeds', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-'));
     try {

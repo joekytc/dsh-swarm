@@ -1,4 +1,5 @@
 import type { Role, TaskMode } from './types.js';
+import { type ReviewTarget } from './execution-contract.js';
 export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/policy-upgraded", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
 export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
 export type RuntimeTaskStatus = 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'archived';
@@ -40,6 +41,7 @@ export interface RuntimeActivationContext {
     roleContextDigest: string;
     taskFactsDigest: string;
     contractRefs: string[];
+    reviewTarget?: ReviewTarget;
 }
 export interface RuntimePolicySnapshot {
     /** Present only on chains adopted with the D worktree-anchor execution protocol. */
@@ -141,7 +143,16 @@ export interface RuntimeStaleReclaimCondition {
     };
     checkedAt: number;
 }
-export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition;
+export interface RuntimeEnvironmentContinuationCondition {
+    kind: 'runtime-environment-continue-requested';
+    binding: {
+        blockSeq: number;
+        identity: RuntimeIdentity | null;
+        reasonDigest: string;
+    };
+    checkedAt: number;
+}
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition;
 export interface RuntimeRevisionApprovalProof {
     candidateId: string;
     candidateRef: {
@@ -227,6 +238,8 @@ export interface RuntimeToolUse {
     signatureDigest: string;
     contextDigest: string;
     counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
+    /** Diagnostic-only invocation (kanban_complete dryRun); never advances the task. */
+    dryRun?: boolean;
 }
 export interface RuntimeToolResult {
     callId: string;
@@ -263,6 +276,7 @@ export interface RuntimeAttempt {
     roleContextDigest?: string;
     taskFactsDigest?: string;
     contractRefs?: string[];
+    reviewTarget?: ReviewTarget;
 }
 export interface RuntimeRetrySchedule {
     target: RuntimeTarget;

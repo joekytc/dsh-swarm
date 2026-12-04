@@ -315,7 +315,10 @@ const verificationItemSchema = object({
   layer: text(1),
   runner: nullable(text()),
   argv: strings(),
-  cwd: text(1),
+  // plan 校验器（contract-policy.ts 的 relative）要求相对路径；descriptor 必须
+  // 说同一件事，否则模型照 descriptor 写绝对路径必然被拒（2026-11-26 P 卡：
+  // 报错只剩 `execution_plan.$ is invalid`，模型无从定位）。
+  cwd: { type: 'string', minLength: 1, pattern: '^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*\\\\)[^\\0]+$' },
   sourceRefs: strings(),
   selection: object({ kind: enumeration('files', 'patterns', 'discovery'), values: strings() }),
   expectedAssertions: strings(),
@@ -457,11 +460,12 @@ const deliveryReviewProperties = {
   verdict: enumeration('pass', 'fail', null),
   acceptance: enumeration('accepted', 'accepted-with-approved-gaps', 'rejected', 'needs-evidence', 'method-revision-required'),
   historical_failures: {
-    ...object({
+    type: 'array' as const,
+    items: object({
       case_id: text(1),
       input_digest: text(1),
       baseline_ref: text(1),
-    }, []),
+    }, ['case_id', 'input_digest', 'baseline_ref']),
     description: 'A trusted baseline failure this round reproduced. Every entry names the case identity, the input it ran against and the baseline record it came from; a failure count never offsets a regression.',
   },
   ...reviewFields,
@@ -516,7 +520,7 @@ function dSchema(context: DeliveryContext): RoleDeliverySchema {
     changed_files: strings(),
     commit_hash: text(1),
     branch: text(1),
-    worktree_dir: text(1),
+    worktree_dir: { ...text(1), pattern: '^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)' },
     tdd: object({ items: array(itemSchema, { minItems: context.items.length, maxItems: context.items.length }) }),
     push: pushSchema,
     delegation: delegationSchema,
@@ -702,6 +706,11 @@ function exampleFor(role: RoleContractRole, context: RoleDeliveryContext): Reado
           verdict: null, acceptance: 'needs-evidence', evidenceRefs: [], gaps: [], issues: [],
         },
         reviewMode,
+        ...(context.items.some(item => item.method === 'docs-only')
+          ? { _docsOnlyEvidenceRefs: context.items
+            .filter(item => item.method === 'docs-only')
+            .map(item => `docs-verification:${item.id}`) }
+          : {}),
       };
     }
     case 'w2':
@@ -1196,7 +1205,10 @@ function validateDescriptorDelivery(
         evidenceRefs: push?.['evidenceRefs'] ?? [],
       },
     }, context.featurePushRequired);
-    if (!gitDelivery.ok) errors.push(...gitDelivery.paths.map(path => `[contract-v2] ${path}`));
+    if (!gitDelivery.ok) {
+      const fields: Record<string, string> = { commitHash: 'commit_hash', worktreeDir: 'worktree_dir', '$': 'delivery' };
+      errors.push(...gitDelivery.paths.map(path => `[contract-v2] ${fields[path] ?? path} must match the Git delivery contract`));
+    }
     // A D delivery has to show either a real code change or the evidence
     // bundle of a delivery that changed no code. A bare checklist change is
     // neither.
@@ -1386,5 +1398,33 @@ export function buildDeliverySkeleton(
   }
   const example = descriptor.examples[0];
   if (example && example['_copyable'] !== false) return structuredClone(example);
-  return schemaSkeleton(descriptor.schema) as Record<string, unknown>;
+  const fallback = schemaSkeleton(descriptor.schema) as Record<string, unknown>;
+  if (role === 'dt' && context.currentTarget && isRecord(fallback['review_evidence'])
+    && isRecord(fallback['review_evidence']['target'])) {
+    const target = context.currentTarget;
+    const docsOnlyEvidenceRefs = context.items
+      .filter(item => item.method === 'docs-only')
+      .map(item => `docs-verification:${item.id}`);
+    fallback['review_evidence']['target'] = {
+      kind: 'delivery',
+      taskId: target.taskId,
+      policyRef: target.policyRef,
+      planRef: target.planRef,
+      ...(typeof target.codeDigest === 'string' ? { codeDigest: target.codeDigest } : {}),
+    };
+    if (docsOnlyEvidenceRefs.length > 0) {
+      fallback['review_evidence']['verdict'] = 'pass';
+      fallback['review_evidence']['acceptance'] = 'accepted';
+      fallback['review_evidence']['evidenceRefs'] = docsOnlyEvidenceRefs;
+      fallback['review_evidence']['gaps'] = [];
+      fallback['review_evidence']['issues'] = [];
+      delete fallback['review_evidence']['historical_failures'];
+      fallback['reviewMode'] = {
+        actual: 'direct',
+        engineStatus: 'unavailable',
+        evidenceRefs: docsOnlyEvidenceRefs,
+      };
+    }
+  }
+  return fallback;
 }

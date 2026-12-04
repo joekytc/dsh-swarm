@@ -215,7 +215,7 @@ function approvedSamePolicyPlanIndex(f: ReturnType<typeof contractFixture>, prod
 describe('contract projection', () => {
  it('creates independent complete indexes', () => {
   const a = emptyContractIndex(); const b = emptyContractIndex();
-  expect(Object.keys(a)).toHaveLength(22);
+  expect(Object.keys(a)).toHaveLength(23);
   a.consumedApprovals.set('x', 'receipt-digest'); expect(b.consumedApprovals.size).toBe(0);
  });
  it('projects a chat-confirmed policy delta as policy-only approval evidence', async () => {
@@ -1134,7 +1134,7 @@ it('records current plan and delivery reviews immutably and idempotently', async
 
   const deliveryReview = {
    reviewTaskId: 'dt-review-a',
-   target: { kind: 'delivery' as const, taskId: 'dt-task', policyRef: f.policy.ref, planRef: f.plan.ref, codeDigest: 'd'.repeat(64) },
+   target: { kind: 'delivery' as const, taskId: 'dt-task', policyRef: f.policy.ref, planRef: f.plan.ref, codeDigest: 'd'.repeat(40) },
    result: { path: 'objects/delivery-review.json', sha256: 'e'.repeat(64), mediaType: 'application/json', complete: true },
    reasonKind: 'implementation-failure' as const,
   };

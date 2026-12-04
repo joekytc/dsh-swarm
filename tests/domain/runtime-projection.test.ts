@@ -166,6 +166,24 @@ function phaseReceiptEvents(attempt: 'none' | 'reserved' | 'active' | 'settled',
 }
 
 describe('runtime projection', () => {
+  it('retains the review target bound when an attempt started', () => {
+    const events = activeTaskEvents();
+    const reviewTarget = {
+      kind: 'delivery', taskId: 'source-d',
+      policyRef: { id: 'policy', revision: 1, digest: 'a'.repeat(64) },
+      planRef: { id: 'plan', revision: 1, digest: 'b'.repeat(64) },
+      codeDigest: 'c'.repeat(40),
+    };
+    events[6] = { ...events[6]!, payload: { ...events[6]!.payload, reviewTarget } };
+    const state = project(events);
+    expect([...state.runtime.attempts.values()][0]).toMatchObject({ reviewTarget });
+  });
+
+  it('rejects a malformed persisted review target', () => {
+    const events = activeTaskEvents();
+    events[6] = { ...events[6]!, payload: { ...events[6]!.payload, reviewTarget: { kind: 'delivery' } } };
+    expect(() => project(events)).toThrow(/invalid review target/);
+  });
   it.each([
     ['current child-drain evidence', {
       sessionId: firstIdentity.sessionId, agentId: firstIdentity.sessionId,
@@ -631,5 +649,30 @@ describe('runtime projection', () => {
     expect(() => project([...base, upgrade('wrong-interruption')])).toThrow(/current interruption/);
     expect(project([...base, upgrade('interruption-1')]).runtime.adoptedChains.get('ch_v2')?.maxCallsPerToolPerRound)
       .toBe(50);
+  });
+
+  it('ignores a stale tool-use event emitted after its attempt ended', () => {
+    const base = activeTaskEvents();
+    base.push(event(7, 'ch_v2', 'runtime/attempt-ended', {
+      identity: firstIdentity, outcome: 'failure',
+      failure: { code: 'closeout-missing', category: 'session-protocol', detail: 'idle' }, evidenceRefs: [],
+    }, 'task_v2'));
+    base.push(event(8, 'ch_v2', 'runtime/tool-used', {
+      identity: firstIdentity, callId: 'stale-call', tool: 'run_code',
+      signatureDigest: 'c'.repeat(64), contextDigest: 'b'.repeat(64), counterClass: 'ordinary',
+    }, 'task_v2'));
+    base.push(event(9, 'ch_v2', 'runtime/tool-result', {
+      identity: firstIdentity, callId: 'stale-call', stage: 'dispatch',
+      outcome: 'failure', stableCode: 'UNKNOWN_TOOL', evidenceRefs: [],
+    }, 'task_v2'));
+    base.push(event(10, 'ch_v2', 'runtime/tool-finalized', {
+      identity: firstIdentity, callId: 'stale-call',
+      finalResult: { outcome: 'failure', stableCode: 'UNKNOWN_TOOL' }, evidenceRefs: [],
+    }, 'task_v2'));
+
+    const state = project(base);
+    expect(state.runtime.toolUses.size).toBe(0);
+    expect(state.runtime.toolResults.size).toBe(0);
+    expect(state.events).toHaveLength(base.length);
   });
 });

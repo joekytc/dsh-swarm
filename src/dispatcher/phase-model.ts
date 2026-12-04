@@ -343,7 +343,7 @@ function decisionOf(state: ContractActionState, chainId: string): { task: Task; 
 
 function taskOpen(task: Task): boolean {
   return task.status === 'triage' || task.status === 'todo' || task.status === 'ready'
-    || task.status === 'running' || task.status === 'blocked';
+    || task.status === 'running' || task.status === 'blocked' || task.status === 'interrupted';
 }
 
 function reviewPassed(state: ContractActionState, chainId: string, role: 'pt' | 'dt'): boolean {

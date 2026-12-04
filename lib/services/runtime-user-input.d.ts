@@ -24,6 +24,13 @@ export interface RuntimeUserMessageProof {
 }
 /** Only a complete, explicit command in the current user RPC can authorize recovery. */
 export declare function parseRuntimeContinueCommand(text: string): RuntimeContinueCommand | null;
+export declare function parseRoleRuntimeContinueCommand(text: string): {
+    continuationNote?: string;
+} | null;
+export declare function parseRoleRuntimeNaturalContinue(text: string): {
+    continuationNote: string;
+} | null;
+export declare function userMessageText(message: unknown): string | null;
 /**
  * Captures post-commit session events. Missing/raced events fail closed; tool
  * arguments never supply the target, interruption, or authorization text.

@@ -38,10 +38,6 @@ function deliveryKeysLine(schema: RoleDeliverySchema): string {
   return `- delivery keys (handoff.metadata; derived from describeRoleDelivery): required=[${required.join(', ')}]; declared=[${describeDeliveryKeys(schema)}]`;
 }
 
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values.filter(value => typeof value === 'string' && value.trim().length > 0))];
-}
-
 function entryLines(entries: readonly ContentEntry[], emptyLabel: string): string[] {
   if (entries.length === 0) return [`- ${emptyLabel}`];
   return entries.map(entry => `- [${entry.status}; producer=${entry.producer}] ${entry.text} (id=${entry.id})`);

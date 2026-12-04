@@ -1,5 +1,6 @@
-import type { Ref, RunAssessment, RunRecord } from './execution-contract.js';
+import { type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
 import type { BoardState } from './types.js';
+export declare function normalizedReviewCodeDigest(code: CodeState): string;
 /** The latest persisted run in event order is a recorded fact, not a live filesystem proof. */
 export declare function latestRecordedCodeDigest(state: BoardState, taskId: string): string | null;
 /**

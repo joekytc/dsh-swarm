@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRuntimeContinueCommand, RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.js';
+import { parseRoleRuntimeContinueCommand, parseRoleRuntimeNaturalContinue, parseRuntimeContinueCommand, RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.js';
 
 describe('main-session runtime recovery evidence', () => {
   it('binds an explicit raw user RPC command to the exact tool call', () => {
@@ -25,6 +25,50 @@ describe('main-session runtime recovery evidence', () => {
     expect(parseRuntimeContinueCommand('Why did t_1 stop?')).toBeNull();
     expect(parseRuntimeContinueCommand('/kanban-continue ch_1 task t_1 interruption i_1'))
       .toMatchObject({ target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, expectedInterruptionId: 'i_1' });
+  });
+
+  it('binds a PTC dispatch to the current user command and its run_code call', () => {
+    const evidence = new RuntimeUserInputEvidence();
+    evidence.observe('owner', {
+      type: 'user/message', seq: 12,
+      data: { id: 'msg-12', source: { kind: 'user', rpcId: 'rpc-12' }, content: [{ type: 'text', text: '/kanban-continue ch_1 task t_1 interruption i_1' }] },
+    });
+    evidence.observe('owner', {
+      type: 'tool/call', seq: 16,
+      data: { callId: 'root-16', name: 'run_code', arguments: '{}' },
+    });
+    evidence.observe('owner', {
+      type: 'tool/ptc-dispatch-start', seq: 17,
+      data: { rootCallId: 'root-16', parentCallId: 'root-16', subCallId: 'child-17', name: 'kanban_continue', arguments: {} },
+    });
+    expect(evidence.resolve('owner', 'child-17', 'kanban_continue')).toMatchObject({
+      rpcId: 'rpc-12', callId: 'child-17', target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' },
+    });
+    expect(evidence.resolve('owner', 'root-16', 'kanban_continue')).toBeNull();
+    expect(evidence.resolve('other', 'child-17', 'kanban_continue')).toBeNull();
+    evidence.observe('owner', {
+      type: 'user/message', seq: 18,
+      data: { id: 'msg-18', source: { kind: 'user', rpcId: 'rpc-18' }, content: [{ type: 'text', text: '继续' }] },
+    });
+    expect(evidence.resolve('owner', 'child-17', 'kanban_continue')).toBeNull();
+  });
+
+  it('accepts the card-local short continue command', () => {
+    expect(parseRoleRuntimeContinueCommand('/kanban-continue')).toEqual({});
+    expect(parseRoleRuntimeContinueCommand('/kanban-continue\nNOTE: 已修复，继续本卡'))
+      .toEqual({ continuationNote: '已修复，继续本卡' });
+    expect(parseRoleRuntimeContinueCommand('/kanban-continue ch_1 task t_1 interruption i_1'))
+      .toEqual({});
+    expect(parseRoleRuntimeContinueCommand('继续')).toBeNull();
+  });
+
+  it('accepts a narrow card-local natural-language continue request', () => {
+    for (const text of ['继续', '请继续本卡', '帮我继续修一下', '接着跑', '修复好了，请继续', '服务恢复了，继续']) {
+      expect(parseRoleRuntimeNaturalContinue(text), text).not.toBeNull();
+    }
+    for (const text of ['为什么停了？', '继续吗？', '继续别的事', '请重新派一张卡']) {
+      expect(parseRoleRuntimeNaturalContinue(text), text).toBeNull();
+    }
   });
 
   it('rejects a user message without an RPC identity', () => {

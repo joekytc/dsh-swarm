@@ -512,6 +512,19 @@ export function requiredDeliveryKeys(assignee: Role, mode: TaskMode): string[] {
 
 /** v2：pt_decision 结构校验（needed 布尔必填；needed=true 时 reason 必填）。返回缺失键列表。
  *  2026-09-21：metadata 非对象（双重编码字符串）时报类型真因，不产生误导性 'pt_decision' 缺键文案。 */
+/**
+ * 取一条缺失项对应的**字段名**。
+ *
+ * `missingDeliveryKeys` / `missingChecklistContractKeys` 的返回值可能是
+ * 「字段名」也可能是「字段名 + 括号说明」（如 `kb_url (host 前缀必须为 …)`），
+ * 历史上调用方把整个字符串当字段名拼进 `metadata.${key}`，产出不存在的字段，
+ * 模型照着补永远补不上（2026-11-26 P 卡）。这里只切出真实字段名。
+ */
+export function deliveryFieldName(entry: string): string {
+  const match = /^[A-Za-z_][\w.]*/.exec(entry.trim());
+  return match ? match[0] : entry.trim();
+}
+
 export function missingPtDecisionKeys(handoff: Handoff | undefined): string[] {
   const rawMeta: unknown = handoff?.metadata ?? {};
   if (typeof rawMeta !== 'object' || rawMeta === null) {
@@ -671,9 +684,9 @@ export function validateGitDelivery(value: unknown, requiredPush: boolean): Oper
   const text = (candidate: unknown): candidate is string => typeof candidate === 'string'
     && candidate.length > 0 && candidate.trim() === candidate && !/[\u0000-\u001f\u007f]/.test(candidate);
   if (!isPlainRecord(value) || !exact(value, ['commitHash', 'branch', 'worktreeDir', 'push'])) return invalidGitDelivery('$');
-  if (!text(value['commitHash']) || !text(value['branch']) || !text(value['worktreeDir']) || !isAbsolute(value['worktreeDir'])) {
-    return invalidGitDelivery('git');
-  }
+  if (!text(value['commitHash'])) return invalidGitDelivery('commitHash');
+  if (!text(value['branch'])) return invalidGitDelivery('branch');
+  if (!text(value['worktreeDir']) || !isAbsolute(value['worktreeDir'])) return invalidGitDelivery('worktreeDir');
   const push = value['push'];
   if (!isPlainRecord(push) || !exact(push, ['required', 'status', 'evidenceRefs'])) return invalidGitDelivery('push');
   if (push['required'] !== requiredPush) return invalidGitDelivery('push.required');

@@ -257,6 +257,23 @@ export function createContractExecutionFixture() {
     setSnapshots(...values: CodeState[]) { snapshots.splice(0, snapshots.length, ...values); },
     setSelectionResult(values: readonly string[] | null) { selectionOverride = values; },
     setSourcesAvailable(value: boolean) { sourcesAvailable = value; },
+    setItemSourceRefs(refs: readonly string[]) {
+      const active = index.active.get('chain-1')!;
+      const previousPlanRef = active.planRef;
+      if (!previousPlanRef) throw new Error('fixture requires an active plan');
+      const planKey = `${previousPlanRef.id}:${previousPlanRef.revision}`;
+      const plan = index.plans.get(planKey)!;
+      const planBody = {
+        ...plan.body,
+        items: plan.body.items.map(item => ({ ...item, sourceRefs: [...refs] })),
+      };
+      const planRef = { ...previousPlanRef, digest: canonicalDigest(planBody) };
+      index.plans.set(planKey, { ...plan, ref: planRef, body: planBody });
+      index.active.set('chain-1', { ...active, planRef });
+      index.obligationBindings.set(`chain-1:${planRef.id}:${planRef.revision}:${planBody.items[0]!.id}`,
+        index.obligationBindings.get(`chain-1:${previousPlanRef.id}:${previousPlanRef.revision}:${planBody.items[0]!.id}`)!);
+      request.expectedPlanRef = planRef;
+    },
     setOutputStoreAvailable(value: boolean) { artifacts.failOutputWrites = !value; },
     setSpill(path: string, content: string) { artifacts.spillContent.set(path, content); },
     setCaller(value: typeof caller | null) {

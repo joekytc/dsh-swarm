@@ -100,10 +100,6 @@ function sameTarget(a: RuntimeTarget, b: RuntimeTarget): boolean {
   return runtimeTargetKey(a) === runtimeTargetKey(b);
 }
 
-function sameIdentity(a: ReturnType<typeof validateRuntimeIdentity>, b: ReturnType<typeof validateRuntimeIdentity>): boolean {
-  return runtimeAttemptKey(a) === runtimeAttemptKey(b);
-}
-
 function requireAdopted(state: BoardState, chainId: string): void {
   if (!state.runtime.adoptedChains.has(chainId)) {
     throw new Error('runtime projection: event requires an adopted V2 chain');
@@ -514,6 +510,7 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       roleContextDigest: p['roleContextDigest'] as string,
       taskFactsDigest: p['taskFactsDigest'] as string,
       contractRefs: [...p['contractRefs'] as string[]],
+      ...(p['reviewTarget'] === undefined ? {} : { reviewTarget: structuredClone(p['reviewTarget']) as RuntimeAttempt['reviewTarget'] }),
     });
     return projectionWith(state, { ...runtime, attempts });
   }
@@ -670,13 +667,20 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       throw new Error('runtime projection: tool use is not bound to the current attempt');
     }
     const attempt = runtime.attempts.get(runtimeAttemptKey(identity));
-    if (!attempt || attempt.status !== 'active') throw new Error('runtime projection: tool use requires an active attempt');
+    if (!attempt || attempt.status !== 'active') {
+      // A stale live session can still emit a final tool call after its attempt
+      // has ended. Rejecting the whole store would make the board unloadable.
+      // Keep the authoritative runtime index unchanged; the call is already
+      // rejected by admission and must never affect live state.
+      return state;
+    }
     const use: RuntimeToolUse = {
       callId: p['callId'] as string,
       tool: p['tool'] as string,
       signatureDigest: p['signatureDigest'] as string,
       contextDigest: p['contextDigest'] as string,
       counterClass: p['counterClass'] as RuntimeToolUse['counterClass'],
+      ...(p['dryRun'] === true ? { dryRun: true } : {}),
     };
     const key = runtimeToolUseKey(identity, use.callId);
     duplicate(runtime.toolUses, key, 'tool call');
@@ -688,7 +692,7 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     const identity = validateRuntimeIdentity(p['identity']);
     const callId = p['callId'] as string;
     const useKey = runtimeToolUseKey(identity, callId);
-    if (!runtime.toolUses.has(useKey)) throw new Error('runtime projection: tool result has no matching use');
+    if (!runtime.toolUses.has(useKey)) return state;
     const result: RuntimeToolResult = {
       callId,
       stage: p['stage'] as RuntimeToolResult['stage'],
@@ -707,7 +711,7 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     const callId = p['callId'] as string;
     const useKey = runtimeToolUseKey(identity, callId);
     if (!runtime.toolResults.has(JSON.stringify([useKey, 'dispatch']))) {
-      throw new Error('runtime projection: final tool result has no dispatch result');
+      return state;
     }
     const finalResult = p['finalResult'] as { outcome: RuntimeToolResult['outcome']; stableCode: string | null };
     const result: RuntimeToolResult = {

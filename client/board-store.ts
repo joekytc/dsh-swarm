@@ -208,8 +208,8 @@ export function createBoardStore(deps: BoardStoreDeps = {}): BoardStore {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(action),
         });
-        const data = (await res.json()) as { ok?: boolean; error?: string };
-        if (!res.ok || data.ok === false) throw new Error(data.error ?? 'action failed');
+        const data = (await res.json()) as { ok?: boolean; error?: string; detail?: string };
+        if (!res.ok || data.ok === false) throw new Error([data.error ?? 'action failed', data.detail].filter(Boolean).join(': '));
         commit({ actionError: null });
         return data;
       } catch (err) {

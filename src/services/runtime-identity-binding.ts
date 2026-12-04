@@ -31,8 +31,24 @@ function sameIdentity(left: RuntimeIdentity, right: RuntimeIdentity): boolean {
   return runtimeAttemptKey(left) === runtimeAttemptKey(right);
 }
 
-/** Bind one exact Agent incarnation to the currently reserved task attempt. */
-export function bindRuntimeIdentity(agent: object, identityInput: RuntimeIdentity): number {
+/**
+ * Bind one exact Agent incarnation to the currently reserved task attempt.
+ *
+ * Rebinding a different identity on the same Agent requires either verified
+ * Host quiescence of the previous attempt, or an explicit statement that the
+ * previous attempt is already terminal (`priorAttemptTerminal`). A settled
+ * attempt has nothing left running under it, so the fence is unnecessary and
+ * was what turned a live session into a permanently rejected one
+ * (2026-11-26 P card: attempt settled, session alive, 68 tool calls rejected
+ * as stale). A live attempt still requires quiescence, because its work may
+ * genuinely still be running and its late calls must not be attributed to the
+ * new attempt.
+ */
+export function bindRuntimeIdentity(
+  agent: object,
+  identityInput: RuntimeIdentity,
+  opts: { priorAttemptTerminal?: boolean } = {},
+): number {
   requireAgent(agent);
   const identity = validateRuntimeIdentity(identityInput);
   const map = registry();
@@ -45,7 +61,7 @@ export function bindRuntimeIdentity(agent: object, identityInput: RuntimeIdentit
     if (current.quiesced) throw new Error('runtime identity was already quiesced and cannot be reactivated');
     return current.generation;
   }
-  if (!current.quiesced) {
+  if (!current.quiesced && opts.priorAttemptTerminal !== true) {
     throw new Error('runtime identity rebind requires verified Host quiescence of the previous attempt');
   }
   const generation = current.generation + 1;

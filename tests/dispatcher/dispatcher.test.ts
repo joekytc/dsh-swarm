@@ -11,7 +11,7 @@ import { createDownstreamFixtureTask, seedControlledV2Chain } from '../helpers/v
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { runtimeAttemptKey, runtimeTargetKey, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
 
@@ -35,6 +35,52 @@ function makeDispatcher(
 }
 
 describe('Dispatcher', () => {
+  it('does not dispatch a reserved attempt after the dispatcher is stopped', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-stop-'));
+    try {
+      const target = { kind: 'task' as const, chainId: 'chain', taskId: 'task' };
+      const identity = { target, sessionId: 'session', roundId: 'round', attemptId: 'attempt' };
+      const task = { id: 'task', chainId: 'chain', sessionId: 'session', status: 'ready', parents: [] };
+      const state = {
+        events: [], tasks: new Map([['task', task]]),
+        chains: new Map([['chain', { executionContractVersion: 2 }]]),
+        runtime: {
+          currentByTarget: new Map([[runtimeTargetKey(target), { roundId: 'round', attemptId: 'attempt', interruptionId: null }]]),
+          attempts: new Map([[runtimeAttemptKey(identity), { identity, status: 'reserved' }]]),
+        },
+      };
+      let resumeSnapshot!: () => void;
+      let snapshotStarted!: () => void;
+      const started = new Promise<void>(resolve => { snapshotStarted = resolve; });
+      const release = new Promise<void>(resolve => { resumeSnapshot = resolve; });
+      let snapshots = 0;
+      const service = {
+        snapshot: async () => {
+          if (++snapshots === 2) { snapshotStarted(); await release; }
+          return state;
+        },
+        openRuntimeRound: async () => ({ id: 'round' }),
+        reserveRuntimeAttempt: async () => identity,
+      };
+      let dispatched = 0;
+      const dispatcher = new Dispatcher({
+        kanban: service as never,
+        runner: { runTask: async () => { dispatched++; } },
+        waker: { onEvent: async () => {} } as never,
+        watchdog: { tick: async () => {} } as never,
+        maxRetries: 3,
+        stateFile: join(dir, 'state.json'),
+        logFile: join(dir, 'dispatcher.log'),
+      });
+      const running = dispatcher.tick();
+      await started;
+      dispatcher.stop();
+      resumeSnapshot();
+      await running;
+      expect(dispatched).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('persists a V2 round and reserved attempt before passing identity to the runner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-runtime-reserve-'));
     const fixture = contractFixture();

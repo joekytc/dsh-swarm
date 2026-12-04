@@ -23,17 +23,10 @@ export class Watchdog {
   async tick(now = Date.now()): Promise<void> {
     const state = await this.kanban.snapshot();
     for (const t of state.tasks.values()) {
-      if (t.status === 'running') {
+      if (t.status === 'running' && state.chains.get(t.chainId)?.executionContractVersion === 2) {
         const lastBeat = t.heartbeats.at(-1) ?? state.events.find((e) => e.taskId === t.id && e.kind === 'task/claimed')?.at ?? now;
         if (now - lastBeat > this.cfg.staleTimeoutSeconds * 1000) {
-          if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
-            // V2: the runtime owns the attempt lifecycle, and projection forbids
-            // task/failed on an adopted chain. Block with the exact reason so the
-            // human disposition protocol can decide continue vs abandon.
-            await this.kanban.blockTask(t.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
-          } else {
-            await this.kanban.failTask(t.id, 'stale-reclaim', 'system'); // 超时回收发 failed（可重试），不直接 block
-          }
+          await this.kanban.blockTask(t.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
         }
       }
       // failed 任务不在此处理：Dispatcher.tick 负责 attempts<maxRetries 重派 / attempts≥maxRetries 熔断

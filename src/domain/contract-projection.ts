@@ -3,7 +3,7 @@ import type { ContractIndex, ContractEvent, PlanProposalRecord, RecoveryCheckpoi
 import { resolveContract, validatePolicy, validatePlan } from './contract-policy.js';
 
 export function emptyContractIndex(): ContractIndex {
- return { revisionRequests: new Map(), planProposals: new Map(), planAdoptions: new Map(), revisionApprovals: new Map(), policies: new Map(), plans: new Map(), approvals: new Map(), policyApprovals: new Map(), active: new Map(), runs: new Map(), assessments: new Map(), consumedApprovals: new Map(), failureLedger: new Map(), budgetLimits: new Map(), obligationBindings: new Map(), revisionCandidates: new Map(), recoveries: new Map(), reviews: new Map(), publications: new Map(), pendingRuns: new Map(), pendingPublications: new Map(), technicalRecoveries: new Map() };
+ return { revisionRequests: new Map(), planProposals: new Map(), planAdoptions: new Map(), revisionApprovals: new Map(), policies: new Map(), plans: new Map(), approvals: new Map(), policyApprovals: new Map(), active: new Map(), runs: new Map(), assessments: new Map(), docsVerifications: new Map(), consumedApprovals: new Map(), failureLedger: new Map(), budgetLimits: new Map(), obligationBindings: new Map(), revisionCandidates: new Map(), recoveries: new Map(), reviews: new Map(), publications: new Map(), pendingRuns: new Map(), pendingPublications: new Map(), technicalRecoveries: new Map() };
 }
 function exact(value: object, keys: string): void {
  if (Object.keys(value).sort().join(',') !== keys.split(',').sort().join(',')) throw new Error('Unexpected contract fields');
@@ -16,6 +16,29 @@ function consumedApprovalMatches(index: ContractIndex, id: string, receipt = ind
 // Caller authorization belongs to the service; this reducer checks immutable associations.
 export function applyContractEvent(index: ContractIndex, event: ContractEvent): ContractIndex {
  canonicalDigest(event);
+ if (event.type === 'contract/docs-verified') {
+  exact(event, 'type,chainId,verification');
+  const verification = event.verification;
+  exact(verification, 'id,chainId,taskId,sessionId,policyRef,planRef,itemId,category,changedFiles,approvedFiles,expectedAssertions,commitHash,baseSha,evidenceRefs,explanation');
+  const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+  requireValid([verification.id, verification.chainId, verification.taskId, verification.sessionId,
+    verification.itemId, verification.commitHash, verification.baseSha, verification.explanation].every(text));
+  requireValid(event.chainId === verification.chainId);
+  requireValid(['satisfied', 'scope-violation', 'unverifiable'].includes(verification.category));
+  requireValid(verification.changedFiles.every(text) && verification.approvedFiles.every(text));
+  requireValid(verification.expectedAssertions.every(text));
+  requireValid(verification.evidenceRefs.every(text) && new Set(verification.evidenceRefs).size === verification.evidenceRefs.length);
+  const active = index.active.get(event.chainId);
+  requireValid(!!active && canonicalDigest(active.policyRef) === canonicalDigest(verification.policyRef)
+    && canonicalDigest(active.planRef) === canonicalDigest(verification.planRef));
+  const plan = index.plans.get(`${verification.planRef.id}:${verification.planRef.revision}`);
+  const item = plan?.body.items.find(value => value.id === verification.itemId);
+  requireValid(!!plan && !!item && item.method === 'docs-only'
+    && canonicalDigest(plan!.body.policyRef) === canonicalDigest(verification.policyRef));
+  const prior = index.docsVerifications.get(verification.id);
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(verification)); return structuredClone(index); }
+  const next = structuredClone(index); next.docsVerifications.set(verification.id, structuredClone(verification)); return next;
+ }
  if (event.type === 'contract/run-assessed') {
   exact(event, 'type,chainId,assessment');
   const a = event.assessment;
@@ -631,7 +654,10 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(reference(ref.id) && Number.isSafeInteger(ref.revision) && ref.revision > 0 && digest(ref.digest));
   }
   requireValid(['plan-failure', 'implementation-failure', 'method-revision', 'evidence-supplement', 'technical-recovery', 'accepted'].includes(review.reasonKind));
-  if (target.kind === 'delivery') requireValid(digest(target.codeDigest));
+  if (target.kind === 'delivery') {
+    requireValid(typeof target.codeDigest === 'string'
+      && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(target.codeDigest));
+  }
 
   const current = resolveContract(index, event.chainId);
   if (!current.ok) throw new Error('Review target is not bound to an active contract');

@@ -40,7 +40,7 @@ import { createContractRecovery } from '../services/contract-recovery.js';
 import { createContractRecoveryPorts } from '../services/contract-recovery-ports.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
-import { isTemporaryChecklistRef, LOCAL_CHECKLIST_PREFIX, isRepoChecklistRef } from '../wiki/page-path.js';
+import { isTemporaryChecklistRef, LOCAL_CHECKLIST_PREFIX, isRepoChecklistRef, parseTrustedPlanningKbPageUrl } from '../wiki/page-path.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { readRuntimeCapabilityFacts } from '../services/capability-probe.js';
 import { verifyPlanningEvidence } from '../services/planning-evidence-verifier.js';
@@ -209,6 +209,35 @@ function buildFreeSendGuidance(routes: PrefixRoutes, query: string, dm: boolean)
 
 /** 会话最小面（cwd 取用；header.agentPreset 的读取统一走 session-preset.ts）。 */
 type SessionLike = { header?: { cwd?: string; agentPreset?: string } };
+
+type ResolvedRemoteChecklistRef = { pagePath: string; canonicalPath: string };
+const isReferenceUrl = (ref: string): boolean => /^[a-z][a-z\d+.-]*:/i.test(ref);
+
+function resolveRemoteChecklistRef(
+  ref: string,
+  config: { baseUrl: string; repoSlug: string; pagePrefix: string },
+): ResolvedRemoteChecklistRef | null {
+  let pagePath = ref;
+  if (isReferenceUrl(ref)) {
+    let trusted: ReturnType<typeof parseTrustedPlanningKbPageUrl> = null;
+    for (const pagePrefix of new Set([config.pagePrefix, 'projects/'])) {
+      try {
+        trusted = parseTrustedPlanningKbPageUrl(ref, { ...config, pagePrefix });
+      } catch {
+        trusted = null;
+      }
+      if (trusted) break;
+    }
+    if (!trusted) return null;
+    pagePath = trusted.pagePath;
+  }
+
+  const allowed = isRepoChecklistRef(pagePath, config.repoSlug, config.pagePrefix)
+    || isRepoChecklistRef(pagePath, config.repoSlug, 'projects/');
+  if (!allowed) return null;
+  const pagePrefix = pagePath.startsWith(config.pagePrefix) ? config.pagePrefix : 'projects/';
+  return { pagePath, canonicalPath: `projects/${pagePath.slice(pagePrefix.length)}` };
+}
 
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
@@ -765,7 +794,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     name: 'kanban_route',
     description: `Route hub for dsh-swarm kanban workflow (NOT the built-in /plan plan mode). Two trigger forms. (1) PREFIX form — MUST be called when the human message starts with ${plan}, ${openspec}, ${learning}, or ${send}; omit intent. (2) INTENT form (swarm preset sessions) — MUST be called with intent when the human expresses: a hands-on development requirement → intent='plan'; a complete saved draft ready for its single human checklist-and-start confirmation → intent='openspec'; distill/retrospect lessons from a chain → intent='learning' (message = chainId or title words, may be empty = latest chain); deliver a chain report to the WeCom group, or free-form delivery of user-intent content → intent='send' (block notice: prefix message with 'blocked '). When intent is set, message = the user's raw words (no prefix). Ambiguous intent → do NOT call, ask the user instead. Semantics: ${plan} = zero side-effect + start grill-me (+ auto KB memory index); ${openspec} = present checklist-and-start confirmation for a saved draft, then create its chain only after approval; ${learning} = distill experience from a chain (evidence pack + planning_learning_save); ${send} = manually deliver a chain report to the WeCom group (bare = latest completed chain; '${send} blocked [chainId]' = resend block notice; bypasses imDelivery.enabled; the message body is composed by system code — never compose or repeat it, only relay the delivery status; any other non-empty message = free-form delivery: compose a fact-grounded body per the returned guidance and call sms_send (append ' -s' to the message or mention 私聊 for private chat)).`,
     parameters: { message: { type: 'string', required: true }, intent: { type: 'string', description: "swarm preset sessions: 'plan' | 'openspec' | 'learning' | 'send' — model-judged intent; omit for prefix-triggered calls" },
-      restoreRef: { type: 'string', description: 'Exact saved KB or temporary checklist reference, for openspec only' } },
+      restoreRef: { type: 'string', description: 'Exact saved KB pagePath, same-origin #/page link to a current-repository checklist, or temporary checklist reference; openspec only' } },
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
     async execute(args: { message: string; intent?: string; restoreRef?: string }, exec?: { agent?: { session?: SessionLike }; signal?: AbortSignal }) {
       if (caller(exec).actor !== 'human') throw new Error('permission denied: kanban_route');
@@ -871,14 +900,26 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           targetWorkspaceDir = target.targetDir;
         }
         const temporary = isTemporaryChecklistRef(pctx.checklistRef, `${tmpdir()}/dsh-swarm-checklists`);
+        const readbackRepoSlug = buildRepoSlug(targetWorkspaceDir ?? localPath);
+        const readbackConfig = {
+          baseUrl: wiki.baseUrl, repoSlug: readbackRepoSlug,
+          pagePrefix: configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
+        };
         const readCurrent = async () => {
           let text: string;
           if (temporary) {
             if (!(await lstat(pctx.checklistRef)).isFile()) throw new Error('checklist-ref-invalid');
             text = await readFile(pctx.checklistRef, { encoding: 'utf8', signal: exec?.signal });
           } else {
-            const page = await wikiForRef(pctx.checklistRef).read(pctx.checklistRef, exec?.signal);
-            if (page.path !== pctx.checklistRef) throw new Error('checklist-ref-invalid');
+            const expectedRemoteRef = resolveRemoteChecklistRef(pctx.checklistRef, readbackConfig);
+            const readRef = expectedRemoteRef?.pagePath ?? pctx.checklistRef;
+            const page = await wikiForRef(readRef).read(readRef, exec?.signal);
+            if (page.path !== readRef) {
+              const returnedRemoteRef = expectedRemoteRef ? resolveRemoteChecklistRef(page.path, readbackConfig) : null;
+              if (!expectedRemoteRef || !returnedRemoteRef
+                || returnedRemoteRef.canonicalPath !== expectedRemoteRef.canonicalPath) throw new Error('checklist-ref-invalid');
+              pctx.checklistRef = returnedRemoteRef.pagePath;
+            }
             text = page.rawMd;
           }
           const parsed = parseChecklistJson(text).checklist;
@@ -1054,9 +1095,23 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       }
       const stored = planningBySession.get('session_main');
       if (args.restoreRef) {
-        const ref = args.restoreRef;
+        let ref = args.restoreRef;
         const workspace = exec?.agent?.session?.header?.cwd ?? stored?.workspaceDir ?? null;
+        const pagePrefix = configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
+        const referenceRepoSlug = workspace ? buildRepoSlug(workspace) : null;
         const temporary = isTemporaryChecklistRef(ref, `${tmpdir()}/dsh-swarm-checklists`);
+        const localChecklist = ref.startsWith(LOCAL_CHECKLIST_PREFIX);
+        const referenceConfig = referenceRepoSlug ? { baseUrl: wiki.baseUrl, repoSlug: referenceRepoSlug, pagePrefix } : null;
+        let requestedRemoteRef = !temporary && !localChecklist && referenceConfig
+          ? resolveRemoteChecklistRef(ref, referenceConfig)
+          : null;
+        if (isReferenceUrl(ref)) {
+          if (!requestedRemoteRef) return { kind: 'openspec', approved: false, reason: 'restore-ref-invalid',
+            guidance: 'restoreRef 链接必须来自当前配置的 Wiki，并指向当前仓库的 checklists 页面；也可传 planning_checklist_save 返回的 pagePath。' } as unknown as JsonValue;
+          ref = requestedRemoteRef.pagePath;
+        } else if (requestedRemoteRef) {
+          ref = requestedRemoteRef.pagePath;
+        }
         let page: { path: string; rawMd: string };
         try {
           if (temporary) {
@@ -1066,8 +1121,16 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           } else {
             const pageWiki = ref.startsWith(LOCAL_CHECKLIST_PREFIX) ? localWiki : wiki;
             page = await pageWiki.read(ref, exec?.signal);
-            if (page.path !== ref) return { kind: 'openspec', approved: false, reason: 'checklist-readback-path-mismatch',
-              guidance: 'KB 回读路径与 restoreRef 不一致。请使用保存工具返回的新 ref。' };
+            if (page.path !== ref) {
+              const returnedRemoteRef = referenceConfig ? resolveRemoteChecklistRef(page.path, referenceConfig) : null;
+              if (!requestedRemoteRef || !returnedRemoteRef
+                || returnedRemoteRef.canonicalPath !== requestedRemoteRef.canonicalPath) {
+                return { kind: 'openspec', approved: false, reason: 'checklist-readback-path-mismatch',
+                  guidance: 'KB 回读页面与 restoreRef 不同；只接受当前仓库同一需求清单页面。' };
+              }
+              ref = returnedRemoteRef.pagePath;
+              requestedRemoteRef = returnedRemoteRef;
+            }
           }
         } catch (error) {
           return { kind: 'openspec', approved: false, reason: error instanceof Error ? error.message : 'checklist-read-failed',

@@ -4,6 +4,43 @@ import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
 
 describe('workflow model', () => {
+  it('projects closeout progress and clears failures only after their recorded recovery', () => {
+    const state = workflowFixture();
+    const binding = { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' };
+    const event = (seq: number, kind: 'chain/closeout-stage' | 'task/commented', payload: Record<string, unknown>) =>
+      ({ seq, chainId: 'ch_running', taskId: 't_d', kind, payload, author: 'system', at: seq } as const);
+    const view = () => deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    state.events = [...state.events, event(101, 'chain/closeout-stage', { stage: 'remote-uncertain', binding })];
+    expect(view().closeoutStatus).toBe('远端合入结果待核验');
+    state.events.push(event(102, 'chain/closeout-stage', { stage: 'remote-verified', binding }));
+    state.events.push(event(103, 'task/commented', { body: '[ff-conflict] files preserved' }));
+    expect(view().closeoutStatus).toBe('远端已合入，本地同步待处理');
+    expect(view().mergeWarnings).toContain('本地同步异常：files preserved');
+    state.events.push(event(104, 'chain/closeout-stage', { stage: 'workspace-synced', binding }));
+    state.events.push(event(105, 'task/commented', { body: '[merge-cleanup-failed] kept' }));
+    expect(view().mergeWarnings).toEqual(['清理异常：kept']);
+    state.events.push(event(106, 'chain/closeout-stage', { stage: 'cleanup-completed', binding }));
+    expect(view().closeoutStatus).toBe('远端已合入，本地已同步，临时资源已清理');
+    expect(view().mergeWarnings).toEqual([]);
+  });
+
+  it('shows persisted merge issues and clears an earlier merge failure after verified merge', () => {
+    const state = workflowFixture();
+    state.events = [...state.events,
+      { seq: 101, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-failed] remote verification failed' }, author: 'system', at: 101 },
+      { seq: 102, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-done] verified' }, author: 'system', at: 102 },
+      { seq: 103, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[ff-conflict] local files preserved' }, author: 'system', at: 103 },
+      { seq: 104, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-cleanup-failed] worktree preserved' }, author: 'system', at: 104 },
+      { seq: 105, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-cleanup-failed] temporary worktree preserved' }, author: 'system', at: 105 },
+    ];
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    expect(view.mergeWarnings).toEqual([
+      '本地同步异常：local files preserved',
+      '清理异常：worktree preserved',
+      '清理异常：temporary worktree preserved',
+    ]);
+  });
+
   it('orders blocked before executing and never relates another chain', () => {
     const state = workflowFixture();
     const view = deriveWorkflowBoard(state, { selectedTaskId: 't_d', now: 10_000 });

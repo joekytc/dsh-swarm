@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
-import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, type GitRun } from '../../src/dispatcher/merge-gate.js';
+import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput } from '../../src/dispatcher/merge-gate.js';
+import type { GitRun } from '../../src/dispatcher/merge-git.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 
@@ -48,8 +49,9 @@ describe('resolveMergeInput', () => {
     const repo = mkdtempSync(join(tmpdir(), 'merge-input-'));
     try {
       const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=main`);
-      const state = stateWith(d, { branch: 'feat/abc', worktree_dir: '/work/feature' }, [], repo);
-      expect(resolveMergeInput(d, state, '/fallback')).toEqual({
+      const state = withApprovedPolicy(stateWith(d, { branch: 'feat/abc', worktree_dir: '/work/feature' }, [], repo), repo, 'main');
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
+      expect(resolveMergeInput(d, state)).toEqual({
         repoDir: realpathSync(repo), targetBranch: 'main', featureBranch: 'feat/abc', greenfield: false, worktreeDir: '/work/feature',
       });
     } finally { rmSync(repo, { recursive: true, force: true }); }
@@ -59,15 +61,18 @@ describe('resolveMergeInput', () => {
     const repo = mkdtempSync(join(tmpdir(), 'merge-input-card-'));
     try {
       const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=body-main`);
-      const state = stateWith(d, { branch: 'feat/change' }, [], repo);
+      const state = withApprovedPolicy(stateWith(d, { branch: 'feat/change' }, [], repo), repo, 'release/stable');
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
       state.chains.set('ch_1', { ...state.chains.get('ch_1')!, specCardId: 'sc_1' });
       state.specCards.set('sc_1', {
         id: 'sc_1', chainId: 'ch_1', status: 'approved',
         sections: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
         attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }], targetBranch: 'release/stable', rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       });
-      expect(resolveMergeInput(d, state, '/fallback')?.targetBranch).toBe('release/stable');
-      expect(resolveMergeInput(d, stateWith(d, { branch: '--upload-pack=/tmp/x' }, [], repo), '/fallback')).toBeNull();
+      expect(resolveMergeInput(d, state)?.targetBranch).toBe('release/stable');
+      const unsafe = withApprovedPolicy(stateWith(d, { branch: '--upload-pack=/tmp/x' }, [], repo), repo, 'release/stable');
+      unsafe.chains.set('ch_1', { ...unsafe.chains.get('ch_1')!, executionContractVersion: 2 });
+      expect(resolveMergeInput(d, unsafe)).toBeNull();
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
@@ -86,7 +91,7 @@ describe('resolveMergeInput', () => {
         attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
         targetBranch: null, greenfield: true, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       });
-      expect(resolveMergeInput(d, state, '/fallback')?.greenfield).toBe(true);
+      expect(resolveMergeInput(d, state)?.greenfield).toBe(true);
 
       // A body marker without the approved fact must not create a greenfield merge.
       const claimed = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=main\nGREENFIELD=1`);
@@ -98,7 +103,7 @@ describe('resolveMergeInput', () => {
         attachments: [{ name: 'approved repository', kind: 'file-prefetch', ref: repo }],
         targetBranch: null, greenfield: false, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
       });
-      expect(resolveMergeInput(claimed, claimedState, '/fallback')?.greenfield).toBe(false);
+      expect(resolveMergeInput(claimed, claimedState)?.greenfield).toBe(false);
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
@@ -127,7 +132,7 @@ describe('resolveMergeInput', () => {
         }]]),
         active: new Map([['ch_1', { policyRef: { id: 'policy-a', revision: 1, digest: canonicalDigest(policyBody) }, planRef: null }]]),
       };
-      expect(resolveMergeInput(d, state, '/fallback')?.targetBranch).toBe('policy-main');
+      expect(resolveMergeInput(d, state)?.targetBranch).toBe('policy-main');
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
@@ -140,15 +145,16 @@ describe('resolveMergeInput', () => {
       const d = dTask(`TARGET_REPO=${repo}\nTARGET_BRANCH=body-main`);
       const state = stateWith(d, { branch: 'feat/abc' }, [], repo);
       state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
-      expect(resolveMergeInput(d, state, '/fallback')).toBeNull();
+      expect(resolveMergeInput(d, state)).toBeNull();
 
-      // The v1 chain keeps the body-marker fallback.
+      // A chain without an approved policy has no branch authority at all:
+      // the body marker is model-authored text and never becomes a fallback.
       const legacy = stateWith(d, { branch: 'feat/abc' }, [], repo);
-      expect(resolveMergeInput(d, legacy, '/fallback')?.targetBranch).toBe('body-main');
+      expect(resolveMergeInput(d, legacy)).toBeNull();
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
 
-  it('refuses merge when body and worktree agree on a second Git repo not approved by the SpecCard', async () => {
+  it('refuses a merge input that points at a repo the SpecCard did not approve', () => {
     const approved = mkdtempSync(join(tmpdir(), 'merge-approved-'));
     const foreign = mkdtempSync(join(tmpdir(), 'merge-foreign-'));
     try {
@@ -156,44 +162,20 @@ describe('resolveMergeInput', () => {
       execFileSync('git', ['-C', foreign, 'init', '-q']);
       const d = dTask(`TARGET_REPO=${foreign}\nTARGET_BRANCH=main`);
       const state = stateWith(d, { branch: 'feat/attacker', worktree_dir: foreign }, [], approved);
-      expect(resolveMergeInput(d, state, '/fallback')).toBeNull();
-      const comments: string[] = [];
-      const kanban = {
-        snapshot: async () => state,
-        comment: async (_taskId: string, body: string) => { comments.push(body); },
-      } as unknown as KanbanService;
-      const mergeAttempt = vi.fn(async () => 'merged' as const);
-      const result = await mergeDAfterReview(kanban, 'ch_1', '/fallback', mergeAttempt as never);
-      expect(result).toBe('failed');
-      expect(mergeAttempt).not.toHaveBeenCalled();
-      expect(comments[0]).toMatch(/approved|TARGET_REPO|repair/i);
+      // 已批准仓库与 D 卡正文指向的仓库不一致时，合入输入不可解析。
+      expect(resolveMergeInput(d, state)).toBeNull();
     } finally { rmSync(approved, { recursive: true, force: true }); rmSync(foreign, { recursive: true, force: true }); }
   });
 });
 
 describe('isAlreadyMerged', () => {
-  it('trusts a system [merge-done] marker without invoking Git', () => {
-    const d = dTask('');
-    const state = stateWith(d, { branch: 'feat/a' }, [{ taskId: d.id, kind: 'task/commented', author: 'system', payload: { body: '[merge-done] verified' } }]);
-    const git: GitRun = () => { throw new Error('must not call Git'); };
-    expect(isAlreadyMerged(state, d.id, '/repo', 'main', 'feat/a', git)).toBe(true);
-  });
-
   it('checks origin/<target> ancestry; local target ancestry is not enough', () => {
-    const d = dTask('');
-    const state = stateWith(d, { branch: 'feat/a' }, []);
     const calls: string[][] = [];
     const git: GitRun = (args) => { calls.push(args); if (args[3] === 'origin/main') return ''; throw new Error('not merged'); };
-    expect(isAlreadyMerged(state, d.id, '/repo', 'main', 'feat/a', git)).toBe(true);
+    expect(isAlreadyMerged('/repo', 'main', 'feat/a', git)).toBe(true);
     expect(calls[0]).toEqual(['merge-base', '--is-ancestor', 'feat/a', 'origin/main']);
     const localOnly: GitRun = (args) => { if (args[3] === 'origin/main') throw new Error('not pushed'); return ''; };
-    expect(isAlreadyMerged(state, d.id, '/repo', 'main', 'feat/a', localOnly)).toBe(false);
-  });
-
-  it('ignores a [merge-done] marker authored by a role', () => {
-    const d = dTask('');
-    const state = stateWith(d, { branch: 'feat/a' }, [{ taskId: d.id, kind: 'task/commented', author: 'd', payload: { body: '[merge-done] fake' } }]);
-    expect(isAlreadyMerged(state, d.id, '/repo', 'main', 'feat/a', () => { throw new Error('not merged'); })).toBe(false);
+    expect(isAlreadyMerged('/repo', 'main', 'feat/a', localOnly)).toBe(false);
   });
 });
 
@@ -204,7 +186,7 @@ describe('reconcilePendingMerges', () => {
       const d = dTask('TARGET_REPO=/missing\nTARGET_BRANCH=main');
       const state = stateWith(d, { branch: 'feat/a' }, []);
       const kanban = { comment: async () => { throw new Error('startup must not merge or comment'); } } as unknown as KanbanService;
-      const ids = await reconcilePendingMerges(kanban, state, '/fallback', join(dir, 'dispatcher.log'));
+      const ids = await reconcilePendingMerges(kanban, state, join(dir, 'dispatcher.log'));
       expect(ids).toEqual(['ch_1']);
       expect(state.chains.get('ch_1')?.status).toBe('awaiting-merge-confirm');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -216,7 +198,7 @@ describe('reconcilePendingMerges', () => {
       const d = dTask('TARGET_REPO=/missing\nTARGET_BRANCH=main');
       const state = stateWith(d, { branch: 'feat/a' }, []);
       state.chains.set('ch_1', { ...state.chains.get('ch_1')!, status: 'completed' });
-      const ids = await reconcilePendingMerges({} as KanbanService, state, '/fallback', join(dir, 'dispatcher.log'));
+      const ids = await reconcilePendingMerges({} as KanbanService, state, join(dir, 'dispatcher.log'));
       expect(ids).toEqual([]);
       expect(state.chains.get('ch_1')?.status).toBe('completed');
     } finally { rmSync(dir, { recursive: true, force: true }); }

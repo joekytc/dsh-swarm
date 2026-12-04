@@ -17,7 +17,7 @@ import { lintableChangedFiles } from './delivery-lint-gate.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { validateDelegation } from './delegation.js';
-import { missingDeliveryKeys, missingChecklistContractKeys } from './delivery-contract.js';
+import { deliveryFieldName, missingDeliveryKeys, missingChecklistContractKeys, publicationKbUrl } from './delivery-contract.js';
 import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import { resolveChainChecklistContract, validateOpenSpecChecklistContractV1 } from './openspec-checklist.js';
@@ -26,10 +26,11 @@ import { hasDeliverySuccessor, selectFinalDParent } from './w3-parent-selection.
 import { resolveDtDeliveryTask } from './dt-recheck.js';
 import { resolveReviewTarget } from './review-target.js';
 import { resolveDeliveryContractContext, resolveReviewDeliveryContext, resolveRoleContractView } from '../dispatcher/contract-view.js';
+import { coerceTransportTypes, type TransportCoercion } from './transport-coercion.js';
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
-import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
+import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import { prepareContractReviewCompletion, type PreparedReviewCompletion } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
 import { evaluatePtRisk, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
@@ -50,6 +51,7 @@ import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './exe
 import { countToolUses, countUnchangedFailures, DEFAULT_RUNTIME_POLICY, isRuntimeAttemptAllowed, runtimeToolCounterClass } from './runtime-budget.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
+import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import {
   copyRuntimePolicy,
   isPlainRecord,
@@ -105,6 +107,7 @@ import {
   validatePublicationDeliveryAgainstDescriptor,
   validateV2RoleDelivery,
   type RoleDeliveryContext,
+  type RoleDeliverySchema,
 } from './role-contract.js';
 import { latestRecordedCodeDigest } from './current-review-evidence.js';
 
@@ -145,6 +148,7 @@ function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false
       case 'worktree-unavailable':
       case 'green-infrastructure':
       case 'project-method-source-unreadable':
+      case 'delivery-lint-coverage-unverified':
         return 'environment-unavailable';
     }
   }
@@ -484,10 +488,12 @@ function blockFailureFact(reason: string, author: Actor): FailureFact {
 
 /** Build a correction reason carrying field path, expectation, received value and fix for each missing delivery key. */
 export function formatDeliveryRequiredReason(missing: readonly string[], metadata: Readonly<Record<string, unknown>>): string {
-  const details = missing.map(key => {
+  const details = missing.map(entry => {
+    const key = deliveryFieldName(entry);
     const value = metadata[key];
     const received = value === undefined ? 'missing' : typeof value === 'string' && value.length === 0 ? 'empty string' : typeof value;
-    return 'metadata.' + key + ': expected required non-empty value; received ' + received + '; fix: add metadata.' + key + ' as a handoff.metadata top-level key and call kanban_complete again';
+    const detail = entry === key ? '' : ' (' + entry.slice(key.length).trim() + ')';
+    return 'metadata.' + key + ': expected required non-empty value; received ' + received + detail + '; fix: add metadata.' + key + ' as a handoff.metadata top-level key and call kanban_complete again';
   });
   return 'delivery required: ' + missing.join(', ') + ' | ' + details.join(' | ');
 }
@@ -509,6 +515,8 @@ export interface CompletionPreflightResult {
   mode: TaskMode;
   ok: boolean;
   errors: CompletionPreflightIssue[];
+  /** Transport-level type restorations applied before validation (numbers/arrays sent as strings). */
+  coerced?: TransportCoercion[];
 }
 
 export function formatCompletionPreflightReason(result: CompletionPreflightResult): string {
@@ -764,6 +772,16 @@ function sameReviewTarget(
     || current.taskId !== expected.taskId) return false;
   return expected.kind === 'plan' || current.codeDigest === expected.codeDigest;
 }
+
+function optionalReviewTarget(schema: RoleDeliverySchema): RoleDeliverySchema {
+  return {
+    ...schema,
+    ...(schema.required ? { required: schema.required.filter(key => key !== 'target') } : {}),
+    ...(schema.anyOf ? { anyOf: schema.anyOf.map(optionalReviewTarget) } : {}),
+    ...(schema.oneOf ? { oneOf: schema.oneOf.map(optionalReviewTarget) } : {}),
+    ...(schema.allOf ? { allOf: schema.allOf.map(optionalReviewTarget) } : {}),
+  };
+}
 /** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
  * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
  * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
@@ -807,6 +825,10 @@ export function resolveDeclaredRunner(
 }
 
 /** 看板领域门面：三界面（工具/CLI/UI）统一路由的唯一入口。 */
+const reservationQueueKey = Symbol.for('dsh-swarm.runtime-reservation-queues');
+const reservationGlobal = globalThis as typeof globalThis & { [reservationQueueKey]?: Map<string, Promise<void>> };
+const reservationQueues = reservationGlobal[reservationQueueKey] ??= new Map<string, Promise<void>>();
+
 export class KanbanService {
   private state: BoardState;
   private readonly store: EventStore;
@@ -853,6 +875,15 @@ export class KanbanService {
 
   private readonly planningStore?: EventStore<PlanningJournalEvent>;
   private readonly getV2AdmissionMode: () => V2AdmissionMode;
+  /**
+   * Test-only escape hatch for legacy-chain fixtures.
+   *
+   * Production assembly never sets it: a new chain must be V2, and historical
+   * chains stay read-only. Legacy execution tests still need to build the
+   * legacy shapes they exercise, so they opt in explicitly here instead of
+   * the guard being weakened for everyone.
+   */
+  private allowLegacyChainCreationForTests = false;
   /** Configured D true-failure budget per obligation; the service owns the limit. */
   private greenFailureLimit?: number;
 
@@ -879,6 +910,11 @@ export class KanbanService {
       throw new Error('runtime control verifier is already bound');
     }
     this.runtimeControlVerifier = verifier;
+  }
+
+  /** Legacy-chain fixtures opt in explicitly; production assembly never calls this. */
+  allowLegacyChainCreationInTests(): void {
+    this.allowLegacyChainCreationForTests = true;
   }
 
   setRuntimeBlockedDispositionVerifier(verifier: (control: RuntimeBlockedDispositionControl, state?: BoardState) => boolean): void {
@@ -1068,9 +1104,15 @@ export class KanbanService {
       ? null : { chainId: null, taskId: null, author: 'system', at: Date.now(), kind: 'planning/scan-consumed', payload: { scope, ref, approvalRef, savedRef, checklistArtifact } });
   }
 
+  private assertWritableChain(chainId: string | null): void {
+    const chain = chainId && this.state.chains.get(chainId);
+    if (chain && chain.executionContractVersion !== 2) throw new Error('legacy-chain-read-only: ' + chainId);
+  }
+
   private async emit(ev: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> {
     let emitted: KanbanEvent | undefined;
     const pending = this.emitQueue.then(async () => {
+      this.assertWritableChain(ev.chainId);
       const candidate = applyTo(this.state, { ...ev, seq: -1 });
       const full = await this.store.append(ev);
       this.state = { ...candidate, events: [...candidate.events.slice(0, -1), full] };
@@ -1088,16 +1130,19 @@ export class KanbanService {
     task: Task, code: string, fields: readonly string[], reason: string,
     evidenceRefs: readonly string[] = [], nextAction?: string,
   ): Promise<never> {
+    // fields 里可能混着「字段名 + 括号说明」；落事件与 nextAction 只保留真实字段名，
+    // 否则会拼出不存在的字段（2026-11-26 P 卡）。
+    const names = [...new Set(fields.map(deliveryFieldName))];
     const priorRejections = this.state.events.filter(event =>
       event.taskId === task.id && event.kind === 'task/completion-rejected').length;
-    const resolvedNextAction = nextAction ?? (fields.length > 0
-      ? 'Correct metadata.' + fields.join(', metadata.') + ' and call kanban_complete again on this same task.'
+    const resolvedNextAction = nextAction ?? (names.length > 0
+      ? 'Correct metadata.' + names.join(', metadata.') + ' and call kanban_complete again on this same task.'
       : 'Correct the listed fields and call kanban_complete again on this same task.');
-    const fact = { ...completionFailureFact(reason, code, fields), nextAction: resolvedNextAction };
+    const fact = { ...completionFailureFact(reason, code, names), nextAction: resolvedNextAction };
     await this.emit({
       chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
       payload: {
-        code, fields: [...fields], reason, attempt: priorRejections + 1,
+        code, fields: names, reason, attempt: priorRejections + 1,
         evidenceRefs: [...evidenceRefs],
         nextAction: resolvedNextAction,
         failureFact: fact,
@@ -1326,7 +1371,10 @@ export class KanbanService {
       if (built === null) return;
       const events = withInitialGreenWindows(this.state, built);
       let candidate = this.state;
-      for (const event of events) candidate = applyTo(candidate, { ...event, seq: -1 });
+      for (const event of events) {
+        this.assertWritableChain(event.chainId);
+        candidate = applyTo(candidate, { ...event, seq: -1 });
+      }
       const full = await this.store.appendBatch([...events]);
       const priorEvents = candidate.events.slice(0, candidate.events.length - events.length);
       this.state = { ...candidate, events: [...priorEvents, ...full] };
@@ -1451,6 +1499,26 @@ export class KanbanService {
       throw new Error('contract-v2 delivery lint artifact readback failed');
     }
     return `${ref.path}@${ref.sha256}`;
+  }
+
+  /**
+   * Persist one system-side verification of a docs-only plan item.
+   *
+   * A docs-only item runs no command, so this record is the only delivery
+   * evidence it can have. It is bound to the current adopted plan and the
+   * task's own session, and it never claims that a command ran.
+   */
+  async recordDocsVerification(record: DocsVerificationRecord): Promise<void> {
+    const stored = storedContractEvent({ type: 'contract/docs-verified', chainId: record.chainId, verification: record }, null);
+    await this.emitBatchAfterPreflight(null, (state) => {
+      const task = state.tasks.get(record.taskId);
+      const chain = task ? state.chains.get(task.chainId) : undefined;
+      if (!task || !chain || task.chainId !== record.chainId || task.id !== record.taskId
+        || task.status !== 'running' || task.sessionId !== record.sessionId) {
+        throw new Error('contract-v2 docs verification is not bound to a running task session');
+      }
+      return [stored];
+    });
   }
 
   /** Bind one trusted completion request to the current active attempt in the runtime index. */
@@ -1865,6 +1933,86 @@ export class KanbanService {
     if (this.reviewContextResolver) return this.reviewContextResolver(task, state);
     if (task.assignee !== 'pt' && task.assignee !== 'dt') return null;
     return resolveReviewDeliveryContext(state, task, task.assignee);
+  }
+
+  private reviewAttemptTarget(task: Task): ReviewTarget | null {
+    if ((task.assignee !== 'pt' && task.assignee !== 'dt') || task.status !== 'running') return null;
+    const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+    const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    if (!current?.attemptId || current.interruptionId) return null;
+    const attempt = this.state.runtime.attempts.get(runtimeAttemptKey({
+      target, roundId: current.roundId, attemptId: current.attemptId, sessionId: task.sessionId,
+    }));
+    return attempt?.status === 'active' ? attempt.reviewTarget ?? null : null;
+  }
+
+  private reviewAttemptTargetError(task: Task, handoff: Handoff): string | null {
+    const snapshot = this.reviewAttemptTarget(task);
+    if (!snapshot) return null;
+    const current = this.reviewContext(task, this.state);
+    if (!current || !sameReviewTarget(current.currentTarget, snapshot)) {
+      return 'review target changed since the current attempt started';
+    }
+    const review = handoff.metadata?.['review_evidence'];
+    if (isPlainRecord(review) && Object.hasOwn(review, 'target')
+      && canonicalDigest(review['target']) !== canonicalDigest(snapshot)) {
+      return 'review target does not match the current attempt snapshot';
+    }
+    return null;
+  }
+
+  /**
+   * Restore transport-level type drift, for both the read-only preflight and the
+   * formal completion.
+   *
+   * 宿主逐字段传 metadata 时会把数字与空数组字符串化；还原只按 descriptor 已声明的
+   * 类型（它同时是提示词、工具示例与接收器三方共用的一份描述），不猜、不补值。
+   * `coerced` 是审计记录；空数组表示 handoff 未被改动。
+   */
+  private restorePublicationReceipt(task: Task, handoff: Handoff): Handoff {
+    if (task.assignee !== 'w' || task.mode !== 'kb'
+      || this.state.chains.get(task.chainId)?.executionContractVersion !== 2) return handoff;
+    if (handoff.metadata !== undefined && !isPlainRecord(handoff.metadata)) return handoff;
+    const record = this.state.contracts?.publications.get(task.id);
+    const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+    if (!record || record.taskId !== task.id || record.phase !== phase) return handoff;
+    const baseUrl = this.getKbUrlBase?.() ?? '';
+    const derived = {
+      page_path: record.pagePath,
+      kb_url: publicationKbUrl(baseUrl ? 'remote' : 'local', baseUrl, record.pagePath),
+      publication: { sourceRefs: record.sourceRefs, contentDigest: record.contentDigest, resultRef: record.result },
+    };
+    return { ...handoff, metadata: { ...derived, ...handoff.metadata } };
+  }
+
+  private restoreTransportTypes(task: Task, handoff: Handoff): { handoff: Handoff; coerced: TransportCoercion[] } {
+    handoff = this.restorePublicationReceipt(task, handoff);
+    const review = handoff.metadata?.['review_evidence'];
+    const reviewTarget = this.reviewAttemptTarget(task);
+    if (reviewTarget && isPlainRecord(review) && !Object.hasOwn(review, 'target')) {
+      handoff = { ...handoff, metadata: { ...handoff.metadata, review_evidence: { ...review, target: reviewTarget } } };
+    }
+    const metadata = handoff.metadata && typeof handoff.metadata === 'object' && !Array.isArray(handoff.metadata)
+      ? handoff.metadata : {};
+    const resolved = resolveRoleContractView(this.state, task);
+    if (!resolved.ok) return { handoff, coerced: [] };
+    let properties: unknown;
+    try {
+      properties = describeRoleDelivery(resolved.view.role, {
+        ...resolved.view.deliveryContext, roleBindings: resolved.view.bindings,
+      }).schema.properties;
+    } catch {
+      return { handoff, coerced: [] };
+    }
+    // package_assessment 是系统生成的软视图：畸形值必须保持原样，由 DT 记为 unknown。
+    // 还原它会把「模型给了错误类型」这件事抹掉，反而掩盖真实问题。
+    const soft = metadata['package_assessment'];
+    const { package_assessment: _excluded, ...restorable } = metadata;
+    const coercion = coerceTransportTypes(restorable, properties);
+    if (coercion.coerced.length === 0) return { handoff, coerced: [] };
+    const restored = coercion.value as Record<string, unknown>;
+    if (soft !== undefined) restored['package_assessment'] = soft;
+    return { handoff: { ...handoff, metadata: restored }, coerced: coercion.coerced };
   }
 
   /**
@@ -3222,6 +3370,9 @@ export class KanbanService {
     signal?: AbortSignal;
   }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
+    if (input.executionContractVersion !== 2 && !this.allowLegacyChainCreationForTests) {
+      throw new Error('execution-contract-v2-required');
+    }
     if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
     // 工具边界硬拦：空标题链不得入库
     if (!input.title || !input.title.trim()) throw new Error('title required');
@@ -4203,7 +4354,7 @@ export class KanbanService {
     const candidateAttemptId = randomUUID();
     const candidateLaunchRequestId = randomUUID();
     let result: RuntimeIdentity | null = null;
-    await this.emitBatch(state => {
+    const reserve = () => this.emitBatchAfterPreflight(null, state => {
       const targetKey = runtimeTargetKey(target);
       const chain = state.chains.get(target.chainId);
       if (!chain || !state.runtime.adoptedChains.has(target.chainId)) {
@@ -4260,7 +4411,21 @@ export class KanbanService {
         author: 'system',
         at: Date.now(),
       }];
-    });
+    }, true);
+    const coordinationKey = this.store.coordinationKey;
+    if (coordinationKey) {
+      const previous = reservationQueues.get(coordinationKey) ?? Promise.resolve();
+      const pending = previous.then(reserve);
+      const settled = pending.then(() => undefined, () => undefined);
+      reservationQueues.set(coordinationKey, settled);
+      try {
+        await pending;
+      } finally {
+        if (reservationQueues.get(coordinationKey) === settled) reservationQueues.delete(coordinationKey);
+      }
+    } else {
+      await reserve();
+    }
     if (!result) throw new Error('runtime attempt was not reserved');
     return structuredClone(result);
   }
@@ -4378,6 +4543,14 @@ export class KanbanService {
         if (!task || task.status !== 'ready' || task.sessionId !== identity.sessionId) {
           throw new Error('runtime task identity or status changed before activation');
         }
+        if (context.reviewTarget) {
+          const role = task.assignee;
+          const currentReview = role === 'pt' || role === 'dt' ? this.reviewContext(task, state) : null;
+          if (!currentReview || context.reviewTarget.kind !== (role === 'pt' ? 'plan' : 'delivery')
+            || !sameReviewTarget(currentReview.currentTarget, context.reviewTarget)) {
+            throw new Error('runtime review target changed before activation');
+          }
+        }
         const w3AdmissionBlocker = this.w3AdmissionBlockerOf(state, task);
         if (w3AdmissionBlocker) throw new Error('W3 activation rejected: ' + w3AdmissionBlocker);
         events.push({
@@ -4401,6 +4574,7 @@ export class KanbanService {
           roleContextDigest: context.roleContextDigest,
           taskFactsDigest: context.taskFactsDigest,
           contractRefs: [...context.contractRefs],
+          ...(context.reviewTarget ? { reviewTarget: context.reviewTarget } : {}),
         },
         author: 'system',
         at: Date.now(),
@@ -4472,7 +4646,14 @@ export class KanbanService {
         result = { allowed: false, code: 'stale-attempt', detail: 'trusted active context digest is unavailable' };
         return null;
       }
-      if (use.counterClass !== runtimeToolCounterClass(use.tool)) throw new Error('runtime tool counter class does not match the reviewed tool policy');
+      // A tool's class is reviewed; the only allowed deviation is the
+      // diagnostic-only mode of `kanban_complete` (dryRun), which is recorded
+      // as its own fact so a submission can never be disguised as a probe.
+      const reviewedClass = runtimeToolCounterClass(use.tool);
+      const diagnostic = use.tool === 'kanban_complete' && use.dryRun === true;
+      if (use.counterClass !== (diagnostic ? 'read-only' : reviewedClass)) {
+        throw new Error('runtime tool counter class does not match the reviewed tool policy');
+      }
       const useKey = runtimeToolUseKey(identity, use.callId);
       if (state.runtime.toolUses.has(useKey)) {
         result = { allowed: false, code: 'duplicate-call', detail: 'this host callId already has a persisted execution record; the tool body will not run again' };
@@ -4825,6 +5006,13 @@ export class KanbanService {
         result = { ok: false, code: 'permission-denied', detail: 'control session is not the chain owner' };
         return null;
       }
+      if (authority.origin === 'role-user' && target.kind === 'task') {
+        const task = state.tasks.get(target.taskId);
+        if (!task || (task.sessionId !== authority.ownerSessionId && task.resumeSessionId !== authority.ownerSessionId)) {
+          result = { ok: false, code: 'permission-denied', detail: 'card-local control session is not bound to the task' };
+          return null;
+        }
+      }
       if (authority.origin === 'board' && authority.messageId !== input.requestId) {
         result = { ok: false, code: 'permission-denied', detail: 'board control requestId does not match its control message' };
         return null;
@@ -4894,11 +5082,17 @@ export class KanbanService {
       const expectedQualityScope = this.runtimeQualityScopeForInterruption(target, input.expectedInterruptionId);
       const requestedQualityScope = [...authority.qualityScope].sort();
       if (JSON.stringify(expectedQualityScope) !== JSON.stringify(requestedQualityScope)
-        || (requestedQualityScope.length > 0 && authority.origin !== 'board' && authority.origin !== 'main-user')) {
+        || (requestedQualityScope.length > 0 && authority.origin !== 'board' && authority.origin !== 'main-user' && authority.origin !== 'role-user')) {
         result = { ok: false, code: 'permission-denied', detail: 'quality continuation scope does not match the persisted exhausted GREEN obligations' };
         return null;
       }
-      if (interruption.confidence === 'unknown') {
+      if (interruption.confidence === 'unknown' && (
+        !interruption.identity
+        || authority.quiescence.kind !== 'host-agent'
+        || authority.quiescence.evidence.sessionId !== interruption.identity.sessionId
+        || authority.quiescence.evidence.agentId !== interruption.identity.sessionId
+        || authority.quiescence.evidence.liveDescendantAgentIds.length > 0
+      )) {
         result = { ok: false, code: 'activity-unknown', detail: 'runtime activity could not be verified; continuation is held fail-closed' };
         return null;
       }
@@ -5069,42 +5263,60 @@ export class KanbanService {
     const task = this.state.tasks.get(taskId);
     if (!task) throw new Error('unknown task: ' + taskId);
     if (!can('complete', actor, task, opts)) throw new Error('permission denied');
+    this.assertWritableChain(task.chainId);
     const chain = this.state.chains.get(task.chainId);
     if (!chain) throw new Error('unknown chain: ' + task.chainId);
-    const metadata = handoff.metadata && typeof handoff.metadata === 'object' && !Array.isArray(handoff.metadata)
-      ? handoff.metadata : {};
+    // 传输层类型还原（2026-11-26 P 卡事故）：宿主会把数字与空数组字符串化，
+    // 13 条预检错误里 11 条来自同一个传输事实。还原只按 schema 已声明的类型，
+    // 不猜、不补值；还原记录作为可审计事实返回。
+    const restored = this.restoreTransportTypes(task, handoff);
+    const effectiveHandoff = restored.handoff;
+    const metadata = effectiveHandoff.metadata ?? {};
     const errors: CompletionPreflightIssue[] = [];
+    const reviewTargetError = this.reviewAttemptTargetError(task, effectiveHandoff);
+    if (reviewTargetError) {
+      errors.push({
+        layer: 'descriptor', path: 'metadata.review_evidence.target',
+        expected: 'the current review attempt target', actual: reviewTargetError,
+        fix: 'Restart the review against the current target before completing.', owner: 'system',
+      });
+    }
     const deliveryLayer = 'delivery-keys' as const;
-    if (!handoff.summary.trim()) {
+    if (!effectiveHandoff.summary.trim()) {
       errors.push({
         layer: deliveryLayer, path: 'handoff.summary', expected: 'a non-empty completion summary',
         actual: 'empty', fix: 'Add summary to kanban_complete.', owner: task.assignee,
       });
     }
-    const missing = missingDeliveryKeys(task.assignee, task.mode, handoff, this.getKbUrlBase?.() ?? undefined);
-    for (const key of missing) {
+    const missing = missingDeliveryKeys(task.assignee, task.mode, effectiveHandoff, this.getKbUrlBase?.() ?? undefined);
+    for (const entry of missing) {
+      // entry 可能带括号说明；字段名与说明必须分开，否则会拼出不存在的字段路径。
+      const key = deliveryFieldName(entry);
+      const detail = entry === key ? undefined : entry.slice(key.length).trim();
       const actual = metadata[key];
       errors.push({
         layer: deliveryLayer, path: `metadata.${key}`, expected: 'a required non-empty delivery value',
-        actual: describePreflightValue(actual),
+        actual: detail ? `${describePreflightValue(actual)} (${detail})` : describePreflightValue(actual),
         fix: `Add metadata.${key} at the top level of the completion metadata and retry.`,
         owner: task.assignee,
       });
     }
 
     if (task.assignee === 'p' && task.mode === 'openspec') {
-      const contractMissing = missingChecklistContractKeys(chain, handoff);
-      for (const key of contractMissing) {
+      // `missingChecklistContractKeys` 返回的是**错误消息**，不是字段名。曾把它当 key
+      // 拼路径，产出 `metadata.[checklist-contract] checklistContractVersion must be 1`
+      // 这种不存在的字段，模型照着补永远补不上（2026-11-26 P 卡，唯一一次正式提交即
+      // 卡死于此）。缺失只报缺失这一个事实，具体字段错误交给下面的校验器。
+      const contractValue = metadata['checklist_contract'];
+      if (contractValue === undefined) {
         errors.push({
-          layer: 'checklist-contract', path: `metadata.${key}`,
+          layer: 'checklist-contract', path: 'metadata.checklist_contract',
           expected: 'a checklist-v1 contract with absolute, safe artifactsPath and tasksPath',
-          actual: describePreflightValue(valueAtMetadataPath(metadata, key)),
-          fix: `Add metadata.${key} using the checklist_contract skeleton in kanban_completion_descriptor.`,
+          actual: 'missing',
+          fix: 'Add metadata.checklist_contract using the checklist_contract skeleton in kanban_completion_descriptor.',
           owner: 'p',
         });
-      }
-      const contractValue = metadata['checklist_contract'];
-      if (contractValue !== undefined) {
+      } else {
         const validated = validateOpenSpecChecklistContractV1(contractValue);
         if (!validated.ok) {
           for (const error of validated.errors) {
@@ -5123,7 +5335,7 @@ export class KanbanService {
     if (this.checklistLifecycleHook) {
       let verdict: ChecklistLifecycleVerdict;
       try {
-        verdict = await this.checklistLifecycleHook(task, handoff, this.state);
+        verdict = await this.checklistLifecycleHook(task, effectiveHandoff, this.state);
       } catch (error) {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
@@ -5279,21 +5491,32 @@ export class KanbanService {
       }
     }
 
+    // 同一字段可能被多个校验层各报一次（例如 cwd 同时被 descriptor schema 与
+    // plan 校验器拒绝）。同一个 layer+path 只保留第一条，避免同一事实重复刷屏。
+    const deduped: CompletionPreflightIssue[] = [];
+    const seen = new Set<string>();
+    for (const issue of errors) {
+      const key = issue.layer + '\u0000' + issue.path;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(issue);
+    }
     // An open metadata object can produce one issue per unknown key. Keep the
     // structured contract readable: cap the list and say how many were dropped.
     const MAX_PREFLIGHT_ERRORS = 50;
-    const bounded = errors.length > MAX_PREFLIGHT_ERRORS ? errors.slice(0, MAX_PREFLIGHT_ERRORS) : errors;
-    if (errors.length > MAX_PREFLIGHT_ERRORS) {
+    const bounded = deduped.length > MAX_PREFLIGHT_ERRORS ? deduped.slice(0, MAX_PREFLIGHT_ERRORS) : deduped;
+    if (deduped.length > MAX_PREFLIGHT_ERRORS) {
       bounded.push({
         layer: 'descriptor', path: 'metadata',
         expected: 'metadata that matches the current role completion descriptor',
-        actual: `${errors.length - MAX_PREFLIGHT_ERRORS} further field errors omitted`,
+        actual: `${deduped.length - MAX_PREFLIGHT_ERRORS} further field errors omitted`,
         fix: 'Read kanban_completion_descriptor, replace the metadata with its skeleton, then run kanban_complete dryRun.',
         owner: task.assignee,
       });
     }
     const result: CompletionPreflightResult = {
-      taskId: task.id, role: task.assignee, mode: task.mode, ok: errors.length === 0, errors: bounded,
+      taskId: task.id, role: task.assignee, mode: task.mode, ok: deduped.length === 0, errors: bounded,
+      ...(restored.coerced.length > 0 ? { coerced: restored.coerced } : {}),
     };
     if (bounded.length > 0 && opts.recordRejection && !completionPreflightRequiresAuthoritativeGate(result)) {
       const fields = [...new Set(bounded.map(error => error.path))];
@@ -5358,6 +5581,14 @@ export class KanbanService {
     const checklist = resolveChainChecklistContract(this.state, task.chainId);
     const publication = this.state.contracts?.publications.get(task.id) ?? null;
     const active = this.state.contracts?.active.get(task.chainId);
+    const snapshot = this.reviewAttemptTarget(task);
+    const boundReviewTarget = snapshot && sameReviewTarget(view.deliveryContext.currentTarget, snapshot);
+    const properties = { ...descriptor.schema.properties };
+    const skeleton = buildDeliverySkeleton(view.role, context, descriptor);
+    if (boundReviewTarget && properties['review_evidence']) {
+      properties['review_evidence'] = optionalReviewTarget(properties['review_evidence']);
+      if (isPlainRecord(skeleton['review_evidence'])) delete skeleton['review_evidence']['target'];
+    }
     return {
       taskId: task.id,
       chainId: task.chainId,
@@ -5367,10 +5598,11 @@ export class KanbanService {
       scenario: view.scenario,
       contractVersion: view.contractVersion,
       mount: descriptor.mount,
-      required: [...(descriptor.schema.required ?? [])],
-      properties: descriptor.schema.properties ?? {},
+      required: [...(descriptor.schema.required ?? [])].filter(key =>
+        view.role !== 'w2' && view.role !== 'w3' || !['page_path', 'kb_url', 'publication'].includes(key)),
+      properties,
       deliveryRules: [...descriptor.ruleIds],
-      skeleton: buildDeliverySkeleton(view.role, context, descriptor),
+      skeleton,
       bindings: view.bindings,
       systemFacts: {
         policyRef: view.deliveryContext.currentPolicy?.ref ?? active?.policyRef ?? null,
@@ -5397,6 +5629,7 @@ export class KanbanService {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
     const contractChain = this.state.chains.get(t.chainId);
+    this.assertWritableChain(t.chainId);
     if (!contractChain || contractChain.id !== t.chainId) throw new Error('unknown chain: ' + t.chainId);
     const executionContractMode = executionContractModeOf(contractChain.executionContractVersion);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');
@@ -5405,6 +5638,11 @@ export class KanbanService {
       if (stored && sameV2CompletionRequest(handoff, stored, t.assignee !== 'p')) return t;
       throw new Error('task already completed with a different delivery request: ' + taskId);
     }
+    // 正式完成走与预检同一条传输还原：否则 dryRun 通过而正式提交仍报同样的类型错
+    // （2026-11-26 P 卡：预检报 11 条字符串化错误，正式路径会再报一遍）。
+    handoff = this.restoreTransportTypes(t, handoff).handoff;
+    const reviewTargetError = this.reviewAttemptTargetError(t, handoff);
+    if (reviewTargetError) throw new Error('contract-v2 review target: ' + reviewTargetError);
     transitionTask(t.status, 'task/completed');
     if (!handoff.summary.trim()) throw new Error('handoff summary required');
     const checklistChain = this.state.chains.get(t.chainId);
@@ -5623,6 +5861,7 @@ export class KanbanService {
       planRef: Ref;
       runRefs: readonly string[];
       lintEvidenceRefs?: readonly string[];
+      docsVerificationIds?: readonly string[];
       verifyCurrent: GateV2CompletionGuard | null;
     } | null = null;
     // Contract-v2 branches before the legacy verdict path; a v2 failure never degrades into
@@ -5767,8 +6006,13 @@ export class KanbanService {
           await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-repeats', reason) });
           throw new Error(reason);
         }
-        if (!result.run || runRefs.length === 0
-          || !runRefs.includes(result.run.id)) {
+        // A docs-only plan runs no command, so it has no GREEN run set. Its
+        // evidence is the separate system-side verification record; the
+        // automated path keeps the strict one-run-per-item binding.
+        const docsVerificationIds = result.outcome.docsVerificationIds ?? [];
+        const docsOnlyOutcome = runRefs.length === 0 && docsVerificationIds.length > 0;
+        if (!docsOnlyOutcome && (!result.run || runRefs.length === 0
+          || !runRefs.includes(result.run.id))) {
           const reason = 'contract-v2 ready outcome lacks a persisted GREEN run set';
           await this.emit(this.blockedEvent(t, reason));
           throw new Error(reason);
@@ -5786,6 +6030,7 @@ export class KanbanService {
           planRef: active.planRef!,
           runRefs,
           lintEvidenceRefs: result.outcome.lintEvidenceRefs ?? [],
+          docsVerificationIds,
           verifyCurrent: result.outcome.completionGuard ?? null,
         };
         const activePlan = this.state.contracts?.plans.get(
@@ -5819,11 +6064,20 @@ export class KanbanService {
             .map(item => typeof item['itemId'] === 'string' ? item['itemId'] : '')
             .filter(itemId => itemId.length > 0),
         );
+        const docsVerificationItemIds = new Set(
+          activePlan.body.items.filter(item => item.method === 'docs-only').map(item => item.id),
+        );
+        const docsVerifiedItemIds = new Set(
+          docsVerificationIds
+            .map(id => this.state.contracts?.docsVerifications.get(id)?.itemId ?? '')
+            .filter(itemId => itemId.length > 0),
+        );
         if ([...automatedItemIds].some(itemId => !runsByItem.has(itemId))
           || [...automatedItemIds].some(itemId => !tddItemIds.has(itemId))
+          || [...docsVerificationItemIds].some(itemId => !docsVerifiedItemIds.has(itemId))
           || [...planItemIds].some(itemId => !tddItemIds.has(itemId))
           || [...tddItemIds].some(itemId => !planItemIds.has(itemId))) {
-          const reason = 'contract-v2 GREEN runs or TDD items do not cover the active plan';
+          const reason = 'contract-v2 GREEN runs, docs verifications or TDD items do not cover the active plan';
           await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-not-cover', reason) });
           throw new Error(reason);
         }
@@ -5847,6 +6101,7 @@ export class KanbanService {
             protocol: 2, runRefs: result.outcome.runRefs,
             semanticUnknowns: result.outcome.semanticUnknowns,
             lintEvidenceRefs: [...(result.outcome.lintEvidenceRefs ?? [])],
+            docsVerificationIds: [...docsVerificationIds],
           },
           author: 'system', at: Date.now() });
       } else if (t.assignee === 'dt') {
@@ -5978,12 +6233,17 @@ export class KanbanService {
           const currentTask = current.tasks.get(t.id);
           const currentActive = current.contracts?.active.get(t.chainId);
           const currentRuns = guard.runRefs.map(runRef => current.contracts?.runs.get(runRef));
+          const currentDocsVerifications = (guard.docsVerificationIds ?? [])
+            .map(id => current.contracts?.docsVerifications.get(id));
           if (!currentTask || currentTask.status !== 'running'
             || t.assignee !== 'pt' && (!currentActive
               || canonicalDigest(currentActive.policyRef) !== canonicalDigest(guard.policyRef)
               || canonicalDigest(currentActive.planRef) !== canonicalDigest(guard.planRef))
             || currentRuns.some(run => !run || run.chainId !== t.chainId
-              || (preparedReview ? false : run.taskId !== t.id))) {
+              || (preparedReview ? false : run.taskId !== t.id))
+            || currentDocsVerifications.some(record => !record
+              || record.chainId !== t.chainId || record.taskId !== t.id
+              || record.category !== 'satisfied')) {
             throw new Error('contract-v2 active references or GREEN evidence changed before completed');
           }
           if (t.assignee === 'd' && requiresNoCodeVerification(handoff)
@@ -6014,13 +6274,20 @@ export class KanbanService {
         const completionBuild = (state: BoardState): Omit<KanbanEvent, 'seq'>[] => {
           const active = state.contracts?.active.get(t.chainId);
           const runs = guard.runRefs.map(runRef => state.contracts?.runs.get(runRef));
+          const docsVerifications = (guard.docsVerificationIds ?? [])
+            .map(id => state.contracts?.docsVerifications.get(id));
           if (t.assignee !== 'pt' && (!active
             || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
             || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef))
             || runs.some(run => !run || run.chainId !== t.chainId || (preparedReview ? false : run.taskId !== t.id)
               || run.origin !== 'd-gate'
               || canonicalDigest(run.policyRef) !== canonicalDigest(guard.policyRef)
-              || canonicalDigest(run.planRef) !== canonicalDigest(guard.planRef))) {
+              || canonicalDigest(run.planRef) !== canonicalDigest(guard.planRef))
+            || docsVerifications.some(record => !record
+              || record.chainId !== t.chainId || record.taskId !== t.id
+              || record.category !== 'satisfied'
+              || canonicalDigest(record.policyRef) !== canonicalDigest(guard.policyRef)
+              || canonicalDigest(record.planRef) !== canonicalDigest(guard.planRef))) {
             throw new Error('contract-v2 active references or GREEN evidence changed before completed');
           }
           if (t.assignee === 'd' && requiresNoCodeVerification(handoff)
@@ -6167,7 +6434,8 @@ export class KanbanService {
       }
     }
     // W3 执行收尾规则：最后一个执行任务是 W3（w/kb），D(execute) 已 done 且交付证据满足，且无未终态任务时，
-    // 先进入 awaiting-merge-confirm；仅确认合入并通过远端验证，或明确没有 D feature branch 时，链才 completed。
+    // 先进入 awaiting-merge-confirm；实际合入由调度层的自动收尾执行，只有远端验证通过（或明确没有
+    // D feature branch）后链才 completed。
     // 收紧判据：中间阶段（如 P done 后 W2 尚未创建）无未终态任务也不得误收链。
     // D(execute) 无产物证据 → 不进入合入请求或完成态（human 强制 complete 的 D 卡同样被拦截，防漂移被掩盖）。
     // 'align' 为旧链路兼容（只读对齐/校验语义已废弃，新卡一律 'execute'）。
@@ -6230,6 +6498,38 @@ export class KanbanService {
     const chain = await this.chainOf(chainId);
     if (chain.status !== 'awaiting-merge-confirm') throw new Error('completeChainMerge requires awaiting-merge-confirm chain, got: ' + chain.status);
     return this.emit({ chainId, taskId: null, kind: 'chain/completed', payload: { mergeCompleted: true }, author: 'system', at: Date.now() });
+  }
+
+  async recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: {
+    repoDir: string; targetBranch: string; featureBranch: string; worktreeDir: string; deliveryCommit: string; originDigest: string;
+  }, evidenceDigest?: string): Promise<KanbanEvent> {
+    const chain = await this.chainOf(chainId);
+    const task = this.state.tasks.get(taskId);
+    if (chain.status !== 'awaiting-merge-confirm' || chain.executionContractVersion !== 2
+      || !task || task.chainId !== chainId || task.assignee !== 'd' || task.status !== 'done') {
+      throw new Error('closeout stage requires a completed D on an awaiting V2 chain');
+    }
+    if (!binding.repoDir || !binding.targetBranch || !binding.featureBranch || !binding.worktreeDir
+      || !/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(binding.deliveryCommit)
+      || !/^[a-f0-9]{64}$/i.test(binding.originDigest)) {
+      throw new Error('invalid closeout binding');
+    }
+    if (stage === 'audit-verified' && !/^[a-f0-9]{64}$/i.test(evidenceDigest ?? '')) {
+      throw new Error('closeout audit requires an evidence digest');
+    }
+    const anchor = this.state.runtime.deliveryAnchors.get(taskId);
+    const metadata = this.state.handoffs.get(taskId)?.metadata;
+    const targetBranch = resolveChainTargetBranch({
+      chainVersion: chain.executionContractVersion, contracts: this.state.contracts,
+      chainId, specCardTargetBranch: null,
+    });
+    if (!anchor || anchor.chainId !== chainId || anchor.repoDir !== binding.repoDir
+      || anchor.worktreeDir !== binding.worktreeDir || anchor.branch !== binding.featureBranch
+      || metadata?.['branch'] !== binding.featureBranch || metadata?.['worktree_dir'] !== binding.worktreeDir
+      || metadata?.['commit_hash'] !== binding.deliveryCommit || targetBranch !== binding.targetBranch) {
+      throw new Error('closeout stage binding does not match the approved delivery');
+    }
+    return this.emit({ chainId, taskId, kind: 'chain/closeout-stage', payload: { stage, binding, ...(evidenceDigest ? { evidenceDigest } : {}) }, author: 'system', at: Date.now() });
   }
 
   /** 链完成验收核对发警告（仅 system/dispatcher 可发）；只记录审计视图，不改变链状态。 */
@@ -6300,6 +6600,7 @@ export class KanbanService {
   /** 整链硬删除（含其下全部角色卡/规格卡事件；仅 human，GUI 二次确认）。物理 purge 事件行，不可恢复。 */
   async deleteChain(chainId: string, actor: Actor): Promise<void> {
     if (!can('delete-chain', actor, null)) throw new Error('permission denied');
+    this.assertWritableChain(chainId);
     await this.chainOf(chainId); // 不存在则 throw
     if (!this.store.purge) throw new Error('event store does not support purge');
     await this.store.purge((ev) => ev.chainId === chainId);
@@ -6437,7 +6738,9 @@ export class KanbanService {
       const conditionValid = authority.condition
         ? authority.condition.kind === 'ocr-preflight-available'
           ? matchesPersistedOcrCondition(state, task, blockEvent, authority.condition)
-          : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
+          : authority.condition.kind === 'runtime-environment-continue-requested'
+            ? matchesPersistedEnvironmentCondition(task, blockEvent, authority.condition)
+            : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
         : false;
       if (!conditionValid || !this.runtimeBlockedDispositionVerifier?.(authority, state)) {
         failure = { ok: false, code: 'condition-unverified', detail: 'the blocked condition proof is missing or no longer current' };

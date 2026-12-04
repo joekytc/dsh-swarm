@@ -1,18 +1,28 @@
 // src/dispatcher/merge-gate.ts
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmdirSync, writeFileSync } from 'node:fs';
+// 合入编排：解析合入输入 → 校验与合入推送 → 同步与清理收尾。
+// Git 原语在 merge-git.ts，收尾锁在 merge-lock.ts，收尾证明在 merge-proof.ts，工作区活动判定在 merge-activity.ts。
+import { existsSync, mkdtempSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isSafeBranchName } from '../domain/gate-policy.js';
+import { selectFinalDParent } from '../domain/w3-parent-selection.js';
+import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
 import type { BoardState, Task } from '../domain/types.js';
 import { resolveApprovedTargetBranch, resolveTargetRepoDir } from './target-repo.js';
+import {
+  branchCheckedOut, branchIsSafe, canonical, commonGitDir, pathOverlaps, realGitRun, redactGitError, remoteBranchExists, safeRun,
+  statusPaths, worktreeEntries, type GitRun, type WorktreeEntry,
+} from './merge-git.js';
+import { acquireCloseoutLock, resolveApprovedRepoRoot } from './merge-lock.js';
 
 /** 合入输入：repoDir=目标仓库；branch=分支名；worktreeDir=可选的 D feature worktree。 */
 export interface MergeInput {
   repoDir: string;
   targetBranch: string;
   featureBranch: string;
+  deliveryCommit?: string;
+  originDigest?: string;
   greenfield: boolean;
   worktreeDir?: string;
 }
@@ -23,134 +33,61 @@ export const MERGE_FAILED_PREFIX = '[merge-failed]';
 export const MERGE_CLEANUP_FAILED_PREFIX = '[merge-cleanup-failed]';
 export const FF_CONFLICT_PREFIX = '[ff-conflict]';
 
-export interface GitRun { (args: string[], cwd: string): string }
-
-/** 真实 Git 执行器：不经 shell，所有命令最多运行 60 秒。 */
-export function realGitRun(args: string[], cwd: string): string {
-  const output = execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 });
-  return args.includes('-z') ? output : output.trim();
-}
-
-/** 日志与用户评论不保留 URL userinfo、token、密码或授权头。 */
-export function redactGitError(error: unknown): string {
-  return String(error)
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+(?::[^\s/@]*)?@/gi, '$1[redacted]@')
-    .replace(/(authorization|password|passwd|token|secret|credential|api[_-]?key)(\s*[:=]\s*)[^\s,;]+/gi, '$1$2[redacted]')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g, '[redacted]');
-}
-
-function safeRun(git: GitRun, args: string[], cwd: string): string {
-  try { return git(args, cwd); }
-  catch (error) { throw new Error(redactGitError(error)); }
-}
-
-function branchIsSafe(git: GitRun, branch: string, cwd: string): boolean {
-  if (!isSafeBranchName(branch)) return false;
-  try { safeRun(git, ['check-ref-format', '--branch', branch], cwd); return true; }
-  catch { return false; }
-}
-
-/** 从 D(execute) 终态卡解析合入输入；不完整输入不能被当成免合入链。 */
-export function resolveMergeInput(dTask: Task, state: BoardState, _fallbackRepo: string): MergeInput | null {
+/**
+ * 从 D(execute) 终态卡解析合入输入；不完整输入不能被当成免合入链。
+ * V2 是唯一分支权威：目标分支只来自已批准 policy，greenfield 只来自已批准规格卡事实；
+ * 规格卡字段是规划期值、D 卡正文是模型自报，都不能成为第二个来源。
+ */
+export function resolveMergeInput(dTask: Task, state: BoardState): MergeInput | null {
   const target = resolveTargetRepoDir(dTask, state);
   if (target.kind !== 'resolved' || !existsSync(resolve(target.repoDir))) return null;
   const repoDir = target.repoDir;
   const chain = state.chains.get(dTask.chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  const isV2 = chain?.executionContractVersion === 2;
-  // v2 执行合同只有一个分支权威：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
-  // D 卡 body 文本是模型自报，二者都不能在 v2 链上另立来源；权威不可得时直接不可合入。
-  // v1 链保留规格卡 → body 的原有回落。
-  const approvedBranch = resolveApprovedTargetBranch(state, dTask.chainId);
-  const targetBranch = isV2
-    ? approvedBranch
-    : approvedBranch ?? dTask.body?.match(/TARGET_BRANCH\s*=\s*(\S+)/)?.[1] ?? null;
+  const targetBranch = resolveApprovedTargetBranch(state, dTask.chainId);
   const metadata = state.handoffs.get(dTask.id)?.metadata;
   const featureBranch = String(metadata?.['branch'] ?? '').trim();
   if (!targetBranch || !featureBranch || !isSafeBranchName(targetBranch) || !isSafeBranchName(featureBranch)) return null;
   const worktree = metadata?.['worktree_dir'];
+  const commit = metadata?.['commit_hash'];
   return {
     repoDir,
     targetBranch,
     featureBranch,
-    // v2 链的 greenfield 只认已批准规格卡上的仓库事实；body marker 是模型自报，
-    // 不能据此改变合入语义。v1 链保留原有 body marker 行为。
-    greenfield: isV2
-      ? card?.greenfield === true
-      : /GREENFIELD\s*=\s*1/.test(dTask.body ?? ''),
+    ...(typeof commit === 'string' && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commit) ? { deliveryCommit: commit } : {}),
+    greenfield: card?.greenfield === true,
     ...(typeof worktree === 'string' && worktree.trim() ? { worktreeDir: worktree.trim() } : {}),
   };
 }
 
-function hasSystemMergeDone(state: BoardState, dTaskId: string): boolean {
-  return state.events.some((event) =>
-    event.taskId === dTaskId && event.kind === 'task/commented' && event.author === 'system' &&
-    String(event.payload['body'] ?? '').startsWith(MERGE_DONE_PREFIX));
-}
-
-/** 幂等判定只信可信 [merge-done] 留痕或刚从 origin 获取的远端祖先关系。 */
+/** 幂等判定只信刚从 origin 获取的远端祖先关系；本地祖先关系不算已合入。 */
 export function isAlreadyMerged(
-  state: BoardState,
-  dTaskId: string,
   repoDir: string,
   targetBranch: string,
   featureBranch: string,
   git: GitRun,
 ): boolean {
-  if (hasSystemMergeDone(state, dTaskId)) return true;
   try { safeRun(git, ['merge-base', '--is-ancestor', featureBranch, `origin/${targetBranch}`], repoDir); return true; }
   catch { return false; }
 }
 
-interface WorktreeEntry { path: string; head?: string; branch?: string }
-
-function worktreeEntries(output: string): WorktreeEntry[] {
-  return output.trim().split(/\n\s*\n/).filter(Boolean).map((block) => {
-    const entry: WorktreeEntry = { path: '' };
-    for (const line of block.split('\n')) {
-      if (line.startsWith('worktree ')) entry.path = line.slice('worktree '.length);
-      else if (line.startsWith('HEAD ')) entry.head = line.slice('HEAD '.length);
-      else if (line.startsWith('branch ')) entry.branch = line.slice('branch '.length);
-    }
-    return entry;
-  }).filter((entry) => entry.path.length > 0);
-}
-
-function canonical(path: string): string {
-  return realpathSync(path);
-}
-
-function commonGitDir(path: string, git: GitRun): string {
-  const common = safeRun(git, ['rev-parse', '--git-common-dir'], path);
-  return canonical(resolve(path, common));
-}
-
-function registeredWorktree(repoDir: string, worktreeDir: string, git: GitRun): WorktreeEntry | undefined {
-  if (!isAbsolute(worktreeDir) || !existsSync(worktreeDir)) return undefined;
-  const requested = canonical(worktreeDir);
-  const repoCommon = commonGitDir(repoDir, git);
-  const worktreeCommon = commonGitDir(worktreeDir, git);
-  if (repoCommon !== worktreeCommon) return undefined;
-  return worktreeEntries(safeRun(git, ['worktree', 'list', '--porcelain'], repoDir))
-    .find((entry) => canonical(entry.path) === requested);
-}
-
-function remoteBranchExists(git: GitRun, repoDir: string, branch: string): boolean {
-  return safeRun(git, ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`], repoDir).trim().length > 0;
-}
 
 function localBranchExists(git: GitRun, repoDir: string, branch: string): boolean {
   try { safeRun(git, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], repoDir); return true; }
   catch { return false; }
 }
 
-function fetchRemoteBranch(git: GitRun, repoDir: string, branch: string): void {
-  safeRun(git, ['fetch', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`], repoDir);
+function fetchRemoteBranch(git: GitRun, repoDir: string, branch: string, remote: string): void {
+  safeRun(git, ['fetch', remote, `+refs/heads/${branch}:refs/remotes/origin/${branch}`], repoDir);
 }
 
-function branchCheckedOut(git: GitRun, repoDir: string, branch: string): boolean {
+/** 确认工作区确实注册在目标仓库下；外部 Git 目录或未注册路径一律视为不可清理。 */
+function registeredWorktree(repoDir: string, worktreeDir: string, git: GitRun): WorktreeEntry | undefined {
+  if (!isAbsolute(worktreeDir) || !existsSync(worktreeDir)) return undefined;
+  const requested = canonical(worktreeDir);
+  if (commonGitDir(repoDir, git) !== commonGitDir(worktreeDir, git)) return undefined;
   return worktreeEntries(safeRun(git, ['worktree', 'list', '--porcelain'], repoDir))
-    .some((entry) => entry.branch === `refs/heads/${branch}`);
+    .find((entry) => canonical(entry.path) === requested);
 }
 
 function hasMergeDoneForChain(state: BoardState, chainId: string, dTaskId: string): boolean {
@@ -158,36 +95,15 @@ function hasMergeDoneForChain(state: BoardState, chainId: string, dTaskId: strin
     event.kind === 'task/commented' && event.author === 'system' && String(event.payload['body'] ?? '').startsWith(MERGE_DONE_PREFIX));
 }
 
-function statusPaths(status: string): string[] {
-  const entries = status.split('\0');
-  const paths: string[] = [];
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index]!;
-    if (!entry) continue;
-    paths.push(entry.slice(3));
-    if (/[RC]/.test(entry.slice(0, 2))) {
-      const original = entries[++index];
-      if (original) paths.push(original);
-    }
-  }
-  return paths;
-}
-
-function pathOverlaps(a: string, b: string): boolean {
-  const left = a.replace(/\\/g, '/').replace(/\/$/, '');
-  const right = b.replace(/\\/g, '/').replace(/\/$/, '');
-  return left === right || left.startsWith(right + '/') || right.startsWith(left + '/');
-}
-
 async function fastForwardMainWorktree(
   kanban: KanbanService,
   dTask: Task,
   input: MergeInput,
   git: GitRun,
-): Promise<void> {
+): Promise<boolean> {
   try {
     const currentBranch = safeRun(git, ['branch', '--show-current'], input.repoDir);
-    if (currentBranch !== input.targetBranch) return;
+    if (currentBranch !== input.targetBranch) return true;
     const targetSha = safeRun(git, ['rev-parse', `origin/${input.targetBranch}`], input.repoDir);
     const incoming = safeRun(git, ['diff', '--name-only', '-z', 'HEAD', targetSha], input.repoDir)
       .split('\0').filter(Boolean);
@@ -195,23 +111,32 @@ async function fastForwardMainWorktree(
     const conflicts = dirty.filter((path) => incoming.some((remotePath) => pathOverlaps(path, remotePath)));
     if (conflicts.length) {
       await kanban.comment(dTask.id, `${FF_CONFLICT_PREFIX} main worktree has local changes on incoming paths: ${conflicts.join(', ')}; files preserved; fast-forward skipped`, 'system');
-      return;
+      return false;
     }
     // Pin the inspected commit and let Git reject ignored files created after the preflight.
     safeRun(git, ['merge', '--ff-only', '--no-overwrite-ignore', targetSha], input.repoDir);
+    return true;
   } catch (error) {
     await kanban.comment(dTask.id, `${FF_CONFLICT_PREFIX} fast-forward failed: ${redactGitError(error)}; main worktree left unchanged`, 'system');
+    return false;
   }
 }
 
-async function removeFeatureWorktree(kanban: KanbanService, dTask: Task, input: MergeInput, git: GitRun): Promise<void> {
+async function removeFeatureWorktree(kanban: KanbanService, dTask: Task, input: MergeInput, git: GitRun): Promise<boolean> {
   const path = input.worktreeDir;
   if (!path) {
     await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} D handoff has no worktree_dir; feature branch was kept`, 'system');
-    return;
+    return false;
   }
   try {
-    if (!isAbsolute(path) || !existsSync(path) || canonical(path) === canonical(input.repoDir)) {
+    if (!isAbsolute(path)) throw new Error('D worktree path is not absolute');
+    if (!existsSync(path)) {
+      const registered = worktreeEntries(safeRun(git, ['worktree', 'list', '--porcelain'], input.repoDir))
+        .some((entry) => resolve(entry.path) === resolve(path));
+      if (registered) throw new Error('missing worktree is still registered; manual inspection is required');
+      return true;
+    }
+    if (canonical(path) === canonical(input.repoDir)) {
       throw new Error('D worktree path is missing, non-absolute, or points at the repository root');
     }
     const entry = registeredWorktree(input.repoDir, path, git);
@@ -220,12 +145,14 @@ async function removeFeatureWorktree(kanban: KanbanService, dTask: Task, input: 
     }
     const actualBranch = safeRun(git, ['rev-parse', '--abbrev-ref', 'HEAD'], path);
     if (actualBranch !== input.featureBranch) throw new Error('D worktree checked-out branch does not match the declared feature branch');
-    const dirty = safeRun(git, ['status', '--porcelain=v1', '--untracked-files=all'], path);
-    if (dirty) throw new Error('D worktree contains modified or untracked files; preserved at ' + path);
+    const dirty = safeRun(git, ['status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching'], path);
+    if (dirty) throw new Error('D worktree contains modified, untracked or ignored files; preserved at ' + path);
     safeRun(git, ['worktree', 'remove', path], input.repoDir);
     if (existsSync(path)) throw new Error('Git reported worktree removal but the directory still exists at ' + path);
+    return true;
   } catch (error) {
     await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} feature worktree preserved: ${redactGitError(error)}`, 'system');
+    return false;
   }
 }
 
@@ -244,13 +171,30 @@ function removeTemporaryWorktree(repoDir: string, tempRoot: string, tempPath: st
   }
 }
 
-async function completeVerifiedMerge(kanban: KanbanService, state: BoardState, dTask: Task, hash: string): Promise<void> {
-  await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} feature branch verified at origin; hash=${hash}`, 'system');
-  if (state.chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') await kanban.completeChainMerge(dTask.chainId);
+async function completeVerifiedMerge(kanban: KanbanService, state: BoardState, dTask: Task, input: MergeInput, hash: string): Promise<void> {
+  await recordStage(kanban, state, dTask, input, 'remote-verified');
+  if (!hasMergeDoneForChain(state, dTask.chainId, dTask.id)) {
+    await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} delivery verified at origin; hash=${hash}`, 'system');
+  }
+}
+
+async function recordStage(
+  kanban: KanbanService, state: BoardState, dTask: Task, input: MergeInput,
+  stage: 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed',
+): Promise<void> {
+  if (!input.worktreeDir || !input.deliveryCommit || !input.originDigest) throw new Error('closeout binding is incomplete');
+  const binding = {
+    repoDir: input.repoDir, targetBranch: input.targetBranch, featureBranch: input.featureBranch,
+    worktreeDir: input.worktreeDir, deliveryCommit: input.deliveryCommit, originDigest: input.originDigest,
+  };
+  const latest = [...state.events].reverse().find(event => event.chainId === dTask.chainId && event.taskId === dTask.id
+    && event.author === 'system' && event.kind === 'chain/closeout-stage');
+  const existing = latest?.payload['stage'] === stage && JSON.stringify(latest.payload['binding']) === JSON.stringify(binding);
+  if (!existing) await kanban.recordCloseoutStage(dTask.chainId, dTask.id, stage, binding);
 }
 
 /**
- * 仅在人工确认后调用。临时 worktree 合并 feature，推送 origin 并以远端祖先关系验收；
+ * 临时 worktree 合并 feature，推送 origin 并以远端祖先关系验收；
  * repo/target/feature 元数据或合并、推送、远端验收失败时保持 awaiting，不自动重试；D worktree 清理失败只留警告。
  */
 export async function runMergeGate(
@@ -259,56 +203,101 @@ export async function runMergeGate(
   dTask: Task,
   input: MergeInput,
   git: GitRun = realGitRun,
+  verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>,
 ): Promise<'merged' | 'failed' | 'skipped'> {
+  if (state.chains.get(dTask.chainId)?.executionContractVersion !== 2) return 'skipped';
+  const { repoDir, targetBranch, featureBranch } = input;
+
+  // 阶段一：输入校验。分支、提交、交付锚点、远端身份与既有收尾意图必须一致。
   let tempRoot = '';
   let tempPath: string | null = null;
   let initialTargetSha: string | null = null;
   let mergedTargetSha: string | null = null;
   let rollbackTargetRef = false;
   let verified = false;
+  let pushAttempted = false;
   let result: 'merged' | 'failed' | 'skipped' = 'failed';
   let failure = '';
-  const { repoDir, targetBranch, featureBranch } = input;
   try {
     if (!isAbsolute(repoDir) || !existsSync(repoDir)) throw new Error('TARGET_REPO must be an existing absolute directory');
     if (!branchIsSafe(git, targetBranch, repoDir)) throw new Error('TARGET_BRANCH is missing or invalid; choose a valid branch before retrying');
+    if (targetBranch === 'main' || targetBranch === 'master') throw new Error('protected target branch requires a supported review-based merge path');
     if (!branchIsSafe(git, featureBranch, repoDir)) throw new Error('D feature branch metadata is missing or invalid; repair the handoff before retrying');
+    if (targetBranch === featureBranch) throw new Error('target and feature branches must be distinct');
+    if (!input.deliveryCommit || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(input.deliveryCommit)) {
+      throw new Error('D delivery commit is missing or invalid');
+    }
+    const deliveryCommit = input.deliveryCommit;
     const repoRoot = safeRun(git, ['rev-parse', '--show-toplevel'], repoDir);
     if (canonical(repoRoot) !== canonical(repoDir)) throw new Error('TARGET_REPO does not resolve to the Git repository root');
+    const anchor = state.runtime?.deliveryAnchors.get(dTask.id);
+    if (!anchor || anchor.chainId !== dTask.chainId || anchor.taskId !== dTask.id
+      || anchor.branch !== featureBranch || !input.worktreeDir
+      || canonical(anchor.repoDir) !== canonical(repoDir)
+      || resolve(anchor.worktreeDir) !== resolve(input.worktreeDir)) {
+      throw new Error('D delivery anchor does not match the approved repository and worktree');
+    }
+    // 推送前先确认工作区可安全处理：无法证明无活动时在推送前停止，
+    // 避免出现"远端已合入但报告失败"的误导状态。
+    if (existsSync(input.worktreeDir) && (!verifyWorktreeIdle || !await verifyWorktreeIdle(dTask, input.worktreeDir))) {
+      throw new Error('host worktree activity could not be verified; merge and cleanup are held');
+    }
     const originUrl = safeRun(git, ['remote', 'get-url', 'origin'], repoDir);
     if (!originUrl.trim()) throw new Error('origin remote is required for the confirmed merge');
-    safeRun(git, ['show-ref', '--verify', '--quiet', `refs/heads/${featureBranch}`], repoDir);
-    const remoteTargetExists = remoteBranchExists(git, repoDir, targetBranch);
-    if (remoteTargetExists) fetchRemoteBranch(git, repoDir, targetBranch);
+    const pushUrl = safeRun(git, ['remote', 'get-url', '--push', 'origin'], repoDir);
+    if (pushUrl !== originUrl) throw new Error('origin fetch and push destinations differ; manual inspection is required');
+    input = { ...input, originDigest: sha256Utf8(originUrl) };
+    const priorIntents = state.events.filter(event => event.chainId === dTask.chainId && event.taskId === dTask.id
+      && event.author === 'system' && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'intent');
+    if (priorIntents.some(event => {
+      const binding = event.payload['binding'] as Record<string, unknown> | undefined;
+      return !binding || binding['repoDir'] !== repoDir || binding['targetBranch'] !== targetBranch
+        || binding['featureBranch'] !== featureBranch || binding['worktreeDir'] !== input.worktreeDir
+        || binding['deliveryCommit'] !== input.deliveryCommit || binding['originDigest'] !== input.originDigest;
+    })) throw new Error('closeout intent no longer matches the approved delivery or origin remote');
+    if (!existsSync(anchor.worktreeDir) && (priorIntents.length === 0 || !state.events.some(event =>
+      event.chainId === dTask.chainId && event.taskId === dTask.id && event.author === 'system'
+      && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'remote-verified'
+      && JSON.stringify(event.payload['binding']) === JSON.stringify(priorIntents[0]!.payload['binding'])))) {
+      throw new Error('missing D worktree has no persisted remote verification');
+    }
+    const featureExists = localBranchExists(git, repoDir, featureBranch);
+    if (!featureExists && !hasMergeDoneForChain(state, dTask.chainId, dTask.id)) {
+      throw new Error('D feature branch is missing before merge was recorded');
+    }
+    if (featureExists && safeRun(git, ['rev-parse', `refs/heads/${featureBranch}^{commit}`], repoDir) !== input.deliveryCommit) {
+      throw new Error('D feature branch no longer points to the delivered commit');
+    }
+    if (priorIntents.length === 0) await recordStage(kanban, state, dTask, input, 'intent');
+    const remoteTargetExists = remoteBranchExists(git, repoDir, targetBranch, originUrl);
+    if (remoteTargetExists) fetchRemoteBranch(git, repoDir, targetBranch, originUrl);
+    if (hasMergeDoneForChain(state, dTask.chainId, dTask.id)
+      && (!remoteTargetExists || !isAlreadyMerged(repoDir, targetBranch, deliveryCommit, git))) {
+      throw new Error('previously verified delivery is no longer present on the remote target; manual inspection is required');
+    }
+    // 阶段二：合入与推送。
     const localTargetExists = localBranchExists(git, repoDir, targetBranch);
     const targetExists = remoteTargetExists || localTargetExists;
-
     if (input.greenfield && !remoteTargetExists) {
-      const featureSha = safeRun(git, ['rev-parse', featureBranch], repoDir);
-      if (!localTargetExists) safeRun(git, ['branch', targetBranch, featureBranch], repoDir);
+      const featureSha = deliveryCommit;
+      if (!localTargetExists) safeRun(git, ['branch', targetBranch, featureSha], repoDir);
       else if (safeRun(git, ['rev-parse', `refs/heads/${targetBranch}`], repoDir) !== featureSha) {
         throw new Error(`greenfield target ${targetBranch} exists locally without origin and does not match the feature branch`);
       }
-      const hash = safeRun(git, ['rev-parse', featureBranch], repoDir);
-      safeRun(git, ['push', '-u', 'origin', `${targetBranch}:refs/heads/${targetBranch}`], repoDir);
-      fetchRemoteBranch(git, repoDir, targetBranch);
-      safeRun(git, ['merge-base', '--is-ancestor', featureBranch, `origin/${targetBranch}`], repoDir);
+      const hash = featureSha;
+      pushAttempted = true;
+      safeRun(git, ['push', originUrl, `${featureSha}:refs/heads/${targetBranch}`], repoDir);
+      fetchRemoteBranch(git, repoDir, targetBranch, originUrl);
+      safeRun(git, ['merge-base', '--is-ancestor', featureSha, `origin/${targetBranch}`], repoDir);
       verified = true;
-      await completeVerifiedMerge(kanban, state, dTask, hash);
+      await completeVerifiedMerge(kanban, state, dTask, input, hash);
       result = 'merged';
     } else {
       if (!targetExists) throw new Error(`target branch ${targetBranch} is absent locally and on origin`);
-      if (isAlreadyMerged(state, dTask.id, repoDir, targetBranch, featureBranch, git)) {
+      if (remoteTargetExists && isAlreadyMerged(repoDir, targetBranch, deliveryCommit, git)) {
         const hash = safeRun(git, ['rev-parse', `origin/${targetBranch}`], repoDir);
-        if (!hasMergeDoneForChain(state, dTask.chainId, dTask.id)) {
-          await completeVerifiedMerge(kanban, state, dTask, hash);
-          result = 'merged';
-        } else {
-          if (state.chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
-            await kanban.completeChainMerge(dTask.chainId);
-            result = 'merged'; // crash recovery: remote merge was logged but chain completion was not.
-          } else result = 'skipped';
-        }
+        await completeVerifiedMerge(kanban, state, dTask, input, hash);
+        result = state.chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm' ? 'merged' : 'skipped';
         verified = true;
       } else {
         if (!localTargetExists) safeRun(git, ['branch', targetBranch, `origin/${targetBranch}`], repoDir);
@@ -335,24 +324,30 @@ export async function runMergeGate(
           safeRun(git, ['worktree', 'add', tempPath, targetBranch], repoDir);
           safeRun(git, ['merge', '--ff-only', `origin/${targetBranch}`], tempPath);
         }
-        safeRun(git, ['merge', '--no-ff', featureBranch, '-m', `[AI-GEN] merge ${featureBranch} into ${targetBranch} after DT pass`], tempPath);
+        safeRun(git, ['merge', '--no-ff', deliveryCommit, '-m', `[AI-GEN] merge ${featureBranch} into ${targetBranch} after DT pass`], tempPath);
         mergedTargetSha = safeRun(git, ['rev-parse', 'HEAD'], tempPath);
-        safeRun(git, ['push', 'origin', `HEAD:refs/heads/${targetBranch}`], tempPath);
-        fetchRemoteBranch(git, repoDir, targetBranch);
-        safeRun(git, ['merge-base', '--is-ancestor', featureBranch, `origin/${targetBranch}`], repoDir);
+        pushAttempted = true;
+        safeRun(git, ['push', originUrl, `HEAD:refs/heads/${targetBranch}`], tempPath);
+        fetchRemoteBranch(git, repoDir, targetBranch, originUrl);
+        safeRun(git, ['merge-base', '--is-ancestor', deliveryCommit, `origin/${targetBranch}`], repoDir);
         verified = true;
-        await completeVerifiedMerge(kanban, state, dTask, mergedTargetSha);
+        await completeVerifiedMerge(kanban, state, dTask, input, mergedTargetSha);
         result = 'merged';
       }
     }
   } catch (error) {
     failure = redactGitError(error);
     result = 'failed';
+    if (pushAttempted && !verified) {
+      try { await recordStage(kanban, await kanban.snapshot(), dTask, input, 'remote-uncertain'); }
+      catch (stageError) { failure += `; unable to record uncertain remote result: ${redactGitError(stageError)}`; }
+    }
   } finally {
     if (tempRoot) {
       const cleanupError = removeTemporaryWorktree(repoDir, tempRoot, tempPath, git);
       if (cleanupError && verified) {
         await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} temporary merge worktree preserved: ${cleanupError}`, 'system');
+        result = 'failed';
       } else if (cleanupError && !failure) {
         failure = cleanupError;
         result = 'failed';
@@ -371,13 +366,42 @@ export async function runMergeGate(
   }
 
   if (result === 'merged') {
-    await fastForwardMainWorktree(kanban, dTask, input, git);
-    await removeFeatureWorktree(kanban, dTask, input, git);
+    // 阶段三：同步与清理收尾。
+    if (!await fastForwardMainWorktree(kanban, dTask, input, git)) return 'failed';
+    await recordStage(kanban, await kanban.snapshot(), dTask, input, 'workspace-synced');
+    const current = await kanban.snapshot();
+    if ([...current.runtime.attempts.values()].some(attempt =>
+      attempt.identity.target.kind === 'task' && attempt.identity.target.taskId === dTask.id && attempt.status !== 'settled')) {
+      await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} delivery attempt is not settled; feature worktree preserved`, 'system');
+      return 'failed';
+    }
+    if (input.worktreeDir && existsSync(input.worktreeDir)
+      && (!verifyWorktreeIdle || !await verifyWorktreeIdle(dTask, input.worktreeDir))) {
+      await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} host worktree activity could not be verified; feature worktree preserved`, 'system');
+      return 'failed';
+    }
+    if (!await removeFeatureWorktree(kanban, dTask, input, git)) return 'failed';
+    try {
+      if (localBranchExists(git, repoDir, featureBranch)) {
+        if (branchCheckedOut(git, repoDir, featureBranch)
+          || safeRun(git, ['rev-parse', `refs/heads/${featureBranch}^{commit}`], repoDir) !== input.deliveryCommit) {
+          throw new Error('feature branch is checked out or no longer points to the delivered commit');
+        }
+        safeRun(git, ['branch', '-d', featureBranch], repoDir);
+      }
+    } catch (error) {
+      await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} feature branch preserved: ${redactGitError(error)}`, 'system');
+      return 'failed';
+    }
+    await recordStage(kanban, await kanban.snapshot(), dTask, input, 'cleanup-completed');
+    if ((await kanban.snapshot()).chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
+      await kanban.completeChainMerge(dTask.chainId);
+    }
   }
   return result;
 }
 
-function mergeInputProblem(dTask: Task, state: BoardState, _fallbackRepo: string): string {
+function mergeInputProblem(dTask: Task, state: BoardState): string {
   const targetRepo = resolveTargetRepoDir(dTask, state);
   if (targetRepo.kind === 'rejected') return targetRepo.reason;
   if (!existsSync(resolve(targetRepo.repoDir))) return `Approved TARGET_REPO does not exist: ${targetRepo.repoDir}; rebuild the chain with a fresh /openspec and approve one valid file-prefetch repository target`;
@@ -397,23 +421,68 @@ function mergeInputProblem(dTask: Task, state: BoardState, _fallbackRepo: string
   return 'merge input could not be resolved; repair TARGET_REPO, TARGET_BRANCH, or feature branch metadata';
 }
 
-/** 人工 confirm-merge handler：输入有误时明确失败，绝不把解析失败当作 merge-skip。 */
-export async function mergeDAfterReview(
+/** 同一条链的合入在本进程内只允许一个在途任务。 */
+const activeMerges = new Map<string, Promise<'merged' | 'failed' | 'skipped'>>();
+
+export function mergeDAfterReview(
   kanban: KanbanService,
   chainId: string,
-  fallbackRepo: string,
   executeMerge: typeof runMergeGate = runMergeGate,
+  verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>,
+): Promise<'merged' | 'failed' | 'skipped'> {
+  const existing = activeMerges.get(chainId);
+  if (existing) return existing;
+  const pending = mergeDAfterReviewOnce(kanban, chainId, executeMerge, verifyWorktreeIdle);
+  activeMerges.set(chainId, pending);
+  void pending.finally(() => {
+    if (activeMerges.get(chainId) === pending) activeMerges.delete(chainId);
+  }).catch(() => undefined);
+  return pending;
+}
+
+async function mergeDAfterReviewOnce(
+  kanban: KanbanService,
+  chainId: string,
+  executeMerge: typeof runMergeGate,
+  verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>,
 ): Promise<'merged' | 'failed' | 'skipped'> {
   const state = await kanban.snapshot();
-  const dTask = [...state.tasks.values()].find((task) =>
-    task.chainId === chainId && task.assignee === 'd' && (task.mode === 'execute' || task.mode === 'align') && task.status === 'done');
-  if (!dTask) return 'failed';
-  const input = resolveMergeInput(dTask, state, fallbackRepo);
+  const w3Tasks = [...state.tasks.values()].filter(task =>
+    task.chainId === chainId && task.assignee === 'w' && task.mode === 'kb' && task.status === 'done'
+    && state.contracts?.publications.get(task.id)?.phase === 'w3');
+  if (w3Tasks.length !== 1) return 'failed';
+  const selected = selectFinalDParent(state, chainId, w3Tasks[0]!.parents);
+  if (!selected.ok) return 'failed';
+  const dTask = selected.finalD;
+  const input = resolveMergeInput(dTask, state);
   if (!input) {
-    await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} ${mergeInputProblem(dTask, state, fallbackRepo)}`, 'system');
+    await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} ${mergeInputProblem(dTask, state)}`, 'system');
     return 'failed';
   }
-  return executeMerge(kanban, state, dTask, input);
+  // 先核验目标是批准的仓库根，再取仓库级锁；避免在别的仓库或外部 Git 目录里留下锁。
+  let repoRoot: string;
+  try {
+    repoRoot = resolveApprovedRepoRoot(input.repoDir);
+  } catch (error) {
+    await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} TARGET_REPO is not a Git repository root; no closeout was started: ${redactGitError(error)}`, 'system');
+    return 'failed';
+  }
+  let release: (() => void) | undefined;
+  try {
+    release = acquireCloseoutLock(repoRoot);
+  } catch (error) {
+    await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} repository closeout lock is unavailable; another closeout or an uninspected stale lock may exist: ${redactGitError(error)}`, 'system');
+    return 'failed';
+  }
+  try {
+    return await executeMerge(kanban, state, dTask, input, realGitRun, verifyWorktreeIdle);
+  } finally {
+    try { release(); }
+    catch (error) {
+      // 锁释放失败只影响后续收尾，不回滚已经完成的合入；保留现场并留痕。
+      await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} repository closeout lock was preserved and must be inspected before the next closeout: ${redactGitError(error)}`, 'system');
+    }
+  }
 }
 
 function logLine(file: string, message: string): void {
@@ -421,18 +490,17 @@ function logLine(file: string, message: string): void {
   catch { /* 日志仅用于观测 */ }
 }
 
-/** 启动只回报 awaiting 链；重启后仍由人类确认，不补跑历史 completed 链。 */
+/** 启动时回报等待收尾的链；是否重放收尾由收尾阶段留痕决定。 */
 export async function reconcilePendingMerges(
   _kanban: KanbanService,
   state: BoardState,
-  _fallbackRepo: string,
   logFile: string,
 ): Promise<string[]> {
   const pending: string[] = [];
   for (const [chainId, chain] of state.chains) {
     if (chain.status !== 'awaiting-merge-confirm') continue;
     pending.push(chainId);
-    logLine(logFile, `[merge-reconcile] chain=${chainId} remains awaiting human confirmation; no merge started`);
+    logLine(logFile, `[merge-reconcile] chain=${chainId} is awaiting closeout`);
   }
   return pending;
 }

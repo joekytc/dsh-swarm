@@ -10,6 +10,7 @@ const PLAN_TARGET_KEYS = ['kind', 'taskId', 'policyRef', 'planRef'];
 const REF_KEYS = ['id', 'revision', 'digest'];
 const ARTIFACT_REF_KEYS = ['path', 'sha256', 'mediaType', 'complete'];
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const COMMIT_DIGEST_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -54,7 +55,7 @@ export function validateDeliveryReviewTargetShape(candidate: unknown): string[] 
     || !isRef(candidate['policyRef'])
     || !isRef(candidate['planRef'])
     || typeof candidate['codeDigest'] !== 'string'
-    || !SHA256_PATTERN.test(candidate['codeDigest'])) {
+    || !COMMIT_DIGEST_PATTERN.test(candidate['codeDigest'])) {
     return ['review_evidence.target has an invalid delivery binding'];
   }
   return [];

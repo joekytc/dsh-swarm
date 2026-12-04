@@ -145,7 +145,7 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
       interruptionId: stop.id,
       noteOptional: true,
     });
-  } else if (lifecycle === 'blocked') {
+  } else if (v2 && lifecycle === 'blocked') {
     // A really blocked card needs a disposition and a mandatory reason.
     // Only the audited `continue` adapter exists for adopted V2 chains;
     // exposing the historical four options would give the user dead buttons
@@ -153,11 +153,11 @@ export function buildRuntimeView(state: BoardState, task: Task): RuntimeView {
     actions.push({
       kind: 'disposition',
       target,
-      dispositions: v2 ? ['continue'] : ['continue', 'external-fixed', 'redirect', 'abandon'],
+      dispositions: ['continue'],
       reasonRequired: true,
     });
   }
-  if (!TERMINAL.includes(lifecycle) && lifecycle !== 'blocked') {
+  if (v2 && !TERMINAL.includes(lifecycle) && lifecycle !== 'blocked') {
     actions.push({ kind: 'comment', target });
   }
   if (actions.length === 0) actions.push({ kind: 'none' });

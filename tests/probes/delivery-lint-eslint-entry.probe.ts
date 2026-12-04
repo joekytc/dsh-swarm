@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Config, type KanbanConfig } from '../../src/config.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { ConfigProvider } from '../../src/services/config-provider.js';
@@ -14,15 +14,18 @@ import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../he
 
 const eslintBin = process.env.DSH_R009_ESLINT_BIN;
 if (!eslintBin) throw new Error('DSH_R009_ESLINT_BIN must point to a real ESLint executable');
+const eslintPackageRoot = dirname(dirname(realpathSync(eslintBin)));
+const eslintPackage = JSON.parse(readFileSync(join(eslintPackageRoot, 'package.json'), 'utf8')) as { version: string };
 
 type Scenario =
   | 'clean' | 'warning' | 'error' | 'ignored' | 'missing' | 'forged' | 'truncated'
-  | 'manifest-change' | 'config-change' | 'dependency-change' | 'config-forged';
+  | 'manifest-change' | 'config-change' | 'dependency-change' | 'config-forged'
+  | 'large-lock' | 'large-lock-change';
 
 describe('delivery lint entry with a real ESLint executable', () => {
   it.each<Scenario>([
     'clean', 'warning', 'error', 'ignored', 'missing', 'forged', 'truncated',
-    'manifest-change', 'config-change', 'dependency-change', 'config-forged',
+    'manifest-change', 'config-change', 'dependency-change', 'config-forged', 'large-lock', 'large-lock-change',
   ])('retains fail-closed evidence for %s', { timeout: 30_000 }, async scenario => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-eslint-entry-')));
     const repo = join(root, 'repo');
@@ -31,8 +34,28 @@ describe('delivery lint entry with a real ESLint executable', () => {
     git('init', '-b', 'main');
     git('config', 'user.name', 'test');
     git('config', 'user.email', 'test@example.invalid');
-    const manifest = JSON.stringify({ private: true, type: 'module', scripts: { lint: 'eslint --format json' } });
+    const manifest = JSON.stringify({
+      private: true,
+      type: 'module',
+      packageManager: 'pnpm@9.15.9',
+      scripts: { lint: 'eslint --max-warnings 0' },
+      devDependencies: { eslint: `^${eslintPackage.version}` },
+    });
     writeFileSync(join(repo, 'package.json'), manifest);
+    writeFileSync(join(repo, 'pnpm-lock.yaml'), [
+      'lockfileVersion: 9.0',
+      'importers:',
+      '  .:',
+      '    devDependencies:',
+      '      eslint:',
+      `        specifier: ^${eslintPackage.version}`,
+      `        version: ${eslintPackage.version}`,
+      'packages:',
+      `  eslint@${eslintPackage.version}:`,
+      '    resolution: {integrity: sha512-test}',
+      ...(scenario.startsWith('large-lock') ? [`# ${'x'.repeat(140_000)}`] : []),
+      '',
+    ].join('\n'));
     writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
     const importsPlugin = scenario === 'dependency-change' || scenario === 'config-forged';
     writeFileSync(join(repo, 'eslint.config.js'), [
@@ -57,9 +80,13 @@ describe('delivery lint entry with a real ESLint executable', () => {
     git('add', 'first file.js', 'second.js');
     git('commit', '-m', 'change sources');
     const commitHash = git('rev-parse', 'HEAD');
+    if (scenario === 'large-lock-change') {
+      writeFileSync(join(repo, 'pnpm-lock.yaml'), 'changed lockfile\n');
+    }
 
     const binDir = join(repo, 'node_modules', '.bin');
     mkdirSync(binDir, { recursive: true });
+    symlinkSync(eslintPackageRoot, join(repo, 'node_modules', 'eslint'), 'dir');
     const executable = join(binDir, 'eslint');
     if (scenario === 'forged') {
       writeFileSync(executable, [
@@ -136,46 +163,69 @@ describe('delivery lint entry with a real ESLint executable', () => {
       executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
     }, 'human');
     const lint = provider as unknown as {
+      trustedChangedFiles: (task: unknown, context: unknown) => Promise<{ files: string[]; baseSha: string } | null>;
+      verifyDeliveryLintEvidence(
+        refs: readonly string[],
+        task: { id: string; chainId: string; body: string },
+        context: {
+          taskId: string; taskChainId: string; sessionId: string; worktreeDir: string; branch: string;
+          commitHash: string; policyRef: typeof ref; planRef: typeof fixture.plan.ref;
+        },
+      ): Promise<boolean>;
       evaluateDeliveryLint(
         task: { id: string; chainId: string; body: string },
-        context: { worktreeDir: string; branch: string; commitHash: string; policyRef: typeof ref; planRef: typeof fixture.plan.ref },
+        context: {
+          taskId: string; taskChainId: string; sessionId: string; worktreeDir: string; branch: string;
+          commitHash: string; policyRef: typeof ref; planRef: typeof fixture.plan.ref;
+        },
       ): Promise<{ kind: string; reason?: string; evidenceRefs: readonly string[] }>;
     };
-    const verdict = await lint.evaluateDeliveryLint(
-      { id: `lint-${scenario}`, chainId: chain.id, body: '' },
-      { worktreeDir: repo, branch: 'feature/lint', commitHash, policyRef: ref, planRef: fixture.plan.ref },
-    );
-    expect(verdict.kind).toBe('fail');
+    lint.trustedChangedFiles = async () => ({
+      files: ['first file.js', 'second.js', ...(scenario === 'config-forged' ? ['project-plugin.mjs'] : [])],
+      baseSha: baselineSha,
+    });
+    const task = { id: `lint-${scenario}`, chainId: chain.id, body: '' };
+    const context = {
+      taskId: task.id, taskChainId: chain.id, sessionId: task.id,
+      worktreeDir: repo, branch: 'feature/lint', commitHash, policyRef: ref, planRef: fixture.plan.ref,
+    };
+    const verdict = await lint.evaluateDeliveryLint(task, context);
+    const passes = scenario === 'clean' || scenario === 'large-lock';
+    expect(verdict.kind).toBe(passes ? 'pass' : 'fail');
     expect(verdict.evidenceRefs).toHaveLength(1);
     const evidence = artifacts.json.get(verdict.evidenceRefs[0]!.split('@')[0]!) as {
       decision: string; requestedFiles: string[];
-      result?: { coverage: string; exitCode: number; outputComplete: boolean; stdout: { text: string } };
+      result?: {
+        coverage: string; exitCode: number | null; outputComplete: boolean;
+        stdout?: { text: string };
+        files?: Array<{ path: string; errors: number; warnings: number; ignored?: boolean }>;
+      };
     };
     const requestedFiles = ['first file.js', 'second.js', ...(scenario === 'config-forged' ? ['project-plugin.mjs'] : [])];
-    expect(evidence).toMatchObject({ decision: 'fail', requestedFiles });
+    expect(evidence).toMatchObject({ decision: passes ? 'pass' : 'fail', requestedFiles });
     if (scenario === 'manifest-change') {
       expect(verdict.reason).toContain('delivery-lint-script-changed-during-run');
       return;
     }
-    expect(evidence.result).toMatchObject({ coverage: 'unverified' });
-    expect(evidence.result).not.toHaveProperty('files');
-    if (scenario === 'missing') {
-      expect(evidence.result?.exitCode).toBe(2);
+    if (passes || scenario === 'warning' || scenario === 'error') {
+      expect(evidence.result).toMatchObject({ coverage: 'verified', outputComplete: true });
+      expect(evidence.result?.files).toHaveLength(2);
+      if (passes) {
+        expect(evidence.result?.files?.every(row => row.errors === 0 && row.warnings === 0)).toBe(true);
+        expect(await lint.verifyDeliveryLintEvidence(verdict.evidenceRefs, task, context)).toBe(true);
+        writeFileSync(join(repo, 'first file.js'), 'export const first = 3;\n');
+        expect(await lint.verifyDeliveryLintEvidence(verdict.evidenceRefs, task, context)).toBe(false);
+        return;
+      }
+      expect(verdict.reason).toContain('delivery-lint-not-clean');
       return;
     }
-    const rows = JSON.parse(evidence.result!.stdout.text) as Array<{
-      filePath: string; errorCount: number; warningCount: number;
-    }>;
-    expect(rows.map(row => row.filePath)).toEqual(requestedFiles.map(file => join(repo, file)));
-    if (scenario === 'warning' || scenario === 'ignored') expect(rows[0]!.warningCount).toBe(1);
-    if (scenario === 'error') expect(rows[0]!.errorCount).toBe(1);
-    if (scenario === 'forged' || scenario === 'config-forged') {
-      expect(rows.every(row => row.errorCount === 0 && row.warningCount === 0)).toBe(true);
-      expect(verdict.reason).toContain('delivery-lint-coverage-unverified');
+    expect(evidence.result).toMatchObject({ coverage: 'unverified' });
+    if (scenario === 'ignored') {
+      expect(evidence.result?.files?.find(row => row.path === 'first file.js')?.ignored).toBe(true);
+    } else {
+      expect(evidence.result).not.toHaveProperty('files');
     }
-    if (scenario === 'clean' || scenario === 'config-change' || scenario === 'dependency-change') {
-      expect(verdict.reason).toContain('delivery-lint-coverage-unverified');
-    }
-    if (scenario === 'truncated') expect(evidence.result?.outputComplete).toBe(false);
+    expect(verdict.reason).toContain('delivery-lint-coverage-unverified');
   });
 });

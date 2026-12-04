@@ -5,10 +5,24 @@ import { deriveWorkflowBoard, type ChainFilter } from './workflow-model.js';
 import { WorkflowRail } from './WorkflowRail.js';
 import { TaskDrawer } from './TaskDrawer.js';
 
+export interface BoardViewState {
+  collapsed: string[] | null;
+  query: string;
+  statusFilter: ChainFilter[];
+  showHistory: boolean;
+  selectedId: string | null;
+  scrollTop: number;
+}
+
+export function createBoardViewState(): BoardViewState {
+  return { collapsed: null, query: '', statusFilter: [], showHistory: false, selectedId: null, scrollTop: 0 };
+}
+
 /** T26/T27/T32：列表（多链路垂直轨道）↔ 原位任务详情切换；归档筛选、详情未读提示、乐观操作失败回滚后的可重试错误。
  *  新挂载默认只展开首条链；其余链的展开状态以 chain ID 留在当前组件实例中。 */
 export function KanbanBoard(props: {
   snapshot: BoardClientSnapshot;
+  viewState?: BoardViewState;
   postAction(action: unknown): Promise<unknown>;
   /** purge 类操作无事件流，成功后需重拉权威快照。 */
   onResync?(): Promise<void>;
@@ -16,16 +30,31 @@ export function KanbanBoard(props: {
   onOpenView?(view: string, focus: string): void;
 }) {
   const { board } = props.snapshot;
-  const [collapsed, setCollapsed] = useState<Set<string> | null>(null);
-  const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<Set<ChainFilter>>(new Set());
-  const [selectedId, setSelectedId] = useState<string | null>(() => history.state?.kanbanTaskId ?? null);
+  const [collapsed, setCollapsed] = useState<Set<string> | null>(() => props.viewState?.collapsed ? new Set(props.viewState.collapsed) : null);
+  const [query, setQuery] = useState(() => props.viewState?.query ?? '');
+  const [statusFilter, setStatusFilter] = useState<Set<ChainFilter>>(() => new Set(props.viewState?.statusFilter ?? []));
+  const [showHistory, setShowHistory] = useState(() => props.viewState?.showHistory ?? false);
+  const [selectedId, setSelectedId] = useState<string | null>(() => props.viewState?.selectedId ?? history.state?.kanbanTaskId ?? null);
   const [failedAction, setFailedAction] = useState<{ taskId: string; action: unknown } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const saved = useRef<{ collapsed: string[]; scrollTop: number }>({ collapsed: [], scrollTop: 0 });
+  const saved = useRef<{ collapsed: string[]; scrollTop: number }>({
+    collapsed: props.viewState?.collapsed ?? [], scrollTop: props.viewState?.scrollTop ?? 0,
+  });
   const snapshotRef = useRef(props.snapshot);
   snapshotRef.current = props.snapshot;
   const detailOpenedSeq = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!props.viewState) return;
+    Object.assign(props.viewState, {
+      collapsed: collapsed ? [...collapsed] : null,
+      query, statusFilter: [...statusFilter], showHistory, selectedId,
+    });
+  }, [props.viewState, collapsed, query, statusFilter, showHistory, selectedId]);
+
+  useEffect(() => {
+    if (!selectedId && listRef.current && props.viewState) listRef.current.scrollTop = props.viewState.scrollTop;
+  }, [selectedId, props.viewState]);
 
   useEffect(() => {
     const onPop = () => {
@@ -49,11 +78,20 @@ export function KanbanBoard(props: {
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedId]);
 
-  const views = useMemo(
-    () => (board ? deriveWorkflowBoard(board, { selectedTaskId: selectedId, now: Date.now(), statusFilter }) : []),
-    [board, selectedId, statusFilter],
+  const views = useMemo(() => {
+    if (!board) return [];
+    const now = Date.now();
+    const primary = deriveWorkflowBoard(board, { selectedTaskId: selectedId, now, statusFilter });
+    if (!showHistory || statusFilter.size !== 0) return primary;
+    const known = new Set(primary.map(view => view.chain.id));
+    const completed = deriveWorkflowBoard(board, { selectedTaskId: selectedId, now, statusFilter: new Set(['completed']) });
+    return [...primary, ...completed.filter(view => !known.has(view.chain.id))];
+  }, [board, selectedId, statusFilter, showHistory]);
+  const visibleViews = useMemo(
+    () => views.filter(view => showHistory ? view.chain.executionContractVersion !== 2 : view.chain.executionContractVersion === 2),
+    [views, showHistory],
   );
-  const initialCollapsed = new Set(views.slice(1).map((view) => view.chain.id));
+  const initialCollapsed = new Set(visibleViews.slice(1).map((view) => view.chain.id));
   const collapsedChainIds = collapsed ?? initialCollapsed;
 
   const runAction = async (action: unknown) => {
@@ -112,6 +150,8 @@ export function KanbanBoard(props: {
     const unreadCount = board.events.filter((e) => e.taskId === task.id && e.seq > (detailOpenedSeq.current ?? props.snapshot.lastSeq)).length;
     return (
       <TaskDrawer
+        dispositions={selectedView.runtime.actions.find(action => action.kind === 'disposition')?.dispositions ?? []}
+        continueAction={selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null}
         task={task}
         chain={chain}
         events={board.events}
@@ -123,11 +163,14 @@ export function KanbanBoard(props: {
         downstream={downstream}
         unreadCount={unreadCount}
         actionError={props.snapshot.actionError}
-        readOnly={task.status === 'archived'}
+        readOnly={task.status === 'archived' || chain.executionContractVersion !== 2}
         onRetry={failedAction && failedAction.taskId === task.id ? () => void runAction(failedAction.action) : undefined}
         onComment={(body) => void runAction({ type: 'comment', taskId: task.id, body })}
         onAction={(action) => runAction(action)}
-        onClose={() => history.back()}
+        onClose={() => {
+          if (history.state?.kanbanTaskId === selectedId) history.back();
+          else setSelectedId(null);
+        }}
       />
     );
   }
@@ -140,8 +183,13 @@ export function KanbanBoard(props: {
   };
 
   return (
-    <div className="dsh-kb-tab-body" ref={listRef}>
+    <div className="dsh-kb-tab-body" ref={listRef} onScroll={event => {
+      if (props.viewState) props.viewState.scrollTop = event.currentTarget.scrollTop;
+    }}>
       <div className="dsh-kb-toolbar">
+        <button type="button" className="dsh-kb-filter" aria-pressed={showHistory} onClick={() => setShowHistory(value => !value)}>
+          {showHistory ? '返回 V2 需求链' : '历史链'}
+        </button>
         <input
           aria-label="搜索链路"
           value={query}
@@ -149,8 +197,10 @@ export function KanbanBoard(props: {
           placeholder="搜索链路/任务"
         />
       </div>
-      <WorkflowRail
-        chains={views}
+      {showHistory && ![...board.chains.values()].some(chain => chain.executionContractVersion !== 2)
+        ? <div className="dsh-kb-empty" role="status">暂无历史需求链</div>
+        : <WorkflowRail
+        chains={visibleViews}
         collapsedChainIds={collapsedChainIds}
         query={query}
         statusFilter={statusFilter}
@@ -159,10 +209,10 @@ export function KanbanBoard(props: {
         onOpenTask={openTask}
         onOpenView={props.onOpenView}
         onConfirmAudit={(chainId) => void runAction({ type: 'confirm-audit', chainId })}
+        onRetryCloseout={(chainId) => props.postAction({ type: 'retry-closeout', chainId }).then(() => undefined)}
         onRenameChain={(chainId, title) => void runAction({ type: 'rename', chainId, title })}
         // 2026-09-15 恢复能力：直连 postAction（失败 throw 由弹窗展示；无乐观更新，走服务端事件收敛）
         onReopenChain={(chainId, reason) => props.postAction({ type: 'reopen-chain', chainId, reason }).then(() => undefined)}
-        onConfirmMerge={(chainId, reason) => props.postAction({ type: 'confirm-merge', chainId, reason }).then(() => undefined)}
         // Task 8A：链级人工验收。看板与对话共用同一提交服务，讨论草稿不推进状态。
         onSaveAcceptanceDraft={(chainId, round, candidateDigest, notes, results, issues) => props.postAction({
           type: 'acceptance-draft', chainId, round, candidateDigest, notes: [notes],
@@ -194,7 +244,7 @@ export function KanbanBoard(props: {
           await props.postAction({ type: 'delete', chainId });
           await props.onResync?.();
         }}
-      />
+      />}
     </div>
   );
 }

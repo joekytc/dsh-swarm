@@ -143,14 +143,17 @@ export class Dispatcher {
       // 消除「进程重启 → whenIdle 协程死亡 → 卡 running 悬挂到看门狗 4h」的口子。
       if (!this.orphanReconciled) {
         this.orphanReconciled = true;
-        await reconcileOrphanRunningTasks(this.kanban, state.tasks.values(), this.logFile, this.agents);
+        await reconcileOrphanRunningTasks(this.kanban, [...state.tasks.values()].filter(task =>
+          state.chains.get(task.chainId)?.executionContractVersion === 2), this.logFile, this.agents);
       }
       if (generation !== this.purgeGeneration) return;
       let advanced = false;
       for (const ev of state.events) {
         if (ev.seq > this.lastSeq!) {
           try {
-            await withTimeout(this.waker.onEvent(ev), 60_000, 'wakeV ev=' + ev.seq + ' chain=' + ev.chainId);
+            if (!ev.chainId || state.chains.get(ev.chainId)?.executionContractVersion === 2) {
+              await withTimeout(this.waker.onEvent(ev), 60_000, 'wakeV ev=' + ev.seq + ' chain=' + ev.chainId);
+            }
           } catch (err) {
             logToFile(this.logFile, '[tick] wakeV failed ev=' + ev.seq + ' chain=' + ev.chainId + ': ' + String(err));
             if (ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed') break;
@@ -171,7 +174,7 @@ export class Dispatcher {
         }
         if (t.status === 'ready' || t.status === 'todo') {
           const chain = state.chains.get(t.chainId);
-          if (chain?.executionContractVersion === 2) await this.runV2Task(t.id);
+          if (chain?.executionContractVersion === 2) await this.runV2Task(t.id, generation);
           // A non-V2 chain is archived/read-only: its cards stay visible and
           // replayable, but no new work starts on them. This is the single
           // dispatch gate that makes "V2-only" true without deleting history.
@@ -187,7 +190,9 @@ export class Dispatcher {
           }
         }
       }
+      if (generation !== this.purgeGeneration) return;
       await this.watchdog.tick();
+      if (generation !== this.purgeGeneration) return;
       await this.chainStallWatchdog.tick(state);
     } catch (e) {
       console.error('[dsh-swarm][debug] tick error: ' + String(e));
@@ -198,8 +203,9 @@ export class Dispatcher {
   }
 
   /** V2 task execution is scheduled only from a persisted round and reserved identity. */
-  private async runV2Task(taskId: string): Promise<void> {
+  private async runV2Task(taskId: string, generation: number): Promise<void> {
     let state = await this.kanban.snapshot();
+    if (generation !== this.purgeGeneration) return;
     const task = state.tasks.get(taskId);
     if (!task || (task.status !== 'todo' && task.status !== 'ready')) return;
     const target: RuntimeTargetTask = { kind: 'task', chainId: task.chainId, taskId };
@@ -208,6 +214,7 @@ export class Dispatcher {
     if (!current) {
       await this.kanban.openRuntimeRound(target);
       state = await this.kanban.snapshot();
+      if (generation !== this.purgeGeneration) return;
       current = state.runtime.currentByTarget.get(key);
     }
     if (!current || current.interruptionId) return;
@@ -227,6 +234,7 @@ export class Dispatcher {
     } else {
       identity = await this.kanban.reserveRuntimeAttempt(target, current.roundId);
     }
+    if (generation !== this.purgeGeneration) return;
     await this.runner.runTask(taskId, identity);
   }
 
@@ -251,6 +259,7 @@ export class Dispatcher {
   }
 
   stop(): void {
+    this.purgeGeneration++;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 }

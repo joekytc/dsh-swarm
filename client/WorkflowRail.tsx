@@ -26,16 +26,14 @@ export function WorkflowRail(props: {
   onOpenTask(taskId: string): void;
   /** 会话跳转后切回对话视图：透传给 BoardCard，由宿主 conversation shell owner props（openView）下发。 */
   onOpenView?(view: string, focus: string): void;
-  /** D23：用户 GUI 确认链完成产物归属（POST /kanban/action {type:'confirm-audit'}）。 */
   onConfirmAudit?(chainId: string): void;
+  onRetryCloseout?(chainId: string): Promise<void>;
   /** T7：GUI 链标题改名（POST /kanban/action {type:'rename', chainId, title}）。 */
   onRenameChain?(chainId: string, title: string): void;
   /** 整链硬删除（POST /kanban/action {type:'delete', chainId}）；失败 throw 由弹窗展示。 */
   onDeleteChain?(chainId: string): Promise<void>;
   /** 人工恢复被 blocked 的链（POST /kanban/action {type:'reopen-chain', chainId, reason}）；失败 throw 由弹窗展示。 */
   onReopenChain?(chainId: string, reason: string): Promise<void>;
-  /** 人工确认已完成的合入目标（POST /kanban/action {type:'confirm-merge', chainId, reason}）。 */
-  onConfirmMerge?(chainId: string, reason: string): Promise<void>;
   /** Task 8A：保存验收讨论草稿（不推进状态）。 */
   onSaveAcceptanceDraft?(
     chainId: string, round: number, candidateDigest: string, notes: string,
@@ -55,6 +53,8 @@ export function WorkflowRail(props: {
 }) {
   const sessionIds = useSessionIds();
   const [sessionToast, setSessionToast] = useState<string | null>(null);
+  const [retryingCloseout, setRetryingCloseout] = useState<string | null>(null);
+  const [closeoutError, setCloseoutError] = useState<{ chainId: string; message: string } | null>(null);
   const sessionToastTimer = useRef<number | null>(null);
   useEffect(() => () => {
     if (sessionToastTimer.current !== null) window.clearTimeout(sessionToastTimer.current);
@@ -103,12 +103,6 @@ export function WorkflowRail(props: {
   const [reopenError, setReopenError] = useState<string | null>(null);
   const [reopenBusy, setReopenBusy] = useState(false);
   const [reopenOk, setReopenOk] = useState(false);
-  const [confirmingMergeChainId, setConfirmingMergeChainId] = useState<string | null>(null);
-  const [mergeReason, setMergeReason] = useState('');
-  const [mergeError, setMergeError] = useState<string | null>(null);
-  const [mergeBusy, setMergeBusy] = useState(false);
-  const [mergeOk, setMergeOk] = useState(false);
-  const confirmingMergeView = confirmingMergeChainId ? props.chains.find((view) => view.chain.id === confirmingMergeChainId) : undefined;
   const reopeningView = reopeningChainId ? props.chains.find((v) => v.chain.id === reopeningChainId) : undefined;
   const closeReopen = () => {
     setReopeningChainId(null);
@@ -133,30 +127,6 @@ export function WorkflowRail(props: {
       setReopenError('恢复失败：' + String(err)); // 失败保留弹窗，理由可改后重试
     } finally {
       setReopenBusy(false);
-    }
-  };
-  const closeMerge = () => {
-    setConfirmingMergeChainId(null);
-    setMergeReason('');
-    setMergeError(null);
-    setMergeOk(false);
-  };
-  const confirmMerge = async () => {
-    if (!confirmingMergeChainId) return;
-    if (!mergeReason.trim()) {
-      setMergeError('请填写确认理由（必填，用于审计留痕）');
-      return;
-    }
-    setMergeError(null);
-    setMergeBusy(true);
-    try {
-      await props.onConfirmMerge?.(confirmingMergeChainId, mergeReason.trim());
-      setMergeOk(true);
-      window.setTimeout(() => closeMerge(), 800);
-    } catch (error) {
-      setMergeError('合入确认失败：' + String(error));
-    } finally {
-      setMergeBusy(false);
     }
   };
   const deletingView = deletingChainId ? props.chains.find((v) => v.chain.id === deletingChainId) : undefined;
@@ -200,6 +170,7 @@ export function WorkflowRail(props: {
           const blocked = view.tasks.some((item) => item.task.status === 'blocked' || item.task.status === 'failed');
           const summary = view.blockedSummary ?? (blocked ? '链路受阻' : `${done}/${view.tasks.length}`);
           const chainId = view.chain.id;
+          const writable = view.chain.executionContractVersion === 2;
           const saveDraft = props.onSaveAcceptanceDraft;
           const submitIssues = props.onSubmitAcceptanceIssues;
           const acceptDelivery = props.onAcceptDelivery;
@@ -218,8 +189,9 @@ export function WorkflowRail(props: {
               >
                 <span className="dsh-kb-chain__chevron" aria-hidden="true" />
                 <span className="dsh-kb-chain__name">{view.chain.title}</span>
+                {!writable && <span className="dsh-kb-chain__status">历史只读</span>}
                 <span className="dsh-kb-chain__meta">{done}/{view.tasks.length}</span>
-                {view.chain.status === 'awaiting-merge-confirm' && <span className="dsh-kb-chain__status">待确认合入</span>}
+                {view.chain.status === 'awaiting-merge-confirm' && <span className="dsh-kb-chain__status">合入待处理</span>}
                 {view.chain.status === 'awaiting-human-acceptance' && <span className="dsh-kb-chain__status">待人工验收</span>}
                 <button
                   type="button"
@@ -236,7 +208,7 @@ export function WorkflowRail(props: {
                 >
                   会话
                 </button>
-                {props.onDeleteChain && (
+                {writable && props.onDeleteChain && (
                   <button
                     type="button"
                     className="dsh-kb-chain__delete"
@@ -251,7 +223,7 @@ export function WorkflowRail(props: {
                     </svg>
                   </button>
                 )}
-                {props.onRenameChain && (
+                {writable && props.onRenameChain && (
                   <button
                     type="button"
                     className="dsh-kb-chain__rename"
@@ -264,7 +236,7 @@ export function WorkflowRail(props: {
                   </button>
                 )}
                 {/* 人工恢复（2026-09-15）：仅 blocked 链显示；文字按钮（低频高价值，明确性优先，⟳ 易被误读为刷新） */}
-                {props.onReopenChain && view.chain.status === 'blocked' && (
+                {writable && props.onReopenChain && view.chain.status === 'blocked' && (
                   <button
                     type="button"
                     className="dsh-kb-chain__reopen"
@@ -276,29 +248,48 @@ export function WorkflowRail(props: {
                     恢复
                   </button>
                 )}
-                {props.onConfirmMerge && view.chain.status === 'awaiting-merge-confirm' && (
+                {writable && props.onRetryCloseout && view.chain.status === 'awaiting-merge-confirm'
+                  && (view.mergeWarnings.length > 0 || (view.audit && !view.audit.confirmed)
+                    || view.closeoutStatus === '远端合入结果待核验') && (
                   <button
                     type="button"
-                    className="dsh-kb-chain__reopen dsh-kb-chain__merge-confirm"
-                    aria-label="确认合入"
-                    title="检查差异并填写理由后，允许系统合入目标分支"
-                    onClick={(event) => { event.stopPropagation(); setMergeError(null); setMergeReason(''); setConfirmingMergeChainId(view.chain.id); }}
-                    onKeyDown={(event) => { event.stopPropagation(); }}
+                    className="dsh-kb-chain__reopen"
+                    disabled={retryingCloseout !== null}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setCloseoutError(null);
+                      setRetryingCloseout(view.chain.id);
+                      void props.onRetryCloseout!(view.chain.id)
+                        .catch(error => setCloseoutError({ chainId: view.chain.id, message: '收尾重试失败：' + String(error) }))
+                        .finally(() => setRetryingCloseout(null));
+                    }}
                   >
-                    确认合入
+                    {retryingCloseout === view.chain.id ? '重试中…' : '重试收尾'}
                   </button>
                 )}
               </div>
               {(blocked || view.blockedSummary) && (
                 <div className="dsh-kb-chain__warning" title={summary}>{summary}</div>
               )}
+              {view.closeoutStatus && <div className="dsh-kb-chain__status" role="status">{view.closeoutStatus}</div>}
+              {closeoutError?.chainId === view.chain.id && view.chain.status === 'awaiting-merge-confirm'
+                && <div className="dsh-kb-chain__warning" role="alert">{closeoutError.message}</div>}
+              {view.mergeWarnings.map((warning) => (
+                <div key={warning} className="dsh-kb-chain__warning" role="status">{warning}</div>
+              ))}
               {/* D23：completed 链存在未确认 audit-warning → 顶部警告行 + 确认按钮（阻塞最终汇报直至确认） */}
               {view.audit && !view.audit.confirmed && (
                 <div className="dsh-kb-chain__warning dsh-kb-chain__audit">
-                  <span>⚠ 主 agent 疑似越权写工作区产物（{view.audit.evidenceCount} 条线索），最终汇报已阻塞，请核对产物归属</span>
-                  <button type="button" className="dsh-kb-audit-confirm" onClick={() => props.onConfirmAudit?.(view.chain.id)}>
+                  <span>⚠ 审计发现 {view.audit.evidenceCount} 条待处理问题：</span>
+                  {view.audit.evidence.map((evidence, index) => (
+                    <div key={`${evidence.source}-${index}`}>
+                      {evidence.source}：{evidence.detail}{evidence.paths.length > 0 ? `（${evidence.paths.join('、')}）` : ''}
+                    </div>
+                  ))}
+                  {writable && props.onConfirmAudit && view.audit.evidence.every(evidence =>
+                    evidence.source === 'main-session-scan' || evidence.source === 'artifact-reconciliation') && <button type="button" className="dsh-kb-audit-confirm" onClick={() => props.onConfirmAudit?.(view.chain.id)}>
                     确认产物归属
-                  </button>
+                  </button>}
                 </div>
               )}
               {expanded && (
@@ -378,40 +369,6 @@ export function WorkflowRail(props: {
               <button type="button" className="dsh-kb-rename-cancel" disabled={reopenBusy} onClick={closeReopen}>取消</button>
               <button type="button" className="dsh-kb-rename-save" disabled={reopenBusy || reopenOk} onClick={() => void confirmReopen()}>
                 {reopenOk ? '已恢复' : reopenBusy ? '恢复中…' : '确认恢复'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-      {confirmingMergeView && props.onConfirmMerge && (
-        <div className="dsh-kb-rename-overlay" onClick={(event) => { event.stopPropagation(); if (!mergeBusy) closeMerge(); }}>
-          <div
-            className="dsh-kb-rename-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="确认合入"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="dsh-kb-rename-modal__label">确认合入</div>
-            <div className="dsh-kb-delete-modal__text">
-              「{confirmingMergeView.chain.title || '未命名需求'}」已完成执行，仍待合入。确认后系统会合入目标分支，并尝试安全快进主工作区。
-            </div>
-            <input
-              className="dsh-kb-comment-input"
-              aria-label="合入确认理由"
-              placeholder="确认理由（必填）"
-              autoFocus
-              value={mergeReason}
-              onChange={(event) => { setMergeReason(event.target.value); if (mergeError) setMergeError(null); }}
-              onKeyDown={(event) => { if (event.key === 'Enter') void confirmMerge(); }}
-            />
-            <div className="dsh-kb-rename-modal__hint">理由会写入链路事件，作为本次人工合入授权记录。</div>
-            {mergeError && <div className="dsh-kb-delete-modal__error" role="alert">{mergeError}</div>}
-            {mergeOk && <div className="dsh-kb-rename-modal__success" role="status">✓ 已确认，合入开始</div>}
-            <div className="dsh-kb-rename-modal__actions">
-              <button type="button" className="dsh-kb-rename-cancel" disabled={mergeBusy} onClick={closeMerge}>取消</button>
-              <button type="button" className="dsh-kb-rename-save" disabled={mergeBusy || mergeOk} onClick={() => void confirmMerge()}>
-                {mergeOk ? '已确认' : mergeBusy ? '合入中…' : '提交合入确认'}
               </button>
             </div>
           </div>

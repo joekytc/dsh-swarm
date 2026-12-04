@@ -332,7 +332,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         // metadata 用官方 object schema（2026-09-21：{type:'json'} 不施加约束，模型双重编码字符串静默
         // 穿透到 delivery 闸才爆出误导性 "delivery required"——open object = 必须对象、键值任意，字符串
         // 由运行时 ToolArgsError "must be an object" 单轮拦截。additionalProperties 必填（DSL 硬规则）。
-        metadata: { type: 'object', additionalProperties: true, description: deliveryKeys + pCompletionShapeHint + ' W3/kb may add report = { requirement, status, branch, acceptance, verification, leftovers?, todos? }; checklist task state is read from tasks.md and is not duplicated in this report. D(execute) on checklist-v1 chains also requires metadata.worktree_dir as a non-empty absolute execution-worktree path inside this object; a path in task body is not used. Pass the object itself — never a JSON-encoded string. Optional metadata.delegation (D(execute) 串行委派留痕) must be an object with packages (package boundaries), attempts (per-package child agent attempts), recovery (delegation fault recovery) and takeover (D direct takeover), and no extra keys — once provided it is strictly validated (invalid values are rejected, not ignored). For execution-contract-v2 D tasks, follow the system-provided D completion descriptor and its current-plan tdd.items; legacy v1 test_files/skipped declarations remain supported.', properties: {
+        metadata: { type: 'object', additionalProperties: true, description: deliveryKeys + pCompletionShapeHint + ' Pass metadata as an object. The current role descriptor defines its fields and evidence requirements.', properties: {
           // L1 工具层：delegation 对象形态声明（宿主 dsh-tools 运行时递归校验对象类型/必填键/未声明键）。
           // 形状与总计划 v1.1 T12 的 `delegation: { packages, attempts, recovery, takeover }` 一致，
           // 与 D 角色合同的 descriptor（src/domain/role-contract.ts 的 delegationSchema）同源：
@@ -395,22 +395,15 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
               },
             },
           },
-          // L1 工具层：runner/command/source 三键全部可选，且只做结构提示。
-          // additionalProperties 必须为 true：v2 的 item shape 来自 RoleContractView descriptor；
-          // v1 legacy test_files/test_first/skipped/executed 继续兼容，不能在工具层重建第二份 schema。
-          // 键的非空校验（trim）不在此层——L1 只保证类型是 string（DSL 无 minLength）。
-          tdd: {
-            type: 'object', additionalProperties: true,
-            description: 'D(execute) TDD 声明（可选；test_files XOR skipped.reason 既有形状不变）：runner = 本轮实际使用的 runner id（自由命名，如 go-unit/vitest/web-e2e）；command = argv 形式单条命令（禁 ; | & > < 等 shell 元字符与重定向）；source = "<worktree 内相对路径>#<锚>"，命令必须出自该项目文件。缺 command/source 的 legacy 声明仍被接受（闸走 alarm-skip 留痕，不阻断）。',
-            properties: {
-              runner: { type: 'string', description: '本轮实际使用的 runner id（自由命名，如 go-unit / vitest / web-e2e）' },
-              command: { type: 'string', description: 'argv 形式单条命令（禁 shell 元字符/管道/重定向），如 go test ./...' },
-              source: { type: 'string', description: '"<worktree 内相对路径>#<锚>"，如 Makefile#test、package.json#scripts.test' },
-            },
-          },
         } },
       },
-      output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
+      output: { schema: { type: 'json' }, render: (args, value) => {
+        const result = value as { id?: unknown; status?: unknown };
+        const receipt = args.dryRun !== true && result?.status === 'done' && result.id === args.taskId
+          ? `任务已完成：${args.summary}\n后续流转请查看看板。\n`
+          : '';
+        return [{ type: 'text', text: receipt + JSON.stringify(value) }];
+      } },
       async execute(args: { taskId: string; summary: string; metadata?: JsonValue; dryRun?: boolean }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         // 运行时诚实检查（纵深）：schema 已强制 object，此处拦截直调/回归路径——绝不静默强转字符串

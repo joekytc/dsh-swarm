@@ -2,6 +2,7 @@ import type { KanbanEvent } from './types.js';
 export interface EventStore<E extends {
     seq: number;
 } = KanbanEvent> {
+    readonly coordinationKey?: string;
     append(ev: Omit<E, 'seq'>): Promise<E>;
     /** Persist all events as one visible batch or leave the existing log untouched. */
     appendBatch(events: Omit<E, 'seq'>[]): Promise<E[]>;
@@ -17,6 +18,7 @@ export declare class FileEventStore<E extends {
     seq: number;
 } = KanbanEvent> implements EventStore<E> {
     private readonly file;
+    readonly coordinationKey: string;
     constructor(dir: string);
     append(ev: Omit<E, 'seq'>): Promise<E>;
     appendBatch(events: Omit<E, 'seq'>[]): Promise<E[]>;

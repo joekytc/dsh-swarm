@@ -13,6 +13,8 @@ import type { BoardState, Handoff, Task } from './types.js';
 import type { RoleDeliveryContext } from './role-contract.js';
 import { validateContractReview } from './review-result-validation.js';
 import {
+  currentReviewEvidenceDigests,
+  normalizedReviewCodeDigest,
   selectCurrentReviewEvidence,
 } from './current-review-evidence.js';
 import { codeStateInputDigest } from '../services/contract-execution.js';
@@ -63,6 +65,7 @@ function availableReviewReferences(
   state: BoardState,
   task: Task,
   context: RoleDeliveryContext,
+  verdict: unknown,
 ): OperationResult<{
   evidenceRefs: readonly string[];
   approvedGapIds: readonly string[];
@@ -121,8 +124,41 @@ function availableReviewReferences(
     target.policyRef,
     target.planRef,
   );
-  if (!selected
-    || selected.runs.some(run => run.after.inputDigest !== target.codeDigest)) {
+  const docsOnly = !!plan.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
+  if (docsOnly && typeof target.codeDigest === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(target.codeDigest)) {
+    const sourceHandoff = state.handoffs.get(target.taskId);
+    if (sourceHandoff?.metadata?.['commit_hash'] !== target.codeDigest) {
+      return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
+        'Restore the recorded docs-only commit digest before completing the review');
+    }
+    const evidenceRefs = new Set<string>();
+    for (const value of state.events) {
+      if (value.chainId === task.chainId && value.kind === 'contract/docs-verified') {
+        const verification = (value.payload as { verification?: { taskId?: unknown; itemId?: unknown; category?: unknown; commitHash?: unknown } } | undefined)?.verification;
+        if (verification?.taskId === target.taskId && verification.category === 'satisfied'
+          && verification.commitHash === target.codeDigest && typeof verification.itemId === 'string') {
+          evidenceRefs.add(`docs-verification:${verification.itemId}`);
+        }
+      }
+    }
+    const activeItemIds = new Set((plan?.body.items ?? []).map(item => item.id));
+    for (const itemId of activeItemIds) {
+      if (!evidenceRefs.has(`docs-verification:${itemId}`)) {
+        return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
+          'Restore the current docs verification evidence before completing the review');
+      }
+    }
+    return {
+      ok: true,
+      value: {
+        evidenceRefs: [...evidenceRefs],
+        approvedGapIds: policy.body.gaps.map(gap => gap.id),
+        requirementRefs: plan.body.items.flatMap(item => item.targetIds),
+      },
+    };
+  }
+  if (!selected || typeof target.codeDigest !== 'string'
+    || !currentReviewEvidenceDigests(selected).includes(target.codeDigest)) {
     return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
       'Restore the current recorded run evidence before completing the review');
   }
@@ -132,6 +168,37 @@ function availableReviewReferences(
   }
   for (const assessment of selected.assessments) {
     evidenceRefs.add(assessment.id);
+  }
+  const deliveryCommit = state.handoffs.get(target.taskId)?.metadata?.['commit_hash'];
+  const expectedDigest = normalizedReviewCodeDigest(selected.runs[0]!.after);
+  for (const run of contracts.runs.values()) {
+    const item = plan.body.items.find(value => value.id === run.itemId);
+    if (run.origin !== 'dt-recheck' || run.taskId !== task.id || run.sessionId !== task.sessionId
+      || run.chainId !== task.chainId || canonicalDigest(run.policyRef) !== canonicalDigest(target.policyRef)
+      || canonicalDigest(run.planRef) !== canonicalDigest(target.planRef)
+      || !item || item.method !== 'automated'
+      || canonicalDigest(run.obligationIds) !== canonicalDigest(item.obligationIds)
+      || typeof deliveryCommit !== 'string' || run.before.headSha !== deliveryCommit
+      || run.after.headSha !== deliveryCommit || validateCurrentReviewCodeState(run, expectedDigest).length > 0) continue;
+    const assessments = [...contracts.assessments.values()].filter(value =>
+      value.runId === run.id && value.authorSessionId === run.sessionId && value.producer === 'system-adapter');
+    if (assessments.some(value => value.category === 'stale'
+      || (verdict !== 'fail' && value.category === 'true-test-failure'))) continue;
+    const allowed = assessments.filter(value => value.category === 'satisfied'
+      || (verdict === 'fail' && value.category === 'true-test-failure'));
+    if (allowed.length === 0) continue;
+    evidenceRefs.add(run.id);
+    evidenceRefs.add(`run:${run.id}`);
+    for (const assessment of allowed) {
+      evidenceRefs.add(assessment.id);
+      for (const evidence of assessment.evidenceRefs) {
+        const expected = evidence.id === `${run.id}:stdout` ? run.stdout
+          : evidence.id === `${run.id}:stderr` ? run.stderr : null;
+        if (expected?.complete && canonicalDigest(evidence.artifact) === canonicalDigest(expected)) {
+          evidenceRefs.add(evidence.id);
+        }
+      }
+    }
   }
   return {
     ok: true,
@@ -162,7 +229,12 @@ export function validateCurrentReviewCodeState(
     || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) {
     errors.push('run.inputBinding');
   }
-  if (run.after.inputDigest !== expectedDigest) {
+  if (typeof run.before.headSha !== 'string'
+    || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.before.headSha)
+    || run.before.headSha !== run.after.headSha) {
+    errors.push('run.commitBinding');
+  }
+  if (run.after.inputDigest !== expectedDigest && normalizedReviewCodeDigest(run.after) !== expectedDigest) {
     errors.push('target.codeDigest');
   }
   return errors;
@@ -224,16 +296,20 @@ export async function prepareContractReviewCompletion(
     return fail('correctable', 'invalid-review-result', canonical.paths,
       'Correct review_evidence to match the canonical v2 ReviewResult and current target');
   }
-  const references = availableReviewReferences(state, task, context);
+  const references = availableReviewReferences(state, task, context, review.verdict);
   if (!references.ok) return references;
   if (review.target.kind === 'delivery') {
-    for (const run of selectCurrentReviewEvidence(
+    const selectedForCodeState = selectCurrentReviewEvidence(
       state,
       task.chainId,
       review.target.taskId,
       review.target.policyRef,
       review.target.planRef,
-    )?.runs ?? []) {
+    );
+    const targetPlan = state.contracts?.plans.get(`${review.target.planRef.id}:${review.target.planRef.revision}`);
+    const docsOnlyTarget = !!targetPlan?.body.items.length
+      && targetPlan.body.items.every(item => item.method === 'docs-only');
+    for (const run of docsOnlyTarget ? [] : selectedForCodeState?.runs ?? []) {
       const errors = validateCurrentReviewCodeState(run, review.target.codeDigest);
       if (errors.length > 0) {
         return fail('correctable', 'current-review-evidence-invalid', errors,

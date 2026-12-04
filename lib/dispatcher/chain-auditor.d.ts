@@ -29,6 +29,7 @@ export interface ChainAuditorPresetDeps {
 export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
     kanban: KanbanService;
     workspacesRoot: string;
+    verifyPublication?: (state: BoardState, taskId: string) => Promise<boolean>;
     /** 活 agent 注册表快照（dispatcher 注入 ctx.agents.list 的适配）；测试可伪造。 */
     listLiveAgents?: () => Array<{
         id: string;
@@ -48,6 +49,7 @@ export declare class ChainAuditor {
     private readonly workspacesRoot;
     private readonly listLiveAgents;
     private readonly readPreset;
+    private readonly verifyPublication?;
     constructor(deps: ChainAuditorDeps);
     /** 执行核对，返回越权证据（空=通过，不阻塞汇报）。
      *  @param workspaceDir 本链发起工作区（Chain.workspaceDir）；提供时仅扫描工作区内的会话。 */

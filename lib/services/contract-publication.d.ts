@@ -68,6 +68,20 @@ export declare function resolveTrustedPublicationContext(input: {
     artifacts: ContractArtifactStore | null;
     readGitEvidence?: GitEvidenceReader;
 }): Promise<TrustedPublicationContext>;
+/**
+ * 已完成的 W3 发布需要独立复核：发布记录绑定正式 D/DT 评审来源，且发布页面当前可读、内容未变。
+ * 审计与自动收尾用它证明发布事实，不再把「无法读取」当成评审缺失。
+ */
+export declare function verifyCompletedW3Publication(input: {
+    state: BoardState;
+    taskId: string;
+    artifacts: ContractArtifactStore | null;
+    readPage: (pagePath: string) => Promise<{
+        path: string;
+        rawMd: string;
+    }>;
+    readGitEvidence?: GitEvidenceReader;
+}): Promise<boolean>;
 export declare function readAuthoritativeGitDelivery(input: {
     state: BoardState;
     chainId: string;

@@ -41,7 +41,13 @@ export declare class KanbanProvider extends Service {
         candidateId: string;
     }): boolean;
     private verifyCurrentContractInputs;
+    verifyCompletedW3Publication(state: BoardState, taskId: string, readPage: (pagePath: string) => Promise<{
+        path: string;
+        rawMd: string;
+    }>): Promise<boolean>;
+    readCloseoutReviewArtifact(ref: import('../domain/execution-contract.js').ArtifactRef): Promise<unknown>;
     private verifyCompletionContractInputs;
+    private verifyDeliveryLintEvidence;
     /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
     setContractArtifactStore(store: ContractArtifactStore): void;
     /** Build a production publication coordinator over the same persisted board and artifact store. */
@@ -55,14 +61,16 @@ export declare class KanbanProvider extends Service {
      */
     installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
     private evaluateGateV2;
-    /** Task 7A: request lint on changed files and require verified coverage.
-     *  The repository manifest chooses the command; generic scripts cannot prove
-     *  that they respected the requested scope.
+    /**
+     * Deliver a docs-only plan item without a command run.
      *
-     *  The scope itself is the trusted Git difference of this round: the diff
-     *  between the bound baseline and the bound commit in the bound worktree.
-     *  The model's own `changed_files` list is only a cross-check — a delivery
-     *  submitted `changed_files` list does not define this scope. */
+     * A docs-only item declares no runner, so there is nothing to execute and
+     * no GREEN run to produce. What the system can still prove is the scope of
+     * the delivery: the trusted Git difference of this round, compared against
+     * the files the plan approved for that item. The result is a separate
+     * verification record — it never claims that a command ran.
+     */
+    private evaluateDocsOnlyGate;
     private evaluateDeliveryLint;
     private contractFailureCount;
     /**

@@ -1,6 +1,6 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { type ApprovalReceipt } from '../domain/execution-contract.js';
-import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionResult, RuntimePolicySnapshot } from '../domain/runtime-execution.js';
+import type { ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput, RuntimeBlockedDispositionResult, RuntimePolicySnapshot, RuntimeTarget } from '../domain/runtime-execution.js';
 import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 export type RevisionApprovalControlResult = {
@@ -28,6 +28,15 @@ export declare class RuntimeControlService {
     continueFromBoard(input: ContinueRuntimeInput, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
     private continueFromBoardOnce;
     continueFromMainUser(proof: RuntimeUserInputProof, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
+    continueFromRoleUser(input: {
+        sessionId: string;
+        rpcId: string;
+        messageId: string;
+        target: RuntimeTarget;
+        expectedInterruptionId: string;
+        continuationNote?: string;
+    }, host: RuntimeQuiescenceHost): Promise<ContinueRuntimeResult>;
+    private continueFromRoleUserOnce;
     private continueFromMainUserOnce;
     /**
      * Stop the previous Host activity before a new round may open.

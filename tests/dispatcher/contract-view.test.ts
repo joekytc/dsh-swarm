@@ -402,6 +402,61 @@ describe('production role contract view resolver', () => {
     expect(canonicalDigest(index.active.get(f.chainId)?.planRef)).not.toBe('codeDigest');
   });
 
+  it('uses the recorded commit digest for a docs-only DT delivery target', () => {
+    const f = contractFixture();
+    const docsPolicyBody: PolicyBody = {
+      ...f.policy.body,
+      verificationRequirements: f.policy.body.verificationRequirements.map(requirement => ({
+        ...requirement, layer: 'documentation', method: 'docs-only' as const,
+      })),
+    };
+    const docsApproval = {
+      ...f.index.approvals.get('approval-a')!,
+      candidateDigest: canonicalDigest(docsPolicyBody),
+    };
+    const docsPolicy = {
+      ...f.policy, body: docsPolicyBody,
+      ref: { ...f.policy.ref, digest: canonicalDigest(docsPolicyBody) },
+    };
+    const docsItem = { ...f.item, method: 'docs-only' as const, layer: 'documentation', runner: null, argv: [] };
+    const docsPlanBody: PlanBody = {
+      ...f.plan.body, policyRef: docsPolicy.ref, items: [docsItem],
+    };
+    const docsPlan = {
+      ...f.plan, body: docsPlanBody,
+      ref: { ...f.plan.ref, digest: canonicalDigest(docsPlanBody) },
+    };
+    let index = applyContractEvent(emptyContractIndex(), {
+      type: 'contract/policy-approved', chainId: f.chainId,
+      policy: docsPolicy, approval: docsApproval,
+    });
+    index = applyContractEvent(index, {
+      type: 'contract/plan-proposed', chainId: f.chainId,
+      plan: docsPlan, producerTaskId: 't_contract_p',
+    });
+    index = applyContractEvent(index, {
+      type: 'contract/plan-adopted', chainId: f.chainId, planRef: docsPlan.ref,
+      expectedPolicyRef: docsPolicy.ref, expectedPlanRef: null, basisRefs: ['pt-pass'],
+      budgetSnapshot: { 'obligation-a': 5 },
+      obligationBindings: [{ itemId: docsItem.id, obligationIds: docsItem.obligationIds, basisRefs: ['approved-obligation'] }],
+    });
+    const d = task('t_d_docs_digest', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const dt = task('t_dt_docs_digest', f.chainId, 'dt', 'review-impl', [d.id]);
+    const state = stateWith(index, [dt, d], 't_contract_p');
+    state.handoffs.set(d.id, {
+      summary: 'docs delivered',
+      metadata: { commit_hash: 'a'.repeat(40) },
+      completedAt: 1,
+    });
+
+    const result = resolveRoleContractView(state, dt);
+    expect(result).toMatchObject({
+      ok: true,
+      view: { deliveryContext: { currentTarget: { taskId: d.id, codeDigest: 'a'.repeat(40) } } },
+    });
+  });
+
   it('does not turn handoff review prose into accepted history for W3', () => {
     const f = contractFixture();
     const { index, pTaskId } = adoptedIndex();

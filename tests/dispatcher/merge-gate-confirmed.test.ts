@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, Task } from '../../src/domain/types.js';
-import { realGitRun, runMergeGate, type GitRun } from '../../src/dispatcher/merge-gate.js';
+import { runMergeGate } from '../../src/dispatcher/merge-gate.js';
+import { realGitRun, type GitRun } from '../../src/dispatcher/merge-git.js';
 
 interface RepoFixture {
   root: string;

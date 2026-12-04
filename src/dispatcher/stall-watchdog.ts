@@ -28,6 +28,7 @@ export class ChainStallWatchdog {
   async tick(state: BoardState): Promise<void> {
     if (!this.stallProbe) return;
     for (const chain of state.chains.values()) {
+      if (chain.executionContractVersion !== 2) continue;
       if (chain.status !== 'executing') { this.stallState.delete(chain.id); continue; }
       const orch = this.stallProbe.orchestrationOf(chain.id);
       if (!orch || orch.phase === 'summary') { this.stallState.delete(chain.id); continue; }

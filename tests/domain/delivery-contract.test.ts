@@ -141,6 +141,14 @@ describe('T13 GitDelivery contract', () => {
     ((value: unknown, requiredPush: boolean) => { ok: boolean }) | undefined;
   const fixture = contractDeliveryFixture();
 
+  it.each(['commitHash', 'branch', 'worktreeDir'])('reports the invalid Git field %s', field => {
+    const delivery = fixture.gitDeliveryNoPush();
+    delivery[field] = field === 'worktreeDir' ? 'relative/path' : '';
+    expect(deliveryContractModule.validateGitDelivery(delivery, false)).toMatchObject({
+      ok: false, paths: [field],
+    });
+  });
+
   it('keeps an unperformed optional push acceptable only with a commit', () => {
     expect(typeof validate).toBe('function');
     if (!validate) return;

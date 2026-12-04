@@ -24,6 +24,21 @@ async function fresh() {
 }
 
 describe('kanban tools', () => {
+  it('renders a completion receipt only for the completed task', () => {
+    const tool = buildKanbanTools(svc(), () => ({ actor: 'd' }))
+      .find(item => item.name === 'kanban_complete')! as unknown as {
+        output: { render(args: unknown, value: unknown): Array<{ text: string }> };
+      };
+    const args = { taskId: 'task-1', summary: 'implemented' };
+    expect(tool.output.render(args, { id: 'task-1', status: 'done' })[0]!.text)
+      .toContain('任务已完成：implemented');
+    expect(tool.output.render({ ...args, dryRun: true }, { id: 'task-1', status: 'done' })[0]!.text)
+      .not.toContain('任务已完成');
+    expect(tool.output.render(args, { id: 'task-1', status: 'blocked' })[0]!.text)
+      .not.toContain('任务已完成');
+    expect(tool.output.render(args, { id: 'task-2', status: 'done' })[0]!.text)
+      .not.toContain('任务已完成');
+  });
   it('defines kanban_show with parameters', () => {
     const tools = buildKanbanTools(svc(), () => ({ actor: 'human' }));
     const show = tools.find((t) => (t as { name?: string }).name === 'kanban_show');

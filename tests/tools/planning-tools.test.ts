@@ -143,6 +143,35 @@ it('updates a legacy checklist ref without an .md suffix in place', async () => 
   expect(pages.get(legacyRef)).toContain('u2');
 });
 
+it.each(['local', 'remote-fallback'] as const)('updates an exact local checklist ref in %s mode without weakening boundaries', async mode => {
+  const local = new LocalWikiClient(mkdtempSync(join(tmpdir(), 'planning-local-restore-')));
+  const remote = {
+    read: async () => { throw new WikiError('kb-unreachable', 503, 'remote down'); },
+    write: async () => { throw new WikiError('kb-unreachable', 503, 'remote down'); },
+  } as unknown as WikiVaultClient;
+  const save = buildPlanningTools(deps({
+    wiki: mode === 'local' ? local as unknown as WikiVaultClient : remote,
+    ...(mode === 'local' ? { kbMode: 'local' as const } : { localWiki: local as unknown as WikiVaultClient }),
+    v2AdmissionMode: () => 'acceptance', tddPlanPreflight: async () => successfulPreflight(),
+  })).find(tool => tool.name === 'planning_checklist_save')!;
+  const draft = {
+    problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't',
+    docsOnly: true, sources: [{ type: '其他', url: '', note: 'No source' }], prdCollection: [],
+    clarifications: [{ q: 'Purpose?', a: 'Original decision' }], targetBranch: 'feature/contracts',
+  };
+  const first = await (save.execute as Function)({ requirementName: 'Local draft', draft }, planningExec) as { ref: string; kbBackend: string };
+  expect(first).toMatchObject({ ref: 'wiki/queries/checklists/repo/Local draft.md', kbBackend: 'local' });
+  const edited = { ...draft, solution: 'Updated solution' };
+  await expect((save.execute as Function)({ requirementName: 'Local draft', draft: edited }, planningExec)).rejects.toThrow('[draft-write-conflict]');
+  for (const restoreRef of ['wiki/queries/checklists/other-repo/Local draft.md', 'wiki/queries/checklists/repo/../other-repo/Local draft.md']) {
+    await expect((save.execute as Function)({ requirementName: 'Local draft', draft: edited, restoreRef }, planningExec))
+      .rejects.toThrow('[draft-ref-invalid]');
+  }
+  const result = await (save.execute as Function)({ requirementName: 'Local draft', draft: edited, restoreRef: first.ref }, planningExec);
+  expect(result).toMatchObject({ ok: true, ref: first.ref, kbBackend: 'local' });
+  expect((await local.read(first.ref)).rawMd).toContain('Updated solution');
+});
+
 it('falls back to local KB when remote KB write is unavailable', async () => {
   const { wiki } = makeMemoryWiki();
   const remote = wiki as unknown as WikiVaultClient;

@@ -543,6 +543,27 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
   it('FP-reg6: openspec 裸 write 放行（allow 标记语义不回归）', () => {
     expect(guard({ name: 'write', arguments: { file_path: '/ws/main/openspec/changes/x/design.md', content: 'x' } } as never)).toBeUndefined();
   });
+  // ── 2026-11-26 P 卡事故：三条真实误判（heredoc 正文的 > / node -e 只读 / 引号内 HTML 注释）──
+  it('FP-incident1: 解释器 -e 只读探查放行（不再因缺 plan 标记判越界）', () => {
+    expect(guard({ name: 'bash', arguments: { command: "node -e \"require('./package.json')\"" } } as never)).toBeUndefined();
+    expect(guard({ name: 'bash', arguments: { command: "python3 -c \"import json;print(json.load(open('x.json')))\"" } } as never)).toBeUndefined();
+  });
+  it('FP-incident2: heredoc 正文里的 > 与 HTML 注释不当作重定向', () => {
+    const command = "cd /ws/main/openspec/changes/x && python3 - <<'EOF'\np='tasks.md'\ns=open(p).read()\ns=s.replace(f'<!-- dsh-task:{k} -->', f'[{v}] <!-- dsh-task:{k} -->')\nopen(p,'w').write(s)\nEOF";
+    expect(guard({ name: 'bash', arguments: { command } } as never)).toBeUndefined();
+  });
+  it('FP-incident3: 相对路径按 cd 后的工作目录解析（tasks.md 在 plan 目录内）', () => {
+    const command = "cd /ws/main/openspec/changes/x && python3 - <<'EOF'\nopen('tasks.md','w').write(s)\nEOF";
+    expect(guard({ name: 'bash', arguments: { command } } as never)).toBeUndefined();
+    // 同一条命令若 cd 到仓库根，tasks.md 就落在源码树，必须拒绝
+    const outside = "cd /ws/main && python3 - <<'EOF'\nopen('tasks.md','w').write(s)\nEOF";
+    expect(guard({ name: 'bash', arguments: { command: outside } } as never)).toContain('openspec/changes');
+  });
+  it('FP-incident4: 目标无法确认时文案说明「无法确认」，不断言改了源码', () => {
+    const denied = guard({ name: 'bash', arguments: { command: 'node -e "fs.writeFileSync(process.argv[1], x)"' } } as never);
+    expect(denied).toContain('无法确认');
+    expect(denied).not.toContain('禁止改动源码');
+  });
 });
 
 describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace 内写一律拒）', () => {

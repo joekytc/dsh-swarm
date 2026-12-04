@@ -888,10 +888,13 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         };
         if (restoreRef !== undefined) {
           const repoSlug = buildRepoSlug(target.targetDir);
-          const safePath = local
-            ? restoreRef.startsWith(checklistPrefix) && isRepoChecklistRef(restoreRef, repoSlug, 'wiki/queries/')
-            : isRepoChecklistRef(restoreRef, repoSlug, pagePrefix)
-              || isRepoChecklistRef(restoreRef, repoSlug, 'projects/');
+          const localPrefix = `${LOCAL_CHECKLIST_PREFIX}${repoSlug}/`;
+          const localName = restoreRef.startsWith(localPrefix) ? restoreRef.slice(localPrefix.length) : '';
+          const safeLocalPath = (local || !!deps.localWiki) && !!localName
+            && localName !== '.' && localName !== '..' && !/[\/\\\0]/.test(localName);
+          const safePath = safeLocalPath || (!local && !isLocalChecklistRef(restoreRef)
+            && (isRepoChecklistRef(restoreRef, repoSlug, pagePrefix)
+              || isRepoChecklistRef(restoreRef, repoSlug, 'projects/')));
           if (!safePath && !isTemporaryChecklistRef(restoreRef, deps.tempDir())) {
             if (semanticDraft) throw new Error('[draft-ref-invalid] Exact restoreRef is outside the captured checklist scope');
             restoreRef = undefined;

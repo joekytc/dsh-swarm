@@ -245,6 +245,17 @@ describe('evaluateChecklistLifecycle', () => {
     }))).toEqual({ ok: false, reason: 'checklist-incomplete: 1.2' });
   });
 
+  it('accepts V2 docs-only checklist evidence without a legacy skipped declaration', async () => {
+    const task = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+    const state = v1State([task]);
+    state.chains.set('ch-1', { ...state.chains.get('ch-1')!, executionContractVersion: 2 });
+    const handoff = dHandoff({ changed_files: ['README.md'], tdd: { items: [
+      { itemId: 'badge', selectedFiles: ['README.md'], analysisEvidenceRefs: ['commit:abc123'] },
+    ] } });
+    const deps = baseDeps({ [contract.tasksPath]: pending, [worktreeTasks]: checkedAll }, {}, { tddPlanOf: () => docsOnlyPlan });
+    expect(await evaluateChecklistLifecycle(task, handoff, state, deps)).toEqual({ ok: true, validator: 'local' });
+  });
+
   it('V2 rejects changed checklist item text even when refs and checkboxes match', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const state = v1State([d]);

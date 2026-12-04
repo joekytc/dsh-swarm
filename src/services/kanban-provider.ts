@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
-import { join, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
@@ -24,6 +24,7 @@ import {
   judgeDeliveryLint,
   lintableChangedFiles,
   parseLintCounts,
+  type DeliveryLintFileResult,
   type DeliveryLintResult,
   type DeliveryLintScope,
 } from '../domain/delivery-lint-gate.js';
@@ -32,6 +33,7 @@ import { greenBudgetDecision } from '../domain/contract-budget.js';
 import {
   canonicalDigest,
   type ContractArtifactStore,
+  type DocsVerificationRecord,
   type PlanBody,
   type PolicyBody,
   type Ref,
@@ -48,7 +50,7 @@ import {
   createContractProductionExecution,
   type ContractProductionInput,
 } from './contract-production.js';
-import { ContractPublicationService } from './contract-publication.js';
+import { ContractPublicationService, verifyCompletedW3Publication } from './contract-publication.js';
 import { notifyRevisionApprovalOwner } from './revision-notice.js';
 
 declare module '@deepseek-ai/cordis' {
@@ -335,6 +337,21 @@ export class KanbanProvider extends Service {
     }
   }
 
+  async verifyCompletedW3Publication(
+    state: BoardState, taskId: string,
+    readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>,
+  ): Promise<boolean> {
+    return verifyCompletedW3Publication({
+      state, taskId, artifacts: this.runtimeContractArtifacts ?? this.contractArtifacts ?? null, readPage,
+    });
+  }
+
+  async readCloseoutReviewArtifact(ref: import('../domain/execution-contract.js').ArtifactRef): Promise<unknown> {
+    const store = this.runtimeContractArtifacts ?? this.contractArtifacts;
+    if (!store) throw new Error('safe review artifact reader is unavailable');
+    return store.readJson(ref);
+  }
+
   private async verifyCompletionContractInputs(run: RunRecord): Promise<boolean> {
     const execution = await this.contractExecutionForTool({
       taskId: run.taskId,
@@ -347,6 +364,92 @@ export class KanbanProvider extends Service {
     } finally {
       await execution.dispose();
     }
+  }
+
+  private async verifyDeliveryLintEvidence(
+    evidenceRefs: readonly string[],
+    task: Task,
+    context: GateV2HookContext,
+  ): Promise<boolean> {
+    if (evidenceRefs.length !== 1) return false;
+    const separator = evidenceRefs[0]!.lastIndexOf('@');
+    if (separator <= 0) return false;
+    const path = evidenceRefs[0]!.slice(0, separator);
+    const sha256 = evidenceRefs[0]!.slice(separator + 1);
+    if (!/^[a-f0-9]{64}$/.test(sha256)) return false;
+    const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
+    if (!artifacts) return false;
+    let evidence: unknown;
+    try {
+      evidence = await artifacts.readJson({ path, sha256, mediaType: 'application/json', complete: true });
+    } catch {
+      return false;
+    }
+    if (canonicalDigest(evidence) !== sha256 || !evidence || typeof evidence !== 'object' || Array.isArray(evidence)) return false;
+    const record = evidence as Record<string, unknown>;
+    if (record['schema'] !== 'dsh-delivery-lint/v1'
+      || record['chainId'] !== task.chainId || record['taskId'] !== task.id
+      || canonicalDigest(record['policyRef']) !== canonicalDigest(context.policyRef)
+      || canonicalDigest(record['planRef']) !== canonicalDigest(context.planRef)
+      || record['worktreeDir'] !== context.worktreeDir || record['branch'] !== context.branch
+      || record['commitHash'] !== context.commitHash) return false;
+    const currentScope = await this.trustedChangedFiles(task, context);
+    if (!currentScope) return false;
+    const changedFiles = [...currentScope.files].sort();
+    if (record['roundBaseSha'] !== currentScope.baseSha
+      || !Array.isArray(record['changedFiles'])
+      || canonicalDigest([...record['changedFiles']].sort()) !== canonicalDigest(changedFiles)) return false;
+    const lintFiles = lintableChangedFiles(changedFiles);
+    if (lintFiles.length === 0) {
+      return record['decision'] === 'not-applicable'
+        && Array.isArray(record['requestedFiles']) && record['requestedFiles'].length === 0;
+    }
+    const approvedBaseline = this.approvedLintBaseline(task, context);
+    if (!approvedBaseline) return false;
+    const approvedManifest = await probeGit(context.worktreeDir, ['show', `${approvedBaseline}:package.json`]);
+    const manifestPath = join(context.worktreeDir, 'package.json');
+    const manifest = await readFile(manifestPath, 'utf8').catch(() => null);
+    if (approvedManifest.code !== 0 || !manifest
+      || lintScriptFromManifest(manifest) !== lintScriptFromManifest(approvedManifest.stdout)) return false;
+    const script = lintScriptFromManifest(manifest);
+    const eslint = script ? directEslintScript(script) : null;
+    if (!eslint) return false;
+    if (!await lintFilesBoundToCommit(context.worktreeDir, context.commitHash, lintFiles)) return false;
+    const runner = await verifyEslintInputs(context.worktreeDir, approvedBaseline, approvedManifest.stdout, lintFiles);
+    if (!runner.ok || record['runnerFingerprint'] !== runner.fingerprint
+      || !Array.isArray(record['requestedFiles'])
+      || canonicalDigest([...(record['requestedFiles'] as string[])].sort()) !== canonicalDigest([...lintFiles].sort())
+      || record['decision'] !== 'pass') return false;
+    const rawScope = record['scope'];
+    const rawResult = record['result'];
+    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)
+      || !rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) return false;
+    const scope = rawScope as DeliveryLintScope;
+    if (scope.runner !== 'eslint-json'
+      || !Array.isArray(scope.changedFiles)
+      || canonicalDigest([...scope.changedFiles].sort()) !== canonicalDigest([...lintFiles].sort())
+      || record['baselineSha'] !== approvedBaseline
+      || record['approvedLintScript'] !== lintScriptFromManifest(approvedManifest.stdout)) return false;
+    const expectedCommand = [
+      'npm', 'run', '--silent', 'lint', '--',
+      ...eslint.args,
+      ...(eslint.hasJsonFormat ? [] : ['--format', 'json']),
+      '--', ...lintFiles,
+    ];
+    if (!Array.isArray(scope.command) || canonicalDigest(scope.command) !== canonicalDigest(expectedCommand)) return false;
+    const result = rawResult as Record<string, unknown>;
+    const files = result['files'];
+    if (!Array.isArray(files)) return false;
+    const verdict = judgeDeliveryLint(scope, {
+      exitCode: typeof result['exitCode'] === 'number' ? result['exitCode'] : null,
+      errors: typeof result['errors'] === 'number' ? result['errors'] : null,
+      warnings: typeof result['warnings'] === 'number' ? result['warnings'] : null,
+      files: files as DeliveryLintFileResult[],
+      unavailable: result['unavailable'] === true,
+      outputComplete: result['outputComplete'] === true,
+      outputTail: typeof result['output'] === 'string' ? result['output'] : '',
+    });
+    return verdict.kind === 'pass';
   }
 
   /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
@@ -381,6 +484,32 @@ export class KanbanProvider extends Service {
         ? state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
         : undefined;
       const automated = plan?.body.items.filter(item => item.method === 'automated') ?? [];
+      const docsOnly = !!plan?.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
+      if (docsOnly) {
+        const verified = new Map(
+          [...(state.contracts?.docsVerifications.values() ?? [])]
+            .filter(record => record.chainId === task.chainId
+              && record.taskId === sourceD?.id
+              && record.category === 'satisfied')
+            .map(record => [record.itemId, record]),
+        );
+        const handoff = state.handoffs.get(sourceD?.id ?? '');
+        const commitHash = handoff?.metadata?.['commit_hash'];
+        const missing = plan!.body.items.filter(item =>
+          verified.get(item.id)?.commitHash !== commitHash);
+        if (sourceD?.status !== 'done' || typeof commitHash !== 'string'
+          || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitHash) || missing.length > 0) {
+          return {
+            ok: false,
+            kind: 'needs-evidence',
+            code: 'delivery-target-unavailable',
+            paths: ['taskId'],
+            evidenceRefs: [],
+            nextAction: 'Restore one completed same-chain D and current docs verification for every active docs-only item',
+          };
+        }
+        return null;
+      }
       const runs = [...(state.contracts?.runs.values() ?? [])]
         .filter(run => run.chainId === task.chainId && run.taskId === sourceD?.id
           && run.origin === 'd-gate'
@@ -488,11 +617,7 @@ export class KanbanProvider extends Service {
     }
     const automated = resolved.value.plan.body.items.filter(item => item.method === 'automated');
     if (automated.length === 0) {
-      return { run: null, outcome: {
-        ok: false, kind: 'needs-evidence', code: 'green-verification-unavailable',
-        paths: ['plan.items'], evidenceRefs: [],
-        nextAction: 'Provide an adopted automated verification item or an approved completion path',
-      } };
+      return this.evaluateDocsOnlyGate(task, context, resolved.value.policy, resolved.value.plan);
     }
     const runRefs: string[] = [];
     const semanticUnknowns: string[] = [];
@@ -620,19 +745,8 @@ export class KanbanProvider extends Service {
       runRefs.push(run.id);
       lastRun = run;
     }
-    const lint = await this.evaluateDeliveryLint(task, context);
-    if (lint.kind === 'fail') {
-      const coverageUnverified = lint.reason.includes('delivery-lint-coverage-unverified');
-      return { run: lastRun, outcome: {
-        ok: false, kind: 'correctable', code: coverageUnverified ? 'delivery-lint-coverage-unverified' : 'delivery-lint-not-clean',
-        paths: ['lint'], evidenceRefs: lint.evidenceRefs,
-        nextAction: coverageUnverified
-          ? 'Provide a verified lint runner with per-file coverage before resubmitting: ' + lint.reason
-          : 'Fix the reported lint errors/warnings on the changed files and resubmit the delivery: ' + lint.reason,
-      } };
-    }
     return { run: lastRun, outcome: {
-      kind: 'ready-for-dt', runRefs, semanticUnknowns, lintEvidenceRefs: lint.evidenceRefs,
+      kind: 'ready-for-dt', runRefs, semanticUnknowns,
       completionGuard: async guard => {
         const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
         if (runs.some(run => !run)) return false;
@@ -644,20 +758,143 @@ export class KanbanProvider extends Service {
     } };
   }
 
-  /** Task 7A: request lint on changed files and require verified coverage.
-   *  The repository manifest chooses the command; generic scripts cannot prove
-   *  that they respected the requested scope.
+  /**
+   * Deliver a docs-only plan item without a command run.
    *
-   *  The scope itself is the trusted Git difference of this round: the diff
-   *  between the bound baseline and the bound commit in the bound worktree.
-   *  The model's own `changed_files` list is only a cross-check — a delivery
-   *  submitted `changed_files` list does not define this scope. */
+   * A docs-only item declares no runner, so there is nothing to execute and
+   * no GREEN run to produce. What the system can still prove is the scope of
+   * the delivery: the trusted Git difference of this round, compared against
+   * the files the plan approved for that item. The result is a separate
+   * verification record — it never claims that a command ran.
+   */
+  private async evaluateDocsOnlyGate(
+    task: Task,
+    context: GateV2HookContext,
+    policy: Versioned<PolicyBody>,
+    plan: Versioned<PlanBody>,
+  ): Promise<GateV2HookResult> {
+    const docsOnlyItems = plan.body.items.filter(item => item.method === 'docs-only');
+    // Only a plan whose every item — and every approved policy requirement — is
+    // docs-only has no command to run. Anything else must produce a GREEN run.
+    const approvedMethods = new Set(policy.body.verificationRequirements.map(value => value.method));
+    if (docsOnlyItems.length === 0 || [...approvedMethods].some(method => method !== 'docs-only')) {
+      return { run: null, outcome: {
+        ok: false, kind: 'needs-evidence', code: 'green-verification-unavailable',
+        paths: ['plan.items'], evidenceRefs: [],
+        nextAction: 'Provide an adopted automated verification item or an approved completion path',
+      } };
+    }
+    const scope = await this.trustedChangedFiles(task, context);
+    if (!scope) {
+      return { run: null, outcome: {
+        ok: false, kind: 'needs-evidence', code: 'docs-scope-unavailable',
+        paths: ['plan.items'], evidenceRefs: [],
+        nextAction: 'The trusted Git difference of this round could not be determined; bind the delivery to the approved worktree and commit, then resubmit',
+      } };
+    }
+    const changedFiles = [...scope.files].sort();
+    const approvedFiles = [...new Set(docsOnlyItems.flatMap(item =>
+      item.selection.kind === 'files' ? item.selection.values : []))].sort();
+    const docsOnlyApprovedFiles = (items: readonly (typeof docsOnlyItems)[number][]): string[] =>
+      [...new Set(items.flatMap(item =>
+        item.selection.kind === 'files' ? item.selection.values : []))].sort();
+    const outsideScope = changedFiles.filter(file => !approvedFiles.includes(file));
+    const evidenceRefs: string[] = [];
+    const verificationIds: string[] = [];
+    for (const item of docsOnlyItems) {
+      const itemApproved = item.selection.kind === 'files' ? item.selection.values : [];
+      const itemChanged = changedFiles.filter(file => itemApproved.includes(file));
+      // Only a delivery that stays inside the approved scope earns a durable
+      // verification record. A violation is reported to the caller with its
+      // artifact; writing a record would let a rejected attempt look recorded.
+      const category = outsideScope.length > 0 ? 'scope-violation' : 'satisfied';
+      const explanation = outsideScope.length > 0
+        ? `the delivery changed files outside the approved docs-only scope: ${outsideScope.join(', ')}`
+        : `the trusted Git difference stayed inside the approved docs-only scope: ${itemChanged.join(', ') || 'no file change'}`;
+      const record: DocsVerificationRecord = {
+        id: `docs-verification:${task.id}:${item.id}:${context.commitHash}`,
+        chainId: task.chainId,
+        taskId: task.id,
+        sessionId: task.sessionId,
+        policyRef: policy.ref,
+        planRef: plan.ref,
+        itemId: item.id,
+        category,
+        changedFiles,
+        approvedFiles: itemApproved,
+        expectedAssertions: item.expectedAssertions,
+        commitHash: context.commitHash,
+        baseSha: scope.baseSha,
+        evidenceRefs: [],
+        explanation,
+      };
+      const artifact = await this.service.archiveDeliveryLintEvidence({
+        schema: 'dsh-docs-verification/v1',
+        chainId: task.chainId,
+        taskId: task.id,
+        policyRef: policy.ref,
+        planRef: plan.ref,
+        itemId: item.id,
+        category,
+        changedFiles,
+        approvedFiles: itemApproved,
+        expectedAssertions: item.expectedAssertions,
+        commitHash: context.commitHash,
+        baseSha: scope.baseSha,
+        explanation,
+      });
+      const stored: DocsVerificationRecord = { ...record, evidenceRefs: [artifact] };
+      if (category === 'satisfied') await this.service.recordDocsVerification(stored);
+      evidenceRefs.push(artifact);
+      verificationIds.push(stored.id);
+    }
+    if (outsideScope.length > 0) {
+      return { run: null, outcome: {
+        ok: false, kind: 'correctable', code: 'docs-scope-violation',
+        paths: outsideScope, evidenceRefs,
+        nextAction: `The delivery changed files outside the approved docs-only scope: ${outsideScope.join(', ')}. Restrict the change to the approved files and resubmit`,
+      } };
+    }
+    return { run: null, outcome: {
+      kind: 'ready-for-dt',
+      runRefs: [],
+      semanticUnknowns: [],
+      lintEvidenceRefs: evidenceRefs,
+      docsVerificationIds: verificationIds,
+      completionGuard: async guard => {
+        const current = this.service.snapshotSync();
+        const active = current.contracts?.active.get(guard.chainId);
+        if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
+          || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
+        const currentScope = await this.trustedChangedFiles(task, context);
+        if (!currentScope) return false;
+        const currentChanged = [...currentScope.files].sort();
+        const currentPlan = current.contracts?.plans.get(
+          `${guard.planRef.id}:${guard.planRef.revision}`,
+        );
+        if (!currentPlan) return false;
+        const currentApproved = docsOnlyApprovedFiles(currentPlan.body.items);
+        for (const item of currentPlan.body.items.filter(value => value.method === 'docs-only')) {
+          const record = current.contracts?.docsVerifications.get(
+            `docs-verification:${task.id}:${item.id}:${guard.commitHash}`,
+          );
+          if (!record || record.category !== 'satisfied') return false;
+          if (record.commitHash !== guard.commitHash) return false;
+          if (canonicalDigest(record.changedFiles) !== canonicalDigest(currentChanged)) return false;
+        }
+        if (currentChanged.some(file => !currentApproved.includes(file))) return false;
+        return true;
+      },
+    } };
+  }
+
   private async evaluateDeliveryLint(
     task: Task,
     context: GateV2HookContext,
   ): Promise<
     | { kind: 'not-applicable'; evidenceRefs: readonly string[] }
-    | { kind: 'fail'; reason: string; evidenceRefs: readonly string[] }
+    | { kind: 'pass'; evidenceRefs: readonly string[] }
+    | { kind: 'fail'; code: 'not-clean' | 'coverage-unverified' | 'runner-unavailable'; reason: string; evidenceRefs: readonly string[] }
   > {
     const binding = {
       schema: 'dsh-delivery-lint/v1',
@@ -681,8 +918,12 @@ export class KanbanProvider extends Service {
     };
     const fail = async (
       code: string, reason: string, record: Record<string, unknown> = {},
-    ): Promise<{ kind: 'fail'; reason: string; evidenceRefs: readonly string[] }> => ({
-      kind: 'fail', reason,
+    ): Promise<{
+      kind: 'fail'; code: 'coverage-unverified' | 'runner-unavailable'; reason: string; evidenceRefs: readonly string[];
+    }> => ({
+      kind: 'fail',
+      code: code === 'coverage-unverified' ? 'coverage-unverified' : 'runner-unavailable',
+      reason,
       evidenceRefs: await persist({ decision: 'fail', code, reason, ...record }),
     });
     // The trusted scope: the Git difference of this round in the bound
@@ -713,12 +954,14 @@ export class KanbanProvider extends Service {
       return evidenceRefs.length ? { kind: 'not-applicable', evidenceRefs }
         : fail('evidence-unavailable', 'delivery-lint-evidence-unavailable: lint scope result could not be persisted', { changedFiles, requestedFiles: [] });
     }
-    const scope: DeliveryLintScope = {
+    let scope: DeliveryLintScope = {
       changedFiles: files,
       command: ['npm', 'run', '--silent', 'lint', '--', ...files],
       runner: 'npm-run-lint',
     };
-    const unavailable = async (reason: string): Promise<{ kind: 'fail'; reason: string; evidenceRefs: readonly string[] }> => {
+    const unavailable = async (reason: string): Promise<{
+      kind: 'fail'; code: 'coverage-unverified' | 'runner-unavailable'; reason: string; evidenceRefs: readonly string[];
+    }> => {
       const verdict = judgeDeliveryLint(scope, {
         exitCode: null,
         errors: null,
@@ -727,9 +970,10 @@ export class KanbanProvider extends Service {
         outputComplete: false,
         outputTail: reason,
       });
-      const failureReason = verdict.kind === 'fail'
-        ? verdict.reason : 'delivery-lint-unavailable: ' + reason;
-      return fail('unavailable', failureReason, {
+      const detail = verdict.kind === 'fail' ? verdict.reason : 'delivery-lint-unavailable: ' + reason;
+      const failureReason = detail.includes('delivery-lint-coverage-unverified')
+        ? detail : 'delivery-lint-coverage-unverified: ' + detail;
+      return fail('runner-unavailable', failureReason, {
         changedFiles, requestedFiles: files, scope, result: {
           coverage: 'unverified', exitCode: null, errors: null, warnings: null,
           unavailable: true, outputComplete: false, output: reason,
@@ -752,10 +996,32 @@ export class KanbanProvider extends Service {
     const lintScript = lintScriptFromManifest(manifestText);
     if (!lintScript) return unavailable('no lint script is declared for changed source files');
     if (lintScript !== approvedLintScript) {
-      return fail('script-unapproved', 'delivery-lint-script-unapproved: worktree lint script differs from the approved baseline', {
+      const reason = 'delivery-lint-script-unapproved: worktree lint script differs from the approved baseline';
+      return fail('runner-unavailable', reason, {
         changedFiles, requestedFiles: files, scope, approvedLintScript, worktreeLintScript: lintScript,
       });
     }
+    const eslintScript = directEslintScript(lintScript);
+    if (!eslintScript) {
+      return unavailable('approved lint script is not a supported direct ESLint runner');
+    }
+    const trustedRunner = await verifyEslintInputs(
+      context.worktreeDir, baselineSha, approvedManifest.stdout, files,
+    );
+    if (!trustedRunner.ok) return unavailable(trustedRunner.reason);
+    if (!await lintFilesBoundToCommit(context.worktreeDir, context.commitHash, files)) {
+      return unavailable('lint inputs do not match the bound delivery commit');
+    }
+    const eslintArgs = [
+      ...eslintScript.args,
+      ...(eslintScript.hasJsonFormat ? [] : ['--format', 'json']),
+      '--', ...files,
+    ];
+    scope = {
+      changedFiles: files,
+      command: ['npm', 'run', '--silent', 'lint', '--', ...eslintArgs],
+      runner: 'eslint-json',
+    };
     const exec = shellExecFrom(this.ctx);
     if (!exec) return unavailable('host shell runner is unavailable for changed source files');
     const outcome = await runTddCommand(
@@ -764,19 +1030,38 @@ export class KanbanProvider extends Service {
     );
     const manifestAfter = await readFile(manifestPath, 'utf8').catch(() => null);
     if (manifestAfter !== manifestText) {
-      return fail('script-changed-during-run', 'delivery-lint-script-changed-during-run: package.json changed while lint was executing', {
+      const reason = 'delivery-lint-script-changed-during-run: package.json changed while lint was executing';
+      return fail('runner-unavailable', reason, {
         changedFiles, requestedFiles: files, scope, approvedLintScript,
         worktreeLintScript: lintScript, packageJsonUnchanged: false,
       });
+    }
+    const trustedRunnerAfter = await verifyEslintInputs(
+      context.worktreeDir, baselineSha, approvedManifest.stdout, files,
+    );
+    if (!trustedRunnerAfter.ok || trustedRunnerAfter.fingerprint !== trustedRunner.fingerprint
+      || !await lintFilesBoundToCommit(context.worktreeDir, context.commitHash, files)) {
+      return unavailable(trustedRunnerAfter.ok
+        ? 'trusted ESLint inputs changed while lint was executing'
+        : trustedRunnerAfter.reason);
     }
     const outputComplete = !!outcome.stdout && !!outcome.stderr
       && !outcome.stdout.truncated && !outcome.stderr.truncated;
     const output = outputComplete
       ? [outcome.stdout!.text, outcome.stderr!.text].filter(Boolean).join('\n')
       : outcome.outputTail ?? '';
-    const counts = parseLintCounts(output);
+    const fileResults = outputComplete
+      ? await parseEslintCoverage(outcome.stdout?.text ?? '', context.worktreeDir, files)
+      : null;
+    const counts = fileResults
+      ? {
+        errors: fileResults.reduce((total, file) => total + file.errors, 0),
+        warnings: fileResults.reduce((total, file) => total + file.warnings, 0),
+      }
+      : parseLintCounts(output);
     const result: DeliveryLintResult = {
       exitCode: outcome.exitCode, errors: counts.errors, warnings: counts.warnings,
+      ...(fileResults ? { files: fileResults } : {}),
       unavailable: outcome.kind === 'env', outputComplete, outputTail: output,
     };
     const verdict = judgeDeliveryLint(scope, result);
@@ -789,8 +1074,10 @@ export class KanbanProvider extends Service {
       approvedLintScript,
       worktreeLintScript: lintScript,
       command: outcome.command,
+      runnerFingerprint: trustedRunner.fingerprint,
       result: {
-        coverage: 'unverified',
+        coverage: verdict.kind === 'pass' || (verdict.kind === 'fail' && verdict.code === 'not-clean')
+          ? 'verified' : 'unverified',
         exitCode: outcome.exitCode,
         signal: outcome.signal,
         timedOut: outcome.timedOut,
@@ -798,6 +1085,7 @@ export class KanbanProvider extends Service {
         infrastructureError: outcome.infrastructureError ?? null,
         errors: counts.errors,
         warnings: counts.warnings,
+        ...(fileResults ? { files: fileResults } : {}),
         outputComplete,
         stdout: { text: outcome.stdout?.text ?? '', truncated: outcome.stdout?.truncated ?? true },
         stderr: { text: outcome.stderr?.text ?? '', truncated: outcome.stderr?.truncated ?? true },
@@ -809,7 +1097,8 @@ export class KanbanProvider extends Service {
         changedFiles, requestedFiles: files, scope,
       });
     }
-    if (verdict.kind === 'fail') return { kind: 'fail', reason: verdict.reason, evidenceRefs };
+    if (verdict.kind === 'fail') return { kind: 'fail', code: verdict.code, reason: verdict.reason, evidenceRefs };
+    if (verdict.kind === 'pass') return { kind: 'pass', evidenceRefs };
     return { kind: 'not-applicable', evidenceRefs };
   }
 
@@ -947,6 +1236,284 @@ function lintScriptFromManifest(source: string): string | null {
   } catch {
     return null;
   }
+}
+
+function directEslintScript(script: string): { args: string[]; hasJsonFormat: boolean } | null {
+  if (/[;&|<>`$\r\n]/.test(script)) return null;
+  const tokens = script.trim().split(/\s+/).filter(Boolean);
+  const executable = tokens.shift();
+  if (executable !== 'eslint' && executable !== './node_modules/.bin/eslint'
+    && executable !== 'node_modules/.bin/eslint') return null;
+  let hasJsonFormat = false;
+  const args: string[] = [];
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (token === '--max-warnings') {
+      const value = tokens[++index];
+      if (!value || !/^\d+$/.test(value)) return null;
+      args.push(token, value);
+    } else if (token.startsWith('--max-warnings=')) {
+      if (!/^\d+$/.test(token.slice('--max-warnings='.length))) return null;
+      args.push(token);
+    } else if (token === '--format' || token === '-f') {
+      const value = tokens[++index];
+      if (value !== 'json') return null;
+      hasJsonFormat = true;
+      args.push('--format', 'json');
+    } else if (token === '--no-warn-ignored' || token === '--no-error-on-unmatched-pattern'
+      || token === '--no-inline-config' || token === '--quiet') {
+      args.push(token);
+    } else {
+      return null;
+    }
+  }
+  return { args, hasJsonFormat };
+}
+
+function relativePathInside(root: string, target: string): string | null {
+  const path = relative(root, target);
+  return !path || path === '..' || path.startsWith('..' + sep) || isAbsolute(path) ? null : path;
+}
+
+function versionInLockfile(lockfile: string, source: string, version: string): boolean {
+  if (lockfile === 'package-lock.json') {
+    try {
+      const parsed = JSON.parse(source) as { packages?: Record<string, { version?: unknown }> };
+      return parsed.packages?.['node_modules/eslint']?.version === version;
+    } catch { return false; }
+  }
+  if (lockfile === 'pnpm-lock.yaml') {
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?:^|\\n)\\s+eslint@${escaped}:\\s*(?:\\n|$)`).test(source);
+  }
+  if (lockfile === 'yarn.lock') {
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`^eslint@[^\\n]+:\\n(?:^[ \\t].*\\n)*?^[ \\t]+version ["']${escaped}["']`, 'm').test(source);
+  }
+  return false;
+}
+
+async function lintFilesBoundToCommit(
+  worktreeDir: string,
+  commitHash: string,
+  files: readonly string[],
+): Promise<boolean> {
+  for (const file of files) {
+    const working = await probeGit(worktreeDir, ['hash-object', '--', file]);
+    const committed = await probeGit(worktreeDir, ['rev-parse', '--verify', `${commitHash}:${file}`]);
+    if (working.code !== 0 || committed.code !== 0
+      || working.stdout.trim() !== committed.stdout.trim()) return false;
+  }
+  return true;
+}
+
+function declaredEslintVersion(source: string): string | null {
+  try {
+    const manifest = JSON.parse(source) as {
+      dependencies?: Record<string, unknown>;
+      devDependencies?: Record<string, unknown>;
+    };
+    const version = manifest.devDependencies?.['eslint'] ?? manifest.dependencies?.['eslint'];
+    return typeof version === 'string' && version.trim() ? version.trim() : null;
+  } catch { return null; }
+}
+
+function eslintConfigNames(directory: string): string[] {
+  return [
+    'eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs',
+    'eslint.config.ts', 'eslint.config.mts', 'eslint.config.cts',
+    '.eslintrc', '.eslintrc.js', '.eslintrc.cjs', '.eslintrc.json',
+    '.eslintrc.yaml', '.eslintrc.yml', '.eslintignore',
+  ].map(name => join(directory, name));
+}
+
+async function resolveLocalEslintImport(from: string, specifier: string, root: string): Promise<string | null> {
+  if (!specifier.startsWith('.')) return null;
+  const base = resolve(root, from, '..', specifier);
+  const candidates = [
+    base, base + '.js', base + '.mjs', base + '.cjs', base + '.json',
+    base + '.ts', base + '.mts', base + '.cts',
+    join(base, 'index.js'), join(base, 'index.mjs'), join(base, 'index.cjs'),
+  ];
+  for (const candidate of candidates) {
+    if (!relativePathInside(root, candidate)) return null;
+    const stat = await lstat(candidate).catch(() => null);
+    if (stat?.isFile() && !stat.isSymbolicLink()) return relative(root, candidate).split(sep).join('/');
+  }
+  return null;
+}
+
+async function verifyEslintInputs(
+  worktreeDir: string,
+  baselineSha: string,
+  baselineManifest: string,
+  changedFiles: readonly string[],
+): Promise<{ ok: true; fingerprint: string } | { ok: false; reason: string }> {
+  const root = await realpath(worktreeDir).catch(() => null);
+  if (!root) return { ok: false, reason: 'bound worktree cannot be resolved' };
+  const manifestPath = join(root, 'package.json');
+  const currentManifest = await readFile(manifestPath, 'utf8').catch(() => null);
+  const baselineVersion = declaredEslintVersion(baselineManifest);
+  if (!currentManifest || !baselineVersion || declaredEslintVersion(currentManifest) !== baselineVersion) {
+    return { ok: false, reason: 'approved package manifest does not pin the same ESLint dependency' };
+  }
+  try {
+    const baseline = JSON.parse(baselineManifest) as Record<string, unknown>;
+    const current = JSON.parse(currentManifest) as Record<string, unknown>;
+    if (canonicalDigest({
+      eslintConfig: baseline['eslintConfig'] ?? null,
+      packageManager: baseline['packageManager'] ?? null,
+    }) !== canonicalDigest({
+      eslintConfig: current['eslintConfig'] ?? null,
+      packageManager: current['packageManager'] ?? null,
+    })) return { ok: false, reason: 'ESLint package configuration differs from the approved baseline' };
+  } catch {
+    return { ok: false, reason: 'package manifest could not be verified for ESLint' };
+  }
+
+  const lockfiles: string[] = [];
+  for (const name of ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock']) {
+    const stat = await lstat(join(root, name)).catch(() => null);
+    if (stat?.isFile() && !stat.isSymbolicLink()) lockfiles.push(name);
+  }
+  if (lockfiles.length !== 1) return { ok: false, reason: 'one supported dependency lockfile is required for ESLint' };
+  const lockfile = lockfiles[0]!;
+  const currentLock = await readFile(join(root, lockfile), 'utf8').catch(() => null);
+  const currentLockHash = await probeGit(root, ['hash-object', '--no-filters', '--', lockfile]);
+  const baselineLock = await probeGit(root, ['rev-parse', '--verify', `${baselineSha}:${lockfile}`]);
+  if (!currentLock || currentLockHash.code !== 0 || baselineLock.code !== 0
+    || !currentLockHash.stdout.trim() || currentLockHash.stdout.trim() !== baselineLock.stdout.trim()) {
+    return { ok: false, reason: 'the ESLint dependency lock differs from the approved baseline' };
+  }
+
+  const packagePath = join(root, 'node_modules', 'eslint', 'package.json');
+  const installedPackagePath = await realpath(packagePath).catch(() => null);
+  if (!installedPackagePath) return { ok: false, reason: 'the installed ESLint package is unavailable' };
+  const installedPackageRoot = resolve(installedPackagePath, '..');
+  const installedManifest = await readFile(installedPackagePath, 'utf8').catch(() => null);
+  if (!installedManifest) return { ok: false, reason: 'the installed ESLint package manifest is unreadable' };
+  let installed: { name?: unknown; version?: unknown; bin?: { eslint?: unknown } };
+  try { installed = JSON.parse(installedManifest) as typeof installed; }
+  catch { return { ok: false, reason: 'the installed ESLint package manifest is invalid' }; }
+  if (installed.name !== 'eslint' || typeof installed.version !== 'string'
+    || typeof installed.bin?.eslint !== 'string'
+    || !versionInLockfile(lockfile, currentLock, installed.version)) {
+    return { ok: false, reason: 'the installed ESLint package does not match the approved lockfile' };
+  }
+  const eslintEntry = resolve(installedPackageRoot, installed.bin.eslint);
+  const realEslintEntry = await realpath(eslintEntry).catch(() => null);
+  const entryStat = realEslintEntry ? await lstat(realEslintEntry).catch(() => null) : null;
+  if (!realEslintEntry || !entryStat?.isFile() || entryStat.isSymbolicLink()
+    || !relativePathInside(installedPackageRoot, realEslintEntry)) {
+    return { ok: false, reason: 'the installed ESLint executable is not a regular package file' };
+  }
+  const launcherPath = join(root, 'node_modules', '.bin', 'eslint');
+  const launcherStat = await lstat(launcherPath).catch(() => null);
+  if (!launcherStat) return { ok: false, reason: 'the project ESLint launcher is unavailable' };
+  if (launcherStat.isSymbolicLink()) {
+    if (await realpath(launcherPath).catch(() => null) !== realEslintEntry) {
+      return { ok: false, reason: 'the project ESLint launcher points outside the locked package' };
+    }
+  } else {
+    const launcher = await readFile(launcherPath, 'utf8').catch(() => '');
+    if (!launcher.includes('eslint/bin/eslint.js') || !/\bexec\s+node\b/.test(launcher)) {
+      return { ok: false, reason: 'the project ESLint launcher is not a package-manager launcher' };
+    }
+  }
+
+  const configPaths = new Set<string>();
+  for (const file of changedFiles) {
+    const parts = file.split('/');
+    for (let count = 0; count < parts.length; count++) {
+      const directory = join(root, ...parts.slice(0, count));
+      for (const candidate of eslintConfigNames(directory)) {
+        const stat = await lstat(candidate).catch(() => null);
+        if (stat?.isFile() && !stat.isSymbolicLink()) configPaths.add(relative(root, candidate).split(sep).join('/'));
+      }
+    }
+  }
+  const queue = [...configPaths];
+  const configContents = new Map<string, string>();
+  while (queue.length) {
+    const path = queue.pop()!;
+    if (configContents.has(path)) continue;
+    const absolute = join(root, path);
+    const stat = await lstat(absolute).catch(() => null);
+    const actualPath = await realpath(absolute).catch(() => null);
+    const content = await readFile(absolute, 'utf8').catch(() => null);
+    const baseline = await probeGit(root, ['show', `${baselineSha}:${path}`]);
+    if (!stat?.isFile() || stat.isSymbolicLink() || actualPath !== absolute
+      || content === null || baseline.code !== 0 || content !== baseline.stdout) {
+      return { ok: false, reason: `ESLint config input differs from the approved baseline: ${path}` };
+    }
+    configContents.set(path, content);
+    for (const match of content.matchAll(/(?:\bfrom\s*|\bimport\s*|\brequire\s*\()\s*['"]([^'"]+)['"]/g)) {
+      const specifier = match[1]!;
+      if (!specifier.startsWith('.')) continue;
+      const dependency = await resolveLocalEslintImport(path, specifier, root);
+      if (!dependency) return { ok: false, reason: `ESLint local config import is unavailable: ${path} -> ${specifier}` };
+      if (!configContents.has(dependency)) queue.push(dependency);
+    }
+  }
+
+  const fingerprint = canonicalDigest({
+    baselineSha,
+    baselineVersion,
+    currentManifest,
+    lockfile,
+    currentLock,
+    installedManifest,
+    launcher: await readFile(launcherPath, 'utf8').catch(() => ''),
+    eslintEntry: createHash('sha256').update(await readFile(realEslintEntry)).digest('hex'),
+    config: [...configContents].sort(([left], [right]) => left.localeCompare(right)),
+  });
+  return { ok: true, fingerprint };
+}
+
+async function parseEslintCoverage(
+  output: string,
+  worktreeDir: string,
+  requestedFiles: readonly string[],
+): Promise<DeliveryLintFileResult[] | null> {
+  const root = await realpath(worktreeDir).catch(() => null);
+  if (!root) return null;
+  let rows: unknown;
+  try { rows = JSON.parse(output); } catch { return null; }
+  if (!Array.isArray(rows)) return null;
+  const expected = new Set(requestedFiles);
+  const results: DeliveryLintFileResult[] = [];
+  for (const value of rows) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const row = value as Record<string, unknown>;
+    if (typeof row['filePath'] !== 'string'
+      || !Array.isArray(row['messages']) || !Array.isArray(row['suppressedMessages'])
+      || !Number.isSafeInteger(row['errorCount']) || !Number.isSafeInteger(row['warningCount'])
+      || Number(row['errorCount']) < 0 || Number(row['warningCount']) < 0) return null;
+    const absolute = resolve(root, row['filePath']);
+    const relativeFile = relativePathInside(root, absolute)?.split(sep).join('/');
+    if (!relativeFile || !expected.has(relativeFile) || results.some(file => file.path === relativeFile)) return null;
+    const stat = await lstat(absolute).catch(() => null);
+    const real = await realpath(absolute).catch(() => null);
+    if (!stat?.isFile() || stat.isSymbolicLink() || real !== absolute) return null;
+    const messages = row['messages'] as Array<Record<string, unknown>>;
+    const suppressed = row['suppressedMessages'] as Array<Record<string, unknown>>;
+    const severityCounts = (list: readonly Record<string, unknown>[]) => ({
+      errors: list.filter(message => message['severity'] === 2).length,
+      warnings: list.filter(message => message['severity'] === 1).length,
+    });
+    const counted = severityCounts(messages);
+    const suppressedCounts = severityCounts(suppressed);
+    if (counted.errors !== Number(row['errorCount']) || counted.warnings !== Number(row['warningCount'])) return null;
+    results.push({
+      path: relativeFile,
+      errors: counted.errors + suppressedCounts.errors,
+      warnings: counted.warnings + suppressedCounts.warnings,
+      ...(messages.some(message => typeof message['message'] === 'string'
+        && /file ignored because/i.test(message['message'] as string)) ? { ignored: true } : {}),
+    });
+  }
+  return results.length === expected.size && [...expected].every(path => results.some(file => file.path === path))
+    ? results.sort((left, right) => left.path.localeCompare(right.path)) : null;
 }
 
 /** 活会话注册表（对齐 assembly.ts 既有写法：`ctx.get('agents').list()`）。取不到按空表处理。 */

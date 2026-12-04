@@ -24,7 +24,6 @@ export declare class AgentRunner {
         probeOcrFn?: typeof probeOcr;
         storageDir?: string;
     });
-    private persistRevisionActivationAfterSpawn;
     runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void>;
     private stopRuntimeForError;
     /**

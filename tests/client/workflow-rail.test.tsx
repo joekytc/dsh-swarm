@@ -34,6 +34,36 @@ function railProps(over: Partial<Parameters<typeof WorkflowRail>[0]> = {}) {
 }
 
 describe('WorkflowRail', () => {
+  it('offers a closeout retry only after an issue and displays retry failure', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    fixture.auditWarnings.set('ch_running', {
+      evidence: [{ source: 'contract-publication', detail: 'page unavailable', paths: [] }],
+      warnedAt: 1, warnedSeq: 1,
+      confirmedAt: null,
+      confirmedBy: null,
+      confirmedSeq: null,
+    });
+    const onRetryCloseout = vi.fn(async () => { throw new Error('still unavailable'); });
+    render(<WorkflowRail {...railProps({
+      chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
+      onRetryCloseout,
+    })} />);
+    fireEvent.click(screen.getByRole('button', { name: '重试收尾' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('still unavailable');
+    expect(onRetryCloseout).toHaveBeenCalledWith('ch_running');
+  });
+
+  it('shows the persisted remote uncertainty on the chain', () => {
+    const fixture = workflowFixture();
+    fixture.events.push({ seq: 200, chainId: 'ch_running', taskId: 't_d', kind: 'chain/closeout-stage', author: 'system', at: 200, payload: {
+      stage: 'remote-uncertain', binding: { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' },
+    } });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getByText('远端合入结果待核验')).toBeTruthy();
+  });
+
   it('主 Agent 会话入口打开需求澄清会话且不触发链折叠', () => {
     const fixture = workflowFixture();
     const chain = fixture.chains.get('ch_running')!;
@@ -172,20 +202,13 @@ describe('WorkflowRail', () => {
     expect(onReopenChain).toHaveBeenCalledWith('ch_blocked', '人工裁决恢复原链');
   });
 
-  it('awaiting merge shows status and requires a reason before human confirmation', async () => {
+  it('shows a pending merge state without a manual confirmation button', () => {
     const fixture = workflowFixture();
     fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
-    const onConfirmMerge = vi.fn(async () => {});
-    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmMerge })} />);
-    expect(screen.getAllByText('待确认合入').length).toBeGreaterThanOrEqual(2);
-    fireEvent.click(screen.getByRole('button', { name: '确认合入' }));
-    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
-    expect(screen.getByText('请填写确认理由（必填，用于审计留痕）')).toBeTruthy();
-    expect(onConfirmMerge).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByLabelText('合入确认理由'), { target: { value: '已检查 diff' } });
-    fireEvent.click(screen.getByRole('button', { name: '提交合入确认' }));
-    expect(await screen.findByText(/已确认，合入开始/)).toBeTruthy();
-    expect(onConfirmMerge).toHaveBeenCalledWith('ch_running', '已检查 diff');
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getAllByText('合入待处理').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole('button', { name: '确认合入' })).toBeNull();
   });
 
   it('恢复请求在途：按钮显示「恢复中…」且禁用（防重复提交）', () => {
@@ -302,17 +325,31 @@ describe('WorkflowRail', () => {
     expect(screen.getByText(/不可恢复/)).toBeTruthy(); // 弹窗未关
   });
 
-  it('shows audit warning line + confirm button for unconfirmed completed chain', () => {
+  it('retains the audit warning and manual disposition for V2', () => {
     const fixture = workflowFixture();
+    fixture.chains.get('ch_done')!.executionContractVersion = 2;
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: '主 agent 疑似越权写工作区产物', paths: ['/x/leak.md'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
     });
     const onConfirmAudit = vi.fn();
-    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit: onConfirmAudit as never })} />);
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit })} />);
     expect(screen.getByText(/越权写/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /确认产物归属/ }));
     expect(onConfirmAudit).toHaveBeenCalledWith('ch_done');
+  });
+
+  it('shows publication evidence failure without labelling it as unauthorized writes or offering artifact confirmation', () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_done')!.executionContractVersion = 2;
+    fixture.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'publication record unavailable', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+    });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit: vi.fn() })} />);
+    expect(screen.getByText(/contract-publication：publication record unavailable/)).toBeTruthy();
+    expect(screen.queryByText(/越权写/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /确认产物归属/ })).toBeNull();
   });
 
   it('hides the audit warning once confirmed', () => {
@@ -353,7 +390,7 @@ describe('WorkflowRail', () => {
     };
     render(<Wrapper />);
     // 五个筛选 chip 都在
-    for (const label of ['执行中', '待确认合入', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
+    for (const label of ['执行中', '合入待处理', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
     // 默认全部显示（ch_running + ch_blocked + ch_done 均可见，ch_archived 隐藏）
     expect(screen.getByText('用户登录重构')).toBeTruthy();
     expect(screen.getByText('对话导出失败修复')).toBeTruthy();

@@ -1,5 +1,6 @@
 import type { Role, TaskMode } from './types.js';
-import { canonicalDigest } from './execution-contract.js';
+import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
+import { validateDeliveryReviewTargetShape, validatePlanReviewTargetShape } from './review-target.js';
 
 export const RUNTIME_EVENT_KINDS = [
   'runtime/adopted',
@@ -94,6 +95,7 @@ export interface RuntimeActivationContext {
   roleContextDigest: string;
   taskFactsDigest: string;
   contractRefs: string[];
+  reviewTarget?: ReviewTarget;
 }
 
 export interface RuntimePolicySnapshot {
@@ -190,7 +192,17 @@ export interface RuntimeStaleReclaimCondition {
   checkedAt: number;
 }
 
-export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition;
+export interface RuntimeEnvironmentContinuationCondition {
+  kind: 'runtime-environment-continue-requested';
+  binding: {
+    blockSeq: number;
+    identity: RuntimeIdentity | null;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition;
 
 export interface RuntimeRevisionApprovalProof {
   candidateId: string;
@@ -280,6 +292,8 @@ export interface RuntimeToolUse {
   signatureDigest: string;
   contextDigest: string;
   counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
+  /** Diagnostic-only invocation (kanban_complete dryRun); never advances the task. */
+  dryRun?: boolean;
 }
 
 export interface RuntimeToolResult {
@@ -316,6 +330,7 @@ export interface RuntimeAttempt {
   roleContextDigest?: string;
   taskFactsDigest?: string;
   contractRefs?: string[];
+  reviewTarget?: ReviewTarget;
 }
 
 export interface RuntimeRetrySchedule {
@@ -559,13 +574,16 @@ const PAYLOAD_FIELDS: Record<RuntimeEventKind, { required: string[]; optional?: 
   'runtime/phase-card-created': { required: ['target', 'admissionId', 'phaseRevision', 'createRequestId', 'callId', 'taskId', 'assignee', 'mode', 'parentTaskIds'], optional: ['acceptanceCandidateDigest', 'acceptanceRound'] },
   'runtime/attempt-reserved': { required: ['identity', 'ordinal', 'launchRequestId'] },
   'runtime/delivery-anchor-bound': { required: ['identity', 'chainId', 'taskId', 'repoDir', 'commonGitDir', 'worktreeDir', 'branch', 'baseSha', 'sourceTaskId', 'initialStatusSha256', 'initialFiles'] },
-  'runtime/attempt-started': { required: ['identity', 'turn', 'step', 'sessionStartSeq', 'roleContextDigest', 'taskFactsDigest', 'contractRefs'] },
+  'runtime/attempt-started': { required: ['identity', 'turn', 'step', 'sessionStartSeq', 'roleContextDigest', 'taskFactsDigest', 'contractRefs'], optional: ['reviewTarget'] },
   'runtime/attempt-ended': { required: ['identity', 'outcome', 'failure', 'evidenceRefs'] },
   'runtime/retry-scheduled': { required: ['target', 'roundId', 'previousAttemptId', 'nextOrdinal', 'notBefore', 'causeRefs'] },
   'runtime/retry-cancelled': { required: ['target', 'roundId', 'scheduledOrdinal'], optional: ['controlRef', 'hostCauseRef'] },
   'runtime/interrupted': { required: ['id', 'identity', 'target', 'code', 'category', 'source', 'confidence', 'detail', 'evidenceRefs'] },
   'runtime/continue-requested': { required: ['requestId', 'target', 'expectedInterruptionId', 'controlRef', 'sourceKind'], optional: ['continuationNote', 'qualityScope', 'quiescence'] },
-  'runtime/tool-used': { required: ['identity', 'callId', 'tool', 'signatureDigest', 'contextDigest', 'counterClass'] },
+  'runtime/tool-used': {
+    required: ['identity', 'callId', 'tool', 'signatureDigest', 'contextDigest', 'counterClass'],
+    optional: ['dryRun'],
+  },
   'runtime/tool-result': { required: ['identity', 'callId', 'stage', 'outcome', 'stableCode', 'evidenceRefs'] },
   'runtime/tool-finalized': { required: ['identity', 'callId', 'finalResult', 'evidenceRefs'] },
   'runtime/launch-prepared': { required: ['identity', 'launchRequestId', 'messageId', 'contentRef', 'contentDigest', 'notBefore'] },
@@ -829,6 +847,13 @@ export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts enve
       digest(payload['roleContextDigest'], 'roleContextDigest');
       digest(payload['taskFactsDigest'], 'taskFactsDigest');
       stringArray(payload['contractRefs'], 'contractRefs');
+      if (payload['reviewTarget'] !== undefined) {
+        const target = payload['reviewTarget'];
+        const errors = isPlainRecord(target) && target['kind'] === 'plan'
+          ? validatePlanReviewTargetShape(target)
+          : validateDeliveryReviewTargetShape(target);
+        if (errors.length > 0) throw new Error('runtime schema: invalid review target');
+      }
       break;
     }
     case 'runtime/attempt-ended':
@@ -901,6 +926,7 @@ export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts enve
       digest(payload['signatureDigest'], 'signatureDigest');
       digest(payload['contextDigest'], 'contextDigest');
       if (!['ordinary', 'closeout', 'read-only', 'heartbeat', 'host-owned'].includes(String(payload['counterClass']))) throw new Error('runtime schema: invalid counterClass');
+      if (payload['dryRun'] !== undefined && typeof payload['dryRun'] !== 'boolean') throw new Error('runtime schema: dryRun must be a boolean');
       break;
     case 'runtime/tool-result':
       validateIdentity(payload['identity']);

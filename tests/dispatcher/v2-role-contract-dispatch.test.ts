@@ -11,6 +11,7 @@ import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { approvedPolicyAdmission, createDownstreamFixtureTask, persistFixtureAcceptanceDecision, quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { reviewCompletionFixture } from '../helpers/contract-review-completion-fixture.js';
 
 const RISK_KEYS = [
   'security-data', 'shared-contract', 'state-concurrency',
@@ -119,7 +120,7 @@ async function createAdmittedW2(service: KanbanService, chainId: string, title: 
  * object the runner reuses) and the created session cwd is recorded for the
  * session-persistence fake.
  */
-function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>) {
+function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>, activate = false) {
   const sessions = new Map<string, string>();
   const makeAgent = async (options: unknown) => {
     const opts = options as {
@@ -129,17 +130,25 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
     };
     if (opts.sessionId) sessions.set(opts.sessionId, opts.meta?.cwd ?? '');
     const pending: Promise<void>[] = [];
+    const handlers = new Map<string, (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>>();
     const followup = followupFactory
       ? followupFactory()
       : vi.fn((msg: unknown) => {
         const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
         captured.push(text);
-        pending.push(Promise.resolve());
+        pending.push(activate
+          ? Promise.resolve().then(async () => {
+            await handlers.get('agent/pre-step')?.({
+              agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+            }, async () => ({ kind: 'enter', messages: [] }));
+          })
+          : Promise.resolve());
       });
     const agent = {
+      id: opts.sessionId,
       followup,
       whenIdle: vi.fn(async () => { await Promise.all(pending); }),
-      session: mockSession([]),
+      session: { ...mockSession([]), header: { id: opts.sessionId } },
     };
     // Mirror the host registry: setup registers the role surface, and the
     // runner's completion gate reads it back for this same agent scope.
@@ -159,7 +168,10 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
         guard() { return () => {}; },
         restrict: () => () => {},
       },
-      on: () => () => {},
+      on: (name: string, handler: (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) => {
+        handlers.set(name, handler);
+        return () => handlers.delete(name);
+      },
     };
     await opts.setup?.(agentCtx, agent);
     return { agent };
@@ -354,6 +366,7 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('Preserve behavior');
       expect(prompt).toContain(planBody.items[0]!.expectedAssertions[0]!);
       expect(prompt).toContain('Proposed plan (not yet adopted)');
+      expect(prompt).toContain('kanban_complete 的 review_evidence 无需填写 target');
       expect(prompt).toContain('activePlan=missing');
       expect(prompt).toContain('## 本轮任务');
       expect(prompt).toContain('## 依据与边界');
@@ -363,6 +376,91 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('completes a PT review with the target bound to its current attempt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-pt-target-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      (review, state) => resolveReviewDeliveryContext(state, review, 'pt'),
+      () => 'acceptance',
+    );
+    try {
+      const { chain, plan, policyRef, planRef } = await v2Chain(service, dir, true);
+      const pt = await createDownstreamFixtureTask(service, {
+        chainId: chain.id, title: 'PT review', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
+      }, 'v');
+      const identity = await reserveAttempt(service, chain.id, pt.id);
+      const reviewTarget = { kind: 'plan' as const, taskId: plan.id, policyRef, planRef };
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [], reviewTarget,
+      });
+      const handoff = {
+        summary: 'Plan reviewed', completedAt: Date.now(),
+        metadata: {
+          reviewPage: 'reviews/pt.md',
+          review_evidence: { verdict: 'pass', evidenceRefs: ['source:approval-a'], gaps: [], issues: [] },
+        },
+      };
+      expect((await service.preflightCompletion(pt.id, handoff, 'pt', { boundTaskId: pt.id })).ok).toBe(true);
+      await expect(service.completeTask(pt.id, handoff, 'pt', { boundTaskId: pt.id }))
+        .resolves.toMatchObject({ status: 'done' });
+      expect(service.snapshotSync().contracts?.reviews.get(pt.id)?.target).toEqual(reviewTarget);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists the PT target from the dispatched role context at host activation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-pt-activation-target-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      (review, state) => resolveReviewDeliveryContext(state, review, 'pt'),
+      () => 'acceptance',
+    );
+    try {
+      const { chain, plan, policyRef, planRef } = await v2Chain(service, dir, true);
+      const pt = await createDownstreamFixtureTask(service, {
+        chainId: chain.id, title: 'PT review', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
+      }, 'v');
+      const captured: string[] = [];
+      const { agents } = v2Agents(captured, undefined, true);
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider({ storageDir: dir }), {} as never,
+        { provider: 'test', model: 'test-model' });
+      const identity = await reserveAttempt(service, chain.id, pt.id);
+      await runner.runTask(pt.id, identity);
+      const event = service.snapshotSync().events.find(value =>
+        value.kind === 'runtime/attempt-started' && value.taskId === pt.id);
+      expect(event?.payload['reviewTarget']).toEqual({
+        kind: 'plan', taskId: plan.id, policyRef, planRef,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists the DT delivery target from the dispatched role context at host activation', async () => {
+    const fixture = await reviewCompletionFixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    try {
+      const captured: string[] = [];
+      const { agents } = v2Agents(captured, undefined, true);
+      const runner = new AgentRunner(
+        fakeCtx(agents) as never, fixture.service, stubConfigProvider({ storageDir: fixture.eventDir }), {} as never,
+        { provider: 'test', model: 'test-model' },
+      );
+      const identity = await reserveAttempt(fixture.service, fixture.chainId, fixture.dt.id);
+      await runner.runTask(fixture.dt.id, identity);
+      const event = fixture.service.snapshotSync().events.find(value =>
+        value.kind === 'runtime/attempt-started' && value.taskId === fixture.dt.id);
+      expect(event?.payload['reviewTarget']).toEqual({
+        kind: 'delivery', taskId: fixture.d.id, policyRef: fixture.policyRef,
+        planRef: fixture.planRef, codeDigest: fixture.codeDigest,
+      });
+    } finally {
+      await fixture.dispose();
     }
   });
 

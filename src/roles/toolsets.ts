@@ -1,7 +1,7 @@
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
 import { guardToolDefinition } from '../tools/tool-call-guard.js';
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanProvider } from '../services/kanban-provider.js';
@@ -18,6 +18,7 @@ import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { BASH_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { analyzeBashWrite, effectiveCommandCwd } from './bash-write-analysis.js';
 export { isRoleComposed };
 import { buildKanbanTools, type ToolCaller } from '../tools/kanban-tools.js';
 import { buildSpecCardTools } from '../tools/spec-card-tools.js';
@@ -88,48 +89,6 @@ function readOnlyGitDenyReason(
  *  源码原地改写，P 写护栏硬约束须识别，与 BASH_WRITE_RE 同源）。 */
 const GUARD_WRITE_INTENT_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\b(?:sed|perl|awk)\s+-i\b|\b(?:node|python|python3|perl|ruby|php|sh|bash)\s+-[ec]\b|(?<!2)>>|(?<!2)(?<!>)>)/i;
 
-/** 剥去 shell 重定向目标 token 外壳的一层引号（' " `）（修复引号包裹 plan 路径的误拒）。
- *  仅剥对称外壳一层；剥完仍走 resolve+isPlanPath，.. / 绝对路径逃逸不被削弱。 */
-function stripShellQuotes(tok: string): string {
-  const q = tok[0];
-  if (tok.length >= 2 && (q === "'" || q === '"' || q === '`') && tok[tok.length - 1] === q) {
-    return tok.slice(1, -1);
-  }
-  return tok;
-}
-
-/** 从 bash 写意图命令提取实际写目标路径。
- *  另提取 writeFileSync(/appendFileSync( 首个字符串实参（bash -c / node -e 单行内联写 API）；
- *  提取不到返回空数组（调用方据此 fail-closed 或放行）。 */
-function extractWriteTargets(cmd: string): string[] {
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = BASH_REDIRECT_TARGET_RE.exec(cmd)) !== null) {
-    if (m[1]) out.push(stripShellQuotes(m[1]));
-  }
-  const apiRe = /\b(?:writeFileSync|appendFileSync)\s*\(\s*(['"`])(.*?)\1/g;
-  while ((m = apiRe.exec(cmd)) !== null) {
-    if (m[2]) out.push(m[2]);
-  }
-  // 双模式：动词目标提取——必须捕获动词后【全部】路径实参（只取首个会让
-  // `mkdir -p <kb>/x /repo/y` 漏检第二个目标 → 护栏越权放行）。
-  // cp/mv/rm 的源+目标全部入列：任一在库根外即整体拒绝（fail-closed，accepted-risk：
-  // 库根内合法 cp/mv 改用 write 工具完成）。
-  const verbRe = /\b(?:touch|mkdir|tee|cp|mv|rm|install)\b([^;&|<>]*)/g;
-  while ((m = verbRe.exec(cmd)) !== null) {
-    for (const tok of m[1].split(/\s+/)) {
-      if (!tok || tok.startsWith('-')) continue;
-      out.push(stripShellQuotes(tok));
-    }
-  }
-  return out;
-}
-
-/** bash 重定向目标提取（无空格形态）：`>file`/`>>file` 是 bash 合法写重定向，必须识别为写目标；
- *  fd2 stderr 豁免沿用 lookbehind（重定向符前（首个 > 前）字符非 '2' 才算，2>/dev/null、2>&1、
- *  2>>err.log 不命中），且禁止从 >> 的第二个 > 起匹配。仅用于 bash 入口。 */
-const BASH_REDIRECT_TARGET_RE = /(?:(?<!2)>>|(?<!2)(?<!>)>)\s*([^\s;&|<>]+)/g;
-
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
 export function isReviewNamespacePath(pagePath: string, chainId: string, repoSlug?: string, prefix = 'projects/'): boolean {
@@ -195,7 +154,9 @@ export function buildReadOnlyWriteGuard(
 
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
- *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。 */
+ *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
+ *  bash 目标提取走共享分析器（src/roles/bash-write-analysis.ts）：与 P 写护栏同一套
+ *  写意图/写目标判定，heredoc 正文与引号内的 `>` 不再被当成重定向。 */
 export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const base = buildReadOnlyWriteGuard(kbRoot);
   const isKbTarget = (t: string): boolean => isInsideKbRoot(kbRoot, t);
@@ -213,9 +174,10 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
     if (name === 'bash') {
       const cmd = String(a['command'] ?? '');
       if (!cmd) return baseReason;
-      // targets 为空 = 写意图但提取不到目标 → fail-closed 拒绝
-      const targets = extractWriteTargets(cmd);
-      if (targets.length > 0 && targets.every(isKbTarget)) return undefined;
+      const analysis = analyzeBashWrite(cmd);
+      // base 已拒绝（git 变更 / 只读越界）时，只有「全部写目标都在库根内」才能翻案；
+      // 没有写意图不构成翻案理由，否则 git 拒绝会被静默放行。
+      if (analysis.isWrite && analysis.targets.length > 0 && analysis.targets.every(isKbTarget)) return undefined;
       return baseReason;
     }
     return baseReason;
@@ -224,9 +186,11 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
 
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
- *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
- *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
+ *  bash 命令 → 写意图与写目标分开判定（src/roles/bash-write-analysis.ts）：
+ *  重定向目标 / 写 API 实参 / 原位编辑器文件逐条经 resolve+isPlanTarget 校验
+ *  （杀 openspec/changes/../.. 穿越写源码），相对路径按命令的有效工作目录解析。
+ *  源码/src/lib/tests 等写不入——"禁止改动源码"为工具级硬约束，非 prompt 软约束；
+ *  但目标无法解析时只能说"无法确认写入目标"，不得断言越界（2026-11-26 P 卡事故修正）。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
 export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const wsRoot = workspaceRoot.replace(/\/+$/, '');
@@ -244,7 +208,17 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
     const i = segs.indexOf('openspec');
     return i >= 0 && segs[i + 1] === 'changes';
   };
-  const isPlanCmd = (cmd: string) => cmd.includes('openspec/changes');
+  /** 写目标是否落在允许的 plan 目录内。相对路径按命令的有效工作目录解析：
+   *  `cd openspec/changes/x && python3 - <<'EOF' … open('tasks.md','w')` 里的
+   *  tasks.md 相对的是 cd 之后的目录，不是仓库根（2026-11-26 P 卡事故实测）。 */
+  const isPlanTarget = (target: string, cwd: string): boolean => {
+    if (!target) return false;
+    const resolved = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
+    if (!resolved.startsWith(wsRoot + '/')) return false;
+    const segs = resolved.split('/');
+    const i = segs.indexOf('openspec');
+    return i >= 0 && segs[i + 1] === 'changes';
+  };
   return (execution) => {
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
@@ -260,28 +234,31 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
       }
       const target = String(a['path'] ?? a['file_path'] ?? '');
       if (isPlanPath(target)) return undefined;
-      return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
+      return `plan-guard: 写目标 "${target}" 不在 openspec/changes/ 目录内`
+        + '（P 角色只允许写 openspec/changes/<change>/ 下的文件；源码、测试与仓库其它文件不可写）。';
     }
     if (name === 'bash') {
       const cmd = String(a['command'] ?? '');
       if (!cmd) return undefined;
       // Git command text uses the same verb + write-capable-option deny policy as PT/DT/W.
       if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } }, allowPlanGitVerb)) return 'plan-guard: P 禁止 git 操作';
-      // THEN 写意图：增强写标记（写动词 + 无空格重定向 + 解释器 -c/-e + 原地编辑器 -i）
-      // 且不含 plan 路径 → 拒绝；含 plan 标记仍逐条校验实际写目标。
-      if (GUARD_WRITE_INTENT_RE.test(cmd)) {
-        if (!isPlanCmd(cmd)) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
-        // 含 plan 标记仍须验证实际写目标——重定向 >/>> 目标与 writeFileSync(/appendFileSync(
-        // 首个字符串实参，逐条 resolve + isPlanPath（与 write/edit 入口同款判定，杀同款
-        // openspec/changes/../.. 穿越写源码）。任一条目标不通过 → 拒绝。
-        const targets = extractWriteTargets(cmd);
-        if (targets.length === 0) {
-          // 快速防线：命令同时含 openspec/changes 与 .. 但目标解析不出（无法提取）→ fail-closed 拒绝
-          if (cmd.includes('..')) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
-          return undefined; // 无重定向/写 API 目标（如 touch openspec/changes/x）→ 放行（保留 allow 标记语义）
-        }
-        for (const t of targets) {
-          if (!isPlanPath(t)) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
+      // 写意图与写目标是两个事实（2026-11-26 P 卡事故修正）：
+      //  - 解释器 -e/-c 只有在代码里确实出现写 API 时才算写意图；
+      //    `node -e "require('./package.json')"` 是只读探查，不再判越界。
+      //  - heredoc 正文与引号内的 `>` 不是 shell 重定向。
+      //  - 目标解析不出来只能说「无法确认」，不能说「你改了源码」。
+      const analysis = analyzeBashWrite(cmd);
+      if (!analysis.isWrite) return undefined;
+      const cwd = effectiveCommandCwd(cmd, wsRoot);
+      if (analysis.targets.length === 0) {
+        // 写意图成立但目标无法确认：fail-closed，但文案必须说清是「无法确认」。
+        return 'plan-guard: 无法确认该命令的写入目标（P 角色只允许写 openspec/changes/ 下的文件）；'
+          + '请改用 write 工具写 openspec/changes/<change>/ 下的文件，或用只读命令（read/grep/cat）完成探查。';
+      }
+      for (const target of analysis.targets) {
+        if (!isPlanTarget(target, cwd)) {
+          return `plan-guard: 写目标 "${target}" 不在 openspec/changes/ 目录内`
+            + '（P 角色只允许写 openspec/changes/<change>/ 下的文件；源码、测试与仓库其它文件不可写）。';
         }
       }
     }
@@ -427,7 +404,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     if (kbMode === 'local' && deps.taskId && publicationService) {
       const localWriter = defineTool({
         name: 'local_w_write',
-        description: 'Write the bound W publication through the contract-v2 local publication service. Copy the returned page_path, kb_url and publication receipt unchanged into the top-level keys of kanban_complete metadata.',
+        description: 'Write the bound W publication through the contract-v2 local publication service. kanban_complete derives page_path, kb_url and publication from the durable record; metadata may be empty.',
         parameters: {
           pagePath: { type: 'string', required: true },
           content: { type: 'string', required: true },
@@ -704,6 +681,8 @@ export function buildCompletedRoleSessionGuard(
     const taskState = kanban.snapshotSync();
     const task = taskState.tasks.get(taskId);
     if (!task) return 'permission denied: unknown bound task';
+    const chain = taskState.chains.get(task.chainId);
+    if (chain?.executionContractVersion !== 2 && !ROLE_READ_TOOLS.has(name)) return 'legacy-chain-read-only';
     if (task.status === 'done' || task.status === 'archived') {
       if (ROLE_READ_TOOLS.has(name)) return undefined;
       return '任务已完成，当前角色会话权限已终止；请走链级工作流/创建获授权新任务。';
@@ -715,7 +694,6 @@ export function buildCompletedRoleSessionGuard(
       const args = execution.arguments as { taskId?: unknown } | undefined;
       if (args?.taskId !== task.id) return 'permission denied: role session may operate only on its bound task';
     }
-    const chain = taskState.chains.get(task.chainId);
     const publicationPhase = task.assignee === 'w' ? wPublicationPhase(task, taskState) : undefined;
     if (task.assignee === 'w' && chain?.executionContractVersion === 2
       && publicationPhase !== 'w1' && task.status === 'interrupted'

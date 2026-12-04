@@ -1158,13 +1158,14 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     const pages = new Map<string, string>();
     let loseResponse = false;
     let kbUnavailable = false;
+    let readPathTransform = (path: string) => path;
     const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
     const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
     const ctx = {
       get(key: string) {
         if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
         if (key === 'kanban') return { service: svc };
-        if (key === 'wiki') return { search: async () => (remoteUnavailable || kbUnavailable) ? [] : [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
+        if (key === 'wiki') return { baseUrl: 'http://mock', search: async () => (remoteUnavailable || kbUnavailable) ? [] : [...pages.keys()].map(path => ({ path })), write: async (p: string, body: string) => {
           if (remoteUnavailable || kbUnavailable) throw new WikiError('kb-unreachable');
           pages.set(p, body);
           if (loseResponse) { loseResponse = false; throw new Error('response lost after checkpoint write'); }
@@ -1172,7 +1173,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           read: async (p: string) => {
             if (remoteUnavailable || kbUnavailable) throw new WikiError('kb-unreachable');
             if (!pages.has(p)) throw new WikiError('kb-rejected', 404);
-            return { path: p, rawMd: pages.get(p) };
+            return { path: readPathTransform(p), rawMd: pages.get(p) };
           } };
         if (key === 'userQuestions' && acceptance && approvalAvailable) return { ask };
         return undefined;
@@ -1188,7 +1189,8 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           complete: true, missingCapabilities: [],
         }) } : {}),
       } : {});
-    return { svc, registry, ask, pages, loseWriteResponse: () => { loseResponse = true; }, disableKb: () => { kbUnavailable = true; } };
+    return { svc, registry, ask, pages, loseWriteResponse: () => { loseResponse = true; }, disableKb: () => { kbUnavailable = true; },
+      setReadPathTransform: (transform: (path: string) => string) => { readPathTransform = transform; } };
   }
   const EXEC = { agent: {
     session: { header: { agentPreset: 'swarm', cwd: '/ws' } },
@@ -1213,6 +1215,26 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(res.kind).toBe('plan');
       expect((await svc.snapshot()).chains.size).toBe(0); // 零副作用
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rejects a KB URL outside the captured repository before reading it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'restore-url-scope-'));
+    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'restore-url-repo-')));
+    try {
+      const { svc, registry } = setup(dir);
+      const route = registry.find((t) => t.name === 'kanban_route')!;
+      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, cwd: workspaceDir } } } };
+      const result = await route.execute({
+        message: '开工', intent: 'openspec',
+        restoreRef: 'http://mock/#/page/projects/another-repo/checklists/other.md',
+      }, exec) as { approved: boolean; reason?: string };
+      expect(result).toMatchObject({ approved: false, reason: 'restore-ref-invalid' });
+      expect((await svc.snapshot()).chains.size).toBe(0);
+    } finally {
+      planningBySession.clear();
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    }
   });
 
   it("intent 优先于 message 前缀：message='/plan: x' + intent:'learning' → learning 分支", async () => {
@@ -1357,7 +1379,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     }
   });
 
-  it.each(['advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change'] as const)(
+  it.each(['advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change', 'restore-url', 'restore-readback-url', 'restore-path-mismatch'] as const)(
     'routes the semantic draft through the registered save and start tools: %s', async scenario => {
       const dir = mkdtempSync(join(tmpdir(), 'semantic-planning-'));
       const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'semantic-repo-')));
@@ -1371,7 +1393,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         git('commit', '-m', 'Initial runner');
         const initialSha = git('rev-parse', 'HEAD');
         const advance = () => git('commit', '--allow-empty', '-m', 'Unrelated repository update');
-        const { svc, registry, ask, pages, disableKb } = setup(dir, true, scenario !== 'approval-unavailable', scenario === 'open');
+        const { svc, registry, ask, pages, disableKb, setReadPathTransform } = setup(dir, true, scenario !== 'approval-unavailable', scenario === 'open');
         const route = registry.find(tool => tool.name === 'kanban_route')!;
         const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
         let presetAvailable = true;
@@ -1436,18 +1458,24 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         });
         if (scenario === 'cancelled') ask.mockImplementationOnce(async () =>
           ({ answers: [{ id: 'planning-policy-approval', selected: ['取消并保留草稿'] }] }));
+        if (scenario === 'restore-readback-url') setReadPathTransform(path => `http://mock/#/page/${encodeURI(path)}`);
+        if (scenario === 'restore-path-mismatch') setReadPathTransform(path => path.replace(/[^/]+$/, 'other.md'));
         planningBySession.clear();
         OPENSPEC_FIRST_CARD.timeoutMs = 0;
-        const request = { message: '开工', intent: 'openspec', restoreRef: saved.ref };
+        const request = { message: '开工', intent: 'openspec',
+          restoreRef: scenario === 'restore-url' || scenario === 'restore-readback-url'
+            ? `http://mock/#/page/${encodeURI(saved.ref)}` : saved.ref };
         const first = await route.execute(request, exec) as { approved: boolean; chainId: string; specCardId: string; reason?: string };
-        if (scenario !== 'advanced' && scenario !== 'temporary' && scenario !== 'open') {
+        if (scenario !== 'advanced' && scenario !== 'temporary' && scenario !== 'open'
+          && scenario !== 'restore-url' && scenario !== 'restore-readback-url') {
           const reasons = { 'changed-during-confirmation': 'planning-start-stale', cancelled: 'declined',
             'approval-unavailable': 'confirmation-service-unavailable', 'permission-changed': 'planning-start-stale', 'prd-gap': 'checklist-invalid',
-            'runner-unavailable': 'planning-method-unresolved', 'dirty-change': 'planning-dirty-state-changed' };
+            'runner-unavailable': 'planning-method-unresolved', 'dirty-change': 'planning-dirty-state-changed',
+            'restore-path-mismatch': 'checklist-readback-path-mismatch' };
           expect(first).toMatchObject({ approved: false, reason: reasons[scenario] });
           expect((await svc.snapshot()).chains.size).toBe(0);
           expect(ask).toHaveBeenCalledTimes(scenario === 'prd-gap' || scenario === 'approval-unavailable'
-            || scenario === 'runner-unavailable' || scenario === 'dirty-change' ? 0 : 1);
+            || scenario === 'runner-unavailable' || scenario === 'dirty-change' || scenario === 'restore-path-mismatch' ? 0 : 1);
           expect(extractChecklistJson(pages.get(saved.ref)!)?.status).toBe('draft');
           return;
         }

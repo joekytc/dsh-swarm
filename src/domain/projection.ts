@@ -15,6 +15,7 @@ import {
 import { applyAcceptanceEvent } from './acceptance-projection.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
+import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 
 function empty(): BoardState {
   return {
@@ -368,7 +369,10 @@ function validateBlockedDispositionReceipt(
     if (!previousIdentity || !isRecord(evidence)
       || (!isLegacyEvidence && !isCurrentEvidence && !isExtendedEvidence)
       || evidence.sessionId !== previousIdentity.sessionId || evidence.agentId !== previousIdentity.sessionId
-      || (isExtendedEvidence && evidence.agentPresence !== 'present')
+      || (isExtendedEvidence && evidence.agentPresence !== 'present'
+        && !(receipt.condition?.kind === 'runtime-environment-continue-requested' && evidence.agentPresence === 'absent'
+          && Array.isArray(evidence.terminalSessionIds) && evidence.terminalSessionIds.length === 0
+          && Array.isArray(evidence.drainedContinuableChildIds) && evidence.drainedContinuableChildIds.length === 0))
       || (isLegacyEvidence && typeof evidence.joinedProgressingChildren !== 'boolean')) {
       throw new Error('projection: blocked disposition Host evidence is not bound to the stopped Agent');
     }
@@ -416,7 +420,9 @@ function validateBlockedDispositionReceipt(
       ? matchesPersistedOcrCondition(state, task, blockEvent, condition)
       : condition.kind === 'runtime-stale-reclaimed'
         ? matchesPersistedStaleReclaimCondition(state, task, blockEvent, condition)
-        : false;
+        : condition.kind === 'runtime-environment-continue-requested'
+          ? matchesPersistedEnvironmentCondition(task, blockEvent, condition)
+          : false;
     if (!valid) throw new Error('projection: blocked disposition condition evidence is invalid or stale');
   }
   if (Object.hasOwn(raw, 'revisionApproval')) {
@@ -533,6 +539,13 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
     // Confirmation reason is an audit record; chain remains awaiting until merge success.
     case 'chain/merge-confirmed': {
       if (!state.chains.has(ev.chainId)) throw new Error('projection: unknown chain ' + ev.chainId);
+      break;
+    }
+    case 'chain/closeout-stage': {
+      if (!state.chains.has(ev.chainId) || ev.author !== 'system'
+        || !['audit-verified', 'intent', 'remote-uncertain', 'remote-verified', 'workspace-synced', 'cleanup-completed'].includes(String(ev.payload['stage']))) {
+        throw new Error('projection: invalid closeout stage');
+      }
       break;
     }
     case 'chain/root-task-set': {

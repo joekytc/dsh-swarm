@@ -8,6 +8,7 @@ import {
   ContractPublicationService,
   readAuthoritativeGitDelivery,
   resolveTrustedPublicationContext,
+  verifyCompletedW3Publication,
   type PublicationWriter,
   type TrustedGitEvidence,
 } from '../../src/services/contract-publication.js';
@@ -17,6 +18,7 @@ import { sha256Utf8 } from '../../src/domain/tdd-plan-fingerprint.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+import { ChainAuditor } from '../../src/dispatcher/chain-auditor.js';
 import { installRoleTools } from '../../src/roles/toolsets.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { buildPhaseInstruction } from '../../src/dispatcher/phase-model.js';
@@ -343,17 +345,20 @@ describe('trusted v2 publication coordinator', () => {
     expect(pages.size).toBe(1);
   });
 
-  it('refuses changed W2 notes while a previous page remains uncertain', async () => {
-    const fixture = await w2Fixture();
+  it.each(['w2', 'w3'] as const)('refuses changed %s notes while a previous page remains uncertain', async phase => {
+    const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     let writes = 0;
     const writer: PublicationWriter = {
       baseUrl: 'https://kb.example.test',
       async write() { writes++; throw new Error('unknown write result'); },
       async read() { throw new Error('unavailable'); },
     };
-    const publication = new ContractPublicationService({ kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote' });
+    const publication = new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
+    });
     await expect(publication.publishForTask(fixture.task.id, '# first\n', writer)).rejects.toThrow();
-    await expect(publication.publishForTask(fixture.task.id, '# different\n', writer)).rejects.toThrow(/different W2 publication.*pending/i);
+    await expect(publication.publishForTask(fixture.task.id, '# different\n', writer)).rejects.toThrow(/different W[23] publication.*pending/i);
     expect(writes).toBe(1);
     expect([...fixture.service.snapshotSync().contracts!.pendingPublications.values()].filter(item => item.taskId === fixture.task.id)).toHaveLength(1);
   });
@@ -379,19 +384,26 @@ describe('trusted v2 publication coordinator', () => {
       .toEqual(receipt.publication);
   });
 
-  it('keeps W2 fail-closed when the caller drops the trusted publication receipt', async () => {
-    const fixture = await w2Fixture();
+  it.each(['w2', 'w3'] as const)('completes %s from the durable receipt without a model echo', async phase => {
+    const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const tools = await localPublicationTools(fixture);
     const receipt = await tools.publish('# published without a complete echo\n');
-    await expect(tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url }))
-      .rejects.toThrow(/publication.*required/);
+    await tools.complete({});
     const state = fixture.service.snapshotSync();
-    // S2: a missing publication receipt is correctable input evidence.
-    expect(state.tasks.get(fixture.task.id)?.status).toBe('running');
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('done');
+    expect(state.handoffs.get(fixture.task.id)?.metadata).toMatchObject({
+      page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication,
+    });
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
-    const rejection = state.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
-    expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
-    expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/completed')).toEqual([]);
+  });
+
+  it('rejects W completion without a publication or with a false echoed receipt', async () => {
+    const fixture = await w2Fixture();
+    const tools = await localPublicationTools(fixture);
+    await expect(tools.complete({})).rejects.toThrow();
+    await tools.publish('# recorded\n');
+    await expect(tools.complete({ page_path: 'wiki/sources/forged.md' })).rejects.toThrow();
+    expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('running');
   });
 
   it('completes W3 with a trusted tool receipt and renders its optional structured report', async () => {
@@ -757,6 +769,40 @@ describe('trusted v2 publication coordinator', () => {
     expect(sink.calls).toEqual({ write: 1, read: 1 });
   });
 
+  it('independently checks the completed W3 source and rejects a missing review artifact', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const sink = memoryWriter();
+    await new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+      readGitEvidence: async () => fixture.git,
+    }).publishForTask(fixture.task.id, '# canonical final\n', sink.writer);
+    const snapshot = fixture.service.snapshotSync();
+    const state = {
+      ...snapshot,
+      tasks: new Map(snapshot.tasks).set(fixture.task.id, { ...fixture.task, status: 'done' as const }),
+    };
+    const input = { state, taskId: fixture.task.id, artifacts: fixture.artifacts, readPage: sink.writer.read, readGitEvidence: async () => fixture.git };
+    expect(await verifyCompletedW3Publication(input)).toBe(true);
+    expect(await verifyCompletedW3Publication({ ...input, readPage: async path => ({ path, rawMd: 'changed' }) })).toBe(false);
+    expect(await verifyCompletedW3Publication({ ...input, readPage: async () => { throw new Error('unavailable'); } })).toBe(false);
+    const auditor = new ChainAuditor({
+      kanban: { snapshot: async () => state } as unknown as KanbanService,
+      workspacesRoot: '/nonexistent-dsh-audit-test',
+      verifyPublication: async () => verifyCompletedW3Publication(input),
+    });
+    expect((await auditor.check(fixture.task.chainId)).filter(item => item.source === 'contract-publication')).toHaveLength(0);
+    const review = state.contracts!.reviews.get(fixture.dt.id)!;
+    fixture.artifacts.json.delete(review.result.path);
+    expect(await verifyCompletedW3Publication(input)).toBe(false);
+    expect((await auditor.check(fixture.task.chainId)).filter(item => item.source === 'contract-publication')).toHaveLength(1);
+    const failingAuditor = new ChainAuditor({
+      kanban: { snapshot: async () => state } as unknown as KanbanService,
+      workspacesRoot: '/nonexistent-dsh-audit-test',
+      verifyPublication: async () => { throw new Error('unavailable'); },
+    });
+    expect((await failingAuditor.check(fixture.task.chainId)).filter(item => item.source === 'contract-publication')).toHaveLength(1);
+  });
+
   it('rejects W3 when the final D commit is not verified in the worktree', async () => {
     const fixture = await acceptedW3Fixture();
     const sink = memoryWriter();
@@ -865,8 +911,8 @@ describe('trusted v2 publication coordinator', () => {
    *  service must rebuild the same canonical content before comparing it to
    *  the durable page, instead of treating the appended system snapshot as a
    *  mismatch. */
-  it('recovers an uncertain W2 page when retry supplies only the original notes', async () => {
-    const fixture = await w2Fixture();
+  it.each(['w2', 'w3'] as const)('recovers an uncertain %s page when retry notes change', async phase => {
+    const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const pages = new Map<string, string>();
     let writes = 0;
     let readable = false;
@@ -884,9 +930,12 @@ describe('trusted v2 publication coordinator', () => {
     };
     const service = new ContractPublicationService({
       kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+      ...('git' in fixture ? { readGitEvidence: async () => fixture.git } : {}),
     });
     const taskId = fixture.task.id;
     await expect(service.publishForTask(taskId, '# plan\n', writer)).rejects.toThrow(/readback/i);
+    const pending = [...fixture.service.snapshotSync().contracts!.pendingPublications.values()]
+      .find(record => record.taskId === taskId)!;
     readable = true;
 
     // The retry carries only the original notes. The earlier written checkpoint
@@ -895,9 +944,82 @@ describe('trusted v2 publication coordinator', () => {
 
     expect(writes).toBe(1);
     expect(result.publication.pagePath).toBeDefined();
-    expect(result.publication.sourceRefs).toEqual([
-      fixture.service.snapshotSync().contracts!.active.get(fixture.chainId)!.planRef!,
-    ]);
+    expect(result.publication.sourceRefs).toEqual(pending.sourceRefs);
+    expect(result.pagePath).toBe(pending.pagePath);
+  });
+
+  /** Remote KB readers append one trailing newline to the stored page. The
+   *  recovery comparison must tolerate that storage detail without rewriting
+   *  the page or weakening the digest gate. */
+  it('closes the W2 receipt when readback has one extra trailing newline', async () => {
+    const fixture = await w2Fixture();
+    const pages = new Map<string, string>();
+    let writes = 0;
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write(pagePath, content) {
+        writes++;
+        pages.set(pagePath, content);
+        return { path: pagePath };
+      },
+      async read(pagePath) {
+        return { path: pagePath, rawMd: (pages.get(pagePath) ?? '') + '\n' };
+      },
+    };
+    const service = new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+    });
+    const taskId = fixture.task.id;
+    await service.publishForTask(taskId, '# plan\n', writer);
+
+    const state = fixture.service.snapshotSync();
+    const publication = state.contracts!.publications.get(taskId)!;
+    expect(publication.result.complete).toBe(true);
+    expect(publication.result.path).toBe(publication.pagePath);
+    expect(writes).toBe(1);
+    const pending = [...state.contracts!.pendingPublications.values()]
+      .find(entry => entry.taskId === taskId && entry.phase === 'w2');
+    expect(pending?.step).toBe('verified');
+  });
+
+  /** Production incident: retry carried a different full handoff rendering
+   *  (21KB), while the durable written checkpoint / live page were the
+   *  authoritative 31KB canonical W2 page. Recovery must use the written
+   *  checkpoint, not require the retry to reproduce its exact content. */
+  it('recovers from a durable written checkpoint when the retry content differs', async () => {
+    const fixture = await w2Fixture();
+    const pages = new Map<string, string>();
+    let writes = 0;
+    let readable = false;
+    const writer: PublicationWriter = {
+      baseUrl: 'https://kb.example.test',
+      async write(pagePath, content) {
+        writes++;
+        pages.set(pagePath, content);
+        return { path: pagePath };
+      },
+      async read(pagePath) {
+        if (!readable) throw new Error('readback unavailable');
+        const content = pages.get(pagePath)!;
+        return { path: pagePath, rawMd: content };
+      },
+    };
+    const service = new ContractPublicationService({
+      kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote',
+    });
+    const taskId = fixture.task.id;
+    await expect(service.publishForTask(taskId, '# canonical notes\n', writer)).rejects.toThrow(/readback/i);
+    readable = true;
+
+    const result = await service.publishForTask(taskId, '# a completely different retry rendering\n', writer);
+    const state = fixture.service.snapshotSync();
+    const publication = state.contracts!.publications.get(taskId)!;
+    expect(writes).toBe(1);
+    expect(result.publication).toEqual(publication);
+    expect(publication.result.complete).toBe(true);
+    expect(publication.result.path).toBe(publication.pagePath);
+    expect([...state.contracts!.pendingPublications.values()]
+      .find(entry => entry.taskId === taskId && entry.phase === 'w2')?.step).toBe('verified');
   });
 
   it('rejects Git delivery without trusted chain repository policy before probing', async () => {

@@ -79,6 +79,15 @@ export declare function validateReviewModeEvidence(value: unknown, reviewEvidenc
 export declare function requiredDeliveryKeys(assignee: Role, mode: TaskMode): string[];
 /** v2：pt_decision 结构校验（needed 布尔必填；needed=true 时 reason 必填）。返回缺失键列表。
  *  2026-09-21：metadata 非对象（双重编码字符串）时报类型真因，不产生误导性 'pt_decision' 缺键文案。 */
+/**
+ * 取一条缺失项对应的**字段名**。
+ *
+ * `missingDeliveryKeys` / `missingChecklistContractKeys` 的返回值可能是
+ * 「字段名」也可能是「字段名 + 括号说明」（如 `kb_url (host 前缀必须为 …)`），
+ * 历史上调用方把整个字符串当字段名拼进 `metadata.${key}`，产出不存在的字段，
+ * 模型照着补永远补不上（2026-11-26 P 卡）。这里只切出真实字段名。
+ */
+export declare function deliveryFieldName(entry: string): string;
 export declare function missingPtDecisionKeys(handoff: Handoff | undefined): string[];
 /** 缺失的交付键（存在但为空的字符串/非字符串均视为缺失；pt_decision 走结构校验透传细粒度键）。
  *  可选 kbUrlBase：提供时对 w:kb 的 kb_url 做 host 前缀硬校验（防 LLM 手写错域名）、对 page_path 做

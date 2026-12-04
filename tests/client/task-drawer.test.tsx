@@ -29,6 +29,71 @@ function renderDetail(over: Partial<Parameters<typeof TaskDrawer>[0]> = {}) {
 }
 
 describe('TaskDrawer', () => {
+  it('shows the persisted completion receipt without inventing a next step', () => {
+    renderDetail();
+    const receipt = screen.getByRole('region', { name: '完成回执' });
+    expect(receipt.textContent).toContain('synced');
+    expect(receipt.textContent).toContain('下一处理方：未知（无持久路由记录）');
+    expect(receipt.textContent).not.toContain('整链完成');
+  });
+
+  it.each([
+    ['d', 'execute'], ['dt', 'review-impl'], ['w', 'kb'],
+  ] as const)('shows the persisted receipt for %s/%s', (assignee, mode) => {
+    renderDetail({ task: { ...task, assignee, mode } });
+    expect(screen.getByRole('region', { name: '完成回执' }).textContent).toContain(handoff.summary);
+  });
+
+  it('does not show a completion receipt for an unfinished task', () => {
+    renderDetail({ task: { ...task, status: 'running' }, handoff: null });
+    expect(screen.queryByRole('region', { name: '完成回执' })).toBeNull();
+  });
+
+  it('continues an interrupted card using its current runtime action', async () => {
+    const onAction = vi.fn().mockResolvedValue({ ok: true });
+    const target = { kind: 'task' as const, chainId: 'ch_1', taskId: 't_1' };
+    renderDetail({ task: { ...task, status: 'interrupted' }, continueAction: { target, interruptionId: 'interrupt-1' }, onAction });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'continue', taskId: 't_1', target, expectedInterruptionId: 'interrupt-1', requestId: expect.any(String),
+    }));
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+  });
+
+  it('reuses the request id after a continuation error', async () => {
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ok: true });
+    renderDetail({
+      task: { ...task, status: 'interrupted' },
+      continueAction: { target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'interrupt-1' },
+      onAction,
+    });
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(await screen.findByText(/继续失败/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
+    expect(onAction.mock.calls[1]![0].requestId).toBe(onAction.mock.calls[0]![0].requestId);
+  });
+
+  it('does not expose continue without a current action or on a read-only card', () => {
+    const { rerender } = renderDetail({ task: { ...task, status: 'interrupted' } });
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    rerender(<TaskDrawer task={{ ...task, status: 'interrupted' }} chain={chain} events={events} handoff={null}
+      parentHandoffs={[]} specCard={specCard} upstream={[]} downstream={[]} onComment={() => {}} onAction={() => {}} onClose={() => {}}
+      readOnly continueAction={{ target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'interrupt-1' }} />);
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+  });
+
+  it('submits the sole supported recovery action for a V2 blocked task', async () => {
+    const onAction = vi.fn().mockResolvedValue(undefined);
+    renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'epoch' }, dispositions: ['continue'], onAction });
+    fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
+    expect(screen.getAllByRole('radio')).toHaveLength(1);
+    expect(screen.getByRole('radio', { checked: true })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('补充说明'), { target: { value: '服务已恢复' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ disposition: 'continue', expectedBlockEpochId: 'epoch' }));
+    expect(await screen.findByText(/已解除阻塞/)).toBeTruthy();
+  });
   it('renders overview first and exposes all five tabs', () => {
     renderDetail();
     expect(screen.getByRole('tab', { name: '概览', selected: true })).toBeTruthy();
@@ -39,7 +104,7 @@ describe('TaskDrawer', () => {
   it('shows structured handoff evidence and approved spec as read-only', () => {
     renderDetail();
     fireEvent.click(screen.getByRole('tab', { name: '交接' }));
-    expect(screen.getByText('synced')).toBeTruthy();
+    expect(screen.getAllByText('synced').length).toBeGreaterThan(0);
     expect(screen.getByText((content) => content.includes('a.md'))).toBeTruthy();
     fireEvent.click(screen.getByRole('tab', { name: '规格' }));
     expect(screen.getAllByText(/Problem/).length).toBeGreaterThan(0);

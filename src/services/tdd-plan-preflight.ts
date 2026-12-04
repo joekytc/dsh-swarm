@@ -327,10 +327,6 @@ async function showAt(repoDir: string, sha: string, path: string): Promise<strin
   } catch { return null; }
 }
 
-async function readAt(repoDir: string, path: string): Promise<string | null> {
-  try { return await readFile(`${repoDir}/${path}`, 'utf8'); } catch { return null; }
-}
-
 function sourceAnchorExists(sourcePath: string, content: string, anchor: string): boolean {
   if (sourcePath !== 'package.json') return content.includes(anchor);
   if (!content.trimStart().startsWith('{')) return false;

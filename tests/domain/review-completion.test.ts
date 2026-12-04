@@ -7,7 +7,8 @@ import { contractFixture } from '../helpers/contract-fixtures.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
-import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+import { resolveCurrentReviewTarget, resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+import { prepareContractReviewCompletion } from '../../src/domain/review-completion.js';
 import { countReviewReworks, nextContractAction, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
@@ -26,6 +27,100 @@ async function fixture(options?: Parameters<typeof reviewCompletionFixture>[0]) 
 }
 
 describe('T09 production DT review completion', () => {
+  it('accepts current DT recheck evidence and rejects a different delivery commit', async () => {
+    const f = await fixture();
+    const state = f.service.snapshotSync();
+    const source = [...state.contracts!.runs.values()].find(run => run.origin === 'd-gate')!;
+    const id = 'dt-recheck-current';
+    const run = { ...source, id, taskId: f.dt.id, sessionId: f.dt.sessionId, origin: 'dt-recheck' as const };
+    state.contracts!.runs.set(id, run);
+    state.contracts!.assessments.set('dt-recheck-assessment', {
+      id: 'dt-recheck-assessment', runId: id, category: 'satisfied', producer: 'system-adapter',
+      failureObligationIds: [], authorTaskId: null, authorSessionId: f.dt.sessionId,
+      caseCount: 1, observedFiles: [], explanation: 'Recheck passed.',
+      evidenceRefs: [{ id: `${id}:stdout`, artifact: run.stdout }, { id: `${id}:stderr`, artifact: run.stderr }],
+    });
+    const refs = [id, `${id}:stdout`, `${id}:stderr`];
+    const payload = f.accepted({ evidenceRefs: refs });
+    payload.metadata.reviewMode = { actual: 'direct', engineStatus: 'unavailable', evidenceRefs: [id] };
+    const input = {
+      task: f.dt, state, handoff: payload, artifacts: f.artifacts,
+      resolveContext: (task: typeof f.dt, board: typeof state) => resolveReviewDeliveryContext(board, task, 'dt'),
+      resolveTarget: (board: typeof state, task: typeof f.dt) => resolveCurrentReviewTarget(board, task, 'dt'),
+    };
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: true });
+    state.contracts!.runs.set(id, { ...run, after: { ...run.after, headSha: 'b'.repeat(40) } });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
+    state.contracts!.runs.set(id, { ...run, taskId: 'another-task' });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
+    state.contracts!.runs.set(id, run);
+    const assessment = state.contracts!.assessments.get('dt-recheck-assessment')!;
+    state.contracts!.assessments.set('dt-recheck-stale', {
+      ...assessment, id: 'dt-recheck-stale', category: 'stale',
+    });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
+    state.contracts!.assessments.delete('dt-recheck-stale');
+    state.contracts!.assessments.set('dt-recheck-failed', {
+      ...assessment, id: 'dt-recheck-failed', category: 'true-test-failure',
+    });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
+    state.contracts!.assessments.delete('dt-recheck-failed');
+    state.contracts!.assessments.set(assessment.id, {
+      ...assessment, evidenceRefs: [{ id: `${id}:stdout`, artifact: { ...run.stdout, complete: false } }],
+    });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
+  });
+
+  it('uses the target persisted at the current DT attempt when metadata omits it', async () => {
+    const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.dt.id };
+    const round = await f.service.openRuntimeRound(target);
+    const identity = await f.service.reserveRuntimeAttempt(target, round.id);
+    const payload = f.accepted();
+    const reviewTarget = payload.metadata.review_evidence.target;
+    await f.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [], reviewTarget,
+    });
+    const service = new KanbanService(
+      new FileEventStore(f.eventDir), undefined, undefined,
+      (task, state) => resolveReviewDeliveryContext(state, task, 'dt'),
+    );
+    service.setContractArtifactStore(f.artifacts);
+    const descriptor = await service.completionDescriptor(f.dt.id, 'dt', { boundTaskId: f.dt.id });
+    expect(descriptor['skeleton']).toMatchObject({ review_evidence: expect.not.objectContaining({ target: expect.anything() }) });
+    expect(JSON.stringify((descriptor['properties'] as Record<string, unknown>)['review_evidence']))
+      .not.toMatch(/"required":\[[^\]]*"target"/);
+    const { target: _omitted, ...review } = payload.metadata.review_evidence;
+    const handoff = { ...payload, metadata: { ...payload.metadata, review_evidence: review } };
+    const preflight = await service.preflightCompletion(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id });
+    expect(preflight.ok).toBe(true);
+    await expect(service.completeTask(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id }))
+      .resolves.toMatchObject({ status: 'done' });
+    expect(service.snapshotSync().contracts?.reviews.get(f.dt.id)?.target).toEqual(reviewTarget);
+  });
+
+  it('does not bind a DT review to a different or changed target', async () => {
+    const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.dt.id };
+    const round = await f.service.openRuntimeRound(target);
+    const identity = await f.service.reserveRuntimeAttempt(target, round.id);
+    const payload = f.accepted();
+    const reviewTarget = payload.metadata.review_evidence.target;
+    await f.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [], reviewTarget,
+    });
+    const wrong = f.accepted({ target: { ...reviewTarget, codeDigest: 'd'.repeat(64) } });
+    expect((await f.service.preflightCompletion(f.dt.id, wrong, 'dt', { boundTaskId: f.dt.id })).ok).toBe(false);
+    await expect(f.service.completeTask(f.dt.id, wrong, 'dt', { boundTaskId: f.dt.id }))
+      .rejects.toThrow(/review target/);
+    await f.appendRun({ id: 'changed-review-run', digest: canonical('changed-review-target') });
+    const { target: _omitted, ...review } = payload.metadata.review_evidence;
+    const handoff = { ...payload, metadata: { ...payload.metadata, review_evidence: review } };
+    expect((await f.service.preflightCompletion(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id })).ok).toBe(false);
+    await expect(f.service.completeTask(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id }))
+      .rejects.toThrow(/review target/);
+    expect(f.service.snapshotSync().events.some(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toBe(false);
+  });
   it.each(['accepted', 'accepted-with-approved-gaps'] as const)(
     'persists %s and appends the review before exactly one task completion',
     async acceptance => {

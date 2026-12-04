@@ -19,6 +19,14 @@ describe('WikiVaultClient', () => {
     const page = await client.read('projects/x');
     expect(page.rawMd).toBe('# X');
   });
+  it('normalizes a singleton path array returned by wiki-server', async () => {
+    mockFetch(200, { path: ['projects/x'], rawMd: '# X' });
+    await expect(new WikiVaultClient(() => cfg).read('projects/x')).resolves.toEqual({ path: 'projects/x', rawMd: '# X' });
+  });
+  it.each([[], ['projects/x', 'projects/y'], [42], null])('rejects invalid readback path %j', async path => {
+    mockFetch(200, { path, rawMd: '# X' });
+    await expect(new WikiVaultClient(() => cfg).read('projects/x')).rejects.toMatchObject({ code: 'kb-rejected' });
+  });
   it('searches', async () => {
     mockFetch(200, { query: 'q', results: [{ path: 'p', title: 't', score: 1 }] });
     const client = new WikiVaultClient(() => cfg);

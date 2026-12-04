@@ -51,7 +51,12 @@ export class WikiVaultClient {
   }
 
   async read(pagePath: string, signal?: AbortSignal): Promise<{ path: string; rawMd: string }> {
-    return this.request('GET', '/api/pages/' + encodeURIComponent(pagePath), undefined, signal);
+    const page = await this.request<{ path?: unknown; rawMd?: unknown }>('GET', '/api/pages/' + encodeURIComponent(pagePath), undefined, signal);
+    const path = Array.isArray(page?.path) && page.path.length === 1 ? page.path[0] : page?.path;
+    if (typeof path !== 'string' || !path || typeof page?.rawMd !== 'string') {
+      throw new WikiError('kb-rejected', undefined, 'wiki-vault invalid page response');
+    }
+    return { path, rawMd: page.rawMd };
   }
 
   async write(pagePath: string, content: string, signal?: AbortSignal): Promise<{ path: string }> {

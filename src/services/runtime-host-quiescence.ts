@@ -42,6 +42,7 @@ export interface RuntimeQuiescenceHost {
     wait(id: string, timeoutMs: number, owner: string): Promise<{ id: string; owner?: string; status: string }>;
   };
   subagents: {
+    drainChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
     drainContinuableChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
     listDescendants(rootSessionId: string): Promise<RuntimeQuiescenceDescendant[]>;
   };
@@ -293,7 +294,8 @@ export async function quiesceRuntimeAgent(
     children.push(descendant);
     continuableChildrenByParent.set(descendant.parentId, children);
   }
-  if (continuableChildrenByParent.size > 0 && typeof host.subagents.drainContinuableChildren !== 'function') {
+  const drainChildren = host.subagents.drainChildren ?? host.subagents.drainContinuableChildren;
+  if (continuableChildrenByParent.size > 0 && typeof drainChildren !== 'function') {
     throw new Error('runtime host quiescence: continuable child drain is unavailable');
   }
   const agentById = new Map([[agent.id, agent], ...liveDescendantAgents.map(child => [child.id, child] as const)]);
@@ -310,7 +312,7 @@ export async function quiesceRuntimeAgent(
     }
     const childIds = children.map(child => child.id);
     await settleWithin(
-      host.subagents.drainContinuableChildren!(parent, childIds),
+      drainChildren!.call(host.subagents, parent, childIds),
       timeoutMs,
       `continuable children of ${parentId} close`,
     );

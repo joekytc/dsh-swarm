@@ -16,7 +16,7 @@ export const CHAIN_FILTERS: readonly ChainFilter[] = ['executing', 'awaiting-mer
 
 export const CHAIN_FILTER_LABEL: Record<ChainFilter, string> = {
   executing: '执行中',
-  'awaiting-merge-confirm': '待确认合入',
+  'awaiting-merge-confirm': '合入待处理',
   blocked: '阻塞',
   failed: '失败',
   completed: '已完成',
@@ -692,12 +692,73 @@ export interface ChainWorkflowView {
   chain: Chain;
   tasks: TaskCardView[];
   blockedSummary: string | null;
+  mergeWarnings: string[];
+  closeoutStatus: string | null;
   /** D23：链完成验收核对视图（completed 链若存在未确认的 audit-warning，UI 阻塞最终汇报）。 */
   audit: { warned: boolean; confirmed: boolean; evidenceCount: number; evidence: AuditEvidence[] } | null;
   /** Task 8A：链级人工验收视图；null=该链没有人工验收项。 */
   acceptance: ChainAcceptanceView | null;
   sortRank: number;
   lastActivityAt: number;
+}
+
+function closeoutViewOf(chainId: string, tasks: readonly Task[], events: readonly KanbanEvent[]): { warnings: string[]; status: string | null } {
+  let mergeFailure: string | null = null;
+  let syncFailure: string | null = null;
+  let status: string | null = null;
+  let remoteVerified = false;
+  let currentBinding: string | null = null;
+  let currentTaskId: string | null = null;
+  const cleanupFailures = new Set<string>();
+  const deliveryIds = new Set(tasks.filter(task => task.assignee === 'd').map(task => task.id));
+  for (const event of [...events].sort((left, right) => left.seq - right.seq)) {
+    if (event.chainId !== chainId || !event.taskId || !deliveryIds.has(event.taskId)
+      || event.author !== 'system') continue;
+    if (event.kind === 'chain/closeout-stage') {
+      const binding = event.payload['binding'];
+      if (!isRecord(binding) || !['repoDir', 'targetBranch', 'featureBranch', 'worktreeDir', 'deliveryCommit']
+        .every(key => nonBlank(binding[key]))) continue;
+      const identity = `${event.taskId}:${stableJson(binding)}`;
+      if (currentBinding !== null && currentBinding !== identity) {
+        mergeFailure = null;
+        syncFailure = null;
+        cleanupFailures.clear();
+        remoteVerified = false;
+        status = null;
+      }
+      currentBinding = identity;
+      currentTaskId = event.taskId;
+      switch (event.payload['stage']) {
+        case 'remote-uncertain':
+          status = '远端合入结果待核验';
+          remoteVerified = false;
+          break;
+        case 'remote-verified':
+          status = '远端已合入，本地同步待处理';
+          remoteVerified = true;
+          mergeFailure = null;
+          break;
+        case 'workspace-synced':
+          status = '远端已合入，本地已同步，清理待处理';
+          syncFailure = null;
+          break;
+        case 'cleanup-completed':
+          status = '远端已合入，本地已同步，临时资源已清理';
+          cleanupFailures.clear();
+          break;
+      }
+      continue;
+    }
+    if (event.kind !== 'task/commented') continue;
+    if (currentTaskId !== null && event.taskId !== currentTaskId) continue;
+    const body = event.payload['body'];
+    if (typeof body !== 'string') continue;
+    if (body.startsWith('[merge-failed]')) mergeFailure = `${remoteVerified ? '收尾异常' : '合入未确认'}：${body.slice('[merge-failed]'.length).trim()}`;
+    else if (body.startsWith('[merge-done]')) mergeFailure = null;
+    else if (body.startsWith('[ff-conflict]')) syncFailure = `本地同步异常：${body.slice('[ff-conflict]'.length).trim()}`;
+    else if (body.startsWith('[merge-cleanup-failed]')) cleanupFailures.add(`清理异常：${body.slice('[merge-cleanup-failed]'.length).trim()}`);
+  }
+  return { warnings: [mergeFailure, syncFailure, ...cleanupFailures].filter((value): value is string => value !== null), status };
 }
 
 export interface ChainAcceptanceView {
@@ -948,11 +1009,14 @@ export function deriveWorkflowBoard(
       if (ev.chainId === chain.id) lastActivityAt = Math.max(lastActivityAt, ev.at);
     }
     const auditRec = state.auditWarnings.get(chain.id);
+    const closeout = closeoutViewOf(chain.id, chainTasks, state.events);
     views.push({
       chain,
       sortRank: sortRankOf(chain, chainTasks),
       lastActivityAt,
       blockedSummary: blockedSummary(chain.id, state),
+      mergeWarnings: closeout.warnings,
+      closeoutStatus: closeout.status,
       audit: auditRec
         ? {
             warned: true,
@@ -970,7 +1034,8 @@ export function deriveWorkflowBoard(
         activityLabel: activityLabel(task, state, opts.now),
         // D15/D17：阻塞/失败任务优先展示阻塞原因，其余展示父依赖
         dependencyLabel: task.status === 'blocked' || task.status === 'failed'
-          ? blockedSummary(chain.id, state) ?? ''
+          ? String(state.events.findLast(event => event.taskId === task.id
+            && event.kind === (task.status === 'blocked' ? 'task/blocked' : 'task/failed'))?.payload['reason'] ?? blockedSummary(chain.id, state) ?? '')
           : task.parents.map((id) => state.tasks.get(id)?.title ?? id).join(', '),
         lineState: lineStateOf(task, opts.selectedTaskId),
         selected: task.id === opts.selectedTaskId,

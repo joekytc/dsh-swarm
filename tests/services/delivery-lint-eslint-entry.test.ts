@@ -16,7 +16,7 @@ import { approvedPolicyAdmission, persistFixtureAcceptanceDecision, seedV2TaskSt
 
 describe('delivery lint entry without a trusted coverage runner', () => {
   it.each(['generic', 'unavailable'] as const)(
-    'rejects %s and records the requested files without claiming coverage',
+    'rejects %s without treating it as an agent-correctable lint finding',
     { timeout: 30_000 },
     async scenario => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-lint-entry-')));
@@ -115,22 +115,18 @@ describe('delivery lint entry without a trusted coverage runner', () => {
         worktreeDir: anchor.worktreeDir, branch: anchor.branch, commitHash, policyRef: ref, planRef: fixture.plan.ref,
       });
       expect(verdict.kind).toBe('fail');
-      expect(verdict.reason).toContain(scenario === 'generic'
-        ? 'delivery-lint-coverage-unverified' : 'host shell runner is unavailable');
+      expect(verdict.reason).toContain('delivery-lint-coverage-unverified');
       expect(verdict.evidenceRefs).toHaveLength(1);
       const evidence = artifacts.json.get(verdict.evidenceRefs[0]!.split('@')[0]!) as {
         decision: string; requestedFiles: string[];
-        result?: { coverage: string; exitCode: number | null; stdout?: { text: string } };
+        result?: { coverage: string; exitCode: number | null; unavailable: boolean; outputComplete: boolean };
       };
       expect(evidence).toMatchObject({
         decision: 'fail',
         requestedFiles: ['first file.js', 'second.js'],
-        result: { coverage: 'unverified', exitCode: scenario === 'generic' ? 0 : null },
+        result: { coverage: 'unverified', exitCode: null, unavailable: true, outputComplete: false },
       });
       expect(evidence.result).not.toHaveProperty('files');
-      if (scenario === 'generic') {
-        expect(evidence.result?.stdout?.text).toBe('lint runner completed\n');
-      }
     },
   );
 });

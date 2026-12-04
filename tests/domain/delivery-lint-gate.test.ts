@@ -50,6 +50,45 @@ describe('delivery lint gate', () => {
     })).toMatchObject({ kind: 'fail' });
   });
 
+  it('passes only when JSON coverage names every changed file with zero findings', () => {
+    expect(judgeDeliveryLint({
+      changedFiles: ['src/a.ts', 'src/b.ts'],
+      command: ['npm', 'run', 'lint'],
+      runner: 'eslint-json',
+    }, {
+      exitCode: 0,
+      errors: 0,
+      warnings: 0,
+      unavailable: false,
+      outputComplete: true,
+      outputTail: '',
+      files: [
+        { path: 'src/a.ts', errors: 0, warnings: 0 },
+        { path: 'src/b.ts', errors: 0, warnings: 0 },
+      ],
+    })).toMatchObject({ kind: 'pass' });
+  });
+
+  it('rejects incomplete per-file coverage and lint findings', () => {
+    const base = {
+      exitCode: 0,
+      errors: 0,
+      warnings: 0,
+      unavailable: false,
+      outputComplete: true,
+      outputTail: '',
+      files: [{ path: 'src/a.ts', errors: 0, warnings: 0 }],
+    };
+    const twoFiles = { ...scope, changedFiles: ['src/a.ts', 'src/b.ts'] };
+    expect(judgeDeliveryLint(twoFiles, base)).toMatchObject({
+      kind: 'fail', code: 'coverage-unverified',
+    });
+    expect(judgeDeliveryLint(scope, {
+      ...base, errors: 1,
+      files: [{ path: 'src/changed.ts', errors: 1, warnings: 0 }],
+    })).toMatchObject({ kind: 'fail', code: 'not-clean' });
+  });
+
   it('does not treat an unavailable lint run as a pass when source files changed', () => {
     const result: DeliveryLintResult = {
       exitCode: null,

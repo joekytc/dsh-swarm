@@ -348,7 +348,8 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await svc.approveSpecCard(card.id, 'human');
       const item = {
         ...f.item,
-        argv: ['npm', 'test', '--', '{testFiles}'], cwd: '.', sourceRefs: ['analysis/source.md'],
+        argv: ['npm', 'test', '--', '{testFiles}'], cwd: '.',
+        sourceRefs: ['spec:sc_fixture#testing', 'policy:policy_fixture#targets.story-1', 'analysis/source.md'],
         selection: { kind: 'patterns' as const, values: ['tests/*.test.ts'] },
       };
       const planBody = {
@@ -904,9 +905,9 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
   });
 
   it.each([
-    { name: 'lint reports problems', lintScript: 'node -e "process.exit(1)"', expectsLintCommand: true },
-    { name: 'the lint script is unavailable', lintScript: undefined, expectsLintCommand: false },
-  ])('refuses a delivery when $name', { timeout: 60_000 }, async ({ lintScript, expectsLintCommand }) => {
+    { name: 'lint script has no trusted per-file adapter', lintScript: 'node -e "process.exit(1)"' },
+    { name: 'the lint script is unavailable', lintScript: undefined },
+  ])('refuses a delivery when $name', { timeout: 60_000 }, async ({ lintScript }) => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-lint-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -1042,17 +1043,13 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       };
 
       await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id }))
-        .rejects.toThrow(/delivery-lint-not-clean/);
-      const lintCommand = commands.find(command => command.includes('--silent'));
-      expect(Boolean(lintCommand)).toBe(expectsLintCommand);
-      if (lintCommand) {
-        const args = execFileSync('sh', ['-c', `npm() { printf '%s\\n' "$@"; }\n${lintCommand}`], { encoding: 'utf8' }).trim().split('\n');
-        expect(args).toContain('tests/a.test.ts');
-        expect.soft(args).toContain('tests/space name.test.ts');
-        expect.soft(args).not.toContain('tests/deleted.test.ts');
-        expect(args).not.toContain('tests/unchanged.test.ts');
-      }
-      expect(svc.snapshotSync().tasks.get(d.id)?.status).not.toBe('done');
+        .rejects.toThrow(/delivery-lint-coverage-unverified/);
+      expect(commands.some(command => command.includes('--silent'))).toBe(false);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(d.id)?.status).toBe('interrupted');
+      expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completion-rejected')).toHaveLength(0);
+      expect(state.events.findLast(event => event.taskId === d.id && event.kind === 'runtime/interrupted')?.payload['category'])
+        .toBe('environment-unavailable');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1098,6 +1095,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     };
     try {
       const task = await bindLintFixtureTask(provider.service, chain.id, worktree);
+      await provider.service.claimTask(task.id, 'system');
       const bound = { taskId: task.id, taskChainId: chain.id, sessionId: task.sessionId,
         worktreeDir: worktree, commitHash, branch: 'feature', policyRef: ref, planRef: fixture.plan.ref };
       spawned.statusFault = true;
@@ -1113,6 +1111,199 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('accepts a docs-only delivery whose change stays inside the approved files', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-docs-only-')));
+    const repo = join(root, 'repo');
+    const worktree = join(root, 'feature');
+    mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'tester');
+    git('config', 'user.email', 'tester@example.invalid');
+    writeFileSync(join(repo, 'README.md'), '# Project\n');
+    git('add', '.');
+    git('commit', '-m', 'baseline');
+    const baselineSha = git('rev-parse', 'HEAD').trim();
+    git('worktree', 'add', '-b', 'feature', worktree);
+    const ctx = new Context();
+    const config = contractV2ProviderConfig(join(root, 'storage'));
+    const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+    const fixture = contractFixture();
+    const docsArtifacts = new MemoryExecutionArtifacts();
+    provider.setContractArtifactStore(docsArtifacts);
+    const body = {
+      ...fixture.policy.body,
+      repo: { ...fixture.policy.body.repo, repoDir: repo, targetBranch: 'main', baselineSha },
+      exactFiles: ['README.md'],
+      targets: [{ id: 'target-a', text: 'Append the badge line', mandatory: true }],
+      verificationRequirements: [{ targetId: 'target-a', layer: 'documentation', method: 'docs-only' as const, gapId: null }],
+      runnerConstraints: [],
+    };
+    const ref = { ...fixture.policy.ref, digest: canonicalDigest(body) };
+    const approval = { ...fixture.index.approvals.get('approval-a')!, candidateDigest: ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: repo } };
+    const policy = { ...fixture.policy, ref, body, sourceRefs: [approval.id] };
+    const admission = approvedPolicyAdmission(policy, approval);
+    await persistFixtureAcceptanceDecision(provider.service, admission.v2Admission, docsArtifacts);
+    try {
+      const item = {
+        ...fixture.item, method: 'docs-only' as const, layer: 'documentation',
+        runner: null, argv: [], sourceRefs: ['spec_card:readme'],
+        selection: { kind: 'files' as const, values: ['README.md'] },
+        expectedAssertions: ['README ends with the badge line'], evidenceRequirements: ['Diff shows one added line'],
+      };
+      const planBody = { ...fixture.plan.body, policyRef: ref, items: [item], constraintEvidence: [] };
+      const planRef = { ...fixture.plan.ref, digest: canonicalDigest(planBody) };
+      const chain = await provider.service.createChain({
+        title: 'docs only', ownerSessionId: 'owner', workspaceDir: repo,
+        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      await provider.service.appendContractEvent({ type: 'contract/policy-approved', chainId: chain.id, policy, approval }, null);
+      const producer = await seedV2TaskFact(provider.service, {
+        chainId: chain.id, id: 'docs-only-p', title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await provider.service.appendContractEvent({
+        type: 'contract/plan-proposed', chainId: chain.id,
+        plan: { ...fixture.plan, ref: planRef, body: planBody, sourceRefs: ['spec_card:readme'] },
+        producerTaskId: producer.id,
+      }, producer.id);
+      await provider.service.appendContractEvent({
+        type: 'contract/plan-adopted', chainId: chain.id, planRef,
+        expectedPolicyRef: ref, expectedPlanRef: null, basisRefs: ['pt-pass'],
+        budgetSnapshot: Object.fromEntries(item.obligationIds.map(id => [id, 5])),
+        obligationBindings: [{ itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved'] }],
+      }, null);
+      const task = await bindLintFixtureTask(provider.service, chain.id, worktree);
+      await provider.service.claimTask(task.id, 'system');
+      const scope = { taskId: task.id, taskChainId: chain.id, sessionId: task.sessionId,
+        worktreeDir: worktree, commitHash: '', branch: 'feature', policyRef: ref, planRef };
+      writeFileSync(join(worktree, 'README.md'), '# Project\n\n![badge](https://example.invalid/badge.svg) (powered by dsh)\n');
+      execFileSync('git', ['-C', worktree, 'add', 'README.md']);
+      execFileSync('git', ['-C', worktree, 'commit', '-m', 'docs: add badge']);
+      scope.commitHash = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const gate = provider as unknown as {
+        evaluateGateV2(task: Task, context: unknown): Promise<{
+          run: unknown;
+          outcome: { kind?: string; code?: string; runRefs?: readonly string[]; docsVerificationIds?: readonly string[] };
+        }>;
+      };
+      const accepted = await gate.evaluateGateV2(task, {
+        protocol: 2,
+        ...scope, selectedFiles: ['README.md'],
+      });
+      expect(accepted.outcome).toMatchObject({ kind: 'ready-for-dt', runRefs: [] });
+      expect(accepted.outcome.docsVerificationIds).toHaveLength(1);
+      expect(provider.service.snapshotSync().contracts?.docsVerifications.size).toBe(1);
+
+      writeFileSync(join(worktree, 'src.ts'), 'export const leaked = true;\n');
+      execFileSync('git', ['-C', worktree, 'add', 'src.ts']);
+      execFileSync('git', ['-C', worktree, 'commit', '-m', 'out of scope']);
+      const outOfScope = await gate.evaluateGateV2(task, {
+        protocol: 2,
+        ...scope, commitHash: execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
+        selectedFiles: ['README.md'],
+      });
+      expect(outOfScope.outcome).toMatchObject({ ok: false, kind: 'correctable', code: 'docs-scope-violation' });
+    } finally {
+      await fixture.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('completion guard keeps the union docs-only scope for mixed selection kinds', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-docs-mixed-')));
+    const repo = join(root, 'repo');
+    const worktree = join(root, 'feature');
+    mkdirSync(repo);
+    const git = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'tester');
+    git('config', 'user.email', 'tester@example.invalid');
+    writeFileSync(join(repo, 'README.md'), '# Project\n');
+    git('add', '.');
+    git('commit', '-m', 'baseline');
+    const baselineSha = git('rev-parse', 'HEAD').trim();
+    git('worktree', 'add', '-b', 'feature', worktree);
+    const ctx = new Context();
+    const config = contractV2ProviderConfig(join(root, 'storage'));
+    const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+    const fixture = contractFixture();
+    const artifacts = new MemoryExecutionArtifacts();
+    provider.setContractArtifactStore(artifacts);
+    const body = {
+      ...fixture.policy.body,
+      repo: { ...fixture.policy.body.repo, repoDir: repo, targetBranch: 'main', baselineSha },
+      exactFiles: ['README.md'],
+      targets: [{ id: 'target-a', text: 'Append the badge line', mandatory: true }],
+      verificationRequirements: [{ targetId: 'target-a', layer: 'documentation', method: 'docs-only' as const, gapId: null }],
+      runnerConstraints: [],
+    };
+    const ref = { ...fixture.policy.ref, digest: canonicalDigest(body) };
+    const approval = { ...fixture.index.approvals.get('approval-a')!, candidateDigest: ref.digest,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: repo } };
+    const policy = { ...fixture.policy, ref, body, sourceRefs: [approval.id] };
+    const admission = approvedPolicyAdmission(policy, approval);
+    await persistFixtureAcceptanceDecision(provider.service, admission.v2Admission, artifacts);
+    try {
+      const makeItem = (id: string, selection: { kind: 'files' | 'discovery'; values: readonly string[] }) => ({
+        ...fixture.item, id, method: 'docs-only' as const, layer: 'documentation',
+        runner: null, argv: [], sourceRefs: ['spec_card:readme'], selection,
+        expectedAssertions: ['README ends with the badge line'], evidenceRequirements: ['Diff shows one added line'],
+      });
+      const planBody = { ...fixture.plan.body, policyRef: ref, constraintEvidence: [], items: [
+        makeItem('ep-1', { kind: 'files', values: ['README.md'] }),
+        makeItem('ep-2', { kind: 'discovery', values: [] }),
+        makeItem('ep-3', { kind: 'files', values: ['package.json', '.npmrc'] }),
+      ] };
+      const planRef = { ...fixture.plan.ref, digest: canonicalDigest(planBody) };
+      const chain = await provider.service.createChain({
+        title: 'docs only mixed scope', ownerSessionId: 'owner', workspaceDir: repo,
+        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      await provider.service.appendContractEvent({ type: 'contract/policy-approved', chainId: chain.id, policy, approval }, null);
+      const producer = await seedV2TaskFact(provider.service, {
+        chainId: chain.id, id: 'docs-mixed-p', title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await provider.service.appendContractEvent({
+        type: 'contract/plan-proposed', chainId: chain.id,
+        plan: { ...fixture.plan, ref: planRef, body: planBody, sourceRefs: ['spec_card:readme'] },
+        producerTaskId: producer.id,
+      }, producer.id);
+      await provider.service.appendContractEvent({
+        type: 'contract/plan-adopted', chainId: chain.id, planRef,
+        expectedPolicyRef: ref, expectedPlanRef: null, basisRefs: ['pt-pass'],
+        budgetSnapshot: Object.fromEntries(planBody.items.flatMap(item => item.obligationIds).map(id => [id, 5])),
+        obligationBindings: planBody.items.map(item => ({ itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved'] })),
+      }, null);
+      const task = await bindLintFixtureTask(provider.service, chain.id, worktree);
+      await provider.service.claimTask(task.id, 'system');
+      const scope = { taskId: task.id, taskChainId: chain.id, sessionId: task.sessionId,
+        worktreeDir: worktree, commitHash: '', branch: 'feature', policyRef: ref, planRef };
+      writeFileSync(join(worktree, 'README.md'), '# Project\n\n![badge](https://example.invalid/badge.svg) (powered by dsh)\n');
+      execFileSync('git', ['-C', worktree, 'add', 'README.md']);
+      execFileSync('git', ['-C', worktree, 'commit', '-m', 'docs: add badge']);
+      scope.commitHash = execFileSync('git', ['-C', worktree, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const gate = provider as unknown as {
+        evaluateGateV2(task: Task, context: unknown): Promise<{ outcome: {
+          docsVerificationIds?: readonly string[]; completionGuard?: (input: unknown) => Promise<boolean>;
+        } }>;
+      };
+      const accepted = await gate.evaluateGateV2(task, {
+        protocol: 2,
+        ...scope, selectedFiles: ['README.md'],
+      });
+      expect(accepted.outcome.docsVerificationIds).toHaveLength(3);
+      expect(accepted.outcome.completionGuard).toBeDefined();
+      await expect(accepted.outcome.completionGuard!({
+        chainId: chain.id, taskId: task.id, worktreeDir: worktree, branch: 'feature',
+        commitHash: scope.commitHash, policyRef: ref, planRef, runRefs: [],
+      })).resolves.toBe(true);
+    } finally {
+      await fixture.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30000);
 
   it('refuses a task-supplied lint base when no approved target branch exists', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-lint-unapproved-base-')));
@@ -1323,14 +1514,14 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await expect(lint.trustedChangedFiles(task, bound)).resolves.toEqual({ files: ['source.ts'], baseSha: baselineSha });
       const result = await lint.evaluateDeliveryLint(task, bound);
       expect(result).toMatchObject({ kind: 'fail', reason: expect.stringContaining('delivery-lint-coverage-unverified'), evidenceRefs: [expect.stringContaining('@')] });
-      expect(commands[0]).toContain('source.ts');
+      expect(commands).toHaveLength(0);
       const evidencePath = result.evidenceRefs?.[0]?.split('@')[0];
       const evidence = evidencePath ? artifacts.json.get(evidencePath) as Record<string, unknown> : null;
       expect(evidence).toMatchObject({
         schema: 'dsh-delivery-lint/v1', decision: 'fail',
         changedFiles: ['source.ts'], requestedFiles: ['source.ts'],
-        command: expect.stringContaining('source.ts'),
-        result: { coverage: 'unverified', stdout: { text: '0 errors' }, stderr: { text: '0 warnings' }, outputComplete: true },
+        scope: { command: expect.arrayContaining(['source.ts']) },
+        result: { coverage: 'unverified', unavailable: true, outputComplete: false },
       });
     } finally {
       await fixture.dispose();
@@ -1562,19 +1753,16 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await expect(svc.completeTask(d.id, handoff, 'd', { boundTaskId: d.id }))
         .rejects.toThrow(/delivery-lint-coverage-unverified/);
       const state = svc.snapshotSync();
-      expect(state.tasks.get(d.id)?.status).toBe('running');
+      expect(state.tasks.get(d.id)?.status).toBe('interrupted');
       expect(state.events.filter(event => event.taskId === d.id && event.kind === 'task/completed')).toHaveLength(0);
-      const rejection = state.events.find(event => event.taskId === d.id && event.kind === 'task/completion-rejected');
-      const refs = rejection?.payload['evidenceRefs'] as string[];
+      const interruption = state.events.findLast(event => event.taskId === d.id && event.kind === 'runtime/interrupted');
+      expect(interruption?.payload['category']).toBe('environment-unavailable');
+      const refs = interruption?.payload['evidenceRefs'] as string[];
       expect(refs).toHaveLength(1);
       const evidence = acceptanceArtifacts.json.get(refs[0]!.split('@')[0]!) as Record<string, unknown>;
-      expect(evidence).toMatchObject({ decision: 'fail', result: { coverage: 'unverified', exitCode: 0, stdout: { text: '0 errors, 0 warnings\n' } } });
+      expect(evidence).toMatchObject({ decision: 'fail', result: { coverage: 'unverified', unavailable: true, exitCode: null } });
       expect(evidence.result).not.toHaveProperty('files');
-      const lintCommand = commands.find(command => command.includes('--silent'));
-      expect(lintCommand).toBeTruthy();
-      // Both paths are requested, but a zero-count script does not prove coverage.
-      expect(lintCommand).toContain('tests/a.test.ts');
-      expect(lintCommand).toContain('tests/b.test.ts');
+      expect(commands.some(command => command.includes('--silent'))).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2815,6 +3003,7 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
     const ctx = new Context();
     const configProvider = new ConfigProvider(ctx, cfg, join(root, 'cfg'));
     const provider = new KanbanProvider(ctx, cfg, configProvider);
+    provider.service.allowLegacyChainCreationInTests();
     const contract: OpenSpecChecklistContractV1 = {
       checklistContractVersion: 1,
       artifactsPath: join(repo, 'openspec', 'changes', 'add-tab'),
@@ -3074,6 +3263,7 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     }
     const provider = new KanbanProvider(ctx, cfg, configProvider);
     const svc = provider.service;
+    svc.allowLegacyChainCreationInTests();
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: repo }, 'human');
     const frozen = typeof opts.tddPlan === 'function' ? (opts.tddPlan as (repo: string) => unknown)(repo) : opts.tddPlan;
     const frozenPlan = (frozen as { plan?: unknown } | undefined)?.plan;

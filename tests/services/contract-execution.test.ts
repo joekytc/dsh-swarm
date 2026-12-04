@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
-import { resolveContract } from '../../src/domain/contract-policy.js';
+import { canonicalExecutionSourceRefs, resolveContract } from '../../src/domain/contract-policy.js';
 import type { OperationResult, RepoBinding, RunRecord } from '../../src/domain/execution-contract.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { codeState, createContractExecutionFixture, SELECTED_TEST_FILE } from '../helpers/contract-execution-fixture.js';
@@ -24,6 +24,44 @@ function assessmentFor(fixture: ReturnType<typeof createContractExecutionFixture
 }
 
 describe('ContractExecution', () => {
+  it('normalizes evidence-style source refs before requiring execution artifacts', async () => {
+    expect(canonicalExecutionSourceRefs([
+      'spec:sc_1#user_stories[0]',
+      'policy:policy-1#targets.story-1',
+      'src/utils/index.js:1',
+      'package.json#scripts.test',
+      'src/utils/index.js:1',
+    ])).toEqual(['src/utils/index.js', 'package.json']);
+
+    const fixture = createContractExecutionFixture();
+    const execution = await createExecution(fixture);
+    const result = await execution.run(fixture.request);
+
+    expect(result.ok).toBe(true);
+  });
+
+  it('runs pnpm test only for the approved selected files', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    const body = {
+      ...priorPlan.body,
+      items: priorPlan.body.items.map(item => ({
+        ...item, runner: 'vitest', argv: ['pnpm', 'test', '--', '{testFiles}'],
+      })),
+    };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+    fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+    fixture.index.active.set('chain-1', { ...active, planRef });
+    fixture.request.expectedPlanRef = planRef;
+    fixture.setResult({ stdout: { text: 'Tests  1 passed (1)', truncated: false } });
+    const execution = await createExecution(fixture);
+    const record = runValue(await execution.run(fixture.request));
+    expect(record.argv).toEqual(['pnpm', 'test', '--', SELECTED_TEST_FILE]);
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'satisfied', caseCount: 1 });
+    expect(fixture.lastResolve?.command).toBe(`'pnpm' 'test' '--' '${SELECTED_TEST_FILE.replaceAll("'", "'\\''")}'`);
+  });
+
   it('runs a source-bound project test script within the approved file selection', async () => {
     const fixture = createContractExecutionFixture();
     const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'contract-project-method-')));
@@ -658,6 +696,7 @@ describe('ContractExecution', () => {
   it('缺失计划源 artifact 时不创建 run-requested', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setSourcesAvailable(false);
+    fixture.setItemSourceRefs(['analysis/source.md']);
     const execution = await createExecution(fixture);
 
     const result = await execution.run(fixture.request);

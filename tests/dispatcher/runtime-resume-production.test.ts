@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,14 +47,15 @@ async function runtimeSetup() {
     restrict() { return () => {}; },
   };
   const handlers = new Map<string, unknown>();
+  const hostServices = new Map<string, unknown>();
   const agentCtx = {
     tools: toolRegistry,
-    get(name: string) { return name === 'tools' ? toolRegistry : undefined; },
+    get(name: string) { return name === 'tools' ? toolRegistry : hostServices.get(name); },
     on(name: string, handler: unknown) { handlers.set(name, handler); return () => handlers.delete(name); },
     effect(register: () => () => void) { return register(); },
   };
   const setup = createTaskSetup({
-    ctx: { get: () => undefined } as never,
+    ctx: { get: (name: string) => hostServices.get(name) } as never,
     kanban: service,
     wiki: {} as never,
     configProvider: { getEffective: () => ({ roles: { models: {} } }), mode: 'remote' } as never,
@@ -80,11 +81,41 @@ async function runtimeSetup() {
   return {
     service, task, identity, agent,
     preStep: preStep as (payload: unknown, next: () => Promise<unknown>) => Promise<unknown>,
-    agentCtx, handlers,
+    agentCtx, handlers, hostServices,
   };
 }
 
 describe('runtime pre-step activation', () => {
+  it('records an approved D revision only after the real attempt starts', async () => {
+    const runtime = await runtimeSetup();
+    const snapshot = runtime.service.snapshotSync.bind(runtime.service);
+    const record = vi.spyOn(runtime.service, 'recordRevisionActivation').mockResolvedValue(undefined as never);
+    vi.spyOn(runtime.service, 'snapshotSync').mockImplementation(() => {
+      const state = snapshot();
+      if (state.tasks.get(runtime.task.id)?.status !== 'running') return state;
+      const task = { ...state.tasks.get(runtime.task.id)!, assignee: 'd' as const, mode: 'execute' as const };
+      const tasks = new Map(state.tasks).set(task.id, task);
+      const contracts = state.contracts!;
+      return {
+        ...state,
+        tasks,
+        contracts: {
+          ...contracts,
+          revisionRequests: new Map([['revision', {
+            chainId: task.chainId, taskId: task.id, candidate: { id: 'candidate' },
+          } as never]]),
+          recoveries: new Map([['revision:candidate', { step: 'ready' } as never]]),
+        },
+      };
+    });
+    await runtime.preStep({
+      agent: runtime.agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+    }, async () => ({ kind: 'enter', messages: [] }));
+    expect(record).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledWith({ candidateId: 'candidate', outcome: 'activated' }, 'system');
+    expect(snapshot().tasks.get(runtime.task.id)?.status).toBe('running');
+  });
+
   it('leaves a rejected pre-step ready and activates one admitted attempt once across steps', async () => {
     const first = await runtimeSetup();
     const signal = new AbortController().signal;
@@ -134,11 +165,10 @@ describe('runtime pre-step activation', () => {
     expect(runtime.service.snapshotSync().runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('reserved');
   });
 
-  /** A late pre-step from a Host turn that outlived its attempt must not fail
-   *  with "runtime attempt is no longer reserved". The attempt was already
-   *  settled by the tool-limit interruption; this is a stale turn, not a new
-   *  activation. The guard must accept the step and leave state untouched. */
-  it('accepts a late pre-step after the attempt was settled without reactivating it', async () => {
+  /** A late pre-step from a Host turn that outlived its attempt must stop before
+   *  the model can issue another tool call. The attempt was already settled by
+   *  the tool-limit interruption; this is a stale turn, not a new activation. */
+  it('rejects a late pre-step after the attempt was settled without reactivating it', async () => {
     const runtime = await runtimeSetup();
     await runtime.service.interruptRuntime(runtime.identity, {
       id: 'late-pre-step-interruption',
@@ -154,14 +184,61 @@ describe('runtime pre-step activation', () => {
     const state = runtime.service.snapshotSync();
     expect(state.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
 
-    const decision = await runtime.preStep({
+    await expect(runtime.preStep({
       agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [],
-    }, async () => ({ kind: 'enter', messages: [] }));
+    }, async () => ({ kind: 'enter', messages: [] }))).rejects.toThrow(/terminal-attempt|settled/i);
 
-    expect(decision).toMatchObject({ kind: 'enter' });
     const after = runtime.service.snapshotSync();
     expect(after.events.filter(event => event.kind === 'runtime/attempt-started')).toEqual([]);
     expect(after.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
+  });
+
+  it('continues the interrupted task from natural language in its own card session', async () => {
+    const runtime = await runtimeSetup();
+    const interruptionId = 'card-local-natural-continue';
+    await runtime.service.interruptRuntime(runtime.identity, {
+      id: interruptionId,
+      identity: runtime.identity,
+      target: runtime.identity.target,
+      code: 'runtime-unavailable',
+      category: 'environment-unavailable',
+      source: 'gate',
+      confidence: 'verified',
+      detail: 'trusted lint adapter unavailable',
+      evidenceRefs: [],
+    });
+    runtime.hostServices.set('agents', {
+      get: (id: string) => id === runtime.agent.id ? runtime.agent : undefined,
+      list: () => [runtime.agent],
+      isOwnedBy: () => false,
+    });
+    runtime.hostServices.set('terminals', { list: () => [], kill: async () => true, hasOwnerActivity: () => false });
+    runtime.hostServices.set('jobs', { list: () => [], kill: () => 'already-finished', wait: async () => ({ status: 'completed' }) });
+    runtime.hostServices.set('subagents', { listDescendants: async () => [] });
+    const userMessage = {
+      id: 'role-user-message',
+      role: 'user',
+      source: { kind: 'user', rpcId: 'role-user-rpc' },
+      content: [{ type: 'text', text: '服务已恢复，请继续本卡' }],
+    };
+
+    const decision = await runtime.preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal, messages: [userMessage],
+    }, async () => ({ kind: 'enter', messages: [] }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(decision).toEqual({ kind: 'reject' });
+    expect(runtime.agent.cancel).toBeDefined();
+    const state = runtime.service.snapshotSync();
+    expect(state.tasks.get(runtime.task.id)?.status).toBe('ready');
+    expect([...state.runtime.continueReceipts.values()]).toContainEqual(expect.objectContaining({
+      sourceKind: 'role-user',
+      expectedInterruptionId: interruptionId,
+      continuationNote: '服务已恢复，请继续本卡',
+    }));
+    expect([...state.runtime.rounds.values()].some(round =>
+      round.target.kind === 'task' && round.target.taskId === runtime.task.id && round.cause === 'continue',
+    )).toBe(true);
   });
 
   it('binds a live Agent to the current attempt and preserves late result identity across recovery', async () => {
