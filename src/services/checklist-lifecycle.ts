@@ -341,6 +341,34 @@ export async function evaluateChecklistLifecycle(
     const target = state.tasks.get(task.reworkOfTaskId ?? task.parents[0] ?? '');
     const evidence = handoff.metadata['review_evidence'] as { verdict?: string; issues?: ReviewIssue[] } | undefined;
     const known = new Set(items.map((item) => item.ref));
+    // The reviewer names the requirement it rejected: the plan target id.
+    // The checklist slice ids are the implementation's own naming, so a target
+    // is reviewable exactly when this checklist names it — the same naming
+    // the plan coverage gate already accepts.
+    const planTargetIds = new Set<string>();
+    const planCards = [...state.tasks.values()]
+      .filter(value => value.chainId === chain?.id && value.assignee === 'p'
+        && value.mode === 'openspec' && value.status === 'done')
+      .sort((left, right) => (state.handoffs.get(left.id)?.completedAt ?? 0)
+        - (state.handoffs.get(right.id)?.completedAt ?? 0));
+    const latestPlan = planCards.at(-1);
+    const planItems = latestPlan
+      ? state.handoffs.get(latestPlan.id)?.metadata?.['execution_plan']
+      : undefined;
+    const planItemList = planItems && typeof planItems === 'object' && !Array.isArray(planItems)
+      ? (planItems as { items?: unknown }).items : undefined;
+    if (Array.isArray(planItemList)) {
+      for (const raw of planItemList) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const ids = (raw as { targetIds?: unknown }).targetIds;
+        if (!Array.isArray(ids)) continue;
+        for (const id of ids) if (typeof id === 'string' && id.trim()) planTargetIds.add(id.trim());
+      }
+    }
+    const coverageText = checklistCoverageText(markdown, items);
+    for (const targetId of planTargetIds) {
+      if (containsExactReference(coverageText, targetId)) known.add(targetId);
+    }
     const unresolvedRefs = (evidence?.issues ?? [])
       .filter((issue) => issue.resolved !== true)
       .flatMap((issue) => issue.refs ?? []);

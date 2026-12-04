@@ -82,7 +82,7 @@ export async function verifyReferencedRecheckOutputs(
   } catch { return false; }
 }
 
-function availableReviewReferences(
+export function availableReviewReferences(
   state: BoardState,
   task: Task,
   context: RoleDeliveryContext,

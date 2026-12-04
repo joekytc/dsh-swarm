@@ -31,7 +31,11 @@ import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../d
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
 import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
-import { prepareContractReviewCompletion, type PreparedReviewCompletion } from './review-completion.js';
+import {
+  availableReviewReferences,
+  prepareContractReviewCompletion,
+  type PreparedReviewCompletion,
+} from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
 import { evaluatePtRisk, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
 import {
@@ -5591,6 +5595,7 @@ export class KanbanService {
     const active = this.state.contracts?.active.get(task.chainId);
     const snapshot = this.reviewAttemptTarget(task);
     const boundReviewTarget = snapshot && sameReviewTarget(view.deliveryContext.currentTarget, snapshot);
+    const reviewReferences = availableReviewReferences(this.state, task, context, 'pass');
     const properties = { ...descriptor.schema.properties };
     const skeleton = buildDeliverySkeleton(view.role, context, descriptor);
     if (boundReviewTarget && properties['review_evidence']) {
@@ -5625,6 +5630,15 @@ export class KanbanService {
         publication: publication ? {
           pagePath: publication.pagePath, contentDigest: publication.contentDigest,
           sourceRefs: publication.sourceRefs, result: publication.result,
+        } : null,
+        // The legal reference values for this review. A reviewer names the
+        // requirement it rejected; the run, assessment and artifact ids are
+        // system facts. Without this index the model can only guess a format
+        // and cannot correct itself after a rejection.
+        reviewReferenceIndex: reviewReferences.ok ? {
+          evidenceRefs: [...reviewReferences.value.evidenceRefs],
+          requirementRefs: [...reviewReferences.value.requirementRefs],
+          approvedGapIds: [...reviewReferences.value.approvedGapIds],
         } : null,
       },
       preflight: { ok: preflight.ok, errors: preflight.errors },

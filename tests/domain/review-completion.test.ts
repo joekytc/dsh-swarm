@@ -595,6 +595,23 @@ describe('T09 production DT review completion', () => {
     expect(twice.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toHaveLength(1);
   });
 
+  it('exposes the legal review reference values to the DT completion descriptor', async () => {
+    const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
+    const descriptor = await f.service.completionDescriptor(f.dt.id, 'dt', { boundTaskId: f.dt.id });
+    const facts = descriptor['systemFacts'] as Record<string, unknown>;
+    const index = facts['reviewReferenceIndex'] as {
+      evidenceRefs: string[];
+      requirementRefs: string[];
+      approvedGapIds: string[];
+    } | null;
+    // Without the legal values the reviewer can only guess a format, and a
+    // rejection gives it nothing to correct itself with.
+    expect(index).not.toBeNull();
+    expect(index!.requirementRefs.length).toBeGreaterThan(0);
+    expect(Array.isArray(index!.evidenceRefs)).toBe(true);
+    expect(Array.isArray(index!.approvedGapIds)).toBe(true);
+  });
+
   it('exposes an accepted persisted DT review as the sole V authority for W3', async () => {
     const f = await fixture();
     await f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id });

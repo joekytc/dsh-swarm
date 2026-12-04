@@ -523,6 +523,41 @@ describe('evaluateChecklistLifecycle', () => {
       .toEqual({ ok: false, reason: 'checklist-review-refs-out-of-scope: 9.9' });
   });
 
+  it('DT 接受本清单已命名的 plan target id 作为 issue refs', async () => {
+    const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute', status: 'done' });
+    const dt = makeTask({ id: 'dt1', assignee: 'dt', mode: 'review-impl', parents: ['d1'] });
+    // The reviewer names the requirement it rejected; the checklist slice ids
+    // are the implementation's own naming.
+    const tasksMd = '## 1. story-1 target one\n- [x] Add model <!-- dsh-task:1.1 -->\n- [x] Add tests <!-- dsh-task:1.2 -->';
+    const planHandoff: Handoff = {
+      summary: 'plan',
+      metadata: {
+        checklist_contract: contract,
+        execution_plan: { items: [{ targetIds: ['story-1', 'story-9'] }] },
+      },
+      completedAt: 1,
+    };
+    const state = v1State([d, dt], {
+      p1: planHandoff,
+      d1: { summary: 'impl', metadata: { worktree_dir: WORKTREE }, completedAt: 2 },
+    });
+    const deps = baseDeps({ [worktreeTasks]: tasksMd });
+    const named: Handoff = {
+      summary: 'review',
+      metadata: { review_evidence: { verdict: 'fail', issues: [{ refs: ['story-1'], resolved: false }] } },
+      completedAt: 3,
+    };
+    expect(await evaluateChecklistLifecycle(dt, named, state, deps)).toEqual({ ok: true, validator: 'local' });
+    // A target this checklist never names stays out of scope.
+    const unnamed: Handoff = {
+      summary: 'review',
+      metadata: { review_evidence: { verdict: 'fail', issues: [{ refs: ['story-9'], resolved: false }] } },
+      completedAt: 3,
+    };
+    expect(await evaluateChecklistLifecycle(dt, unnamed, state, deps))
+      .toEqual({ ok: false, reason: 'checklist-review-refs-out-of-scope: story-9' });
+  });
+
   it('linked v1 rework rejects unresolved review issues without refs even when the snapshot is already checked', async () => {
     const original = makeTask({ id: 'd-original', assignee: 'd', mode: 'execute', status: 'done' });
     const review = makeTask({ id: 'dt-review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: ['d-original'] });
