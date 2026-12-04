@@ -568,7 +568,7 @@ export async function readAuthoritativeGitDelivery(input: {
     throw fail('trusted target branch is missing or invalid');
   }
   if (!isSafeBranchName(branch)) throw fail('declared feature branch is invalid');
-  if (branch === targetBranch) throw fail('feature branch cannot equal the target branch');
+  if (branch !== targetBranch) throw fail('declared delivery branch does not match the approved targetBranch');
   const binding = await checkRegisteredWorktree({
     targetRepoDir: target.repoDir,
     worktreeDir,
@@ -576,9 +576,8 @@ export async function readAuthoritativeGitDelivery(input: {
   });
   if (binding.kind !== 'registered') throw fail('worktree is not registered to the trusted repository: ' + binding.reason);
   if (binding.branch !== branch) throw fail('registered worktree feature branch does not match the accepted delivery');
-  const targetCanonical = realpathSync(target.repoDir);
   const bindingCanonical = realpathSync(binding.workdir);
-  if (bindingCanonical === targetCanonical) throw fail('target repository worktree cannot serve as a feature worktree');
+  if (bindingCanonical !== realpathSync(target.repoDir)) throw fail('delivery execution directory must equal the approved repository root');
 
   const resolved = await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', `${commitHash}^{commit}`]);
   const head = await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
@@ -254,6 +255,8 @@ export class AgentRunner {
           const canonicalRepoDir = await realpath(approvedRepoDir);
           if (canonicalRepoDir !== dRepo) throw new Error('delivery anchor repository differs from the approved policy');
           let baseSha: string | null = null;
+          let executionDirectory: string | undefined;
+          let executionBranch: string | undefined;
           if (sourceTaskId) {
             const sourceTask = state.tasks.get(sourceTaskId);
             const commit = state.handoffs.get(sourceTaskId)?.metadata?.['commit_hash'];
@@ -263,6 +266,33 @@ export class AgentRunner {
               throw new Error('rework delivery anchor requires a completed source D commit');
             }
             baseSha = commit;
+            // A rework starts from the completed source D commit. That commit
+            // lives on the source delivery branch, not at the approved
+            // checkout's HEAD, so the source delivery directory is the only
+            // checkout that can be at the approved base commit. The source
+            // anchor is the system's own record of that directory.
+            const sourceAnchor = state.runtime.deliveryAnchors.get(sourceTaskId);
+            const sourceWorktree = state.handoffs.get(sourceTaskId)?.metadata?.['worktree_dir'];
+            const sourceBranch = typeof state.handoffs.get(sourceTaskId)?.metadata?.['branch'] === 'string'
+              ? String(state.handoffs.get(sourceTaskId)?.metadata?.['branch']).trim()
+              : '';
+            const sourceDirectory = typeof sourceWorktree === 'string' && sourceWorktree.trim()
+              ? sourceWorktree.trim()
+              : sourceAnchor?.worktreeDir;
+            if (!sourceDirectory || !isAbsolute(sourceDirectory)) {
+              throw new Error('rework delivery anchor requires the source D delivery directory');
+            }
+            if (sourceAnchor && sourceAnchor.baseSha.toLowerCase() !== commit.trim().toLowerCase()) {
+              throw new Error('rework delivery anchor source directory does not hold the source D commit');
+            }
+            if (!sourceBranch) {
+              throw new Error('rework delivery anchor requires the source D delivery branch');
+            }
+            executionDirectory = sourceDirectory;
+            // The rework continues on the source delivery branch, which is not
+            // the approved target branch: the approved branch is the merge
+            // target, while the source branch carries the delivered code.
+            executionBranch = sourceBranch;
           } else {
             if (!policy.body.repo.baselineSha) throw new Error('initial delivery anchor requires the approved repository baseline SHA');
             baseSha = policy.body.repo.baselineSha;
@@ -272,9 +302,11 @@ export class AgentRunner {
             chainId: task.chainId,
             taskId: task.id,
             repoDir: approvedRepoDir,
+            ...(executionBranch ? { targetBranch: executionBranch } : { targetBranch: policy.body.repo.targetBranch }),
             storageDir: this.storageDir,
             baseSha,
             sourceTaskId,
+            ...(executionDirectory ? { executionDirectory } : {}),
             ...(existingAnchor ? { existingAnchor } : {}),
             signal: anchorAbort.signal,
           });

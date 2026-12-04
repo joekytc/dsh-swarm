@@ -489,8 +489,8 @@ function dDeliverySourceSection(task: Task, state: BoardState): string {
   } : null;
   const lines = [
     '## 交付字段来源（当前任务与返工关系）',
-    '- metadata.worktree_dir = 本任务实际执行 worktree 的绝对路径；首次建立时由 D 创建并核对路径后回报。',
-    '- metadata.branch = 该执行 worktree 实际检出的 feature 分支名（不是合入目标分支）。',
+    '- metadata.worktree_dir = 本任务实际执行目录的绝对路径；由系统绑定并核对，D 回报时必须与锚点一致。',
+    '- metadata.branch = 该执行目录实际检出的开发分支名，必须与已批准 targetBranch 一致。',
     '- 返工或续跑沿用本任务或关联返工源卡的执行身份；先核对仓库归属、实际路径与检出分支，不因恢复而另建 worktree。',
     '- 已有交接记录可用于核对本任务的执行身份；不得把无任务或返工关联的历史路径当作当前事实。',
   ];

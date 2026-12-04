@@ -35,6 +35,7 @@ export declare function requestPlanningStart(input: {
 } | {
     ok: false;
     reason: string;
+    userFeedback?: string;
 }>;
 /** Reconstruct trusted in-memory start evidence only after immutable approval readback. */
 export declare function verifyPlanningStart(input: {

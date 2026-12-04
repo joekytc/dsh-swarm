@@ -175,6 +175,19 @@ async function readDescendants(
   return children;
 }
 
+/**
+ * The Host reports an absent durable session with a stable query code.
+ *
+ * A task whose session was never created has no descendant catalog at all.
+ * That is a proven absence of descendant activity, not an unknown one, so the
+ * catalog read must not be reported as an unverified activity state. Every
+ * other catalog failure stays unknown and keeps the continuation fail-closed.
+ */
+function isAbsentSessionCatalog(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && (error as { code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND';
+}
+
 /** Verify a vanished Agent's jobs and descendant catalog before recording quiescence. */
 export async function quiesceMissingRuntimeAgent(
   sessionId: string,
@@ -205,7 +218,14 @@ export async function quiesceMissingRuntimeAgent(
   }
 
   const stoppedJobIds = await stopOwnedJobs(host, sessionId, options.reason.trim(), timeoutMs);
-  const descendants = await readDescendants(host, sessionId, timeoutMs);
+  let descendants: Extract<RuntimeQuiescenceDescendant, { kind: 'child' }>[] = [];
+  try {
+    descendants = await readDescendants(host, sessionId, timeoutMs);
+  } catch (error) {
+    if (!isAbsentSessionCatalog(error)) throw error;
+    // The session has no durable log, so it has no descendant catalog and
+    // therefore no descendant activity. Proceed with the absence proof.
+  }
   const descendantIds = new Set(descendants.map(descendant => descendant.id));
   if (descendants.some(descendant => descendant.activity === 'running')) {
     throw new Error('runtime host quiescence: descendant activity remains');
@@ -217,7 +237,12 @@ export async function quiesceMissingRuntimeAgent(
   if (host.agents.get(sessionId) || readAgents().some(agent => agent.id === sessionId)) {
     throw new Error('runtime host quiescence: Agent reappeared during verification');
   }
-  const finalDescendants = await readDescendants(host, sessionId, timeoutMs);
+  let finalDescendants: Extract<RuntimeQuiescenceDescendant, { kind: 'child' }>[] = [];
+  try {
+    finalDescendants = await readDescendants(host, sessionId, timeoutMs);
+  } catch (error) {
+    if (!isAbsentSessionCatalog(error)) throw error;
+  }
   if (finalDescendants.some(descendant => descendant.activity === 'running')) {
     throw new Error('runtime host quiescence: descendant activity remains');
   }

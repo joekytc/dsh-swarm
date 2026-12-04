@@ -86,7 +86,7 @@ export function legacyDInstructions(plan: TddPlanV1 | null): string {
     '- 开工按独立实现与验证边界划分任务包：包数 ≥2，或无法判定为 1 包 → 使用 subagent/subagent_fork，一包一子代理，串行完成实施与自检；仅单一实现包可亲自实现并说明理由。委派深度上限 1 层；子代理不得建卡、批准规格或写 KB。',
     legacyDPlanInstructions(plan),
     '- commit 格式为 <type>: [AI-GEN] <简洁描述>；完成前核对真实 diff 与验证输出。',
-    '- OpenSpec checklist v1：开工将 P 的 change 目录整体复制到 feature worktree 同相对路径；逐项验证后把对应 checkbox 从 [ ] 勾为 [x]，与该项实现同一提交。禁止完成前一次性全勾选，禁止改任务语义文本与 <!-- dsh-task:... --> marker。返工保留已完成项，按本轮 refs 提交真实修复。',
+    '- OpenSpec checklist v1：开工将 P 的 change 目录整体复制到系统绑定的执行目录同相对路径；逐项验证后把对应 checkbox 从 [ ] 勾为 [x]，与该项实现同一提交。禁止完成前一次性全勾选，禁止改任务语义文本与 <!-- dsh-task:... --> marker。返工保留已完成项，按本轮 refs 提交真实修复。',
     ...heartbeatGuidanceSection('d'),
   ].filter(Boolean).join('\n');
 }

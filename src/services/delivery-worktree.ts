@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { isAbsolute, relative, sep } from 'node:path';
 import type { RuntimeDeliveryAnchor, RuntimeIdentity } from '../domain/runtime-execution.js';
-import { checkRegisteredWorktree, checkWorktreeBinding } from './worktree-binding.js';
+import { checkWorktreeBinding } from './worktree-binding.js';
 
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
 
@@ -11,16 +11,27 @@ export interface PrepareDeliveryWorktreeInput {
   chainId: string;
   taskId: string;
   repoDir: string;
+  targetBranch?: string;
   storageDir: string;
   baseSha: string;
   sourceTaskId: string | null;
+  /**
+   * The checkout that holds `baseSha`.
+   *
+   * An initial D delivery starts from the approved repository baseline, so the
+   * approved checkout is that baseline. A rework D delivery starts from the
+   * completed source D commit, which lives on the source delivery branch and
+   * not at the approved checkout's HEAD — so the source delivery directory is
+   * the only checkout that can be at the approved base commit.
+   */
+  executionDirectory?: string;
   existingAnchor?: RuntimeDeliveryAnchor;
   signal?: AbortSignal;
 }
 
 const taskLocks = new Map<string, Promise<void>>();
 
-/** Prepare an isolated branch at the approved D baseline and reject any identity drift. */
+/** Bind the approved checkout as this D attempt's execution directory. */
 export async function prepareDeliveryWorktree(input: PrepareDeliveryWorktreeInput): Promise<DeliveryWorktreeFields> {
   const lockKey = JSON.stringify([input.chainId, input.taskId]);
   const previous = taskLocks.get(lockKey) ?? Promise.resolve();
@@ -65,56 +76,46 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   if (!isAbsolute(input.storageDir) || input.storageDir !== input.storageDir.trim()) throw new Error('delivery worktree storage path is invalid');
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(input.baseSha)) throw new Error('approved delivery base SHA is invalid');
   if (input.sourceTaskId !== null && !input.sourceTaskId.trim()) throw new Error('delivery worktree source task is invalid');
+  if (input.executionDirectory !== undefined
+    && (!isAbsolute(input.executionDirectory) || input.executionDirectory !== input.executionDirectory.trim())) {
+    throw new Error('delivery execution directory path is invalid');
+  }
 
   const repoDir = input.repoDir;
   const canonicalRepoDir = await realpath(input.repoDir);
   const repoRoot = await realpath((await git(canonicalRepoDir, ['rev-parse', '--show-toplevel'], input.signal)).trim());
   const commonGitDir = await realpath((await git(canonicalRepoDir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], input.signal)).trim());
-  const resolvedBase = (await git(canonicalRepoDir, ['rev-parse', '--verify', '--end-of-options', `${input.baseSha}^{commit}`], input.signal)).trim();
+  // The execution directory is the checkout that must hold the base commit.
+  // For an initial delivery that is the approved checkout; for a rework it is
+  // the source delivery directory, where the completed source D commit lives.
+  const executionDir = input.executionDirectory === undefined
+    ? canonicalRepoDir
+    : await realpath(input.executionDirectory);
+  const executionCommonGitDir = await realpath((await git(executionDir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], input.signal)).trim());
+  if (executionCommonGitDir !== commonGitDir) {
+    throw new Error('delivery execution directory belongs to a different Git repository');
+  }
+  const resolvedBase = (await git(executionDir, ['rev-parse', '--verify', '--end-of-options', `${input.baseSha}^{commit}`], input.signal)).trim();
   if (resolvedBase.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery base SHA does not resolve to the exact commit');
 
-  const key = createHash('sha256').update(`${input.chainId}\0${input.taskId}`).digest('hex').slice(0, 32);
-  const branch = `dsh-swarm/${key}`;
+  const branch = (await git(executionDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'], input.signal)).trim();
+  if (!branch) throw new Error('approved delivery checkout is detached');
+  if (input.targetBranch && branch !== input.targetBranch) throw new Error(`approved delivery checkout branch ${branch} does not match target branch ${input.targetBranch}`);
+  const head = (await git(executionDir, ['rev-parse', '--verify', 'HEAD'], input.signal)).trim();
+  if (head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
+  // Tracked changes alter the delivered code. Untracked files — the P
+  // checklist copy, for example — are not part of the commit and carry their
+  // own verification, so they must not block a delivery binding.
+  const status = await git(executionDir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], input.signal);
+  if (Buffer.byteLength(status, 'utf8') !== 0) throw new Error('approved delivery checkout is dirty; commit or stash changes before D starts');
   if (input.existingAnchor) {
-    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, repoRoot, commonGitDir, branch });
+    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, repoRoot, commonGitDir, branch, executionDir });
   }
-
-  await mkdir(input.storageDir, { recursive: true });
-  const storageRoot = await realpath(input.storageDir);
-  if (storageRoot === resolve(storageRoot, '..') || storageRoot === '/') throw new Error('delivery worktree storage root is unsafe');
-  const managedRoot = join(storageRoot, 'delivery-worktrees');
-  await mkdir(managedRoot, { recursive: true });
-  if ((await lstat(managedRoot)).isSymbolicLink()) throw new Error('delivery worktree storage root must not be a symlink');
-  const canonicalManagedRoot = await realpath(managedRoot);
-  if (!isWithin(storageRoot, canonicalManagedRoot)) throw new Error('delivery worktree storage escaped its configured root');
-  const worktreeDir = join(canonicalManagedRoot, key);
-  if (isWithin(repoRoot, worktreeDir)) throw new Error('delivery worktree storage must be outside the approved repository');
-
-  let exists = await pathExists(worktreeDir);
-  if (exists) {
-    await verifyUnboundCandidate({ repoDir, worktreeDir, branch, baseSha: input.baseSha, commonGitDir, signal: input.signal });
-  } else {
-    if (await branchExists(repoDir, branch, input.signal)) {
-      throw new Error('delivery worktree branch exists without its bound worktree');
-    }
-    try {
-      await git(repoDir, ['worktree', 'add', '--quiet', '-b', branch, '--', worktreeDir, input.baseSha], input.signal);
-    } catch (error) {
-      assertNotCancelled(input.signal);
-      exists = await pathExists(worktreeDir);
-      if (!exists) throw error;
-      // A competing dispatcher may have completed the same deterministic add.
-      await verifyUnboundCandidate({ repoDir, worktreeDir, branch, baseSha: input.baseSha, commonGitDir, signal: input.signal });
-    }
-    await verifyUnboundCandidate({ repoDir, worktreeDir, branch, baseSha: input.baseSha, commonGitDir, signal: input.signal });
-  }
-
-  const status = await git(repoDir, ['-C', worktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], input.signal);
-  const statusBytes = Buffer.from(status, 'utf8');
+  const statusBytes = Buffer.from('', 'utf8');
   return {
     repoDir,
     commonGitDir,
-    worktreeDir,
+    worktreeDir: executionDir,
     branch,
     baseSha: input.baseSha.toLowerCase(),
     sourceTaskId: input.sourceTaskId,
@@ -126,27 +127,22 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
 async function verifyPersistedAnchor(
   input: PrepareDeliveryWorktreeInput,
   anchor: RuntimeDeliveryAnchor,
-  expected: { repoDir: string; repoRoot: string; commonGitDir: string; branch: string },
+  expected: { repoDir: string; repoRoot: string; commonGitDir: string; branch: string; executionDir: string },
 ): Promise<DeliveryWorktreeFields> {
   const identity = anchor.identity as RuntimeIdentity;
+  const executionDirectoryKey: keyof RuntimeDeliveryAnchor = 'worktreeDir';
   if (anchor.chainId !== input.chainId || anchor.taskId !== input.taskId
     || identity.target.kind !== 'task' || identity.target.chainId !== input.chainId || identity.target.taskId !== input.taskId
     || anchor.repoDir !== expected.repoDir || anchor.commonGitDir !== expected.commonGitDir
     || anchor.branch !== expected.branch || anchor.baseSha.toLowerCase() !== input.baseSha.toLowerCase()
-    || anchor.sourceTaskId !== input.sourceTaskId || !isAbsolute(anchor.worktreeDir)) {
+    || anchor.sourceTaskId !== input.sourceTaskId || !isAbsolute(anchor[executionDirectoryKey])) {
     throw new Error('persisted delivery worktree anchor mismatch');
   }
   assertNotCancelled(input.signal);
   let worktreeDir: string;
-  try { worktreeDir = await realpath(anchor.worktreeDir); }
+  try { worktreeDir = await realpath(anchor[executionDirectoryKey]); }
   catch { throw new Error('persisted delivery worktree is unavailable'); }
-  if (worktreeDir !== anchor.worktreeDir || worktreeDir === expected.repoRoot || isWithin(expected.repoRoot, worktreeDir)) {
-    throw new Error('persisted delivery worktree path is unsafe');
-  }
-  const binding = await checkRegisteredWorktree({ targetRepoDir: expected.repoDir, worktreeDir, signal: input.signal });
-  if (binding.kind !== 'registered' || binding.branch !== expected.branch) {
-    throw new Error('persisted delivery worktree is not the registered anchored branch');
-  }
+  if (worktreeDir !== expected.executionDir) throw new Error('persisted delivery execution directory is not the approved execution directory');
   const gitBinding = await checkWorktreeBinding({ targetRepoDir: expected.repoDir, worktreeDir });
   if (gitBinding.kind !== 'bound' || gitBinding.commonDir !== expected.commonGitDir) {
     throw new Error('persisted delivery worktree Git identity changed');
@@ -157,46 +153,13 @@ async function verifyPersistedAnchor(
   return {
     repoDir: anchor.repoDir,
     commonGitDir: anchor.commonGitDir,
-    worktreeDir: anchor.worktreeDir,
+    worktreeDir: expected.executionDir,
     branch: anchor.branch,
     baseSha: anchor.baseSha,
     sourceTaskId: anchor.sourceTaskId,
     initialStatusSha256: anchor.initialStatusSha256,
     initialFiles: structuredClone(anchor.initialFiles),
   };
-}
-
-async function verifyUnboundCandidate(input: {
-  repoDir: string; worktreeDir: string; branch: string; baseSha: string; commonGitDir: string; signal?: AbortSignal;
-}): Promise<void> {
-  assertNotCancelled(input.signal);
-  const info = await lstat(input.worktreeDir);
-  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('unbound delivery worktree path is not a directory');
-  const registered = await checkRegisteredWorktree({ targetRepoDir: input.repoDir, worktreeDir: input.worktreeDir, signal: input.signal });
-  if (registered.kind !== 'registered' || registered.branch !== input.branch) {
-    throw new Error('unbound delivery worktree is not the expected registered branch');
-  }
-  const binding = await checkWorktreeBinding({ targetRepoDir: input.repoDir, worktreeDir: input.worktreeDir });
-  if (binding.kind !== 'bound' || binding.commonDir !== input.commonGitDir) throw new Error('unbound delivery worktree Git identity mismatch');
-  const head = (await git(input.worktreeDir, ['rev-parse', '--verify', 'HEAD'], input.signal)).trim();
-  if (head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('unbound delivery worktree is not at the approved base commit');
-  const status = await git(input.worktreeDir, ['status', '--porcelain=v1', '-z', '--untracked-files=all'], input.signal);
-  if (Buffer.byteLength(status, 'utf8') !== 0) throw new Error('unbound delivery worktree is dirty before anchor binding');
-}
-
-async function branchExists(repoDir: string, branch: string, signal?: AbortSignal): Promise<boolean> {
-  const exitCode = await gitExitCode(repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], signal);
-  if (exitCode === 0) return true;
-  if (exitCode === 1) return false;
-  throw new Error(`cannot inspect delivery branch ${branch}`);
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try { await lstat(path); return true; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw error;
-  }
 }
 
 async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {

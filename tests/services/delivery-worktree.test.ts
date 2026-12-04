@@ -24,7 +24,7 @@ function fixtureRepo(root: string): { repoDir: string; baseSha: string } {
 }
 
 describe('prepareDeliveryWorktree', () => {
-  it('creates one clean linked worktree under storage and safely adopts a concurrent retry', async () => {
+  it('binds the current clean checkout and safely adopts a concurrent retry', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-')));
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
@@ -39,7 +39,8 @@ describe('prepareDeliveryWorktree', () => {
 
       expect(concurrent).toEqual(first);
       expect(first.repoDir).toBe(realpathSync(repoDir));
-      expect(first.worktreeDir.startsWith(storageDir)).toBe(true);
+      expect(first.worktreeDir).toBe(realpathSync(repoDir));
+      expect(first.branch).toBe('main');
       expect(first.branch).toMatch(/^dsh-swarm\//);
       expect(git(first.worktreeDir, 'rev-parse', 'HEAD')).toBe(baseSha);
       expect(git(first.worktreeDir, 'status', '--porcelain')).toBe('');
@@ -51,7 +52,7 @@ describe('prepareDeliveryWorktree', () => {
     }
   });
 
-  it('continues a persisted worktree with edits but rejects anchor identity drift', async () => {
+  it('rejects a dirty checkout and rejects anchor identity drift', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-resume-')));
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
@@ -66,12 +67,12 @@ describe('prepareDeliveryWorktree', () => {
         repoDir, storageDir, baseSha, sourceTaskId: null,
       });
       const anchor = { ...fields, identity, chainId: target.chainId, taskId: target.taskId };
-      writeFileSync(join(fields.worktreeDir, 'in-progress.ts'), 'export const draft = true;\n');
-
-      await expect(prepareDeliveryWorktree({
-        chainId: target.chainId, taskId: target.taskId,
-        repoDir, storageDir: join(root, 'changed-storage'), baseSha, sourceTaskId: null, existingAnchor: anchor,
-      })).resolves.toEqual(fields);
+      // A tracked edit changes the delivered code and must block the binding.
+      writeFileSync(join(fields.worktreeDir, 'README.md'), 'in progress\n');
+      await expect(prepareDeliveryWorktree({ chainId: target.chainId, taskId: target.taskId,
+        repoDir, storageDir, baseSha, sourceTaskId: null })).rejects.toThrow(/dirty/);
+      git(repoDir, 'add', 'README.md');
+      git(repoDir, 'commit', '--quiet', '-m', 'temporary');
       await expect(prepareDeliveryWorktree({
         chainId: target.chainId, taskId: target.taskId,
         repoDir, storageDir, baseSha, sourceTaskId: null,
@@ -135,6 +136,112 @@ describe('prepareDeliveryWorktree', () => {
         sourceTaskId: null, signal: controller.signal,
       })).rejects.toThrow(/delivery worktree preparation cancelled/);
       expect(existsSync(storageDir)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('binds a rework delivery to the source delivery directory that holds its base commit', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-rework-')));
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const storageDir = join(root, 'storage');
+      // The source D delivery committed its work on a feature branch; the
+      // approved checkout stays at the policy baseline.
+      const sourceDir = join(root, 'source-delivery');
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
+      writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
+      git(sourceDir, 'add', 'feature.ts');
+      git(sourceDir, 'commit', '--quiet', '-m', 'source delivery');
+      const sourceCommit = git(sourceDir, 'rev-parse', 'HEAD');
+      expect(sourceCommit).not.toBe(baseSha);
+      expect(git(repoDir, 'rev-parse', 'HEAD')).toBe(baseSha);
+
+      const fields = await prepareDeliveryWorktree({
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        baseSha: sourceCommit, sourceTaskId: 't_source',
+        executionDirectory: sourceDir,
+      });
+
+      expect(fields.worktreeDir).toBe(realpathSync(sourceDir));
+      expect(fields.branch).toBe('dsh-swarm/source');
+      expect(fields.baseSha).toBe(sourceCommit);
+      expect(fields.sourceTaskId).toBe('t_source');
+      expect(git(fields.worktreeDir, 'rev-parse', 'HEAD')).toBe(sourceCommit);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a rework delivery whose execution directory is not at the source base commit', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-rework-reject-')));
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const storageDir = join(root, 'storage');
+      const sourceDir = join(root, 'source-delivery');
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
+      writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
+      git(sourceDir, 'add', 'feature.ts');
+      git(sourceDir, 'commit', '--quiet', '-m', 'source delivery');
+      const sourceCommit = git(sourceDir, 'rev-parse', 'HEAD');
+
+      await expect(prepareDeliveryWorktree({
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        baseSha: sourceCommit, sourceTaskId: 't_source',
+        executionDirectory: repoDir,
+      })).rejects.toThrow(/not at the approved base commit/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a rework delivery whose execution directory is dirty', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-rework-dirty-')));
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const storageDir = join(root, 'storage');
+      const sourceDir = join(root, 'source-delivery');
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
+      writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
+      git(sourceDir, 'add', 'feature.ts');
+      git(sourceDir, 'commit', '--quiet', '-m', 'source delivery');
+      const sourceCommit = git(sourceDir, 'rev-parse', 'HEAD');
+      // A tracked edit changes the delivered code and must block the binding.
+      writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = false;\n');
+
+      await expect(prepareDeliveryWorktree({
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        baseSha: sourceCommit, sourceTaskId: 't_source',
+        executionDirectory: sourceDir,
+      })).rejects.toThrow(/dirty/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts an untracked checklist copy in the delivery directory', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-untracked-')));
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const storageDir = join(root, 'storage');
+      const sourceDir = join(root, 'source-delivery');
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
+      writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
+      git(sourceDir, 'add', 'feature.ts');
+      git(sourceDir, 'commit', '--quiet', '-m', 'source delivery');
+      const sourceCommit = git(sourceDir, 'rev-parse', 'HEAD');
+      // The P checklist copy is not part of the delivery commit and carries
+      // its own verification, so it must not block a delivery binding.
+      writeFileSync(join(sourceDir, 'checklist.md'), 'checklist\n');
+
+      const fields = await prepareDeliveryWorktree({
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        baseSha: sourceCommit, sourceTaskId: 't_source',
+        executionDirectory: sourceDir,
+      });
+
+      expect(fields.worktreeDir).toBe(realpathSync(sourceDir));
+      expect(fields.baseSha).toBe(sourceCommit);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

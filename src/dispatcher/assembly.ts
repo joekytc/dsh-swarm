@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { PostToolDecision } from '@deepseek-ai/dsh-tools';
@@ -501,6 +501,10 @@ function startDispatcherInner(
       }
       const freshProof = closeoutAuditProof(await kanban.snapshot(), chainId);
       if (!freshProof || freshProof.evidenceDigest !== proof.evidenceDigest) return 'failed';
+      if (realpathSync(proof.binding.repoDir) === realpathSync(proof.binding.worktreeDir)) {
+        logToFile(logFile, '[merge-gate] checkout-bound delivery requires separate merge/closeout policy');
+        return 'skipped';
+      }
       if (existsSync(proof.binding.worktreeDir)) {
         await kanban.recordCloseoutStage(chainId, proof.taskId, 'audit-verified', proof.binding, proof.evidenceDigest);
       }

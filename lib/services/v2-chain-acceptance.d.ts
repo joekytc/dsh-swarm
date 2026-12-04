@@ -37,6 +37,10 @@ export type V2ChainAcceptanceResult = {
 } | {
     ok: false;
     reason: 'service-unavailable' | 'declined' | 'invalid-answer' | 'timeout' | 'cancelled' | 'journal-unavailable' | 'journal-invalid' | 'artifact-store-unavailable' | 'artifact-store-failed' | 'start-approval-expired';
+} | {
+    ok: false;
+    reason: 'custom';
+    userFeedback: string;
 };
 /** Re-read and bind an acceptance artifact to the exact persisted request. */
 export declare function verifyV2ChainAcceptanceArtifact(store: ContractArtifactStore | undefined, ref: unknown, binding: V2AcceptanceRequestBinding, requestId: string): Promise<{

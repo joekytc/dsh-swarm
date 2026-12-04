@@ -24,6 +24,10 @@ export type TddPlanConfirmationResult = {
     context: TddPlanConfirmationContext;
 } | {
     ok: false;
+    reason: 'custom';
+    userFeedback: string;
+} | {
+    ok: false;
     reason: 'service-unavailable' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer';
 };
 /** Optional capability seam mirrors dsh-user-questions' agent-scoped request and cancellation contract. */
@@ -155,6 +159,10 @@ export type PlanningPolicyApprovalResult = {
     policy: Versioned<PolicyBody>;
     receipt: PlanningPolicyReceipt;
     approvalRef: string;
+} | {
+    ok: false;
+    reason: 'custom';
+    userFeedback: string;
 } | {
     ok: false;
     reason: 'pending';

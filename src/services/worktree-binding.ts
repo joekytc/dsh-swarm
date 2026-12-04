@@ -55,7 +55,14 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   try { targetRoot = await realpath(input.targetRepoDir); }
   catch { return { kind: 'alarm-skip', reason: 'approved target repository unavailable; bootstrap not run' }; }
   if (binding.workdir === targetRoot) {
-    return { kind: 'bounce', reason: 'repository root is not the task worktree; bootstrap not run' };
+    const branch = await gitBranch(binding.workdir, input.signal);
+    if (!branch) return { kind: 'bounce', reason: 'detached repository root cannot be used for task bootstrap; bootstrap not run' };
+    const targetBranch = input.targetBranch?.trim();
+    if (targetBranch && branch !== targetBranch) return { kind: 'bounce', reason: `repository root branch ${branch} does not match approved target branch ${targetBranch}; bootstrap not run` };
+    const status = await gitStatus(binding.workdir, input.signal);
+    if (status === null) return { kind: 'alarm-skip', reason: 'Git status unavailable; bootstrap not run' };
+    if (status) return { kind: 'bounce', reason: 'repository root is dirty; commit or stash changes before task bootstrap' };
+    return { kind: 'registered', workdir: binding.workdir, branch };
   }
 
   const listing = await readWorktreeList(input.targetRepoDir, input.signal);
@@ -73,6 +80,21 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
     return { kind: 'bounce', reason: 'target branch worktree cannot be used for task bootstrap; bootstrap not run' };
   }
   return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length) };
+}
+
+async function gitBranch(dir: string, signal?: AbortSignal): Promise<string | null> {
+  return runGitProbe(dir, ['symbolic-ref', '--quiet', '--short', 'HEAD'], signal);
+}
+
+async function gitStatus(dir: string, signal?: AbortSignal): Promise<string | null> {
+  // Tracked changes alter the delivered code; untracked files (the P
+  // checklist copy) are not part of the commit and carry their own
+  // verification.
+  return runGitProbe(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], signal);
+}
+
+function runGitProbe(dir: string, args: string[], signal?: AbortSignal): Promise<string | null> {
+  return new Promise(resolve => execFile('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 5000, signal }, (error, stdout) => resolve(error ? null : String(stdout).trim())));
 }
 
 function readWorktreeList(

@@ -188,6 +188,53 @@ describe('runtime host quiescence', () => {
     })).rejects.toThrow(/descendant activity remains/i);
   });
 
+  it('certifies a missing Agent whose session was never persisted', async () => {
+    const sessionId = 'kbn-task-never-created';
+    const host: RuntimeQuiescenceHost = {
+      agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+      jobs: { list: () => [], kill: () => 'already-finished', wait: async id => ({ id, status: 'completed' }) },
+      subagents: {
+        listDescendants: async () => {
+          const error = new Error(`session "${sessionId}" not found`) as Error & { code?: string };
+          error.code = 'SESSION_QUERY_SESSION_NOT_FOUND';
+          throw error;
+        },
+      },
+    };
+
+    const evidence = await quiesceMissingRuntimeAgent(sessionId, host, {
+      reason: 'continue interrupted task', timeoutMs: 1000,
+    });
+
+    expect(evidence).toMatchObject({
+      sessionId,
+      agentId: sessionId,
+      agentPresence: 'absent',
+      terminalSessionIds: [],
+      liveDescendantAgentIds: [],
+      stoppedJobIds: [],
+    });
+  });
+
+  it('refuses to certify a missing Agent when the descendant catalog is unavailable for another reason', async () => {
+    const sessionId = 'kbn-task-catalog-unavailable';
+    const host: RuntimeQuiescenceHost = {
+      agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+      jobs: { list: () => [], kill: () => 'already-finished', wait: async id => ({ id, status: 'completed' }) },
+      subagents: {
+        listDescendants: async () => {
+          const error = new Error('session persistence listing failed') as Error & { code?: string };
+          error.code = 'SESSION_QUERY_PERSISTENCE_FAILED';
+          throw error;
+        },
+      },
+    };
+
+    await expect(quiesceMissingRuntimeAgent(sessionId, host, {
+      reason: 'continue interrupted task', timeoutMs: 1000,
+    })).rejects.toThrow(/session persistence listing failed/);
+  });
+
   it.each(['drainChildren', 'drainContinuableChildren'] as const)('uses %s on the exact live parent and records released child ids', async method => {
     const root = {
       id: 'kbn-task-runtime-parent',

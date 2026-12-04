@@ -162,6 +162,10 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   return actual.length === keys.length && actual.every(key => typeof key === 'string' && keys.includes(key));
 }
 
+function hasKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  return keys.every(key => Object.hasOwn(value, key));
+}
+
 function stableJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? String(value);
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
@@ -199,7 +203,7 @@ function codeStateOf(value: unknown): boolean {
   if (!isRecord(value) || !hasExactKeys(value, ['repo', 'worktreeDir', 'branch', 'headSha', 'inputDigest', 'inputs', 'inputCoverage'])) return false;
   const repo = value['repo'];
   const inputs = value['inputs'];
-  if (!isRecord(repo) || !hasExactKeys(repo, ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch'])
+  if (!isRecord(repo) || !hasKeys(repo, ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch'])
     || !nonBlank(repo['repoDir']) || !(repo['commonGitDir'] === null || nonBlank(repo['commonGitDir']))
     || !(repo['baselineSha'] === null || nonBlank(repo['baselineSha'])) || !nonBlank(repo['targetBranch'])
     || !nonBlank(value['worktreeDir']) || !nonBlank(value['branch'])

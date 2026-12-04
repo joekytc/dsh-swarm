@@ -230,6 +230,10 @@ export async function runMergeGate(
     const deliveryCommit = input.deliveryCommit;
     const repoRoot = safeRun(git, ['rev-parse', '--show-toplevel'], repoDir);
     if (canonical(repoRoot) !== canonical(repoDir)) throw new Error('TARGET_REPO does not resolve to the Git repository root');
+    if (input.worktreeDir && canonical(input.worktreeDir) === canonical(repoDir)) {
+      await kanban.comment(dTask.id, `${MERGE_SKIP_PREFIX} checkout-bound D delivery requires a separate merge/closeout policy; automatic merge held`, 'system');
+      return 'skipped';
+    }
     const anchor = state.runtime?.deliveryAnchors.get(dTask.id);
     if (!anchor || anchor.chainId !== dTask.chainId || anchor.taskId !== dTask.id
       || anchor.branch !== featureBranch || !input.worktreeDir
