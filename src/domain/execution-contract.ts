@@ -10,6 +10,8 @@ export type EvidenceRef = Readonly<{ id: string; artifact: ArtifactRef }>;
 export type RepoBinding = Readonly<{
   repoDir: string; commonGitDir: string | null;
   baselineSha: string | null; targetBranch: string;
+  executionMode?: 'checkout' | 'in-repo-worktree';
+  worktreeName?: string;
 }>;
 export type AcceptanceTarget = Readonly<{
   id: string; text: string; mandatory: boolean;

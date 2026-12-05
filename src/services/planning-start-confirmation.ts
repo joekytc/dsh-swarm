@@ -3,6 +3,7 @@ import { canonicalChecklistSnapshot, collectPlanningSourceRefs, validatePolicyCa
 import type { V2AcceptanceRequestBinding } from '../domain/execution-contract-version.js';
 import { requestPlanningPolicyApproval, verifyPlanningPolicyApproval, type UserQuestionsLike } from './tdd-plan-confirmation.js';
 import { readRunnerScanArtifact } from './tdd-plan-preflight.js';
+import { execFileSync } from 'node:child_process';
 
 export interface PlanningStartProof {
   sessionId: string;
@@ -38,10 +39,14 @@ export async function requestPlanningStart(input: {
   policyCandidate: PolicyBody; impact: unknown;
   store: ContractArtifactStore; userQuestions?: UserQuestionsLike;
   execution?: { agent?: unknown; signal?: AbortSignal };
-}): Promise<{ ok: true; checklist: PlanningChecklist; startRef: ArtifactRef; receipt: PlanningPolicyReceipt } | { ok: false; reason: string }> {
+}): Promise<{ ok: true; checklist: PlanningChecklist; startRef: ArtifactRef; receipt: PlanningPolicyReceipt } | { ok: false; reason: string; userFeedback?: string }> {
   const draft = planningDraftSnapshot(input.checklist);
   const errors = validatePolicyCandidateForChecklist(input.policyCandidate, draft, draft.manifest.repo.localPath);
   if (errors.length) return { ok: false, reason: errors.join('; ') };
+  try {
+    const liveBranch = execFileSync('git', ['-C', draft.manifest.repo.localPath, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { encoding: 'utf8', timeout: 5000 }).trim();
+    if (!liveBranch || liveBranch !== input.policyCandidate.repo.targetBranch) return { ok: false, reason: 'planning-branch-changed' };
+  } catch { return { ok: false, reason: 'planning-branch-changed' }; }
   if (!input.userQuestions) return { ok: false, reason: 'service-unavailable' };
   const sourceRefs = collectPlanningSourceRefs(draft);
   let impact = input.impact;
@@ -75,7 +80,9 @@ export async function requestPlanningStart(input: {
     sourceRefs: [...new Set(sourceRefs)], candidateChecklist: draft, runnerScanRef: draft.runnerScanRef,
     impact, execution: input.execution,
   });
-  if (!result.ok) return { ok: false, reason: result.reason === 'pending' ? 'timeout' : result.reason };
+  if (!result.ok) return result.reason === 'custom'
+    ? { ok: false, reason: 'custom', userFeedback: result.userFeedback }
+    : { ok: false, reason: result.reason === 'pending' ? 'timeout' : result.reason };
   const checklist: PlanningChecklist = { ...draft, executionContract: { version: 2, policy: result.policy, approvalRef: result.approvalRef } };
   delete checklist.status;
   const artifact = { version: 1, kind: 'planning-start-approval', sessionId: input.sessionId,

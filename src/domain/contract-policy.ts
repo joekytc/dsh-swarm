@@ -29,6 +29,7 @@ const strings = list(text);
 const relative: Check = value => text(value) && typeof value === 'string' && !value.startsWith('/') && !value.includes('\\') && !/^[a-zA-Z]:/.test(value) && value.split('/').every(part => part !== '..' && part !== '');
 const file: Check = value => relative(value) && value !== '.' && typeof value === 'string' && !value.split('/').includes('.');
 const absolute: Check = value => text(value) && typeof value === 'string' && value.startsWith('/');
+const executionMode: Check = value => value === 'checkout' || value === 'in-repo-worktree';
 const executionSourceScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 export function canonicalExecutionSourceRefs(refs: readonly string[]): string[] {
@@ -66,8 +67,36 @@ function shape(fields: Record<string, Check>): Check {
 }
 const method: Check = value => typeof value === 'string' && ['automated', 'docs-only', 'approved-gap'].includes(value);
 const grant = shape({ name: text, requestedRange: text, scope: value => value === 'project-dev' || value === 'project-prod', installDir: relative });
+const repoBinding: Check = withPath(
+  value => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    return keys.every(key => ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'executionMode', 'worktreeName'].includes(key))
+      && Object.hasOwn(record, 'repoDir') && absolute(record.repoDir)
+      && Object.hasOwn(record, 'commonGitDir') && nullable(absolute)(record.commonGitDir)
+      && Object.hasOwn(record, 'baselineSha') && nullable(text)(record.baselineSha)
+      && Object.hasOwn(record, 'targetBranch') && text(record.targetBranch)
+      && (!Object.hasOwn(record, 'executionMode') || executionMode(record.executionMode))
+      && (!Object.hasOwn(record, 'worktreeName') || (text(record.worktreeName) && /^[A-Za-z0-9._-]+$/.test(String(record.worktreeName))));
+  },
+  (value, path) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return path || '$';
+    const record = value as Record<string, unknown>;
+    const extra = Object.keys(record).find(key => !['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'executionMode', 'worktreeName'].includes(key));
+    if (extra) return fieldPath(path, extra);
+    if (!Object.hasOwn(record, 'repoDir')) return fieldPath(path, 'repoDir');
+    if (!absolute(record.repoDir)) return fieldPath(path, 'repoDir');
+    if (!Object.hasOwn(record, 'commonGitDir') || !nullable(absolute)(record.commonGitDir)) return fieldPath(path, 'commonGitDir');
+    if (!Object.hasOwn(record, 'baselineSha') || !nullable(text)(record.baselineSha)) return fieldPath(path, 'baselineSha');
+    if (!Object.hasOwn(record, 'targetBranch') || !text(record.targetBranch)) return fieldPath(path, 'targetBranch');
+    if (Object.hasOwn(record, 'executionMode') && !executionMode(record.executionMode)) return fieldPath(path, 'executionMode');
+    if (Object.hasOwn(record, 'worktreeName') && (!text(record.worktreeName) || !/^[A-Za-z0-9._-]+$/.test(String(record.worktreeName)))) return fieldPath(path, 'worktreeName');
+    return null;
+  },
+);
 const policyFields = {
-  repo: shape({ repoDir: absolute, commonGitDir: nullable(absolute), baselineSha: nullable(text), targetBranch: text }),
+  repo: repoBinding,
   targets: list(shape({ id: text, text, mandatory: bool })), runnerConstraints: strings,
   dependencyGrants: list(grant), environmentEffects: strings,
   verificationRequirements: list(shape({ targetId: text, layer: text, method, gapId: nullable(text) })),

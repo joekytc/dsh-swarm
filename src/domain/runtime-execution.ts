@@ -468,6 +468,8 @@ export interface RuntimeDeliveryAnchor {
   sourceTaskId: string | null;
   initialStatusSha256: string;
   initialFiles: RuntimeDeliveryAnchorInput[];
+  /** Optional mode added after the original checkout-only anchor contract. */
+  executionMode?: 'checkout' | 'in-repo-worktree';
 }
 
 export interface RuntimeIndex {
@@ -573,7 +575,7 @@ const PAYLOAD_FIELDS: Record<RuntimeEventKind, { required: string[]; optional?: 
   'runtime/round-opened': { required: ['target', 'roundId', 'previousRoundId', 'cause', 'controlRef', 'policySnapshot'] },
   'runtime/phase-card-created': { required: ['target', 'admissionId', 'phaseRevision', 'createRequestId', 'callId', 'taskId', 'assignee', 'mode', 'parentTaskIds'], optional: ['acceptanceCandidateDigest', 'acceptanceRound'] },
   'runtime/attempt-reserved': { required: ['identity', 'ordinal', 'launchRequestId'] },
-  'runtime/delivery-anchor-bound': { required: ['identity', 'chainId', 'taskId', 'repoDir', 'commonGitDir', 'worktreeDir', 'branch', 'baseSha', 'sourceTaskId', 'initialStatusSha256', 'initialFiles'] },
+  'runtime/delivery-anchor-bound': { required: ['identity', 'chainId', 'taskId', 'repoDir', 'commonGitDir', 'worktreeDir', 'branch', 'baseSha', 'sourceTaskId', 'initialStatusSha256', 'initialFiles'], optional: ['executionMode'] },
   'runtime/attempt-started': { required: ['identity', 'turn', 'step', 'sessionStartSeq', 'roleContextDigest', 'taskFactsDigest', 'contractRefs'], optional: ['reviewTarget'] },
   'runtime/attempt-ended': { required: ['identity', 'outcome', 'failure', 'evidenceRefs'] },
   'runtime/retry-scheduled': { required: ['target', 'roundId', 'previousAttemptId', 'nextOrdinal', 'notBefore', 'causeRefs'] },
@@ -817,6 +819,9 @@ export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts enve
     case 'runtime/delivery-anchor-bound': {
       const identity = validateIdentity(payload['identity']);
       if (identity.target.kind !== 'task') throw new Error('runtime schema: delivery anchor requires a task identity');
+      if (payload['executionMode'] !== undefined && payload['executionMode'] !== 'checkout' && payload['executionMode'] !== 'in-repo-worktree') {
+        throw new Error('runtime schema: delivery anchor executionMode is invalid');
+      }
       for (const key of ['repoDir', 'commonGitDir', 'worktreeDir', 'branch']) nonEmptyString(payload[key], key);
       if (typeof payload['baseSha'] !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(payload['baseSha'])) {
         throw new Error('runtime schema: delivery anchor baseSha must be a Git commit id');

@@ -30,5 +30,7 @@ export declare function checkWorktreeBinding(input: WorktreeBindingInput): Promi
 /** Require a registered linked worktree of the approved repository, never its root or another branch root. */
 export declare function checkRegisteredWorktree(input: WorktreeBindingInput & {
     targetBranch?: string | null;
+    executionMode?: 'checkout' | 'in-repo-worktree';
+    worktreeName?: string;
     signal?: AbortSignal;
 }): Promise<RegisteredWorktreeResult>;

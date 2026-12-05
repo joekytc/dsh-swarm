@@ -46,6 +46,8 @@ export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise
 /** Require a registered linked worktree of the approved repository, never its root or another branch root. */
 export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   targetBranch?: string | null;
+  executionMode?: 'checkout' | 'in-repo-worktree';
+  worktreeName?: string;
   signal?: AbortSignal;
 }): Promise<RegisteredWorktreeResult> {
   const binding = await checkWorktreeBinding(input);
@@ -76,7 +78,9 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   const targetBranchRef = targetBranch
     ? targetBranch.startsWith('refs/heads/') ? targetBranch : `refs/heads/${targetBranch}`
     : '';
-  if (targetBranchRef && entry.branch === targetBranchRef) {
+  const rel = targetRoot === binding.workdir ? '' : binding.workdir.startsWith(targetRoot + '/') ? binding.workdir.slice(targetRoot.length + 1).split('/') : [];
+  const inRepoPath = rel.length === 2 && rel[0] === '.worktree' && rel[1] === input.worktreeName;
+  if (targetBranchRef && entry.branch === targetBranchRef && !(input.executionMode === 'in-repo-worktree' && inRepoPath)) {
     return { kind: 'bounce', reason: 'target branch worktree cannot be used for task bootstrap; bootstrap not run' };
   }
   return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length) };

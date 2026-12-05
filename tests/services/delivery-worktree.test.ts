@@ -41,7 +41,6 @@ describe('prepareDeliveryWorktree', () => {
       expect(first.repoDir).toBe(realpathSync(repoDir));
       expect(first.worktreeDir).toBe(realpathSync(repoDir));
       expect(first.branch).toBe('main');
-      expect(first.branch).toMatch(/^dsh-swarm\//);
       expect(git(first.worktreeDir, 'rev-parse', 'HEAD')).toBe(baseSha);
       expect(git(first.worktreeDir, 'status', '--porcelain')).toBe('');
       expect(first.initialStatusSha256).toBe(createHash('sha256').update('').digest('hex'));
@@ -71,8 +70,9 @@ describe('prepareDeliveryWorktree', () => {
       writeFileSync(join(fields.worktreeDir, 'README.md'), 'in progress\n');
       await expect(prepareDeliveryWorktree({ chainId: target.chainId, taskId: target.taskId,
         repoDir, storageDir, baseSha, sourceTaskId: null })).rejects.toThrow(/dirty/);
-      git(repoDir, 'add', 'README.md');
-      git(repoDir, 'commit', '--quiet', '-m', 'temporary');
+      // Restore the checkout instead of committing: the anchor binds to the
+      // approved base commit, so a new commit would move HEAD away from it.
+      git(repoDir, 'checkout', '--', 'README.md');
       await expect(prepareDeliveryWorktree({
         chainId: target.chainId, taskId: target.taskId,
         repoDir, storageDir, baseSha, sourceTaskId: null,
@@ -83,17 +83,49 @@ describe('prepareDeliveryWorktree', () => {
     }
   });
 
+  it('accepts an explicitly selected worktree only under the repository .worktree directory', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-in-repo-')));
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const worktreeDir = join(repoDir, '.worktree', 'task-1');
+      mkdirSync(join(repoDir, '.worktree'), { recursive: true });
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'feature/task-1', worktreeDir, baseSha);
+      await expect(prepareDeliveryWorktree({ chainId: 'ch_iso', taskId: 't_iso', repoDir,
+        targetBranch: 'feature/task-1', executionMode: 'in-repo-worktree', executionDirectory: worktreeDir,
+        storageDir: join(root, 'storage'), baseSha, sourceTaskId: null })).resolves.toMatchObject({
+          worktreeDir: realpathSync(worktreeDir), branch: 'feature/task-1', executionMode: 'in-repo-worktree',
+        });
+      await expect(prepareDeliveryWorktree({ chainId: 'ch_iso2', taskId: 't_iso2', repoDir,
+        targetBranch: 'feature/task-1', executionMode: 'in-repo-worktree', executionDirectory: join(root, 'outside'),
+        storageDir: join(root, 'storage2'), baseSha, sourceTaskId: null })).rejects.toThrow(/\.worktree/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('cancels a waiting same-task preparation without waiting for the active Git process', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-wait-cancel-')));
     const release = join(root, 'release');
+    const binDir = join(root, 'bin');
     let active: Promise<unknown> | undefined;
     let waiting: Promise<string> | undefined;
     let next: Promise<unknown> | undefined;
+    const previousPath = process.env.PATH;
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const entered = join(root, 'entered');
-      const hook = join(repoDir, '.git', 'hooks', 'post-checkout');
-      writeFileSync(hook, `#!/bin/sh\nprintf ready > ${JSON.stringify(entered)}\nwhile [ ! -f ${JSON.stringify(release)} ]; do /bin/sleep 0.05; done\n`, { mode: 0o755 });
+      // Hold the first preparation inside its Git status probe so a second
+      // same-task preparation has to wait on the task lock.
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'git'), `#!/bin/sh
+case "$*" in
+  *status*)
+    printf ready > ${JSON.stringify(entered)}
+    while [ ! -f ${JSON.stringify(release)} ]; do /bin/sleep 0.05; done
+    ;;
+esac
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+      process.env.PATH = binDir + ':' + (previousPath ?? '');
       const input = { chainId: 'ch_wait', taskId: 't_wait', repoDir, storageDir: join(root, 'storage'), baseSha, sourceTaskId: null };
       active = prepareDeliveryWorktree(input).then(value => value, error => error);
       await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: 5000, interval: 10 });
@@ -117,6 +149,8 @@ describe('prepareDeliveryWorktree', () => {
       expect(firstResult).toMatchObject({ worktreeDir: expect.any(String) });
       await expect(next).resolves.toEqual(firstResult);
     } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
       writeFileSync(release, 'release');
       await Promise.allSettled([active, waiting, next].filter((promise): promise is Promise<unknown> => !!promise));
       rmSync(root, { recursive: true, force: true });

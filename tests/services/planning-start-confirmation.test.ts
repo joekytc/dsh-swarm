@@ -79,6 +79,7 @@ it.each(['wrong-label', 'multiple', 'custom', 'question-error', 'aborted'] as co
       ...(failure === 'custom' ? { custom: 'confirmed' } : {}) }] };
   } } });
   expect(result.ok).toBe(false);
+  if (failure === 'custom') expect(result).toMatchObject({ reason: 'custom', userFeedback: 'confirmed' });
   expect(f.objects.size).toBe(0);
   expect(f.checklist.status).toBe('draft');
 });

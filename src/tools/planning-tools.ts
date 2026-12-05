@@ -58,8 +58,7 @@ function captureDraftRepo(workspace: string | null): { repo: PlanningChecklist['
     catch { return ''; }
   };
   const branch = symbolicRef('HEAD');
-  const originHead = symbolicRef('refs/remotes/origin/HEAD').replace(/^origin\//, '');
-  const targetBranch = [branch, originHead].find(isSafeBranchName);
+  const targetBranch = isSafeBranchName(branch) ? branch : undefined;
   if (branch) repo.branch = branch;
   repo.dirtyFiles = git(['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--no-renames']).split('\0').filter(Boolean).map(line => line.slice(3));
   try {
@@ -702,6 +701,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             },
             greenfield: { type: 'boolean', description: 'Optional; true=greenfield (target dir has no .git), D-phase pre-req to git init; false/absent=existing repo' },
             targetBranch: { type: 'string', description: 'Optional; target branch = source of truth for the diff gate base and the merge target (upstream owns downstream). Whitelist [A-Za-z0-9._/-], no leading dash; empty/absent = not declared (gates fall back to the D-card body TARGET_BRANCH text).' },
+            executionMode: { type: 'string', enum: ['checkout', 'in-repo-worktree'], description: 'Optional. Defaults to checkout. Choose in-repo-worktree only when the user explicitly requests isolation under <repo>/.worktree/<name>.' },
+            worktreeName: { type: 'string', description: 'Required with in-repo-worktree. Single directory name under <repo>/.worktree.' },
           },
           }],
         },
@@ -716,6 +717,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                 commonGitDir: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
                 baselineSha: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
                 targetBranch: { type: 'string', required: true },
+                executionMode: { type: 'string', enum: ['checkout', 'in-repo-worktree'], description: 'Optional. Must match the explicitly confirmed checklist execution mode.' },
+                worktreeName: { type: 'string', description: 'Required with in-repo-worktree. Single directory name under <repo>/.worktree.' },
               },
             },
             targets: {

@@ -13,6 +13,7 @@ export type TddPlanConfirmationContext =
 export type TddPlanConfirmationRequest = { plan: TddPlanV1; context: TddPlanConfirmationContext };
 export type TddPlanConfirmationResult =
   | { ok: true; planSha256: string; context: TddPlanConfirmationContext }
+  | { ok: false; reason: 'custom'; userFeedback: string }
   | { ok: false; reason: 'service-unavailable' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' };
 /** Optional capability seam mirrors dsh-user-questions' agent-scoped request and cancellation contract. */
 export type UserQuestionsLike = {
@@ -128,6 +129,7 @@ export interface PlanningPolicyApprovalRequest {
 
 export type PlanningPolicyApprovalResult =
   | { ok: true; policy: Versioned<PolicyBody>; receipt: PlanningPolicyReceipt; approvalRef: string }
+  | { ok: false; reason: 'custom'; userFeedback: string }
   | { ok: false; reason: 'pending'; continuation: { candidateDigest: string; confirmationPhrase: string; displayText: string; checklistDigest?: string; checklistDeltaDigest?: string } }
   | { ok: false; reason: 'invalid-candidate'; diagnostic: { paths: string[]; nextAction: string } }
   | { ok: false; reason: 'invalid-impact'; diagnostic: { paths: string[]; nextAction: string } }
@@ -826,7 +828,8 @@ export async function requestPlanningPolicyApproval(request: PlanningPolicyAppro
       if (!Array.isArray(answers) || answers.length !== 1) return { ok: false, reason: 'invalid-answer' };
       const answer = answers[0];
       if (!answer || answer.id !== 'planning-policy-approval' || !Array.isArray(answer.selected)
-        || answer.selected.length !== 1 || answer.custom !== undefined) return { ok: false, reason: 'invalid-answer' };
+        || answer.selected.length !== 1) return { ok: false, reason: 'invalid-answer' };
+      if (typeof answer.custom === 'string' && answer.custom.trim()) return { ok: false, reason: 'custom', userFeedback: answer.custom };
       if (answer.selected[0] === '取消并保持阻塞') return { ok: false, reason: 'declined' };
       if (answer.selected[0] !== affirmative) return { ok: false, reason: 'invalid-answer' };
     }
@@ -1237,7 +1240,8 @@ export async function requestTddPlanConfirmation(userQuestions: UserQuestionsLik
     const answers = response?.answers;
     if (!Array.isArray(answers) || answers.length !== 1) return { ok: false, reason: 'invalid-answer' };
     const answer = answers[0];
-    if (!answer || answer.id !== 'tdd-plan-approval' || !Array.isArray(answer.selected) || answer.selected.length !== 1 || answer.custom) return { ok: false, reason: 'invalid-answer' };
+    if (!answer || answer.id !== 'tdd-plan-approval' || !Array.isArray(answer.selected) || answer.selected.length !== 1) return { ok: false, reason: 'invalid-answer' };
+    if (typeof answer.custom === 'string' && answer.custom.trim()) return { ok: false, reason: 'custom', userFeedback: answer.custom };
     if (answer.selected[0] === '取消并保持阻塞') return { ok: false, reason: 'declined' };
     if (answer.selected[0] !== '批准本次修订') return { ok: false, reason: 'invalid-answer' };
     return { ok: true, planSha256, context };

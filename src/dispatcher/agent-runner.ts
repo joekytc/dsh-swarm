@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
@@ -257,6 +257,12 @@ export class AgentRunner {
           let baseSha: string | null = null;
           let executionDirectory: string | undefined;
           let executionBranch: string | undefined;
+          const executionMode = policy.body.repo.executionMode ?? 'checkout';
+          if (executionMode === 'in-repo-worktree') {
+            const worktreeName = policy.body.repo.worktreeName;
+            if (!worktreeName) throw new Error('in-repo-worktree policy is missing worktreeName');
+            executionDirectory = join(canonicalRepoDir, '.worktree', worktreeName);
+          }
           if (sourceTaskId) {
             const sourceTask = state.tasks.get(sourceTaskId);
             const commit = state.handoffs.get(sourceTaskId)?.metadata?.['commit_hash'];
@@ -303,6 +309,7 @@ export class AgentRunner {
             taskId: task.id,
             repoDir: approvedRepoDir,
             ...(executionBranch ? { targetBranch: executionBranch } : { targetBranch: policy.body.repo.targetBranch }),
+            executionMode,
             storageDir: this.storageDir,
             baseSha,
             sourceTaskId,

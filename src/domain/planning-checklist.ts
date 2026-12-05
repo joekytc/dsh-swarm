@@ -68,6 +68,9 @@ export interface PlanningChecklist {
   /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
    *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
   targetBranch?: string;
+  /** User-approved execution isolation. Defaults to checkout when omitted. */
+  executionMode?: 'checkout' | 'in-repo-worktree';
+  worktreeName?: string;
   /** TDD 计划（单一决策窗口冻结）：澄清阶段产出，/openspec 人工批准后进 SpecCard。
    *  可选仅为旧记录读取兼容；新澄清保存必须提交有效计划。 */
   tddPlan?: TddPlanV1;
@@ -198,6 +201,8 @@ export function canonicalChecklistSnapshot(checklist: PlanningChecklist): Planni
     placeholders: checklist.placeholders ?? [],
     greenfield: checklist.greenfield ?? false,
     ...(targetBranch ? { targetBranch } : {}),
+    ...(checklist.executionMode ? { executionMode: checklist.executionMode } : {}),
+    ...(checklist.worktreeName ? { worktreeName: checklist.worktreeName.trim() } : {}),
     hardMcpDependencies: checklist.hardMcpDependencies ?? [],
     ...(checklist.tddPlan ? { tddPlan: checklist.tddPlan } : {}),
     ...(checklist.capabilities ? { capabilities: checklist.capabilities } : {}),
@@ -331,6 +336,12 @@ export function validatePolicyCandidateForChecklist(
   if (policy.repo.commonGitDir !== null) errors.push('policyCandidate.repo.commonGitDir must remain null until a source-backed Git common directory is available');
   if (!checklist.targetBranch?.trim()) errors.push('checklist.targetBranch must be explicitly confirmed before approving a policy candidate');
   else if (policy.repo.targetBranch !== checklist.targetBranch.trim()) errors.push('policyCandidate.repo.targetBranch must match the explicitly confirmed checklist.targetBranch');
+  const policyExecutionMode = policy.repo.executionMode ?? 'checkout';
+  const checklistExecutionMode = checklist.executionMode ?? 'checkout';
+  if (policyExecutionMode !== checklistExecutionMode) errors.push('policyCandidate.repo.executionMode must match the explicitly confirmed checklist.executionMode');
+  if ((policy.repo.worktreeName ?? null) !== (checklist.worktreeName?.trim() || null)) errors.push('policyCandidate.repo.worktreeName must match the explicitly confirmed checklist.worktreeName');
+  if (checklistExecutionMode === 'in-repo-worktree' && !checklist.worktreeName?.trim()) errors.push('checklist.worktreeName is required when executionMode is in-repo-worktree');
+  if (checklistExecutionMode === 'checkout' && checklist.worktreeName?.trim()) errors.push('checklist.worktreeName is only allowed with executionMode in-repo-worktree');
   if (baselineSha !== undefined && policy.repo.baselineSha !== baselineSha) errors.push('policyCandidate.repo.baselineSha must match the read-only TDD preflight baseline');
   if (policy.targets.length !== checklist.spec.user_stories.length
     || policy.targets.some((target, index) => target.text !== checklist.spec.user_stories[index])) {
@@ -630,6 +641,14 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
     if (typeof tb !== 'string' || !isSafeBranchName(tb.trim())) {
       errors.push(`checklist.targetBranch must match whitelist [A-Za-z0-9._/-] with no leading '-' when present (got: ${JSON.stringify(tb)}); empty string = not declared`);
     }
+  }
+  const executionMode = c['executionMode'];
+  if (executionMode !== undefined && executionMode !== 'checkout' && executionMode !== 'in-repo-worktree') {
+    errors.push(`checklist.executionMode must be checkout or in-repo-worktree when present (got: ${JSON.stringify(executionMode)})`);
+  }
+  const worktreeName = c['worktreeName'];
+  if (worktreeName !== undefined && (typeof worktreeName !== 'string' || !/^[A-Za-z0-9._-]+$/.test(worktreeName.trim()))) {
+    errors.push(`checklist.worktreeName must be a single safe directory name when present (got: ${JSON.stringify(worktreeName)})`);
   }
   const runnerScanRef = c['runnerScanRef'];
   if (runnerScanRef !== undefined) {

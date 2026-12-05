@@ -20,6 +20,8 @@ export type RepoBinding = Readonly<{
     commonGitDir: string | null;
     baselineSha: string | null;
     targetBranch: string;
+    executionMode?: 'checkout' | 'in-repo-worktree';
+    worktreeName?: string;
 }>;
 export type AcceptanceTarget = Readonly<{
     id: string;

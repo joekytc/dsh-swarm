@@ -71,6 +71,9 @@ export interface PlanningChecklist {
     /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
      *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
     targetBranch?: string;
+    /** User-approved execution isolation. Defaults to checkout when omitted. */
+    executionMode?: 'checkout' | 'in-repo-worktree';
+    worktreeName?: string;
     /** TDD 计划（单一决策窗口冻结）：澄清阶段产出，/openspec 人工批准后进 SpecCard。
      *  可选仅为旧记录读取兼容；新澄清保存必须提交有效计划。 */
     tddPlan?: TddPlanV1;

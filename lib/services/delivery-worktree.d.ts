@@ -5,6 +5,7 @@ export interface PrepareDeliveryWorktreeInput {
     taskId: string;
     repoDir: string;
     targetBranch?: string;
+    executionMode?: 'checkout' | 'in-repo-worktree';
     storageDir: string;
     baseSha: string;
     sourceTaskId: string | null;

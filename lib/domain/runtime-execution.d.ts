@@ -406,6 +406,8 @@ export interface RuntimeDeliveryAnchor {
     sourceTaskId: string | null;
     initialStatusSha256: string;
     initialFiles: RuntimeDeliveryAnchorInput[];
+    /** Optional mode added after the original checkout-only anchor contract. */
+    executionMode?: 'checkout' | 'in-repo-worktree';
 }
 export interface RuntimeIndex {
     adoptedChains: Map<string, RuntimePolicySnapshot>;

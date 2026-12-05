@@ -11,7 +11,7 @@ export function buildPlanningPolicyCandidate(checklist: PlanningChecklist, basel
   if (!plan.docsOnly && !runner) throw new Error('checklist.tddPlan must describe a runnable verification method');
   const targets = checklist.spec.user_stories.map((text, index) => ({ id: `story-${index + 1}`, text, mandatory: true }));
   const policy: PolicyBody = {
-    repo: { repoDir: checklist.manifest.repo.localPath, commonGitDir: null, baselineSha, targetBranch: checklist.targetBranch.trim() },
+    repo: { repoDir: checklist.manifest.repo.localPath, commonGitDir: null, baselineSha, targetBranch: checklist.targetBranch.trim(), ...(checklist.executionMode ? { executionMode: checklist.executionMode } : {}), ...(checklist.worktreeName ? { worktreeName: checklist.worktreeName.trim() } : {}) },
     targets,
     runnerConstraints: [plan.docsOnly ? 'tddPlan.docsOnly=true' : `runner=${runner!.runner}; source=${runner!.source}; command=${JSON.stringify(runner!.command)}`],
     runnerConstraintKinds: [plan.existingRunner && !plan.docsOnly ? 'project-recommendation' : 'user-requirement'],
