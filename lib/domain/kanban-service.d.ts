@@ -137,6 +137,8 @@ export declare function resolveDeclaredRunner(parents: readonly string[], handof
 export declare class KanbanService {
     private state;
     private readonly store;
+    /** 已投影到的日志字节偏移；下一次快照只读这之后新增的事件。 */
+    private projectedOffset;
     private readonly reviewContextResolver?;
     private contractArtifacts;
     private readonly getKbUrlBase;
@@ -168,6 +170,8 @@ export declare class KanbanService {
     /** Configured D true-failure budget per obligation; the service owns the limit. */
     private greenFailureLimit?;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined, planningStore?: EventStore<PlanningJournalEvent>, reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null, getV2AdmissionMode?: () => V2AdmissionMode);
+    /** Whether this event log can coordinate writes across OS processes. */
+    get crossProcessWriteLockEnabled(): boolean;
     /** Bind the service-only control authority verifier once during plugin assembly. */
     setRuntimeControlVerifier(verifier: (receipt: RuntimeControlReceipt) => boolean): void;
     /** Legacy-chain fixtures opt in explicitly; production assembly never calls this. */
@@ -197,6 +201,15 @@ export declare class KanbanService {
     consumePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approvalRef: string, savedRef: string, sessionId: string, checklistArtifact: ArtifactRef): Promise<PendingRunnerScan>;
     private assertWritableChain;
     private emit;
+    /**
+     * Run one write under the event log's cross-process lock.
+     *
+     * The in-process emit queue already serialises writes of one service instance;
+     * the store lock serialises instances that share one event log across OS
+     * processes. Both apply — neither replaces the other.
+     *
+     */
+    private withExclusiveWrite;
     /** A correctable completion rejection is feedback on the same round. It must not
      *  terminalize the task: the role keeps ownership and can resubmit immediately. */
     private rejectCompletion;
@@ -221,6 +234,13 @@ export declare class KanbanService {
     private abandonedArchiveEvent;
     /** Execution guards require a synchronous read of persisted task state. */
     snapshotSync(): BoardState;
+    /**
+     * 增量投影：只把日志尾部新增事件应用到缓存状态。
+     * 全量重投影是 O(事件数)：4572 条事件实测 ≈2.5s，而调度器每 2 秒取一次快照——
+     * 等于常驻占满一个 CPU 核，还和宿主启动抢资源。增量后快照只读新增字节。
+     * 日志被裁剪或重写（purge、外部改写）时退回全量投影，不在旧状态上叠加。
+     */
+    private projectIncremental;
     private emitBatch;
     private emitBatchAfterPreflight;
     /** 注入 W3 收尾钩子（由调度层设置；仅一个消费者）。 */
@@ -690,6 +710,29 @@ export declare class KanbanService {
         recordRejection?: boolean;
     }): Promise<CompletionPreflightResult>;
     /** Read-only role completion descriptor for the current task binding. */
+    /**
+     * Re-run the completion preflight of a blocked card without advancing it.
+     *
+     * This is the condition check for blockers that have no external probe: the
+     * condition is resolved exactly when the same preflight that rejected the
+     * card now passes on the same handoff facts. It never writes task state.
+     */
+    recheckBlockedCompletion(taskId: string, handoff: Handoff): Promise<{
+        ok: boolean;
+    }>;
+    /**
+     * Persist the delivery recovered for a blocked card so the disposition and
+     * its replay bind to the same facts instead of re-reading the session log.
+     */
+    recordBlockedCompletionInput(taskId: string, handoff: Handoff): Promise<void>;
+    /** The delivery recovered for a blocked card, if one was persisted. */
+    blockedCompletionInput(taskId: string): Handoff | null;
+    /**
+     * Whether the runtime persisted that this attempt already settled as a
+     * failure. A blocked card ends its attempt that way, so the Agent is gone
+     * because the system stopped it, not because the host lost it.
+     */
+    isSettledFailureAttempt(identity: RuntimeIdentity): boolean;
     completionDescriptor(taskId: string, actor: Actor, opts?: {
         boundTaskId?: string;
     }): Promise<Record<string, unknown>>;
@@ -728,6 +771,7 @@ export declare class KanbanService {
     blockTask(taskId: string, reason: string, actor: Actor, opts?: {
         boundTaskId?: string;
         fact?: FailureFact;
+        rejectedHandoff?: Handoff;
     }): Promise<Task>;
     /** Apply one authenticated blocked-task disposition after exact Host quiescence. */
     applyBlockedDisposition(input: RuntimeBlockedDispositionInput, authority: RuntimeBlockedDispositionControl): Promise<RuntimeBlockedDispositionResult>;

@@ -29,6 +29,6 @@ export declare function isAlreadyMerged(repoDir: string, targetBranch: string, f
  * repo/target/feature 元数据或合并、推送、远端验收失败时保持 awaiting，不自动重试；D worktree 清理失败只留警告。
  */
 export declare function runMergeGate(kanban: KanbanService, state: BoardState, dTask: Task, input: MergeInput, git?: GitRun, verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>): Promise<'merged' | 'failed' | 'skipped'>;
-export declare function mergeDAfterReview(kanban: KanbanService, chainId: string, executeMerge?: typeof runMergeGate, verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>): Promise<'merged' | 'failed' | 'skipped'>;
+export declare function mergeDAfterReview(kanban: KanbanService, chainId: string, verifyWorktreeIdle: (task: Task, worktreeDir: string) => Promise<boolean>, executeMerge?: typeof runMergeGate): Promise<'merged' | 'failed' | 'skipped'>;
 /** 启动时回报等待收尾的链；是否重放收尾由收尾阶段留痕决定。 */
 export declare function reconcilePendingMerges(_kanban: KanbanService, state: BoardState, logFile: string): Promise<string[]>;

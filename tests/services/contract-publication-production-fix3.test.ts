@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -545,11 +545,11 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
 }
 
-function gitFixture() {
+function gitFixture(options: { historical?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), 't13-fix3-git-'));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
-  const worktree = join(root, 'feature');
+  const worktree = options.historical ? join(root, 'feature') : join(repo, '.worktree', 't13');
   const origin = join(root, 'origin.git');
   execFileSync('git', ['init', '-q', '-b', 'main', repo]);
   execFileSync('git', ['init', '-q', '--bare', origin]);
@@ -599,7 +599,12 @@ function gitFixture() {
   cleanups.push(base.dispose);
   const policyBody = {
     ...base.policy.body,
-    repo: { ...base.policy.body.repo, repoDir: realpathSync(repo), targetBranch: 'main' },
+    repo: {
+      ...base.policy.body.repo,
+      repoDir: realpathSync(repo),
+      targetBranch: 'main',
+      ...(options.historical ? {} : { executionMode: 'in-repo-worktree' as const, worktreeName: 't13' }),
+    },
   };
   const policyRef = { ...base.policy.ref, digest: canonicalDigest(policyBody) };
   const policy = { ...base.policy, ref: policyRef, body: policyBody };
@@ -624,6 +629,88 @@ function gitFixture() {
 }
 
 describe('Fix3 authoritative bounded Git delivery', () => {
+  it('accepts a historical delivery worktree when executionMode was not persisted', { timeout: 60_000 }, async () => {
+    const fixture = gitFixture({ historical: true });
+    const evidence = await readAuthoritativeGitDelivery({
+      state: fixture.state,
+      chainId: fixture.d.chainId,
+      finalD: fixture.d,
+      metadata: fixture.metadata,
+      requiredPush: false,
+    });
+    expect(evidence).toMatchObject({ featureBranch: 'feature/t13', headExact: true, targetRepoBound: true });
+  });
+
+  it('accepts untracked planning artifacts when the accepted HEAD and tracked files are unchanged', { timeout: 60_000 }, async () => {
+    const fixture = gitFixture({ historical: true });
+    const artifactDir = join(fixture.worktree, 'openspec', 'changes', 'accepted-plan');
+    mkdirSync(artifactDir, { recursive: true });
+    writeFileSync(join(artifactDir, 'tasks.md'), '- [x] accepted delivery\n');
+
+    const evidence = await readAuthoritativeGitDelivery({
+      state: fixture.state,
+      chainId: fixture.d.chainId,
+      finalD: fixture.d,
+      metadata: fixture.metadata,
+      requiredPush: false,
+    });
+
+    expect(evidence).toMatchObject({ headExact: true, changeSetExact: true });
+  });
+
+  it('rejects tracked changes that are not part of the accepted delivery commit', { timeout: 60_000 }, async () => {
+    const fixture = gitFixture({ historical: true });
+    writeFileSync(join(fixture.worktree, 'result.md'), '# changed after delivery\n');
+
+    await expect(readAuthoritativeGitDelivery({
+      state: fixture.state,
+      chainId: fixture.d.chainId,
+      finalD: fixture.d,
+      metadata: fixture.metadata,
+      requiredPush: false,
+    })).rejects.toThrow(/uncommitted|cannot be verified/i);
+  });
+
+  it('accepts the exact rework increment from the persisted delivery anchor base', { timeout: 60_000 }, async () => {
+    const fixture = gitFixture({ historical: true });
+    writeFileSync(join(fixture.worktree, 'initial.md'), '# initial delivery\n');
+    git(fixture.worktree, ['add', 'initial.md']);
+    git(fixture.worktree, ['commit', '-q', '-m', 'initial delivery']);
+    const sourceCommit = git(fixture.worktree, ['rev-parse', 'HEAD']);
+    writeFileSync(join(fixture.worktree, 'result.md'), '# rework delivery\n');
+    git(fixture.worktree, ['add', 'result.md']);
+    git(fixture.worktree, ['commit', '-q', '-m', 'rework delivery']);
+    const reworkCommit = git(fixture.worktree, ['rev-parse', 'HEAD']);
+    fixture.metadata.commit_hash = reworkCommit;
+    fixture.state.runtime.deliveryAnchors.set(fixture.d.id, {
+      identity: {
+        target: { kind: 'task', chainId: fixture.d.chainId, taskId: fixture.d.id },
+        roundId: 'rework-round', attemptId: 'rework-attempt', sessionId: fixture.d.sessionId,
+      },
+      chainId: fixture.d.chainId,
+      taskId: fixture.d.id,
+      repoDir: realpathSync(fixture.repo),
+      commonGitDir: realpathSync(join(fixture.repo, '.git')),
+      worktreeDir: realpathSync(fixture.worktree),
+      branch: 'feature/t13',
+      baseSha: sourceCommit,
+      sourceTaskId: 't_source_delivery',
+      initialStatusSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      initialFiles: [],
+      executionMode: 'checkout',
+    });
+
+    const evidence = await readAuthoritativeGitDelivery({
+      state: fixture.state,
+      chainId: fixture.d.chainId,
+      finalD: fixture.d,
+      metadata: fixture.metadata,
+      requiredPush: false,
+    });
+
+    expect(evidence).toMatchObject({ changeSetExact: true, headExact: true });
+  });
+
   it('accepts exact feature HEAD and required remote feature commit', { timeout: 60_000 }, async () => {
     const fixture = gitFixture();
     const evidence = await readAuthoritativeGitDelivery({
@@ -644,6 +731,23 @@ describe('Fix3 authoritative bounded Git delivery', () => {
       featureBranchVerified: true,
       changeSetExact: true,
       remoteFeatureExact: true,
+    });
+  });
+
+  it('accepts an isolated execution branch while keeping the approved target branch separate', { timeout: 60_000 }, async () => {
+    const fixture = gitFixture();
+    const evidence = await readAuthoritativeGitDelivery({
+      state: fixture.state,
+      chainId: fixture.d.chainId,
+      finalD: fixture.d,
+      metadata: fixture.metadata,
+      requiredPush: false,
+    });
+    expect(evidence).toMatchObject({
+      targetBranch: 'main',
+      featureBranch: 'feature/t13',
+      featureBranchVerified: true,
+      headExact: true,
     });
   });
 

@@ -649,7 +649,10 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         `D verified run item=${run.itemId}; actualRunner=${runner} (${runnerBasis}); methodSourceRef=${methodSourceRef ?? 'approved plan'}; `
           + `argv=${JSON.stringify([...run.argv])}; cwd=${run.cwd}; exitCode=${run.process.exitCode}; signal=${run.process.signal ?? 'none'}; `
           + `timedOut=${run.process.timedOut}; assessment=${assessment?.category ?? 'missing'}; cases=${assessment?.caseCount ?? 'unknown'}; `
-          + `observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}; stdout=${run.stdout.path}@${run.stdout.sha256}; stderr=${run.stderr.path}@${run.stderr.sha256}`,
+          + `observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}; stdout=${run.stdout.path}@${run.stdout.sha256}; stderr=${run.stderr.path}@${run.stderr.sha256}`
+          + (assessment?.category === 'command-completed'
+            ? `; command execution alone does not prove actual scope or assertions; DT must independently review all expected assertions=${JSON.stringify(item?.expectedAssertions ?? [])} and evidence requirements=${JSON.stringify(item?.evidenceRequirements ?? [])}`
+            : ''),
         [
           `task:${dtTarget.taskId}`,
           `plan:${run.planRef.id}@${run.planRef.revision}:${run.planRef.digest}`,
@@ -845,6 +848,16 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       value: `${reviewTarget.target.kind}:${reviewTarget.target.taskId}`,
     });
   }
+  const recovery = scenarioFor(task, state, resumeOverride) === 'resume' || task.replacementOfTaskId
+    ? resolveRecoveryFacts(state, task, currentIssueRefs)[0] ?? null : null;
+  if (role === 'w3' && recovery?.runtimeInterruption?.code === 'closeout-missing'
+    && bindings.some(binding => binding.name === 'acceptedReview' && binding.status === 'bound')) {
+    recovery.nextAction = state.contracts?.publications.has(task.id)
+      ? 'Use the persisted W3 publication receipt and submit kanban_complete.'
+      : pendingPublication
+        ? 'Resume the existing W3 publication using its persisted checkpoint and the bound publication tool.'
+        : 'W3 has an accepted review and no publication checkpoint yet. Use the bound publication tool once with the prepared archive and use the current result. Missing pagePath and publicationCheckpoint are expected before the first successful publication. After the tool succeeds, submit kanban_complete using the durable receipt.';
+  }
   const view: RoleContractView = {
     role,
     scenario: scenarioFor(task, state, resumeOverride),
@@ -921,11 +934,10 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
           }]
         : []),
       ...(role === 'w3'
-        ? [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system' as const, machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '缺 accepted contract D/DT review 或 durable publication checkpoint 时如实报告当前事实，不要自行决定状态；状态由服务端判定' }]
+        ? [{ condition: 'publication-blocked', reasonCode: 'publication-blocked', owner: 'system' as const, machineCheck: 'acceptedReviewAndPublicationCheckpoint.durable', nextAction: '缺 accepted contract D/DT review 时由系统核对来源。已获得 accepted review 且尚无发布记录时，调用绑定的发布工具获取回执，完成闸门核对持久化回执。' }]
         : []),
     ],
-    recovery: scenarioFor(task, state, resumeOverride) === 'resume' || task.replacementOfTaskId
-      ? resolveRecoveryFacts(state, task, currentIssueRefs)[0] ?? null : null,
+    recovery,
     revisions: {
       ...issuesAndRevisions.revisions,
       active: [

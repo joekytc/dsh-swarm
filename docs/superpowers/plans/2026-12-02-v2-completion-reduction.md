@@ -10,7 +10,7 @@
 
 ## 全局约束
 
-- V2 是唯一执行协议；旧链只读，保留历史投影和回执读取，不添加旧链执行例外。
+- V2 是唯一执行协议；旧链只读，保留历史投影和回执读取，不添加旧链执行例外。用户明确旧版部署不需要兼容，不为其新增兼容分支或验收项。
 - 保留现有授权、卡片绑定、计划/提交/评审版本一致性、真实质量失败、OpenSpec 产物和必要人工决策。
 - 删除重复机制不等于把 `exit 0`、空输出、模型自述或缺失证据当作验证成功。
 - 本计划不改变已批准计划的要求；新项目要求由其已批准计划决定，不能把现有项目的特例推广为全局默认。
@@ -136,3 +136,31 @@
 - 修正 `wiki_write` 的 V2 提示，不再要求复制系统已持久化的 publication 回执；`wiki-tools` 与 `contract-publication` 两个测试文件共 31/31 通过（exit 0）。这只修正提示，不改变发布门禁。
 - `kanban_complete.dryRun` 的工具描述明确它只是字段预检，不执行正式质量闸且不保证收口；`completion-preflight` 测试 11/11 通过（exit 0）。预检与正式路径的全部行为一致性尚未验收。
 - `rtk npm run build` exit 0，输出 `build:client -> .../lib/client.js (496470 bytes)`；`lib/tools/wiki-tools.js` 已包含更新文案。现有 DSH Web 是否加载本次构建未验证。
+
+## 执行记录：用户确认后的继续实施
+
+- 用户确认移除插件额外 ESLint 门禁，并允许为评审 attempt 持久化目标。V2 自动化和 docs-only gate 已不再调用额外 lint 适配；仍保留计划项执行结果、目标版本及 docs-only 范围检查。独立测试 `v2-extra-lint` 2/2：包括不调用额外适配、缺少可用验证时拒绝及完成前输入过期时拒绝。
+- PT/DT 的当前 attempt 可记录开始时评审目标。完成入口仅在存在该快照时允许省略 `review_evidence.target`；目标过期或显式值不符拒绝，旧 attempt 无快照仍使用原先的显式 target。已覆盖服务重建后的事件重放、PT/DT 接收、变更反例和 PT 派发激活；真实 DSH Web 尚未验收。
+- `runtime-projection`、`review-completion`、`v2-role-contract-dispatch`、`v2-extra-lint`、`contract-execution` 一组 136/136 通过（后续新增用例需重新计数）；`role-contract`、`completion-preflight`、`contract-projection`、`contract-view` 90/90 通过。派发测试须在沙箱外读取进程身份；沙箱内失败，沙箱外通过。
+- `npm run typecheck` exit 2，错误位于已有 `tests/helpers/contract-execution-fixture.ts` 的可空 `planRef` 和已有 `tests/services/kanban-provider.test.ts` 的重复对象字段；此次新增文件不在错误列表。生产构建结果与最终提交仍需在所有源码变更完成后复核。
+- 历史计划曾要求 `pnpm test` 全量回归，已持久记录的三项 GREEN 不能证明它；用户随后明确本任务只测试涉及的文件，见下方范围澄清。该澄清尚未成为链中的正式计划修订。混合自动化与 docs-only 计划、真实 Web 链路和旧 lint 代码删除仍待检查。
+- 这些源码文件与其他会话未提交改动交织，且新逻辑依赖尚未提交的 V2 恢复和合同实现；不得把其他会话内容直接纳入提交，也不得生成缺少依赖的功能提交。
+- 最终相关回归：`v2-role-contract-dispatch`、`review-completion`、`runtime-projection`、`v2-extra-lint`、`contract-execution` 共 139/139，exit 0；PT 和 DT 均覆盖派发上下文至 host pre-step 的快照持久化。`npm run build` exit 0，`lib/client.js` 499294 bytes，并确认 `lib` 中评审快照与新 gate 逻辑存在；`git diff --check` exit 0。
+- lint 门禁删除及评审快照的完整功能仍未达到交付验收：混合计划、正式 `kanban_complete` 的 D 端到端路径、真实 Web 全链路及经正式修订后的文件级验证仍需核对；V2 已有事件仍需可重放，不以旧版部署兼容为目标。以上源码与测试改动保持未提交，不将其描述为已根治。
+
+## 2026-12-02：D 任务验证范围澄清
+
+- 用户明确：本 D 任务仅运行涉及文件的 `pnpm test`，避免其他文件的测试影响本次交付；不要求项目全量回归。不得推广成其他任务均不需要全量测试的默认策略。
+- 本任务应核验实际变更与批准范围，并运行对应测试 `tests/addSumSpec.js`；运行前须核实所选测试确实覆盖这次变更。示例命令 `pnpm test -- tests/addSumSpec.js`，以项目实际脚本和执行器接收的参数为准。
+- 历史计划的 `verify-addsum-suite-regression` 在 `expectedAssertions` 和 `evidenceRequirements` 中写有全量回归及原有 23 个用例数；这些历史事实保留，不直接改写事件。正式计划修订候选应把该两处改为“仅执行并验证本次相关测试文件”，移除全量/23 用例要求，保留三项原有目标及结果绑定。
+- 历史 GREEN 中 `pnpm exec vitest run tests/addSumSpec.js` 和 `npm run test -- tests/addSumSpec.js` 均有成功记录；它们不证明 `pnpm test -- tests/addSumSpec.js` 这一精确命令曾被执行，也不自动证明修订后计划可以复用。由正式接收器按生效计划和实际运行记录判断。
+- 新增受控执行器回归：批准计划为 `pnpm test -- {testFiles}` 时，只传入批准选择的测试文件，并校验文件名作为单个 argv 参数；测试使用模拟 shell，不代表真实项目命令已经运行。
+- 文件级范围澄清后，相关五个测试文件 140/140 通过（exit 0）；`rtk npm run build` exit 0，`lib/client.js` 499294 bytes。当前聊天无可用浏览器连接，尚未通过 DSH 角色工具实际提交或应用修订。
+- 本工作区没有暴露 `kanban_request_tdd_revision` 的连接工具，不能伪造 D 身份、审批回执或直接改写 `events.jsonl`；实际合同修改仍须通过 DSH 已有的正式修订入口，并以系统记录确认结果。
+
+## 2026-12-02：V2 优先及类型检查
+
+- 用户确认旧版部署不需要兼容；既定的旧链历史只读要求保留。已有 V2 attempt 无新快照时的处理属于 V2 数据连续性，不是为旧版部署增加执行协议。
+- 修复测试夹具的 `planRef` 可空类型处理及测试对象重复字段。`rtk npm run typecheck` exit 0，原始输出为 `tsc -p tsconfig.json --noEmit`；不改动生产门禁来掩盖类型错误。
+- V2 相关五个测试文件共 140/140 通过（exit 0）。`rtk npm run build` exit 0，`lib/client.js` 499294 bytes，已确认 `lib` 包含评审绑定及 gate 代码。真实 DSH Web 和 D 卡的文件级执行仍未验收。
+- 本次修复涉及其他会话尚未提交的测试夹具增量，无法安全单独提交而不连带其代码；源码与测试保持未提交。

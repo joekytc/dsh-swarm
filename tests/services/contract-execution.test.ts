@@ -23,7 +23,57 @@ function assessmentFor(fixture: ReturnType<typeof createContractExecutionFixture
   return [...fixture.index.assessments.values()].find(assessment => assessment.runId === runId);
 }
 
+function setCommandVerification(fixture: ReturnType<typeof createContractExecutionFixture>) {
+  const active = fixture.index.active.get('chain-1')!;
+  const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+  const body = { ...priorPlan.body, items: priorPlan.body.items.map(item => ({
+    ...item, verificationType: 'command' as const, runner: 'pnpm', argv: ['pnpm', 'lint'],
+  })) };
+  const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+  fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+  fixture.index.active.set('chain-1', { ...active, planRef });
+  fixture.request.expectedPlanRef = planRef;
+}
+
 describe('ContractExecution', () => {
+  it('records an explicitly declared command as execution facts, not test or semantic success', async () => {
+    const fixture = createContractExecutionFixture();
+    setCommandVerification(fixture);
+    fixture.setResult({ stdout: { text: 'lint completed', truncated: false } });
+    const execution = await createExecution(fixture);
+    const run = runValue(await execution.run(fixture.request));
+    expect(assessmentFor(fixture, run.id)).toMatchObject({ category: 'command-completed', caseCount: null });
+    expect(assessmentFor(fixture, run.id)?.explanation).toMatch(/does not prove.*scope.*assertions/i);
+  });
+
+  it('keeps explicit command results unknown when output is truncated or the process fails', async () => {
+    for (const result of [
+      { exitCode: 0, stdout: { text: 'partial', truncated: true } },
+      { exitCode: 1, stdout: { text: 'failed', truncated: false } },
+    ]) {
+      const fixture = createContractExecutionFixture();
+      setCommandVerification(fixture);
+      fixture.setResult(result);
+      const execution = await createExecution(fixture);
+      const run = runValue(await execution.run(fixture.request));
+      expect(assessmentFor(fixture, run.id)).toMatchObject({ category: 'unknown', failureObligationIds: [] });
+    }
+  });
+
+  it('reuses a completed command run under the same request ID instead of demanding a new one', async () => {
+    const fixture = createContractExecutionFixture();
+    setCommandVerification(fixture);
+    fixture.setResult({ stdout: { text: 'lint completed', truncated: false } });
+    const execution = await createExecution(fixture);
+    const first = runValue(await execution.run(fixture.request));
+    expect(assessmentFor(fixture, first.id)).toMatchObject({ category: 'command-completed' });
+
+    const repeated = await execution.run(fixture.request);
+
+    expect(repeated).toMatchObject({ ok: true });
+    expect((repeated as { value: RunRecord }).value.id).toBe(first.id);
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
+  });
   it('normalizes evidence-style source refs before requiring execution artifacts', async () => {
     expect(canonicalExecutionSourceRefs([
       'spec:sc_1#user_stories[0]',
@@ -338,6 +388,51 @@ describe('ContractExecution', () => {
     expect(record.stdout.complete).toBe(true);
     expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: null });
     expect(fixture.index.runs.get(record.id)).toEqual(record);
+  });
+
+  it('runner 不参与 argv 拼接，批准 argv 保持原样执行', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    const body = {
+      ...priorPlan.body,
+      items: priorPlan.body.items.map(item => ({
+        ...item, runner: 'pnpm', argv: ['lint'],
+      })),
+    };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+    fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+    fixture.index.active.set('chain-1', { ...active, planRef });
+    fixture.request.expectedPlanRef = planRef;
+    fixture.setResult({ stdout: { text: 'lint completed', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(record.argv).toEqual(['lint']);
+    expect(fixture.lastResolve?.command).toBe("'lint'");
+  });
+
+  it('keeps a package-manager test without a test report unknown', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    const body = {
+      ...priorPlan.body,
+      items: priorPlan.body.items.map(item => ({
+        ...item, runner: 'pnpm', argv: ['test:run', '{testFiles}'],
+      })),
+    };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+    fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+    fixture.index.active.set('chain-1', { ...active, planRef });
+    fixture.request.expectedPlanRef = planRef;
+    fixture.setResult({ stdout: { text: 'command finished', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: null });
   });
 
   it('只将零用例报告归为 zero-tests，不把 exit 0 当作满足', async () => {

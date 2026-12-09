@@ -77,6 +77,13 @@ it('identifies the particular runner constraint and item selection that need cor
   { ...f.item, selection: { kind: 'files', values: [] } },
  ] }, f.policy)).toMatchObject({ ok: false, paths: ['items[0].selection'] });
 });
+it('accepts an explicit V2 automated verification type without inferring it from the runner', () => {
+ const f = contractFixture();
+ const item = { ...f.item, verificationType: 'command' };
+ expect(validatePlan({ ...f.plan.body, items: [item] }, f.policy)).toMatchObject({ ok: true });
+ expect(validatePlan({ ...f.plan.body, items: [{ ...item, verificationType: 'unknown' }] }, f.policy)).toMatchObject({ ok: false });
+ expect(validatePlan({ ...f.plan.body, items: [{ ...item, method: 'docs-only' }] }, f.policy)).toMatchObject({ ok: false });
+});
 it.each(['method', 'layer', 'gapId'] as const)('locates a mismatched verification %s for an approved target', field => {
  const f = contractFixture();
  const value = field === 'method' ? 'docs-only' : field === 'layer' ? 'integration' : 'unapproved-gap';

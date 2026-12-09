@@ -1297,7 +1297,6 @@ describe('completeTask gateHook（实测闸）', () => {
     const release = deferred();
     let first: Promise<Task> | undefined;
     try {
-      const active = (svc as unknown as { state: ReturnType<KanbanService['snapshotSync']> }).state.contracts!.active;
       svc.setGateV2Hook(async () => ({
         run: greenRuns[0]!,
         outcome: {
@@ -1312,6 +1311,7 @@ describe('completeTask gateHook（实测闸）', () => {
       });
       first = svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id });
       await entered.promise;
+      const active = (svc as unknown as { state: ReturnType<KanbanService['snapshotSync']> }).state.contracts!.active;
       active.set(chain.id, {
         policyRef,
         planRef: { ...planRef, digest: 'c'.repeat(64) },

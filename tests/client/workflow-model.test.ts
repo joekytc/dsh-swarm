@@ -180,6 +180,7 @@ describe('workflow model', () => {
     state.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'main wrote under workspaces', paths: ['/x/leak.md'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
     const done = view.find((item) => item.chain.id === 'ch_done')!;
@@ -195,11 +196,41 @@ describe('workflow model', () => {
     state.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'd', paths: ['/x'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: 1000, confirmedBy: 'human', confirmedSeq: 11,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
     const done = view.find((item) => item.chain.id === 'ch_done')!;
     expect(done.audit!.warned).toBe(true);
     expect(done.audit!.confirmed).toBe(true);
+  });
+
+  it('exposes the audit closure once the closeout audit passed again', () => {
+    const state = workflowFixture();
+    state.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'stale', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: 1000, resolvedSeq: 11, resolvedBy: 'system',
+    });
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
+    const done = view.find((item) => item.chain.id === 'ch_done')!;
+    expect(done.audit!.resolved).toBe(true);
+    expect(done.audit!.confirmed).toBe(false);
+  });
+
+  it('downgrades a completed chain cleanup failure to a notice instead of a blocking warning', () => {
+    const state = workflowFixture();
+    state.chains.get('ch_running')!.status = 'completed';
+    const binding = { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' };
+    const event = (seq: number, kind: 'chain/closeout-stage' | 'task/commented', payload: Record<string, unknown>) =>
+      ({ seq, chainId: 'ch_running', taskId: 't_d', kind, payload, author: 'system', at: seq } as const);
+    state.events = [...state.events,
+      event(101, 'chain/closeout-stage', { stage: 'workspace-synced', binding }),
+      event(102, 'task/commented', { body: '[merge-cleanup-failed] feature worktree preserved' }),
+    ];
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find((item) => item.chain.id === 'ch_running')!;
+    expect(view.mergeWarnings).toEqual([]);
+    expect(view.closeoutNotices).toEqual(['临时资源已保留（不影响完成）：feature worktree preserved']);
+    expect(view.closeoutStatus).toBe('远端已合入，本地已同步，临时资源已保留');
   });
 
   it('keeps the selected archived chain visible until returning to the list', () => {

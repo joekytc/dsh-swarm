@@ -23,7 +23,15 @@ function stateWith(d: Task, metadata: Record<string, unknown>, events: Array<{ t
     attachments: [{ name: 'approved repository', kind: 'file-prefetch' as const, ref: approvedRepo }],
     targetBranch: null, rawDialogueRef: null, approvedAt: 1, approvedBy: 'human',
   }]]) : new Map();
-  return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: events as KanbanEvent[] };
+  const runtime = emptyRuntimeIndex();
+  if (approvedRepo && typeof metadata['branch'] === 'string') {
+    runtime.deliveryAnchors.set(d.id, {
+      taskId: d.id, chainId: d.chainId, repoDir: approvedRepo,
+      worktreeDir: typeof metadata['worktree_dir'] === 'string' ? metadata['worktree_dir'] : approvedRepo,
+      branch: metadata['branch'],
+    } as never);
+  }
+  return { chains, tasks: new Map([[d.id, d]]), specCards, handoffs: new Map([[d.id, { summary: 's', metadata, completedAt: 1 }]]), auditWarnings: new Map(), runtime, events: events as KanbanEvent[] };
 }
 
 /** Give a v2 chain its approved policy branch (the only target-branch authority). */
@@ -45,6 +53,17 @@ function withApprovedPolicy(state: BoardState, repoDir: string, targetBranch: st
 }
 
 describe('resolveMergeInput', () => {
+  it('does not resolve a V2 branch solely from handoff metadata', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'merge-input-no-anchor-'));
+    try {
+      const d = dTask(`TARGET_REPO=${repo}`);
+      const state = withApprovedPolicy(stateWith(d, { branch: 'feature/reported' }, [], repo), repo, 'feature/target');
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
+      state.runtime.deliveryAnchors.clear();
+      expect(resolveMergeInput(d, state)).toBeNull();
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
   it('parses repo, target, feature branch, and optional D worktree metadata', () => {
     const repo = mkdtempSync(join(tmpdir(), 'merge-input-'));
     try {

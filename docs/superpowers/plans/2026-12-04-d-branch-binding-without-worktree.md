@@ -1,5 +1,7 @@
 # D 卡不再强制临时 worktree：开发分支绑定与保护分支实施计划
 
+> **2026-12-08 上位修订：** 用户已明确取消 legacy 旧链兼容。本计划中的“旧链”严格指 `executionContractVersion !== 2`；V2 链不是 legacy。任何 legacy 只读/兼容/迁移后继续运行的实施含义，均被 `docs/superpowers/plans/2026-12-08-default-isolation-10x-revision.md` 的严格 V2-only 方案覆盖。隔离目录统一为 `<approvedRepo>/.worktrees/<workspace>-<name>`，原 `.worktree` 单数路径被覆盖。新实现只推进 execution-contract-v2。
+
 > 用户决策（2026-12-04，本计划依据）：
 > 1. `targetBranch` 就是开发、提交、推送分支；本次不新增 `developmentBranch`，不拆出第二套分支概念。
 > 2. 保留 `worktree_dir` 字段名，去掉「必须独立 feature worktree」的强制默认行为；分支遵循用户指令——用户未指定时取当前工作区仓库的分支；该值在需求澄清（开工卡）阶段有审批提醒。
@@ -277,4 +279,188 @@ herdr 视角（沿用 `docs/superpowers/plans/2026-12-04-p-card-completion-and-r
 实施记录：新增 policy/checklist 的 `executionMode` 与 `worktreeName` 可选事实；D 锚点和 publication 校验支持仓库内 `.worktree/<name>`；不改变 D Git 写能力。系统不接受仓库外 worktree，merge/closeout 仍按独立阶段边界处理。
 
 当前前置条件：仓库内 worktree 必须在 D 锚点绑定前已存在并检出批准 branch。由于 `targetBranch` 是唯一分支权威且审批要求 live checkout 精确匹配，系统不能无确认地在同一 checkout 已占用 branch 时再创建第二个同 branch worktree；自动创建生命周期另列待决策项。
+
+### 9.2 统一 integration 设计（2026-12-07 确认，待实施）
+
+#### 9.2.1 目标
+
+`D → DT → W3` 完成后的链路终态必须统一：交付代码落到用户确认的 `policy.repo.targetBranch`，链路完成。执行目录只影响「代码在哪里开发」，不影响「代码最终在哪里」。因此默认 checkout 模式与 `in-repo-worktree` 模式共享同一个 integration stage 与同一个完成语义。
+
+#### 9.2.2 现状勘察结论
+
+当前源码已经存在完整自动合入链路，不是单点逻辑：
+
+| 环节 | 位置 | 行为 |
+| --- | --- | --- |
+| 状态机 | `src/domain/state-machine.ts` | `chain/merge-requested → awaiting-merge-confirm`，`awaiting-merge-confirm → completed` |
+| 收尾触发 | `src/domain/kanban-service.ts` `requestChainMerge` / `completeChainMerge` | W3 完成进入 `awaiting-merge-confirm`，合入成功才发 `chain/completed` |
+| 自动收尾 | `src/dispatcher/assembly.ts` `runAutomaticCloseout` | 自动调用 `mergeDAfterReview` |
+| 启动恢复 | `src/dispatcher/assembly.ts` `reconcilePendingMerges` | 重启后重新进入自动收尾 |
+| Git 写入 | `src/dispatcher/merge-gate.ts` `runMergeGate` | fetch / merge / push / worktree remove / branch -d |
+| 交付分支校验 | `src/services/contract-publication.ts` | 要求 `branch == targetBranch` |
+
+因此「只改 worktree 创建」无法实现「隔离模式不自动合入」，而「隔离模式完全不自动合入」又会让 `D → DT → W3` 之后代码仍停在执行分支，链路终态与默认模式不一致，破坏顶层闭环。结论：既有 merge-gate 需要重构为统一 integration stage，而不是新增第二条并行合入路径。
+
+#### 9.2.3 阶段划分与事实分离
+
+新增事实分层，区分「需求失败」与「集成失败」：
+
+```text
+delivery-accepted   D/DT/W3 交付证据通过，交付 commit 已确定
+integration-intent  已记录 targetBranch、executionBranch、deliveryCommit、origin 事实
+integration-verified targetBranch 已核验包含 deliveryCommit
+cleanup-completed   系统自建的临时 worktree 与执行分支已清理
+```
+
+失败语义：`D/DT/W3` 失败是实现或验证问题；integration 失败是 Git 落位问题。integration 失败不得回退到 D，不得重跑 DT/W3。
+
+#### 9.2.4 统一 integration 接口
+
+```ts
+integrateAcceptedDelivery({
+  targetBranch,        // policy 唯一用户权威
+  deliveryCommit,      // D 交付 commit
+  executionMode,       // 'checkout' | 'in-repo-worktree'
+  executionBranch?,    // 仅隔离模式：系统派生的执行事实
+  executionDir?,       // 仅隔离模式：<repo>/.worktree/<name>
+})
+```
+
+行为差异只在内部动作：
+
+| 模式 | integration 内部动作 |
+| --- | --- |
+| `checkout` | 确认 `targetBranch` 已包含 `deliveryCommit`（必要时 fast-forward 主工作区） |
+| `in-repo-worktree` | 把 `executionBranch` 合入 `targetBranch`，再确认包含 `deliveryCommit` |
+
+两种模式的完成条件相同：`targetBranch` 核验通过，且按 `policy.featurePushRequired` 决定是否推送 `targetBranch`。
+
+#### 9.2.5 留在插件侧做的事
+
+1. 记录审批事实 `executionMode` / `worktreeName`；`targetBranch` 继续是 policy 唯一用户分支权威。
+2. 计算并校验唯一隔离路径 `<approvedRepo>/.worktree/<name>`；拒绝仓库外路径、`.worktree` 之外的路径、非单层目录名。
+3. 创建或复用仓库内 worktree；不使用 `git worktree add --force`；不覆盖、不删除既有目录。
+4. 派生并核验系统执行分支 `executionBranch`；它只进入 runtime anchor，不进入 policy，不成为第二套用户权威。
+5. 写入 runtime delivery anchor：执行目录、branch、commonGitDir、baseSha、executionMode。
+6. 让 D、DT、W3、返工复用同一 anchor；模型自报的 `worktree_dir` / `branch` 只作交叉校验。
+7. 校验 D 交付事实：HEAD 精确等于交付 commit、tracked 干净、changed_files 与真实 diff 精确一致。
+8. 隔离模式使用既有 `featurePushRequired=false` 表达「D 不 push」，不新增 push 专用字段。
+9. 统一 integration stage：把交付落到 `targetBranch` 并核验；默认模式为确认，隔离模式为本地 merge。
+10. 按 `policy.featurePushRequired` 推送 `targetBranch` 并核验远端祖先关系。
+11. 区分并持久化 delivery / integration / cleanup 三类失败事实，integration 失败不回退 D。
+12. 只清理系统自建的临时对象：隔离 worktree 与系统派生执行分支。
+13. 保持仓库级收尾锁与工作区活动判定；无法证明空闲时保留现场。
+14. 收尾恢复基于持久 closeout stage 与远端/本地祖先关系判定，不以目录存在性代表状态。
+
+#### 9.2.6 不留在插件侧做的事
+
+1. 不自动 push 执行分支 `executionBranch`；隔离模式 D 与插件都不推执行分支。
+2. 不创建 PR、不调用 GitHub/GitLab API、不管理发布状态。
+3. 不自动合入保护分支（`main` / `master` / `release`）；保护分支发布由用户后续处理。
+4. 不自动删除用户手工创建的 worktree 或分支；清理只针对系统自建且仍指向本次交付 commit 的对象。
+5. 不因清理失败把已核验的 integration 改判为失败；清理失败独立留痕。
+6. 不重写历史链、旧事件语义与旧 closeout binding；旧链只读。
+7. 不引入第二套业务分支权威；`executionBranch` 只是 runtime 执行事实。
+8. 不新增第三方依赖。
+
+#### 9.2.7 兼容边界
+
+| 范围 | 处理方式 |
+| --- | --- |
+| 历史旧链 | 只读，不迁移，不重建旧 closeout 事实 |
+| 默认 checkout 新链 | 保留既有 integration 行为，仅收敛到统一 stage |
+| `in-repo-worktree` 新链 | opt-in，走同一 integration stage |
+| 旧 `awaiting-merge-confirm` | 语义不变，隔离模式不再进入该状态 |
+| `targetBranch` | 继续是 policy 唯一用户权威 |
+| `executionBranch` | 只存在于 runtime anchor 与 integration/cleanup 证据 |
+| 事件 required 字段 | 不改，历史 JSONL 重放照常 |
+
+#### 9.2.8 实施顺序
+
+1. 定义并持久化 integration 与 cleanup 事实（closeout stage 扩展，required 不变）。
+2. 收敛 merge-gate 为统一 integration stage，保留 Git 原语、收尾锁与失败保护。
+3. 让 assembly 与 reconcile 按 executionMode 走同一 integration 入口。
+4. 让 publication 在隔离模式接受 `executionBranch`，并核验 anchor 一致性。
+5. 实现隔离 worktree 创建与执行分支派生，写入 anchor。
+6. 实现隔离模式的 integration merge 与受限清理。
+7. 补正向与反向测试：模式分流、integration 失败不回退 D、清理失败独立留痕、目录漂移拒绝、返工复用同一 anchor。
+8. typecheck、build、定向测试、真实链验收。
+
+#### 9.2.9 待用户拍板
+
+1. 隔离模式的 integration merge 使用 `--ff-only`（不能 ff-only 时失败并保留现场），还是允许生成 merge commit。
+2. 隔离模式的执行分支命名规则：`<targetBranch>-worktree`，还是带链路/任务后缀。
+3. 隔离模式下 `featurePushRequired=false` 是否同时意味着不推送 `targetBranch`（本地落位即完成），还是仍需推送目标分支。
+
+### 9.3 最小插件边界（2026-12-07 用户确认，覆盖 9.2 的过宽动作，待实施）
+
+用户确认：插件核心是必要事实绑定和最终代码落位，不应代替用户管理整个 worktree 生命周期。以下边界覆盖 9.2.5、9.2.6 与 9.2.8 中对应的自动化动作。
+
+#### 9.3.1 必须留在插件侧
+
+1. 读取已批准 policy：`targetBranch`、`executionMode`、`worktreeName`、`featurePushRequired`。
+2. 校验执行目录、Git common dir、branch、HEAD 和 tracked clean 状态。
+3. 持久化 runtime anchor，并让 D、DT、W3、返工复用同一 anchor。
+4. 核验 D 交付证据：交付 commit、HEAD 精确相等、branch 与 anchor 一致、Git 身份一致、`changed_files` 与真实 diff 精确一致。
+5. 在 D/DT/W3 交付被接受后执行统一 integration：
+   - `checkout` 模式确认 `targetBranch` 已包含 `deliveryCommit`。
+   - `in-repo-worktree` 模式把 `executionBranch` 本地落位到 `targetBranch`，再确认 `targetBranch` 已包含 `deliveryCommit`。
+6. 按既有 `featurePushRequired` 决定是否推送 `targetBranch`；`featurePushRequired=false` 时本地落位完成，不推送。
+7. integration 失败持久化为独立事实并停止；不重跑 D、DT、W3，不把 Git 落位失败伪装成需求实现失败。
+
+#### 9.3.2 不应留在插件侧
+
+1. 不自动创建 worktree。用户或 D 使用既有 `git worktree add` 能力创建 `<repo>/.worktree/<name>`，插件只负责绑定和核验。创建失败不扩展为插件状态机重试。
+2. 不自动 push `executionBranch`。
+3. 不自动删除 worktree。
+4. 不自动删除 `executionBranch`。
+5. 不因 cleanup 失败阻塞已核验的 integration 完成。清理候选可以展示和记录，但不决定代码交付完成。
+6. 不在进程重启时自动重放破坏性 Git 动作。integration 失败等待用户显式触发 retry。
+7. 不创建 PR、不调用 GitHub/GitLab API、不处理保护分支发布。
+
+#### 9.3.3 统一流程
+
+默认模式：
+
+```text
+D 在 targetBranch 开发
+→ D commit
+→ DT/W3 核验
+→ integration 确认 targetBranch 已包含 deliveryCommit
+→ 按 featurePushRequired 决定是否 push targetBranch
+→ 完成
+```
+
+隔离模式：
+
+```text
+用户或 D 创建 <repo>/.worktree/<name>
+→ 插件核验并写 anchor
+→ D 在 executionBranch commit，不 push
+→ DT/W3 核验同一 anchor
+→ 插件本地落位 executionBranch → targetBranch
+→ 核验 targetBranch 包含 deliveryCommit
+→ 按 featurePushRequired 决定是否 push targetBranch
+→ 标记 integration 完成
+→ worktree 与 executionBranch 保留，用户后续自行清理
+```
+
+#### 9.3.4 历史教训约束
+
+- 返工锚点基线与交付 commit 不得做错误等值比较。
+- `session not found` 不得通过重新创建 session 或放宽路径校验掩盖 anchor 漂移。
+- worktree remove race 说明清理不是交付正确性的必要条件，清理不进入 integration 成功判定。
+- `existsSync(worktreeDir)` 不得代表 integration 状态或恢复状态。
+- 每个持久事实必须有单一来源：`targetBranch` 来自 policy，执行目录和 `executionBranch` 来自 runtime anchor，handoff 只能交叉校验。
+
+#### 9.3.5 实施顺序调整
+
+1. 先实现统一 integration 的事实和模式分流，不实现自动 worktree 创建与自动清理。
+2. 保留默认 checkout 的现有 integration 能力，隔离模式复用同一入口。
+3. 让 publication 接受隔离模式的 `executionBranch`，不要求 D push executionBranch。
+4. 实现隔离 worktree 的绑定和 anchor 复用；创建动作由用户或 D 完成。
+5. 增加 integration 失败、cleanup 不阻塞、重启不自动重放破坏性 Git 动作的测试。
+6. 最后再做真实 D → DT → W3 → integration 验收。
+
+本节暂不实施，仅作为后续源码改动的边界与验收依据。
 

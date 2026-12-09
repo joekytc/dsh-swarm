@@ -5,7 +5,7 @@ import type {
   ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, ResolvedRunRequest, RunAssessment,
   RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
-import { canonicalDigest } from '../domain/execution-contract.js';
+import { canonicalDigest, expectedAssessmentCategory } from '../domain/execution-contract.js';
 import { canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
@@ -527,11 +527,15 @@ class ContractExecutionService implements ManagedContractExecution {
         if (existingAssessment.category === 'stale') {
           return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
         }
+        const existingItem = existingIndex.plans.get(
+          `${existingRun.planRef.id}:${existingRun.planRef.revision}`,
+        )?.body.items.find(value => value.id === existingRun.itemId);
         // The same request id must not start a second host execution. This is
         // mechanical idempotency, not evidence quality: the assessment decides
         // whether the run may serve as GREEN evidence, and the gate refuses an
         // `unknown` assessment.
-        if (existingAssessment.category === 'unknown' || existingAssessment.category === 'satisfied') {
+        if (existingAssessment.category === 'unknown'
+          || existingAssessment.category === expectedAssessmentCategory(existingItem?.verificationType)) {
           return { ok: true, value: existingRun };
         }
         return fail(
@@ -575,7 +579,11 @@ class ContractExecutionService implements ManagedContractExecution {
           if (racedAssessment.category === 'stale') {
             return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
           }
-          if (racedAssessment.category === 'unknown' || racedAssessment.category === 'satisfied') {
+          const racedItem = latestIndex.plans.get(
+            `${racedRun.planRef.id}:${racedRun.planRef.revision}`,
+          )?.body.items.find(value => value.id === racedRun.itemId);
+          if (racedAssessment.category === 'unknown'
+            || racedAssessment.category === expectedAssessmentCategory(racedItem?.verificationType)) {
             return { ok: true, value: racedRun };
           }
           return fail(
@@ -624,6 +632,9 @@ class ContractExecutionService implements ManagedContractExecution {
         let cwd = planCwd;
         let argv = request.methodSourceRef ? null : expandArgv(item, selectedFiles);
         if (request.methodSourceRef) {
+          if (item.verificationType === 'command') {
+            return fail('correctable', 'project-method-type-mismatch', ['methodSourceRef'], 'Project test-script selection is available only for test verification items');
+          }
           const hasProjectRecommendation = policy.body.runnerConstraints.some((_, index) =>
             policy.body.runnerConstraintKinds?.[index] === 'project-recommendation');
           const hasUserRequirement = policy.body.runnerConstraintKinds?.some(kind => kind === 'user-requirement') ?? false;
@@ -805,7 +816,7 @@ class ContractExecutionService implements ManagedContractExecution {
           let assessment: RunAssessment;
           try {
             assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, hostResult.stdout, hostResult.stderr,
-              resolved.runner ?? item.runner);
+              resolved.runner ?? item.runner, item.verificationType);
           } catch (error) {
             await markInterrupted();
             return fail('technical-fault', 'run-assessment-unavailable', ['assessment'], `The run was not committed because its assessment could not be constructed: ${errorText(error)}`);
@@ -869,7 +880,7 @@ class ContractExecutionService implements ManagedContractExecution {
     if (failure || !entry) return failure ?? fail('needs-evidence', 'execution-origin-untrusted', ['origin'], 'Reconcile only from the original trusted host execution identity');
     const index = await this.deps.getIndex();
     const pending = index.pendingRuns.get(request.requestId);
-    const item = [...index.plans.values()].flatMap(plan => plan.body.items)
+    const item = index.plans.get(`${request.expectedPlanRef.id}:${request.expectedPlanRef.revision}`)?.body.items
       .find(value => value.id === request.itemId && value.method === 'automated');
     if (!pending || pending.state !== 'interrupted' || !item
       || canonicalDigest(pending.request.request) !== canonicalDigest(request)) {
@@ -901,7 +912,7 @@ class ContractExecutionService implements ManagedContractExecution {
     };
     let assessment: RunAssessment;
     try { assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, observation.stdout, observation.stderr,
-      pending.request.runner ?? item.runner); }
+      pending.request.runner ?? item.runner, item.verificationType); }
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }
@@ -1000,6 +1011,7 @@ class ContractExecutionService implements ManagedContractExecution {
     run: RunRecord, sessionId: string, stdout: ArtifactRef, stderr: ArtifactRef,
     rawStdout: { text: string; truncated: boolean }, rawStderr: { text: string; truncated: boolean },
     runner: string | null = null,
+    verificationType?: VerificationItem['verificationType'],
   ): RunAssessment {
     const stale = codeStateChanged(run.before, run.after);
     const completeOutput = stdout.complete && stderr.complete;
@@ -1034,6 +1046,15 @@ class ContractExecutionService implements ManagedContractExecution {
       || process.signal !== null || process.timedOut || process.aborted) {
       category = 'infrastructure';
       explanation = 'The host execution was interrupted or failed before test assertions could be trusted.';
+    } else if (verificationType === 'command') {
+      if (run.origin !== 'red-capture' && process.exitCode === 0 && completeText
+        && run.before.inputCoverage === 'complete' && run.after.inputCoverage === 'complete') {
+        category = 'command-completed';
+        explanation = 'The declared command exited zero with complete output and unchanged declared inputs; this does not prove the actual scope or semantic assertions. DT must independently review both.';
+      } else {
+        category = 'unknown';
+        explanation = 'Command completion is not established: inspect the process result, output completeness and input snapshot.';
+      }
     } else if (caseCount === 0) {
       category = 'zero-tests';
       explanation = 'A complete output stream explicitly reported zero test cases.';
@@ -1082,7 +1103,7 @@ class ContractExecutionService implements ManagedContractExecution {
       id: this.deps.createId(), runId: run.id, category, producer: 'system-adapter',
       failureObligationIds: category === 'true-test-failure' ? run.obligationIds : [],
       authorTaskId: null, authorSessionId: sessionId,
-      caseCount, observedFiles: null,
+      caseCount: verificationType === 'command' ? null : caseCount, observedFiles: null,
       evidenceRefs: [
         { id: `${run.id}:stdout`, artifact: stdout },
         { id: `${run.id}:stderr`, artifact: stderr },

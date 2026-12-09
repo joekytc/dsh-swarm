@@ -810,4 +810,34 @@ describe('人工恢复与评审豁免投影（2026-09-15）', () => {
     expect(state.tasks.get('t_p')!.reviewStatus).toBe('waived');
     expect(state.tasks.get('t_r')!.reviewStatus).toBe('not-required');
   });
+  it('chain/audit-warning：收尾审计复核通过后闭环历史发现（不再挂红色待处理）', () => {
+    const binding = {
+      repoDir: '/repo', targetBranch: 'main', featureBranch: 'feature',
+      worktreeDir: '/work', deliveryCommit: 'a'.repeat(40), originDigest: 'b'.repeat(64),
+    };
+    const state = project([
+      mk(0, 'chain/created', { id: 'ch_1', title: 't', ownerSessionId: 's' }),
+      { seq: 1, chainId: 'ch_1', taskId: null, kind: 'chain/audit-warning', payload: { evidence: [{ source: 'contract-publication', detail: 'stale', paths: ['t_w3'] }] }, author: 'system', at: 1 },
+      { seq: 2, chainId: 'ch_1', taskId: null, kind: 'chain/closeout-stage', payload: { stage: 'audit-verified', binding, evidenceDigest: 'c'.repeat(64) }, author: 'system', at: 2 },
+    ]);
+    const audit = state.auditWarnings.get('ch_1')!;
+    expect(audit.evidence[0].detail).toBe('stale');
+    expect(audit.resolvedAt).toBe(2);
+    expect(audit.resolvedBy).toBe('system');
+    expect(audit.confirmedAt).toBeNull();
+  });
+  it('chain/audit-warning：复核事件早于发现时不闭环（顺序不可倒置）', () => {
+    const binding = {
+      repoDir: '/repo', targetBranch: 'main', featureBranch: 'feature',
+      worktreeDir: '/work', deliveryCommit: 'a'.repeat(40), originDigest: 'b'.repeat(64),
+    };
+    const state = project([
+      mk(0, 'chain/created', { id: 'ch_1', title: 't', ownerSessionId: 's' }),
+      { seq: 1, chainId: 'ch_1', taskId: null, kind: 'chain/closeout-stage', payload: { stage: 'audit-verified', binding, evidenceDigest: 'c'.repeat(64) }, author: 'system', at: 1 },
+      { seq: 2, chainId: 'ch_1', taskId: null, kind: 'chain/audit-warning', payload: { evidence: [{ source: 'contract-publication', detail: 'fresh', paths: ['t_w3'] }] }, author: 'system', at: 2 },
+    ]);
+    const audit = state.auditWarnings.get('ch_1')!;
+    expect(audit.evidence[0].detail).toBe('fresh');
+    expect(audit.resolvedAt).toBeNull();
+  });
 });

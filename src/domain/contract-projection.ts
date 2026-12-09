@@ -5,6 +5,45 @@ import { resolveContract, validatePolicy, validatePlan } from './contract-policy
 export function emptyContractIndex(): ContractIndex {
  return { revisionRequests: new Map(), planProposals: new Map(), planAdoptions: new Map(), revisionApprovals: new Map(), policies: new Map(), plans: new Map(), approvals: new Map(), policyApprovals: new Map(), active: new Map(), runs: new Map(), assessments: new Map(), docsVerifications: new Map(), consumedApprovals: new Map(), failureLedger: new Map(), budgetLimits: new Map(), obligationBindings: new Map(), revisionCandidates: new Map(), recoveries: new Map(), reviews: new Map(), publications: new Map(), pendingRuns: new Map(), pendingPublications: new Map(), technicalRecoveries: new Map() };
 }
+/**
+ * Copy-on-write contract index.
+ *
+ * The reducer used to deep-clone the whole index on every contract event,
+ * which dominated the projection cost. It now copies every map, so a later
+ * revision can never mutate an earlier one, and shares the stored records:
+ * a record is replaced by a new one, never rewritten in place. No code in
+ * this repository rewrites a contract index record in place, and the golden
+ * digests in tests/domain/contract-projection-golden.test.ts pin the projected
+ * content of a replayed event sequence.
+ */
+function copyIndex(index: ContractIndex): ContractIndex {
+ return {
+  ...index,
+  revisionRequests: new Map(index.revisionRequests),
+  planProposals: new Map(index.planProposals),
+  planAdoptions: new Map(index.planAdoptions),
+  revisionApprovals: new Map(index.revisionApprovals),
+  policies: new Map(index.policies),
+  plans: new Map(index.plans),
+  approvals: new Map(index.approvals),
+  policyApprovals: new Map(index.policyApprovals),
+  active: new Map(index.active),
+  runs: new Map(index.runs),
+  assessments: new Map(index.assessments),
+  docsVerifications: new Map(index.docsVerifications),
+  consumedApprovals: new Map(index.consumedApprovals),
+  failureLedger: new Map(index.failureLedger),
+  budgetLimits: new Map(index.budgetLimits),
+  obligationBindings: new Map(index.obligationBindings),
+  revisionCandidates: new Map(index.revisionCandidates),
+  recoveries: new Map(index.recoveries),
+  reviews: new Map(index.reviews),
+  publications: new Map(index.publications),
+  pendingRuns: new Map(index.pendingRuns),
+  pendingPublications: new Map(index.pendingPublications),
+  technicalRecoveries: new Map(index.technicalRecoveries),
+ };
+}
 function exact(value: object, keys: string): void {
  if (Object.keys(value).sort().join(',') !== keys.split(',').sort().join(',')) throw new Error('Unexpected contract fields');
 }
@@ -36,8 +75,8 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   requireValid(!!plan && !!item && item.method === 'docs-only'
     && canonicalDigest(plan!.body.policyRef) === canonicalDigest(verification.policyRef));
   const prior = index.docsVerifications.get(verification.id);
-  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(verification)); return structuredClone(index); }
-  const next = structuredClone(index); next.docsVerifications.set(verification.id, structuredClone(verification)); return next;
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(verification)); return copyIndex(index); }
+  const next: ContractIndex = copyIndex(index); next.docsVerifications.set(verification.id, structuredClone(verification)); return next;
  }
  if (event.type === 'contract/run-assessed') {
   exact(event, 'type,chainId,assessment');
@@ -46,7 +85,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const text = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0;
   const strings = (value: unknown): boolean => Array.isArray(value) && value.every(text);
   requireValid([event.chainId,a.id,a.runId,a.authorSessionId,a.explanation].every(text));
-  requireValid(typeof a.category === 'string' && ['satisfied','true-test-failure','expected-red','infrastructure','zero-tests','stale','unknown'].includes(a.category));
+  requireValid(typeof a.category === 'string' && ['satisfied','command-completed','true-test-failure','expected-red','infrastructure','zero-tests','stale','unknown'].includes(a.category));
   requireValid(typeof a.producer === 'string' && ['system-adapter','agent-analysis'].includes(a.producer));
   requireValid(a.authorTaskId === null || text(a.authorTaskId));
   requireValid(a.producer !== 'system-adapter' || a.authorTaskId === null);
@@ -60,14 +99,23 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   }
   const run = index.runs.get(a.runId);
   requireValid(!!run && run.chainId === event.chainId);
+  if (a.category === 'command-completed') {
+   const item = index.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`)?.body.items.find(value => value.id === run!.itemId);
+   requireValid(item?.verificationType === 'command' && run!.origin !== 'red-capture'
+    && run!.process.exitCode === 0 && run!.process.signal === null && !run!.process.timedOut
+    && !run!.process.aborted && run!.process.infrastructureError === null
+    && run!.stdout.complete && run!.stderr.complete && a.producer === 'system-adapter' && a.caseCount === null
+    && run!.before.inputCoverage === 'complete' && run!.after.inputCoverage === 'complete'
+    && canonicalDigest(run!.before) === canonicalDigest(run!.after));
+  }
   if (a.category === 'true-test-failure') {
    requireValid((run!.origin === 'd-gate' || run!.origin === 'dt-recheck') && a.evidenceRefs.length > 0);
    const binding = index.obligationBindings.get(`${event.chainId}:${run!.planRef.id}:${run!.planRef.revision}:${run!.itemId}`);
    requireValid(a.failureObligationIds.length > 0 && a.failureObligationIds.every(id => run!.obligationIds.includes(id) && !!binding?.obligationIds.includes(id)));
   } else requireValid(a.failureObligationIds.length === 0);
   const prior = index.assessments.get(a.id);
-  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(a)); return structuredClone(index); }
-  const next = structuredClone(index); next.assessments.set(a.id, structuredClone(a)); return next;
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(a)); return copyIndex(index); }
+  const next: ContractIndex = copyIndex(index); next.assessments.set(a.id, structuredClone(a)); return next;
  }
  if (event.type === 'contract/failure-ledger-recorded') {
   exact(event, 'type,chainId,entry');
@@ -83,7 +131,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.failureLedger.get(entry.id);
   if (prior) {
    requireValid(canonicalDigest(prior) === canonicalDigest(entry));
-   return structuredClone(index);
+   return copyIndex(index);
   }
 
   if (entry.action === 'debit') {
@@ -113,7 +161,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(Number.isSafeInteger(limit) && limit! > 0);
    requireValid(![...index.failureLedger.values()].some(value => value.action === 'debit' && value.chainId === event.chainId && value.obligationId === entry.obligationId && value.runId === run!.id));
    // Producer/task/session fields preserve provenance only; the service must authenticate the actual caller and current workspace.
-   const next = structuredClone(index); next.failureLedger.set(entry.id, structuredClone(entry)); return next;
+   const next: ContractIndex = copyIndex(index); next.failureLedger.set(entry.id, structuredClone(entry)); return next;
   }
 
   requireValid(entry.debitId !== null && text(entry.debitId));
@@ -129,7 +177,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(approval!.context.chainId === event.chainId && approval!.context.obligationId === entry.obligationId && approval!.context.debitIds.includes(entry.debitId!));
   }
   // A null approval ID is only the deterministic-correction projection shape. It does not authenticate an actor or justify a semantic override.
-  const next = structuredClone(index); next.failureLedger.set(entry.id, structuredClone(entry)); return next;
+  const next: ContractIndex = copyIndex(index); next.failureLedger.set(entry.id, structuredClone(entry)); return next;
  }
  if (event.type === 'contract/run-recorded' || event.type === 'contract/run-reconciled') {
   const reconciled = event.type === 'contract/run-reconciled';
@@ -140,7 +188,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const same = (a: unknown, b: unknown): boolean => canonicalDigest(a) === canonicalDigest(b);
   requireValid([run.id,run.requestId,run.chainId,run.taskId,run.sessionId].every(text) && event.chainId === run.chainId);
   const prior = index.runs.get(run.id);
-  if (prior) { requireValid(same(prior, run)); return structuredClone(index); }
+  if (prior) { requireValid(same(prior, run)); return copyIndex(index); }
   requireValid(![...index.runs.values()].some(value => value.requestId === run.requestId));
   const pending = index.pendingRuns.get(run.requestId);
   requireValid(!!pending && (reconciled ? pending.state === 'interrupted' : pending.state === 'running'));
@@ -182,7 +230,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
     }));
   }
   // Pending intent remains historical; the durable run identifies completion by requestId.
-  const next = structuredClone(index); next.runs.set(run.id, structuredClone(run)); return next;
+  const next: ContractIndex = copyIndex(index); next.runs.set(run.id, structuredClone(run)); return next;
  }
  if (event.type === 'contract/run-requested' || event.type === 'contract/run-checkpoint') {
   const checkpoint = event.type === 'contract/run-checkpoint';
@@ -227,7 +275,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.pendingRuns.get(request.requestId);
   if (prior) {
    requireValid(canonicalDigest({ ...prior, state: 'requested' }) === canonicalDigest({ ...pending, state: 'requested' }));
-   if (!checkpoint || prior.state === pending.state) return structuredClone(index);
+  if (!checkpoint || prior.state === pending.state) return copyIndex(index);
    requireValid(![...index.runs.values()].some(run => run.requestId === request.requestId));
    requireValid((prior.state === 'requested' && ['running','interrupted'].includes(pending.state)) || (prior.state === 'running' && pending.state === 'interrupted'));
   } else {
@@ -242,7 +290,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
      && policy!.body.runnerConstraints.some((_, index) => policy!.body.runnerConstraintKinds?.[index] === 'project-recommendation'));
    }
   }
-  const next = structuredClone(index); next.pendingRuns.set(request.requestId, structuredClone(pending)); return next;
+  const next: ContractIndex = copyIndex(index); next.pendingRuns.set(request.requestId, structuredClone(pending)); return next;
  }
  if (event.type === 'contract/revision-requested') {
   exact(event, 'type,chainId,taskId,candidate,oldRefs,codeDigest');
@@ -263,13 +311,13 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.revisionRequests.get(candidate.id);
   if (prior) {
    requireValid(canonicalDigest(prior) === canonicalDigest(event));
-   return structuredClone(index);
+   return copyIndex(index);
   }
   const active = index.active.get(event.chainId);
   requireValid(!!active && canonicalDigest(active) === canonicalDigest(event.oldRefs));
   requireValid(!index.revisionCandidates.has(candidate.id));
   requireValid(![...index.revisionCandidates.values()].some(value => value.ref.id === candidate.ref.id && value.ref.revision === candidate.ref.revision));
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.revisionRequests.set(candidate.id, structuredClone(event));
   next.revisionCandidates.set(candidate.id, structuredClone(candidate));
   return next;
@@ -284,7 +332,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const identity = index.planProposals.get(key);
   if (identity) {
    requireValid(canonicalDigest(identity) === canonicalDigest(event));
-   return structuredClone(index);
+   return copyIndex(index);
   }
   requireValid(!!active && typeof event.producerTaskId === 'string' && event.producerTaskId.trim().length > 0);
   const policy = index.policies.get(`${plan.body.policyRef.id}:${plan.body.policyRef.revision}`);
@@ -302,7 +350,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   }
   const old = index.plans.get(key);
   if (old) requireValid(canonicalDigest(old) === canonicalDigest(plan));
-  const next = structuredClone(index); next.plans.set(key, structuredClone(plan)); next.planProposals.set(key, structuredClone(event)); return next;
+  const next: ContractIndex = copyIndex(index); next.plans.set(key, structuredClone(plan)); next.planProposals.set(key, structuredClone(event)); return next;
  }
  if (event.type === 'contract/revision-approved') {
   exact(event, 'type,chainId,candidateRef,approval,newPolicyRef,newPlanRef');
@@ -319,7 +367,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   requireValid([receipt.id, receipt.requestId].every(value => typeof value === 'string' && value.trim().length > 0));
   const binding = { chainId: event.chainId, candidateRef: event.candidateRef, approvalId: receipt.id, newPolicyRef: event.newPolicyRef, newPlanRef: event.newPlanRef };
   const prior = index.revisionApprovals.get(request!.candidate.id);
-  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(binding) && canonicalDigest(index.approvals.get(receipt.id)) === canonicalDigest(receipt) && consumedApprovalMatches(index, receipt.id, receipt)); return structuredClone(index); }
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(binding) && canonicalDigest(index.approvals.get(receipt.id)) === canonicalDigest(receipt) && consumedApprovalMatches(index, receipt.id, receipt)); return copyIndex(index); }
   requireValid(canonicalDigest(index.active.get(event.chainId)) === canonicalDigest(request!.oldRefs));
   requireValid(!index.consumedApprovals.has(receipt.id));
   const stored = index.approvals.get(receipt.id);
@@ -331,7 +379,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const policy = index.policies.get(`${event.newPolicyRef.id}:${event.newPolicyRef.revision}`);
   requireValid(!!policy && canonicalDigest(policy.ref) === canonicalDigest(event.newPolicyRef));
   if (canonicalDigest(event.newPolicyRef) !== canonicalDigest(request!.oldRefs.policyRef)) requireValid(canonicalDigest(policy!.previous) === canonicalDigest(request!.oldRefs.policyRef) && policy!.sourceRefs.includes(receipt.id) && !!stored);
-  const next = structuredClone(index); next.approvals.set(receipt.id, structuredClone(receipt)); next.consumedApprovals.set(receipt.id, canonicalDigest(receipt)); next.revisionApprovals.set(request!.candidate.id, structuredClone(binding)); return next;
+  const next: ContractIndex = copyIndex(index); next.approvals.set(receipt.id, structuredClone(receipt)); next.consumedApprovals.set(receipt.id, canonicalDigest(receipt)); next.revisionApprovals.set(request!.candidate.id, structuredClone(binding)); return next;
  }
  if (event.type === 'contract/failure-correction-approved') {
   exact(event, 'type,chainId,approval,debitIds');
@@ -354,7 +402,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.approvals.get(approval.id);
   if (prior) {
    requireValid(canonicalDigest(prior) === canonicalDigest(approval) && consumedApprovalMatches(index, approval.id, approval));
-   return structuredClone(index);
+   return copyIndex(index);
   }
   requireValid(!index.consumedApprovals.has(approval.id));
   requireValid(![...index.approvals.values()].some(value => value.id === approval.id || value.requestId === approval.requestId));
@@ -376,7 +424,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const selectedDebits = new Set(event.debitIds);
   requireValid(![...index.approvals.values()].some(value => value.context.kind === 'budget-correction' && value.context.chainId === event.chainId && value.context.obligationId === context.obligationId && value.context.debitIds.some(id => selectedDebits.has(id))));
 
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.approvals.set(approval.id, structuredClone(approval));
   next.consumedApprovals.set(approval.id, canonicalDigest(approval));
   return next;
@@ -392,7 +440,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const priorAdoption = index.planAdoptions.get(adoptionKey);
   if (priorAdoption) {
    requireValid(canonicalDigest(priorAdoption) === canonicalDigest(event));
-   return structuredClone(index);
+   return copyIndex(index);
   }
   const active = index.active.get(event.chainId);
   const plan = index.plans.get(`${event.planRef.id}:${event.planRef.revision}`);
@@ -413,7 +461,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const obligations = new Set(plan!.body.items.flatMap(item => [...item.obligationIds]));
   requireValid(event.budgetSnapshot !== null && typeof event.budgetSnapshot === 'object' && !Array.isArray(event.budgetSnapshot));
   requireValid(Object.keys(event.budgetSnapshot).length === obligations.size && Object.entries(event.budgetSnapshot).every(([id, limit]) => obligations.has(id) && Number.isSafeInteger(limit) && limit > 0));
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   for (const binding of event.obligationBindings) {
    exact(binding, 'itemId,obligationIds,basisRefs');
    const item = plan!.body.items.find(value => value.id === binding.itemId);
@@ -455,7 +503,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
 
   const previous = index.technicalRecoveries.get(recovery.rootId);
   if (previous) {
-   if (canonicalDigest(previous) === canonicalDigest(recovery)) return structuredClone(index);
+   if (canonicalDigest(previous) === canonicalDigest(recovery)) return copyIndex(index);
    requireValid(previous.rootId === recovery.rootId && previous.operation === recovery.operation && previous.limit === recovery.limit);
    if (previous.progressDigest !== recovery.progressDigest) {
     // Service must derive this digest from newly verified facts/capabilities; the pure reducer can only enforce its shape and transition.
@@ -474,7 +522,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(recovery.attempt === 1 && recovery.state === 'pending');
   }
 
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.technicalRecoveries.set(recovery.rootId, structuredClone(recovery));
   return next;
  }
@@ -502,7 +550,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
 
   const previous = index.recoveries.get(checkpoint.requestId);
   if (previous) {
-   if (canonicalDigest(previous) === canonicalDigest(checkpoint)) return structuredClone(index);
+   if (canonicalDigest(previous) === canonicalDigest(checkpoint)) return copyIndex(index);
    requireValid(previous.taskId === checkpoint.taskId
     && canonicalDigest(previous.candidateRef) === canonicalDigest(checkpoint.candidateRef));
    const nextStep: Readonly<Record<RecoveryCheckpoint['step'], readonly RecoveryCheckpoint['step'][]>> = {
@@ -547,7 +595,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   }
 
   // The service must verify the real host result before emitting `activated`; this projection stores only the checkpoint.
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.recoveries.set(checkpoint.requestId, structuredClone(checkpoint));
   return next;
  }
@@ -580,7 +628,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
 
   const prior = index.pendingPublications.get(publication.requestId);
   if (prior) {
-   if (canonicalDigest(prior) === canonicalDigest(publication)) return structuredClone(index);
+   if (canonicalDigest(prior) === canonicalDigest(publication)) return copyIndex(index);
    const sameIdentity = prior.requestId === publication.requestId && prior.taskId === publication.taskId
     && prior.phase === publication.phase && prior.pagePath === publication.pagePath
     && canonicalDigest(prior.sourceRefs) === canonicalDigest(publication.sourceRefs)
@@ -594,7 +642,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    requireValid(publication.step === 'requested');
   }
 
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.pendingPublications.set(publication.requestId, structuredClone(publication));
   return next;
  }
@@ -622,7 +670,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.publications.get(publication.taskId);
   if (prior) {
    requireValid(canonicalDigest(prior) === canonicalDigest(publication));
-   return structuredClone(index);
+   return copyIndex(index);
   }
 
   const matches = [...index.pendingPublications.values()].filter(pending => pending.step === 'verified'
@@ -631,7 +679,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    && pending.pagePath === publication.pagePath && pending.contentDigest === publication.contentDigest
    && canonicalDigest(pending.result) === canonicalDigest(publication.result));
   requireValid(matches.length === 1);
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.publications.set(publication.taskId, structuredClone(publication));
   return next;
  }
@@ -774,9 +822,9 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   const prior = index.reviews.get(review.reviewTaskId);
   if (prior) {
    requireValid(canonicalDigest(prior) === canonicalDigest(review));
-   return structuredClone(index);
+   return copyIndex(index);
   }
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.reviews.set(review.reviewTaskId, structuredClone(review));
   return next;
  }
@@ -811,12 +859,12 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    && ref.mediaType === 'application/json' && ref.complete === true);
   const key = `${policy.ref.id}:${policy.ref.revision}`;
   const prior = index.policyApprovals.get(approval.id);
-  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(event)); return structuredClone(index); }
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(event)); return copyIndex(index); }
   requireValid(!index.approvals.has(approval.id)
    && ![...index.approvals.values()].some(value => value.requestId === approval.requestId)
    && ![...index.policyApprovals.values()].some(value => value.approval.id === approval.id || value.approval.requestId === approval.requestId)
    && !index.policies.has(key) && !index.active.has(event.chainId));
-  const next = structuredClone(index);
+  const next: ContractIndex = copyIndex(index);
   next.policies.set(key, structuredClone(policy));
   next.policyApprovals.set(approval.id, structuredClone(event));
   next.active.set(event.chainId, { policyRef: structuredClone(policy.ref), planRef: null });
@@ -840,9 +888,9 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   requireValid(Array.isArray(policy.sourceRefs) && policy.sourceRefs.includes(approval.id) && policy.sourceRefs.every(value => typeof value === 'string' && value.length > 0));
   const key = `${policy.ref.id}:${policy.ref.revision}`;
   const prior = index.policies.get(key);
-  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(policy) && canonicalDigest(index.approvals.get(approval.id)) === canonicalDigest(approval)); return structuredClone(index); }
+  if (prior) { requireValid(canonicalDigest(prior) === canonicalDigest(policy) && canonicalDigest(index.approvals.get(approval.id)) === canonicalDigest(approval)); return copyIndex(index); }
   requireValid(!index.consumedApprovals.has(approval.id) && !index.approvals.has(approval.id) && ![...index.approvals.values()].some(value => value.requestId === approval.requestId));
-  const next = structuredClone(index); next.policies.set(key, structuredClone(policy)); next.approvals.set(approval.id, structuredClone(approval)); return next;
+  const next: ContractIndex = copyIndex(index); next.policies.set(key, structuredClone(policy)); next.approvals.set(approval.id, structuredClone(approval)); return next;
  }
  exact(policy, 'ref,body,previous,sourceRefs');
  exact(policy.ref, 'id,revision,digest');
@@ -862,15 +910,15 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
  const existing = index.active.get(event.chainId);
  if (existing) {
   requireValid(canonicalDigest(existing.policyRef) === canonicalDigest(policy.ref) && canonicalDigest(index.policies.get(key)) === canonicalDigest(policy) && canonicalDigest(index.approvals.get(approval.id)) === canonicalDigest(approval));
-  return structuredClone(index);
+   return copyIndex(index);
  }
  requireValid(!index.consumedApprovals.has(approval.id) && !index.approvals.has(approval.id));
  requireValid(![...index.approvals.values()].some(value => value.requestId === approval.requestId));
  requireValid(!index.policies.has(key));
- const next = structuredClone(index);
- next.policies.set(key, structuredClone(policy));
- next.approvals.set(approval.id, structuredClone(approval));
- next.consumedApprovals.set(approval.id, canonicalDigest(approval));
+  const next: ContractIndex = copyIndex(index);
+  next.policies.set(key, structuredClone(policy));
+  next.approvals.set(approval.id, structuredClone(approval));
+  next.consumedApprovals.set(approval.id, canonicalDigest(approval));
  next.active.set(event.chainId, { policyRef: structuredClone(policy.ref), planRef: null });
  return next;
 }

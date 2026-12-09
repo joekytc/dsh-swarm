@@ -1,5 +1,6 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { AuditEvidence, Task } from '../domain/types.js';
+import type { ArtifactReadabilityVerdict } from '../domain/review-target.js';
 import type { BoardState } from '../domain/types.js';
 /**
  * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
@@ -42,8 +43,14 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
         };
     }>;
 }
-/** Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected. */
-export declare function contractPublicationAuditEvidence(state: BoardState, chainId: string): AuditEvidence[];
+/**
+ * Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected.
+ *
+ * `artifactReadability` carries the caller's verdict for the accepted
+ * ReviewResult artifact of each W3 task. A caller that cannot establish the
+ * verdict leaves it unset, and the artifact condition then fails closed.
+ */
+export declare function contractPublicationAuditEvidence(state: BoardState, chainId: string, artifactReadability?: ReadonlyMap<string, ArtifactReadabilityVerdict>): AuditEvidence[];
 export declare class ChainAuditor {
     private readonly kanban;
     private readonly workspacesRoot;

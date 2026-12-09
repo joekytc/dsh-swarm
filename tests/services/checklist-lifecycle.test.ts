@@ -514,6 +514,38 @@ describe('evaluateChecklistLifecycle', () => {
     expect(await evaluateChecklistLifecycle(followup, handoff([{ refs: ['1.2'], resolved: true }]), state, deps)).toEqual({ ok: true, validator: 'local' });
   });
 
+  it('resolves rework issue refs from the review handoff when the terminal review event carries no evidence', async () => {
+    const original = makeTask({ id: 'original', assignee: 'd', mode: 'execute', status: 'done' });
+    const review = makeTask({ id: 'review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: [original.id] });
+    const rework = makeTask({ id: 'repair', assignee: 'd', mode: 'execute', status: 'done', reworkOfTaskId: original.id, reworkReviewTaskId: review.id });
+    const followup = makeTask({ id: 'followup', assignee: 'dt', mode: 'review-impl', parents: [rework.id] });
+    const state = v1State([original, review, rework, followup]);
+    // A v2 terminal review event records only the signal; the issues live in
+    // the review handoff evidence.
+    state.events.push({ seq: 1, chainId: 'ch-1', taskId: review.id, kind: 'review/failed', author: 'system', at: 1,
+      payload: { reviewTaskId: review.id, targetTaskId: original.id } });
+    state.handoffs.set(review.id, { summary: 'review', completedAt: 1,
+      metadata: { review_evidence: { verdict: 'fail', issues: [{ refs: ['1.2'], resolved: false }] } } });
+    const deps = baseDeps({ [worktreeTasks]: checkedAll });
+    const handoff = (issues: unknown[]): Handoff => ({ summary: 'review', metadata: { review_evidence: { verdict: 'pass', issues } }, completedAt: 3 });
+    expect(await evaluateChecklistLifecycle(followup, handoff([]), state, deps)).toEqual({ ok: false, reason: 'checklist-rework-review-unresolved: 1.2' });
+    expect(await evaluateChecklistLifecycle(followup, handoff([{ refs: ['1.2'], resolved: true }]), state, deps)).toEqual({ ok: true, validator: 'local' });
+  });
+
+  it('still fails closed when neither the terminal review event nor the review handoff carries issues', async () => {
+    const original = makeTask({ id: 'original', assignee: 'd', mode: 'execute', status: 'done' });
+    const review = makeTask({ id: 'review', assignee: 'dt', mode: 'review-impl', status: 'done', parents: [original.id] });
+    const rework = makeTask({ id: 'repair', assignee: 'd', mode: 'execute', status: 'done', reworkOfTaskId: original.id, reworkReviewTaskId: review.id });
+    const followup = makeTask({ id: 'followup', assignee: 'dt', mode: 'review-impl', parents: [rework.id] });
+    const state = v1State([original, review, rework, followup]);
+    state.events.push({ seq: 1, chainId: 'ch-1', taskId: review.id, kind: 'review/failed', author: 'system', at: 1,
+      payload: { reviewTaskId: review.id, targetTaskId: original.id } });
+    const deps = baseDeps({ [worktreeTasks]: checkedAll });
+    const handoff: Handoff = { summary: 'review', metadata: { review_evidence: { verdict: 'pass', issues: [{ refs: ['1.2'], resolved: true }] } }, completedAt: 3 };
+    expect(await evaluateChecklistLifecycle(followup, handoff, state, deps))
+      .toEqual({ ok: false, reason: 'checklist-rework-review-invalid: cannot resolve repair issue refs' });
+  });
+
   it('DT 拒绝 tasks.md 中不存在的 issue refs', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute', status: 'done' });
     const dt = makeTask({ id: 'dt1', assignee: 'dt', mode: 'review-impl', parents: ['d1'] });

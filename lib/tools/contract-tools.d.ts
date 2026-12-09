@@ -1,6 +1,6 @@
 import type { KanbanService } from '../domain/kanban-service.js';
-import type { ContractExecution } from '../domain/execution-contract.js';
-import type { GetToolCaller } from './tool-caller.js';
+import type { ArtifactRef, ContractExecution } from '../domain/execution-contract.js';
+import type { GetToolCaller, ToolCaller } from './tool-caller.js';
 export interface ContractExecutionFactoryInput {
     taskId: string;
     sessionId: string;
@@ -17,5 +17,11 @@ export interface ContractToolDeps {
         taskId: string;
         candidateId: string;
     }) => boolean | Promise<boolean>;
+    readRunOutput?: (input: {
+        runId: string;
+        stream: 'stdout' | 'stderr';
+        ref: ArtifactRef;
+        caller: ToolCaller;
+    }) => Promise<string>;
 }
 export declare function buildContractTools(deps: ContractToolDeps): import("@deepseek-ai/dsh-tools").ToolDefinition[];

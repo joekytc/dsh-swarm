@@ -85,6 +85,32 @@ export declare function verifyCompletedW3Publication(input: {
     readGitEvidence?: GitEvidenceReader;
     verifyRunInputs?: (run: RunRecord) => Promise<boolean>;
 }): Promise<boolean>;
+/**
+ * 把被互链钩子改写的发布页还原成回执正文。
+ * 还原只认摘要证明：候选正文的摘要必须等于回执 contentDigest，否则不动页面。
+ */
+export declare function reconcilePublishedPage(input: {
+    state: BoardState;
+    taskId: string;
+    readPage: (pagePath: string) => Promise<{
+        path: string;
+        rawMd: string;
+    }>;
+    writePage: (pagePath: string, content: string) => Promise<unknown>;
+}): Promise<'unchanged' | 'restored' | 'unrepairable'>;
+/** 收尾前把链上已盖章的发布页对齐回执正文（只按摘要证明，不猜内容）。 */
+export declare function reconcileChainPublications(input: {
+    state: BoardState;
+    chainId: string;
+    readPage: (pagePath: string) => Promise<{
+        path: string;
+        rawMd: string;
+    }>;
+    writePage: (pagePath: string, content: string) => Promise<unknown>;
+}): Promise<{
+    restored: string[];
+    unrepairable: string[];
+}>;
 export declare function readAuthoritativeGitDelivery(input: {
     state: BoardState;
     chainId: string;
@@ -98,6 +124,8 @@ export declare class ContractPublicationService {
     constructor(deps: ContractPublicationDependencies);
     publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult>;
     private publishOnce;
+    /** 把清单页链接写进待发布正文（V2 的 W:kb 任务）。其它任务原样返回。 */
+    private withChecklistBackLink;
     private markUncertain;
     private observeOriginal;
 }

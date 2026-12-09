@@ -74,6 +74,7 @@ export type VerificationItem = Readonly<{
     targetIds: readonly string[];
     method: 'automated' | 'docs-only' | 'approved-gap';
     layer: string;
+    verificationType?: 'test' | 'command';
     runner: string | null;
     argv: readonly string[];
     cwd: string;
@@ -209,7 +210,7 @@ export type RunRecord = Readonly<{
 export type RunAssessment = Readonly<{
     id: string;
     runId: string;
-    category: 'satisfied' | 'true-test-failure' | 'expected-red' | 'infrastructure' | 'zero-tests' | 'stale' | 'unknown';
+    category: 'satisfied' | 'command-completed' | 'true-test-failure' | 'expected-red' | 'infrastructure' | 'zero-tests' | 'stale' | 'unknown';
     producer: 'system-adapter' | 'agent-analysis';
     failureObligationIds: readonly string[];
     authorTaskId: string | null;
@@ -219,6 +220,14 @@ export type RunAssessment = Readonly<{
     evidenceRefs: readonly EvidenceRef[];
     explanation: string;
 }>;
+/**
+ * The assessment category that certifies one adopted verification item.
+ *
+ * A `command` item records process facts only, so its assessment is
+ * `command-completed`; a `test` item keeps the stricter `satisfied`
+ * requirement that the runner report names the executed cases.
+ */
+export declare function expectedAssessmentCategory(verificationType: 'test' | 'command' | undefined): RunAssessment['category'];
 export type OperationResult<T> = {
     ok: true;
     value: T;
@@ -377,6 +386,7 @@ export interface ContractArtifactStore {
     putJson(value: unknown): Promise<ArtifactRef>;
     readJson(ref: ArtifactRef): Promise<unknown>;
     verifyOutput?(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean>;
+    readOutput?(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<string>;
     putOutput(runId: string, stream: 'stdout' | 'stderr', input: {
         text: string;
         truncated: boolean;

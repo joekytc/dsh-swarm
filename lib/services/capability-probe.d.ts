@@ -15,6 +15,8 @@ export interface CapabilityProbeDeps {
         version: string;
     } | null;
     versionTimeoutMs?: number;
+    /** Deadline for the host preset registry listing (the slowest startup stage). */
+    presetListTimeoutMs?: number;
 }
 export interface RuntimeCapabilityFacts {
     mcpServers: string[];
@@ -30,9 +32,31 @@ export interface StartupCapabilityTable extends RuntimeCapabilityFacts {
         installed: boolean;
         version: string;
     };
+    /**
+     * Startup probe stage durations in milliseconds.
+     *
+     * The startup snapshot runs on every host restart, so a slow stage here
+     * delays the whole desktop boot. The breakdown makes that cost locatable
+     * instead of guesswork.
+     */
+    probeMs?: {
+        runtimeFacts: number;
+        toolsSchemas: number;
+        presets: number;
+        /** Combined window of the two parallel CLI version probes. */
+        cliProbes: number;
+        total: number;
+    };
+    /** Stages that missed their startup deadline; the snapshot stays informational. */
+    pending?: string[];
+}
+/** Stage timings collected while reading the runtime capability facts. */
+export interface CapabilityProbeTimings {
+    toolsSchemas?: number;
+    presets?: number;
 }
 export declare function createCapabilityProbe(deps?: CapabilityProbeDeps): CapabilityProbe;
 /** Read public, current-scope DSH registration facts; broken presets are never counted as available. */
-export declare function readRuntimeCapabilityFacts(source: unknown): Promise<RuntimeCapabilityFacts>;
+export declare function readRuntimeCapabilityFacts(source: unknown, timings?: CapabilityProbeTimings): Promise<RuntimeCapabilityFacts>;
 /** Startup snapshot is informational only; requirement hard gates run again in the clarification session. */
 export declare function probeStartupCapabilities(source: unknown, deps?: CapabilityProbeDeps): Promise<StartupCapabilityTable>;

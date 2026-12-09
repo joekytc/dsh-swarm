@@ -142,6 +142,47 @@ describe('T09 production DT review completion', () => {
     expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
   });
 
+  it('accepts a command-completed DT recheck when the adopted item declares a command verification', async () => {
+    const f = await fixture();
+    const state = f.service.snapshotSync();
+    const contracts = state.contracts!;
+    const plan = contracts.plans.get(`${f.planRef.id}:${f.planRef.revision}`)!;
+    const automated = plan.body.items.find(item => item.method === 'automated')!;
+    const body = { ...plan.body, items: plan.body.items.map(item => item.id === automated.id
+      ? { ...item, verificationType: 'command' as const } : item) };
+    const planRef = { ...plan.ref, digest: canonicalDigest(body) };
+    contracts.plans.set(`${planRef.id}:${planRef.revision}`, { ...plan, ref: planRef, body });
+    contracts.active.set(f.chainId, { policyRef: f.policyRef, planRef });
+    const source = [...contracts.runs.values()].find(run => run.origin === 'd-gate')!;
+    contracts.runs.set(source.id, { ...source, planRef });
+    const assessment = [...contracts.assessments.values()].find(value => value.runId === source.id)!;
+    contracts.assessments.set(assessment.id, { ...assessment, category: 'command-completed', caseCount: null });
+    const id = 'dt-recheck-command';
+    const run = { ...source, id, planRef, taskId: f.dt.id, sessionId: f.dt.sessionId, origin: 'dt-recheck' as const };
+    contracts.runs.set(id, run);
+    contracts.assessments.set('dt-recheck-command-assessment', {
+      id: 'dt-recheck-command-assessment', runId: id, category: 'command-completed', producer: 'system-adapter',
+      failureObligationIds: [], authorTaskId: null, authorSessionId: f.dt.sessionId,
+      caseCount: null, observedFiles: [], explanation: 'The declared command exited zero.',
+      evidenceRefs: [{ id: `${id}:stdout`, artifact: run.stdout }, { id: `${id}:stderr`, artifact: run.stderr }],
+    });
+    const payload = f.accepted({
+      target: {
+        kind: 'delivery' as const, taskId: f.d.id, policyRef: f.policyRef, planRef,
+        codeDigest: source.after.headSha!,
+      },
+      evidenceRefs: [`run:${source.id}`, `run:${id}`],
+    });
+    payload.metadata.reviewMode = { actual: 'direct', engineStatus: 'unavailable', evidenceRefs: [`run:${id}`] };
+    const input = {
+      task: f.dt, state, handoff: payload, artifacts: f.artifacts,
+      resolveContext: (task: typeof f.dt, board: typeof state) => resolveReviewDeliveryContext(board, task, 'dt'),
+      resolveTarget: (board: typeof state, task: typeof f.dt) => resolveCurrentReviewTarget(board, task, 'dt'),
+    };
+    expect(await prepareContractReviewCompletion(input), JSON.stringify(await prepareContractReviewCompletion(input)))
+      .toMatchObject({ ok: true });
+  });
+
   it('uses the target persisted at the current DT attempt when metadata omits it', async () => {
     const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false });
     const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.dt.id };

@@ -18,6 +18,9 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const name = 'dsh-swarm';
+
+/** The startup capability snapshot runs after the host boot settles, never inside it. */
+const STARTUP_PROBE_DELAY_MS = 30_000;
 export { Config };
 // tools 是必需依赖：全局角色执行护栏必须与宿主工具运行时同生命周期重接线。
 export const inject = ['tools'];
@@ -98,22 +101,43 @@ export function apply(ctx: Context, config: KanbanConfig) {
   stopRolePresetWiring = wireAllAvailable(ctx, ['tools', 'kanban'], () => {
     if (roleSetupAbort.signal.aborted) return;
     try {
+      function installPresets() {
+        // The role preset surface is the plugin's main registration cost.
+        // DSH_SWARM_SKIP_ROLE_PRESETS=1 measures the boot without it.
+        return process.env['DSH_SWARM_SKIP_ROLE_PRESETS'] === '1'
+          ? Promise.resolve()
+          : installRolePresets(ctx, { signal: roleSetupAbort.signal });
+      }
       rolePresetsInstallation = Promise.resolve(
-        installRolePresetsAfterGuards(ctx, configProvider, provider.service, () => installRolePresets(ctx, { signal: roleSetupAbort.signal })),
+        installRolePresetsAfterGuards(ctx, configProvider, provider.service, installPresets),
       );
-      void rolePresetsInstallation.then(async () => {
-        if (roleSetupAbort.signal.aborted) return;
-        try {
-          const snapshot = await probeStartupCapabilities(ctx);
-          const line = '[capabilities:startup] ' + JSON.stringify(snapshot);
-          console.info(line);
-          logToDispatcherLog(configProvider, line);
-        } catch (err) {
-          const message = '[capabilities:startup] probe failed: ' + String(err);
-          console.warn(message);
-          logToDispatcherLog(configProvider, message);
-        }
-      }).catch(() => { /* role installation failure is logged by the existing handler below */ });
+      // The startup snapshot is informational only, but it still waits for the
+      // host preset registry and spawns two CLI version probes. Running it
+      // inside the boot window measurably delayed the desktop UI, so it runs
+      // after the boot settles instead.
+      const startupProbeTimer = setTimeout(() => {
+        const presetInstallation = rolePresetsInstallation;
+        if (!presetInstallation) return;
+        void presetInstallation.then(async () => {
+          if (roleSetupAbort.signal.aborted) return;
+          // The probe can be skipped for boot-cost measurements
+          // (DSH_SWARM_SKIP_STARTUP_PROBE=1).
+          if (process.env['DSH_SWARM_SKIP_STARTUP_PROBE'] === '1') return;
+          try {
+            const snapshot = await probeStartupCapabilities(ctx);
+            const line = '[capabilities:startup] ' + JSON.stringify(snapshot);
+            console.info(line);
+            logToDispatcherLog(configProvider, line);
+          } catch (err) {
+            const message = '[capabilities:startup] probe failed: ' + String(err);
+            console.warn(message);
+            logToDispatcherLog(configProvider, message);
+          }
+        }).catch(() => { /* role installation failure is logged by the existing handler below */ });
+      }, STARTUP_PROBE_DELAY_MS);
+      (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => {
+        clearTimeout(startupProbeTimer);
+      });
       void rolePresetsInstallation.catch((err: unknown) => {
         const message = '[dsh-swarm] role preset install error: ' + String(err);
         console.warn(message);

@@ -4,7 +4,7 @@ import type { TddPlanAmendmentApproval } from './tdd-plan.js';
 import { isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { EventStore } from './event-store.js';
-import { project, applyTo } from './projection.js';
+import { project, applyTo, assertAcceptancePolicyApproved } from './projection.js';
 import { transitionTask } from './state-machine.js';
 import { can, type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
@@ -30,7 +30,7 @@ import { coerceTransportTypes, type TransportCoercion } from './transport-coerci
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
-import { canonicalDigest, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
+import { canonicalDigest, expectedAssessmentCategory, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import {
   availableReviewReferences,
   prepareContractReviewCompletion,
@@ -56,6 +56,7 @@ import { countToolUses, countUnchangedFailures, DEFAULT_RUNTIME_POLICY, isRuntim
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
+import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import {
   copyRuntimePolicy,
   isPlainRecord,
@@ -832,10 +833,14 @@ export function resolveDeclaredRunner(
 const reservationQueueKey = Symbol.for('dsh-swarm.runtime-reservation-queues');
 const reservationGlobal = globalThis as typeof globalThis & { [reservationQueueKey]?: Map<string, Promise<void>> };
 const reservationQueues = reservationGlobal[reservationQueueKey] ??= new Map<string, Promise<void>>();
+/** 缺跨进程写锁的存储只报告一次，避免每个服务实例刷屏。 */
+let missingWriteLockReported = false;
 
 export class KanbanService {
   private state: BoardState;
   private readonly store: EventStore;
+  /** 已投影到的日志字节偏移；下一次快照只读这之后新增的事件。 */
+  private projectedOffset = 0;
   private readonly reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null;
   private contractArtifacts: ContractArtifactStore | null = null;
   // kb_url host 前缀硬校验基准（config.wikiVault.baseUrl）。null = 不校验前缀（兼容测试/旧调用）。
@@ -905,7 +910,17 @@ export class KanbanService {
     this.getV2AdmissionMode = getV2AdmissionMode;
     // 同步重投影，消除"构造后立即调用基于空状态"的竞态
     this.state = project(store.readAllSync());
+    this.projectedOffset = store.consumedOffset?.() ?? 0;
     if (planningStore) projectPlanningJournal(planningStore.readAllSync());
+    if (!store.withExclusive && !missingWriteLockReported) {
+      missingWriteLockReported = true;
+      console.warn('[dsh-swarm] event store has no cross-process write lock; concurrent writers can lose events');
+    }
+  }
+
+  /** Whether this event log can coordinate writes across OS processes. */
+  get crossProcessWriteLockEnabled(): boolean {
+    return typeof this.store.withExclusive === 'function';
   }
 
   /** Bind the service-only control authority verifier once during plugin assembly. */
@@ -1116,16 +1131,33 @@ export class KanbanService {
   private async emit(ev: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> {
     let emitted: KanbanEvent | undefined;
     const pending = this.emitQueue.then(async () => {
-      this.assertWritableChain(ev.chainId);
-      const candidate = applyTo(this.state, { ...ev, seq: -1 });
-      const full = await this.store.append(ev);
-      this.state = { ...candidate, events: [...candidate.events.slice(0, -1), full] };
-      emitted = full;
-      this.publish(full);
+      emitted = await this.withExclusiveWrite(async () => {
+        this.state = this.snapshotSync();
+        this.assertWritableChain(ev.chainId);
+        const candidate = applyTo(this.state, { ...ev, seq: -1 });
+        const full = await this.store.append(ev);
+        this.state = { ...candidate, events: [...candidate.events.slice(0, -1), full] };
+        return full;
+      });
+      this.publish(emitted!);
     });
     this.emitQueue = pending.catch(() => {});
     await pending;
     return emitted!;
+  }
+
+  /**
+   * Run one write under the event log's cross-process lock.
+   *
+   * The in-process emit queue already serialises writes of one service instance;
+   * the store lock serialises instances that share one event log across OS
+   * processes. Both apply — neither replaces the other.
+   *
+   */
+  private async withExclusiveWrite<T>(operation: () => Promise<T>): Promise<T> {
+    const withExclusive = this.store.withExclusive as (<U>(operation: () => Promise<U>) => Promise<U>) | undefined;
+    if (!withExclusive) return operation();
+    return withExclusive.bind(this.store)(operation);
   }
 
   /** A correctable completion rejection is feedback on the same round. It must not
@@ -1216,7 +1248,8 @@ export class KanbanService {
       const item = plan.body.items.find(value => value.id === run?.itemId && value.method === 'automated');
       const assessment = [...contracts.assessments.values()].find(value => value.runId === ref
         && value.producer === 'system-adapter' && value.authorTaskId === null
-        && value.authorSessionId === run?.sessionId && value.category === 'satisfied');
+        && value.authorSessionId === run?.sessionId
+        && value.category === expectedAssessmentCategory(item?.verificationType));
       if (!run || !item || !assessment || !allowedRuns.has(ref)
         || run.chainId !== task.chainId || run.taskId !== task.id || run.sessionId !== task.sessionId
         || run.origin !== 'd-gate' || canonicalDigest(run.policyRef) !== canonicalDigest(active.policyRef)
@@ -1299,6 +1332,7 @@ export class KanbanService {
     reason: string,
     author: Actor = 'system',
     signedFact?: FailureFact,
+    extra?: { rejectedHandoff?: Handoff },
   ): Omit<KanbanEvent, 'seq'> {
     // An explicitly signed fact must be allowed to write a real block. The
     // implicit legacy path keeps its historical classification until each
@@ -1323,6 +1357,7 @@ export class KanbanService {
       payload: {
         reason,
         ...(blockEpoch ? { blockEpoch } : {}),
+        ...(extra?.rejectedHandoff ? { rejectedHandoff: extra.rejectedHandoff } : {}),
         ...this.blockDiagnosis(task.id, reason),
         // The block records the failure fact with its source and confidence.
         // A role that blocked its own card never presents itself as a
@@ -1353,7 +1388,44 @@ export class KanbanService {
 
   /** Execution guards require a synchronous read of persisted task state. */
   snapshotSync(): BoardState {
-    return project(this.store.readAllSync());
+    const projected = this.projectIncremental();
+    this.state = projected.state;
+    this.projectedOffset = projected.offset;
+    return structuredClone(this.state);
+  }
+
+  /**
+   * 增量投影：只把日志尾部新增事件应用到缓存状态。
+   * 全量重投影是 O(事件数)：4572 条事件实测 ≈2.5s，而调度器每 2 秒取一次快照——
+   * 等于常驻占满一个 CPU 核，还和宿主启动抢资源。增量后快照只读新增字节。
+   * 日志被裁剪或重写（purge、外部改写）时退回全量投影，不在旧状态上叠加。
+   */
+  private projectIncremental(): { state: BoardState; offset: number } {
+    const store = this.store;
+    if (!store.readAppendedSince) {
+      const state = project(store.readAllSync());
+      return { state, offset: store.consumedOffset?.() ?? 0 };
+    }
+    const base = this.state;
+    const tail = store.readAppendedSince(this.projectedOffset);
+    if (tail.kind === 'full') return { state: project(tail.events), offset: tail.offset };
+    if (tail.events.length === 0) return { state: base, offset: tail.offset };
+    const lastApplied = base.events.length > 0 ? base.events[base.events.length - 1]!.seq : -1;
+    if (lastApplied < 0) {
+      // 状态里存在未落号的占位事件（理论上不应发生）：不猜，直接全量重投影。
+      const state = project(store.readAllSync());
+      return { state, offset: store.consumedOffset?.() ?? 0 };
+    }
+    let next = base;
+    const touched = new Set<string>();
+    for (const event of tail.events) {
+      // emit 先并状态后落盘：这些事件已在缓存状态里，不能再叠加一次。
+      if (event.seq <= lastApplied) continue;
+      next = applyTo(next, event);
+      touched.add(event.chainId);
+    }
+    if (touched.size > 0) assertAcceptancePolicyApproved(next, touched);
+    return { state: next, offset: tail.offset };
   }
 
   private async emitBatch(
@@ -1365,25 +1437,27 @@ export class KanbanService {
   private async emitBatchAfterPreflight(
     preflight: (() => Promise<void>) | null,
     build: readonly Omit<KanbanEvent, 'seq'>[] | ((state: BoardState) => readonly Omit<KanbanEvent, 'seq'>[] | null),
-    refreshState = false,
+    _refreshState = false,
   ): Promise<KanbanEvent[] | null> {
     let emitted: KanbanEvent[] | null = null;
     const pending = this.emitQueue.then(async () => {
-      if (preflight) await preflight();
-      if (refreshState) this.state = this.snapshotSync();
-      const built = typeof build === 'function' ? build(this.state) : build;
-      if (built === null) return;
-      const events = withInitialGreenWindows(this.state, built);
-      let candidate = this.state;
-      for (const event of events) {
-        this.assertWritableChain(event.chainId);
-        candidate = applyTo(candidate, { ...event, seq: -1 });
-      }
-      const full = await this.store.appendBatch([...events]);
-      const priorEvents = candidate.events.slice(0, candidate.events.length - events.length);
-      this.state = { ...candidate, events: [...priorEvents, ...full] };
-      emitted = full;
-      for (const event of full) this.publish(event);
+      emitted = await this.withExclusiveWrite(async () => {
+        this.state = this.snapshotSync();
+        if (preflight) await preflight();
+        const built = typeof build === 'function' ? build(this.state) : build;
+        if (built === null) return null;
+        const events = withInitialGreenWindows(this.state, built);
+        let candidate = this.state;
+        for (const event of events) {
+          this.assertWritableChain(event.chainId);
+          candidate = applyTo(candidate, { ...event, seq: -1 });
+        }
+        const full = await this.store.appendBatch([...events]);
+        const priorEvents = candidate.events.slice(0, candidate.events.length - events.length);
+        this.state = { ...candidate, events: [...priorEvents, ...full] };
+        return full;
+      });
+      if (emitted) for (const event of emitted) this.publish(event);
     });
     this.emitQueue = pending.catch(() => {});
     await pending;
@@ -3329,7 +3403,11 @@ export class KanbanService {
       chainId: task.chainId,
       taskId: task.id,
       kind: accepted ? 'review/passed' : 'review/failed',
-      payload: { reviewTaskId: task.id, targetTaskId },
+      payload: {
+        reviewTaskId: task.id,
+        targetTaskId,
+        evidence: { verdict: review.verdict, issues: structuredClone(review.issues) },
+      },
       author: 'system',
       at: Date.now(),
     };
@@ -5550,6 +5628,68 @@ export class KanbanService {
   }
 
   /** Read-only role completion descriptor for the current task binding. */
+  /**
+   * Re-run the completion preflight of a blocked card without advancing it.
+   *
+   * This is the condition check for blockers that have no external probe: the
+   * condition is resolved exactly when the same preflight that rejected the
+   * card now passes on the same handoff facts. It never writes task state.
+   */
+  async recheckBlockedCompletion(taskId: string, handoff: Handoff): Promise<{ ok: boolean }> {
+    const task = this.state.tasks.get(taskId);
+    if (!task) return { ok: false };
+    if (task.status !== 'blocked') return { ok: false };
+    // Only the checklist gate is re-run: the blocked reason names that gate,
+    // and the other preflight layers depend on the delivery that was already
+    // accepted by the rest of the completion flow.
+    if (!this.checklistLifecycleHook) return { ok: false };
+    try {
+      const verdict = await this.checklistLifecycleHook(task, handoff, this.state);
+      if (!verdict) return { ok: false };
+      if ('legacy' in verdict) return { ok: true };
+      return { ok: verdict.ok };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  /**
+   * Persist the delivery recovered for a blocked card so the disposition and
+   * its replay bind to the same facts instead of re-reading the session log.
+   */
+  async recordBlockedCompletionInput(taskId: string, handoff: Handoff): Promise<void> {
+    const task = this.state.tasks.get(taskId);
+    if (!task) throw new Error('unknown task: ' + taskId);
+    await this.emit({
+      chainId: task.chainId, taskId, kind: 'task/blocked-completion-input',
+      payload: { handoff: structuredClone(handoff) },
+      author: 'system', at: Date.now(),
+    });
+  }
+
+  /** The delivery recovered for a blocked card, if one was persisted. */
+  blockedCompletionInput(taskId: string): Handoff | null {
+    const event = [...this.state.events].reverse().find(value => value.taskId === taskId
+      && value.kind === 'task/blocked-completion-input');
+    const handoff = event?.payload?.['handoff'];
+    if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)) return null;
+    const record = handoff as unknown as Handoff;
+    if (typeof record.summary !== 'string' || !record.summary.trim()) return null;
+    if (typeof record.metadata !== 'object' || record.metadata === null) return null;
+    if (typeof record.completedAt !== 'number' || !Number.isFinite(record.completedAt)) return null;
+    return record;
+  }
+
+  /**
+   * Whether the runtime persisted that this attempt already settled as a
+   * failure. A blocked card ends its attempt that way, so the Agent is gone
+   * because the system stopped it, not because the host lost it.
+   */
+  isSettledFailureAttempt(identity: RuntimeIdentity): boolean {
+    const attempt = this.state.runtime.attempts.get(runtimeAttemptKey(identity));
+    return attempt?.status === 'settled' && attempt.outcome === 'failure';
+  }
+
   async completionDescriptor(taskId: string, actor: Actor, opts: { boundTaskId?: string } = {}): Promise<Record<string, unknown>> {
     const task = this.state.tasks.get(taskId);
     if (!task) throw new Error('unknown task: ' + taskId);
@@ -6243,7 +6383,13 @@ export class KanbanService {
           if (t.assignee === 'p' && t.mode === 'openspec' && correctablePReason) {
             await this.rejectCompletion(t, 'checklist-preflight-invalid', [], verdict.reason);
           }
-          await this.emit(this.blockedEvent(t, verdict.reason));
+          // The completion was rejected by the checklist gate, so no handoff
+          // was persisted. The blocked card keeps the rejected delivery so a
+          // later blocked-disposition can re-run the same preflight against
+          // exactly these facts instead of guessing.
+          await this.emit(this.blockedEvent(t, verdict.reason, 'system', undefined, {
+            rejectedHandoff: structuredClone(handoff),
+          }));
           throw new Error(verdict.reason);
         } else if (verdict.validator) {
           await this.emit({ chainId: t.chainId, taskId, kind: 'task/checklist-validated', payload: { validator: verdict.validator }, author: 'system', at: Date.now() });
@@ -6625,11 +6771,17 @@ export class KanbanService {
   /** 整链硬删除（含其下全部角色卡/规格卡事件；仅 human，GUI 二次确认）。物理 purge 事件行，不可恢复。 */
   async deleteChain(chainId: string, actor: Actor): Promise<void> {
     if (!can('delete-chain', actor, null)) throw new Error('permission denied');
-    this.assertWritableChain(chainId);
-    await this.chainOf(chainId); // 不存在则 throw
     if (!this.store.purge) throw new Error('event store does not support purge');
-    await this.store.purge((ev) => ev.chainId === chainId);
-    this.state = project(this.store.readAllSync());
+    const pending = this.emitQueue.then(() => this.withExclusiveWrite(async () => {
+      this.state = this.snapshotSync();
+      this.assertWritableChain(chainId);
+      if (!this.state.chains.has(chainId)) throw new Error('unknown chain: ' + chainId);
+      await this.store.purge!((ev) => ev.chainId === chainId);
+      this.state = project(this.store.readAllSync());
+      this.projectedOffset = this.store.consumedOffset?.() ?? 0;
+    }));
+    this.emitQueue = pending.catch(() => {});
+    await pending;
   }
 
   async renameTask(taskId: string, title: string, actor: Actor): Promise<Task> {
@@ -6644,7 +6796,7 @@ export class KanbanService {
 
   async blockTask(
     taskId: string, reason: string, actor: Actor,
-    opts: { boundTaskId?: string; fact?: FailureFact } = {},
+    opts: { boundTaskId?: string; fact?: FailureFact; rejectedHandoff?: Handoff } = {},
   ): Promise<Task> {
     const t = this.state.tasks.get(taskId);
     if (!t) throw new Error('unknown task: ' + taskId);
@@ -6653,7 +6805,7 @@ export class KanbanService {
     // Without a signed fact the historical write path is preserved unchanged.
     // S2 migrates each write site to pass its own fact; nothing is backfilled.
     if (!opts.fact) {
-      await this.emit(this.blockedEvent(t, reason, actor));
+      await this.emit(this.blockedEvent(t, reason, actor, undefined, opts.rejectedHandoff ? { rejectedHandoff: opts.rejectedHandoff } : undefined));
       return this.state.tasks.get(taskId)!;
     }
     const fact = opts.fact;
@@ -6765,7 +6917,9 @@ export class KanbanService {
           ? matchesPersistedOcrCondition(state, task, blockEvent, authority.condition)
           : authority.condition.kind === 'runtime-environment-continue-requested'
             ? matchesPersistedEnvironmentCondition(task, blockEvent, authority.condition)
-            : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
+            : authority.condition.kind === 'runtime-checklist-recheck-resolved'
+              ? matchesPersistedChecklistCondition(state, task, blockEvent, authority.condition)
+              : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
         : false;
       if (!conditionValid || !this.runtimeBlockedDispositionVerifier?.(authority, state)) {
         failure = { ok: false, code: 'condition-unverified', detail: 'the blocked condition proof is missing or no longer current' };
@@ -7973,12 +8127,11 @@ export class KanbanService {
   }
 
   async snapshot(): Promise<BoardState> {
-    // A read can finish after this instance has committed a newer state. Never
-    // replace that state with the older read; return the committed projection.
-    const beforeRead = this.state;
-    const projected = project(await this.store.readAll());
-    if (this.state === beforeRead) this.state = projected;
-    return this.state;
+    // 增量投影全程同步：读尾部字节与应用事件之间没有 await，不存在读旧写新交错。
+    const projected = this.projectIncremental();
+    this.state = projected.state;
+    this.projectedOffset = projected.offset;
+    return structuredClone(this.state);
   }
 
   async listTasks(opts: { assignee?: Role; status?: Task['status'] } = {}): Promise<Task[]> {

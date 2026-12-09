@@ -152,7 +152,18 @@ export interface RuntimeEnvironmentContinuationCondition {
     };
     checkedAt: number;
 }
-export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition;
+/** Resolution proof for a correctable-exhausted blocker: the same completion
+ *  preflight that rejected the card now passes on the same handoff facts. */
+export interface RuntimeChecklistRecheckCondition {
+    kind: 'runtime-checklist-recheck-resolved';
+    binding: {
+        blockSeq: number;
+        reasonDigest: string;
+        handoffDigest: string;
+    };
+    checkedAt: number;
+}
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition;
 export interface RuntimeRevisionApprovalProof {
     candidateId: string;
     candidateRef: {

@@ -32,6 +32,7 @@ import type { EvidenceCheckSummary, GateHookVerdict, GateV2HookContext, GateV2Ho
 import { greenBudgetDecision } from '../domain/contract-budget.js';
 import {
   canonicalDigest,
+  expectedAssessmentCategory,
   type ContractArtifactStore,
   type DocsVerificationRecord,
   type PlanBody,
@@ -606,6 +607,21 @@ export class KanbanProvider extends Service {
       getCaller,
       executionFor: input => this.contractExecutionForTool(input),
       onRevisionRequested: input => this.notifyRevisionApprovalOwner(input),
+      readRunOutput: async ({ runId, stream, ref, caller }) => {
+        const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
+        if (!artifacts?.readOutput) throw new Error('run output reader unavailable');
+        if (caller.actor !== 'dt' || !caller.boundTaskId) throw new Error('permission denied');
+        const state = this.service.snapshotSync();
+        const task = state.tasks.get(caller.boundTaskId);
+        const run = state.contracts?.runs.get(runId);
+        if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.chainId !== run?.chainId
+          || run.taskId !== task.parents[0]) throw new Error('run is not bound to this DT review');
+        if (state.contracts?.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
+          ?.body.items.find(item => item.id === run.itemId)?.verificationType !== 'command') {
+          throw new Error('run output is not bound to an explicitly approved command item');
+        }
+        return artifacts.readOutput(runId, stream, ref);
+      },
     });
     for (const tool of contractTools) registry.register(tool);
   }
@@ -740,6 +756,14 @@ export class KanbanProvider extends Service {
             : 'Correct the execution precondition and obtain a new verified GREEN run',
         } };
       }
+      if (assessment.category !== expectedAssessmentCategory(item.verificationType)) {
+        return { run, outcome: {
+          ok: false, kind: 'needs-evidence', code: 'green-assessment-type-mismatch',
+          paths: ['run', 'assessment'], evidenceRefs: assessment.evidenceRefs.map(value => value.id),
+          nextAction: 'Use a current verification record matching the adopted item type',
+        } };
+      }
+      if (item.verificationType === 'command') semanticUnknowns.push(item.id);
       const current = this.service.snapshotSync();
       const currentActive = current.contracts?.active.get(task.chainId);
       const currentPlan = current.contracts?.plans.get(
@@ -1569,7 +1593,8 @@ function findCurrentRun(
     const assessment = assessments[0];
     // Only a satisfied assessment is current GREEN evidence. An `unknown`
     // assessment never confirmed an executed case, so it cannot be reused.
-    if (assessment && assessment.category === 'satisfied') return run;
+    const item = resolved.plan.body.items.find(value => value.id === itemId);
+    if (assessment && assessment.category === expectedAssessmentCategory(item?.verificationType)) return run;
   }
   return null;
 }

@@ -1093,6 +1093,56 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       && event.kind === 'task/blocked' && String(event.payload['reason']).includes('review-tool-unavailable'))).toBe(false);
   });
 
+  it("resumes a D attempt after its anchored checkout advances to a descendant commit", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "v2-d-resume-descendant-")));
+    const repo = join(root, "repo");
+    mkdirSync(repo);
+    try {
+      git(repo, "init", "--quiet", "-b", "main");
+      git(repo, "config", "user.name", "test");
+      git(repo, "config", "user.email", "test@example.invalid");
+      writeFileSync(join(repo, "README.md"), "baseline\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "baseline");
+      const service = new KanbanService(new FileEventStore(join(root, "events")), undefined,
+        new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance");
+      const { chain, plan } = await v2Chain(service, repo, { targetBranch: "main" });
+      const task = await seedV2TaskFact(service, { chainId: chain.id, title: "D resume descendant",
+        assignee: "d", mode: "execute", body: `TARGET_REPO=${repo}`, parents: [plan.id] });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: task.id };
+      const storageDir = join(root, "storage");
+      mkdirSync(storageDir, { recursive: true });
+      await startV2D(service, task.id, storageDir);
+      const originalAnchor = service.snapshotSync().runtime.deliveryAnchors.get(task.id)!;
+      writeFileSync(join(repo, "README.md"), "implementation\n");
+      git(repo, "add", "README.md");
+      git(repo, "commit", "--quiet", "-m", "implementation");
+      const interruptedIdentity = service.currentRuntimeIdentityForTask(task.id, task.sessionId)!;
+      const interruptionId = randomUUID();
+      await service.interruptRuntime(interruptedIdentity, {
+        id: interruptionId, identity: interruptedIdentity, target,
+        code: "runtime-unavailable", category: "environment-unavailable", source: "host",
+        confidence: "verified", detail: "interrupted after commit", evidenceRefs: [],
+      });
+      const continuation = await runtimeControlFor(service).continueFromBoard({
+        requestId: `continue-${task.id}`, target, expectedInterruptionId: interruptionId,
+      }, quiescenceHostStub());
+      if (!continuation.ok) throw new Error(`D continuation failed: ${continuation.code}: ${continuation.detail}`);
+      const { agents, captured } = capturingAgents();
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never,
+        undefined, { storageDir });
+      await runner.runTask(task.id, await service.reserveRuntimeAttempt(target, continuation.roundId));
+      const state = service.snapshotSync();
+      expect(state.runtime.deliveryAnchors.get(task.id)).toEqual(originalAnchor);
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === "runtime/delivery-anchor-bound")).toHaveLength(1);
+      const interruptions = state.events.filter(event => event.taskId === task.id && event.kind === "runtime/interrupted");
+      expect(interruptions).toHaveLength(2);
+      expect(interruptions[1]?.payload).toMatchObject({ code: "activity-unknown", category: "session-protocol" });
+      expect(state.events.some(event => event.taskId === task.id && event.kind === "task/session-created")).toBe(true);
+      expect(captured).toHaveLength(1);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("binds the approved repository to a persisted D worktree before session creation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-role-d-first-"));
     const repo = mkdtempSync(join(tmpdir(), "v2-role-d-repo-"));

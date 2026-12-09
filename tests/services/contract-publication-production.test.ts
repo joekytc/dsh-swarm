@@ -11,6 +11,7 @@ import { reviewCompletionFixture, v2PDelivery } from '../helpers/contract-review
 import {
   ContractPublicationService,
   readAuthoritativeGitDelivery,
+  reconcilePublishedPage,
   resolveTrustedPublicationContext,
   verifyCompletedW3Publication,
   type PublicationWriter,
@@ -30,6 +31,7 @@ import { buildContext } from '../../src/dispatcher/task-context.js';
 import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
+import { syncKbLinks } from '../../src/wiki/kb-linkage.js';
 import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import { buildCompletionMessage } from '../../src/domain/im-message.js';
 import type { PublicationRecord } from '../../src/domain/execution-contract.js';
@@ -266,7 +268,7 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   } } };
   markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
   return {
-    root, wiki, publication, agent,
+    root, wiki, publication, artifacts, agent,
     publish: async (content: string) => await tools.get('local_w_write')!.execute({
       pagePath: 'model-supplied.md', content,
     }, { agent }) as PublishedToolReceipt,
@@ -1148,5 +1150,91 @@ describe('trusted v2 publication coordinator', () => {
         push: { status: 'not-required', evidenceRefs: [] },
       },
     })).rejects.toThrow(/trusted target repository is unavailable/i);
+  });
+});
+
+describe('V2 W3 page integrity (发布回执必须覆盖最终落盘正文)', () => {
+  const checklistRef = 'wiki/queries/checklists/req.md';
+
+  async function w3WithChecklist() {
+    const fixture = await acceptedW3Fixture();
+    const card = await fixture.service.createSpecCard(fixture.chainId, {
+      problem: 'archive the accepted delivery', solution: 'publish it once',
+      user_stories: [], impl_decisions: [], testing: 'read the page back', out_of_scope: 'none',
+    }, 'human');
+    await fixture.service.addSpecCardAttachment(
+      card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: checklistRef }, 'v');
+    await fixture.service.approveSpecCard(card.id, 'human');
+    return fixture;
+  }
+
+  function linkedBlock(): string {
+    return '## 关联文档\n> 需求清单\n- 需求清单：[#/page/' + checklistRef + '](#/page/' + checklistRef + ')\n';
+  }
+
+  it('发布时把清单链接写进正文，回执摘要覆盖落盘正文', async () => {
+    const fixture = await w3WithChecklist();
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# 归档正文\n');
+    const stored = readFileSync(join(tools.wiki.root, receipt.page_path), 'utf8');
+    expect(stored).toContain('[#/page/' + checklistRef + '](#/page/' + checklistRef + ')');
+    expect(receipt.publication.contentDigest).toBe(sha256Utf8(stored));
+  });
+
+  it('互链钩子不改写已盖章的发布页，收尾复核仍然通过', async () => {
+    const fixture = await w3WithChecklist();
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# 归档正文\n');
+    await tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication });
+    const pagePath = join(tools.wiki.root, receipt.page_path);
+    const before = readFileSync(pagePath, 'utf8');
+
+    await syncKbLinks(tools.wiki as never, fixture.service.snapshotSync(), fixture.task.id);
+
+    expect(readFileSync(pagePath, 'utf8')).toBe(before);
+    expect(await verifyCompletedW3Publication({
+      state: fixture.service.snapshotSync(),
+      taskId: fixture.task.id,
+      artifacts: tools.artifacts,
+      readPage: (path) => tools.wiki.read(path),
+      readGitEvidence: async () => fixture.git,
+      verifyRunInputs: async () => true,
+    })).toBe(true);
+  });
+
+  it('把被互链改写的发布页还原成回执正文（只认摘要证明）', async () => {
+    const fixture = await w3WithChecklist();
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# 归档正文\n');
+    const pagePath = join(tools.wiki.root, receipt.page_path);
+    writeFileSync(pagePath, readFileSync(pagePath, 'utf8').replace(/\n*$/, '\n\n') + linkedBlock(), 'utf8');
+
+    const outcome = await reconcilePublishedPage({
+      state: fixture.service.snapshotSync(),
+      taskId: fixture.task.id,
+      readPage: (path) => tools.wiki.read(path),
+      writePage: async (path, content) => { await tools.wiki.write(path, content); },
+    });
+
+    expect(outcome).toBe('restored');
+    expect(sha256Utf8(readFileSync(pagePath, 'utf8'))).toBe(receipt.publication.contentDigest);
+  });
+
+  it('正文被改写且无法用摘要证明时不还原页面', async () => {
+    const fixture = await w3WithChecklist();
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# 归档正文\n');
+    const pagePath = join(tools.wiki.root, receipt.page_path);
+    writeFileSync(pagePath, readFileSync(pagePath, 'utf8').replace('# 归档正文', '# 被改写的正文'), 'utf8');
+
+    const outcome = await reconcilePublishedPage({
+      state: fixture.service.snapshotSync(),
+      taskId: fixture.task.id,
+      readPage: (path) => tools.wiki.read(path),
+      writePage: async (path, content) => { await tools.wiki.write(path, content); },
+    });
+
+    expect(outcome).toBe('unrepairable');
+    expect(readFileSync(pagePath, 'utf8')).toContain('# 被改写的正文');
   });
 });

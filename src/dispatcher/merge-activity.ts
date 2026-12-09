@@ -30,6 +30,20 @@ export function verifyWorktreeHasNoLiveActivity(
   return true;
 }
 
+/**
+ * 生产收尾用的工作区活动核验器：把宿主活体会话清单交给唯一判定源。
+ * 清单不可读 → 无法证明空闲 → false（保持合并），不猜测放行。
+ */
+export function buildWorktreeIdleVerifier(
+  agents: { list?(): readonly WorktreeActivityAgent[] } | undefined,
+): (task: { id: string }, worktreeDir: string) => Promise<boolean> {
+  return async (task, worktreeDir) => {
+    const live = agents?.list?.();
+    if (!Array.isArray(live)) return false;
+    return verifyWorktreeHasNoLiveActivity(task.id, worktreeDir, live);
+  };
+}
+
 /** 仓库根与工作区路径比较（保留原始与真实两种写法）。 */
 function isPathWithin(root: string, candidate: string): boolean {
   for (const candidatePath of pathVariants(candidate)) {

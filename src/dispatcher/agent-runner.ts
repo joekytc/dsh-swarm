@@ -23,7 +23,7 @@ import { resumeOrReuse } from './session-identity.js';
 import { acquireCreationAdmission, type CreationAdmission } from './session-admission.js';
 import type { RuntimeActivationContext, RuntimeFailureCategory, RuntimeIdentity, RuntimeInterruption } from '../domain/runtime-execution.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
-import { prepareDeliveryWorktree } from '../services/delivery-worktree.js';
+import { prepareDeliveryWorktree, resolveReworkDeliverySource } from '../services/delivery-worktree.js';
 import { bindRuntimeIdentity, hasRuntimeIdentityBinding, runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 
 /** 目标仓库在会话工作空间外、已 claim+block 等待用户授权且尚未建会话的任务集合（key=taskId）。
@@ -278,27 +278,15 @@ export class AgentRunner {
             // checkout that can be at the approved base commit. The source
             // anchor is the system's own record of that directory.
             const sourceAnchor = state.runtime.deliveryAnchors.get(sourceTaskId);
-            const sourceWorktree = state.handoffs.get(sourceTaskId)?.metadata?.['worktree_dir'];
-            const sourceBranch = typeof state.handoffs.get(sourceTaskId)?.metadata?.['branch'] === 'string'
-              ? String(state.handoffs.get(sourceTaskId)?.metadata?.['branch']).trim()
-              : '';
-            const sourceDirectory = typeof sourceWorktree === 'string' && sourceWorktree.trim()
-              ? sourceWorktree.trim()
-              : sourceAnchor?.worktreeDir;
-            if (!sourceDirectory || !isAbsolute(sourceDirectory)) {
-              throw new Error('rework delivery anchor requires the source D delivery directory');
-            }
-            if (sourceAnchor && sourceAnchor.baseSha.toLowerCase() !== commit.trim().toLowerCase()) {
-              throw new Error('rework delivery anchor source directory does not hold the source D commit');
-            }
-            if (!sourceBranch) {
-              throw new Error('rework delivery anchor requires the source D delivery branch');
-            }
-            executionDirectory = sourceDirectory;
+            const source = resolveReworkDeliverySource({
+              anchor: sourceAnchor,
+              handoffMetadata: state.handoffs.get(sourceTaskId)?.metadata,
+            });
+            executionDirectory = source.directory;
             // The rework continues on the source delivery branch, which is not
             // the approved target branch: the approved branch is the merge
             // target, while the source branch carries the delivered code.
-            executionBranch = sourceBranch;
+            executionBranch = source.branch;
           } else {
             if (!policy.body.repo.baselineSha) throw new Error('initial delivery anchor requires the approved repository baseline SHA');
             baseSha = policy.body.repo.baselineSha;

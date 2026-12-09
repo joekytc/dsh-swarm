@@ -39,6 +39,14 @@ it('verifies output identity and rejects changed or missing bytes', async () => 
  await writeFile(join(root,ref.path),'replaced');
  expect(await store.verifyOutput('verified','stdout',ref)).toBe(false);
 });
+it('reads only complete, hash-bound output from the requested run', async () => {
+ const {root,store}=await fixture(); const ref=await store.putOutput('bound','stdout',{text:'exact output',truncated:false});
+ expect(await store.readOutput('bound','stdout',ref)).toBe('exact output');
+ await expect(store.readOutput('other','stdout',ref)).rejects.toThrow();
+ await expect(store.readOutput('bound','stdout',{...ref,complete:false})).rejects.toThrow();
+ await writeFile(join(root,ref.path),'modified');
+ await expect(store.readOutput('bound','stdout',ref)).rejects.toThrow();
+});
 it('rejects extra reference fields', async () => { const {store}=await fixture(); const ref=await store.putJson({a:1}); await expect(store.readJson({...ref, extra:true} as typeof ref)).rejects.toThrow(); });
 
 it('accepts the operating system temporary directory alias', async () => {

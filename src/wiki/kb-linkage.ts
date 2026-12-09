@@ -2,7 +2,7 @@
 // 三份文档（需求清单页 / 实施计划页 / 执行结果页）机械互链登记。
 // 由 dispatcher 在 W2/W3(w:kb) 完成钩子里调用：拿 page_path 后自动往清单页追加链接、
 // 往 W2/W3 页写回清单页链接——取代 LLM 自由文本"关联：…"，跳转由代码保证。
-import type { BoardState } from '../domain/types.js';
+import type { BoardState, Task } from '../domain/types.js';
 import { isAllowedWikiPagePath, isLocalKbPagePath } from './page-path.js';
 
 /** kb-linkage 所需最小 wiki 面（WikiVaultClient / LocalWikiClient 均满足，双模式客户端注入）。 */
@@ -23,6 +23,24 @@ function linkLine(label: string, pagePath: string): string {
 
 function isLinkablePagePath(pagePath: string, pagePrefix: string): boolean {
   return isLocalKbPagePath(pagePath) || isAllowedWikiPagePath(pagePath, pagePrefix);
+}
+
+/**
+ * 清单页路径：规格卡 kind:'kb' 附件（remote 用 projects/ 前缀，local 用 wiki/ 命名空间）。
+ * 临时目录兜底路径不是 KB 页，跳过。
+ */
+export function resolveChecklistLinkPath(
+  state: BoardState,
+  task: Task,
+  pagePrefix: string | (() => string) = 'projects/',
+): string | null {
+  const prefix = typeof pagePrefix === 'function' ? pagePrefix() : pagePrefix;
+  const chain = state.chains.get(task.chainId);
+  if (!chain?.specCardId) return null;
+  const spec = state.specCards.get(chain.specCardId);
+  const checklistRef = spec?.attachments.find((attachment) => attachment.kind === 'kb')?.ref ?? null;
+  if (!checklistRef || !isLinkablePagePath(checklistRef, prefix)) return null;
+  return checklistRef;
 }
 
 /** 读取现有内容；页不存在或 KB 不可达 → 返回 null（调用方跳过，不阻塞）。 */
@@ -55,6 +73,23 @@ function upsertLinkedBlock(content: string, header: string, lines: string[]): st
 }
 
 /**
+ * 页内写回清单页链接（幂等）。发布路径在写入前调用，使回执摘要覆盖最终正文。
+ */
+export function withChecklistBackLink(content: string, checklistPath: string): string {
+  return upsertLinkedBlock(content, '需求清单', [linkLine('需求清单', checklistPath)]);
+}
+
+/**
+ * 去掉尾部「关联文档」区块，返回区块之前的正文；正文没有该区块时返回 null。
+ * 用于把被互链钩子改写的发布页还原成回执正文（还原结果必须再经摘要证明）。
+ */
+export function stripLinkedBlock(content: string): string | null {
+  const idx = content.lastIndexOf('\n## 关联文档');
+  if (idx === -1) return null;
+  return content.slice(0, idx);
+}
+
+/**
  * 机械互链登记：链上 w:kb 任务完成时调用。
  * - 清单页：追加/更新「关联文档」区块，列出链上全部已 done 的 W2/W3 页。
  * - 当前页：写回清单页链接（清单 ref 来自规格卡 kind:'kb' 附件）。
@@ -69,23 +104,20 @@ export async function syncKbLinks(
   const prefix = typeof pagePrefix === 'function' ? pagePrefix() : pagePrefix;
   const task = state.tasks.get(taskId);
   if (!task || task.assignee !== 'w' || task.mode !== 'kb') return;
-  const chain = state.chains.get(task.chainId);
-  if (!chain?.specCardId) return;
-  const spec = state.specCards.get(chain.specCardId);
-  // 清单页 ref：kind:'kb' 附件；接受 projects/（remote）或 wiki/（local）命名空间（临时目录兜底路径不是 KB 页，跳过）
-  const checklistRef = spec?.attachments.find((a) => a.kind === 'kb')?.ref ?? null;
-  const checklistPath = checklistRef && isLinkablePagePath(checklistRef, prefix) ? checklistRef : null;
+  const checklistPath = resolveChecklistLinkPath(state, task, prefix);
 
   // 链上已 done 的 W2/W3 页（含当前任务所属页）
   const pages = [...state.tasks.values()]
     .filter((t) => t.chainId === task.chainId && t.assignee === 'w' && t.mode === 'kb' && t.status === 'done')
     .map((t) => ({
+      taskId: t.id,
       title: t.title,
       pagePath: typeof state.handoffs.get(t.id)?.metadata?.page_path === 'string'
         ? state.handoffs.get(t.id)!.metadata.page_path as string
         : null,
     }))
-    .filter((p): p is { title: string; pagePath: string } => p.pagePath !== null && isLinkablePagePath(p.pagePath, prefix));
+    .filter((p): p is { taskId: string; title: string; pagePath: string } =>
+      p.pagePath !== null && isLinkablePagePath(p.pagePath, prefix));
   if (pages.length === 0) return;
 
   // 1) 清单页：登记全部 W2/W3 页链接
@@ -104,6 +136,9 @@ export async function syncKbLinks(
       if (cur === null) continue;
       const line = linkLine('需求清单', checklistPath);
       if (containsLine(cur, line)) continue;
+      // 已盖章的发布页不可改写：回执摘要必须与落盘正文逐字一致。
+      // 清单页链接由发布路径在写入前随正文一起落盘，这里不再追加。
+      if (state.contracts?.publications.has(p.taskId)) continue;
       await tryWrite(wiki, p.pagePath, upsertLinkedBlock(cur, '需求清单', [line]));
     }
   }

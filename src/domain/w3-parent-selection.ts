@@ -83,8 +83,11 @@ export function selectFinalDParent(
     if (state.tasks.has(probeId)) return false;
     const probe: Task = { ...parent, id: probeId, assignee: 'w', mode: 'kb', parents: [parent.id] };
     const probeState = { ...state, tasks: new Map(state.tasks).set(probeId, probe) };
-    const blockers = contractW3PublicationBlockers(probeState, probeId);
-    if (blockers.length !== 1 || !blockers[0]!.includes('cannot be independently read')) return false;
+    // The probe asks whether the D/DT lineage and the accepted review hold up.
+    // Artifact readability needs a trusted artifact reader, which the probe does
+    // not have: the publication path enforces it, so it is not a blocker here.
+    const blockers = contractW3PublicationBlockers(probeState, probeId, 'enforced-by-caller');
+    if (blockers.length !== 0) return false;
     const commit = currentReviewDeliveryCommit(state, chainId, parent.id, policyRef, planRef);
     if (!commit || record.target.kind !== 'delivery' || record.target.codeDigest !== commit) return false;
     const events = state.events.filter(event => event.chainId === chainId && event.taskId === dt.id

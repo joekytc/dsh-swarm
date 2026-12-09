@@ -317,6 +317,11 @@ interface FrameRange { start: number; end: number }
 
 const ZSTD_MAGIC = 0xfd2fb528;
 
+/** Decode one session log into plain text; unreadable or oversized logs yield null. */
+export async function decodeSessionLog(file: string): Promise<string | null> {
+  return decodeSessionFile(file);
+}
+
 /** 逐帧扫描（不依赖 Node 的多帧能力）：解析 frame header 与 block header 求帧边界，
  *  结构非法/尾部残缺即停止（已扫到的完整帧仍可用）。 */
 function scanZstdFrames(buf: Buffer): FrameRange[] {

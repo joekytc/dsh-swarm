@@ -60,7 +60,14 @@ function globToRegExp(pattern: string): RegExp {
   let out = '^';
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
-    if (ch === '*') {
+    if (ch === '{') {
+      const closing = pattern.indexOf('}', i + 1);
+      const alternatives = closing < 0 ? [] : pattern.slice(i + 1, closing).split(',');
+      if (alternatives.length > 1 && alternatives.every(alternative => /^[A-Za-z0-9_.-]+$/.test(alternative))) {
+        out += '(?:' + alternatives.map(alternative => alternative.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('|') + ')';
+        i = closing;
+      } else out += '\\{';
+    } else if (ch === '*') {
       if (pattern[i + 1] === '*') {
         if (pattern[i + 2] === '/') { out += '(?:[^/]+/)*'; i += 2; }
         else { out += '.*'; i += 1; }
@@ -72,6 +79,7 @@ function globToRegExp(pattern: string): RegExp {
 }
 
 export function matchesTddTestPattern(path: string, patterns: readonly string[]): boolean {
+  if (path.split('/').some(segment => segment === '..')) return false;
   return patterns.some((pattern) => globToRegExp(pattern).test(path));
 }
 
@@ -109,8 +117,9 @@ function isSafeRelativePath(p: string): boolean {
 /** 测试匹配模式：允许 glob 字符，其余同安全相对路径。 */
 function isSafePattern(p: string): boolean {
   if (!p || p.startsWith('/') || p.startsWith('-') || /^[A-Za-z]:/.test(p)) return false;
-  if (!/^[A-Za-z0-9._/*?[\]{}-]+$/.test(p)) return false;
-  return !p.split('/').some((segment) => segment === '..');
+  if (!/^[A-Za-z0-9._/*?[\]{},-]+$/.test(p)) return false;
+  return !p.split('/').some(segment => segment === '..'
+    || (/^\{[^{}]*\}$/.test(segment) && segment.slice(1, -1).split(',').includes('..')));
 }
 
 /** `<安全相对路径>#<锚>`。 */

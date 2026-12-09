@@ -7,7 +7,7 @@ import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
   RuntimePolicySnapshot, RuntimeStaleReclaimCondition, RuntimeEnvironmentContinuationCondition,
-  RuntimeTarget,
+  RuntimeChecklistRecheckCondition, RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
   runtimeBlockedDispositionActionDigest, runtimeTargetKey, validateRuntimeIdentity, validateRuntimeTarget,
@@ -16,6 +16,7 @@ import type { RuntimeQuiescenceHost } from './runtime-host-quiescence.js';
 import { quiesceMissingRuntimeAgent, quiesceRuntimeAgent } from './runtime-host-quiescence.js';
 import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
+import { readBlockedCompletionInput } from './blocked-completion-input.js';
 
 const VERIFIED_RUNTIME_CONTROL = Symbol('verified-runtime-control');
 type VerifiedRuntimeControl = RuntimeControlReceipt & {
@@ -163,6 +164,10 @@ export type RevisionApprovalControlResult =
 export class RuntimeControlService {
   private readonly kanban: KanbanService;
   private readonly continuationFlights = new Map<string, { digest: string; promise: Promise<ContinueRuntimeResult> }>();
+  /** Optional session storage root; production uses the DSH default. */
+  sessionsRoot?: string;
+  /** Optional working directory hint used to locate the session storage bucket. */
+  sessionCwdHint?: string;
 
   constructor(kanban: KanbanService) {
     this.kanban = kanban;
@@ -472,7 +477,7 @@ export class RuntimeControlService {
     }
     const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
     const blockReason = String(blockEvent.payload['reason'] ?? '');
-    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | {
+    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition | {
       kind: 'ocr-preflight-available';
       binding: ReturnType<typeof recheckOcrBlock> extends Promise<infer R> ? R extends { binding: infer B } ? B : never : never;
       version: string;
@@ -494,6 +499,53 @@ export class RuntimeControlService {
         binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
+    } else if (/^checklist-/.test(blockReason)) {
+      // A checklist rejection has no external probe. The only proof that the
+      // condition was resolved is that the same completion preflight now
+      // passes on the same handoff facts. Re-running the preflight is the
+      // condition check; it never advances the task by itself.
+      const blockedEvent = [...state.events].reverse().find(event => event.taskId === taskId && event.kind === 'task/blocked');
+      const rejected = blockedEvent?.payload?.['rejectedHandoff'];
+      let handoff = (rejected && typeof rejected === 'object' ? rejected as { summary?: unknown; metadata?: unknown; completedAt?: unknown } : undefined)
+        ?? state.handoffs.get(taskId);
+      if (!handoff) {
+        // A card blocked before its completion was persisted has no handoff in
+        // the board state. The role's own session log still holds the exact
+        // delivery it submitted, so the same preflight can be re-run against
+        // it instead of refusing to release the card.
+        const sessionId = previousIdentity?.sessionId ?? task.sessionId;
+        const recovered = await readBlockedCompletionInput({
+          sessionId, taskId,
+          ...(this.sessionsRoot ? { sessionsRoot: this.sessionsRoot } : {}),
+          ...(this.sessionCwdHint ? { cwd: this.sessionCwdHint } : {}),
+        });
+        if (recovered) {
+          handoff = recovered as unknown as typeof handoff;
+          await this.kanban.recordBlockedCompletionInput(taskId, recovered);
+        }
+      }
+      handoff = handoff ?? this.kanban.blockedCompletionInput(taskId) ?? undefined;
+      if (!handoff) {
+        return { ok: false, code: 'condition-unverified', detail: 'the blocked card has no recorded handoff to re-check' };
+      }
+      let recheck: { ok: boolean };
+      try {
+        recheck = await this.kanban.recheckBlockedCompletion(taskId, handoff as never);
+      } catch (error) {
+        return { ok: false, code: 'condition-unverified', detail: 'the blocked completion could not be re-checked: ' + String(error instanceof Error ? error.message : error) };
+      }
+      if (!recheck.ok) {
+        return { ok: false, code: 'condition-unverified', detail: 'the blocked completion still fails its own preflight' };
+      }
+      condition = {
+        kind: 'runtime-checklist-recheck-resolved',
+        binding: {
+          blockSeq: blockedEvent!.seq,
+          reasonDigest: canonicalDigest(blockReason),
+          handoffDigest: canonicalDigest(handoff),
+        },
+        checkedAt: Date.now(),
+      };
     } else {
       const recheck = await recheckOcrBlock({ readAllSync: () => this.kanban.snapshotSync().events }, taskId);
       if (!recheck.ok || !recheck.probe.binPath || !isAbsolute(recheck.probe.binPath) || !recheck.probe.version.trim()) {
@@ -507,11 +559,17 @@ export class RuntimeControlService {
     let quiescence: RuntimeBlockedDispositionQuiescence;
     if (previousIdentity) {
       try {
-        const quiesce = condition.kind === 'runtime-environment-continue-requested' && !host.agents.get(previousIdentity.sessionId)
+        const agentLive = !!host.agents.get(previousIdentity.sessionId);
+        // A blocked card settles its attempt as a failure, so its Agent is
+        // already gone. The persisted attempt is the proof that the Agent was
+        // stopped by the system rather than lost to an unknown host state.
+        const settledFailure = !agentLive && this.kanban.isSettledFailureAttempt(previousIdentity);
+        const quiesce = !agentLive
           ? quiesceMissingRuntimeAgent : quiesceRuntimeAgent;
         const evidence = await quiesce(previousIdentity.sessionId, host, {
           reason: `V2 blocked task ${taskId} continue request ${requestId}`,
           identity: previousIdentity,
+          ...(settledFailure ? { settledFailure: true } : {}),
         });
         quiescence = { kind: 'host-agent', evidence };
       } catch (error) {

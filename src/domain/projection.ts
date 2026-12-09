@@ -16,6 +16,7 @@ import { applyAcceptanceEvent } from './acceptance-projection.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
+import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 
 function empty(): BoardState {
   return {
@@ -370,7 +371,8 @@ function validateBlockedDispositionReceipt(
       || (!isLegacyEvidence && !isCurrentEvidence && !isExtendedEvidence)
       || evidence.sessionId !== previousIdentity.sessionId || evidence.agentId !== previousIdentity.sessionId
       || (isExtendedEvidence && evidence.agentPresence !== 'present'
-        && !(receipt.condition?.kind === 'runtime-environment-continue-requested' && evidence.agentPresence === 'absent'
+        && !((receipt.condition?.kind === 'runtime-environment-continue-requested'
+          || receipt.condition?.kind === 'runtime-checklist-recheck-resolved') && evidence.agentPresence === 'absent'
           && Array.isArray(evidence.terminalSessionIds) && evidence.terminalSessionIds.length === 0
           && Array.isArray(evidence.drainedContinuableChildIds) && evidence.drainedContinuableChildIds.length === 0))
       || (isLegacyEvidence && typeof evidence.joinedProgressingChildren !== 'boolean')) {
@@ -422,7 +424,9 @@ function validateBlockedDispositionReceipt(
         ? matchesPersistedStaleReclaimCondition(state, task, blockEvent, condition)
         : condition.kind === 'runtime-environment-continue-requested'
           ? matchesPersistedEnvironmentCondition(task, blockEvent, condition)
-          : false;
+          : condition.kind === 'runtime-checklist-recheck-resolved'
+            ? matchesPersistedChecklistCondition(state, task, blockEvent, condition)
+            : false;
     if (!valid) throw new Error('projection: blocked disposition condition evidence is invalid or stale');
   }
   if (Object.hasOwn(raw, 'revisionApproval')) {
@@ -546,6 +550,21 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         || !['audit-verified', 'intent', 'remote-uncertain', 'remote-verified', 'workspace-synced', 'cleanup-completed'].includes(String(ev.payload['stage']))) {
         throw new Error('projection: invalid closeout stage');
       }
+      // 收尾审计复核通过（audit-verified 带证据摘要）：此时审计器零发现，
+      // 此前同一审计器留下的发现已不再是待处理问题。审计记录此前只写不闭环，
+      // 链完成后卡片仍挂着过期红色告警——这里用可复算的复核事件闭环它。
+      if (String(ev.payload['stage']) === 'audit-verified') {
+        const existing = state.auditWarnings.get(ev.chainId);
+        if (existing && existing.confirmedAt === null && existing.resolvedAt === null
+          && existing.warnedSeq < ev.seq) {
+          next.auditWarnings = new Map(state.auditWarnings).set(ev.chainId, {
+            ...existing,
+            resolvedAt: ev.at,
+            resolvedSeq: ev.seq,
+            resolvedBy: 'system',
+          });
+        }
+      }
       break;
     }
     case 'chain/root-task-set': {
@@ -571,6 +590,9 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         confirmedAt: null,
         confirmedBy: null,
         confirmedSeq: null,
+        resolvedAt: null,
+        resolvedSeq: null,
+        resolvedBy: null,
       };
       next.auditWarnings = new Map(state.auditWarnings).set(ev.chainId, audit);
       break;
@@ -871,11 +893,21 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
 
 export function project(events: KanbanEvent[]): BoardState {
   const state = events.reduce(applyTo, empty());
+  assertAcceptancePolicyApproved(state);
+  return state;
+}
+
+/**
+ * 验收链必须有原子策略批准（V2 硬闸）。全量投影校验全部链；
+ * 增量投影只校验本轮触及的链——没被触及的链此前已经过同一校验。
+ */
+export function assertAcceptancePolicyApproved(state: BoardState, chainIds: Iterable<string> = state.chains.keys()): void {
+  const scope = new Set(chainIds);
   for (const chain of state.chains.values()) {
+    if (!scope.has(chain.id)) continue;
     if (!chain.v2Acceptance) continue;
     const policyApproval = state.events.find(event => event.chainId === chain.id
       && (event.kind === 'contract/policy-approved' || event.kind === 'contract/policy-delta-approved'));
     if (!policyApproval) throw new Error('projection: acceptance chain is missing its atomic policy approval');
   }
-  return state;
 }

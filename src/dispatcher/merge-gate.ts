@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isSafeBranchName } from '../domain/gate-policy.js';
+import { canonicalDigest } from '../domain/execution-contract.js';
 import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
 import type { BoardState, Task } from '../domain/types.js';
@@ -46,9 +47,21 @@ export function resolveMergeInput(dTask: Task, state: BoardState): MergeInput | 
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   const targetBranch = resolveApprovedTargetBranch(state, dTask.chainId);
   const metadata = state.handoffs.get(dTask.id)?.metadata;
-  const featureBranch = String(metadata?.['branch'] ?? '').trim();
+  // The delivery anchor is the only authority for the branch and the directory a
+  // delivery was made on. The model-reported values stay a cross-check: when they
+  // contradict the anchor, neither value can be trusted and the input stays
+  // unresolved instead of silently preferring the model's word.
+  const anchor = state.runtime.deliveryAnchors.get(dTask.id);
+  const anchorBranch = String(anchor?.branch ?? '').trim();
+  const handoffBranch = String(metadata?.['branch'] ?? '').trim();
+  if (chain?.executionContractVersion === 2 && (!anchorBranch || !anchor?.worktreeDir)) return null;
+  if (anchorBranch && handoffBranch && anchorBranch !== handoffBranch) return null;
+  const featureBranch = anchorBranch || handoffBranch;
   if (!targetBranch || !featureBranch || !isSafeBranchName(targetBranch) || !isSafeBranchName(featureBranch)) return null;
-  const worktree = metadata?.['worktree_dir'];
+  const anchorWorktree = String(anchor?.worktreeDir ?? '').trim();
+  const handoffWorktree = typeof metadata?.['worktree_dir'] === 'string' ? metadata['worktree_dir'].trim() : '';
+  if (anchorWorktree && handoffWorktree && !samePath(anchorWorktree, handoffWorktree)) return null;
+  const worktree = anchorWorktree || handoffWorktree;
   const commit = metadata?.['commit_hash'];
   return {
     repoDir,
@@ -56,8 +69,143 @@ export function resolveMergeInput(dTask: Task, state: BoardState): MergeInput | 
     featureBranch,
     ...(typeof commit === 'string' && /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(commit) ? { deliveryCommit: commit } : {}),
     greenfield: card?.greenfield === true,
-    ...(typeof worktree === 'string' && worktree.trim() ? { worktreeDir: worktree.trim() } : {}),
+    ...(worktree ? { worktreeDir: worktree } : {}),
   };
+}
+
+function samePath(left: string, right: string): boolean {
+  if (left === right) return true;
+  try { return canonical(left) === canonical(right); }
+  catch { return resolve(left) === resolve(right); }
+}
+
+function isCheckoutBoundDelivery(input: MergeInput): boolean {
+  if (!input.worktreeDir) return false;
+  return samePath(input.worktreeDir, input.repoDir);
+}
+
+function remoteBranchSha(git: GitRun, repoDir: string, branch: string, remote: string): string | null {
+  const output = safeRun(git, ['ls-remote', '--heads', remote, `refs/heads/${branch}`], repoDir).trim();
+  if (!output) return null;
+  const [sha, ref] = output.split(/\s+/);
+  if (!sha || ref !== `refs/heads/${branch}`) return null;
+  return /^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(sha) ? sha : null;
+}
+
+function isAncestor(git: GitRun, ancestor: string, descendant: string, repoDir: string): boolean {
+  try { safeRun(git, ['merge-base', '--is-ancestor', ancestor, descendant], repoDir); return true; }
+  catch { return false; }
+}
+
+async function runCheckoutBoundCloseout(
+  kanban: KanbanService,
+  state: BoardState,
+  dTask: Task,
+  input: MergeInput,
+  git: GitRun,
+): Promise<'merged' | 'failed' | 'skipped'> {
+  const { repoDir, targetBranch } = input;
+  const deliveryCommit = input.deliveryCommit;
+  const fail = async (detail: string): Promise<'failed'> => {
+    await kanban.comment(dTask.id, `${MERGE_FAILED_PREFIX} ${detail}`, 'system');
+    return 'failed';
+  };
+  if (!isAbsolute(repoDir) || !existsSync(repoDir)) return fail('TARGET_REPO must be an existing absolute directory');
+  if (!branchIsSafe(git, targetBranch, repoDir)) return fail('TARGET_BRANCH is missing or invalid');
+  if (targetBranch === 'main' || targetBranch === 'master') {
+    return fail('protected target branch requires a supported review-based merge path');
+  }
+  if (input.featureBranch !== targetBranch) return fail('checkout-bound delivery must use the approved target branch');
+  try {
+    if (!samePath(safeRun(git, ['rev-parse', '--show-toplevel'], repoDir), repoDir)) {
+      return fail('TARGET_REPO does not resolve to the Git repository root');
+    }
+  } catch (error) {
+    return fail(`TARGET_REPO is not a Git repository root: ${redactGitError(error)}`);
+  }
+  const active = state.contracts?.active.get(dTask.chainId);
+  const policy = active && state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+  if (!active || !policy || canonicalDigest(policy.ref) !== canonicalDigest(active.policyRef)
+    || canonicalDigest(policy.body) !== policy.ref.digest || policy.body.repo.targetBranch !== targetBranch
+    || !samePath(policy.body.repo.repoDir, repoDir)) {
+    return fail('approved delivery policy is unavailable or does not match the target');
+  }
+  if (!deliveryCommit || !/^[0-9a-f]{40}([0-9a-f]{24})?$/i.test(deliveryCommit)) {
+    return fail('checkout-bound closeout found no valid D delivery commit; no merge was attempted');
+  }
+  const anchor = state.runtime.deliveryAnchors.get(dTask.id);
+  if (!anchor || anchor.chainId !== dTask.chainId || anchor.taskId !== dTask.id
+    || anchor.branch !== targetBranch
+    || !samePath(anchor.repoDir, repoDir) || !samePath(anchor.worktreeDir, repoDir)) {
+    return fail('checkout-bound closeout found no delivery anchor binding this delivery to the approved repository and target branch');
+  }
+  try {
+    safeRun(git, ['merge-base', '--is-ancestor', deliveryCommit, `refs/heads/${targetBranch}`], repoDir);
+  } catch (error) {
+    return fail(`the delivered commit is not contained in refs/heads/${targetBranch}: ${redactGitError(error)}; no merge was attempted and the delivery stays accepted`);
+  }
+  let originUrl = '';
+  try {
+    originUrl = safeRun(git, ['remote', 'get-url', 'origin'], repoDir).trim();
+    if (!originUrl) return fail('origin remote is required for the confirmed closeout');
+    const pushUrl = safeRun(git, ['remote', 'get-url', '--push', 'origin'], repoDir).trim();
+    if (pushUrl !== originUrl) return fail('origin fetch and push destinations differ; manual inspection is required');
+  } catch (error) {
+    return fail(`origin remote could not be resolved: ${redactGitError(error)}`);
+  }
+  const bound: MergeInput = { ...input, originDigest: sha256Utf8(originUrl) };
+  try {
+    const binding = {
+      repoDir, targetBranch, featureBranch: input.featureBranch,
+      worktreeDir: input.worktreeDir, deliveryCommit, originDigest: bound.originDigest,
+    };
+    const intents = state.events.filter(event => event.chainId === dTask.chainId && event.taskId === dTask.id
+      && event.author === 'system' && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'intent');
+    if (intents.some(event => JSON.stringify(event.payload['binding']) !== JSON.stringify(binding))) {
+      return fail('previous closeout intent does not match the approved delivery');
+    }
+    if (intents.length === 0) await recordStage(kanban, state, dTask, bound, 'intent');
+    if (!policy.body.featurePushRequired) {
+      const current = await kanban.snapshot();
+      const alreadyRecorded = current.events.some(event => event.chainId === dTask.chainId && event.taskId === dTask.id
+        && event.author === 'system' && event.kind === 'chain/closeout-stage'
+        && event.payload['stage'] === 'workspace-synced' && JSON.stringify(event.payload['binding']) === JSON.stringify(binding));
+      if (!alreadyRecorded) await recordStage(kanban, current, dTask, bound, 'workspace-synced');
+      if ((await kanban.snapshot()).chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
+        await kanban.completeChainMerge(dTask.chainId);
+      }
+      return 'merged';
+    }
+    const remoteSha = remoteBranchSha(git, repoDir, targetBranch, originUrl);
+    if (remoteSha) {
+      try { safeRun(git, ['cat-file', '-e', `${remoteSha}^{commit}`], repoDir); }
+      catch { return fail('remote target commit is unavailable locally; synchronize repository facts before retrying'); }
+    }
+    if (!remoteSha || !isAncestor(git, deliveryCommit, remoteSha, repoDir)) {
+      const targetTip = safeRun(git, ['rev-parse', `refs/heads/${targetBranch}^{commit}`], repoDir);
+      if (targetTip !== deliveryCommit) {
+        return fail('target branch moved beyond the accepted delivery; inspect and publish it before retrying');
+      }
+      safeRun(git, ['push', originUrl, `${deliveryCommit}:refs/heads/${targetBranch}`], repoDir);
+    }
+    const publishedSha = remoteBranchSha(git, repoDir, targetBranch, originUrl);
+    if (!publishedSha) {
+      return fail(`origin does not expose refs/heads/${targetBranch} after the closeout push; the delivery stays accepted`);
+    }
+    if (!isAncestor(git, deliveryCommit, publishedSha, repoDir)) {
+      return fail(`origin does not contain the delivered commit after the closeout push; the delivery stays accepted`);
+    }
+    await recordStage(kanban, await kanban.snapshot(), dTask, bound, 'remote-verified');
+    if (!hasMergeDoneForChain(state, dTask.chainId, dTask.id)) {
+      await kanban.comment(dTask.id, `${MERGE_DONE_PREFIX} delivery verified at origin; hash=${deliveryCommit}`, 'system');
+    }
+    if ((await kanban.snapshot()).chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
+      await kanban.completeChainMerge(dTask.chainId);
+    }
+    return 'merged';
+  } catch (error) {
+    return fail(`checkout-bound closeout failed: ${redactGitError(error)}; the delivery stays accepted and no merge was performed`);
+  }
 }
 
 /** 幂等判定只信刚从 origin 获取的远端祖先关系；本地祖先关系不算已合入。 */
@@ -208,6 +356,8 @@ export async function runMergeGate(
   if (state.chains.get(dTask.chainId)?.executionContractVersion !== 2) return 'skipped';
   const { repoDir, targetBranch, featureBranch } = input;
 
+  if (isCheckoutBoundDelivery(input)) return runCheckoutBoundCloseout(kanban, state, dTask, input, git);
+
   // 阶段一：输入校验。分支、提交、交付锚点、远端身份与既有收尾意图必须一致。
   let tempRoot = '';
   let tempPath: string | null = null;
@@ -230,10 +380,6 @@ export async function runMergeGate(
     const deliveryCommit = input.deliveryCommit;
     const repoRoot = safeRun(git, ['rev-parse', '--show-toplevel'], repoDir);
     if (canonical(repoRoot) !== canonical(repoDir)) throw new Error('TARGET_REPO does not resolve to the Git repository root');
-    if (input.worktreeDir && canonical(input.worktreeDir) === canonical(repoDir)) {
-      await kanban.comment(dTask.id, `${MERGE_SKIP_PREFIX} checkout-bound D delivery requires a separate merge/closeout policy; automatic merge held`, 'system');
-      return 'skipped';
-    }
     const anchor = state.runtime?.deliveryAnchors.get(dTask.id);
     if (!anchor || anchor.chainId !== dTask.chainId || anchor.taskId !== dTask.id
       || anchor.branch !== featureBranch || !input.worktreeDir
@@ -384,20 +530,23 @@ export async function runMergeGate(
       await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} host worktree activity could not be verified; feature worktree preserved`, 'system');
       return 'failed';
     }
-    if (!await removeFeatureWorktree(kanban, dTask, input, git)) return 'failed';
-    try {
-      if (localBranchExists(git, repoDir, featureBranch)) {
-        if (branchCheckedOut(git, repoDir, featureBranch)
-          || safeRun(git, ['rev-parse', `refs/heads/${featureBranch}^{commit}`], repoDir) !== input.deliveryCommit) {
-          throw new Error('feature branch is checked out or no longer points to the delivered commit');
+    // 清理是内务：合入已在远端验收、工作区已同步。临时 worktree 里若还有未跟踪产物
+    // （P 清单副本等），只保留现场并留痕，不再把已完成的合入挂成未完成。
+    const removed = await removeFeatureWorktree(kanban, dTask, input, git);
+    if (removed) {
+      try {
+        if (localBranchExists(git, repoDir, featureBranch)) {
+          if (branchCheckedOut(git, repoDir, featureBranch)
+            || safeRun(git, ['rev-parse', `refs/heads/${featureBranch}^{commit}`], repoDir) !== input.deliveryCommit) {
+            throw new Error('feature branch is checked out or no longer points to the delivered commit');
+          }
+          safeRun(git, ['branch', '-d', featureBranch], repoDir);
         }
-        safeRun(git, ['branch', '-d', featureBranch], repoDir);
+      } catch (error) {
+        await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} feature branch preserved: ${redactGitError(error)}`, 'system');
       }
-    } catch (error) {
-      await kanban.comment(dTask.id, `${MERGE_CLEANUP_FAILED_PREFIX} feature branch preserved: ${redactGitError(error)}`, 'system');
-      return 'failed';
+      await recordStage(kanban, await kanban.snapshot(), dTask, input, 'cleanup-completed');
     }
-    await recordStage(kanban, await kanban.snapshot(), dTask, input, 'cleanup-completed');
     if ((await kanban.snapshot()).chains.get(dTask.chainId)?.status === 'awaiting-merge-confirm') {
       await kanban.completeChainMerge(dTask.chainId);
     }
@@ -431,8 +580,8 @@ const activeMerges = new Map<string, Promise<'merged' | 'failed' | 'skipped'>>()
 export function mergeDAfterReview(
   kanban: KanbanService,
   chainId: string,
+  verifyWorktreeIdle: (task: Task, worktreeDir: string) => Promise<boolean>,
   executeMerge: typeof runMergeGate = runMergeGate,
-  verifyWorktreeIdle?: (task: Task, worktreeDir: string) => Promise<boolean>,
 ): Promise<'merged' | 'failed' | 'skipped'> {
   const existing = activeMerges.get(chainId);
   if (existing) return existing;

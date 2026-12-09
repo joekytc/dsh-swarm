@@ -15,6 +15,10 @@ export type RevisionApprovalControlResult = {
 export declare class RuntimeControlService {
     private readonly kanban;
     private readonly continuationFlights;
+    /** Optional session storage root; production uses the DSH default. */
+    sessionsRoot?: string;
+    /** Optional working directory hint used to locate the session storage bucket. */
+    sessionCwdHint?: string;
     constructor(kanban: KanbanService);
     /** Human board entry for the audited old-chain policy upgrade. */
     upgradePolicyFromBoard(input: {

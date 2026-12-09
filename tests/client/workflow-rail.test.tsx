@@ -44,6 +44,7 @@ describe('WorkflowRail', () => {
       confirmedAt: null,
       confirmedBy: null,
       confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const onRetryCloseout = vi.fn(async () => { throw new Error('still unavailable'); });
     render(<WorkflowRail {...railProps({
@@ -331,6 +332,7 @@ describe('WorkflowRail', () => {
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: '主 agent 疑似越权写工作区产物', paths: ['/x/leak.md'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const onConfirmAudit = vi.fn();
     render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit })} />);
@@ -345,6 +347,7 @@ describe('WorkflowRail', () => {
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'contract-publication', detail: 'publication record unavailable', paths: ['t_w3'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit: vi.fn() })} />);
     expect(screen.getByText(/contract-publication：publication record unavailable/)).toBeTruthy();
@@ -357,9 +360,22 @@ describe('WorkflowRail', () => {
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'x', paths: ['/x'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: 1000, confirmedBy: 'human', confirmedSeq: 11,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
     expect(screen.queryByText(/越权写/)).toBeNull();
+  });
+
+  it('renders a closed audit finding as a neutral note instead of a blocking warning', () => {
+    const fixture = workflowFixture();
+    fixture.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'publication record unavailable', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: 1000, resolvedSeq: 11, resolvedBy: 'system',
+    });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getByText(/审计复核通过/)).toBeTruthy();
+    expect(screen.queryByText(/publication record unavailable/)).toBeNull();
   });
 
   it('highlights the related path cards of the selected chain only', () => {

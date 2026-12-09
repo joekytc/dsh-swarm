@@ -77,6 +77,7 @@ export type EventKind =
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/closeout-stage'
   | 'chain/checklist-legacy'
+  | 'task/blocked-completion-input'
   | 'chain/capability-missing' // 链缺能力快照的机械留痕（旧链/手工建链，按 local 继续）
   | 'chain/title-updated' // 链标题改名（GUI human only）
   | 'chain/owner-session-bound' // 人工一次性将旧链的逻辑主会话别名绑定到明确提供的 Host SessionId
@@ -227,6 +228,13 @@ export interface ChainAudit {
   confirmedAt: number | null;
   confirmedBy: string | null;
   confirmedSeq: number | null;
+  /**
+   * 收尾审计复核闭环：同一审计器后续零发现后，历史发现不再是待处理问题。
+   * 与人工确认（confirmedAt）分开：复核闭环是机器复核结论，人工确认是人的决定。
+   */
+  resolvedAt: number | null;
+  resolvedSeq: number | null;
+  resolvedBy: string | null;
 }
 
 /**

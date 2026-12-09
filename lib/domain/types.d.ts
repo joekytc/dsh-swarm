@@ -66,7 +66,7 @@ export interface ReviewEvidence {
     openCodeReview?: Record<string, unknown>;
     reviewPage?: PtReviewPageEvidence;
 }
-export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/closeout-stage' | 'chain/checklist-legacy' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/owner-session-bound' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | RuntimeEventKind | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'acceptance/requested' | 'acceptance/draft-saved' | 'acceptance/confirmation-granted' | 'acceptance/batch-closed' | 'acceptance/submitted' | 'acceptance/passed' | 'acceptance/failed' | 'chain/reopened';
+export type EventKind = 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set' | 'chain/audit-warning' | 'chain/audit-confirmed' | 'chain/closeout-stage' | 'chain/checklist-legacy' | 'task/blocked-completion-input' | 'chain/capability-missing' | 'chain/title-updated' | 'chain/owner-session-bound' | 'chain/im-delivery-failed' | ContractEvent['type'] | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended' | 'task/created' | 'task/claimed' | 'task/session-created' | 'task/heartbeat' | 'task/commented' | 'task/completed' | 'task/completion-rejected' | 'task/tdd-order-unproven' | 'task/tdd-order-assessed' | 'task/blocked' | 'task/unblocked' | 'task/archived' | 'task/gate-passed' | 'task/gate-failed' | 'task/gate-skipped' | 'task/checklist-validated' | 'task/failed' | 'task/renamed' | RuntimeEventKind | 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived' | 'review/evidence-check' | 'acceptance/requested' | 'acceptance/draft-saved' | 'acceptance/confirmation-granted' | 'acceptance/batch-closed' | 'acceptance/submitted' | 'acceptance/passed' | 'acceptance/failed' | 'chain/reopened';
 export interface SpecCardSections {
     problem: string;
     solution: string;
@@ -188,6 +188,13 @@ export interface ChainAudit {
     confirmedAt: number | null;
     confirmedBy: string | null;
     confirmedSeq: number | null;
+    /**
+     * 收尾审计复核闭环：同一审计器后续零发现后，历史发现不再是待处理问题。
+     * 与人工确认（confirmedAt）分开：复核闭环是机器复核结论，人工确认是人的决定。
+     */
+    resolvedAt: number | null;
+    resolvedSeq: number | null;
+    resolvedBy: string | null;
 }
 /**
  * Chain-level human acceptance index, projected from the acceptance events.

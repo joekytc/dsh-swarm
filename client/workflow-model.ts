@@ -697,16 +697,23 @@ export interface ChainWorkflowView {
   tasks: TaskCardView[];
   blockedSummary: string | null;
   mergeWarnings: string[];
+  /** 收尾现场的说明性留痕（已完成链保留的临时资源），不阻塞流转。 */
+  closeoutNotices: string[];
   closeoutStatus: string | null;
   /** D23：链完成验收核对视图（completed 链若存在未确认的 audit-warning，UI 阻塞最终汇报）。 */
-  audit: { warned: boolean; confirmed: boolean; evidenceCount: number; evidence: AuditEvidence[] } | null;
+  audit: { warned: boolean; confirmed: boolean; resolved: boolean; evidenceCount: number; evidence: AuditEvidence[] } | null;
   /** Task 8A：链级人工验收视图；null=该链没有人工验收项。 */
   acceptance: ChainAcceptanceView | null;
   sortRank: number;
   lastActivityAt: number;
 }
 
-function closeoutViewOf(chainId: string, tasks: readonly Task[], events: readonly KanbanEvent[]): { warnings: string[]; status: string | null } {
+function closeoutViewOf(
+  chainId: string,
+  tasks: readonly Task[],
+  events: readonly KanbanEvent[],
+  chainCompleted: boolean,
+): { warnings: string[]; notices: string[]; status: string | null } {
   let mergeFailure: string | null = null;
   let syncFailure: string | null = null;
   let status: string | null = null;
@@ -760,9 +767,23 @@ function closeoutViewOf(chainId: string, tasks: readonly Task[], events: readonl
     if (body.startsWith('[merge-failed]')) mergeFailure = `${remoteVerified ? '收尾异常' : '合入未确认'}：${body.slice('[merge-failed]'.length).trim()}`;
     else if (body.startsWith('[merge-done]')) mergeFailure = null;
     else if (body.startsWith('[ff-conflict]')) syncFailure = `本地同步异常：${body.slice('[ff-conflict]'.length).trim()}`;
-    else if (body.startsWith('[merge-cleanup-failed]')) cleanupFailures.add(`清理异常：${body.slice('[merge-cleanup-failed]'.length).trim()}`);
+    else if (body.startsWith('[merge-cleanup-failed]')) cleanupFailures.add(body.slice('[merge-cleanup-failed]'.length).trim());
   }
-  return { warnings: [mergeFailure, syncFailure, ...cleanupFailures].filter((value): value is string => value !== null), status };
+  // 已完成链的清理失败不再阻塞流转：合入已在远端验收、工作区已同步，
+  // 保留现场只是内务未完成——降为说明留痕，避免红色告警长期挂在已完成卡片上。
+  // 未完成链上同一事件仍是阻塞项（合入未确认 / 现场未清理）。
+  const notices = chainCompleted
+    ? [...cleanupFailures].map((detail) => `临时资源已保留（不影响完成）：${detail}`)
+    : [];
+  const warnings = [
+    mergeFailure,
+    syncFailure,
+    ...(chainCompleted ? [] : [...cleanupFailures].map((detail) => `清理异常：${detail}`)),
+  ].filter((value): value is string => value !== null);
+  if (notices.length > 0 && status === '远端已合入，本地已同步，清理待处理') {
+    status = '远端已合入，本地已同步，临时资源已保留';
+  }
+  return { warnings, notices, status };
 }
 
 export interface ChainAcceptanceView {
@@ -1013,18 +1034,20 @@ export function deriveWorkflowBoard(
       if (ev.chainId === chain.id) lastActivityAt = Math.max(lastActivityAt, ev.at);
     }
     const auditRec = state.auditWarnings.get(chain.id);
-    const closeout = closeoutViewOf(chain.id, chainTasks, state.events);
+    const closeout = closeoutViewOf(chain.id, chainTasks, state.events, chain.status === 'completed');
     views.push({
       chain,
       sortRank: sortRankOf(chain, chainTasks),
       lastActivityAt,
       blockedSummary: blockedSummary(chain.id, state),
       mergeWarnings: closeout.warnings,
+      closeoutNotices: closeout.notices,
       closeoutStatus: closeout.status,
       audit: auditRec
         ? {
             warned: true,
             confirmed: auditRec.confirmedAt !== null,
+            resolved: auditRec.resolvedAt !== null,
             evidenceCount: auditRec.evidence.length,
             evidence: auditRec.evidence,
           }

@@ -44,3 +44,5 @@ export declare function encodeSessionDirName(id: string): string;
  * 活会话优先，未命中读落盘；已发现子孙读不出 → complete=false（不完整不得 bounce）。
  * 子会话发现 = 落盘 header 关系 ∪ 活会话 header 关系（F2，子会话未落盘也可纳入）。 */
 export declare function collectSessionTreeEvents(deps: SessionTreeDeps): Promise<SessionTreeResult | null>;
+/** Decode one session log into plain text; unreadable or oversized logs yield null. */
+export declare function decodeSessionLog(file: string): Promise<string | null>;

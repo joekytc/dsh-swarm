@@ -26,7 +26,9 @@ import {
 import { isLocalKbPagePath } from '../wiki/page-path.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import { WikiError } from '../wiki/wiki-vault-client.js';
+import { resolveChecklistLinkPath, stripLinkedBlock, withChecklistBackLink } from '../wiki/kb-linkage.js';
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
+import { publicationBodyDigests } from '../domain/publication-body.js';
 import { isSafeBranchName } from '../domain/gate-policy.js';
 import { redactGitError } from '../dispatcher/merge-git.js';
 import { resolveApprovedTargetBranch, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
@@ -311,10 +313,11 @@ async function resolveW3Sources(
     .map(parentId => state.tasks.get(parentId))
     .filter((parent): parent is Task => parent?.assignee === 'dt' && parent.mode === 'review-impl');
   if (dtParents.length > 1) throw fail('multiple direct DT parents are ambiguous');
-  const blockers = contractW3PublicationBlockers(state, task.id);
-  const allowedBlocker = blockers.length === 1
-    && /accepted ReviewResult artifact cannot be independently read without the safe T03 artifact store/i.test(blockers[0]!);
-  if (blockers.length > 0 && !allowedBlocker) throw fail(blockers.join('; '));
+  // The accepted ReviewResult artifact readability is enforced by the readback
+  // below: this function cannot succeed unless that readback matches the
+  // accepted record digest. Only the structural conditions are decided here.
+  const blockers = contractW3PublicationBlockers(state, task.id, 'enforced-by-caller');
+  if (blockers.length > 0) throw fail(blockers.join('; '));
   const accepted = recordForW3(state, task);
   const dt = state.tasks.get(accepted.record.reviewTaskId);
   if (!dt || dt.chainId !== task.chainId || dt.assignee !== 'dt'
@@ -463,16 +466,73 @@ export async function verifyCompletedW3Publication(input: {
   try {
     const page = await input.readPage(publication.pagePath);
     if (page.path !== publication.pagePath || typeof page.rawMd !== 'string') return false;
-    const content = page.rawMd;
-    const hashes = [sha256Utf8(content), sha256Utf8(`${content}\n`)];
-    if (content.endsWith('\n')) hashes.push(sha256Utf8(content.slice(0, -1)));
-    if (!hashes.includes(publication.contentDigest)) return false;
+    if (!publicationBodyDigests(page.rawMd).includes(publication.contentDigest)) return false;
     const sources = await resolveW3Sources(input.state, task, input.artifacts,
       resolved.value.policy.body.featurePushRequired, input.readGitEvidence ?? readAuthoritativeGitDelivery, input.verifyRunInputs);
     return canonicalDigest(sources) === canonicalDigest(publication.sourceRefs);
   } catch {
     return false;
   }
+}
+
+/** 回执正文的候选形态：去掉尾部换行后的正文、加一个换行、加两个换行。 */
+function receiptBodyCandidates(base: string): string[] {
+  const trimmed = base.replace(/\n+$/, '');
+  return [trimmed, `${trimmed}\n`, `${trimmed}\n\n`];
+}
+
+/**
+ * 把被互链钩子改写的发布页还原成回执正文。
+ * 还原只认摘要证明：候选正文的摘要必须等于回执 contentDigest，否则不动页面。
+ */
+export async function reconcilePublishedPage(input: {
+  state: BoardState;
+  taskId: string;
+  readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>;
+  writePage: (pagePath: string, content: string) => Promise<unknown>;
+}): Promise<'unchanged' | 'restored' | 'unrepairable'> {
+  const publication = input.state.contracts?.publications.get(input.taskId);
+  if (!publication) return 'unchanged';
+  let page: { path: string; rawMd: string };
+  try {
+    page = await input.readPage(publication.pagePath);
+  } catch {
+    return 'unrepairable';
+  }
+  if (page.path !== publication.pagePath) return 'unrepairable';
+  if (publicationBodyDigests(page.rawMd).includes(publication.contentDigest)) return 'unchanged';
+  const base = stripLinkedBlock(page.rawMd);
+  if (base === null) return 'unrepairable';
+  const restored = receiptBodyCandidates(base)
+    .find(candidate => sha256Utf8(candidate) === publication.contentDigest);
+  if (!restored) return 'unrepairable';
+  try {
+    await input.writePage(publication.pagePath, restored);
+  } catch {
+    return 'unrepairable';
+  }
+  return 'restored';
+}
+
+/** 收尾前把链上已盖章的发布页对齐回执正文（只按摘要证明，不猜内容）。 */
+export async function reconcileChainPublications(input: {
+  state: BoardState;
+  chainId: string;
+  readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>;
+  writePage: (pagePath: string, content: string) => Promise<unknown>;
+}): Promise<{ restored: string[]; unrepairable: string[] }> {
+  const restored: string[] = [];
+  const unrepairable: string[] = [];
+  const publications = input.state.contracts?.publications;
+  if (!publications) return { restored, unrepairable };
+  for (const taskId of publications.keys()) {
+    const task = input.state.tasks.get(taskId);
+    if (!task || task.chainId !== input.chainId) continue;
+    const outcome = await reconcilePublishedPage({ ...input, taskId });
+    if (outcome === 'restored') restored.push(taskId);
+    if (outcome === 'unrepairable') unrepairable.push(taskId);
+  }
+  return { restored, unrepairable };
 }
 
 function diagnosticArtifact(
@@ -564,7 +624,8 @@ export async function readAuthoritativeGitDelivery(input: {
   const chain = input.state.chains.get(input.chainId);
   const activePolicyRef = input.state.contracts?.active.get(input.chainId)?.policyRef;
   const activePolicy = activePolicyRef ? input.state.contracts?.policies.get(`${activePolicyRef.id}:${activePolicyRef.revision}`) : undefined;
-  const executionMode = activePolicy?.body.repo.executionMode ?? 'checkout';
+  const configuredExecutionMode = activePolicy?.body.repo.executionMode;
+  const executionMode = configuredExecutionMode ?? 'checkout';
   // v2 链只有一个分支权威：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
   // D 卡 body 文本是模型自报，二者都不能在这里另立来源。
   const targetBranch = resolveApprovedTargetBranch(input.state, input.chainId);
@@ -572,11 +633,15 @@ export async function readAuthoritativeGitDelivery(input: {
     throw fail('trusted target branch is missing or invalid');
   }
   if (!isSafeBranchName(branch)) throw fail('declared feature branch is invalid');
-  if (branch !== targetBranch) throw fail('declared delivery branch does not match the approved targetBranch');
+  // In checkout mode the execution branch is the approved target branch. In
+  // isolation mode the runtime anchor records a separate execution branch,
+  // which publication must validate before the later integration stage lands
+  // the delivery commit on targetBranch.
+  const bindingBranch = executionMode === 'in-repo-worktree' ? branch : targetBranch;
   const binding = await checkRegisteredWorktree({
     targetRepoDir: target.repoDir,
     worktreeDir,
-    targetBranch,
+    targetBranch: bindingBranch,
     executionMode,
     ...(activePolicy?.body.repo.worktreeName ? { worktreeName: activePolicy.body.repo.worktreeName } : {}),
   });
@@ -584,7 +649,12 @@ export async function readAuthoritativeGitDelivery(input: {
   if (binding.branch !== branch) throw fail('registered worktree feature branch does not match the accepted delivery');
   const bindingCanonical = realpathSync(binding.workdir);
   const repoCanonical = realpathSync(target.repoDir);
-  if (executionMode === 'checkout' && bindingCanonical !== repoCanonical) throw fail('checkout delivery execution directory must equal the approved repository root');
+  // Pre-V2 policies did not persist executionMode and historically used a
+  // registered delivery worktree. Keep those immutable handoffs publishable.
+  // Explicit checkout mode retains the repository-root boundary.
+  if (configuredExecutionMode === 'checkout' && bindingCanonical !== repoCanonical) {
+    throw fail('checkout delivery execution directory must equal the approved repository root');
+  }
   if (executionMode === 'in-repo-worktree') {
     const expectedName = activePolicy?.body.repo.worktreeName;
     const rel = relative(repoCanonical, bindingCanonical).split('/');
@@ -604,7 +674,10 @@ export async function readAuthoritativeGitDelivery(input: {
   const headSha = head.code === 0 ? head.stdout.trim() : '';
   const headExact = resolvedCommit === headSha;
   if (!headExact) throw fail('recorded Git commit is not the exact accepted HEAD');
-  const status = await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=all']);
+  // The accepted commit defines the delivery. Untracked planning artifacts may
+  // legitimately be materialized in the bound worktree after that commit, while
+  // tracked modifications would change the delivered code and must still fail.
+  const status = await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=no']);
   if (status.classification !== 'ok' || status.stdout.length > 0) {
     throw fail('delivery worktree contains uncommitted changes or cannot be verified');
   }
@@ -624,7 +697,17 @@ export async function readAuthoritativeGitDelivery(input: {
     || path.split('/').includes('..'))) {
     throw fail('accepted changed_files are missing or invalid');
   }
-  const base = await probeGit(binding.workdir, ['merge-base', headSha, targetRemoteCommit]);
+  // A rework delivery starts at the source D commit recorded by the runtime
+  // anchor. Its changed_files describe that increment, while the approved
+  // target branch still contains the earlier delivery rounds.
+  const deliveryAnchor = input.state.runtime.deliveryAnchors.get(input.finalD.id);
+  const anchorBaseSha = deliveryAnchor?.taskId === input.finalD.id
+    && deliveryAnchor.chainId === input.chainId
+    ? deliveryAnchor.baseSha.trim()
+    : '';
+  const base = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(anchorBaseSha)
+    ? await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', `${anchorBaseSha}^{commit}`])
+    : await probeGit(binding.workdir, ['merge-base', headSha, targetRemoteCommit]);
   const changed = base.classification === 'ok'
     ? await probeGit(binding.workdir, ['diff', '--name-only', '--no-renames', `${base.stdout.trim()}...${headSha}`])
     : base;
@@ -693,6 +776,9 @@ export class ContractPublicationService {
     if (this.deps.mode === 'remote') {
       publicationKbUrl('remote', writer.baseUrl ?? '', 'projects/placeholder.md');
     }
+    // 清单页链接随正文一起落盘：回执摘要必须覆盖最终正文，
+    // 否则发布后再补链接会改写已盖章的页面，收尾审计将无法自证。
+    content = this.withChecklistBackLink(state, taskId, content);
     let context = await resolveTrustedPublicationContext({
       state,
       taskId,
@@ -1038,6 +1124,16 @@ export class ContractPublicationService {
       publication,
       replayed: false,
     };
+  }
+
+  /** 把清单页链接写进待发布正文（V2 的 W:kb 任务）。其它任务原样返回。 */
+  private withChecklistBackLink(state: BoardState, taskId: string, content: string): string {
+    const task = state.tasks.get(taskId);
+    if (!task || task.assignee !== 'w' || task.mode !== 'kb') return content;
+    if (state.chains.get(task.chainId)?.executionContractVersion !== 2) return content;
+    const checklistPath = resolveChecklistLinkPath(state, task, this.deps.pagePrefix ?? 'projects/');
+    if (!checklistPath) return content;
+    return withChecklistBackLink(content, checklistPath);
   }
 
   private async markUncertain(

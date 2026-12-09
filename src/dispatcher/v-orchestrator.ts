@@ -1096,10 +1096,29 @@ export class VOrchestrator {
 
       let agent: AgentLike | null = null;
       let turnError: unknown = null;
+      let sessionProducedOutput = false;
       try {
+        const resumedSession = Boolean(orch.sessionId);
         agent = await getVAgent({ ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider, defaultModel: this.defaultModel, wiki: this.wiki }, orch);
+        const canInspectSession = agent.session?.events !== undefined || typeof agent.session?.snapshotEvents === 'function';
+        const priorEvents = sessionEventsOf(agent);
+        const beforeEvents = priorEvents.length;
+        const persistedTurnEnded = priorEvents.some(event => String(event['type'] ?? '') === 'session/end-seed');
         agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
         await agent.whenIdle();
+        const afterEvents = sessionEventsOf(agent).slice(beforeEvents);
+        sessionProducedOutput = afterEvents.some(event => {
+          const type = String(event['type'] ?? '');
+          return type === 'assistant/message' || type === 'tool/call';
+        });
+        if (resumedSession && canInspectSession && persistedTurnEnded && !sessionProducedOutput) {
+          // A resumed V session can be returned by Host after its persisted
+          // turn stream has ended. Treating that as an ordinary zero-output
+          // stall retries the same dead session forever. Clear the incarnation
+          // so the next bounded wake creates a fresh V session from board state.
+          console.error('[dsh-swarm][debug] V followup produced no assistant/tool output; abandoning stale session=' + String(orch.sessionId));
+          orch.sessionId = null;
+        }
       } catch (err) {
         // 防线④：异常收场 = 本轮零产出的一种形态（2026-09-04 mtmgp81q：异常逃出本函数
         // 被 dispatcher 吞掉，stall 计数整段被跳过 → 链静默死锁）。在此并入 stall 计数。

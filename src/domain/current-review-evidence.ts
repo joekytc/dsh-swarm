@@ -1,8 +1,9 @@
-import { canonicalDigest, type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
+import { canonicalDigest, expectedAssessmentCategory, type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
 import type { BoardState } from './types.js';
 
 const CURRENT_EVIDENCE_CATEGORIES = new Set<RunAssessment['category']>([
   'satisfied',
+  'command-completed',
 ]);
 
 export function normalizedReviewCodeDigest(code: CodeState): string {
@@ -77,7 +78,8 @@ export function selectCurrentReviewEvidence(
       && assessment.authorSessionId === latest.sessionId
       && (assessment.producer !== 'agent-analysis' || assessment.authorTaskId === latest.taskId));
     const assessment = assessments.at(-1);
-    if (!assessment || !CURRENT_EVIDENCE_CATEGORIES.has(assessment.category)) return null;
+    if (!assessment || !CURRENT_EVIDENCE_CATEGORIES.has(assessment.category)
+      || assessment.category !== expectedAssessmentCategory(item.verificationType)) return null;
     selectedRuns.push(latest);
     selectedAssessments.push(assessment);
   }

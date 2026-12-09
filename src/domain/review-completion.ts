@@ -6,7 +6,7 @@ import type {
   OperationResult,
   RunRecord,
 } from './execution-contract.js';
-import { canonicalDigest, isPlanReviewResult } from './execution-contract.js';
+import { canonicalDigest, expectedAssessmentCategory, isPlanReviewResult } from './execution-contract.js';
 import { validateReviewReferences } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import type { BoardState, Handoff, Task } from './types.js';
@@ -211,7 +211,10 @@ export function availableReviewReferences(
       const assessments = [...contracts.assessments.values()].filter(assessment =>
         assessment.runId === run.id && assessment.producer === 'system-adapter'
         && assessment.authorSessionId === run.sessionId);
-      return !assessments.some(assessment => assessment.category === 'satisfied')
+      const expected = expectedAssessmentCategory(
+        plan.body.items.find(value => value.id === run.itemId)?.verificationType,
+      );
+      return !assessments.some(assessment => assessment.category === expected)
         || assessments.some(assessment => assessment.category === 'true-test-failure' || assessment.category === 'stale');
     })) {
       return fail('needs-evidence', 'current-review-recheck-failed', ['evidenceRefs'],
@@ -233,7 +236,7 @@ export function availableReviewReferences(
       value.runId === run.id && value.authorSessionId === run.sessionId && value.producer === 'system-adapter');
     if (assessments.some(value => value.category === 'stale'
       || (verdict !== 'fail' && value.category === 'true-test-failure'))) continue;
-    const allowed = assessments.filter(value => value.category === 'satisfied'
+    const allowed = assessments.filter(value => value.category === expectedAssessmentCategory(item.verificationType)
       || (verdict === 'fail' && value.category === 'true-test-failure'));
     if (allowed.length === 0) continue;
     evidenceRefs.add(run.id);
@@ -358,6 +361,27 @@ export async function prepareContractReviewCompletion(
     const targetPlan = state.contracts?.plans.get(`${review.target.planRef.id}:${review.target.planRef.revision}`);
     const docsOnlyTarget = !!targetPlan?.body.items.length
       && targetPlan.body.items.every(item => item.method === 'docs-only');
+    const commandRuns = (selectedForCodeState?.runs ?? []).filter(run =>
+      targetPlan?.body.items.find(item => item.id === run.itemId)?.verificationType === 'command');
+    if (review.verdict === 'pass' && commandRuns.some(run => !review.evidenceRefs.includes(`run:${run.id}`))) {
+      return fail('needs-evidence', 'command-review-evidence-missing', ['evidenceRefs'],
+        'Review and reference each current command run, its output, scope and expected assertions before accepting the delivery');
+    }
+    if (commandRuns.length > 0) {
+      if (!artifacts?.verifyOutput) {
+        return fail('needs-evidence', 'command-output-unavailable', ['evidenceRefs'], 'Restore the bound command output reader before completing DT');
+      }
+      try {
+        for (const run of commandRuns) {
+          if (!await artifacts.verifyOutput(run.id, 'stdout', run.stdout)
+            || !await artifacts.verifyOutput(run.id, 'stderr', run.stderr)) {
+            return fail('needs-evidence', 'command-output-unavailable', ['evidenceRefs'], 'Restore the exact bound command output before completing DT');
+          }
+        }
+      } catch {
+        return fail('needs-evidence', 'command-output-unavailable', ['evidenceRefs'], 'Restore the exact bound command output before completing DT');
+      }
+    }
     for (const run of docsOnlyTarget ? [] : selectedForCodeState?.runs ?? []) {
       const errors = validateCurrentReviewCodeState(run, normalizedReviewCodeDigest(run.after));
       if (errors.length > 0) {

@@ -61,6 +61,12 @@ export interface RuntimeHostQuiescenceOptions {
     reason: string;
     timeoutMs?: number;
     identity?: RuntimeIdentity;
+    /**
+     * The runtime persisted that this attempt already settled as a failure and
+     * the Agent is no longer live. The Agent was stopped by the system, so its
+     * terminals are no longer owned by a running Agent and cannot hold activity.
+     */
+    settledFailure?: boolean;
 }
 /** Verify a vanished Agent's jobs and descendant catalog before recording quiescence. */
 export declare function quiesceMissingRuntimeAgent(sessionId: string, host: RuntimeQuiescenceHost, options: RuntimeHostQuiescenceOptions): Promise<RuntimeHostQuiescenceEvidence>;

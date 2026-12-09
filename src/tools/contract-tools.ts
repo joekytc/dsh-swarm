@@ -7,6 +7,7 @@ import { canonicalDigest } from '../domain/execution-contract.js';
 import { isRunnerOnlyAmendment, resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
 import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type {
+  ArtifactRef,
   ContractExecution,
   OperationResult,
   PlanBody,
@@ -28,6 +29,9 @@ export interface ContractToolDeps {
   executionFor?: (input: ContractExecutionFactoryInput) => ContractExecution | Promise<ContractExecution>;
   createRequestId?: () => string;
   onRevisionRequested?: (notice: { chainId: string; taskId: string; candidateId: string }) => boolean | Promise<boolean>;
+  readRunOutput?: (input: {
+    runId: string; stream: 'stdout' | 'stderr'; ref: ArtifactRef; caller: ToolCaller;
+  }) => Promise<string>;
 }
 
 function typedFailure<T>(
@@ -199,9 +203,10 @@ function requestRevisionTool(deps: ContractToolDeps) {
   });
 }
 
-function inspectContract(
+async function inspectContract(
   service: KanbanService,
   caller: ToolCaller,
+  options: { runId?: string; stream?: 'stdout' | 'stderr'; readRunOutput?: ContractToolDeps['readRunOutput'] } = {},
 ) {
   const state = service.snapshotSync();
   const task = scopedTask(state, caller);
@@ -234,16 +239,40 @@ function inspectContract(
     });
   const assessments = [...index.assessments.values()].filter(assessment =>
     runs.some(run => run.id === assessment.runId));
-  return {
-    ok: true as const,
-    chainId: task.chainId,
-    task: pickTask(task),
-    policy: resolved.value.policy,
-    plan: resolved.value.plan,
-    runs,
-    assessments,
-    artifactRoot: 'plugin-private:current-chain',
-  };
+  if (options.runId === undefined && !options.readRunOutput) {
+    return {
+      ok: true as const, chainId: task.chainId, task: pickTask(task), policy: resolved.value.policy,
+      plan: resolved.value.plan, runs, assessments, artifactRoot: 'plugin-private:current-chain',
+    };
+  }
+  if (typeof options.runId !== 'string' || !options.runId.trim()) {
+    return typedFailure<never>('correctable', 'invalid-run-output-request', ['runId'], 'Specify the persisted run ID');
+  }
+  if (options.stream !== 'stdout' && options.stream !== 'stderr') {
+    return typedFailure<never>('correctable', 'invalid-run-output-request', ['stream'], 'Specify stdout or stderr');
+  }
+  if (!options.readRunOutput) {
+    return typedFailure<never>('needs-evidence', 'run-output-reader-unavailable', ['artifacts'],
+      'Inject a reviewed run output reader before reading bound evidence');
+  }
+  const run = runs.find(value => value.id === options.runId);
+  if (!run) {
+    return typedFailure<never>('needs-evidence', 'run-output-unavailable', ['runId'],
+      'Only a run bound to the current task can be read');
+  }
+  const ref = options.stream === 'stdout' ? run.stdout : run.stderr;
+  try {
+    const content = await options.readRunOutput({
+      runId: options.runId, stream: options.stream, ref, caller,
+    });
+    return {
+      ok: true as const, chainId: task.chainId, runId: options.runId,
+      stream: options.stream, artifact: ref, content,
+    };
+  } catch (error) {
+    return typedFailure<never>('needs-evidence', 'run-output-unavailable', ['artifacts'],
+      `The hash-bound output is unavailable: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function pickTask(task: Task) {
@@ -259,15 +288,28 @@ function pickTask(task: Task) {
 function inspectOnlyReadTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_get_execution_contract',
-    description: 'Read the persisted execution contract for the current bound task: approved policy, adopted plan, RunRecords and assessments. The tool derives the chain and task from the authenticated host session. It returns artifact references, never arbitrary host file paths.',
-    parameters: {},
+    description: 'Read the persisted execution contract for the current bound task: approved policy, adopted plan, RunRecords and assessments. Optionally read one complete, hash-bound stdout/stderr artifact for a run bound to this task. The tool derives identity and artifact paths from persisted facts; the model cannot choose arbitrary host paths.',
+    parameters: {
+      ...(deps.readRunOutput ? {
+        runId: { type: 'string', description: 'Persisted run ID; omit to inspect the whole current contract.' },
+        stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Required with runId.' },
+      } : {}),
+    },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(_args: Record<string, never>, exec?: ToolExecContext) {
-      const args = exactArgs(_args, []);
-      if (Object.keys(args).length !== 0) throw new Error('unexpected contract tool argument');
       const caller = deps.getCaller(exec);
       if (caller.boundTaskId) sessionIdentity(exec, caller.boundTaskId);
-      return inspectContract(deps.kanban, caller) as unknown as JsonValue;
+      const args = exactArgs(_args, deps.readRunOutput ? ['runId', 'stream'] : []);
+      if (args['runId'] === undefined && args['stream'] === undefined) {
+        return inspectContract(deps.kanban, caller) as unknown as JsonValue;
+      }
+      if (typeof args['runId'] !== 'string' || args['runId'].trim().length === 0
+        || (args['stream'] !== 'stdout' && args['stream'] !== 'stderr')) {
+        throw new Error('contract run output request must supply a non-empty runId and stream=stdout|stderr');
+      }
+      return inspectContract(deps.kanban, caller, {
+        runId: args['runId'], stream: args['stream'], readRunOutput: deps.readRunOutput,
+      }) as unknown as JsonValue;
     },
   });
 }

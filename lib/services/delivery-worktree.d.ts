@@ -1,5 +1,26 @@
 import type { RuntimeDeliveryAnchor } from '../domain/runtime-execution.js';
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
+export interface ReworkDeliverySource {
+    /** The system-recorded source delivery directory. */
+    directory: string;
+    /** The source delivery branch, as reported by the source D handoff. */
+    branch: string;
+    /** The source D delivery commit, which is the rework base commit. */
+    commit: string;
+}
+/**
+ * Resolve the source delivery facts of a rework D attempt.
+ *
+ * The source anchor records the source delivery directory; the source handoff
+ * records the delivered commit and branch. The anchor's own `baseSha` is the
+ * source baseline, not the delivered commit, so the two are never compared for
+ * equality. The model-reported `worktree_dir` may only confirm the recorded
+ * directory.
+ */
+export declare function resolveReworkDeliverySource(input: {
+    anchor?: Pick<RuntimeDeliveryAnchor, 'worktreeDir' | 'baseSha'> | undefined;
+    handoffMetadata?: Record<string, unknown> | undefined;
+}): ReworkDeliverySource;
 export interface PrepareDeliveryWorktreeInput {
     chainId: string;
     taskId: string;

@@ -18,6 +18,7 @@ export declare class FileContractArtifactStore implements ContractArtifactStore 
     putJson(value: unknown): Promise<ArtifactRef>;
     readJson(ref: ArtifactRef): Promise<unknown>;
     verifyOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<boolean>;
+    readOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<string>;
     putOutput(runId: string, stream: 'stdout' | 'stderr', input: {
         text: string;
         truncated: boolean;

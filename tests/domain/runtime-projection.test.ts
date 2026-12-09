@@ -166,6 +166,21 @@ function phaseReceiptEvents(attempt: 'none' | 'reserved' | 'active' | 'settled',
 }
 
 describe('runtime projection', () => {
+  it('replays duplicate reservations from a split-brain writer without breaking startup', () => {
+    const duplicate = { ...firstIdentity, attemptId: 'attempt-duplicate' };
+    const state = project([
+      chain('ch_v2', true),
+      adopted('ch_v2'),
+      taskCreated(2, 'ready'),
+      roundOpened(3),
+      attemptReserved(4),
+      attemptReserved(5, duplicate),
+    ]);
+
+    expect(state.runtime.currentByTarget.get(JSON.stringify(['task', 'ch_v2', 'task_v2']))?.attemptId).toBe('attempt-1');
+    expect([...state.runtime.attempts.values()]).toHaveLength(1);
+  });
+
   it('retains the review target bound when an attempt started', () => {
     const events = activeTaskEvents();
     const reviewTarget = {

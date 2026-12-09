@@ -249,7 +249,7 @@ export function WorkflowRail(props: {
                   </button>
                 )}
                 {writable && props.onRetryCloseout && view.chain.status === 'awaiting-merge-confirm'
-                  && (view.mergeWarnings.length > 0 || (view.audit && !view.audit.confirmed)
+                  && (view.mergeWarnings.length > 0 || (view.audit && !view.audit.confirmed && !view.audit.resolved)
                     || view.closeoutStatus === '远端合入结果待核验') && (
                   <button
                     type="button"
@@ -271,14 +271,31 @@ export function WorkflowRail(props: {
               {(blocked || view.blockedSummary) && (
                 <div className="dsh-kb-chain__warning" title={summary}>{summary}</div>
               )}
-              {view.closeoutStatus && <div className="dsh-kb-chain__status" role="status">{view.closeoutStatus}</div>}
+              {view.closeoutStatus && (
+                <div
+                  className={view.chain.status === 'completed' ? 'dsh-kb-chain__status dsh-kb-chain__status--done' : 'dsh-kb-chain__status'}
+                  role="status"
+                >
+                  {view.closeoutStatus}
+                </div>
+              )}
               {closeoutError?.chainId === view.chain.id && view.chain.status === 'awaiting-merge-confirm'
                 && <div className="dsh-kb-chain__warning" role="alert">{closeoutError.message}</div>}
               {view.mergeWarnings.map((warning) => (
                 <div key={warning} className="dsh-kb-chain__warning" role="status">{warning}</div>
               ))}
-              {/* D23：completed 链存在未确认 audit-warning → 顶部警告行 + 确认按钮（阻塞最终汇报直至确认） */}
-              {view.audit && !view.audit.confirmed && (
+              {/* 收尾现场留痕：合入已验收、仅清理未完成，不阻塞流转（中性说明，不占用告警位）。 */}
+              {view.closeoutNotices.map((notice) => (
+                <div key={notice} className="dsh-kb-chain__note" role="status">{notice}</div>
+              ))}
+              {/* D23：completed 链存在未确认 audit-warning → 顶部警告行 + 确认按钮（阻塞最终汇报直至确认）
+               *  复核闭环（resolved）：同一审计器后续零发现，历史发现不再是待处理问题，降为中性说明。 */}
+              {view.audit && !view.audit.confirmed && view.audit.resolved && (
+                <div className="dsh-kb-chain__note" role="status">
+                  审计复核通过：历史 {view.audit.evidenceCount} 条发现已在收尾审计中闭环
+                </div>
+              )}
+              {view.audit && !view.audit.confirmed && !view.audit.resolved && (
                 <div className="dsh-kb-chain__warning dsh-kb-chain__audit">
                   <span>⚠ 审计发现 {view.audit.evidenceCount} 条待处理问题：</span>
                   {view.audit.evidence.map((evidence, index) => (

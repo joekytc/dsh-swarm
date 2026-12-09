@@ -17,6 +17,7 @@ import { Watchdog } from './watchdog.js';
 import { ChainAuditor } from './chain-auditor.js';
 import { activeSessionPresetOf, sessionPresetOf } from './session-preset.js';
 import { mergeDAfterReview, reconcilePendingMerges } from './merge-gate.js';
+import { buildWorktreeIdleVerifier, type WorktreeActivityAgent } from './merge-activity.js';
 import { redactGitError } from './merge-git.js';
 import { closeoutAuditProof, verifyCloseoutAuditRecovery } from './merge-proof.js';
 import { logToFile } from './dispatcher-log.js';
@@ -24,6 +25,8 @@ import { reconcileOrchestrations, startupRewakeExecutingChains } from './reconci
 import type { AgentModelOptions } from './model-candidates.js';
 import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
+import { reconcileChainPublications } from '../services/contract-publication.js';
+import type { AuditEvidence, Task } from '../domain/types.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
 import { assertRoleRuntimeContextActive, assertNoPendingRoleRuntimeCleanup, ensureRoleRuntimeLifecycle, registerRoleRuntimeCleanup, retryPendingRoleRuntimeCleanup, setRoleRuntimeInstallation } from '../roles/runtime-lifecycle.js';
@@ -450,12 +453,40 @@ function startDispatcherInner(
   // ── 构造批：纯组件对象（无任何 start 类调用）──
   const { kanban, wiki, orchestrations, saveOrchs, vOrch, auditor, runner, watchdog, dispatcher } =
     buildDispatcherRuntime(ctx, configProvider, storageDir, logFile, provider, agents);
+  /**
+   * 审计前先让已盖章的发布页回到回执正文：互链钩子曾把「关联文档」区块
+   * 追加到发布页上，导致回执摘要与落盘正文不一致，收尾审计因此无法自证。
+   * 还原只认摘要证明（候选正文摘要必须等于回执 contentDigest），不猜内容。
+   */
+  async function reconcileAndAudit(chainId: string, workspaceDir: string | null) {
+    const state = await kanban.snapshot();
+    const reconciled = await reconcileChainPublications({
+      state,
+      chainId,
+      readPage: (pagePath) => wiki.read(pagePath),
+      writePage: async (pagePath, content) => { await wiki.write(pagePath, content); },
+    });
+    if (reconciled.restored.length > 0 || reconciled.unrepairable.length > 0) {
+      logToFile(logFile, '[merge-gate] published page reconcile chain=' + chainId
+        + ' restored=' + reconciled.restored.join(',')
+        + ' unrepairable=' + reconciled.unrepairable.join(','));
+    }
+    const evidence = await auditor.check(chainId, workspaceDir);
+    logToFile(logFile, '[merge-gate] audit chain=' + chainId + ' findings=' + evidence.length);
+    return evidence;
+  }
+  /**
+   * 交付 worktree 的宿主活动只读核验：活体会话清单交给唯一判定源。
+   * 清单不可读 → 无法证明空闲 → 保持合并（fail-closed），不猜测放行。
+   */
+  const verifyWorktreeIdle = buildWorktreeIdleVerifier(
+    ctx.get('agents') as { list?(): readonly WorktreeActivityAgent[] } | undefined);
   // ── 装配批（逐条保序，顺序即契约）──
   kanban.setOnChainExecutionDone(async (chainId) => {
     // 传入本链发起工作区（Chain.workspaceDir），审计仅扫描该工作区内的会话，排除其他项目主会话
     const chainState = await kanban.snapshot();
     const workspaceDir = chainState.chains.get(chainId)?.workspaceDir ?? null;
-    const evidence = await auditor.check(chainId, workspaceDir);
+    const evidence = await reconcileAndAudit(chainId, workspaceDir);
     if (evidence.length > 0) {
       console.warn('[dsh-swarm] chain audit warning: ' + chainId + ' evidence=' + evidence.length);
       await kanban.auditWarning(chainId, evidence, 'system');
@@ -479,8 +510,14 @@ function startDispatcherInner(
     try {
       const state = await kanban.snapshot();
       const chain = state.chains.get(chainId);
-      if (!chain || chain.executionContractVersion !== 2) return 'failed';
-      if (chain.status !== 'awaiting-merge-confirm' && chain.status !== 'executing') return 'failed';
+      if (!chain || chain.executionContractVersion !== 2) {
+        logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=chain-not-v2');
+        return 'failed';
+      }
+      if (chain.status !== 'awaiting-merge-confirm' && chain.status !== 'executing') {
+        logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=chain-status-' + chain.status);
+        return 'failed';
+      }
       if (chain.status === 'executing') {
         // 自动收尾在链进入执行完成态后触发：先请求合入再执行，保证状态与人工路径一致。
         await kanban.requestChainMerge(chainId);
@@ -494,21 +531,36 @@ function startDispatcherInner(
         }], 'system');
         return 'failed';
       }
-      const evidence = await auditor.check(chainId, chain.workspaceDir ?? null);
+      let evidence: AuditEvidence[];
+      try {
+        evidence = await reconcileAndAudit(chainId, chain.workspaceDir ?? null);
+      } catch (error) {
+        // 审计本身出错时也要留痕：否则收尾会静默失败，人和后续恢复都看不到原因。
+        const detail = '收尾审计未完成：' + redactGitError(error);
+        logToFile(logFile, '[merge-gate] audit failed chain=' + chainId + ' ' + redactGitError(error));
+        await kanban.auditWarning(chainId, [{ source: 'audit-error', detail, paths: [] }], 'system');
+        return 'failed';
+      }
       if (evidence.length > 0) {
+        logToFile(logFile, '[merge-gate] closeout blocked chain=' + chainId
+          + ' findings=' + evidence.length + ' sources=' + evidence.map(item => item.source).join(','));
         await kanban.auditWarning(chainId, evidence, 'system');
         return 'failed';
       }
       const freshProof = closeoutAuditProof(await kanban.snapshot(), chainId);
-      if (!freshProof || freshProof.evidenceDigest !== proof.evidenceDigest) return 'failed';
-      if (realpathSync(proof.binding.repoDir) === realpathSync(proof.binding.worktreeDir)) {
-        logToFile(logFile, '[merge-gate] checkout-bound delivery requires separate merge/closeout policy');
-        return 'skipped';
+      if (!freshProof) {
+        logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=proof-unavailable');
+        return 'failed';
+      }
+      if (freshProof.evidenceDigest !== proof.evidenceDigest) {
+        logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=proof-changed'
+          + ' before=' + proof.evidenceDigest + ' after=' + freshProof.evidenceDigest);
+        return 'failed';
       }
       if (existsSync(proof.binding.worktreeDir)) {
         await kanban.recordCloseoutStage(chainId, proof.taskId, 'audit-verified', proof.binding, proof.evidenceDigest);
       }
-      const result = await mergeDAfterReview(kanban, chainId);
+      const result = await mergeDAfterReview(kanban, chainId, verifyWorktreeIdle);
       logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + result);
       return result;
     } catch (error) {

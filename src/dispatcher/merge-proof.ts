@@ -2,7 +2,10 @@
 // 收尾证明：把一次链的交付绑定（W3 发布、DT 评审、交付提交、远端身份）固定成可复算的摘要，
 // 并在重启恢复时重新读取评审产物与发布页面，确认事实未变。
 import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { canonicalDigest, type ArtifactRef, type ContractReviewRecord } from '../domain/execution-contract.js';
+import { resolveContract } from '../domain/contract-policy.js';
+import { publicationBodyDigests } from '../domain/publication-body.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
@@ -60,14 +63,23 @@ export async function verifyCloseoutAuditRecovery(
   const task = state.tasks.get(taskId);
   if (!task) return false;
   const proof = closeoutAuditProof(state, task.chainId);
-  if (!proof || proof.publicationTaskId !== taskId || existsSync(proof.binding.worktreeDir)) return false;
+  const separateWorktree = proof
+    ? proof.binding.worktreeDir !== proof.binding.repoDir
+      && resolve(proof.binding.worktreeDir) !== resolve(proof.binding.repoDir)
+    : false;
+  if (!proof || proof.publicationTaskId !== taskId) return false;
+  if (separateWorktree && existsSync(proof.binding.worktreeDir)) return false;
+  const contract = state.contracts ? resolveContract(state.contracts, task.chainId) : null;
+  if (!contract?.ok) return false;
+  const localOnly = !separateWorktree && !contract.value.policy.body.featurePushRequired;
   const binding = JSON.stringify(proof.binding);
   const audit = [...state.events].reverse().find(event => event.chainId === task.chainId && event.taskId === proof.taskId
     && event.author === 'system' && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'audit-verified'
     && event.payload['evidenceDigest'] === proof.evidenceDigest && JSON.stringify(event.payload['binding']) === binding);
   if (!audit || !state.events.some(event => event.seq > audit.seq && event.chainId === task.chainId
     && event.taskId === proof.taskId && event.author === 'system' && event.kind === 'chain/closeout-stage'
-    && event.payload['stage'] === 'remote-verified' && JSON.stringify(event.payload['binding']) === binding)) return false;
+    && event.payload['stage'] === (localOnly ? 'workspace-synced' : 'remote-verified')
+    && JSON.stringify(event.payload['binding']) === binding)) return false;
   try {
     const reviews = [...(state.contracts?.reviews.values() ?? [])].filter(review =>
       review.reasonKind === 'accepted' && review.target.kind === 'delivery' && review.target.taskId === proof.taskId);
@@ -76,11 +88,14 @@ export async function verifyCloseoutAuditRecovery(
     if (!publication) return false;
     const page = await readPage(publication.pagePath);
     if (page.path !== publication.pagePath) return false;
-    const hashes = [sha256Utf8(page.rawMd), sha256Utf8(`${page.rawMd}\n`)];
-    if (page.rawMd.endsWith('\n')) hashes.push(sha256Utf8(page.rawMd.slice(0, -1)));
-    if (!hashes.includes(publication.contentDigest)) return false;
+    if (!publicationBodyDigests(page.rawMd).includes(publication.contentDigest)) return false;
     const origin = safeRun(realGitRun, ['remote', 'get-url', 'origin'], proof.binding.repoDir);
     if (sha256Utf8(origin) !== proof.binding.originDigest) return false;
+    if (localOnly) {
+      safeRun(realGitRun, ['merge-base', '--is-ancestor', proof.binding.deliveryCommit,
+        `refs/heads/${proof.binding.targetBranch}`], proof.binding.repoDir);
+      return true;
+    }
     const remote = safeRun(realGitRun, ['ls-remote', '--heads', origin, `refs/heads/${proof.binding.targetBranch}`], proof.binding.repoDir);
     const [remoteSha, remoteRef] = remote.split(/\s+/);
     if (!remoteSha || !/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(remoteSha)

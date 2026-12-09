@@ -8,6 +8,7 @@ import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { contractW3PublicationBlockers, isV2W3Task } from '../domain/review-target.js';
+import type { ArtifactReadabilityVerdict } from '../domain/review-target.js';
 import type { BoardState } from '../domain/types.js';
 
 /**
@@ -47,15 +48,25 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   }>;
 }
 
-/** Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected. */
-export function contractPublicationAuditEvidence(state: BoardState, chainId: string): AuditEvidence[] {
+/**
+ * Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected.
+ *
+ * `artifactReadability` carries the caller's verdict for the accepted
+ * ReviewResult artifact of each W3 task. A caller that cannot establish the
+ * verdict leaves it unset, and the artifact condition then fails closed.
+ */
+export function contractPublicationAuditEvidence(
+  state: BoardState,
+  chainId: string,
+  artifactReadability?: ReadonlyMap<string, ArtifactReadabilityVerdict>,
+): AuditEvidence[] {
   if (state.chains.get(chainId)?.executionContractVersion !== 2) return [];
   const tasks = [...state.tasks.values()].filter(task => task.chainId === chainId);
   return tasks
     .filter(task => task.status === 'done' && isV2W3Task(state, task))
     .flatMap(task => {
       const publication = state.contracts?.publications.get(task.id);
-      const sourceBlockers = contractW3PublicationBlockers(state, task.id);
+      const sourceBlockers = contractW3PublicationBlockers(state, task.id, artifactReadability?.get(task.id) ?? 'unknown');
       const verifiedPublication = publication?.phase === 'w3' && publication.taskId === task.id
         && publication.sourceRefs.length > 0 && publication.result.complete === true;
       if (verifiedPublication && sourceBlockers.length === 0) return [];
@@ -232,14 +243,20 @@ export class ChainAuditor {
       if (hit) evidence.push(hit);
     }
     const publicationState = await this.kanban.snapshot();
-    for (const finding of contractPublicationAuditEvidence(publicationState, chainId)) {
-      const taskId = finding.paths[0];
+    // The audit establishes the artifact readability verdict for every terminal
+    // v2 W3: its publication check reads the accepted ReviewResult artifact and
+    // compares the digest. The structural check cannot read the artifact itself,
+    // so the verdict is injected instead of guessed.
+    const artifactReadability = new Map<string, ArtifactReadabilityVerdict>();
+    for (const task of publicationState.tasks.values()) {
+      if (task.chainId !== chainId || task.status !== 'done' || !isV2W3Task(publicationState, task)) continue;
       let verified = false;
-      if (taskId && this.verifyPublication) {
-        try { verified = await this.verifyPublication(publicationState, taskId); } catch { verified = false; }
+      if (this.verifyPublication) {
+        try { verified = await this.verifyPublication(publicationState, task.id); } catch { verified = false; }
       }
-      if (!verified) evidence.push(finding);
+      artifactReadability.set(task.id, verified ? 'verified' : 'unreadable');
     }
+    evidence.push(...contractPublicationAuditEvidence(publicationState, chainId, artifactReadability));
     // 源 2：产物归属核对——链工作区根下非任务 id 的无主条目
     const orphan = await this.reconcileArtifacts(chainId);
     if (orphan.length > 0) {

@@ -200,7 +200,18 @@ export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
 
 const refShape = shape({ id: text, revision: value => Number.isInteger(value) && Number(value) > 0, digest: value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) });
 const artifactShape = shape({ path: text, sha256: value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value), mediaType: text, complete: bool });
-const itemShape = shape({ id: text, obligationIds: strings, targetIds: strings, method, layer: text, runner: nullable(text), argv: list(value => typeof value === 'string' && !value.includes('\0')), cwd: relative, sourceRefs: strings, selection: shape({ kind: value => value === 'files' || value === 'patterns' || value === 'discovery', values: strings }), expectedAssertions: strings, evidenceRequirements: strings, gapId: nullable(text) });
+const itemFields = { id: text, obligationIds: strings, targetIds: strings, method, layer: text, runner: nullable(text), argv: list(value => typeof value === 'string' && !value.includes('\0')), cwd: relative, sourceRefs: strings, selection: shape({ kind: value => value === 'files' || value === 'patterns' || value === 'discovery', values: strings }), expectedAssertions: strings, evidenceRequirements: strings, gapId: nullable(text) };
+const itemShape: Check = withPath(
+ value => {
+  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  return shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}) })(value);
+ },
+ (value, path) => {
+  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  const check = shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}) });
+  return check.pathOf?.(value, path) ?? path;
+ },
+);
 const planShape = shape({ policyRef: refShape, items: list(itemShape), constraintEvidence: list(shape({ constraintIndex: value => Number.isInteger(value) && Number(value) >= 0, sourceRefs: strings, explanation: text })), artifactRefs: list(artifactShape), bootstrap: list(shape({ argv: strings, writes: list(relative) })), dependencies: list(shape({ grant, observedVersion: nullable(text) })) });
 function planError(path: string, kind: 'correctable' | 'needs-evidence' | 'needs-approval' = 'correctable'): OperationResult<never> {
  return { ok: false, kind, code: 'invalid-plan', paths: [path], evidenceRefs: [], nextAction: kind === 'needs-evidence' ? 'Provide the missing analysis sources' : 'Correct the plan against the approved policy' };
@@ -228,6 +239,7 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
   if (!item.targetIds.length || !unique(item.targetIds) || !item.obligationIds.length || !unique(item.obligationIds)) return planError('items');
   if (!item.sourceRefs.length || !item.expectedAssertions.length || !item.evidenceRequirements.length) return planError('items', 'needs-evidence');
   if (item.method === 'automated' && (!item.runner || !item.argv.length)) return planError('items');
+  if (item.verificationType !== undefined && item.method !== 'automated') return planError(`items[${itemIndex}].verificationType`);
   if (item.argv.some(arg => /\{testFiles?\}/.test(arg) && arg !== '{testFile}' && arg !== '{testFiles}')) return planError('items.argv');
   if (item.selection.kind === 'files' && (!item.selection.values.length || item.selection.values.some(value => !file(value)))) return planError(`items[${itemIndex}].selection`);
   if (item.selection.values.some(value => !relative(value))) return planError(`items[${itemIndex}].selection`);

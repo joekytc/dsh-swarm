@@ -113,8 +113,12 @@ function reworkIssueRefs(task: Task, state: BoardState): string[] | null {
     && (event.kind === 'review/passed' || event.kind === 'review/failed' || event.kind === 'review/gave-up' || event.kind === 'review/waived'));
   if (!reviewEvent || reviewEvent.kind !== 'review/failed' || String(reviewEvent.payload['targetTaskId'] ?? '') !== root.id) return null;
   const evidence = reviewEvent.payload['evidence'];
-  if (typeof evidence !== 'object' || evidence === null || !Array.isArray((evidence as { issues?: unknown }).issues)) return null;
-  const issues = (evidence as { issues: unknown[] }).issues;
+  const handoffEvidence = state.handoffs.get(reviewTask.id)?.metadata?.['review_evidence'];
+  const candidateEvidence = typeof evidence === 'object' && evidence !== null
+    ? evidence
+    : typeof handoffEvidence === 'object' && handoffEvidence !== null ? handoffEvidence : null;
+  if (!candidateEvidence || !Array.isArray((candidateEvidence as { issues?: unknown }).issues)) return null;
+  const issues = (candidateEvidence as { issues: unknown[] }).issues;
   const refs: string[] = [];
   for (const raw of issues) {
     if (typeof raw !== 'object' || raw === null) return null;

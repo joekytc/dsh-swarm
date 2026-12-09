@@ -282,7 +282,7 @@ describe('T13 canonical W3 D/DT source audit', () => {
     expect(contractW3PublicationBlockers(state, w3.id).join('\n')).toMatch(/chain/i);
   });
 
-  it('recognizes an accepted direct DT review but retains the T03 unreadable-artifact blocker', () => {
+  it('recognizes an accepted direct DT review and reports the artifact condition only while readability is unproven', () => {
     const fixture = contractDeliveryFixture();
     const payload = fixture.dtWithDirectUnavailableReview();
     expect(validateV2RoleDelivery('dt', payload, fixture.dtContext)).toEqual([]);
@@ -291,10 +291,16 @@ describe('T13 canonical W3 D/DT source audit', () => {
       dtTasks: [dt], acceptedReviewTargets: { [dt.id]: 'delivery-task' }, reviewPayloads: { [dt.id]: payload },
     });
 
-    expect(contractW3PublicationBlockers(state, w3.id).join('\n')).toMatch(/cannot be independently read.*safe T03/i);
+    expect({
+      unproven: contractW3PublicationBlockers(state, w3.id).join('\n'),
+      proven: contractW3PublicationBlockers(state, w3.id, 'verified').join('\n'),
+    }).toEqual({
+      unproven: expect.stringMatching(/cannot be independently read.*safe T03/i),
+      proven: '',
+    });
   });
 
-  it('recognizes approved-gap acceptance but retains the T03 unreadable-artifact blocker', () => {
+  it('recognizes approved-gap acceptance and reports the artifact condition only while readability is unproven', () => {
     const fixture = contractDeliveryFixture();
     const payload = fixture.dtWithApprovedGaps();
     expect(validateV2RoleDelivery('dt', payload, fixture.dtContext)).toEqual([]);
@@ -303,7 +309,13 @@ describe('T13 canonical W3 D/DT source audit', () => {
       dtTasks: [dt], acceptedReviewTargets: { [dt.id]: 'delivery-task' }, reviewPayloads: { [dt.id]: payload },
     });
 
-    expect(contractW3PublicationBlockers(state, w3.id).join('\n')).toMatch(/cannot be independently read.*safe T03/i);
+    expect({
+      unproven: contractW3PublicationBlockers(state, w3.id).join('\n'),
+      proven: contractW3PublicationBlockers(state, w3.id, 'verified').join('\n'),
+    }).toEqual({
+      unproven: expect.stringMatching(/cannot be independently read.*safe T03/i),
+      proven: '',
+    });
   });
 
   it('injects W3 fail-closed instructions for the canonical D-only parent', () => {

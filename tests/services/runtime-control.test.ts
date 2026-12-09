@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -17,6 +18,7 @@ import { RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.
 import { reconcileOrphanRunningTasks } from '../../src/dispatcher/reconcile.js';
 import { classifyTurnError } from '../../src/dispatcher/agent-runner.js';
 import type { RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
+import { encodeSessionDirName, sessionSlugForCwd } from '../../src/services/session-tree.js';
 
 const temporaryDirs: string[] = [];
 
@@ -130,6 +132,22 @@ describe('KanbanService runtime lifecycle', () => {
     ]);
     expect(results[0]).toEqual(results[1]);
     expect(service.snapshotSync().events.filter(event => event.kind === 'runtime/attempt-reserved')).toHaveLength(1);
+  });
+
+  it('serializes shared event-store operations with an inter-process lock', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runtime-lock-'));
+    temporaryDirs.push(dir);
+    const first = new FileEventStore<KanbanEvent>(dir);
+    const second = new FileEventStore<KanbanEvent>(dir);
+    const order: string[] = [];
+    const one = first.withExclusive!(async () => {
+      order.push('first-start');
+      await new Promise(resolve => setTimeout(resolve, 40));
+      order.push('first-end');
+    });
+    const two = second.withExclusive!(async () => order.push('second'));
+    await Promise.all([one, two]);
+    expect(order).toEqual(['first-start', 'first-end', 'second']);
   });
 
   it('continues an interrupted card from its bound role session after Host quiescence', async () => {
@@ -496,6 +514,135 @@ describe('KanbanService runtime lifecycle', () => {
     expect(agent.cancelCount).toBe(0);
     expect(store.readAllSync()).toEqual(before);
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+  });
+
+  it('releases a checklist blocker only after the same completion preflight passes', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const handoff = { summary: 'review', metadata: { review_evidence: { verdict: 'pass', issues: [] } }, completedAt: 1 };
+    // The checklist gate rejected the completion, so the card is blocked with
+    // the rejected delivery attached.
+    service.setChecklistLifecycleHook(async () => ({
+      ok: false, reason: 'checklist-rework-review-invalid: cannot resolve repair issue refs',
+    }));
+    await service.blockTask(task.id, 'checklist-rework-review-invalid: cannot resolve repair issue refs', 'system', {
+      rejectedHandoff: handoff,
+    });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    expect(block?.payload['rejectedHandoff']).toBeTruthy();
+
+    // The preflight still fails: the blocker stays, and nothing is released.
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const stillBlocked = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'checklist-unresolved', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Plugin fixed the review evidence',
+    }, 'authenticated-board-peer', host);
+    expect(stillBlocked).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(agent.cancelCount).toBe(0);
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+
+    // The same preflight now passes: the condition is proven and released.
+    service.setChecklistLifecycleHook(async () => ({ ok: true, validator: 'local' }));
+    const released = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'checklist-resolved', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Plugin fixed the review evidence',
+    }, 'authenticated-board-peer', host);
+    expect(released).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+  });
+
+  it('recovers the rejected delivery from the role session when the block event carries no handoff', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const sessionCwd = service.snapshotSync().chains.get(task.chainId)?.workspaceDir ?? '';
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    // The card was blocked before its completion was persisted: the block
+    // event has no rejected delivery attached.
+    await service.blockTask(task.id, 'checklist-rework-review-invalid: cannot resolve repair issue refs', 'system');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    expect(block?.payload['rejectedHandoff']).toBeUndefined();
+
+    // The role's session log still holds the exact delivery it submitted.
+    const sessionsRoot = mkdtempSync(join(tmpdir(), 'runtime-control-sessions-'));
+    temporaryDirs.push(sessionsRoot);
+    const bucket = join(sessionsRoot, sessionSlugForCwd(sessionCwd), encodeSessionDirName(identity.sessionId));
+    mkdirSync(bucket, { recursive: true });
+    const call = JSON.stringify({
+      type: 'tool/call', seq: 1, time: 1,
+      data: {
+        callId: 'call-1', name: 'kanban_complete',
+        arguments: JSON.stringify({
+          taskId: task.id, summary: 'DT 复审完成',
+          metadata: { review_evidence: { verdict: 'pass', issues: [{ refs: ['1.2'], resolved: true }] } },
+          completedAt: 1,
+        }),
+      },
+    });
+    writeFileSync(join(bucket, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(call + '\n', 'utf8')));
+
+    service.setChecklistLifecycleHook(async () => ({ ok: true, validator: 'local' }));
+    const control = runtimeControlFor(service);
+    control.sessionsRoot = sessionsRoot;
+    control.sessionCwdHint = sessionCwd;
+    const { host } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(host.agents.get(identity.sessionId) as never, identity);
+    const result = await control.applyBlockedDispositionFromBoard({
+      requestId: 'checklist-from-session', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Plugin fixed the review evidence',
+    }, 'authenticated-board-peer', host);
+    expect(result).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+    // The recovered delivery is persisted so the replay binds to the same facts.
+    expect(service.snapshotSync().events.some(event => event.taskId === task.id
+      && event.kind === 'task/blocked-completion-input')).toBe(true);
+  });
+
+  it('releases a checklist blocker whose Agent already settled with the block', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const handoff = { summary: 'review', metadata: { review_evidence: { verdict: 'pass', issues: [] } }, completedAt: 1 };
+    await service.blockTask(task.id, 'checklist-rework-review-invalid: cannot resolve repair issue refs', 'system', {
+      rejectedHandoff: handoff,
+    });
+    // The blocked card settles its attempt as a failure, so its Agent is gone.
+    await service.settleRuntimeAttempt(identity, 'failure', [], { code: 'task-blocked', category: 'unknown', detail: 'blocked' });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+
+    service.setChecklistLifecycleHook(async () => ({ ok: true, validator: 'local' }));
+    // The Agent is absent and the Host still exposes terminals: the persisted
+    // settled failure is the proof that the system stopped it.
+    const host = {
+      agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+      terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+      jobs: { list: () => [], kill: () => 'already-finished', wait: async () => ({ id: 'x', owner: undefined, status: 'completed' }) },
+      subagents: { listDescendants: async () => [] },
+    } as unknown as RuntimeQuiescenceHost;
+    const result = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'checklist-settled-agent', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Plugin fixed the review evidence',
+    }, 'authenticated-board-peer', host);
+    expect(result).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
   });
 
   it('continues a stale-reclaim block using the runtime condition proof', async () => {

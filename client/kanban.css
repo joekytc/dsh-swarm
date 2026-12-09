@@ -179,6 +179,22 @@
   font-size: 11px;
   white-space: nowrap;
 }
+/* 已完成链的收尾状态：成功色，避免"看起来还在等"。 */
+.dsh-kb-chain__status--done {
+  background: color-mix(in srgb, var(--dsh-kb-complete) 14%, transparent);
+  color: var(--dsh-kb-complete);
+}
+/* 收尾说明留痕：现场保留、审计复核闭环等非阻塞事实（不占用告警位）。 */
+.dsh-kb-chain__note {
+  padding: 4px 8px;
+  margin: 2px 0 6px;
+  border-left: 3px solid var(--dsh-kb-border);
+  color: var(--dsh-kb-text-secondary);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .dsh-kb-chain__warning {
   padding: 4px 8px;
   margin: 2px 0 6px;

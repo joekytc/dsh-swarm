@@ -7,9 +7,50 @@ import { describe, expect, it } from 'vitest';
 import type { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, Task } from '../../src/domain/types.js';
 import { runMergeGate } from '../../src/dispatcher/merge-gate.js';
+import { mergeDAfterReview } from '../../src/dispatcher/merge-gate.js';
 import { realGitRun } from '../../src/dispatcher/merge-git.js';
+import { buildWorktreeIdleVerifier } from '../../src/dispatcher/merge-activity.js';
 
 describe('production closeout without host worktree activity proof', () => {
+  it('核验器：宿主清单不可读时保持合并（无法证明空闲）', async () => {
+    expect(await buildWorktreeIdleVerifier(undefined)({ id: 'd' }, '/tmp/worktree')).toBe(false);
+    expect(await buildWorktreeIdleVerifier({ list: () => [] })({ id: 'd' }, '/tmp/worktree')).toBe(true);
+  });
+
+  it('核验器证明空闲时合入门禁放行（不再被活动关卡挂起）', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-closeout-activity-ok-'));
+    const repo = join(root, 'repo');
+    const worktree = join(root, 'worktree');
+    try {
+      realGitRun(['init', repo], root);
+      mkdirSync(worktree);
+      const task = { id: 'delivery', chainId: 'chain' } as Task;
+      const state = {
+        chains: new Map([['chain', { executionContractVersion: 2 }]]),
+        events: [],
+        runtime: { deliveryAnchors: new Map([['delivery', {
+          taskId: 'delivery', chainId: 'chain', repoDir: repo, worktreeDir: worktree, branch: 'feature',
+        }]]) },
+      } as unknown as BoardState;
+      const comments: string[] = [];
+      const service = {
+        comment: async (_taskId: string, body: string) => { comments.push(body); },
+      } as unknown as KanbanService;
+
+      const result = await runMergeGate(service, state, task, {
+        repoDir: repo, worktreeDir: worktree, targetBranch: 'develop', featureBranch: 'feature',
+        deliveryCommit: 'a'.repeat(40), greenfield: false,
+      }, realGitRun, async () => true);
+
+      expect(result).toBe('failed');
+      // 关卡放行后失败原因变成后续的远端事实，而不是工作区活动挂起。
+      expect(comments.join('\n')).not.toContain('host worktree activity could not be verified');
+      expect(comments.join('\n')).toMatch(/origin remote is required|remote get-url origin/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(['no observed activity', 'unregistered background process'])(
     'holds before push and preserves the worktree: %s',
     async scenario => {

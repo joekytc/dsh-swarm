@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { resolveReworkDeliverySource } from '../../src/services/delivery-worktree.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -24,6 +25,27 @@ function fixtureRepo(root: string): { repoDir: string; baseSha: string } {
 }
 
 describe('prepareDeliveryWorktree', () => {
+  it('resolves a rework source from the recorded anchor and the delivered commit', () => {
+    const anchor = { worktreeDir: '/repo/.worktree/task-1', baseSha: 'a'.repeat(40) };
+    const source = resolveReworkDeliverySource({
+      anchor,
+      handoffMetadata: { commit_hash: 'b'.repeat(40), branch: 'feature/task-1', worktree_dir: '/repo/.worktree/task-1' },
+    });
+    expect(source).toEqual({ directory: '/repo/.worktree/task-1', branch: 'feature/task-1', commit: 'b'.repeat(40) });
+  });
+
+  it('rejects a rework source whose reported directory disagrees with the recorded anchor', () => {
+    expect(() => resolveReworkDeliverySource({
+      anchor: { worktreeDir: '/repo/.worktree/task-1', baseSha: 'a'.repeat(40) },
+      handoffMetadata: { commit_hash: 'b'.repeat(40), branch: 'feature/task-1', worktree_dir: '/repo/.worktree/other' },
+    })).toThrow(/disagrees with the recorded source anchor/);
+  });
+
+  it('rejects a rework source without a delivered commit', () => {
+    expect(() => resolveReworkDeliverySource({ anchor: { worktreeDir: '/repo/.worktree/task-1', baseSha: 'a'.repeat(40) },
+      handoffMetadata: { branch: 'feature/task-1' } })).toThrow(/completed source D commit/);
+  });
+
   it('binds the current clean checkout and safely adopts a concurrent retry', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-')));
     try {

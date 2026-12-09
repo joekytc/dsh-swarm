@@ -176,6 +176,24 @@ export class FileContractArtifactStore implements ContractArtifactStore {
       } finally { await file.close(); }
     } catch { return false; }
   }
+  async readOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<string> {
+    this.assertRootIdentity();
+    if (!/^[A-Za-z0-9_-]+$/.test(runId) || !['stdout', 'stderr'].includes(stream)
+      || ref.complete !== true || ref.mediaType !== 'text/plain'
+      || !/^[a-f0-9]{64}$/.test(ref.sha256) || ref.path !== `runs/${runId}/${stream}.log`) {
+      throw new Error('Invalid output reference');
+    }
+    const path = join(this.root, ref.path);
+    await this.safe(path);
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Output is unavailable or exceeds the read limit');
+      const bytes = await file.readFile();
+      if (bytes.length !== stat.size || digest(bytes) !== ref.sha256) throw new Error('Output hash mismatch');
+      return bytes.toString('utf8');
+    } finally { await file.close(); }
+  }
   async putOutput(runId: string, stream: 'stdout' | 'stderr', input: {text: string; truncated: boolean; spillPath?: string}): Promise<ArtifactRef> {
     this.assertRootIdentity();
     if (!/^[A-Za-z0-9_-]+$/.test(runId) || !['stdout','stderr'].includes(stream) || typeof input.text !== 'string' || typeof input.truncated !== 'boolean') throw new Error('Invalid output input');

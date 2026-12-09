@@ -7,6 +7,46 @@ import { checkWorktreeBinding } from './worktree-binding.js';
 
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
 
+export interface ReworkDeliverySource {
+  /** The system-recorded source delivery directory. */
+  directory: string;
+  /** The source delivery branch, as reported by the source D handoff. */
+  branch: string;
+  /** The source D delivery commit, which is the rework base commit. */
+  commit: string;
+}
+
+/**
+ * Resolve the source delivery facts of a rework D attempt.
+ *
+ * The source anchor records the source delivery directory; the source handoff
+ * records the delivered commit and branch. The anchor's own `baseSha` is the
+ * source baseline, not the delivered commit, so the two are never compared for
+ * equality. The model-reported `worktree_dir` may only confirm the recorded
+ * directory.
+ */
+export function resolveReworkDeliverySource(input: {
+  anchor?: Pick<RuntimeDeliveryAnchor, 'worktreeDir' | 'baseSha'> | undefined;
+  handoffMetadata?: Record<string, unknown> | undefined;
+}): ReworkDeliverySource {
+  const commit = typeof input.handoffMetadata?.['commit_hash'] === 'string'
+    ? String(input.handoffMetadata['commit_hash']).trim() : '';
+  if (!commit) throw new Error('rework delivery anchor requires a completed source D commit');
+  const branch = typeof input.handoffMetadata?.['branch'] === 'string'
+    ? String(input.handoffMetadata['branch']).trim() : '';
+  if (!branch) throw new Error('rework delivery anchor requires the source D delivery branch');
+  const reported = typeof input.handoffMetadata?.['worktree_dir'] === 'string'
+    ? String(input.handoffMetadata['worktree_dir']).trim() : '';
+  const directory = input.anchor?.worktreeDir ?? (reported || undefined);
+  if (!directory || !isAbsolute(directory)) {
+    throw new Error('rework delivery anchor requires the source D delivery directory');
+  }
+  if (input.anchor && reported && reported !== input.anchor.worktreeDir) {
+    throw new Error('rework delivery anchor source directory disagrees with the recorded source anchor');
+  }
+  return { directory, branch, commit };
+}
+
 export interface PrepareDeliveryWorktreeInput {
   chainId: string;
   taskId: string;
@@ -130,7 +170,7 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   if (!branch) throw new Error('approved delivery checkout is detached');
   if (input.targetBranch && branch !== input.targetBranch) throw new Error(`approved delivery checkout branch ${branch} does not match target branch ${input.targetBranch}`);
   const head = (await git(executionDir, ['rev-parse', '--verify', 'HEAD'], input.signal)).trim();
-  if (head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
+  if (!input.existingAnchor && head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
   // Tracked changes alter the delivered code. Untracked files — the P
   // checklist copy, for example — are not part of the commit and carry their
   // own verification, so they must not block a delivery binding.

@@ -21,6 +21,8 @@ export interface CapabilityProbeDeps {
   hardMcpDependencies?: string[];
   ocrPackage?: { packageName: string; version: string } | null;
   versionTimeoutMs?: number;
+  /** Deadline for the host preset registry listing (the slowest startup stage). */
+  presetListTimeoutMs?: number;
 }
 
 export interface RuntimeCapabilityFacts {
@@ -32,9 +34,60 @@ export interface RuntimeCapabilityFacts {
 export interface StartupCapabilityTable extends RuntimeCapabilityFacts {
   openspecCli: { present: boolean; version?: string };
   ocrCli: { installed: boolean; version: string };
+  /**
+   * Startup probe stage durations in milliseconds.
+   *
+   * The startup snapshot runs on every host restart, so a slow stage here
+   * delays the whole desktop boot. The breakdown makes that cost locatable
+   * instead of guesswork.
+   */
+  probeMs?: {
+    runtimeFacts: number;
+    toolsSchemas: number;
+    presets: number;
+    /** Combined window of the two parallel CLI version probes. */
+    cliProbes: number;
+    total: number;
+  };
+  /** Stages that missed their startup deadline; the snapshot stays informational. */
+  pending?: string[];
+}
+
+/** Stage timings collected while reading the runtime capability facts. */
+export interface CapabilityProbeTimings {
+  toolsSchemas?: number;
+  presets?: number;
 }
 
 const firstLine = (text: string): string => (text.split('\n')[0] ?? '').trim();
+
+/** Startup deadlines: the snapshot is informational and must never hold the host boot. */
+const DEFAULT_PRESET_LIST_TIMEOUT_MS = 2_000;
+const DEFAULT_VERSION_TIMEOUT_MS = 2_000;
+
+/** Resolve with the fallback when the stage misses its deadline. */
+async function withDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  fallback: T,
+  pending: string[],
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => {
+          pending.push(label);
+          resolve(fallback);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 function probeCli(bin: string, deps: CapabilityProbeDeps): Promise<{ present: boolean; version?: string }> {
   const exec = deps.execFileFn ?? execFile;
@@ -85,7 +138,10 @@ export function createCapabilityProbe(deps: CapabilityProbeDeps = {}): Capabilit
 }
 
 /** Read public, current-scope DSH registration facts; broken presets are never counted as available. */
-export async function readRuntimeCapabilityFacts(source: unknown): Promise<RuntimeCapabilityFacts> {
+export async function readRuntimeCapabilityFacts(
+  source: unknown,
+  timings?: CapabilityProbeTimings,
+): Promise<RuntimeCapabilityFacts> {
   const value = source && typeof source === 'object' ? source as Record<string, unknown> : {};
   const isContext = Context.is(source);
   const context = isContext ? source : value['ctx'] as { get?: (name: string) => unknown } | undefined;
@@ -96,7 +152,9 @@ export async function readRuntimeCapabilityFacts(source: unknown): Promise<Runti
   const schemasFn = tools && typeof tools === 'object' ? (tools as { schemas?: unknown }).schemas : undefined;
   if (typeof schemasFn !== 'function') throw new Error('runtime capability probe requires tools.schemas()');
   const readSchemas = schemasFn as (scope?: object) => Array<{ name?: unknown }>;
+  const schemasStartedAt = Date.now();
   const schemas = isContext ? readSchemas.call(tools) : readSchemas.call(tools, value);
+  if (timings) timings.toolsSchemas = Date.now() - schemasStartedAt;
   const mcpServers = new Set<string>();
   for (const schema of schemas) {
     const name = typeof schema?.name === 'string' ? schema.name : '';
@@ -107,7 +165,9 @@ export async function readRuntimeCapabilityFacts(source: unknown): Promise<Runti
   const registry = context.get('agentPresets');
   const list = registry && typeof registry === 'object' ? (registry as { list?: unknown }).list : undefined;
   if (typeof list !== 'function') throw new Error('runtime capability probe requires agentPresets.list()');
+  const presetsStartedAt = Date.now();
   const rows = await (list as () => Promise<Array<{ id?: unknown; broken?: unknown }>>).call(registry);
+  if (timings) timings.presets = Date.now() - presetsStartedAt;
   const registeredPresets: string[] = [];
   const failedPresets: string[] = [];
   for (const row of rows) {
@@ -124,17 +184,50 @@ export async function readRuntimeCapabilityFacts(source: unknown): Promise<Runti
 
 /** Startup snapshot is informational only; requirement hard gates run again in the clarification session. */
 export async function probeStartupCapabilities(source: unknown, deps: CapabilityProbeDeps = {}): Promise<StartupCapabilityTable> {
-  const runtime = await readRuntimeCapabilityFacts(source);
-  const openspecCli = await new Promise<{ present: boolean; version?: string }>((resolve) => {
+  const startedAt = Date.now();
+  const pending: string[] = [];
+  const timings: CapabilityProbeTimings = {};
+  // The preset registry listing waits for every preset installation to settle.
+  // The deadline keeps a slow registry from holding the snapshot, but a
+  // missing registry still rejects: the startup caller must learn that the
+  // preset inventory is unverifiable instead of reading an empty list as
+  // "no presets exist".
+  const runtime = await withDeadline(
+    readRuntimeCapabilityFacts(source, timings),
+    deps.presetListTimeoutMs ?? DEFAULT_PRESET_LIST_TIMEOUT_MS,
+    'preset-list',
+    { mcpServers: [], registeredPresets: [], failedPresets: [] },
+    pending,
+  );
+  const runtimeMs = Date.now() - startedAt;
+  // The two CLI probes are independent: start them together so the startup
+  // snapshot costs one probe window instead of two.
+  const cliStartedAt = Date.now();
+  const versionTimeoutMs = deps.versionTimeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+  const openspecPromise = new Promise<{ present: boolean; version?: string }>((resolve) => {
     try {
       const exec = deps.execFileFn ?? execFile;
-      exec('openspec', ['--version'], { timeout: deps.versionTimeoutMs ?? 5_000 }, (err, stdout) => {
+      exec('openspec', ['--version'], { timeout: versionTimeoutMs }, (err, stdout) => {
         if (err) { resolve({ present: false }); return; }
         const version = firstLine(String(stdout));
         resolve(version ? { present: true, version } : { present: true });
       });
     } catch { resolve({ present: false }); }
   });
-  const ocr = await probeOcr({ execFileFn: deps.execFileFn, versionTimeoutMs: deps.versionTimeoutMs });
-  return { ...runtime, openspecCli, ocrCli: { installed: ocr.installed, version: ocr.version } };
+  const ocrPromise = probeOcr({ execFileFn: deps.execFileFn, versionTimeoutMs });
+  const [openspecCli, ocr] = await Promise.all([openspecPromise, ocrPromise]);
+  const cliMs = Date.now() - cliStartedAt;
+  return {
+    ...runtime,
+    openspecCli,
+    ocrCli: { installed: ocr.installed, version: ocr.version },
+    ...(pending.length > 0 ? { pending } : {}),
+    probeMs: {
+      runtimeFacts: runtimeMs,
+      toolsSchemas: timings.toolsSchemas ?? 0,
+      presets: timings.presets ?? 0,
+      cliProbes: cliMs,
+      total: Date.now() - startedAt,
+    },
+  };
 }

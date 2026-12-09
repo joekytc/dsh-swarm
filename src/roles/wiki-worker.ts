@@ -98,7 +98,10 @@ export class WikiWorker {
     const chain = state.chains.get(task.chainId);
     if (!chain?.workspaceDir) throw new Error('syncToWiki requires chain.workspaceDir: ' + task.chainId);
     if (chain.executionContractVersion === 2) {
-      const blockers = contractW3PublicationBlockers(state, task.id);
+      // The accepted ReviewResult artifact readability is enforced by the
+      // publication service, which reads the artifact and compares its digest
+      // before the page is written. Only the structural conditions are decided here.
+      const blockers = contractW3PublicationBlockers(state, task.id, 'enforced-by-caller');
       if (blockers.length > 0) throw new Error(blockers.join('; '));
       if (!this.cfg.publication) {
         throw new Error('contract-v2 publication blocked: durable publication checkpoints are not connected');

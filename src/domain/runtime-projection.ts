@@ -412,6 +412,18 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     const identity = validateRuntimeIdentity(p['identity']);
     const targetKey = runtimeTargetKey(identity.target);
     const current = runtime.currentByTarget.get(targetKey);
+    const existing = [...runtime.attempts.values()].find(attempt =>
+      attempt.identity.roundId === identity.roundId
+      && sameTarget(attempt.identity.target, identity.target)
+      && (attempt.status === 'reserved' || attempt.status === 'active'));
+    // A prior split-brain writer may have persisted a second reservation before
+    // the shared event log lock was added. Keep the first reservation as the
+    // canonical runtime owner so startup replay remains deterministic.
+    if (existing && current?.attemptId === existing.identity.attemptId
+      && current.roundId === identity.roundId
+      && p['ordinal'] === existing.ordinal) {
+      return projectionWith(state, { ...runtime });
+    }
     if (!current || current.roundId !== identity.roundId || current.attemptId !== null) {
       throw new Error('runtime projection: attempt reservation is stale or already occupied');
     }
