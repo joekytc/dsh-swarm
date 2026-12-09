@@ -47,7 +47,6 @@ export declare class KanbanProvider extends Service {
     }>): Promise<boolean>;
     readCloseoutReviewArtifact(ref: import('../domain/execution-contract.js').ArtifactRef): Promise<unknown>;
     private verifyCompletionContractInputs;
-    private verifyDeliveryLintEvidence;
     /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
     setContractArtifactStore(store: ContractArtifactStore): void;
     /** Build a production publication coordinator over the same persisted board and artifact store. */
@@ -71,7 +70,6 @@ export declare class KanbanProvider extends Service {
      * verification record — it never claims that a command ran.
      */
     private evaluateDocsOnlyGate;
-    private evaluateDeliveryLint;
     private contractFailureCount;
     /**
      * The trusted changed-file scope of this round.
@@ -88,7 +86,7 @@ export declare class KanbanProvider extends Service {
      * refuses the delivery instead of assuming a scope.
      */
     private trustedChangedFiles;
-    /** The policy baseline remains the source of the approved lint script. */
+    /** The approved policy baseline of this chain, when it names one. */
     private approvedLintBaseline;
     /** Verify the durable worktree binding before deriving this D task's diff base. */
     private lintDiffBase;
