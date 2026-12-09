@@ -49,6 +49,13 @@ export declare function parseManagedJson(stdout: string): ManagedResult;
 export declare const SUGGEST_MANAGED_FILES = 50;
 /** 文件数严格超过阈值时建议托管评审。 */
 export declare function shouldSuggestManaged(fileCount: number): boolean;
+/** 托管评审前范围闸：文件数与 diff 行数上限。 */
+export declare const OCR_SCOPE_MAX_FILES = 20;
+export declare const OCR_SCOPE_MAX_LINES = 800;
+/** 范围闸判定：任一维度严格超限即拒绝全量托管评审。 */
+export declare function exceedsReviewScope(fileCount: number, lines: number): boolean;
+/** 预览输出里的 diff 行数：优先总量，缺失时按 reviewable_files 的增删汇总。 */
+export declare function previewLineCount(stdout: string): number;
 /** 生成独立评审页命名空间路径：projects/<slug>/reviews/<topic>-<ymd>/。 */
 export declare function reviewPagePath(repoSlug: string, topic: string, ymd: string): string;
 /** 判定路径是否为合法的独立评审页命名空间路径。 */

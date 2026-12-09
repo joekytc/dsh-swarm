@@ -9,6 +9,7 @@ import { wireImDelivery, resolveTarget, resolveTargetId, chooseBot, matchBotAnsw
 import type { ProbeResult } from '../../src/services/im-bot-probe.js';
 import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/types.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 function fakeCtx(dshIm: unknown) {
   return { get: (name: string) => (name === 'dshIm' ? dshIm : undefined) } as never;
@@ -39,12 +40,27 @@ function stubConfigProvider(dir: string, imDelivery: { enabled: boolean; botId?:
 async function setupW3Chain(dir: string) {
   const svc = new KanbanService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: '【需求】投递链', ownerSessionId: 's' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
   await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
   return { svc, chain, w3 };
+}
+
+async function setupAwaitingMergeChain(dir: string) {
+  const svc = new KanbanService(new FileEventStore(dir));
+  const chain = await svc.createChain({ title: '【需求】待确认合入', ownerSessionId: 's' }, 'human');
+  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
+  const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
+  await svc.claimTask(d.id, 'system');
+  await svc.completeTask(d.id, { summary: 'i', metadata: { branch: 'feat/notify', changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+  await svc.claimTask(w3.id, 'system');
+  return { svc, chain, d, w3 };
 }
 
 function flush(): Promise<void> { return new Promise((r) => setTimeout(r, 20)); }
@@ -130,6 +146,35 @@ describe('sendWithRetry', () => {
 });
 
 describe('wireImDelivery', () => {
+  it('notifies merge requested state and does not send success before merge confirmation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imw-merge-'));
+    try {
+      const im = fakeIm();
+      const { svc, chain, w3 } = await setupAwaitingMergeChain(dir);
+      wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await flush();
+      const state = await svc.snapshot();
+      expect(state.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+      expect(im.calls).toHaveLength(1);
+      expect(im.calls[0]!.text).toContain('待人工确认合入');
+      expect(im.calls[0]!.text).not.toContain('【DSH 需求完成】');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('re-notifies an existing awaiting merge chain after service startup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imw-merge-startup-'));
+    try {
+      const im = fakeIm();
+      const { svc, chain, w3 } = await setupAwaitingMergeChain(dir);
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
+      await flush();
+      expect((await svc.snapshot()).chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+      expect(im.calls).toHaveLength(1);
+      expect(im.calls[0]!.text).toContain('待人工确认合入');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it('disabled（默认）→ 事件流过但不投递', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw-'));
     try {
@@ -342,7 +387,7 @@ function st(chains: Chain[], tasks: Task[], events: KanbanEvent[]): BoardState {
   return {
     chains: new Map(chains.map((c) => [c.id, c])),
     tasks: new Map(tasks.map((x) => [x.id, x])),
-    specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), events,
+    specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events,
   };
 }
 /** 合法 W3 收尾链：d(execute,done) + w3(kb,done)，最后完成事件 at=lastAt。 */

@@ -1,8 +1,46 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
+import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
 
 describe('workflow model', () => {
+  it('projects closeout progress and clears failures only after their recorded recovery', () => {
+    const state = workflowFixture();
+    const binding = { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' };
+    const event = (seq: number, kind: 'chain/closeout-stage' | 'task/commented', payload: Record<string, unknown>) =>
+      ({ seq, chainId: 'ch_running', taskId: 't_d', kind, payload, author: 'system', at: seq } as const);
+    const view = () => deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    state.events = [...state.events, event(101, 'chain/closeout-stage', { stage: 'remote-uncertain', binding })];
+    expect(view().closeoutStatus).toBe('远端合入结果待核验');
+    state.events.push(event(102, 'chain/closeout-stage', { stage: 'remote-verified', binding }));
+    state.events.push(event(103, 'task/commented', { body: '[ff-conflict] files preserved' }));
+    expect(view().closeoutStatus).toBe('远端已合入，本地同步待处理');
+    expect(view().mergeWarnings).toContain('本地同步异常：files preserved');
+    state.events.push(event(104, 'chain/closeout-stage', { stage: 'workspace-synced', binding }));
+    state.events.push(event(105, 'task/commented', { body: '[merge-cleanup-failed] kept' }));
+    expect(view().mergeWarnings).toEqual(['清理异常：kept']);
+    state.events.push(event(106, 'chain/closeout-stage', { stage: 'cleanup-completed', binding }));
+    expect(view().closeoutStatus).toBe('远端已合入，本地已同步，临时资源已清理');
+    expect(view().mergeWarnings).toEqual([]);
+  });
+
+  it('shows persisted merge issues and clears an earlier merge failure after verified merge', () => {
+    const state = workflowFixture();
+    state.events = [...state.events,
+      { seq: 101, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-failed] remote verification failed' }, author: 'system', at: 101 },
+      { seq: 102, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-done] verified' }, author: 'system', at: 102 },
+      { seq: 103, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[ff-conflict] local files preserved' }, author: 'system', at: 103 },
+      { seq: 104, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-cleanup-failed] worktree preserved' }, author: 'system', at: 104 },
+      { seq: 105, chainId: 'ch_running', taskId: 't_d', kind: 'task/commented', payload: { body: '[merge-cleanup-failed] temporary worktree preserved' }, author: 'system', at: 105 },
+    ];
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    expect(view.mergeWarnings).toEqual([
+      '本地同步异常：local files preserved',
+      '清理异常：worktree preserved',
+      '清理异常：temporary worktree preserved',
+    ]);
+  });
+
   it('orders blocked before executing and never relates another chain', () => {
     const state = workflowFixture();
     const view = deriveWorkflowBoard(state, { selectedTaskId: 't_d', now: 10_000 });
@@ -21,6 +59,17 @@ describe('workflow model', () => {
   it('exposes the blocked chain summary even when unrelated', () => {
     const view = deriveWorkflowBoard(workflowFixture(), { selectedTaskId: null, now: 10_000 });
     expect(view.find((item) => item.chain.id === 'ch_blocked')!.blockedSummary).toBe('kb-unreachable');
+  });
+
+  it('shows the board and the conversation the same runtime view of a card', () => {
+    const state = workflowFixture();
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
+    for (const chainView of view) {
+      for (const card of chainView.tasks) {
+        // The board card and the conversation tool read the same projection.
+        expect(card.runtime).toEqual(buildRuntimeView(state, card.task));
+      }
+    }
   });
 
   it('blockedSummary 状态驱动：历史阻塞恢复后不再显示（2026-09-15 修正）', () => {
@@ -43,6 +92,27 @@ describe('workflow model', () => {
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
     expect(view.find((item) => item.chain.id === 'ch_blocked')!.blockedSummary)
       .toBe('[stall-watchdog] phase=pt 持续无进展，重唤醒 3 次未建卡');
+  });
+
+  it('blocked cards expose persisted diagnosis, counts and missing diagnosis as unknown', () => {
+    const state = workflowFixture();
+    const blocked = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_blocked')!.tasks[0];
+    expect(blocked.blockInfo).toMatchObject({ category: 'unknown', owner: 'unknown', blockCount: 1, unblockCount: 0 });
+
+    state.events = [...state.events,
+      { seq: 10, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/unblocked', payload: { reason: 'retry', disposition: 'continue' }, author: 'human', at: 900 },
+      { seq: 11, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/blocked', payload: {
+        reason: 'test failed', category: 'correctable-exhausted', owner: 'agent', blockCount: 2,
+        diagnosis: { failedChecks: ['tests/a.test.ts > fails'], attempts: 1, firstSeenSeq: 8 },
+      }, author: 'd', at: 1000 },
+    ];
+    const after = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_blocked')!.tasks[0];
+    expect(after.blockInfo).toMatchObject({
+      category: 'correctable-exhausted', owner: 'agent', blockCount: 2, unblockCount: 1,
+      lastDisposition: 'continue', lastResult: 'reblocked', failedChecks: ['tests/a.test.ts > fails'],
+    });
   });
 
   it('keeps archived chains out of the active view and reveals them via 已完成 statusFilter', () => {
@@ -94,12 +164,23 @@ describe('workflow model', () => {
     expect(blocked.map((item) => item.chain.id)).toContain('ch_running');
   });
 
+  it('awaiting merge has a distinct status and filter state', () => {
+    const state = workflowFixture();
+    state.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    const chainTasks = [...state.tasks.values()].filter((task) => task.chainId === 'ch_running');
+    const status = chainFilterStateOf(state.chains.get('ch_running')!, chainTasks);
+    expect(status.awaitingMergeConfirm).toBe(true);
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000, statusFilter: new Set(['awaiting-merge-confirm']) });
+    expect(view.map((item) => item.chain.id)).toEqual(['ch_running']);
+  });
+
 
   it('exposes audit view for completed chain with unconfirmed warning; null otherwise', () => {
     const state = workflowFixture();
     state.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'main wrote under workspaces', paths: ['/x/leak.md'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
     const done = view.find((item) => item.chain.id === 'ch_done')!;
@@ -115,11 +196,41 @@ describe('workflow model', () => {
     state.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'd', paths: ['/x'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: 1000, confirmedBy: 'human', confirmedSeq: 11,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
     const done = view.find((item) => item.chain.id === 'ch_done')!;
     expect(done.audit!.warned).toBe(true);
     expect(done.audit!.confirmed).toBe(true);
+  });
+
+  it('exposes the audit closure once the closeout audit passed again', () => {
+    const state = workflowFixture();
+    state.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'stale', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: 1000, resolvedSeq: 11, resolvedBy: 'system',
+    });
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 });
+    const done = view.find((item) => item.chain.id === 'ch_done')!;
+    expect(done.audit!.resolved).toBe(true);
+    expect(done.audit!.confirmed).toBe(false);
+  });
+
+  it('downgrades a completed chain cleanup failure to a notice instead of a blocking warning', () => {
+    const state = workflowFixture();
+    state.chains.get('ch_running')!.status = 'completed';
+    const binding = { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' };
+    const event = (seq: number, kind: 'chain/closeout-stage' | 'task/commented', payload: Record<string, unknown>) =>
+      ({ seq, chainId: 'ch_running', taskId: 't_d', kind, payload, author: 'system', at: seq } as const);
+    state.events = [...state.events,
+      event(101, 'chain/closeout-stage', { stage: 'workspace-synced', binding }),
+      event(102, 'task/commented', { body: '[merge-cleanup-failed] feature worktree preserved' }),
+    ];
+    const view = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find((item) => item.chain.id === 'ch_running')!;
+    expect(view.mergeWarnings).toEqual([]);
+    expect(view.closeoutNotices).toEqual(['临时资源已保留（不影响完成）：feature worktree preserved']);
+    expect(view.closeoutStatus).toBe('远端已合入，本地已同步，临时资源已保留');
   });
 
   it('keeps the selected archived chain visible until returning to the list', () => {

@@ -252,7 +252,7 @@ install_dependency_skills() {
     dep_target="$skill_root/$dep"
 
     if [ ! -d "$dep_source" ]; then
-      warn "$dep：deps/ 中未找到源文件，跳过"
+      warn "${dep}：deps/ 中未找到源文件，跳过"
       continue
     fi
 
@@ -274,7 +274,7 @@ install_companion_skills() {
     skill_target="$skill_root/$skill_name"
 
     if [ ! -d "$skill_source" ]; then
-      warn "$skill_name：仓库中未找到源文件，跳过"
+      warn "${skill_name}：仓库中未找到源文件，跳过"
       continue
     fi
 
@@ -292,7 +292,7 @@ install_bundle() {
     target_path="$target_dir/$item"
 
     if [ ! -e "$source_path" ]; then
-      warn "$item：安装源文件缺失，跳过"
+      warn "${item}：安装源文件缺失，跳过"
       continue
     fi
 
@@ -309,7 +309,7 @@ install_bundle() {
       source_path="$SCRIPT_DIR/$item"
       target_path="$target_dir/$item"
       if [ -e "$source_path" ] && [ ! -e "$target_path" ]; then
-        err "$item：已列入安装清单但未出现在目标目录，拷贝可能失败"
+        err "${item}：已列入安装清单但未出现在目标目录，拷贝可能失败"
         exit 1
       fi
     done

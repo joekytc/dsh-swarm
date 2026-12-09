@@ -1,4 +1,4 @@
-import type { TaskCardView } from './workflow-model.js';
+import { blockCategoryLabel, blockOwnerLabel, type TaskCardView } from './workflow-model.js';
 import { openSession, useSessionIds } from './session-bridge.js';
 
 /** T26：双行 Profile 任务卡。Profile 只用于头像/节点强调，不整卡染色。
@@ -8,9 +8,19 @@ import { openSession, useSessionIds } from './session-bridge.js';
 export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) => void; onOpenView?: (view: string, focus: string) => void }) {
   const { view } = props;
   const { task } = view;
+  const evidence = view.contractEvidence;
   const blocked = view.lineState === 'blocked' && view.dependencyLabel.length > 0;
   const sessionIds = useSessionIds();
   const sessionId = task.resumeSessionId ?? task.sessionId;
+  const runStatus = evidence?.runStatus === 'not-run' ? '未执行'
+    : evidence?.runStatus === 'failure' ? '失败'
+      : evidence?.runStatus === 'run-fault' ? '运行故障'
+        : evidence?.runStatus === 'satisfied' ? '本次执行满足（非验收）'
+          : '未知 / 阻塞';
+  const greenFailures = evidence?.greenFailureCount === null || evidence?.greenFailureLimit === null
+    ? '未知' : `${evidence?.greenFailureCount}/${evidence?.greenFailureLimit}`;
+  const rounds = (value: number | null | undefined) => value === null || value === undefined
+    ? `未知/${evidence?.reviewRoundLimit ?? 3}` : `${value}/${evidence?.reviewRoundLimit ?? 3}`;
   return (
     <div
       role="button"
@@ -48,6 +58,19 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
       <span className="dsh-kb-task__meta">
         {view.phase} · {view.activityLabel}{!blocked && view.dependencyLabel ? ` · ${view.dependencyLabel}` : ''}
       </span>
+      {/* The real stop reason of the card, from the shared runtime view. A card
+          that waits for a blocked upstream shows that upstream card instead of
+          pretending to be blocked itself. The card's own stop reason always
+          wins: the derived wait never replaces it. */}
+      {view.runtime.stop ? (
+        <span className="dsh-kb-task__warn">
+          <span>{view.runtime.stop.detail}</span>
+        </span>
+      ) : view.runtime.waitingFor ? (
+        <span className="dsh-kb-task__warn">
+          <span>等待上游 {view.runtime.waitingFor.taskId}{view.runtime.waitingFor.stop ? `：${view.runtime.waitingFor.stop.detail}` : ''}</span>
+        </span>
+      ) : null}
       {blocked && (
         <span className="dsh-kb-task__warn">
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
@@ -57,6 +80,26 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
           </svg>
           <span>{view.dependencyLabel}</span>
         </span>
+      )}
+      {view.blockInfo && (
+        <span className="dsh-kb-task__blockinfo" aria-label="阻塞诊断">
+          <span>{blockCategoryLabel(view.blockInfo.category)} · {blockOwnerLabel(view.blockInfo.owner)}</span>
+          <span>blocked {view.blockInfo.blockCount} 次 · 已解除 {view.blockInfo.unblockCount} 次</span>
+        </span>
+      )}
+      {evidence && task.assignee === 'd' && task.mode === 'execute' && (
+        <span className="dsh-kb-task__contract" aria-label="v2 协议证据">
+          <span>D GREEN运行：{runStatus}</span>
+          <span>D GREEN失败：{greenFailures}</span>
+          <span>PT真实返工：{rounds(evidence.ptReviewRounds)}</span>
+          <span>DT真实返工：{rounds(evidence.dtReviewRounds)}</span>
+        </span>
+      )}
+      {evidence && task.assignee === 'pt' && (
+        <span className="dsh-kb-task__contract">PT真实返工：{rounds(evidence.ptReviewRounds)}</span>
+      )}
+      {evidence && task.assignee === 'dt' && (
+        <span className="dsh-kb-task__contract">DT真实返工：{rounds(evidence.dtReviewRounds)}</span>
       )}
     </div>
   );

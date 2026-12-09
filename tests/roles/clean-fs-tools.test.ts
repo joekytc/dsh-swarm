@@ -177,14 +177,25 @@ describe('agent-runner 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/
     const dir = mkdtempSync(join(tmpdir(), 'runner-cleanfs-'));
     try {
       const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
-      await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 't', assignee, mode: mode as never }, 'v');
+      const workspaceDir = assignee === 'd' ? dir : '/ws/main';
+      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
+      if (assignee === 'd') {
+        await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: workspaceDir }, 'v');
+        await svc.approveSpecCard(card.id, 'human');
+        const approved = (await svc.snapshot()).specCards.get(card.id)!;
+        expect(approved.status).toBe('approved');
+        expect(approved.attachments.filter((attachment) => attachment.kind === 'file-prefetch')).toEqual([
+          expect.objectContaining({ kind: 'file-prefetch', ref: workspaceDir }),
+        ]);
+      }
+      const t = await svc.createTask({ chainId: chain.id, title: 't', assignee, mode: mode as never, ...(assignee === 'd' ? { body: `TARGET_REPO=${workspaceDir}` } : {}) }, 'v');
+      if (assignee === 'd') expect(t.body).toBe(`TARGET_REPO=${workspaceDir}`);
       let capturedSetup: unknown = null;
       const agents = {
         create: async (o: { setup?: unknown }) => {
           capturedSetup = o.setup;
-          return { agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } } };
+          return { agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { seq: 0, snapshotEvents: () => [], events: [] } } };
         },
       };
       const ctx = { get: (n: string) => (n === 'agents' ? agents : undefined) };
@@ -205,11 +216,15 @@ describe('agent-runner 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/
       read: hostLikeDefinition('read'),
     };
     const { runtime, own } = fakeRuntime(host);
+    const agentPresets = { mount: async () => undefined };
     const agentCtx = {
-      get: () => undefined,
+      get: (name: string) => name === 'agentPresets' ? agentPresets : undefined,
       agent: { session: { append: vi.fn() } },
       on: () => () => {},
-      tools: runtime,
+      tools: Object.assign(runtime, {
+        guard: vi.fn(() => () => undefined),
+        restrict: vi.fn(() => () => undefined),
+      }),
     };
     await setup(agentCtx);
     return [...own.keys()].filter((n) => ['write', 'edit', 'bash'].includes(n)).sort();

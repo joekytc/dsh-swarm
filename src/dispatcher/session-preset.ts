@@ -40,8 +40,8 @@ export function headerPresetOf(agent: unknown): string {
   return asPresetId(a?.session?.header?.agentPreset);
 }
 
-/** 当前会话/agent 的 preset id（引擎真相 → 会话投影 → 创建 header → 默认 id → 空串）。 */
-export function sessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: unknown): string {
+/** Resolve session identity from live composition, projection or header; configuration defaults grant no identity. */
+export function activeSessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: unknown): string {
   const get = typeof ctx?.get === 'function' ? ctx.get.bind(ctx) : undefined;
   const presets = get?.('agentPresets') as
     { composedPreset?: (agentCtx: unknown) => unknown; defaultId?: unknown } | undefined;
@@ -63,8 +63,14 @@ export function sessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: un
     if (id) return id;
   }
   // ③ 创建事实。
-  const fromHeader = headerPresetOf(a);
-  if (fromHeader) return fromHeader;
-  // ④ 默认 id（读不到 → 空串 = 未知模式）。
+  return headerPresetOf(a);
+}
+
+/** Resolve the current preset, retaining the configured default fallback for non-identity consumers. */
+export function sessionPresetOf(ctx: PresetCtxLike | null | undefined, agent: unknown): string {
+  const active = activeSessionPresetOf(ctx, agent);
+  if (active) return active;
+  const get = typeof ctx?.get === 'function' ? ctx.get.bind(ctx) : undefined;
+  const presets = get?.('agentPresets') as { defaultId?: unknown } | undefined;
   return asPresetId(presets?.defaultId);
 }

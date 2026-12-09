@@ -1,0 +1,49 @@
+# npm 包裁剪：只保留 skill 运行时所需
+# 运行时必需集（由 SKILL.md 与 scripts/ 引用决定）：
+#   SKILL.md、scripts/、templates/、deps/、platforms/、install.sh、
+#   packages/graph-engine/dist（build-graph-html.sh 引用，与发布前 .gitignore 行为一致地保持排除）
+# 本文件会取代本目录的 .gitignore，故末尾镜像其结构性排除规则。
+
+# 开发残留（仅根级：前导 / 锚定本目录；裸名会任意深度匹配，
+# 曾误杀 platforms/codex/AGENTS.md 等运行时平台入口文档）
+/assets/
+/workbench/
+/designs/
+/docs/
+/tests/
+packages/graph-engine/src
+packages/graph-engine/test
+/CHANGELOG.md
+/README.md
+/README.en.md
+/AGENTS.md
+/CLAUDE.md
+/HERMES.md
+/install.ps1
+/setup.sh
+/package-lock.json
+/.mise.toml
+/.nvmrc
+
+# 镜像 .gitignore 的结构性排除
+node_modules/
+dist/
+build/
+coverage/
+.cache/
+.tmp/
+.claude/
+.context/
+.idea/
+.vscode/
+.playwright-cli/
+.superpowers/
+.omx/
+.gstack/
+.DS_Store
+*.log
+*.tsbuildinfo
+*.pyc
+__pycache__/
+.env
+.env.*

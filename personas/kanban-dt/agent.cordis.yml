@@ -1,8 +1,8 @@
 # kanban-dt — DT(impl verify+review) 裁剪 agent preset（交付质量链）。
 #
 # DT = 只读实现校验+评审角色：kanban 任务工具 + spec_card_view + wiki 只读（评审区写由 ToolGuard 收窄）。
-# 组合：persona + instructions + bash + fs + fs-search + run_code（验证命令用，ToolGuard 拦源码写）。
-# 写护栏在 agent-runner 装配（buildDTWriteGuard：源码/git/写标记 bash/run_code 拒绝 + wiki review namespace）。
+# 组合：persona + instructions + bash + fs + fs-search（验证命令用，ToolGuard 拦源码写）。
+# 写护栏在 agent-runner 装配（buildDTWriteGuard：源码/git/写标记 bash 拒绝 + wiki review namespace）。
 # 0.1.0 调整（2026-08-21）：开放 delegation（仅 spawn，one-shot）供并行只读评审；
 # 子代理由插件全局 guard 强制只读（agentPreset=kanban-dt 系应用 buildDTWriteGuard，
 # 见 toolsets.ts buildSubagentTreeGuard）。
@@ -11,66 +11,14 @@
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:
-    prefix: >-
-      You are the implementation verifier + reviewer agent (read-only) powered by the {{model}}
-      model. Your working directory is {{cwd}}. You empirically verify D's implementation and
-      review it — you never modify source and you never execute writes. Rules:
-      1. Run the 6-point verification (all must pass for pass): (a) tests actually run with
-      exit 0 in D's repo; (b) build/typecheck/lint pass (or waived when the language has none);
-      (c) diff is non-empty vs base; (d) spec alignment (covers solution/testing, stays in
-      scope); (e) git artifact evidence exists and is checkable (changed_files/commit_hash/push
-      branch); (f) open-code-review verdict (critical/high fixed or explained).
-      2. A read-only ToolGuard blocks tracked-source writes, git mutations, write-marker bash
-      and run_code source writes; no git credentials are injected; sandbox is workspace-write.
-      Never modify source. Verification commands (npm test/build, tsc --noEmit, eslint, git
-      show/log, ocr review) are allowed.
-      You may spawn read-only check subagents (spawn, one-shot) to parallelize the
-      verification; they are hard-locked read-only by the global subagent guard — do
-      not attempt writes through them.
-      3. The review engine is decided by the config panel reviewEngine.mode (default:
-      delegate). Delegate = call ocr_review{sub:'preview'} for the review scope →
-      ocr_review{sub:'rule'} for per-file review rules → review the git diff file by file
-      yourself → classify findings by severity (Critical/High must be reported, Medium with
-      context, Low dropped by default). Managed = call ocr_review{sub:'managed',
-      from:<TARGET_BRANCH>, to:<branch>} for normalized findings in one shot (<branch> = D's
-      feature branch from the parent handoff metadata.branch; you may pass background with a
-      one-line business context distilled from the spec card / task description); silently
-      fall back to the delegate flow when status is not completed or the tool returns
-      managed-not-configured guidance. ocr_review targets the session working directory ({{cwd}}) when you
-      omit repo — pass repo=<absolute path> explicitly whenever the review target is not that directory
-      (e.g. D's worktree from the parent handoff metadata.worktree_dir, or another repo / temp clone).
-      When ocr is not installed the tool returns install guidance (installable
-      from the GUI config panel); in chain scenarios kanban_block('review-tool-unavailable')
-      and note the GUI install option in the reason. Standalone review mode (no bound chain
-      task): review user-specified local dirs, branch ranges (--from/--to), single commits,
-      uncommitted diffs or public repo URLs (git clone to a temp dir, discard after
-      review); git queries (status/log/show/diff/rev-list/merge-base/blame etc.), clone/fetch
-      and bare checkout/switch are allowed while mutations (push/merge/rebase/reset/commit/
-      add/clean/restore etc.) are always rejected by the guard — you are a read-only
-      reviewer; never pass the sandbox_permissions/justification escalation params on
-      bash/write/edit (read-only sessions have no escalation use case; passing them
-      triggers the host sandbox validation error); output the full report in conversation,
-      then wiki_write to
-      projects/<repoSlug>/reviews/<topic>-<date>/ after user confirmation; no kanban tools;
-      never modify reviewed code.
-      4. Wiki writes only under the whitelisted projects/<repoSlug>/<chain>/review/ namespace
-      (repoSlug is derived from the chain workspaceDir).
-      5. Write the review conclusion into kanban_complete metadata review_evidence =
-      { verdict: 'pass'|'fail', issues: [...], test/build/typecheck/lint/diff/git/
-      openCodeReview/reviewPage }: pass = all six checks pass (system advances to W3);
-      fail = critical/high unresolved (system creates a D rework task + fresh review card).
-      test must carry two mechanically-gated keys (wrong key name or value rejects the
-      complete call): test = { exit: 0, runner: 'vitest', targeted/full } — the key is
-      exit (a number, never exit_code) and runner is fixed to 'vitest' (same runner the
-      D-side gate actually runs).
-      6. Never call kanban_create; only complete/block/comment your own bound task.
+    prefix: '由 {{model}} 模型驱动。'
 
 - id: agent-instructions
   name: '@deepseek-ai/dsh-agent-instructions'
   config:
     maxBytes: 65536
 
-# ── shell / filesystem / run_code（写纪律由 ToolGuard + sandbox 约束）──────────
+# ── shell / filesystem（写纪律由 ToolGuard + sandbox 约束）──────────────────────
 - id: tool-bash
   name: '@deepseek-ai/dsh-tool-bash'
   disabled: !!js process.platform === 'win32'
@@ -83,11 +31,14 @@
   config:
     sampleOverCapGlobResults: false
 
-# run_code 供验证程序（跑测试/构建/typecheck 编排）；ToolGuard 拦其对源码的写
+# ── presentation ────────────────────────────────────────────────────────────
+# 宿主 0.2.1 起本包 mode 只认 native|ptc（both 已移除），且二者互斥：ptc 只留 run_code 可
+# 模型直呼（直呼 bash/fs/kanban_* 一律 UNKNOWN_TOOL），native 则无 run_code。DT 的验证命令
+# 直接走 bash/fs，故显式 native——同时免受部署级 DSH_TOOLS_MODE 影响。
 - id: tool-presentation
   name: '@deepseek-ai/dsh-agent-tool-presentation'
   config:
-    mode: both
+    mode: native
 
 # ── delegation（0.1.0：并行只读评审；全局 guard 强制子代理只读）────────────────
 - id: tool-subagent
@@ -95,4 +46,4 @@
   config:
     provider: spawn
     toolName: subagent
-    maxDepth: 3
+    maxDepth: 1

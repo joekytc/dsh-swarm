@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { buildContext } from '../../src/dispatcher/task-context.js';
 import { localKbRoot } from '../../src/wiki/local-kb.js';
 import { existsSync } from 'node:fs';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -29,7 +30,11 @@ function fakeToolRegistry() {
     guards,
     register(def: { name?: string }) { names.push(String(def.name)); },
     get(name: string, _scope?: unknown) { return names.includes(name) ? { name } : undefined; },
-    guard: (g: (e: unknown) => string | undefined) => { guards.push(g); },
+    restrict: () => () => {},
+    guard: (g: (e: unknown) => string | undefined) => {
+      guards.push(g);
+      return () => { guards.splice(guards.indexOf(g), 1); };
+    },
   };
 }
 
@@ -102,10 +107,40 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
     rmSync(dshHome, { recursive: true, force: true });
   });
 
+  it('tells v2 W3 to stop without accepted contract review sources and a durable publication checkpoint', () => {
+    const d = {
+      id: 't_d', chainId: 'ch_t13', title: 'D', body: '', assignee: 'd', status: 'done', mode: 'execute', priority: 1,
+      parents: [], children: ['t_dt'], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_d',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required',
+    };
+    const dt = {
+      id: 't_dt', chainId: 'ch_t13', title: 'DT', body: '', assignee: 'dt', status: 'done', mode: 'review-impl', priority: 1,
+      parents: ['t_d'], children: ['t_w3'], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_dt',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'passed',
+    };
+    const w3 = {
+      id: 't_w3', chainId: 'ch_t13', title: 'W3', body: '', assignee: 'w', status: 'ready', mode: 'kb', priority: 1,
+      parents: ['t_dt', 't_d'], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_w3',
+      reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required',
+    };
+    const state = {
+      chains: new Map([['ch_t13', { id: 'ch_t13', executionContractVersion: 2, workspaceDir: '/repo', specCardId: null }]]),
+      tasks: new Map([[d.id, d], [dt.id, dt], [w3.id, w3]]),
+      specCards: new Map(), handoffs: new Map(), auditWarnings: new Map(), events: [],
+      contracts: { reviews: new Map() },
+    };
+
+    const context = buildContext(stubConfigProvider('remote'), w3 as never, state as never, false);
+
+    expect(context).toContain('W3 publication fail-closed');
+    expect(context).toContain('旧 review/passed');
+    expect(context).toContain('持久 checkpoint');
+  });
+
   it('W local: 挂 KB 写护栏（库根内 write 放行；库根外 fs 写与库内 cp bash 均拒）', async () => {
     const { guards, kbRoot } = await runKbRole('w', 'file', 'local');
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     // 库根内 write → 豁免（KB 护栏特征，只读护栏会拒绝）
     expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/sources/ch_x/t_1.md') } })).toBeUndefined();
     // 库根外 write → 拒绝（fail-closed base）
@@ -129,8 +164,8 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
 
   it('W remote（默认）: 仍只读护栏（库根写也拒）+ wiki_* 注册 + 上下文不含本地模式块', async () => {
     const { guards, registered, contextText, kbRoot } = await runKbRole('w', 'file', 'remote');
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     // remote 模式库根写也拒（未切 KB 护栏）
     expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/sources/ch_x/t_1.md') } })).toMatch(/write-to-repo-source-denied/);
     expect(registered).toContain('wiki_read');
@@ -154,8 +189,8 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
 
   it('DT local: 挂 KB 写护栏（库根写放行；库根外拒）+ 上下文注入 local KB mode 评审页行', async () => {
     const { guards, contextText, kbRoot } = await runKbRole('dt', 'review-impl', 'local');
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     // local 模式 DT 换 KB 护栏：库根内 fs 写放行（评审页经 fs 写库根），不再走 review namespace 收窄
     expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/queries/ch_x/review/r.md') } })).toBeUndefined();
     expect(g({ name: 'write', arguments: { path: '/ws/main/src/foo.ts' } })).toMatch(/write-to-repo-source-denied/);
@@ -169,8 +204,8 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
 
   it('DT remote: 仍 DT 收窄护栏（库根写拒绝）+ 上下文不含 local KB mode 块', async () => {
     const { guards, contextText, kbRoot } = await runKbRole('dt', 'review-impl', 'remote');
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/queries/ch_x/review/r.md') } })).toMatch(/write-to-repo-source-denied/);
     expect(contextText).not.toContain('## 本地知识库（local KB mode）');
   });
@@ -185,8 +220,8 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
 
   it('P local: 恒 plan 写护栏（openspec/changes 放行；库根写拒）——P 不受 KB 模式影响', async () => {
     const { guards, contextText, kbRoot } = await runKbRole('p', 'openspec', 'local');
-    expect(guards).toHaveLength(1);
-    const g = guards[0] as (e: { name?: string; arguments?: unknown }) => string | undefined;
+    expect(guards).toHaveLength(2);
+    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
     expect(g({ name: 'write', arguments: { path: '/ws/main/openspec/changes/autoNote-tab/design.md' } })).toBeUndefined();
     expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/x.md') } })).toMatch(/plan-guard/);
     expect(contextText).not.toContain('## 知识库（本地模式）');

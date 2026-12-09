@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client';
-import { KanbanTab } from './KanbanTab.js';
+import { KanbanTab, createBoardConnectionScope, createConnectionScopedKanbanTab } from './KanbanTab.js';
 
 // alpha.2 (0.1.2-rc.1)：dsh-client-runtime 已移除，`slots` service 由宿主 client-modules
 // 运行时注入（对齐宿主内置 dsh-client-ui-jobs 的 `inject: ['sessions','slots']` 用法）。
@@ -14,6 +14,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 import { ConfigSection } from './ConfigSection.js';
+import { CompletionReceipt, createConnectionScopedCompletionReceipt } from './CompletionReceipt.js';
 import { SWARM_CONFIG_NS } from './config-store.js';
 import { setSessionsService, setSessionNavigator } from './session-bridge.js';
 import css from './kanban.css';
@@ -36,6 +37,15 @@ export function apply(ctx: Context): (() => void) | void {
   // 会话跳转导航：0.2.0+ 宿主提供 uiWorkspace（视图所有者），但注册晚于 client apply——
   // 只传惰性 getter（点击时解析+try/catch 降级），apply 期绝不触碰属性，防 cordis 未就绪 throw 炸掉入口注册。
   setSessionNavigator(() => (ctx as { uiWorkspace?: { openSession(target: string): void } }).uiWorkspace ?? null);
+  const connection = typeof ctx.get === 'function'
+    ? ctx.get('connection') as { generation?: { getSnapshot(): { readonly id: number } | undefined; subscribe(listener: () => void): () => void } } | undefined
+    : undefined;
+  const generation = connection?.generation;
+  const scope = generation && typeof generation.getSnapshot === 'function' && typeof generation.subscribe === 'function'
+    ? createBoardConnectionScope(generation)
+    : null;
+  const BoardView = scope ? createConnectionScopedKanbanTab(scope) : KanbanTab;
+  const ReceiptView = scope ? createConnectionScopedCompletionReceipt(scope) : CompletionReceipt;
   let style: HTMLStyleElement | null = null;
   let configStyle: HTMLStyleElement | null = null;
   if (typeof document !== 'undefined') {
@@ -57,7 +67,7 @@ export function apply(ctx: Context): (() => void) | void {
   ctx.slots.inject('conversation.view' as never, () =>
     ctx.slots.register(
       { name: 'conversation.view', id: 'kanban', order: 20, label: '看板' } as never,
-      KanbanTab as never,
+      BoardView as never,
     ),
   );
   ctx.slots.inject('settings.section' as never, () =>
@@ -66,5 +76,11 @@ export function apply(ctx: Context): (() => void) | void {
       ConfigSection as never,
     ),
   );
-  return () => { if (style) style.remove(); if (configStyle) configStyle.remove(); setSessionsService(null); setSessionNavigator(null); };
+  ctx.slots.inject('conversation.input.dock' as never, () =>
+    ctx.slots.register(
+      { name: 'conversation.input.dock', id: 'kanban-completion-receipt', order: 20 } as never,
+      ReceiptView as never,
+    ),
+  );
+  return () => { scope?.dispose(); if (style) style.remove(); if (configStyle) configStyle.remove(); setSessionsService(null); setSessionNavigator(null); };
 }

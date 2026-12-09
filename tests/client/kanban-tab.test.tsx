@@ -6,8 +6,10 @@ import type { BoardClientSnapshot, BoardStore } from '../../client/board-store.j
 import { workflowFixture } from './workflow-fixtures.js';
 
 function fixtureStore(over: Partial<BoardClientSnapshot>): BoardStore {
+  const board = workflowFixture();
+  board.chains.get('ch_running')!.executionContractVersion = 2;
   const snapshot: BoardClientSnapshot = {
-    board: workflowFixture(), lastSeq: 8, connection: 'ready', lastSuccessAt: 100, error: null, actionError: null, ...over,
+    board, lastSeq: 8, connection: 'ready', lastSuccessAt: 100, error: null, actionError: null, ...over,
   };
   return {
     start: async () => {},

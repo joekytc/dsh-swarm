@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -10,6 +10,7 @@ import {
   type PresetDefinitionLike,
   type PresetRegistryLike,
 } from '../src/roles/preset-installer.js';
+import { PRESET_IDS } from '../src/roles/preset-installer.js';
 
 function fakeRegistry(impl?: (definition: PresetDefinitionLike) => Promise<() => Promise<void>>): {
   registry: PresetRegistryLike;
@@ -23,6 +24,16 @@ function fakeRegistry(impl?: (definition: PresetDefinitionLike) => Promise<() =>
     }),
   };
   return { registry, definitions };
+}
+
+/** 最小 ctx：registry 可选 + effect 句柄（运行时注册成功后安装器会挂共享清理 effect）。 */
+function fakePresetCtx(lookup: () => PresetRegistryLike | undefined): unknown {
+  return {
+    get: (name: string) => (name === 'agentPresets' ? lookup() : undefined),
+    effect(execute: () => () => unknown) {
+      return execute();
+    },
+  };
 }
 
 describe('readPresetDefinition（包内组合 → 宿主 registry 定义）', () => {
@@ -85,6 +96,25 @@ describe('registerRolePresets（运行时注册路径）', () => {
   });
 });
 
+describe('swarm spawn 固定组合', () => {
+  it('swarm exposes three fixed spawn tools on the standard preset without new presets', () => {
+    const parent = readPresetDefinition(packagePresetsDir(), 'swarm');
+    const rows = parent?.plugins.filter(row => row.name === '@deepseek-ai/dsh-tool-subagent') ?? [];
+    const configs = rows.map(row => row.config as Record<string, unknown>);
+    expect(configs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ provider: 'spawn', toolName: 'planning_research_code', agentPreset: 'standard', maxDepth: 1 }),
+      expect.objectContaining({ provider: 'spawn', toolName: 'planning_research_doc', agentPreset: 'standard', maxDepth: 1 }),
+      expect.objectContaining({ provider: 'spawn', toolName: 'planning_research_web', agentPreset: 'standard', maxDepth: 1 }),
+    ]));
+    for (const config of configs) {
+      expect(config).not.toHaveProperty('allowedAgentPresets');
+      expect(config).not.toHaveProperty('outputSchema');
+    }
+    expect(parent?.plugins.some(row => row.name === '@deepseek-ai/dsh-tool-subagent-control')).toBe(true);
+    expect(PRESET_IDS).toEqual(['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm']);
+  });
+});
+
 describe('installRolePresets（双路安装）', () => {
   it('无 agentPresets 服务：目录写完成、不抛出、如实标注 unavailable', async () => {
     const report = await installRolePresets({}, { registerWaitMs: 5 });
@@ -97,7 +127,7 @@ describe('installRolePresets（双路安装）', () => {
 
   it('有 agentPresets 服务：对服务逐个 register（不假阳性）', async () => {
     const { registry, definitions } = fakeRegistry();
-    const report = await installRolePresets({ get: (name) => (name === 'agentPresets' ? registry : undefined) }, { registerWaitMs: 5 });
+    const report = await installRolePresets(fakePresetCtx(() => registry) as never, { registerWaitMs: 5 });
     expect(report.runtimeMode).toBe('runtime');
     expect(report.runtimeRegistered).toEqual(['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt', 'swarm']);
     expect(report.runtimeFailed).toEqual([]);
@@ -108,7 +138,7 @@ describe('installRolePresets（双路安装）', () => {
     const { registry, definitions } = fakeRegistry();
     let ready = false;
     setTimeout(() => { ready = true; }, 30);
-    const report = await installRolePresets({ get: (name) => (ready && name === 'agentPresets' ? registry : undefined) }, { registerWaitMs: 5000 });
+    const report = await installRolePresets(fakePresetCtx(() => (ready ? registry : undefined)) as never, { registerWaitMs: 5000 });
     expect(report.runtimeMode).toBe('runtime');
     expect(definitions.length).toBe(7);
   }, 15000);

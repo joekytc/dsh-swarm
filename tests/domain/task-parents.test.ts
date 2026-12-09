@@ -36,6 +36,18 @@ describe('resolveTaskParents（语义父交接推断）', () => {
     expect(resolveTaskParents([p], 'c_1', 'w', 'kb')).toEqual([p.id]);
   });
 
+  it('waived archived rework is not a downstream delivery parent', () => {
+    const p: Task = { ...task('p', 'openspec', 'done'), reviewStatus: 'waived' };
+    const rework: Task = { ...task('p', 'openspec', 'archived'), reworkOfTaskId: p.id, reworkReviewTaskId: 't_review' };
+    expect(resolveTaskParents([p, rework], 'c_1', 'w', 'kb')).toEqual([p.id]);
+  });
+
+  it('keeps other archived rework cards as semantic parents when their root is not waived', () => {
+    const p = task('p', 'openspec', 'done');
+    const rework: Task = { ...task('p', 'openspec', 'archived'), reworkOfTaskId: p.id, reworkReviewTaskId: 't_review' };
+    expect(resolveTaskParents([p, rework], 'c_1', 'w', 'kb')).toEqual([p.id, rework.id]);
+  });
+
   it('w/kb 在 d 已交付时接 d（w3）', () => {
     const p = task('p', 'openspec', 'done');
     const d = task('d', 'execute', 'done');
@@ -50,6 +62,12 @@ describe('resolveTaskParents（语义父交接推断）', () => {
   it('dt/review-impl 接 d/execute', () => {
     const d = task('d', 'execute', 'done');
     expect(resolveTaskParents([d], 'c_1', 'dt', 'review-impl')).toEqual([d.id]);
+  });
+
+  it('an archived task replaced by a new card is not a downstream delivery parent', () => {
+    const oldD: Task = { ...task('d', 'execute', 'archived'), id: 't_old', replacedByTaskId: 't_new' };
+    const newD: Task = { ...task('d', 'execute', 'done'), id: 't_new' };
+    expect(resolveTaskParents([oldD, newD], 'c_1', 'dt', 'review-impl')).toEqual(['t_new']);
   });
 
   it('忽略非终态（running/todo）与其它链任务', () => {

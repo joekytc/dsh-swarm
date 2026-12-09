@@ -57,7 +57,7 @@ export function openSession(id: string): void {
     }
   }
   if (!service) throw new Error('sessions service unavailable');
-  const open = (service as { open?: (target: string) => void }).open;
+  const open = (service as unknown as { open?: (target: string) => void }).open;
   if (!open) throw new Error('host exposes neither uiWorkspace nor sessions.open; session jump unavailable');
   open(id);
 }

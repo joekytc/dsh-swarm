@@ -1,42 +1,86 @@
-import { resolve } from 'node:path';
+import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
+import { guardToolDefinition } from '../tools/tool-call-guard.js';
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { isAbsolute, resolve } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
+import type { KanbanProvider } from '../services/kanban-provider.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import type { Role } from '../domain/types.js';
+import type { BoardState, Role, Task } from '../domain/types.js';
+import type { RoleContractRole } from '../domain/role-contract.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { isInsideKbRoot, ensureLocalKbRoot } from '../wiki/local-kb.js';
 import { LocalWikiClient } from '../wiki/local-kb-client.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
-import { isRoleComposed } from '../dispatcher/agent-runner.js';
+import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
+import { BASH_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { analyzeBashWrite, effectiveCommandCwd } from './bash-write-analysis.js';
 export { isRoleComposed };
 import { buildKanbanTools, type ToolCaller } from '../tools/kanban-tools.js';
 import { buildSpecCardTools } from '../tools/spec-card-tools.js';
-import { buildWikiTools } from '../tools/wiki-tools.js';
+import { buildContractPublicationTool, buildWikiTools } from '../tools/wiki-tools.js';
 import { buildPrefetchTools } from '../tools/prefetch-tools.js';
 import { buildOcrReviewTool } from '../tools/ocr-review-tools.js';
+import { buildTddBootstrapTool } from '../tools/tdd-bootstrap-tool.js';
 import { WikiWorker } from './wiki-worker.js';
+import { buildRepoSlug } from '../domain/memory.js';
 
-/** 直接写工具（无条件视为写能力；只读工具如 read/glob/grep 不算）。 */
-const DIRECT_WRITE_TOOLS = new Set(['write', 'edit', 'rm', 'mv', 'cp', 'mkdir', 'mkfile']);
-
-/** bash/run_code 命令中的写操作标记（写证据启发式；ls/cat/grep/git show 等只读不算）。
- *  与 chain-auditor 同源；重定向标记用 \s>>?（要求 > 前有空白），避免 2>/dev/null 只读重定向误判。
- *  git 细化（2026-09-08）：merge(?!-base) 防 merge-base 查询被误判；tag 只认带非 -l/-n 参数的
- *  变更形态（tag -l/-n/裸 为列表查询），两份正则（toolsets/chain-auditor）改动须同步。 */
-const BASH_WRITE_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\bgit\s+(?:-C\s+\S+\s+)*(?:add|commit|push|mv|rm|checkout\s+-b|switch\s+-c|worktree\s+add|merge(?!-base)|rebase|reset|clean|restore|tag\s+(?!-l\b|-n\b)\S+|remote\s+add|apply)\b|\bpnpm\s+(?:add|install|remove|update|link)\b|\bnpm\s+(?:i|install|add|remove|uninstall|update)\b|\byarn\s+(?:add|remove)\b|\bbun\s+(?:add|install|remove)\b|\bsed\s+-i\b|\bperl\s+-i\b|\s>>?)/i;
-
-/** run_code（JS/TS/Python 程序）中的写操作标记：文件写 API / 命令派发写工具。
- *  含 Python 写标记（DT run_code 盲区闭环）：open() 写模式精确版（'w'/'a'/'w+'/'a+' 及
- *  wb/ab 等变体，读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
-const CODE_WRITE_RE = /(?:\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink|rmSync|rm|mkdirSync|mkdir|cpSync|renameSync)\b|\bwriteFile\(|\bfs\s*\.\s*(?:write|append|createWrite)|\bopen\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+/** DIRECT_WRITE_TOOLS / BASH_WRITE_RE 定义见 src/domain/write-markers.ts（护栏与审计共用）。
+ *  护栏只认 bash 入口：蜂群各角色 preset 显式 native（run_code 不存在），
+ *  ptc 会令直呼 bash/fs/kanban_* 全部 UNKNOWN_TOOL，故角色会话不存在 run_code 入口。 */
 
 /** git 只读动词白名单：命中则 git 命令放行；其余 git 动词（含 checkout/branch/stash/merge/commit/push 等）一律拒绝。
  *  反选比枚举 mutation 更全：新增 mutation 动词无需维护。config/remote 兼具读写语义但仅改 .git 元数据不改源码，
- *  故不列入白名单（拒绝）；纯读子命令（status/log/show/diff/rev-parse/ls-files/ls-tree/grep/blame/describe/
+ *  故不列入白名单（拒绝）；纯读子命令（status/log/show/diff/rev-parse/rev-list/merge-base/ls-files/ls-tree/grep/blame/describe/
  *  shortlog/help/version/count-objects/fsck）放行。 */
-const GIT_READ_VERBS = new Set(['status','log','show','diff','rev-parse','ls-files','ls-tree','grep','blame','describe','shortlog','help','version','count-objects','fsck']);
+const GIT_READ_VERBS = new Set(['status','log','show','diff','rev-parse','rev-list','merge-base','ls-files','ls-tree','grep','blame','describe','shortlog','help','version','count-objects','fsck']);
+const GIT_FILE_OUTPUT_VERBS = new Set(['log', 'show', 'diff']);
+
+function hasGitWriteOutputOption(segment: string, match: RegExpMatchArray): boolean {
+  const tail = segment.slice((match.index ?? 0) + match[0].length);
+  const beforePathspec = tail.split(/\s+--\s+/, 1)[0] ?? '';
+  const options = (beforePathspec.match(/'[^']*'|"[^"]*"|\S+/g) ?? [])
+    .map((token) => token.replace(/^(['"])(.*)\1$/, '$2'));
+  const writesOutputFile = GIT_FILE_OUTPUT_VERBS.has(match[1]!) && options.some((option) => option === '--output'
+    || option.startsWith('--output=') || option === '-o' || (option.startsWith('-o') && option.length > 2));
+  return writesOutputFile || (match[1] === 'fsck' && options.includes('--lost-found'));
+}
+
+/** git 命令词判定：git 之前不得是路径/文件名字符（`.git/HEAD`、`foo.git`、`src/git` 不是 git 命令）。
+ *  只用 `\bgit\b` 会把 `cat .git/HEAD` 这类纯只读命令误判为 git 命令——提取不到动词后按 fail-closed 拒绝。 */
+const GIT_COMMAND_RE = /(?<![\w.\/\\-])git\b/;
+
+/** 纯文本 shell 段（echo/printf/logger）：内容不执行，含命令替换时仍按命令扫描。
+ *  否则 `echo "=== git branch ... ==="` 会被当成 git 命令误拒（实测 1 次）。 */
+const INERT_SHELL_TEXT_RE = /^(?:echo|printf|logger)\b/;
+
+function isInertShellTextSegment(segment: string): boolean {
+  if (!INERT_SHELL_TEXT_RE.test(segment.trim())) return false;
+  return !/\$\(|`/.test(segment);
+}
+
+/** Shared PT/DT/W shell boundary: only parsed Git read verbs may execute.
+ *  allowGitVerb 供调用方按会话用途追加只读形态（缺省不影响既有护栏）。 */
+function readOnlyGitDenyReason(
+  execution: { name?: string; arguments?: unknown },
+  allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean,
+): string | undefined {
+  if (execution.name !== 'bash') return undefined;
+  const args = execution.arguments as { command?: unknown } | undefined;
+  const command = typeof args?.command === 'string' ? args.command : '';
+  for (const segment of command.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
+    if (isInertShellTextSegment(segment)) continue;
+    if (!GIT_COMMAND_RE.test(segment)) continue;
+    const match = segment.match(/\bgit(?:\s+(?:--no-pager|-p|-v|--bare|--literal-pathspecs|--no-replace-objects|-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--namespace=\S+))*\s+([a-zA-Z][\w-]*)/);
+    if (!match || !(GIT_READ_VERBS.has(match[1]!) || allowGitVerb?.(segment, match[1]!, match) === true)) return 'Git 只读护栏：仅允许 status/log/show/diff 等只读命令';
+    if (hasGitWriteOutputOption(segment, match)) return 'Git 只读护栏：不允许通过 Git 输出参数写文件或创建 lost-found';
+  }
+  return undefined;
+}
 
 /** 护栏用增强写意图：BASH_WRITE_RE（写动词 + 带空格重定向）∪ 无空格重定向（fd2 stderr 豁免用 lookbehind：
  *  重定向符前（首个 > 前）字符非 '2' 才算写意图，且禁止从 >> 的第二个 > 起匹配；2>/dev/null、2>&1、
@@ -45,125 +89,63 @@ const GIT_READ_VERBS = new Set(['status','log','show','diff','rev-parse','ls-fil
  *  源码原地改写，P 写护栏硬约束须识别，与 BASH_WRITE_RE 同源）。 */
 const GUARD_WRITE_INTENT_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\b(?:sed|perl|awk)\s+-i\b|\b(?:node|python|python3|perl|ruby|php|sh|bash)\s+-[ec]\b|(?<!2)>>|(?<!2)(?<!>)>)/i;
 
-/** run_code（JS/TS/Python 程序）重定向写意图：仅带空格形态 \s>>?（run_code 内嵌 shell 字符串的
- *  `echo x > f` 重定向，与 BASH_WRITE_RE 的带空格形态同源）。对 run_code 必须与 bash 的
- *  GUARD_WRITE_INTENT_RE 分离（planguard-falsepositive 根治）：
- *  1) 无空格 `>` 规则移除——JS 里 `=>`（箭头函数）、`remaining>0`（比较）是运算符而非重定向，
- *     误判致 P 会话 openspec 裸 edit 随机被拒（15 次误报实证，2026-09-03）；
- *  2) GUARD 写动词（touch/mkdir/rm/…）与解释器 -c/-e、原地编辑器 -i 移除——真文件写由
- *     CODE_WRITE_RE 补回覆盖（writeFile/mkdir/unlink/open 写模式/os./pathlib/shutil），
- *     内嵌 shell 裸动词由 CODE_SHELL_VERB_RE 补回覆盖，内嵌 shell 重定向由
- *     本正则覆盖。三层分工与 accepted-risk 见 CODE_SHELL_VERB_RE 注释。 */
-const CODE_REDIRECT_WRITE_RE = /\s>>?/;
-
-/** run_code 内嵌 shell 裸动词写意图：CODE_WRITE_RE 只含文件写
- *  API，不含裸 shell 动词——run_code 字符串派发的 shell 命令（`child_process.exec('cp /tmp/x
- *  src/foo.ts')`）会绕过写护栏。词表对齐 GUARD_WRITE_INTENT_RE 动词清单中 CODE_WRITE_RE 未覆盖
- *  的部分（rm/mkdir 已由 CODE_WRITE_RE 覆盖不重复；touch/rmdir/make/cmake 按评审定版不纳入）。
- *  word boundary 形态：JS 里作为独立词出现即拦（copy/cpSync/mkdirSync 等复合词不误伤），
- *  误伤率与 GUARD 复用旧版一致可接受。三层分工：内嵌 shell 动词由本词表覆盖；重定向由
- *  CODE_REDIRECT_WRITE_RE（带空格 \s>>?）覆盖；JS/Python 文件写 API 由 CODE_WRITE_RE 覆盖。
- *  accepted-risk：内嵌 shell 无空格重定向（`exec('cat t>src/y')`）与 JS 运算符（=>、比较）
- *  在正则上不可分辨——无空格 `>` 规则一旦保留即复活 planguard-falsepositive 运算符误报
- *  （15 次实证），GUARD 复用旧版拦得住它但误报面更大，取舍为放行（accepted-risk）；
- *  run_code 带空格比较 `a > b` 且同 code 含 openspec/changes 路径时仍可能误拒（残余面小，
- *  失败可恢复——模型改用 write 工具重试即可）。 */
-const CODE_SHELL_VERB_RE = /\b(?:cp|mv|tee|dd|chmod|chown|ln|install|truncate)\b/i;
-
-/** 剥去 shell 重定向目标 token 外壳的一层引号（' " `）（修复引号包裹 plan 路径的误拒）。
- *  仅剥对称外壳一层；剥完仍走 resolve+isPlanPath，.. / 绝对路径逃逸不被削弱。 */
-function stripShellQuotes(tok: string): string {
-  const q = tok[0];
-  if (tok.length >= 2 && (q === "'" || q === '"' || q === '`') && tok[tok.length - 1] === q) {
-    return tok.slice(1, -1);
-  }
-  return tok;
-}
-
-/** 从 bash/run_code 写意图命令提取实际写目标路径。
- *  redirectRe 按入口分流：bash 传 BASH_REDIRECT_TARGET_RE（无空格形态），run_code 传
- *  CODE_REDIRECT_TARGET_RE（带空格形态）——两形态各自命名，禁止共享开关参数。
- *  另提取 writeFileSync(/appendFileSync( 首个字符串实参；提取不到返回空数组（调用方据此
- *  fail-closed 或放行）。 */
-function extractWriteTargets(cmd: string, redirectRe: RegExp): string[] {
-  const out: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = redirectRe.exec(cmd)) !== null) {
-    if (m[1]) out.push(stripShellQuotes(m[1]));
-  }
-  const apiRe = /\b(?:writeFileSync|appendFileSync)\s*\(\s*(['"`])(.*?)\1/g;
-  while ((m = apiRe.exec(cmd)) !== null) {
-    if (m[2]) out.push(m[2]);
-  }
-  // 双模式：动词目标提取——必须捕获动词后【全部】路径实参（只取首个会让
-  // `mkdir -p <kb>/x /repo/y` 漏检第二个目标 → 护栏越权放行）。
-  // cp/mv/rm 的源+目标全部入列：任一在库根外即整体拒绝（fail-closed，accepted-risk：
-  // 库根内合法 cp/mv 改用 write 工具完成）。
-  const verbRe = /\b(?:touch|mkdir|tee|cp|mv|rm|install)\b([^;&|<>]*)/g;
-  while ((m = verbRe.exec(cmd)) !== null) {
-    for (const tok of m[1].split(/\s+/)) {
-      if (!tok || tok.startsWith('-')) continue;
-      out.push(stripShellQuotes(tok));
-    }
-  }
-  return out;
-}
-
-/** bash 重定向目标提取（无空格形态）：`>file`/`>>file` 是 bash 合法写重定向，必须识别为写目标；
- *  fd2 stderr 豁免沿用 lookbehind（重定向符前（首个 > 前）字符非 '2' 才算，2>/dev/null、2>&1、
- *  2>>err.log 不命中），且禁止从 >> 的第二个 > 起匹配。仅用于 bash 入口。 */
-const BASH_REDIRECT_TARGET_RE = /(?:(?<!2)>>|(?<!2)(?<!>)>)\s*([^\s;&|<>]+)/g;
-
-/** run_code 重定向目标提取（带空格形态）：run_code 是 JS/TS/Python 程序代码，无空格 `>` 是
- *  运算符（箭头 =>、比较 remaining>0），旧版无空格形态会把 `>0` 的 "0" 提取成写目标 →
- *  isPlanPath("0")=false → openspec 裸 edit 随机误拒（15 次误报实证）。故只认带空格重定向
- *  （run_code 内嵌 shell 字符串 `echo x > /tmp/f`），与 CODE_REDIRECT_WRITE_RE 同源。 */
-const CODE_REDIRECT_TARGET_RE = /\s>>?\s*([^\s;&|<>]+)/g;
-
 /** 判定 wiki 路径是否位于 DT 评审命名空间 projects/<repoSlug>/<chainId>/review/
  *  （repoSlug=[a-z0-9-]+ 通配，chainId 精确匹配；拒绝 ../、绝对路径、跨链、旧格式直挂根）。 */
-export function isReviewNamespacePath(pagePath: string, chainId: string): boolean {
+export function isReviewNamespacePath(pagePath: string, chainId: string, repoSlug?: string, prefix = 'projects/'): boolean {
   const p = String(pagePath ?? '');
-  if (!p || p.startsWith('/') || p.includes('..')) return false;
+  if (!p || p.startsWith('/') || p.includes('..') || !p.startsWith(prefix)) return false;
   const chain = chainId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^projects\\/[a-z0-9-]+\\/${chain}\\/review\\/`).test(p);
+  const repo = repoSlug ? repoSlug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '[a-z0-9-]+';
+  return new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${repo}\\/${chain}\\/review\\/`).test(p);
 }
 
 /**
  * DT 写护栏 = PT 只读护栏（源码/git/写标记 bash 拒绝）+ wiki_write 仅 review namespace 收窄。
  * repoRoot 为 D 目标仓库；chainId 用于 wiki 评审命名空间校验。
  */
-export function buildDTWriteGuard(repoRoot: string, chainId: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
+export function buildDTWriteGuard(repoRoot: string, chainId: string, prefix: string | (() => string) = 'projects/'): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const base = buildReadOnlyWriteGuard(repoRoot);
   return (execution) => {
     const name = String(execution?.name ?? '');
     if (name === 'wiki_write') {
       const args = execution?.arguments ?? {};
       const pagePath = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['pagePath'] ?? '' : '');
-      if (!isReviewNamespacePath(pagePath, chainId)) return 'wiki-write-outside-review-namespace: DT may only write projects/<repoSlug>/<chain>/review/';
+      const currentPrefix = typeof prefix === 'function' ? prefix() : prefix;
+      if (!isReviewNamespacePath(pagePath, chainId, undefined, currentPrefix)) return 'wiki-write-outside-review-namespace: DT may only write current chain review namespace';
     }
     return base(execution);
   };
 }
-export function buildReadOnlyWriteGuard(_repoRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
+/** 去掉引号内的字面文本再判写意图：awk `NR>=60`、grep 的 `"a>b"` 不是重定向/写动词。
+ *  单引号恒为字面量；双引号含命令替换（$() / 反引号）时保持原文，避免漏判可执行内容。 */
+function stripInertQuotedText(command: string): string {
+  let out = command.replace(/'[^']*'/g, "''");
+  if (!/\$\(|`/.test(out)) out = out.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+  return out;
+}
+
+export function buildReadOnlyWriteGuard(
+  _repoRoot: string,
+  opts: { skipGitCheck?: boolean; allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean } = {},
+): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   return (execution) => {
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
+    if (!opts.skipGitCheck) {
+      const gitReason = readOnlyGitDenyReason(execution, opts.allowGitVerb);
+      if (gitReason) return gitReason;
+    }
     // 全名拦截——只读会话（W/PT/DT）fs 写无条件拒绝，不再依赖 repoRoot 子串 / hitsRepo。
     // W 是 danger-full-access（无 workspace-write sandbox 兜底），可写 repo 外任意路径（~/x、/tmp/x、
     // 其他项目源码），故必须工具级全名拦截封死。非写工具（read/glob/grep/wiki_* 等）照常放行。
     if (DIRECT_WRITE_TOOLS.has(name)) return 'write-to-repo-source-denied: read-only reviewer must not modify repo sources';
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(args && typeof args === 'object' ? ((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '') : '');
-      // bash 用 BASH_WRITE_RE（写动词 + git mutation + 带空格重定向）∪ GUARD_WRITE_INTENT_RE
+    if (name === 'bash') {
+      const cmd = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['command'] ?? '' : '');
+      // BASH_WRITE_RE（写动词 + git mutation + 带空格重定向）∪ GUARD_WRITE_INTENT_RE
       // （无空格重定向 + 解释器 -c/-e）——全名拦截，写标记即拒，无论目标是否在 repo 内。
-      // run_code 与 bash 分离（planguard-falsepositive 根治）：CODE_WRITE_RE（文件写 API）
-      // ∪ CODE_SHELL_VERB_RE（内嵌 shell 裸动词，exec cp/mv 不再绕过）∪
-      // CODE_REDIRECT_WRITE_RE（带空格重定向）——无空格 > 在 JS 里是运算符（=>、比较），
-      // 不能复用 GUARD_WRITE_INTENT_RE（P 会话 15 次误报实证）。
-      const isWrite = name === 'run_code'
-        ? CODE_WRITE_RE.test(cmd) || CODE_SHELL_VERB_RE.test(cmd) || CODE_REDIRECT_WRITE_RE.test(cmd)
-        : BASH_WRITE_RE.test(cmd) || GUARD_WRITE_INTENT_RE.test(cmd);
+      // 引号内字面量先剥离：`awk 'NR>=60'` 的比较符不是重定向（实测误拒）。
+      const scan = stripInertQuotedText(cmd);
+      const isWrite = BASH_WRITE_RE.test(scan) || GUARD_WRITE_INTENT_RE.test(scan);
       if (cmd && isWrite) return 'write-to-repo-source-denied: ' + name + ' with write marker';
     }
     return undefined;
@@ -173,9 +155,8 @@ export function buildReadOnlyWriteGuard(_repoRoot: string): (execution: { name?:
 /** 本地模式 KB 写护栏：全名只读拦截（base）之上，仅对「实际写目标全部为
  *  库根内绝对路径」的写操作豁免。目标提取不到 / 相对路径 / 越界 → 维持 base 拒绝（fail-closed）。
  *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
- *  审查修订：extractWriteTargets 保持既有双参签名（cmd, redirectRe），按入口分流
- *  传 BASH_REDIRECT_TARGET_RE / CODE_REDIRECT_TARGET_RE（与 buildPlanWriteGuard 同款）——
- *  单参调用会在首个写意图命令上 TypeError。 */
+ *  bash 目标提取走共享分析器（src/roles/bash-write-analysis.ts）：与 P 写护栏同一套
+ *  写意图/写目标判定，heredoc 正文与引号内的 `>` 不再被当成重定向。 */
 export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const base = buildReadOnlyWriteGuard(kbRoot);
   const isKbTarget = (t: string): boolean => isInsideKbRoot(kbRoot, t);
@@ -190,12 +171,13 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
       if (target && isKbTarget(target)) return undefined;
       return baseReason;
     }
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(a['command'] ?? a['code'] ?? '');
+    if (name === 'bash') {
+      const cmd = String(a['command'] ?? '');
       if (!cmd) return baseReason;
-      // 双参签名 + 按入口分流 redirect 正则（审查修订）；targets 为空 = 写意图但提取不到目标 → fail-closed 拒绝
-      const targets = extractWriteTargets(cmd, name === 'bash' ? BASH_REDIRECT_TARGET_RE : CODE_REDIRECT_TARGET_RE);
-      if (targets.length > 0 && targets.every(isKbTarget)) return undefined;
+      const analysis = analyzeBashWrite(cmd);
+      // base 已拒绝（git 变更 / 只读越界）时，只有「全部写目标都在库根内」才能翻案；
+      // 没有写意图不构成翻案理由，否则 git 拒绝会被静默放行。
+      if (analysis.isWrite && analysis.targets.length > 0 && analysis.targets.every(isKbTarget)) return undefined;
       return baseReason;
     }
     return baseReason;
@@ -204,9 +186,11 @@ export function buildKbWriteGuard(kbRoot: string): (execution: { name?: string; 
 
 /** P 专用写护栏：读全放行；git mutation 一律拒绝；写仅允许目标仓库 openspec/changes 目录。
  *  直接 fs 写工具 → 路径经 resolve 归一化后须落在 <workspaceRoot>/openspec/changes/ 之下（相邻段对判定）；
- *  bash/run_code 写标记命令 → 命令文本须含 `openspec/changes` 子串，且提取出的实际写目标（重定向
- *  目标 / writeFileSync 实参）逐条经 resolve+isPlanPath 校验（杀 openspec/changes/../.. 穿越写源码）。
- *  源码/src/lib/tests 等写不入（不含该子串）——"禁止改动源码"为工具级硬约束，非 prompt 软约束。
+ *  bash 命令 → 写意图与写目标分开判定（src/roles/bash-write-analysis.ts）：
+ *  重定向目标 / 写 API 实参 / 原位编辑器文件逐条经 resolve+isPlanTarget 校验
+ *  （杀 openspec/changes/../.. 穿越写源码），相对路径按命令的有效工作目录解析。
+ *  源码/src/lib/tests 等写不入——"禁止改动源码"为工具级硬约束，非 prompt 软约束；
+ *  但目标无法解析时只能说"无法确认写入目标"，不得断言越界（2026-11-26 P 卡事故修正）。
  *  execution 以 dsh-tools 形态 { name, arguments } 传入（与 buildReadOnlyWriteGuard 一致）。 */
 export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const wsRoot = workspaceRoot.replace(/\/+$/, '');
@@ -224,7 +208,17 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
     const i = segs.indexOf('openspec');
     return i >= 0 && segs[i + 1] === 'changes';
   };
-  const isPlanCmd = (cmd: string) => cmd.includes('openspec/changes');
+  /** 写目标是否落在允许的 plan 目录内。相对路径按命令的有效工作目录解析：
+   *  `cd openspec/changes/x && python3 - <<'EOF' … open('tasks.md','w')` 里的
+   *  tasks.md 相对的是 cd 之后的目录，不是仓库根（2026-11-26 P 卡事故实测）。 */
+  const isPlanTarget = (target: string, cwd: string): boolean => {
+    if (!target) return false;
+    const resolved = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
+    if (!resolved.startsWith(wsRoot + '/')) return false;
+    const segs = resolved.split('/');
+    const i = segs.indexOf('openspec');
+    return i >= 0 && segs[i + 1] === 'changes';
+  };
   return (execution) => {
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
@@ -240,46 +234,31 @@ export function buildPlanWriteGuard(workspaceRoot: string): (execution: { name?:
       }
       const target = String(a['path'] ?? a['file_path'] ?? '');
       if (isPlanPath(target)) return undefined;
-      return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
+      return `plan-guard: 写目标 "${target}" 不在 openspec/changes/ 目录内`
+        + '（P 角色只允许写 openspec/changes/<change>/ 下的文件；源码、测试与仓库其它文件不可写）。';
     }
-    if (name === 'bash' || name === 'run_code') {
-      const cmd = String(a['command'] ?? a['code'] ?? '');
+    if (name === 'bash') {
+      const cmd = String(a['command'] ?? '');
       if (!cmd) return undefined;
-      // FIRST git 判定（仅命令文本，不扫写入内容——修复内容误拒）：
-      // 按 && / || / ; / | / 换行 分段，逐段提取首个 git 动词（先跳过 git 全局选项
-      // --no-pager/-p/-v/--bare/--literal-pathspecs/--no-replace-objects/-C <path>/-c <kv>/
-      // --git-dir=/--work-tree=/--namespace=）。任何一段含 git 却提取不到动词（如 git --version
-      // 或裸 git）→ fail-closed 拒绝；动词非只读白名单 → 拒绝。修复链式绕过与全局选项前缀 fall-through。
-      const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
-      for (const seg of segments) {
-        if (!/\bgit\b/.test(seg)) continue;
-        const verbMatch = seg.match(/\bgit(?:\s+(?:--no-pager|-p|-v|--bare|--literal-pathspecs|--no-replace-objects|-C\s+\S+|-c\s+\S+|--git-dir=\S+|--work-tree=\S+|--namespace=\S+))*\s+([a-zA-Z][\w-]*)/);
-        const verb = verbMatch ? verbMatch[1] : undefined;
-        if (!verb || !GIT_READ_VERBS.has(verb)) return 'plan-guard: P 禁止 git 操作';
+      // Git command text uses the same verb + write-capable-option deny policy as PT/DT/W.
+      if (readOnlyGitDenyReason({ name: 'bash', arguments: { command: cmd } }, allowPlanGitVerb)) return 'plan-guard: P 禁止 git 操作';
+      // 写意图与写目标是两个事实（2026-11-26 P 卡事故修正）：
+      //  - 解释器 -e/-c 只有在代码里确实出现写 API 时才算写意图；
+      //    `node -e "require('./package.json')"` 是只读探查，不再判越界。
+      //  - heredoc 正文与引号内的 `>` 不是 shell 重定向。
+      //  - 目标解析不出来只能说「无法确认」，不能说「你改了源码」。
+      const analysis = analyzeBashWrite(cmd);
+      if (!analysis.isWrite) return undefined;
+      const cwd = effectiveCommandCwd(cmd, wsRoot);
+      if (analysis.targets.length === 0) {
+        // 写意图成立但目标无法确认：fail-closed，但文案必须说清是「无法确认」。
+        return 'plan-guard: 无法确认该命令的写入目标（P 角色只允许写 openspec/changes/ 下的文件）；'
+          + '请改用 write 工具写 openspec/changes/<change>/ 下的文件，或用只读命令（read/grep/cat）完成探查。';
       }
-      // THEN 写意图：bash 用增强写标记（含无空格重定向与解释器 -c/-e）且不含 plan 路径 → 拒绝。
-      // run_code 与 bash 分离（planguard-falsepositive 根治，2026-09-03）：CODE_WRITE_RE（文件
-      // 写 API）∪ CODE_SHELL_VERB_RE（内嵌 shell 裸动词）∪ CODE_REDIRECT_WRITE_RE
-      // （带空格重定向）——无空格 > 在 JS 里是运算符（=>、比较 remaining>0），
-      // GUARD_WRITE_INTENT_RE 复用致 openspec 裸 edit 随机误拒（15 次实证）；GUARD 动词/
-      // 解释器对 run_code 移除的论证见 CODE_REDIRECT_WRITE_RE / CODE_SHELL_VERB_RE 注释。
-      const isWrite = name === 'run_code'
-        ? CODE_WRITE_RE.test(cmd) || CODE_SHELL_VERB_RE.test(cmd) || CODE_REDIRECT_WRITE_RE.test(cmd)
-        : GUARD_WRITE_INTENT_RE.test(cmd);
-      if (isWrite) {
-        if (!isPlanCmd(cmd)) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
-        // 含 plan 标记仍须验证实际写目标——重定向 >/>> 目标与 writeFileSync(/appendFileSync(
-        // 首个字符串实参，逐条 resolve + isPlanPath（与 write/edit 入口同款判定，杀同款
-        // openspec/changes/../.. 穿越写源码，补齐 bash/run_code 入口）。任一条目标不通过 → 拒绝。
-        // 重定向形态按入口分流：bash 无空格（>f 合法写），run_code 带空格（无空格 > 是运算符）。
-        const targets = extractWriteTargets(cmd, name === 'run_code' ? CODE_REDIRECT_TARGET_RE : BASH_REDIRECT_TARGET_RE);
-        if (targets.length === 0) {
-          // 快速防线：命令同时含 openspec/changes 与 .. 但目标解析不出（无法提取）→ fail-closed 拒绝
-          if (cmd.includes('..')) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
-          return undefined; // 无重定向/写 API 目标（如 touch openspec/changes/x）→ 放行（保留 allow 标记语义）
-        }
-        for (const t of targets) {
-          if (!isPlanPath(t)) return 'plan-guard: P 写仅允许 openspec/changes/ 目录（禁止改动源码）';
+      for (const target of analysis.targets) {
+        if (!isPlanTarget(target, cwd)) {
+          return `plan-guard: 写目标 "${target}" 不在 openspec/changes/ 目录内`
+            + '（P 角色只允许写 openspec/changes/<change>/ 下的文件；源码、测试与仓库其它文件不可写）。';
         }
       }
     }
@@ -306,32 +285,103 @@ function safeKeys(ctx: unknown): string {
   try { return Object.keys(ctx as object).slice(0, 12).join(','); } catch { return '<unkeyed>'; }
 }
 
+// w 在 V2 里拆成 w2/w3；工具层不带 mode，无法判定具体阶段，故返回 undefined 走降级文案。
+export function roleDescriptorKey(role: Role): RoleContractRole | undefined {
+  switch (role) {
+    case 'v': return 'v';
+    case 'p': return 'p';
+    case 'pt': return 'pt';
+    case 'd': return 'd';
+    case 'dt': return 'dt';
+    case 'w': return undefined;
+    default: return undefined;
+  }
+}
+
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
- *  所有 kanban 工具从工具工厂选取 + getCaller 闭包（actor=role、boundTaskId=taskId）。
+ *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
-export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; kbMode?: 'remote' | 'local' }): Promise<void> {
+export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; chainId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; tddBootstrap?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined; runtimeIdentity?: RuntimeIdentity }): Promise<void> {
   const kbMode = deps.kbMode ?? 'remote';
+  const getPagePrefix = deps.getPagePrefix ?? (() => 'projects/');
   console.error('[dsh-swarm][debug] installRoleTools role=' + role + ' task=' + deps.taskId);
-  const caller = (): ToolCaller => ({ actor: role, boundTaskId: deps.taskId });
-  const allKanban = buildKanbanTools(deps.kanban, caller);
+  const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
+    ? { actor: role, boundTaskId: deps.taskId } // Bare direct-call compatibility for tests.
+    : resolveCaller(exec, deps.taskId, agentCtx);
+  const allKanban = buildKanbanTools(deps.kanban, caller, undefined, roleDescriptorKey(role));
+  const resolvedRegistry = resolveToolRegistry(agentCtx);
+  const getAgentService = (agentCtx as { get?: (name: string) => unknown }).get;
+  const publication = (typeof getAgentService === 'function' ? getAgentService.call(agentCtx, 'kanban') : undefined) as {
+    contractPublicationService?: () => ReturnType<KanbanProvider['contractPublicationService']>;
+  } | undefined;
+  const taskState = (deps.taskId || deps.chainId) && resolvedRegistry && typeof deps.kanban.snapshot === 'function'
+    ? await deps.kanban.snapshot()
+    : null;
+  const currentTask = deps.taskId && taskState ? taskState.tasks.get(deps.taskId) : undefined;
+  const taskChain = currentTask && taskState
+    ? taskState.chains.get(currentTask.chainId)
+    : (deps.chainId && taskState ? taskState.chains.get(deps.chainId) : undefined);
+  if (role === 'w' && typeof publication?.contractPublicationService === 'function'
+    && (!currentTask || !taskChain)) {
+    throw new Error('contract-v2 publication blocked: trusted task and chain binding is unavailable');
+  }
+  const publicationService = currentTask && taskChain?.executionContractVersion === 2
+    ? publication?.contractPublicationService?.()
+    : undefined;
+  if (currentTask && taskChain?.executionContractVersion === 2
+    && typeof publication?.contractPublicationService === 'function' && !publicationService) {
+    throw new Error('contract-v2 publication blocked: publication service is unavailable');
+  }
 
   // 每角色可用的 kanban 工具名（V 额外编排、P/W/D 任务工具）
   // 设计表另有 V 专属 kanban_link/chain_show，src/tools/kanban-tools.ts 未实现这两项，
   // 故保持不注册（不为实现而实现多余工具），与设计表的差异以此注释声明。
   const namesFor: Record<Role, string[]> = {
-    v: ['kanban_create', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment', 'kanban_show', 'kanban_chain', 'kanban_list'],
-    p: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
-    w: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
-    d: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
+    // V orchestrates and never owns a deliverable: complete/block/heartbeat would only
+    // expose tools the persona tells it never to call. Keep them unregistered on every
+    // chain version so the surface cannot contradict the role contract.
+    v: ['kanban_create', 'kanban_comment', 'kanban_show', 'kanban_chain', 'kanban_list'],
+    p: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
+    w: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
+    d: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
     // 评审角色（正式装配工具面）：PT/DT 任务工具 + 只读（spec 视图等）
-    pt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
-    dt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
+    pt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
+    dt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
   };
   const want = new Set(namesFor[role]);
-  const registry = resolveToolRegistry(agentCtx);
+  // A3 / S3: on an adopted V2 chain, task state is written only by the
+  // server-side FailureFact gate. Do not expose a tool that lets the role
+  // model seal its own task into blocked from a free-form reason string.
+  // Legacy chains keep the original tool surface (runtime-blocked-recovery-plan:211).
+  if (taskChain?.executionContractVersion === 2) {
+    want.delete('kanban_block');
+  }
+  const registry = resolvedRegistry && {
+    register(definition: unknown) {
+      return resolvedRegistry.register(guardToolDefinition(definition as ToolDefinition, {
+        taskId: deps.taskId,
+        runtimeManaged: Boolean(deps.runtimeIdentity),
+        getTaskUnblockSeq: deps.taskId ? async () => {
+          const state = await deps.kanban.snapshot();
+          let unblockSeq = -1;
+          for (const event of state.events) {
+            if (event.taskId === deps.taskId && event.kind === 'task/unblocked') unblockSeq = event.seq;
+          }
+          return unblockSeq;
+        } : undefined,
+        onLimit: deps.taskId ? async (reason) => {
+          const state = await deps.kanban.snapshot();
+          const task = state.tasks.get(deps.taskId!);
+          if (!task) return { blocked: false, message: `绑定任务 ${deps.taskId} 不存在，未更改看板状态。` };
+          if (task.status !== 'running') return { blocked: false, message: `绑定任务 ${task.id} 当前状态为 ${task.status}，未改写该状态。` };
+          await deps.kanban.blockTask(task.id, reason, role, { boundTaskId: task.id });
+          return { blocked: true, message: `绑定任务 ${task.id} 已置为 blocked。` };
+        } : undefined,
+      }));
+    },
+  };
   if (!registry) {
-    console.error('[dsh-swarm][error] tool registry unavailable — role tools NOT registered (silent capability loss risk) role=' + role + ' task=' + (deps.taskId ?? '-') + ' ctxKeys=' + safeKeys(agentCtx));
-    return; // 保持返回不抛：本轮先取证，全角色 fail-fast 另行决策
+    throw new Error('[dsh-swarm] tool registry unavailable — role=' + role + ' task=' + (deps.taskId ?? '-') + ' ctxKeys=' + safeKeys(agentCtx));
   }
 
   for (const tool of allKanban) {
@@ -340,25 +390,83 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
   }
   if (role === 'w') {
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) registry.register(tool);
+      const contractPublicationW = currentTask?.mode === 'kb' && taskChain?.executionContractVersion === 2;
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix, {
+        ...(publicationService ? { publication: publicationService } : {}),
+      })) {
+        const name = (tool as { name?: string }).name;
+        if (!contractPublicationW || name === 'wiki_read' || name === 'wiki_search') registry.register(tool);
+      }
+      if (contractPublicationW && publicationService) {
+        registry.register(buildContractPublicationTool(deps.wiki, caller, publicationService));
+      }
     }
-    // local：wiki 三原语不注册，W 经 skill 工具（preset 提供）自治查写；prefetch/spec 视图保留
+    if (kbMode === 'local' && deps.taskId && publicationService) {
+      const localWriter = defineTool({
+        name: 'local_w_write',
+        description: 'Write the bound W publication through the contract-v2 local publication service. kanban_complete derives page_path, kb_url and publication from the durable record; metadata may be empty.',
+        parameters: {
+          pagePath: { type: 'string', required: true },
+          content: { type: 'string', required: true },
+        },
+        output: { schema: { type: 'json' }, render: (_a, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        async execute(args: { pagePath: string; content: string }, exec?: ToolExecContext) {
+          if (!exec) {
+            throw new Error('permission denied: local W publication requires an actual execution identity');
+          }
+          const actual = caller(exec);
+          if (actual.actor !== 'w' || actual.boundTaskId !== deps.taskId) {
+            throw new Error('permission denied: local W publication requires the bound W task');
+          }
+          const local = deps.wiki as unknown as {
+            write(path: string, content: string): Promise<{ path: string }>;
+            read(path: string): Promise<{ path: string; rawMd: string }>;
+          };
+          const result = await publicationService.publishForTask(deps.taskId!, args.content, {
+            baseUrl: '',
+            write: local.write.bind(local),
+            read: local.read.bind(local),
+          });
+          if (result.kbUrl !== '') {
+            throw new Error('contract-v2 local publication identity mismatch');
+          }
+          return {
+            path: result.pagePath,
+            kb_url: '',
+            page_path: result.pagePath,
+            publication: {
+              sourceRefs: [...result.publication.sourceRefs],
+              contentDigest: result.publication.contentDigest,
+              resultRef: result.publication.result,
+            },
+          };
+        },
+      });
+      registry.register(localWriter);
+    }
+    // local：除受合同发布服务约束的 local_w_write 外不注册 wiki 三原语；prefetch/spec 视图保留
     // 设计表：W 对规格卡只读（spec_card_view）
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
-    const worker = new WikiWorker(deps.kanban, deps.wiki, { pagePrefix: 'projects/', kbMode: deps.kbMode });
+    const worker = new WikiWorker(deps.kanban, deps.wiki, {
+      pagePrefix: getPagePrefix,
+      kbMode: deps.kbMode,
+      ...(publicationService ? { publication: publicationService } : {}),
+    });
     const getTask = async (taskId: string) => {
       const state = await deps.kanban.snapshot();
       const t = state.tasks.get(taskId);
       if (!t) throw new Error('unknown task: ' + taskId);
       return t;
     };
-    for (const tool of buildPrefetchTools(worker, getTask, caller)) registry.register(tool);
+    if (!currentTask || !taskState || wPublicationPhase(currentTask, taskState) !== 'w3') {
+      for (const tool of buildPrefetchTools(worker, getTask, caller)) registry.register(tool);
+    }
   } else if (role === 'd') {
     // D：只读 KB——注册 wiki_read + wiki_search（均走 can('wiki-read')=w/d 只读兜底）；规格卡只读
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
         const name = (tool as { name?: string }).name;
         if (name === 'wiki_read' || name === 'wiki_search') registry.register(tool);
       }
@@ -366,8 +474,17 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
+    if (taskChain?.executionContractVersion !== 2) {
+      registry.register(buildTddBootstrapTool({ kanban: deps.kanban, config: deps.tddBootstrap, getCaller: caller }));
+    }
   } else if (role === 'p') {
-    // P：spec_card_view（只读）+ openspec 写工具由 base 提供
+    // P：KB 只读（仅 remote 模式）+ spec_card_view；wiki_write 不暴露；openspec 写工具由 base 提供
+    if (kbMode === 'remote') {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
+        const name = (tool as { name?: string }).name;
+        if (name === 'wiki_read' || name === 'wiki_search') registry.register(tool);
+      }
+    }
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
@@ -382,20 +499,275 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
     if (kbMode === 'remote') {
-      for (const tool of buildWikiTools(deps.wiki, caller)) {
+      for (const tool of buildWikiTools(deps.wiki, caller, getPagePrefix)) {
         const n = (tool as { name?: string }).name;
         if (n === 'wiki_read' || n === 'wiki_search' || n === 'wiki_write') registry.register(tool);
       }
     }
     // ocr_review：ocr CLI 三子命令（preview/rule/managed）；未安装/托管未配置在 execute 内降级引导，注册无条件。
     // 目标仓库由 execute 内解析（repo 参数 → exec.agent.session.header.cwd）——不注入 cwd，
-    // 避免回退到插件进程目录（非仓库，ocr 必报 not a git repository）。
-    registry.register(buildOcrReviewTool({}));
+    // 避免回退到插件进程目录（非仓库，ocr 必报 not a git repository）。能力快照取任务期冻结值，缺少时按 managed。
+    registry.register(buildOcrReviewTool({
+      getCaller: caller,
+      ocrMode: async (taskId) => {
+        if (!taskId) return undefined;
+        const state = await deps.kanban.snapshot();
+        return state.tasks.get(taskId)?.capabilities?.ocr?.mode;
+      },
+      commentTask: async (taskId, body) => { await deps.kanban.comment(taskId, body, 'system'); },
+      emitProgress: (event) => {
+        (agentCtx as unknown as { emit?: (name: string, payload: unknown) => void }).emit?.('tool/progress', event);
+      },
+    }));
   } else if (role === 'v') {
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
     }
   }
+}
+
+const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'spec_card_view']);
+export function isCompletedRoleReadTool(name: string): boolean { return ROLE_READ_TOOLS.has(name); }
+
+type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
+
+/** Resolve W's phase only from the persisted task mode and parent role identities. */
+function wPublicationPhase(task: Task, state: BoardState): WPublicationPhase {
+  if (task.mode === 'file') return 'w1';
+  if (task.mode !== 'kb') return 'unknown';
+  const parentIds = Array.isArray(task.parents) ? task.parents : [];
+  const parents = parentIds.map((parentId) => state.tasks.get(parentId)).filter((parent): parent is Task => parent !== undefined);
+  const hasPlanParent = parents.some((parent) => parent.assignee === 'p' && parent.mode === 'openspec');
+  const hasDeliveryParent = parents.some((parent) => parent.assignee === 'd' && parent.mode === 'execute');
+  if (hasPlanParent === hasDeliveryParent) return 'unknown';
+  return hasPlanParent ? 'w2' : 'w3';
+}
+
+// ── 角色工具 allowlist（P0-1，设计 §5.1）────────────────────────────────────
+// 期望集按角色固定；自有层（kanban_*/wiki_*/prefetch_*/spec_card_view/ocr_review）
+// 不写入 allow——宿主 restrict 只裁剪继承面，自有层本就可见。
+const ROLE_EXPECTED_TOOLS: Record<Exclude<Role, 'v'>, readonly string[]> = {
+  d: ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
+    'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents', 'wiki_read', 'wiki_search'],
+  p: ['read', 'glob', 'grep', 'bash', 'write', 'wiki_read', 'wiki_search'],
+  w: ['read', 'wiki_read', 'wiki_search'],
+  pt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search'],
+  dt: ['read', 'glob', 'grep', 'bash', 'wiki_read', 'wiki_search', 'ocr_review'],
+};
+
+/** 自有层工具：注册在 agent 自身层，restrict 不裁剪，也不得出现在 allow。 */
+const ROLE_OWN_TOOL_RE = /^(?:kanban_|wiki_|prefetch_)/;
+const ROLE_OWN_TOOL_NAMES = new Set(['spec_card_view', 'ocr_review', 'tdd_bootstrap']);
+
+const DEFAULT_MCP_ALLOW_SERVERS = ['tapd', 'semble', 'codegraph'] as const;
+/** 只放开查询类 MCP 工具；create/update/delete/index 等写操作默认关闭。 */
+const MCP_QUERY_TOOL_RE = /^mcp__[A-Za-z0-9_-]+__(?:get|list|search|query|read|show|find|count|describe|health|discover|check|inspect|view)[_A-Za-z0-9-]*$/i;
+const BIG_TOOL_PREFIX_RE = /^(?:mcp__)?(?:gitlab|chrome|yapi|connector)(?:__|_|$)/i;
+const RESTRICT_PROBE_NAME = '__dsh_swarm_restriction_probe__';
+
+type RestrictFilter = { allow?: string[]; deny?: string[] };
+type RestrictableTools = { restrict(filter: RestrictFilter): unknown };
+
+function resolveRestrictableTools(agentCtx: unknown): RestrictableTools | undefined {
+  const direct = (agentCtx as { tools?: Partial<RestrictableTools> }).tools;
+  if (direct && typeof direct.restrict === 'function') return direct as RestrictableTools;
+  const fallback = (agentCtx as { get?(name: string): unknown }).get?.('tools');
+  return fallback && typeof (fallback as Partial<RestrictableTools>).restrict === 'function' ? fallback as RestrictableTools : undefined;
+}
+
+/** 继承可见面（restrictableNames）只能由宿主错误文本给出：restrict 校验失败时
+ *  列出 known global tools（未知名字整体抛错，不落地任何限制）。 */
+function restrictableNames(tools: RestrictableTools): Set<string> | undefined {
+  try {
+    tools.restrict({ deny: [RESTRICT_PROBE_NAME] });
+    return undefined;
+  } catch (error) {
+    const match = /known global tools:\s*([^;]*)/.exec(error instanceof Error ? error.message : String(error));
+    if (!match) return undefined;
+    const listed = match[1]!.trim();
+    if (listed === '' || listed === '(none)') return new Set();
+    return new Set(listed.split(',').map((name) => name.trim().replace(/^"|"$/g, '')).filter(Boolean));
+  }
+}
+
+function mcpAllowNames(visible: Set<string>, servers: string[]): string[] {
+  return [...visible].filter((name) => {
+    const server = /^mcp__([A-Za-z0-9_-]+)__/.exec(name)?.[1];
+    return server !== undefined && servers.includes(server) && MCP_QUERY_TOOL_RE.test(name);
+  });
+}
+
+/** 当前角色（D/P/W/PT/DT）在 setup 期裁剪继承工具面：allow 求交失败退 deny 大件前缀，
+ *  再失败保留继承面并告警。返回 mode/names 供留痕；disposer 随 agent scope 释放。 */
+export function applyRoleToolRestriction(
+  agentCtx: unknown,
+  role: Role,
+  opts: RoleToolRestrictionOptions = {},
+): { mode: 'allow' | 'deny' | 'none'; names: string[] } {
+  const warn = opts.warn ?? ((message: string) => console.warn(message));
+  const expected = role === 'v' ? undefined : ROLE_EXPECTED_TOOLS[role];
+  if (!expected || expected.length === 0) return { mode: 'none', names: [] };
+  const tools = resolveRestrictableTools(agentCtx);
+  if (!tools) {
+    warn('[dsh-swarm] role tool restriction skipped for ' + role + ': tools.restrict unavailable');
+    return { mode: 'none', names: [] };
+  }
+  const keep = (dispose: unknown): void => {
+    if (typeof dispose !== 'function') return;
+    const effect = (agentCtx as { effect?: (run: () => () => void) => unknown }).effect;
+    if (typeof effect === 'function') effect(() => dispose as () => void);
+  };
+  const visible = restrictableNames(tools);
+  if (visible) {
+    const allow = [...new Set([
+      ...expected.filter((name) => visible.has(name) && !ROLE_OWN_TOOL_RE.test(name) && !ROLE_OWN_TOOL_NAMES.has(name)),
+      ...mcpAllowNames(visible, opts.mcpAllow ?? [...DEFAULT_MCP_ALLOW_SERVERS]),
+    ])];
+    if (allow.length > 0) {
+      try {
+        keep(tools.restrict({ allow }));
+        return { mode: 'allow', names: allow };
+      } catch (error) {
+        warn('[dsh-swarm] role tool allow restriction failed for ' + role + ': ' + String(error));
+      }
+    }
+  }
+  const deny = visible ? [...visible].filter((name) => BIG_TOOL_PREFIX_RE.test(name)) : [];
+  if (deny.length > 0) {
+    try {
+      keep(tools.restrict({ deny }));
+      return { mode: 'deny', names: deny };
+    } catch (error) {
+      warn('[dsh-swarm] role tool deny restriction failed for ' + role + ': ' + String(error));
+    }
+  }
+  warn('[dsh-swarm] role tool restriction unavailable for ' + role + '; keeping the inherited surface');
+  return { mode: 'none', names: [] };
+}
+
+export interface RoleToolRestrictionOptions {
+  mcpAllow?: string[];
+  warn?: (msg: string) => void;
+}
+
+/** Global execution boundary for persisted kbn task sessions and their children. */
+export function buildCompletedRoleSessionGuard(
+  kanban: KanbanService,
+  opts: {
+    kbMode?: 'remote' | 'local';
+    pagePrefix?: string | (() => string);
+    trustedPublication?: boolean;
+  } = {},
+): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  return (execution) => {
+    const agent = execution.agent as { id?: unknown; session?: { header?: { id?: unknown; parentSession?: unknown; cwd?: unknown } } } | undefined;
+    const header = agent?.session?.header;
+    const ownId = typeof agent?.id === 'string' ? agent.id : header?.id;
+    const parentId = header?.parentSession;
+    const roleSession = [ownId, parentId].find((id) => typeof id === 'string' && /^kbn-t_/.test(id)) as string | undefined;
+    const marker = getSessionComposition(agent);
+    const markerTaskId = marker && typeof marker === 'object' ? marker.taskId : undefined;
+    if (typeof agent?.id === 'string' && typeof header?.id === 'string' && agent.id.startsWith('kbn-') && header.id.startsWith('kbn-') && agent.id !== header.id) {
+      return 'permission denied: conflicting role session identity';
+    }
+    if (roleSession && markerTaskId && roleSession.slice(4) !== markerTaskId) return 'permission denied: conflicting role task binding';
+    if (!roleSession && !markerTaskId) {
+      if ([ownId, parentId].some((id) => typeof id === 'string' && id.startsWith('kbn-') && !id.startsWith('kbn-v-'))) {
+        return 'permission denied: unknown role session identity';
+      }
+      return undefined;
+    }
+    const taskId = roleSession ? roleSession.slice(4) : markerTaskId!;
+    const name = String(execution.name ?? '');
+    const taskState = kanban.snapshotSync();
+    const task = taskState.tasks.get(taskId);
+    if (!task) return 'permission denied: unknown bound task';
+    const chain = taskState.chains.get(task.chainId);
+    if (chain?.executionContractVersion !== 2 && !ROLE_READ_TOOLS.has(name)) return 'legacy-chain-read-only';
+    if (task.status === 'done' || task.status === 'archived') {
+      if (ROLE_READ_TOOLS.has(name)) return undefined;
+      return '任务已完成，当前角色会话权限已终止；请走链级工作流/创建获授权新任务。';
+    }
+    if (task.status === 'blocked' && name !== 'kanban_comment' && !ROLE_READ_TOOLS.has(name)) {
+      return '当前任务已 blocked；请用 kanban_comment 转述错误，等待任务级恢复。';
+    }
+    if (task.assignee !== 'v' && (name === 'kanban_complete' || name === 'kanban_block' || name === 'kanban_heartbeat' || name === 'kanban_comment' || name.startsWith('prefetch_'))) {
+      const args = execution.arguments as { taskId?: unknown } | undefined;
+      if (args?.taskId !== task.id) return 'permission denied: role session may operate only on its bound task';
+    }
+    const publicationPhase = task.assignee === 'w' ? wPublicationPhase(task, taskState) : undefined;
+    if (task.assignee === 'w' && chain?.executionContractVersion === 2
+      && publicationPhase !== 'w1' && task.status === 'interrupted'
+      && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment') {
+      return `当前任务 ${task.id} 已处于 runtime interrupted；写与执行工具已冻结，请走任务级恢复或重新派发后继续。`;
+    }
+    if (task.assignee === 'w' && chain?.executionContractVersion === 2
+      && publicationPhase !== 'w1' && task.status === 'running') {
+      const targetKey = runtimeTargetKey({ kind: 'task', chainId: task.chainId, taskId: task.id });
+      const current = taskState.runtime.currentByTarget.get(targetKey);
+      const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+      const sessionId = typeof header?.id === 'string' ? header.id : task.sessionId;
+      const attempt = current?.attemptId
+        ? [...taskState.runtime.attempts.values()].find(candidate =>
+          runtimeAttemptKey(candidate.identity) === runtimeAttemptKey({
+            target,
+            roundId: current.roundId!,
+            attemptId: current.attemptId!,
+            sessionId,
+          }))
+        : undefined;
+      const liveAttempt = Boolean(current && !current.interruptionId
+        && (attempt?.status === 'reserved' || attempt?.status === 'active'));
+      const hasAttemptHistory = [...taskState.runtime.attempts.values()].some(candidate =>
+        runtimeAttemptKey(candidate.identity).startsWith(runtimeTargetKey(target)));
+      if (hasAttemptHistory && !liveAttempt && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment') {
+        return `当前任务 ${task.id} 的 V2 runtime attempt 已失效；写与执行工具已冻结，请走任务级恢复或重新派发后继续。`;
+      }
+    }
+    if (task.assignee === 'w' && chain?.executionContractVersion === 2
+      && publicationPhase !== 'w1' && name === 'wiki_write') {
+      return `contract-v2-${publicationPhase}-publication-blocked: wiki_write is legacy-only; use ${opts.kbMode === 'local' ? 'local_w_write' : 'contract_publish'}`;
+    }
+    const trustedPublication = task.assignee === 'w'
+      && chain?.executionContractVersion === 2
+      && publicationPhase !== 'w1'
+      && opts.trustedPublication === true
+      && (name === 'wiki_write' || name === 'local_w_write' || name === 'contract_publish');
+    if (task.assignee === 'w' && chain?.executionContractVersion === 2
+      && publicationPhase !== 'w1' && !trustedPublication) {
+      const repoRoot = typeof header?.cwd === 'string' ? header.cwd : '/';
+      const isWikiPublication = name === 'wiki_write' || name === 'local_w_write' || name === 'contract_publish';
+      const isFilesystemWrite = Boolean(buildReadOnlyWriteGuard(repoRoot)(execution));
+      const isRunCodeExecution = name === 'run_code';
+      if (isWikiPublication || isFilesystemWrite || isRunCodeExecution) {
+        return `contract-v2-${publicationPhase}-publication-blocked: accepted source reader and durable publication checkpoint writer are unavailable`;
+      }
+    }
+    if ((task.assignee === 'w' || task.assignee === 'dt') && name === 'wiki_write' && !trustedPublication) {
+      const args = execution.arguments as { pagePath?: unknown } | undefined;
+      const pagePath = typeof args?.pagePath === 'string' ? args.pagePath : '';
+      const workspaceDir = chain?.workspaceDir;
+      if (!workspaceDir) return 'wiki-write-outside-task-namespace: chain workspace unavailable';
+      const repoSlug = buildRepoSlug(workspaceDir);
+      const prefix = typeof opts.pagePrefix === 'function' ? opts.pagePrefix() : opts.pagePrefix ?? 'projects/';
+      if (task.assignee === 'w' && pagePath !== `${prefix}${repoSlug}/${task.chainId}/${task.id}.md`) {
+        return 'wiki-write-outside-task-namespace: W may only write its current task page';
+      }
+      if (task.assignee === 'dt' && !isReviewNamespacePath(pagePath, task.chainId, repoSlug, prefix)) {
+        return 'wiki-write-outside-review-namespace: DT may only write its current chain review';
+      }
+    }
+    if (task.assignee === 'pt' || task.assignee === 'dt' || (task.assignee === 'w' && !trustedPublication)) {
+      const repoRoot = typeof header?.cwd === 'string' ? header.cwd : '/';
+      const reviewer = task.assignee === 'dt'
+        ? (opts.kbMode === 'local' ? buildKbWriteGuard(ensureLocalKbRoot()) : buildDTWriteGuard(repoRoot, task.chainId, opts.pagePrefix))
+        : task.assignee === 'w' && opts.kbMode === 'local'
+          ? buildKbWriteGuard(ensureLocalKbRoot())
+          : buildReadOnlyWriteGuard(repoRoot);
+      return reviewer(execution);
+    }
+    return undefined;
+  };
 }
 
 // ── 0.1.0 delegation：全局子代理写护栏────────────────────────────
@@ -420,10 +792,137 @@ export function unregisterDtTaskChain(taskId: string): void {
 
 /** 从 execution.agent 提取 session header（真实形态 agent.session.header，dsh-agent
  *  Session.header；取不到返回 undefined → 放行，DT 父会话 agent.ctx guard 兜底）。 */
-function extractSessionHeader(agent: unknown): { cwd?: string; parentSession?: string; agentPreset?: string } | undefined {
+function extractSessionHeader(agent: unknown): { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string } | undefined {
   const a = agent as { session?: { header?: unknown } } | undefined;
   const h = a?.session?.header;
-  return h && typeof h === 'object' ? (h as { cwd?: string; parentSession?: string; agentPreset?: string }) : undefined;
+  return h && typeof h === 'object' ? (h as { id?: string; cwd?: string; parentSession?: string; origin?: string; agentPreset?: string }) : undefined;
+}
+
+/** Planning child native read-only tools; this list excludes every workflow/write surface. */
+export const PLANNING_CHILD_BASE_TOOLS = ['bash', 'read', 'grep', 'glob', 'working_directory', 'skill', 'web_search', 'web_fetch'] as const;
+
+/** Exact MCP retrieval tools approved for planning children; no MCP write tools. */
+export const PLANNING_CHILD_MCP_TOOLS = [
+  'mcp__codegraph__codegraph_search',
+  'mcp__yapi-auto-mcp__yapi_global_search', 'mcp__yapi-auto-mcp__yapi_search_apis',
+  'mcp__yapi-auto-mcp__yapi_get_api_desc', 'mcp__yapi-auto-mcp__yapi_get_categories',
+  'mcp__yapi-auto-mcp__yapi_list_projects',
+] as const;
+
+/** Huashu CDP read-only tools. Tabs actions are constrained by the planning-child guard. */
+export const PLANNING_CHILD_CDP_TOOLS = [
+  'mcp__huashu-chrome__tabs', 'mcp__huashu-chrome__navigate', 'mcp__huashu-chrome__read_text',
+  'mcp__huashu-chrome__query', 'mcp__huashu-chrome__snapshot', 'mcp__huashu-chrome__scroll',
+  'mcp__huashu-chrome__wait', 'mcp__huashu-chrome__screenshot',
+] as const;
+
+export const PLANNING_CHILD_ALLOWED_TOOLS = [
+  ...PLANNING_CHILD_BASE_TOOLS, ...PLANNING_CHILD_MCP_TOOLS, ...PLANNING_CHILD_CDP_TOOLS,
+] as const;
+
+/** 共享只读放行：`git branch` 的只读 flag 白名单（列表/查询形态）。管理形态
+ *  （-d/-D/--delete、-m/-M/--move、-c/-C/--copy、--set-upstream-to/--unset-upstream/
+ *  --track/--no-track/--edit-description）不在名单内，任何裸位置参数（= 创建分支）也一律拒绝。 */
+const PLAN_GIT_BRANCH_READ_FLAGS = new Set([
+  '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '-l', '--list', '--show-current',
+  '--contains', '--merged', '--no-merged', '--points-at',
+]);
+
+/** shell 重定向 token（整词）：`>out`、`2>/dev/null`、`2>&1`——写形态已被写护栏拦截，
+ *  此处在解析 branch 参数时跳过，避免 `git branch --show-current 2>/dev/null` 被当成位置参数。 */
+const SHELL_REDIRECT_TOKEN_RE = /^\d*(?:>>?|<<?|>&)\S*$/;
+
+function isReadOnlyBranchTail(tail: string): boolean {
+  const tokens = (tail.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((token) => token.replace(/^(['"])(.*)\1$/, '$2'));
+  let patternAllowed = false;
+  let patternUsed = false;
+  for (const token of tokens) {
+    if (SHELL_REDIRECT_TOKEN_RE.test(token)) continue;
+    if (!token.startsWith('-')) {
+      // `--list <pattern>` 的唯一位置参数是过滤模式，不是创建分支（实测误拒）。
+      if (patternAllowed && !patternUsed) { patternUsed = true; continue; }
+      return false; // 其它裸位置参数 = 创建分支
+    }
+    if (token === '--list' || token === '-l') patternAllowed = true;
+    if (PLAN_GIT_BRANCH_READ_FLAGS.has(token)) continue;
+    if (/^--(?:format|sort|contains|merged|no-merged|points-at)=/.test(token)) continue;
+    return false; // 未识别 flag fail-closed
+  }
+  return true;
+}
+
+/** `git config` 只读判定：只放 --get/--get-all/--get-regexp/--list/-l，任何写形态一律拒绝。 */
+const PLAN_GIT_CONFIG_WRITE_RE = /(?:^|\s)(?:--unset|--unset-all|--add|--replace-all|--rename-section|--remove-section|--edit|-e)(?:\s|=|$)/;
+const PLAN_GIT_CONFIG_READ_RE = /(?:^|\s)(?:--get|--get-all|--get-regexp|--list|-l)(?:\s|=|$)/;
+
+/** 规划会话（P）追加放行的只读 git 形态（共享白名单不动）：branch 列表/查询、tag 列表、
+ *  stash list/show、worktree list、config 只读查询。 */
+function allowPlanGitVerb(segment: string, verb: string, match: RegExpMatchArray): boolean {
+  const tail = segment.slice((match.index ?? 0) + match[0].length);
+  if (verb === 'branch') return isReadOnlyBranchTail(tail);
+  if (verb === 'remote') return /^\s*(?:-v|--verbose)?\s*$/.test(tail) || /^\s*(?:show|get-url)\b/.test(tail);
+  if (verb === 'tag') return /^\s*(?:-l|--list|-n(?:\s+\d+)?|--contains(?:\s+\S+)?|--merged(?:\s+\S+)?|--no-merged(?:\s+\S+)?|--points-at\s+\S+|--sort(?:=\S+|\s+\S+)|--format(?:=\S+|\s+\S+))*\s*$/.test(tail);
+  if (verb === 'stash') return /^\s*(?:list|show)(?:\s+.*)?$/.test(tail);
+  if (verb === 'worktree') return /^\s*list(?:\s+.*)?$/.test(tail);
+  if (verb === 'config') return PLAN_GIT_CONFIG_READ_RE.test(tail) && !PLAN_GIT_CONFIG_WRITE_RE.test(tail);
+  return false;
+}
+
+
+/** 需求调查子代理身份判定的注入面。preset 读面必须由调用方注入统一 activeSessionPresetOf，
+ *  不得用含 defaultId 回退的 sessionPresetOf；父代理解析失败即不在范围内（回退宿主 sandbox）。 */
+export interface PlanningChildGuardDeps {
+  readPreset?(agent: unknown): string;
+  readParentPreset?(agent: unknown): string;
+  resolveParentAgent?(sessionId: string): unknown;
+}
+
+/** 统一身份判定：origin=subagent、child live preset=standard、父会话可解析且
+ *  parent live preset=swarm，四者全中才算受 planning child 约束。parentSession 是创建事实。 */
+export function isPlanningResearchChild(agent: unknown, deps: PlanningChildGuardDeps): boolean {
+  const header = extractSessionHeader(agent);
+  if (!header || header.origin !== 'subagent') return false;
+  const parentSession = header.parentSession;
+  if (typeof parentSession !== 'string' || !parentSession) return false;
+  const readPreset = deps.readPreset ?? headerPresetOf;
+  if (readPreset(agent) !== 'standard') return false;
+  const parent = deps.resolveParentAgent?.(parentSession);
+  if (parent === undefined || parent === null) return false;
+  const readParentPreset = deps.readParentPreset ?? headerPresetOf;
+  return readParentPreset(parent) === 'swarm';
+}
+
+/** 全局 planning child 写护栏：身份成立时先复用 swarm 主会话硬闸
+ *  （扩权参数、git 反选、只读基座），再按工具白名单及 CDP 参数约束判定，不复制任何 swarm 规则；
+ *  身份不成立恒放行，回退宿主 sandbox。 */
+export function buildPlanningChildGuard(deps: PlanningChildGuardDeps): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const swarmGuard = buildSwarmSessionGuard({ readPreset: () => 'swarm' });
+  const cdpReadTools = new Set<string>(PLANNING_CHILD_CDP_TOOLS);
+  const tabsReadActions = new Set(['new', 'select', 'list']);
+  return (execution) => {
+    if (!isPlanningResearchChild(execution?.agent, deps)) return undefined;
+    const swarmReason = swarmGuard(execution);
+    if (swarmReason) return swarmReason;
+    const name = String(execution?.name ?? '');
+    if (!(PLANNING_CHILD_ALLOWED_TOOLS as readonly string[]).includes(name)) {
+      return 'planning-child-tool-denied: 调查子代理仅允许清单内只读工具，禁止工作流、写入与继续派生';
+    }
+    if (name.startsWith('mcp__huashu-chrome__')) {
+      if (name === 'mcp__huashu-chrome__screenshot' && execution?.arguments && typeof execution.arguments === 'object' && 'savePath' in execution.arguments) {
+        return 'planning-child-tool-denied: Huashu screenshot 禁止写入文件';
+      }
+      if (name === 'mcp__huashu-chrome__tabs') {
+        const args = execution?.arguments;
+        const action = args && typeof args === 'object' ? (args as Record<string, unknown>)['action'] : undefined;
+        if (typeof action !== 'string' || !tabsReadActions.has(action)) {
+          return 'planning-child-tool-denied: Huashu tabs 仅允许 new/select/list 只读动作';
+        }
+      } else if (!cdpReadTools.has(name)) {
+        return 'planning-child-tool-denied: 调查子代理禁止 CDP 页面写入/交互/下载/求值工具';
+      }
+    }
+    return undefined;
+  };
 }
 
 export interface SubagentGuardDeps {
@@ -432,6 +931,7 @@ export interface SubagentGuardDeps {
   /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
    *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
   readPreset?(agent: unknown): string;
+  getPagePrefix?(): string;
 }
 
 /** 全局子代理写护栏：仅 DT 角色会话的"子代理"（preset === 'kanban-dt' 且
@@ -456,7 +956,7 @@ export function buildSubagentTreeGuard(deps: SubagentGuardDeps = {}): (execution
     let chainId = '';
     const taskId = parent.slice('kbn-'.length);
     chainId = deps.getTaskChainId?.(taskId) ?? dtTaskChainIds.get(taskId) ?? '';
-    return buildDTWriteGuard(repoRoot, chainId)(execution);
+    return buildDTWriteGuard(repoRoot, chainId, deps.getPagePrefix?.() ?? 'projects/')(execution);
   };
 }
 
@@ -468,7 +968,7 @@ export function buildSubagentTreeGuard(deps: SubagentGuardDeps = {}): (execution
  *  死循环——独立 DT 同款拦截）+ git 反选（与独立 DT 共用 GIT_MUTATION_VERBS/dualVerbGitDenyReason，
  *  buildPlanWriteGuard 同款分段提取判定，跳过 git 全局选项、提取不到动词 fail-closed，先行判定——
  *  git 变更动词多数同时命中只读基座的写标记，须以 swarm-guard 文案优先返回）+ 只读基座
- *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash/run_code 写标记）。其余会话恒放行
+ *  （buildReadOnlyWriteGuard：直接写工具全名拦截 + bash 写标记）。其余会话恒放行
  *  （角色会话自有 agent scope 护栏兜底，双保险不叠加）。 */
 export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
   const readPreset = deps.readPreset ?? headerPresetOf;
@@ -477,15 +977,15 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
     if (!header || readPreset(execution?.agent) !== 'swarm') return undefined;
     const name = String(execution?.name ?? '');
     const args = execution?.arguments ?? {};
-    if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+    if (name === 'bash' || name === 'write' || name === 'edit') {
       // 扩权参数教学拦截：swarm 直聊会话是 danger-full-access 天花板（无更宽可升），
       // 模型带参会被宿主 approveEscalation 拒（2026-09-02 P 会话 30 连败同根；swarm 会话
       // 宿主直建、无 agent-runner setup 钩子装不了剥参 shadow，guard 拦截是唯一硬面）。
       if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
         return 'swarm-guard: 本会话为只读蜂群会话——不要传 sandbox_permissions/justification 扩权参数（天花板会话无可升级权限，带参必被宿主拒绝）；去掉该参数后重试';
       }
-      if (name === 'bash' || name === 'run_code') {
-        const cmd = String(args && typeof args === 'object' ? ((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '') : '');
+      if (name === 'bash') {
+        const cmd = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['command'] ?? '' : '');
         if (cmd) {
           const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
           for (const seg of segments) {
@@ -500,7 +1000,7 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
         }
       }
     }
-    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true })(execution);
     if (baseReason) return baseReason;
     return undefined;
   };
@@ -574,8 +1074,8 @@ function dualVerbGitDenyReason(verb: string, rest: string, deny: string): string
  *  id 时）id 非 kbn- 前缀。不满足 → 不走独立规则。
  *  独立模式规则（按序）：
  *  1. kanban 写工具（complete/block/comment/heartbeat/create）→ 拒（独立评审不挂任务链）；
- *  2. bash/run_code/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
- *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash/run_code
+ *  2. bash/write/edit → 扩权参数教学拦截（sandbox_permissions/justification 任一
+ *     出现即拒并教模型去参——只读会话无扩权场景，宿主沙箱校验报错文案晦涩）；bash
  *     再过 git 反选（swarm-guard 同款分段提取：&&/||/;/|/换行 分段、跳过全局选项、提取不到
  *     动词 fail-closed 拒）：仅禁变更动词与双态动词的变更子形态（见 GIT_STANDALONE_DENY_VERBS
  *     /standaloneGitDenyReason），查询、clone/fetch、裸 checkout/switch 放行；非 git 段不因
@@ -601,6 +1101,33 @@ export interface StandaloneDtGuardDeps {
   /** 会话 preset 读取（生产由 dispatcher 注入 session-preset.ts 的统一实现；缺省回落 header
    *  ——创建事实，仅供测试/未接线场景保留既有行为）。 */
   readPreset?(agent: unknown): string;
+  getPagePrefix?(): string;
+}
+
+export function buildStandaloneWGuard(deps: StandaloneDtGuardDeps & { kbMode?: 'remote' | 'local' } = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const readPreset = deps.readPreset ?? headerPresetOf;
+  return (execution) => {
+    const header = extractSessionHeader(execution.agent);
+    if (!header || readPreset(execution.agent) !== 'kanban-w' || isRoleComposed(execution.agent)) return undefined;
+    const id = (execution.agent as { id?: unknown } | undefined)?.id;
+    if ([id, header.parentSession].some((value) => typeof value === 'string' && /^kbn-t_/.test(value))) return undefined;
+    return deps.kbMode === 'local'
+      ? buildKbWriteGuard(ensureLocalKbRoot())(execution)
+      : buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+  };
+}
+
+export function buildStandalonePtGuard(deps: StandaloneDtGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
+  const readPreset = deps.readPreset ?? headerPresetOf;
+  return (execution) => {
+    const header = extractSessionHeader(execution.agent);
+    if (!header || readPreset(execution.agent) !== 'kanban-pt' || isRoleComposed(execution.agent)) return undefined;
+    const id = (execution.agent as { id?: unknown } | undefined)?.id;
+    if (typeof id === 'string' && id.startsWith('kbn-')) return undefined;
+    if (typeof header.parentSession === 'string' && header.parentSession.startsWith('kbn-')) return undefined;
+    if (String(execution.name ?? '').startsWith('kanban_')) return 'standalone-pt: 独立评审模式不使用看板工具';
+    return buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+  };
 }
 
 export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execution: { name?: string; arguments?: unknown; agent?: unknown }) => string | undefined {
@@ -626,7 +1153,8 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
       if (name === 'kanban_complete' || name === 'kanban_block' || name === 'kanban_comment' || name === 'kanban_heartbeat' || name === 'kanban_create') {
         return 'standalone-dt: 独立评审模式不使用看板工具';
       }
-      if (name === 'bash' || name === 'run_code' || name === 'write' || name === 'edit') {
+      if (DIRECT_WRITE_TOOLS.has(name)) return 'standalone-dt: 独立评审只读，禁止直接写入或编辑文件';
+      if (name === 'bash' || name === 'write' || name === 'edit') {
         const args = execution?.arguments ?? {};
         // 扩权参数教学拦截：独立评审只读无扩权场景，宿主 bash/write/edit schema 仍广播
         // sandbox_permissions/justification（组合层行为，会话层改不掉），模型重试惯性带参
@@ -634,8 +1162,8 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
         if (args && typeof args === 'object' && ESCALATION_PARAM_KEYS.some((k) => (args as Record<string, unknown>)[k] !== undefined)) {
           return 'standalone-dt: 独立评审为只读会话——不要传 sandbox_permissions/justification 扩权参数（会触发宿主沙箱校验错误）；去掉该参数后重试';
         }
-        if (name === 'bash' || name === 'run_code') {
-          const cmd = String((args as Record<string, unknown>)['command'] ?? (args as Record<string, unknown>)['code'] ?? '');
+        if (name === 'bash') {
+          const cmd = String((args as Record<string, unknown>)['command'] ?? '');
           if (cmd) {
             const segments = cmd.split(/\s*(?:&&|\|\||;|\||\n)\s*/);
             for (const seg of segments) {
@@ -644,11 +1172,12 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
               const verb = m?.[1];
               // 反选：仅禁变更动词与双态动词的变更子形态；提取不到动词 fail-closed 拒
               if (!verb || GIT_MUTATION_VERBS.has(verb)) return STANDALONE_GIT_DENY;
+              if (hasGitWriteOutputOption(seg, m!)) return STANDALONE_GIT_DENY;
               const sub = dualVerbGitDenyReason(verb, seg.slice((m!.index ?? 0) + m![0].length), STANDALONE_GIT_DENY);
               if (sub) return sub;
             }
           }
-          const baseReason = buildReadOnlyWriteGuard(header.cwd || '/')(execution);
+          const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true })(execution);
           if (baseReason) return baseReason;
         }
         return undefined;
@@ -656,7 +1185,8 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
       if (name === 'wiki_write') {
         const args = execution?.arguments ?? {};
         const pagePath = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['pagePath'] ?? '' : '');
-        if (!isStandaloneReviewNamespacePath(pagePath)) return 'wiki-write-outside-reviews-namespace: 独立评审仅可写 projects/<repo>/reviews/<主题>-<日期>/';
+        const prefix = deps.getPagePrefix?.() ?? 'projects/';
+        if (!pagePath.startsWith(prefix) || !isStandaloneReviewNamespacePath('projects/' + pagePath.slice(prefix.length))) return 'wiki-write-outside-reviews-namespace: 独立评审仅可写当前 KB 前缀的 reviews 命名空间';
         return undefined;
       }
       return undefined;
@@ -679,7 +1209,7 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
 
 /** 独立评审工具全局注册：ocr_review + wiki 三原语（wiki_read/wiki_search/wiki_write）。
  *  独立评审不经 agent-runner 角色组合，角色工具面不存在，故在插件全局 ctx 注册；
- *  caller 固定 actor='dt'（can('wiki-write','dt')=true），wiki_write 的会话级收紧由
+ *  caller 从 exec.agent 解析实际身份，wiki_write 的会话级收紧由
  *  buildStandaloneDtGuard 完成（链上组合会话/swarm 主会话/W preset 会话放行，
  *  main/未知 GUI 拒绝）。
  *  wiki 客户端按 kbMode 构造（与 registerMainSessionTools 同源：remote 优先 ctx.get('wiki')
@@ -688,18 +1218,58 @@ export function buildStandaloneDtGuard(deps: StandaloneDtGuardDeps = {}): (execu
  *  工具边界只放行 projects/... 命名空间——双锁死（任何路径都写不进）。与链上 DT local
  *  行为一致（走 skill/fs 工具而非 wiki 原语）；wiki_read/wiki_search 不受写路径白名单
  *  约束，照常注册。
- *  registry 缺失（测试裸 Context）→ return，与 registerMainSessionTools 同款防御。 */
-export function registerStandaloneReviewerTools(ctx: Context, configProvider: ConfigProvider): void {
-  const registry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
-  if (!registry) return; // 测试裸 Context 无 tools 服务，跳过注册
-  registry.register(buildOcrReviewTool({})); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
-  const kbMode = configProvider.mode;
-  const wiki = (kbMode === 'local'
-    ? new LocalWikiClient(ensureLocalKbRoot())
-    : ((ctx.get('wiki') as WikiVaultClient | undefined) ?? new WikiVaultClient(() => configProvider.getEffective().wikiVault))) as WikiVaultClient;
-  const caller = () => ({ actor: 'dt' as const });
-  for (const tool of buildWikiTools(wiki, caller)) {
-    if (kbMode === 'local' && (tool as { name?: string }).name === 'wiki_write') continue;
-    registry.register(tool);
+ *  registry 缺失会阻止 dispatcher 启动，避免无守卫的独立评审工具面。 */
+export function registerStandaloneReviewerTools(
+  ctx: Context,
+  configProvider: ConfigProvider,
+  holdDisposer?: (dispose: () => void) => void,
+): () => void {
+  const registry = ctx.get('tools') as { register(def: ToolDefinition): () => void } | undefined;
+  if (!registry || typeof registry.register !== 'function') throw new Error('standalone reviewer tool registry unavailable');
+  const disposers: Array<() => void> = [];
+  let disposed = false;
+  const disposeRegisteredTools = (): void => {
+    if (disposed) return;
+    let failed = false;
+    let firstError: unknown;
+    for (let index = disposers.length - 1; index >= 0; index--) {
+      try {
+        disposers[index]!();
+        disposers.splice(index, 1);
+      }
+      catch (error) { if (!failed) { failed = true; firstError = error; } }
+    }
+    disposed = disposers.length === 0;
+    if (failed) throw new Error('standalone reviewer tool disposal failed: ' + String(firstError));
+  };
+  holdDisposer?.(disposeRegisteredTools);
+  const register = (definition: ToolDefinition): void => {
+    const dispose = registry.register(guardToolDefinition(definition));
+    if (typeof dispose !== 'function') throw new Error('standalone reviewer tool registration returned no disposer');
+    disposers.push(dispose);
+  };
+  const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
+    ? { actor: 'dt' } // Bare direct-call compatibility for tests.
+    : resolveCaller(exec, undefined, ctx);
+  try {
+    register(buildOcrReviewTool({
+      getCaller: caller,
+      emitProgress: (event) => {
+        (ctx as unknown as { emit?: (name: string, payload: unknown) => void }).emit?.('tool/progress', event);
+      },
+    })); // 目标仓库同链上路径：repo 参数 → 会话工作目录（见 ocr-review-tools）
+    const kbMode = configProvider.mode;
+    const wiki = (kbMode === 'local'
+      ? new LocalWikiClient(ensureLocalKbRoot())
+      : ((ctx.get('wiki') as WikiVaultClient | undefined) ?? new WikiVaultClient(() => configProvider.getEffective().wikiVault))) as WikiVaultClient;
+    for (const tool of buildWikiTools(wiki, caller, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/')) {
+      if (kbMode === 'local' && (tool as { name?: string }).name === 'wiki_write') continue;
+      register(tool);
+    }
+  } catch (error) {
+    try { disposeRegisteredTools(); }
+    catch (cleanupError) { console.error('[dsh-swarm] partial standalone reviewer tool rollback failed: ' + String(cleanupError)); }
+    throw error;
   }
+  return disposeRegisteredTools;
 }

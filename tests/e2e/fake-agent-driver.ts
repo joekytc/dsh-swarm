@@ -4,6 +4,7 @@ import { handlePlanRoute, handleOpenspecRoute, OPENSPEC_FIRST_CARD } from '../..
 import { validatePlanningChecklist, type PlanningChecklist } from '../../src/domain/planning-checklist.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import type { Task } from '../../src/domain/types.js';
+import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 
 // v2 阶段序：p → (pt, 按需) → w2 → d → dt → w3（旧 W1 预取/补充阶段已断代）。
 const STEPS: Array<{ assignee: Task['assignee']; mode: Task['mode'] }> = [
@@ -12,11 +13,30 @@ const STEPS: Array<{ assignee: Task['assignee']; mode: Task['mode'] }> = [
   { assignee: 'dt', mode: 'review-impl' }, { assignee: 'w', mode: 'kb' },
 ];
 
+const CAPABILITIES: CapabilitySnapshot = {
+  openspec: { layout: true, validator: 'local', state: 'available' },
+  skills: { installed: [], state: 'degraded' },
+  presets: { registered: ['kanban-v'], state: 'available' },
+  mcp: { tapd: false, semble: false, codegraph: false },
+  ocr: { available: false, mode: 'degraded', state: 'degraded' },
+};
+
 const CHECKLIST: PlanningChecklist = {
   spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
   manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
   clarifications: [{ q: '目的?', a: 'A' }], doubts: [],
   sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
+  tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
+  capabilities: CAPABILITIES,
+};
+
+/** 0.5.2：/openspec: 新链一律 checklist contract v1（handleOpenspecRoute 硬编码）——
+ *  驱动的 P 交付必须携带合同（P 闸硬校验），W3 报告 tasks 条目带 ref（渲染层分版校验）。
+ *  本驱动用合成合同（无真实文件：裸 svc 无生命周期钩子，机械核对由 provider 级 E2E 覆盖）。 */
+const E2E_CONTRACT = {
+  checklistContractVersion: 1 as const,
+  artifactsPath: '/ws/openspec/changes/e2e-change',
+  tasksPath: '/ws/openspec/changes/e2e-change/tasks.md',
 };
 
 /** 模拟：主会话触发规划/批准 + 领域层按 v2 逐阶段创建与执行。
@@ -62,13 +82,18 @@ export async function runFullChain(
         tasks.push(t);
         return { chainId, tasks, wiki };
       }
-      await svc.completeTask(t.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: 'projects/x' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
+      // 首个 w:kb = W2（KB 中转）；第二个 = W3（收尾）
+      const isW3 = tasks.filter((x) => x.assignee === 'w' && x.mode === 'kb').length > 0;
+      const report = isW3 ? { report: {
+        requirement: 'e2e', status: 'delivered', branch: 'feat/x', acceptance: 'ok', verification: 'vitest 1 passed',
+      } } : {};
+      await svc.completeTask(t.id, { summary: 'synced', metadata: { kb_url: 'http://mock/#/page/projects/x', page_path: 'projects/x', ...report }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
     } else if (step.assignee === 'p') {
       const ptDecision = opts.ptNeeded ? { needed: true, reason: '涉及多模块接口改动' } : { needed: false };
-      await svc.completeTask(t.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: ptDecision }, completedAt: Date.now() }, 'p', { boundTaskId: t.id });
+      await svc.completeTask(t.id, { summary: 'plan', metadata: { artifacts_path: E2E_CONTRACT.artifactsPath, pt_decision: ptDecision, checklist_contract: E2E_CONTRACT }, completedAt: Date.now() }, 'p', { boundTaskId: t.id });
     } else if (step.assignee === 'd') {
       // v2 D=执行者：complete 必须带 git 产物证据（changed_files + commit_hash/push）与 TDD 声明（tdd.test_files）
-      await svc.completeTask(t.id, { summary: 'impl', metadata: { changed_files: ['auth.ts'], verification: ['pytest'], commit_hash: 'deadbeef', push: true, tdd: { test_files: ['tests/test_auth.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: t.id });
+      await svc.completeTask(t.id, { summary: 'impl', metadata: { changed_files: ['auth.ts'], verification: ['pytest'], commit_hash: 'deadbeef', push: true, worktree_dir: '/ws/.worktrees/feature', tdd: { test_files: ['tests/test_auth.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: t.id });
     } else if (step.assignee === 'pt') {
       await svc.completeTask(t.id, { summary: 'reviewed', metadata: { artifacts_path: '/ws/plan.md', review_evidence: { verdict: 'pass', issues: [] } }, completedAt: Date.now() }, 'pt', { boundTaskId: t.id });
     } else if (step.assignee === 'dt') {

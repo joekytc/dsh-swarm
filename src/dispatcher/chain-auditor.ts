@@ -6,9 +6,13 @@ import type { AuditEvidence, Task } from '../domain/types.js';
 import { eventType, isRunCodeDispatchEvent, toolArgs, toolName } from './session-events.js';
 import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
+import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { contractW3PublicationBlockers, isV2W3Task } from '../domain/review-target.js';
+import type { ArtifactReadabilityVerdict } from '../domain/review-target.js';
+import type { BoardState } from '../domain/types.js';
 
 /**
- * 链完成验收核对：Chain(completed) 时核对主会话是否越权写工作区产物。
+ * W3 执行收尾核对：合入确认前核对主会话是否越权写工作区产物。
  *
  * 数据源（修复「评估项目只读排查 run_code 被误判为越权写产物」）：
  * 1. 主会话会话事件扫描（primary，尽力而为）：枚举活 agent 注册表（ctx.agents.list），
@@ -21,8 +25,8 @@ import { headerPresetOf } from './session-preset.js';
  *    b. 行为判定：run_code 按实际派发子调用（新旧宿主双名 tool/code-dispatch[-start] /
  *       tool/ptc-dispatch[-start]，经 rootCallId 关联外层调用）判定是否真的发生写，而非把
  *       run_code 一律视为写；
- *    c. 只读排除：bash 命令 / 兜底 code 字符串仅当含写操作标记（BASH_WRITE_RE）且
- *       含 workspacesRoot 路径时才计为写证据；纯只读排查（ls/cat/glob/read/grep）不产生证据。
+ *    c. 只读排除：bash 命令 / 兜底 code 字符串仅当含写操作标记（BASH_WRITE_RE ∪ 语言工具链标记
+ *       AUDIT_TOOLCHAIN_RE）且含 workspacesRoot 路径时才计为写证据；纯只读排查（ls/cat/glob/read/grep）不产生证据。
  * 2. 产物归属核对（fallback，机械可测）：枚举 workspaces/<chainId>/ 下条目；
  *    角色 agent 只写各自任务工作区（workspaces/<chainId>/<taskId>/），
  *    链工作区根下非任务 id 的条目 = 无主产物（疑似主 agent 越权写）→ 证据。
@@ -36,6 +40,7 @@ export interface ChainAuditorPresetDeps {
 export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   kanban: KanbanService;
   workspacesRoot: string;
+  verifyPublication?: (state: BoardState, taskId: string) => Promise<boolean>;
   /** 活 agent 注册表快照（dispatcher 注入 ctx.agents.list 的适配）；测试可伪造。 */
   listLiveAgents?: () => Array<{
     id: string;
@@ -43,21 +48,37 @@ export interface ChainAuditorDeps extends ChainAuditorPresetDeps {
   }>;
 }
 
-/** 直接写工具（无条件视为写能力；只读工具如 read/glob/grep 不算）。 */
-const DIRECT_WRITE_TOOLS = new Set(['write', 'edit', 'rm', 'mv', 'cp', 'mkdir', 'mkfile']);
+/**
+ * Reports terminal v2 W3 pages unless formal D/DT sources and a verified publication are projected.
+ *
+ * `artifactReadability` carries the caller's verdict for the accepted
+ * ReviewResult artifact of each W3 task. A caller that cannot establish the
+ * verdict leaves it unset, and the artifact condition then fails closed.
+ */
+export function contractPublicationAuditEvidence(
+  state: BoardState,
+  chainId: string,
+  artifactReadability?: ReadonlyMap<string, ArtifactReadabilityVerdict>,
+): AuditEvidence[] {
+  if (state.chains.get(chainId)?.executionContractVersion !== 2) return [];
+  const tasks = [...state.tasks.values()].filter(task => task.chainId === chainId);
+  return tasks
+    .filter(task => task.status === 'done' && isV2W3Task(state, task))
+    .flatMap(task => {
+      const publication = state.contracts?.publications.get(task.id);
+      const sourceBlockers = contractW3PublicationBlockers(state, task.id, artifactReadability?.get(task.id) ?? 'unknown');
+      const verifiedPublication = publication?.phase === 'w3' && publication.taskId === task.id
+        && publication.sourceRefs.length > 0 && publication.result.complete === true;
+      if (verifiedPublication && sourceBlockers.length === 0) return [];
+      return [{
+        source: 'contract-publication',
+        detail: 'V2 W3 lacks an independently verifiable accepted D/DT source and verified publication record; chain-final status is unverified',
+        paths: [task.id],
+      }];
+    });
+}
 
-/** run_code：写能力载体，需结合派发子调用判定。 */
-const CODE_RUN_TOOLS = new Set(['run_code']);
-
-/** bash 命令中的写操作标记（写证据启发式；ls/cat/grep/git status 等只读不算）。
- *  重定向标记用 \s>>?（要求 > 前有空白），避免把 2>/dev/null、2>&1 等只读 stderr 重定向误判为写。
- *  git 细化（2026-09-08）：merge(?!-base) 防 merge-base 查询被误判；tag 只认带非 -l/-n 参数的
- *  变更形态（tag -l/-n/裸 为列表查询），两份正则（toolsets/chain-auditor）改动须同步。 */
-const BASH_WRITE_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake)\b|\bgit\s+(?:add|commit|push|mv|rm|checkout\s+-b|switch\s+-c|worktree\s+add|merge(?!-base)|rebase|reset|clean|restore|tag\s+(?!-l\b|-n\b)\S+|remote\s+add)\b|\bpnpm\s+(?:add|install|remove|update|link)\b|\bnpm\s+(?:i|install|add|remove|uninstall|update)\b|\byarn\s+(?:add|remove)\b|\bbun\s+(?:add|install|remove)\b|\bsed\s+-i\b|\bperl\s+-i\b|\s>>?)/i;
-
-/** run_code/兜底 code 字符串中的 Python 写 API 标记（audit 补 open( 兜底）。
- *  open() 写模式精确版（读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
-const PY_CODE_WRITE_RE = /(?:\bopen\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+/** 写标记定义见 src/domain/write-markers.ts（护栏与审计共用）。 */
 
 interface SubDispatch { name: string; arguments: Record<string, unknown> }
 
@@ -86,9 +107,11 @@ function dataField(e: unknown, key: string): unknown {
   return d?.[key];
 }
 
-/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；含 Python 写 API 标记）。 */
+/** 文本是否含写操作标记（bash 命令 / 兜底 code 字符串共用；定义见 src/domain/write-markers.ts，
+ *  覆盖 bash 写动词与 JS/Python 文件写 API）。审计侧额外并入语言工具链标记（mvn/go/pip/flutter…）：
+ *  这些动词只在链审计里算写能力，不进只读护栏（否则 DT 在 Go/Flutter 项目无法跑测试取证）。 */
 function hasWriteMarker(text: string): boolean {
-  return BASH_WRITE_RE.test(text) || PY_CODE_WRITE_RE.test(text);
+  return BASH_WRITE_RE.test(text) || CODE_WRITE_RE.test(text) || AUDIT_TOOLCHAIN_RE.test(text);
 }
 
 /** 判定单个工具调用是否构成写证据（行为判定 + 只读排除）。
@@ -187,10 +210,12 @@ export class ChainAuditor {
     session?: { events: unknown[]; header?: { cwd?: string; agentPreset?: string } };
   }>;
   private readonly readPreset: (agent: unknown) => string;
+  private readonly verifyPublication?: ChainAuditorDeps['verifyPublication'];
 
   constructor(deps: ChainAuditorDeps) {
     this.kanban = deps.kanban;
     this.workspacesRoot = deps.workspacesRoot;
+    this.verifyPublication = deps.verifyPublication;
     this.listLiveAgents = deps.listLiveAgents ?? (() => []);
     this.readPreset = deps.readPreset ?? headerPresetOf;
   }
@@ -217,6 +242,21 @@ export class ChainAuditor {
       const hit = sessionWriteEvidence(String(agent.id), this.workspacesRoot, sessionEvents);
       if (hit) evidence.push(hit);
     }
+    const publicationState = await this.kanban.snapshot();
+    // The audit establishes the artifact readability verdict for every terminal
+    // v2 W3: its publication check reads the accepted ReviewResult artifact and
+    // compares the digest. The structural check cannot read the artifact itself,
+    // so the verdict is injected instead of guessed.
+    const artifactReadability = new Map<string, ArtifactReadabilityVerdict>();
+    for (const task of publicationState.tasks.values()) {
+      if (task.chainId !== chainId || task.status !== 'done' || !isV2W3Task(publicationState, task)) continue;
+      let verified = false;
+      if (this.verifyPublication) {
+        try { verified = await this.verifyPublication(publicationState, task.id); } catch { verified = false; }
+      }
+      artifactReadability.set(task.id, verified ? 'verified' : 'unreadable');
+    }
+    evidence.push(...contractPublicationAuditEvidence(publicationState, chainId, artifactReadability));
     // 源 2：产物归属核对——链工作区根下非任务 id 的无主条目
     const orphan = await this.reconcileArtifacts(chainId);
     if (orphan.length > 0) {

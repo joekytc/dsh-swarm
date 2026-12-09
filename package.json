@@ -1,7 +1,7 @@
 {
   "name": "@joekytc/dsh-swarm",
-  "version": "0.5.1",
-  "description": "A governed swarm of six specialist DSH agents (orchestrator, planner, knowledge-base bridge, developer and two reviewers) that turns a requirement into a strict phase pipeline with machine-verified delivery evidence, review-gated merges, a full audit-log event stream and a live kanban tab; design inspired by the Hermes Agent kanban",
+  "version": "0.5.3",
+  "description": "A governed swarm of six specialist DSH agents (orchestrator, planner, knowledge-base bridge, developer and a plan reviewer and a delivery reviewer) that turns a requirement into a strict phase pipeline with machine-verified delivery evidence, review-gated merges, a full audit-log event stream and a live kanban tab; design inspired by the Hermes Agent kanban",
   "license": "MIT",
   "author": "joekytc",
   "repository": {
@@ -40,11 +40,10 @@
   },
   "exports": {
     ".": {
-      "types": "./lib/types/index.d.ts",
+      "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
     "./client": {
-      "types": "./lib/types/client/index.d.ts",
       "default": "./lib/client.js"
     },
     "./package.json": "./package.json"
@@ -69,7 +68,9 @@
     "@deepseek-ai/dsh-client-ui-conversation": "~0.1.7-rc.2 || ^0.2.0-rc.2",
     "@deepseek-ai/dsh-credentials": "~0.1.7-rc.2 || ^0.2.0-rc.2",
     "@deepseek-ai/dsh-persona": "~0.1.7-rc.2 || ^0.2.0-rc.2",
+    "@deepseek-ai/dsh-scope": "^0.2.0-rc.2 || ^0.2.1-rc.2",
     "@deepseek-ai/dsh-session": "~0.1.7-rc.2 || ^0.2.0-rc.2",
+    "@deepseek-ai/dsh-shell": "~0.1.7-rc.2 || ^0.2.0-rc.2",
     "@deepseek-ai/dsh-tool-bash": "~0.1.7-rc.2 || ^0.2.0-rc.2",
     "@deepseek-ai/dsh-tool-fs": "~0.1.7-rc.2 || ^0.2.0-rc.2",
     "@deepseek-ai/dsh-tool-fs-search": "~0.1.7-rc.2 || ^0.2.0-rc.2",

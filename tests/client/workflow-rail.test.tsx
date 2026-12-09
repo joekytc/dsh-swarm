@@ -1,10 +1,28 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { useState } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { WorkflowRail } from '../../client/WorkflowRail.js';
 import { deriveWorkflowBoard, type ChainFilter } from '../../client/workflow-model.js';
 import { workflowFixture } from './workflow-fixtures.js';
+import { setSessionsService } from '../../client/session-bridge.js';
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client';
+
+function fakeSessions(ids: string[], open: ReturnType<typeof vi.fn> = vi.fn()): ISessions {
+  const byId = Object.fromEntries(ids.map((id) => [id, { id, displayTitle: id, running: false, blank: false, updatedAt: 0 }]));
+  const search = vi.fn(async (_query: string, _signal: AbortSignal) => ({
+    ok: true as const,
+    value: { items: [], hasMore: false },
+  }));
+  return { open, list: { getSnapshot: () => ({ ids, byId, phase: 'ready' }), subscribe: () => () => {} }, search } as unknown as ISessions;
+}
+
+const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+beforeEach(() => { actEnvironment.IS_REACT_ACT_ENVIRONMENT = true; });
+afterEach(() => {
+  setSessionsService(null);
+  delete actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+});
 
 const views = () => deriveWorkflowBoard(workflowFixture(), { selectedTaskId: null, now: 10_000 });
 
@@ -16,6 +34,92 @@ function railProps(over: Partial<Parameters<typeof WorkflowRail>[0]> = {}) {
 }
 
 describe('WorkflowRail', () => {
+  it('offers a closeout retry only after an issue and displays retry failure', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    fixture.auditWarnings.set('ch_running', {
+      evidence: [{ source: 'contract-publication', detail: 'page unavailable', paths: [] }],
+      warnedAt: 1, warnedSeq: 1,
+      confirmedAt: null,
+      confirmedBy: null,
+      confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
+    });
+    const onRetryCloseout = vi.fn(async () => { throw new Error('still unavailable'); });
+    render(<WorkflowRail {...railProps({
+      chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
+      onRetryCloseout,
+    })} />);
+    fireEvent.click(screen.getByRole('button', { name: '重试收尾' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('still unavailable');
+    expect(onRetryCloseout).toHaveBeenCalledWith('ch_running');
+  });
+
+  it('shows the persisted remote uncertainty on the chain', () => {
+    const fixture = workflowFixture();
+    fixture.events.push({ seq: 200, chainId: 'ch_running', taskId: 't_d', kind: 'chain/closeout-stage', author: 'system', at: 200, payload: {
+      stage: 'remote-uncertain', binding: { repoDir: '/repo', targetBranch: 'dev', featureBranch: 'feature', worktreeDir: '/work', deliveryCommit: 'abc' },
+    } });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getByText('远端合入结果待核验')).toBeTruthy();
+  });
+
+  it('主 Agent 会话入口打开需求澄清会话且不触发链折叠', () => {
+    const fixture = workflowFixture();
+    const chain = fixture.chains.get('ch_running')!;
+    chain.ownerSessionId = 'clarify-chain-session';
+    const onToggleChain = vi.fn();
+    const open = vi.fn();
+    setSessionsService(fakeSessions(['clarify-chain-session'], open));
+    const onOpenView = vi.fn();
+    const collapsedChainIds = new Set(['ch_running']);
+
+    render(<WorkflowRail {...railProps({
+      chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
+      collapsedChainIds, onToggleChain, onOpenView,
+    })} />);
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    expect(title.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect(open).toHaveBeenCalledWith('clarify-chain-session');
+    expect(onOpenView).toHaveBeenCalledWith('chat', 'clarify-chain-session');
+    expect(onToggleChain).not.toHaveBeenCalled();
+    expect(title.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('存量逻辑别名不猜测目标，也不弹窗，只提示无法直接跳转', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.ownerSessionId = 'session_main';
+    const open = vi.fn();
+    const sessions = fakeSessions(['main-session-1'], open);
+    setSessionsService(sessions);
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('没有可直接打开的主 Agent 会话 ID');
+    expect(open).not.toHaveBeenCalled();
+    expect(sessions.search).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: '选择主 Agent 会话' })).toBeNull();
+  });
+
+  it('宿主导航抛错时用 toast 提示', async () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.ownerSessionId = 'main-session-1';
+    const open = vi.fn(() => { throw new Error('navigation failed'); });
+    setSessionsService(fakeSessions(['main-session-1'], open));
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+
+    const title = screen.getByRole('button', { name: /用户登录重构/ });
+    fireEvent.click(within(title.closest('section')!).getByRole('button', { name: '会话' }));
+
+    expect((await screen.findByRole('status')).textContent).toContain('打开会话失败');
+    expect(open).toHaveBeenCalledWith('main-session-1');
+  });
+
   it('expands the active chain and leaves a blocked warning visible when collapsed', () => {
     const fixture = workflowFixture();
     fixture.tasks.get('t_d')!.title = '实现认证中间件';
@@ -97,6 +201,15 @@ describe('WorkflowRail', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认恢复' }));
     expect(await screen.findByText(/编排器将继续推进/)).toBeTruthy();
     expect(onReopenChain).toHaveBeenCalledWith('ch_blocked', '人工裁决恢复原链');
+  });
+
+  it('shows a pending merge state without a manual confirmation button', () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getAllByText('合入待处理').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByRole('button', { name: '确认合入' })).toBeNull();
   });
 
   it('恢复请求在途：按钮显示「恢复中…」且禁用（防重复提交）', () => {
@@ -213,17 +326,33 @@ describe('WorkflowRail', () => {
     expect(screen.getByText(/不可恢复/)).toBeTruthy(); // 弹窗未关
   });
 
-  it('shows audit warning line + confirm button for unconfirmed completed chain', () => {
+  it('retains the audit warning and manual disposition for V2', () => {
     const fixture = workflowFixture();
+    fixture.chains.get('ch_done')!.executionContractVersion = 2;
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: '主 agent 疑似越权写工作区产物', paths: ['/x/leak.md'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     const onConfirmAudit = vi.fn();
-    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit: onConfirmAudit as never })} />);
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit })} />);
     expect(screen.getByText(/越权写/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /确认产物归属/ }));
     expect(onConfirmAudit).toHaveBeenCalledWith('ch_done');
+  });
+
+  it('shows publication evidence failure without labelling it as unauthorized writes or offering artifact confirmation', () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_done')!.executionContractVersion = 2;
+    fixture.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'publication record unavailable', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
+    });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }), onConfirmAudit: vi.fn() })} />);
+    expect(screen.getByText(/contract-publication：publication record unavailable/)).toBeTruthy();
+    expect(screen.queryByText(/越权写/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /确认产物归属/ })).toBeNull();
   });
 
   it('hides the audit warning once confirmed', () => {
@@ -231,9 +360,22 @@ describe('WorkflowRail', () => {
     fixture.auditWarnings.set('ch_done', {
       evidence: [{ source: 'main-session-scan', detail: 'x', paths: ['/x'] }],
       warnedAt: 900, warnedSeq: 10, confirmedAt: 1000, confirmedBy: 'human', confirmedSeq: 11,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
     render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
     expect(screen.queryByText(/越权写/)).toBeNull();
+  });
+
+  it('renders a closed audit finding as a neutral note instead of a blocking warning', () => {
+    const fixture = workflowFixture();
+    fixture.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'contract-publication', detail: 'publication record unavailable', paths: ['t_w3'] }],
+      warnedAt: 900, warnedSeq: 10, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: 1000, resolvedSeq: 11, resolvedBy: 'system',
+    });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    expect(screen.getByText(/审计复核通过/)).toBeTruthy();
+    expect(screen.queryByText(/publication record unavailable/)).toBeNull();
   });
 
   it('highlights the related path cards of the selected chain only', () => {
@@ -263,8 +405,8 @@ describe('WorkflowRail', () => {
       );
     };
     render(<Wrapper />);
-    // 四个筛选 chip 都在
-    for (const label of ['执行中', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
+    // 五个筛选 chip 都在
+    for (const label of ['执行中', '合入待处理', '阻塞', '失败', '已完成']) expect(screen.getByRole('button', { name: label })).toBeTruthy();
     // 默认全部显示（ch_running + ch_blocked + ch_done 均可见，ch_archived 隐藏）
     expect(screen.getByText('用户登录重构')).toBeTruthy();
     expect(screen.getByText('对话导出失败修复')).toBeTruthy();

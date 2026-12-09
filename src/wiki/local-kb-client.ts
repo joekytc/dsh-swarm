@@ -2,11 +2,21 @@
 // 本地 KB 客户端（llm-wiki 目录结构）：与 WikiVaultClient 同构的 search/read/write 面，
 // local 模式下替换注入（planning 工具 / kb-linkage / memory-recall 复用既有逻辑，零分支扩散）。
 // 排序原则：相关性优先 7 : 新鲜度 3（0.7*scoreNorm + 0.3*mtimeNorm）。
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, statSync, existsSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
 import { join, dirname, resolve, sep } from 'node:path';
 import { WikiError, type WikiSearchResult } from './wiki-vault-client.js';
 import { isInsideKbRoot } from './local-kb.js';
 import { assertLocalKbPagePath } from './page-path.js';
+
+/** Proven ENOENT from this client's validated local page read; no HTTP status is implied. */
+export class LocalKbPageNotFoundError extends WikiError {
+  readonly pagePath: string;
+  constructor(pagePath: string) {
+    super('kb-rejected', undefined, `kb-rejected: page not found: ${pagePath}`);
+    this.name = 'LocalKbPageNotFoundError';
+    this.pagePath = pagePath;
+  }
+}
 
 export class LocalWikiClient {
   readonly baseUrl = '';
@@ -32,12 +42,12 @@ export class LocalWikiClient {
     return { path: pagePath };
   }
 
-  async read(pagePath: string): Promise<{ rawMd: string }> {
+  async read(pagePath: string): Promise<{ path: string; rawMd: string }> {
     const t = this.abs(pagePath);
-    if (!existsSync(t)) throw new WikiError('kb-rejected', undefined, `kb-rejected: page not found: ${pagePath}`);
     try {
-      return { rawMd: readFileSync(t, 'utf8') };
+      return { path: pagePath, rawMd: readFileSync(t, 'utf8') };
     } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new LocalKbPageNotFoundError(pagePath);
       throw new WikiError('kb-unreachable', undefined, `kb-unreachable: local KB read failed: ${String(err)}`);
     }
   }

@@ -99,7 +99,7 @@ Lead: Chain created (ch_…), live progress on the kanban tab (Conversation → 
 ```
 
 - **Kanban**: the third tab of the conversation center (Conversation → Trajectory → Kanban). Click a card for Overview / Trajectory / Handoff / Spec / Comments.
-- **Completion**: when a chain completes, the system audits the workspace and (for D chains) automatically merges the feature branch into the spec-declared target branch. An audit warning blocks the final wrap-up until you confirm ownership in the GUI — it does not gate the merge.
+- **Completion**: after W3, D chains wait for a human to review the change and confirm the merge in the GUI with a required reason. Only then does the system merge the feature branch into the confirmed target branch and attempt a safe fast-forward of the main worktree. Merge, cleanup, or fast-forward problems stay visible for manual handling; startup never merges automatically. The system audits the workspace before requesting confirmation; an audit warning does not gate the merge.
 - **Progress**: just ask "how is it going?" — the lead reports from real kanban lookups and relays blocking reasons faithfully.
 
 ---
@@ -156,9 +156,6 @@ The 「模型链」 (model chain) card in the config panel: **every role gets it
 | `prefixRoutes.send` | `/sms` | Free-delivery prefix (DM with `-s`) |
 | `memory.enabled` | `true` | Memory recall index; `false` makes `planning_memory_recall` return a disabled notice |
 | `memory.maxIndexEntries` | `8` | Max recalled memory entries (1–20) |
-| `ui.enabled` | `true` | Declared switch; not consumed yet — the tab registers unconditionally |
-| `ui.contentMinWidth` | `715` | Declared lower width bound (px); not consumed by the client yet — the tab follows the host conversation width |
-| `ui.contentMaxWidth` | `780` | Declared upper width bound (px); not consumed by the client yet |
 | `ui.sseHeartbeatSeconds` | `20` | SSE heartbeat interval |
 | `gates.enabled` | `true` | TDD measurement gate; `false` → silent skip (no event) |
 | `gates.timeoutMs` | `600000` | Per-command gate timeout (ms), SIGKILL at the deadline |
@@ -242,8 +239,8 @@ Six roles are dispatched by the scheduler as one-shot agent sessions (determinis
 | **P** | Planner | Reads spec + repo facts (incl. read-only self-checks), writes an OpenSpec implementation plan, opts into PT via `pt_decision.needed`. Never executes. | Task tools + spec view, read-only (writes only `openspec/changes/`) |
 | **PT** | Plan reviewer | Read-only review of P's plan (requirements alignment, completeness, logic). Outputs verdict + issues. | Task tools + spec view, **read-only ToolGuard** |
 | **W** | Knowledge officer | W2/W3 KB sync (`w:kb`). Never touches code/git. | Task tools + `wiki_search/read/write` (remote) / `skill`→llm-wiki (local) + `prefetch_file`/`prefetch_external`/`prefetch_kb` + read-only spec view |
-| **D** | Executor | The *only* role that writes code: worktree → implement → verify → `[AI-GEN]` commit → push feature branch (merging into the spec-declared target branch is done by the system only after DT passes). | Task tools + wiki read + bash/fs/run_code (full dev) + subagent (spawn/fork/list-agents) + goal |
-| **DT** | Implementation reviewer | Empirically verifies D's work (test/build/typecheck/diff/git + open-code-review), writes review page to KB. Read-only against the repo. | Task tools + wiki read/write (review namespace) + `ocr_review` + bash/fs/run_code, **read-only ToolGuard** |
+| **D** | Executor | The *only* role that writes code: worktree → implement → verify → `[AI-GEN]` commit → push feature branch (merging into the spec-declared target branch is done by the system only after DT passes). | Task tools + wiki read + bash/fs (full dev) + subagent (spawn/fork/list-agents) |
+| **DT** | Implementation reviewer | Empirically verifies D's work (test/build/typecheck/diff/git + open-code-review), writes review page to KB. Read-only against the repo. | Task tools + wiki read/write (review namespace) + `ocr_review` + bash/fs, **read-only ToolGuard** |
 
 ### Guardrails in detail
 
@@ -252,6 +249,13 @@ Six roles are dispatched by the scheduler as one-shot agent sessions (determinis
 `can(action, actor, task, { boundTaskId })` in `src/domain/permissions.ts`.
 "Bound" means the actor is the role agent session spawned for *that exact task*
 (`boundTaskId === task.id` and, for `complete`, also `actor === task.assignee`).
+
+For tool execution, the `human` actor requires a recognized `swarm` or `ptc` preset and a
+top-level session (`delegationDepth` absent or zero, and `origin` not `subagent`). Identity
+comes from live composition, session projection or header; the resolver never falls back to the
+configured default preset id, so an unresolvable preset grants no authority. Empty, custom and
+unknown presets fail closed. These main sessions and P
+can call `wiki_search`/`wiki_read`; neither receives `wiki_write` permission.
 
 | Action | V | P | W | D | PT | DT | Human | System |
 |---|---|---|---|---|---|---|---|---|
@@ -269,7 +273,7 @@ Six roles are dispatched by the scheduler as one-shot agent sessions (determinis
 | update-title | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | delete-chain | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | wiki-write | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ (review ns) | ❌ | ❌ |
-| wiki-read | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ |
+| wiki-read | ❌ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ (main session) | ❌ |
 | prefetch | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | audit-confirm | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | create-rework-task | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
@@ -311,21 +315,63 @@ orchestrator never builds a downstream card on a blocked parent:
 
 D completes only with `tdd` — `test_files` (with `test_first`) or `skipped.reason`
 (XOR, `delivery-evidence.ts`). DT's `review_evidence` must carry `tdd`; whenever
-`tdd.test_files` are declared the runner must be `vitest` (`test.runner`), and on a
-`pass` verdict `test_first === true` must hold (`review-evidence.ts`). This makes
-"tests actually ran, and were written first" a machine-checked property rather than
-a claim.
+`tdd.test_files` are declared, `test.runner` must match D's `tdd.runner`; if a legacy
+D handoff has no runner, DT must use the compatibility fallback `vitest`,
+and on a `pass` verdict `test_first === true` must hold (`review-evidence.ts`). This
+makes "tests actually ran, and were written first" a machine-checked property rather
+than a claim. The gate executes the declared command only when enabled and all
+preconditions pass; only a system `task/gate-passed` event proves it ran the D-declared
+command and accepted its result. `task/gate-skipped` or no event is unverified, while
+`task/gate-failed` may describe a preflight rejection or a command failure.
 
-#### Gate skip alarm & declaration cross-check 
+The handoff schema keeps `runner` optional for old cards. New D instructions require
+it for code changes, but the gate can still execute a valid `command` + `source` when
+an older declaration omits it. DT uses `vitest` only as its compatibility fallback
+when the D card has no runner declaration.
 
-A declaration that disagrees with the diff no longer passes the gate silently
-(three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
-without `worktree_dir`, and non-`d:execute` cards):
+#### Gate: real execution & declaration cross-check
 
-- **`task/gate-skipped` event** — a declared `tdd.skipped` is allowed when the diff is pure docs/config, or when the diff cannot be computed (conservative alarm-skip); both leave the event as an audit trail. Otherwise the gate **bounces** the card back (same session, agent fixes and re-completes).
-- **Declaration ↔ reality cross-check** — declaring `test_files` with no test-file change in the diff (stale-test handoff), an empty `test_files`, an invalid path, or a branch mismatch all **bounce** instead of silently skipping.
-- After 3 cumulative bounces the task is **blocked for human review** (`gave_up: gate bounced 3 times`).
-- Gate runs now archive raw output to `<storageDir>/gate-logs/<taskId>.log` (path is referenced in the gate event detail).
+When the gate is enabled and all preconditions pass, a `d:execute` card declaring
+`tdd.command` + `tdd.source` is checked by **executing the command** in the card's
+worktree through the host `ShellExecutor`; timeout and output caps are host-managed,
+while the execution policy remains `danger-full-access`.
+The gate compares Git common-dir identity with the declared target repository and
+uses the validated canonical worktree path. This binds which repository is targeted,
+but `workspaceRoot` is not a containment boundary: the command can still access host
+files and processes. Three pre-gates run first — the command must be
+argv-parsable (no shell constructs), `test_files` must be valid in-worktree relative
+paths, and `tdd.source` (the command's provenance, `<path>#<anchor>`) must be
+provable in that file: either the full command string, or `bin + first non-option
+argument`, or the `bin` together with the anchor's structural segments. The worktree
+branch is cross-checked too. Target authorization comes only from the sole
+`file-prefetch` attachment on the chain's approved SpecCard. The D body must contain
+exactly one absolute `TARGET_REPO` marker that resolves to the same path; a missing,
+ambiguous, unresolved, or mismatched source fails closed. The verdict uses structural
+execution facts: timeout takes priority and is environment-class; otherwise any
+non-empty signal is **bounce**, regardless of exit code; only a null exit code with no
+signal is environment-class. Every nonzero exit is **bounce**, including 126/127 and
+`command not found`; on exit 0, a strict failure mark is **bounce** and otherwise the
+result passes. A missing or rejected `ShellExecutor` call is environment-class.
+Output text cannot reclassify a nonzero exit.
+
+Three silent-skip modes remain, emitting no event: `gates.enabled=false`, a handoff
+without `worktree_dir`, and non-`d:execute` cards. The gate runs only when
+`gates.enabled=true` (default); setting it to `false` silently disables the gate and
+emits no event.
+
+The before/after worktree delta uses `git status --porcelain --untracked-files=no`:
+only tracked-file changes enter gate evidence; untracked files are ignored.
+
+Completion is single-flight per task: a concurrent second completion for the same
+task is rejected before it can run a duplicate gate. Different task IDs can complete
+concurrently. Within one DT evidence-replay invocation, identical worktree/command
+pairs share one execution; this deduplication does not cross invocations.
+
+- **`task/gate-skipped` event** — a declared `tdd.skipped` is allowed when the diff is pure docs/config, or when the diff cannot be computed (conservative alarm-skip); a diff carrying tests or code **bounces**. The **environment class** is skipped as well and is **not charged against D**: it does not consume the bounce budget, and its reason carries the per-task cumulative count (`环境类放行（本任务累计第 N 次）`) so a gate that keeps skipping stays visible. Legacy cards without `command`/`source` skip with an audit trail too.
+- **Declaration ↔ reality cross-check** — an empty `test_files`, an invalid path, a non-argv command, an unprovable `source`, or a branch mismatch all **bounce** instead of silently skipping. (Declaring `test_files` with no test-file change in the diff no longer bounces — the gate executes the command instead.)
+- After 3 cumulative bounces the task is **blocked for human review** (`gave_up: gate bounced 3 times`); bounces are counted per task.
+- Gate runs archive the raw output to `<storageDir>/gate-logs/<taskId>.log` (path is referenced in the gate event detail); a failed archive leaves the verdict untouched and the detail says `(log write failed)`.
+- The session-log trail (`session-evidence: …`, collected from the D session tree) is **recorded in the detail only** — it never changes the verdict.
 - `review_evidence.lint` must be a structured object (aligning with `build`/`typecheck`); `null`/scalars are rejected.
 
 #### Issue evidence check (PR2, opt-in)
@@ -424,8 +470,9 @@ When the mechanical chain-complete rule fires, two gates run in the
 Every state change is appended to `<storageDir>/events.jsonl`, one JSON event per
 line. The `seq` is assigned by the store (re-read from the file tail on every append
 as the last line's `seq` + 1) — append-only, except that a human chain delete purges
-that chain's lines and renumbers the remaining `seq` values. The **trajectory is the
-event log itself**; restart replays it to rebuild the board.
+that chain's lines; the remaining lines keep their original `seq` values (holes are
+not reclaimed), and the rewrite is atomic with a `.bak` backup of the previous file.
+The **trajectory is the event log itself**; restart replays it to rebuild the board.
 
 ```jsonc
 // one line in events.jsonl
@@ -527,7 +574,7 @@ flowchart TB
 
     subgraph Services ["services/"]
         PROVIDER["kanban-provider (gate + evidence wiring)"]
-        GATERUN["gate-runner / gate-evidence / evidence-replay"]
+        GATERUN["shell-runner / gate-evidence / evidence-replay"]
         OCRCLI["ocr-cli"]
         IMD["im-delivery"]
         CFG["config-provider"]
@@ -569,8 +616,8 @@ flowchart TB
   the role tool faces, main-session tools (`kanban_route` + read-only subset), and
   the `/kanban/*` HTTP/SSE bridge.
 - **Services** (`src/services/`) — provider wiring (`kanban-provider` installs the gate
-  and evidence-check hooks), the gate runner / evidence replay, `ocr-cli`, IM delivery
-  and the config provider; the scheduler itself (`src/dispatcher/dispatcher.ts`)
+  and evidence-check hooks), `shell-runner`, `gate-evidence`, `evidence-replay`,
+  `ocr-cli`, IM delivery and the config provider; the scheduler itself (`src/dispatcher/dispatcher.ts`)
   belongs to the Dispatcher layer.
 - **Dispatcher** (`src/dispatcher/`) — event wake, phase orchestration, one-shot
   agent runner (persona preset mounting, model candidate chain, ToolGuard
@@ -586,7 +633,7 @@ Quality gates (see `AGENTS.md`):
 
 ```bash
 npm run typecheck   # tsc -p tsconfig.json --noEmit  (0 errors)
-npm test            # vitest run  (all green)
+npm test            # run the Vitest suite
 npm run build       # tsc -p tsconfig.build.json + build:client (lib/client.js)
 ```
 

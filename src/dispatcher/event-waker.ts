@@ -1,11 +1,13 @@
 import type { KanbanEvent } from '../domain/types.js';
 import type { KanbanConfig } from '../config.js';
 
-type WakeImpl = (chainId: string) => Promise<void>;
+type WakeImpl = (chainId: string, acceptance: boolean) => Promise<void>;
 
 /** 监听 kanban 事件并唤醒 V 编排会话（去重：同一链路在途只唤醒一次）。 */
 export class EventWaker {
   private inFlight = new Set<string>();
+  private pendingWake = new Set<string>();
+  private pendingAcceptance = new Map<string, Array<{ resolve: () => void; reject: (error: unknown) => void }>>();
   private wakeImpl: WakeImpl = async () => {};
 
   constructor(_ctx: unknown, _config: KanbanConfig) {}
@@ -18,16 +20,47 @@ export class EventWaker {
     // chain/created 不再唤醒 V（V 不再处理旧 w1 预取阶段，等 /openspec: 建卡 + 批准后再行动）。
     // 2026-09-15 恢复能力：人工恢复（chain/reopened）与评审豁免（review/waived）同样唤醒 V，
     // 重入编排按最后一条 review 事件判定推进（否则恢复动作后无人推进 = 恢复形同虚设）。
+    // Task 8A：人工验收的结论同样唤醒 V——通过后链回到 executing，必须有人建 W3；
+    // 提交问题后链回到 executing，必须有人推进返工轮。待验本身不唤醒（那不是活动）。
     const wakeable =
       (ev.kind === 'task/completed' || ev.kind === 'task/blocked' || ev.kind === 'spec-card/approved'
-        || ev.kind === 'chain/reopened' || ev.kind === 'review/waived');
+        || ev.kind === 'chain/reopened' || ev.kind === 'review/waived'
+        || ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed');
     if (!wakeable) return;
-    if (this.inFlight.has(ev.chainId)) return;
+    if (this.inFlight.has(ev.chainId)) {
+      if (ev.kind === 'review/waived' || ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed') this.pendingWake.add(ev.chainId);
+      if (ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed') {
+        return new Promise<void>((resolve, reject) => {
+          const waiters = this.pendingAcceptance.get(ev.chainId) ?? [];
+          waiters.push({ resolve, reject });
+          this.pendingAcceptance.set(ev.chainId, waiters);
+        });
+      }
+      return;
+    }
     this.inFlight.add(ev.chainId);
+    let wakeFailed = false;
+    let wakeError: unknown;
+    let firstRound = true;
     try {
-      await this.wakeImpl(ev.chainId);
+      do {
+        this.pendingWake.delete(ev.chainId);
+        const waiters = this.pendingAcceptance.get(ev.chainId) ?? [];
+        this.pendingAcceptance.delete(ev.chainId);
+        const acceptance = waiters.length > 0 || (firstRound && (ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed'));
+        firstRound = false;
+        try {
+          await this.wakeImpl(ev.chainId, acceptance);
+          for (const waiter of waiters) waiter.resolve();
+        } catch (error) {
+          for (const waiter of waiters) waiter.reject(error);
+          if (!wakeFailed) wakeError = error;
+          wakeFailed = true;
+        }
+      } while (this.pendingWake.has(ev.chainId));
     } finally {
       this.inFlight.delete(ev.chainId);
     }
+    if (wakeFailed) throw wakeError;
   }
 }

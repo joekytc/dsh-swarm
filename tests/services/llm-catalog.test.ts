@@ -65,10 +65,17 @@ describe('filterCandidatesByCatalog（派发/保存前候选预校验）', () =>
     expect(r.rejected).toHaveLength(0);
     expect(r.ok).toHaveLength(2);
   });
-  it('effort 声明集为空（探测降级）→ 跳过 effort 把关不误杀', async () => {
+  it('effort 声明集为空（模型不接受 effort）→ 保留候选但剥掉 effort', async () => {
     const r = await filterCandidatesByCatalog(runtime, [{ provider: 'ark', model: 'deepseek-v4-flash', reasoningEffort: 'ultra' }]);
     expect(r.rejected).toHaveLength(0);
     expect(r.ok).toHaveLength(1);
+    expect(r.ok[0]!.reasoningEffort).toBeUndefined();
+  });
+  it('resolveModelInfo 抛错（目录不可达）→ 候选原样放行，effort 不丢', async () => {
+    const broken: LlmRuntimeLike = { ...runtime, resolveModelInfo: async () => { throw new Error('gateway down'); } };
+    const r = await filterCandidatesByCatalog(broken, [{ provider: 'ark', model: 'deepseek-v4-flash', reasoningEffort: 'high' }]);
+    expect(r.ok).toHaveLength(1);
+    expect(r.ok[0]!.reasoningEffort).toBe('high');
   });
   it('runtime 缺失 → 全部放行（fail-open）', async () => {
     const r = await filterCandidatesByCatalog(undefined, [{ provider: 'x', model: 'y' }]);

@@ -1,9 +1,12 @@
 import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/types.js';
+import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
 const chain = (id: string, status: Chain['status']): Chain => ({
   id,
   title: id === 'ch_running' ? '用户登录重构' : id === 'ch_blocked' ? '对话导出失败修复' : id === 'ch_archived' ? '归档演示链路' : '插件发布说明',
   status, rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: null, createdAt: 1,
+  // 夹具默认是 V2 链：V2 是唯一可写执行协议，旧链只读。
+  executionContractVersion: 2,
 });
 const task = (id: string, chainId: string, assignee: Task['assignee'], mode: Task['mode'], status: Task['status'], parents: string[] = []): Task => ({
   id, chainId, title: id, body: '', assignee, status, mode, priority: 1, parents, children: [], createdBy: 'v', attempts: 0, heartbeats: status === 'running' ? [9_000] : [],
@@ -38,6 +41,7 @@ export function workflowFixture(): BoardState {
     specCards: new Map(),
     handoffs: new Map(),
     auditWarnings: new Map(),
+    runtime: emptyRuntimeIndex(),
     events,
   };
 }

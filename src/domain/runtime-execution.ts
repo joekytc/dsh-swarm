@@ -1,0 +1,1044 @@
+import type { Role, TaskMode } from './types.js';
+import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
+import { validateDeliveryReviewTargetShape, validatePlanReviewTargetShape } from './review-target.js';
+
+export const RUNTIME_EVENT_KINDS = [
+  'runtime/adopted',
+  'runtime/policy-upgraded',
+  'runtime/round-opened',
+  'runtime/phase-card-created',
+  'runtime/attempt-reserved',
+  'runtime/delivery-anchor-bound',
+  'runtime/attempt-started',
+  'runtime/attempt-ended',
+  'runtime/retry-scheduled',
+  'runtime/retry-cancelled',
+  'runtime/interrupted',
+  'runtime/continue-requested',
+  'runtime/tool-used',
+  'runtime/tool-result',
+  'runtime/tool-finalized',
+  'runtime/launch-prepared',
+  'runtime/launch-observed',
+  'runtime/quality-extension-granted',
+  'runtime/quality-run-bound',
+  'runtime/dt-recheck-run-bound',
+  'runtime/rework-bound',
+  'runtime/completion-intent',
+  'runtime/finalization-pending',
+  'runtime/finalization-settled',
+] as const;
+
+export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
+export type RuntimeTaskStatus = 'todo' | 'ready' | 'running' | 'interrupted' | 'blocked' | 'done' | 'archived';
+export type RuntimePhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3';
+export type RuntimeFailureCategory =
+  | 'correctable-input'
+  | 'contract-evidence-missing'
+  | 'real-quality-failure'
+  | 'environment-unavailable'
+  | 'runtime-assembly'
+  | 'session-protocol'
+  | 'permission-denied'
+  | 'unknown';
+export type RuntimeStopCode =
+  | 'user-cancelled'
+  | 'host-interrupted'
+  | 'model-unavailable'
+  | 'runtime-unavailable'
+  | 'configuration-invalid'
+  | 'activity-unknown'
+  | 'closeout-missing'
+  | 'runtime-limit'
+  | 'tool-limit'
+  | 'green-limit'
+  | 'rework-limit'
+  | 'unknown';
+
+export interface RuntimeTargetTask {
+  kind: 'task';
+  chainId: string;
+  taskId: string;
+}
+
+export interface RuntimeTargetOrchestration {
+  kind: 'orchestration';
+  chainId: string;
+  phase: RuntimePhase;
+}
+
+export type RuntimeTarget = RuntimeTargetTask | RuntimeTargetOrchestration;
+
+export interface RuntimeIdentity {
+  target: RuntimeTarget;
+  roundId: string;
+  attemptId: string;
+  sessionId: string;
+}
+
+/** Pure receipt created by a trusted control adapter; never accepted from tool arguments. */
+export interface RuntimeControlReceipt {
+  controlId: string;
+  origin: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+  action: 'continue-runtime' | 'unblock-task' | 'cancel-runtime';
+  ownerSessionId: string;
+  messageId: string;
+  rpcId?: string;
+  target: RuntimeTarget;
+  expectedInterruptionId: string;
+  qualityScope: string[];
+  /** Proof that the previous Host activity was stopped before this round opened. */
+  quiescence: RuntimeBlockedDispositionQuiescence;
+}
+
+export interface RuntimeActivationContext {
+  roleContextDigest: string;
+  taskFactsDigest: string;
+  contractRefs: string[];
+  reviewTarget?: ReviewTarget;
+}
+
+export interface RuntimePolicySnapshot {
+  /** Present only on chains adopted with the D worktree-anchor execution protocol. */
+  deliveryAnchorVersion?: 1;
+  /** Present only on chains whose blocked tasks use unique V2 disposition epochs. */
+  blockedDispositionVersion?: 1;
+  /** New chains require a persisted, blocker-specific resolution proof. */
+  blockedConditionVersion?: 1;
+  maxAttemptsPerRound: number;
+  maxCallsPerToolPerRound: number;
+  unchangedFailureLimit: number;
+  closeoutReminders: number;
+  maxTrueGreenFailures: number;
+  maxReworksPerRole: { pt: number; dt: number };
+  probeTimeoutMs: number;
+  launchTimeoutMs: number;
+  retryDelaysMs: number[];
+  heartbeat: { minIntervalMs: number; maxCountedCalls: number; maxTotalCalls: number };
+}
+
+export interface PhaseCardAdmission {
+  admissionId: string;
+  identity: RuntimeIdentity;
+  expectedAssignee: Role | 'w';
+  expectedMode: TaskMode;
+  canonicalParentIds: string[];
+  phaseRevision: number;
+  acceptanceCandidateDigest: string | null;
+  acceptanceRound: number | null;
+}
+
+export interface RuntimeBlockEpoch {
+  id: string;
+  identity: RuntimeIdentity | null;
+  reasonDigest: string;
+}
+
+export type RuntimeBlockedDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
+
+interface RuntimeHostQuiescenceEvidenceBase {
+  sessionId: string;
+  agentId: string;
+  /** Whether the previous Agent still existed when the Host inventory was checked. */
+  agentPresence?: 'present' | 'absent';
+  liveDescendantAgentIds: string[];
+  stoppedJobIds?: string[];
+  terminalSessionIds: string[];
+  inactiveOneShotDescendantIds: string[];
+}
+
+export type RuntimeHostQuiescenceEvidence = RuntimeHostQuiescenceEvidenceBase & (
+  | { drainedContinuableChildIds: string[]; joinedProgressingChildren?: never }
+  | { drainedContinuableChildIds?: never; joinedProgressingChildren: boolean }
+);
+
+export type RuntimeBlockedDispositionQuiescence =
+  | { kind: 'host-agent'; evidence: RuntimeHostQuiescenceEvidence }
+  | { kind: 'never-launched'; sessionId: string; attemptCount: 0; launchCount: 0 };
+
+export interface RuntimeBlockedDispositionInput {
+  requestId: string;
+  taskId: string;
+  expectedBlockEpochId: string;
+  disposition: RuntimeBlockedDisposition;
+  reason: string;
+}
+
+/** Only RuntimeControlService can mint this object; KanbanService verifies object identity. */
+export interface RuntimeOcrCondition {
+  kind: 'ocr-preflight-available';
+  binding: {
+    identity: RuntimeIdentity;
+    endedSeq: number;
+    blockedSeq: number;
+    cwd: string;
+    factsDigest: string;
+  };
+  version: string;
+  binPath: string;
+  checkedAt: number;
+}
+
+/** Resolution proof for a watchdog stale-reclaim block: no external condition
+ *  can be re-probed; the exact block epoch and settled runtime owner are the
+ *  proof, and Host quiescence is attached to the disposition control. */
+export interface RuntimeStaleReclaimCondition {
+  kind: 'runtime-stale-reclaimed';
+  binding: {
+    blockSeq: number;
+    identity: RuntimeIdentity;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
+export interface RuntimeEnvironmentContinuationCondition {
+  kind: 'runtime-environment-continue-requested';
+  binding: {
+    blockSeq: number;
+    identity: RuntimeIdentity | null;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
+/** Resolution proof for a correctable-exhausted blocker: the same completion
+ *  preflight that rejected the card now passes on the same handoff facts. */
+export interface RuntimeChecklistRecheckCondition {
+  kind: 'runtime-checklist-recheck-resolved';
+  binding: {
+    blockSeq: number;
+    reasonDigest: string;
+    handoffDigest: string;
+  };
+  checkedAt: number;
+}
+
+export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition
+  | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition;
+
+export interface RuntimeRevisionApprovalProof {
+  candidateId: string;
+  candidateRef: { id: string; revision: number; digest: string };
+  approvalId: string;
+  approvalDigest: string;
+  sourcePolicyRef: { id: string; revision: number; digest: string };
+  sourcePlanRef: { id: string; revision: number; digest: string };
+  codeDigest: string;
+}
+
+export interface RuntimeBlockedDispositionControl extends RuntimeBlockedDispositionInput {
+  /** Absent only in historical disposition receipts predating condition proof. */
+  condition?: RuntimeBlockedDispositionCondition;
+  /** Present only for a persisted, exact user-approved D plan amendment. */
+  revisionApproval?: RuntimeRevisionApprovalProof;
+  target: RuntimeTargetTask;
+  blockEpochId: string;
+  previousIdentity: RuntimeIdentity | null;
+  ownerSessionId: string;
+  peerId: string;
+  controlRef: string;
+  actionDigest: string;
+  quiescence: RuntimeBlockedDispositionQuiescence;
+}
+
+export interface RuntimeBlockedDispositionReceipt extends RuntimeBlockedDispositionControl {
+  blockedSeq: number;
+  previousRoundId: string | null;
+  roundId: string;
+  reasonDigest: string;
+  quiescenceDigest: string;
+}
+
+export function runtimeBlockedDispositionActionDigest(input: Pick<RuntimeBlockedDispositionControl,
+  'requestId' | 'target' | 'blockEpochId' | 'disposition' | 'reason' | 'peerId' | 'revisionApproval'>): string {
+  return canonicalDigest({
+    requestId: input.requestId,
+    target: input.target,
+    blockEpochId: input.blockEpochId,
+    disposition: input.disposition,
+    reason: input.reason,
+    peerId: input.peerId,
+    ...(input.revisionApproval ? { revisionApproval: input.revisionApproval } : {}),
+  });
+}
+
+export function runtimeBlockedDispositionQuiescenceDigest(quiescence: RuntimeBlockedDispositionQuiescence): string {
+  return canonicalDigest(quiescence);
+}
+
+export type RuntimeBlockedDispositionResult =
+  | { ok: true; roundId: string; disposition: RuntimeBlockedDisposition }
+  | { ok: false; code: 'stale-block' | 'activity-unknown' | 'condition-unverified' | 'unsupported-disposition' | 'unavailable' | 'permission-denied' | 'ambiguous-target'; detail: string };
+
+export interface RuntimeInterruption {
+  id: string;
+  identity: RuntimeIdentity | null;
+  target: RuntimeTarget;
+  code: RuntimeStopCode;
+  category: RuntimeFailureCategory;
+  source: 'host' | 'gate' | 'tool' | 'role-report' | 'watchdog';
+  confidence: 'verified' | 'reported' | 'unknown';
+  detail: string;
+  evidenceRefs: string[];
+}
+
+export interface ContinueRuntimeInput {
+  requestId: string;
+  target: RuntimeTarget;
+  expectedInterruptionId: string;
+  continuationNote?: string;
+}
+
+export type ContinueRuntimeResult =
+  | { ok: true; roundId: string; delivery: 'dispatch' | 'adopt-live-input' | 'already-active' }
+  | {
+      ok: false;
+      code: 'historical-target' | 'terminal-target' | 'real-blocker' | 'activity-unknown'
+        | 'unavailable' | 'ambiguous-target' | 'permission-denied' | 'stale-interruption';
+      detail: string;
+    };
+
+export interface RuntimeToolUse {
+  callId: string;
+  tool: string;
+  signatureDigest: string;
+  contextDigest: string;
+  counterClass: 'ordinary' | 'closeout' | 'read-only' | 'heartbeat' | 'host-owned';
+  /** Diagnostic-only invocation (kanban_complete dryRun); never advances the task. */
+  dryRun?: boolean;
+}
+
+export interface RuntimeToolResult {
+  callId: string;
+  stage: 'dispatch' | 'final';
+  outcome: 'success' | 'failure' | 'cancelled' | 'unknown';
+  stableCode: string | null;
+  evidenceRefs: string[];
+}
+
+export type RuntimeToolUseAdmission =
+  | { allowed: true }
+  | { allowed: false; code: 'duplicate-call' | 'stale-attempt' | 'tool-limit' | 'unchanged-failure-limit'; detail: string };
+
+export interface RuntimeRound {
+  id: string;
+  target: RuntimeTarget;
+  previousRoundId: string | null;
+  cause: 'initial' | 'continue' | 'blocked-disposition';
+  controlRef: string;
+  policySnapshot: RuntimePolicySnapshot;
+  openedAt: number;
+}
+
+export interface RuntimeAttempt {
+  identity: RuntimeIdentity;
+  ordinal: number;
+  launchRequestId: string | null;
+  status: 'reserved' | 'active' | 'settled';
+  turn: number | null;
+  step: number | null;
+  outcome: 'success' | 'failure' | 'cancelled' | 'unknown' | null;
+  failure: Record<string, unknown> | null;
+  roleContextDigest?: string;
+  taskFactsDigest?: string;
+  contractRefs?: string[];
+  reviewTarget?: ReviewTarget;
+}
+
+export interface RuntimeRetrySchedule {
+  target: RuntimeTarget;
+  roundId: string;
+  previousAttemptId: string;
+  nextOrdinal: number;
+  notBefore: number;
+  causeRefs: string[];
+  cancelled: boolean;
+}
+
+export interface RuntimeCurrentTarget {
+  target: RuntimeTarget;
+  roundId: string;
+  attemptId: string | null;
+  interruptionId: string | null;
+}
+
+export interface RuntimeContinueReceipt {
+  requestId: string;
+  target: RuntimeTarget;
+  expectedInterruptionId: string;
+  controlRef: string;
+  sourceKind: 'board' | 'main-user' | 'role-user' | 'blocked-disposition';
+  roundId: string | null;
+  qualityScope: string[];
+  continuationNote?: string;
+  /** Proof that the previous Host activity was stopped before this round opened. */
+  quiescence?: RuntimeBlockedDispositionQuiescence;
+}
+
+export interface BoundRuntimeToolUse {
+  identity: RuntimeIdentity;
+  use: RuntimeToolUse;
+  recordedAt?: number;
+}
+
+export interface BoundRuntimeToolResult {
+  identity: RuntimeIdentity;
+  result: RuntimeToolResult;
+}
+
+export interface RuntimeLaunch {
+  identity: RuntimeIdentity;
+  launchRequestId: string;
+  messageId: string;
+  contentRef: string;
+  contentDigest: string;
+  notBefore: number;
+  status: 'prepared' | 'queued' | 'claimed' | 'activated' | 'rejected' | 'unknown';
+  evidenceRefs: string[];
+}
+
+export interface RuntimeQualityWindow {
+  id: string;
+  chainId: string;
+  scope: { kind: 'green'; obligationId: string } | { kind: 'rework'; role: 'pt' | 'dt'; reviewRootId: string };
+  grantRef: string;
+  policyRef: string;
+  planRef: string;
+  limit: number;
+  startingSeq: number;
+  createdByControlId: string;
+}
+
+export interface RuntimeQualityRunBinding {
+  runId: string;
+  windowIds: string[];
+  identity: RuntimeIdentity;
+}
+
+export interface RuntimeDtRecheckRunBinding {
+  runId: string;
+  deliveryTaskId: string;
+  identity: RuntimeIdentity;
+}
+
+export interface RuntimeReworkBinding {
+  reworkTaskId: string;
+  windowId: string;
+  reviewRootId: string;
+}
+
+export interface RuntimeCompletionIntent {
+  requestId: string;
+  identity: RuntimeIdentity;
+  actor: string;
+  contentRef: string;
+  digest: string;
+  contractRefs: string[];
+}
+
+export interface RuntimeFinalization {
+  operationKey: string;
+  completionRequestId: string;
+  kind: string;
+  target: RuntimeTarget;
+  evidenceRefs: string[];
+  result: 'pending' | 'success' | 'failed' | 'unknown';
+}
+
+export interface RuntimePhaseCardReceipt {
+  target: RuntimeTargetOrchestration;
+  admissionId: string;
+  phaseRevision: number;
+  createRequestId: string;
+  callId: string;
+  taskId: string;
+  assignee: string;
+  mode: string;
+  parentTaskIds: string[];
+  /** Candidate version used to admit W3; absent only on historical receipts. */
+  acceptanceCandidateDigest?: string | null;
+  /** Human acceptance epoch paired with the candidate; absent only historically. */
+  acceptanceRound?: number | null;
+}
+
+export interface RuntimeDeliveryAnchorInput {
+  path: string;
+  status: string;
+  sha256: string | null;
+}
+
+/** System-bound state captured before a newly adopted V2 D task can execute tools. */
+export interface RuntimeDeliveryAnchor {
+  identity: RuntimeIdentity;
+  chainId: string;
+  taskId: string;
+  repoDir: string;
+  commonGitDir: string;
+  worktreeDir: string;
+  branch: string;
+  baseSha: string;
+  sourceTaskId: string | null;
+  initialStatusSha256: string;
+  initialFiles: RuntimeDeliveryAnchorInput[];
+  /** Optional mode added after the original checkout-only anchor contract. */
+  executionMode?: 'checkout' | 'in-repo-worktree';
+}
+
+export interface RuntimeIndex {
+  adoptedChains: Map<string, RuntimePolicySnapshot>;
+  rounds: Map<string, RuntimeRound>;
+  attempts: Map<string, RuntimeAttempt>;
+  retrySchedules: Map<string, RuntimeRetrySchedule>;
+  currentByTarget: Map<string, RuntimeCurrentTarget>;
+  interruptions: Map<string, RuntimeInterruption>;
+  continueReceipts: Map<string, RuntimeContinueReceipt>;
+  phaseCards: Map<string, RuntimePhaseCardReceipt>;
+  deliveryAnchors: Map<string, RuntimeDeliveryAnchor>;
+  toolUses: Map<string, BoundRuntimeToolUse>;
+  toolResults: Map<string, BoundRuntimeToolResult>;
+  launches: Map<string, RuntimeLaunch>;
+  qualityWindows: Map<string, RuntimeQualityWindow>;
+  qualityRunBindings: Map<string, RuntimeQualityRunBinding>;
+  dtRecheckRunBindings: Map<string, RuntimeDtRecheckRunBinding>;
+  reworkBindings: Map<string, RuntimeReworkBinding>;
+  completionIntents: Map<string, RuntimeCompletionIntent>;
+  finalization: Map<string, RuntimeFinalization>;
+}
+
+export type RuntimeIndexWire = {
+  [Key in keyof RuntimeIndex]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
+};
+
+export function emptyRuntimeIndex(): RuntimeIndex {
+  return {
+    adoptedChains: new Map(),
+    rounds: new Map(),
+    attempts: new Map(),
+    retrySchedules: new Map(),
+    currentByTarget: new Map(),
+    interruptions: new Map(),
+    continueReceipts: new Map(),
+    phaseCards: new Map(),
+    deliveryAnchors: new Map(),
+    toolUses: new Map(),
+    toolResults: new Map(),
+    launches: new Map(),
+    qualityWindows: new Map(),
+    qualityRunBindings: new Map(),
+    dtRecheckRunBindings: new Map(),
+    reworkBindings: new Map(),
+    completionIntents: new Map(),
+    finalization: new Map(),
+  };
+}
+
+export function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire {
+  return {
+    adoptedChains: [...index.adoptedChains],
+    rounds: [...index.rounds],
+    attempts: [...index.attempts],
+    retrySchedules: [...index.retrySchedules],
+    currentByTarget: [...index.currentByTarget],
+    interruptions: [...index.interruptions],
+    continueReceipts: [...index.continueReceipts],
+    phaseCards: [...index.phaseCards],
+    deliveryAnchors: [...index.deliveryAnchors],
+    toolUses: [...index.toolUses],
+    toolResults: [...index.toolResults],
+    launches: [...index.launches],
+    qualityWindows: [...index.qualityWindows],
+    qualityRunBindings: [...index.qualityRunBindings],
+    dtRecheckRunBindings: [...index.dtRecheckRunBindings],
+    reworkBindings: [...index.reworkBindings],
+    completionIntents: [...index.completionIntents],
+    finalization: [...index.finalization],
+  };
+}
+
+export function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex {
+  return {
+    adoptedChains: new Map(wire.adoptedChains),
+    rounds: new Map(wire.rounds),
+    attempts: new Map(wire.attempts),
+    retrySchedules: new Map(wire.retrySchedules),
+    currentByTarget: new Map(wire.currentByTarget),
+    interruptions: new Map(wire.interruptions),
+    continueReceipts: new Map(wire.continueReceipts),
+    phaseCards: new Map(wire.phaseCards),
+    deliveryAnchors: new Map(wire.deliveryAnchors ?? []),
+    toolUses: new Map(wire.toolUses),
+    toolResults: new Map(wire.toolResults),
+    launches: new Map(wire.launches),
+    qualityWindows: new Map(wire.qualityWindows),
+    qualityRunBindings: new Map(wire.qualityRunBindings),
+    dtRecheckRunBindings: new Map(wire.dtRecheckRunBindings ?? []),
+    reworkBindings: new Map(wire.reworkBindings),
+    completionIntents: new Map(wire.completionIntents),
+    finalization: new Map(wire.finalization),
+  };
+}
+
+const PAYLOAD_FIELDS: Record<RuntimeEventKind, { required: string[]; optional?: string[] }> = {
+  'runtime/adopted': { required: ['version', 'policySnapshot'] },
+  'runtime/policy-upgraded': {
+    required: ['previousPolicySnapshot', 'policySnapshot', 'reason', 'requestId'],
+    optional: ['interruptionId'],
+  },
+  'runtime/round-opened': { required: ['target', 'roundId', 'previousRoundId', 'cause', 'controlRef', 'policySnapshot'] },
+  'runtime/phase-card-created': { required: ['target', 'admissionId', 'phaseRevision', 'createRequestId', 'callId', 'taskId', 'assignee', 'mode', 'parentTaskIds'], optional: ['acceptanceCandidateDigest', 'acceptanceRound'] },
+  'runtime/attempt-reserved': { required: ['identity', 'ordinal', 'launchRequestId'] },
+  'runtime/delivery-anchor-bound': { required: ['identity', 'chainId', 'taskId', 'repoDir', 'commonGitDir', 'worktreeDir', 'branch', 'baseSha', 'sourceTaskId', 'initialStatusSha256', 'initialFiles'], optional: ['executionMode'] },
+  'runtime/attempt-started': { required: ['identity', 'turn', 'step', 'sessionStartSeq', 'roleContextDigest', 'taskFactsDigest', 'contractRefs'], optional: ['reviewTarget'] },
+  'runtime/attempt-ended': { required: ['identity', 'outcome', 'failure', 'evidenceRefs'] },
+  'runtime/retry-scheduled': { required: ['target', 'roundId', 'previousAttemptId', 'nextOrdinal', 'notBefore', 'causeRefs'] },
+  'runtime/retry-cancelled': { required: ['target', 'roundId', 'scheduledOrdinal'], optional: ['controlRef', 'hostCauseRef'] },
+  'runtime/interrupted': { required: ['id', 'identity', 'target', 'code', 'category', 'source', 'confidence', 'detail', 'evidenceRefs'] },
+  'runtime/continue-requested': { required: ['requestId', 'target', 'expectedInterruptionId', 'controlRef', 'sourceKind'], optional: ['continuationNote', 'qualityScope', 'quiescence'] },
+  'runtime/tool-used': {
+    required: ['identity', 'callId', 'tool', 'signatureDigest', 'contextDigest', 'counterClass'],
+    optional: ['dryRun'],
+  },
+  'runtime/tool-result': { required: ['identity', 'callId', 'stage', 'outcome', 'stableCode', 'evidenceRefs'] },
+  'runtime/tool-finalized': { required: ['identity', 'callId', 'finalResult', 'evidenceRefs'] },
+  'runtime/launch-prepared': { required: ['identity', 'launchRequestId', 'messageId', 'contentRef', 'contentDigest', 'notBefore'] },
+  'runtime/launch-observed': { required: ['launchRequestId', 'status', 'evidenceRefs'] },
+  'runtime/quality-extension-granted': { required: ['window', 'controlRef', 'expectedContractRefs'] },
+  'runtime/quality-run-bound': { required: ['runId', 'windowIds', 'identity'] },
+  'runtime/dt-recheck-run-bound': { required: ['runId', 'deliveryTaskId', 'identity'] },
+  'runtime/rework-bound': { required: ['reworkTaskId', 'windowId', 'reviewRootId'] },
+  'runtime/completion-intent': { required: ['requestId', 'identity', 'actor', 'contentRef', 'digest', 'contractRefs'] },
+  'runtime/finalization-pending': { required: ['completionRequestId', 'operationKey', 'kind', 'target', 'evidenceRefs'] },
+  'runtime/finalization-settled': { required: ['operationKey', 'result', 'evidenceRefs'] },
+};
+
+function record(value: unknown, label: string): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+    || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+    throw new Error(`runtime schema: ${label} must be a plain object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function strictKeys(value: Record<string, unknown>, allowed: readonly string[], required: readonly string[], label: string): void {
+  for (const key of required) {
+    if (!Object.hasOwn(value, key)) throw new Error(`runtime schema: ${label} is missing ${key}`);
+  }
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) throw new Error(`runtime schema: unexpected ${label} key ${key}`);
+  }
+}
+
+function nonEmptyString(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) throw new Error(`runtime schema: ${label} must be a non-empty string`);
+}
+
+function safeInteger(value: unknown, label: string, minimum = 0): asserts value is number {
+  if (!Number.isSafeInteger(value) || (value as number) < minimum) throw new Error(`runtime schema: ${label} must be an integer >= ${minimum}`);
+}
+
+function stringArray(value: unknown, label: string): asserts value is string[] {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || item.trim().length === 0)) {
+    throw new Error(`runtime schema: ${label} must be an array of non-empty strings`);
+  }
+}
+
+function digest(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || !/^[a-f\d]{64}$/i.test(value)) throw new Error(`runtime schema: ${label} must be a SHA-256 digest`);
+}
+
+export function isRuntimeEventKind(kind: unknown): kind is RuntimeEventKind {
+  return typeof kind === 'string' && (RUNTIME_EVENT_KINDS as readonly string[]).includes(kind);
+}
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+export function validateRuntimeTarget(value: unknown, label = 'target'): RuntimeTarget {
+  const target = record(value, label);
+  if (target['kind'] === 'task') {
+    strictKeys(target, ['kind', 'chainId', 'taskId'], ['kind', 'chainId', 'taskId'], label);
+    nonEmptyString(target['chainId'], `${label}.chainId`);
+    nonEmptyString(target['taskId'], `${label}.taskId`);
+    return target as unknown as RuntimeTargetTask;
+  }
+  if (target['kind'] === 'orchestration') {
+    strictKeys(target, ['kind', 'chainId', 'phase'], ['kind', 'chainId', 'phase'], label);
+    nonEmptyString(target['chainId'], `${label}.chainId`);
+    if (!['p', 'pt', 'w2', 'd', 'dt', 'w3'].includes(String(target['phase']))) {
+      throw new Error(`runtime schema: invalid ${label}.phase`);
+    }
+    return target as unknown as RuntimeTargetOrchestration;
+  }
+  throw new Error(`runtime schema: invalid ${label}.kind`);
+}
+
+export function validateRuntimeIdentity(value: unknown, label = 'identity'): RuntimeIdentity {
+  const identity = record(value, label);
+  strictKeys(identity, ['target', 'roundId', 'attemptId', 'sessionId'], ['target', 'roundId', 'attemptId', 'sessionId'], label);
+  validateRuntimeTarget(identity['target'], `${label}.target`);
+  nonEmptyString(identity['roundId'], `${label}.roundId`);
+  nonEmptyString(identity['attemptId'], `${label}.attemptId`);
+  nonEmptyString(identity['sessionId'], `${label}.sessionId`);
+  return identity as unknown as RuntimeIdentity;
+}
+
+export function validateRuntimePolicySnapshot(value: unknown): RuntimePolicySnapshot {
+  const policy = record(value, 'policySnapshot');
+  const fields = [
+    'maxAttemptsPerRound', 'maxCallsPerToolPerRound', 'unchangedFailureLimit', 'closeoutReminders',
+    'maxTrueGreenFailures', 'maxReworksPerRole', 'probeTimeoutMs', 'launchTimeoutMs', 'retryDelaysMs', 'heartbeat',
+  ];
+  strictKeys(policy, [...fields, 'deliveryAnchorVersion', 'blockedDispositionVersion', 'blockedConditionVersion'], fields, 'policySnapshot');
+  if (Object.hasOwn(policy, 'deliveryAnchorVersion') && policy['deliveryAnchorVersion'] !== 1) {
+    throw new Error('runtime schema: unsupported delivery anchor version');
+  }
+  if (Object.hasOwn(policy, 'blockedDispositionVersion') && policy['blockedDispositionVersion'] !== 1) {
+    throw new Error('runtime schema: unsupported blocked disposition version');
+  }
+  if (Object.hasOwn(policy, 'blockedConditionVersion') && (policy['blockedConditionVersion'] !== 1 || policy['blockedDispositionVersion'] !== 1)) {
+    throw new Error('runtime schema: unsupported blocked condition version');
+  }
+  for (const key of [
+    'maxAttemptsPerRound', 'maxCallsPerToolPerRound', 'unchangedFailureLimit',
+    'maxTrueGreenFailures', 'probeTimeoutMs', 'launchTimeoutMs',
+  ]) safeInteger(policy[key], `policySnapshot.${key}`, 1);
+  safeInteger(policy['closeoutReminders'], 'policySnapshot.closeoutReminders');
+  const reworks = record(policy['maxReworksPerRole'], 'policySnapshot.maxReworksPerRole');
+  strictKeys(reworks, ['pt', 'dt'], ['pt', 'dt'], 'maxReworksPerRole');
+  safeInteger(reworks['pt'], 'maxReworksPerRole.pt', 1);
+  safeInteger(reworks['dt'], 'maxReworksPerRole.dt', 1);
+  if (!Array.isArray(policy['retryDelaysMs']) || policy['retryDelaysMs'].some(delay => !Number.isSafeInteger(delay) || delay < 0)) {
+    throw new Error('runtime schema: policySnapshot.retryDelaysMs must contain non-negative integers');
+  }
+  const heartbeat = record(policy['heartbeat'], 'policySnapshot.heartbeat');
+  strictKeys(heartbeat, ['minIntervalMs', 'maxCountedCalls', 'maxTotalCalls'],
+    ['minIntervalMs', 'maxCountedCalls', 'maxTotalCalls'], 'policySnapshot.heartbeat');
+  safeInteger(heartbeat['minIntervalMs'], 'heartbeat.minIntervalMs', 1);
+  safeInteger(heartbeat['maxCountedCalls'], 'heartbeat.maxCountedCalls', 1);
+  safeInteger(heartbeat['maxTotalCalls'], 'heartbeat.maxTotalCalls', 1);
+  return policy as unknown as RuntimePolicySnapshot;
+}
+
+function validateWindow(value: unknown): RuntimeQualityWindow {
+  const window = record(value, 'quality window');
+  strictKeys(window, ['id', 'chainId', 'scope', 'grantRef', 'policyRef', 'planRef', 'limit', 'startingSeq', 'createdByControlId'],
+    ['id', 'chainId', 'scope', 'grantRef', 'policyRef', 'planRef', 'limit', 'startingSeq', 'createdByControlId'], 'quality window');
+  for (const key of ['id', 'chainId', 'grantRef', 'policyRef', 'planRef', 'createdByControlId']) {
+    nonEmptyString(window[key], `quality window.${key}`);
+  }
+  safeInteger(window['limit'], 'quality window.limit', 1);
+  safeInteger(window['startingSeq'], 'quality window.startingSeq');
+  const scope = record(window['scope'], 'quality window.scope');
+  if (scope['kind'] === 'green') {
+    strictKeys(scope, ['kind', 'obligationId'], ['kind', 'obligationId'], 'green quality scope');
+    nonEmptyString(scope['obligationId'], 'quality window.scope.obligationId');
+  } else if (scope['kind'] === 'rework') {
+    strictKeys(scope, ['kind', 'role', 'reviewRootId'], ['kind', 'role', 'reviewRootId'], 'rework quality scope');
+    if (scope['role'] !== 'pt' && scope['role'] !== 'dt') throw new Error('runtime schema: invalid rework quality role');
+    nonEmptyString(scope['reviewRootId'], 'quality window.scope.reviewRootId');
+  } else {
+    throw new Error('runtime schema: invalid quality window scope');
+  }
+  return window as unknown as RuntimeQualityWindow;
+}
+
+export interface RuntimeEventEnvelope {
+  kind: string;
+  chainId: string;
+  taskId: string | null;
+  payload: unknown;
+}
+
+export function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asserts envelope is RuntimeEventEnvelope & { kind: RuntimeEventKind; payload: Record<string, unknown> } {
+  if (!isRuntimeEventKind(envelope.kind)) return;
+  const schema = PAYLOAD_FIELDS[envelope.kind];
+  const payload = record(envelope.payload, envelope.kind);
+  strictKeys(payload, [...schema.required, ...(schema.optional ?? [])], schema.required, envelope.kind);
+  if (envelope.kind === 'runtime/adopted') {
+    if (payload['version'] !== 1) throw new Error('runtime schema: unsupported runtime protocol version');
+    validateRuntimePolicySnapshot(payload['policySnapshot']);
+    if (envelope.taskId !== null) throw new Error('runtime schema: runtime/adopted must be chain-scoped');
+    return;
+  }
+  if (envelope.kind === 'runtime/policy-upgraded') {
+    validateRuntimePolicySnapshot(payload['previousPolicySnapshot']);
+    validateRuntimePolicySnapshot(payload['policySnapshot']);
+    nonEmptyString(payload['reason'], 'policy upgrade reason');
+    nonEmptyString(payload['requestId'], 'policy upgrade requestId');
+    if (Object.hasOwn(payload, 'interruptionId')) nonEmptyString(payload['interruptionId'], 'policy upgrade interruptionId');
+    if (envelope.taskId !== null) throw new Error('runtime schema: runtime/policy-upgraded must be chain-scoped');
+    return;
+  }
+
+  const validateTarget = (targetValue: unknown): RuntimeTarget => {
+    const target = validateRuntimeTarget(targetValue);
+    if (target.chainId !== envelope.chainId) throw new Error('runtime schema: target chainId mismatch');
+    if (target.kind === 'task' ? envelope.taskId !== target.taskId
+      : envelope.kind !== 'runtime/phase-card-created' && envelope.taskId !== null) {
+      throw new Error('runtime schema: event taskId does not match its target');
+    }
+    return target;
+  };
+  const validateIdentity = (identityValue: unknown): RuntimeIdentity => {
+    const identity = validateRuntimeIdentity(identityValue);
+    validateTarget(identity.target);
+    return identity;
+  };
+
+  switch (envelope.kind) {
+    case 'runtime/round-opened':
+      validateTarget(payload['target']);
+      nonEmptyString(payload['roundId'], 'roundId');
+      if (payload['previousRoundId'] !== null) nonEmptyString(payload['previousRoundId'], 'previousRoundId');
+      if (!['initial', 'continue', 'blocked-disposition'].includes(String(payload['cause']))) throw new Error('runtime schema: invalid round cause');
+      nonEmptyString(payload['controlRef'], 'controlRef');
+      validateRuntimePolicySnapshot(payload['policySnapshot']);
+      break;
+    case 'runtime/phase-card-created': {
+      const target = validateTarget(payload['target']);
+      if (target.kind !== 'orchestration') throw new Error('runtime schema: phase-card-created requires an orchestration target');
+      for (const key of ['admissionId', 'createRequestId', 'callId', 'taskId', 'assignee', 'mode']) nonEmptyString(payload[key], key);
+      safeInteger(payload['phaseRevision'], 'phaseRevision');
+      stringArray(payload['parentTaskIds'], 'parentTaskIds');
+      if (new Set(payload['parentTaskIds'] as string[]).size !== (payload['parentTaskIds'] as string[]).length) {
+        throw new Error('runtime schema: duplicate parentTaskIds');
+      }
+      const hasAcceptanceDigest = Object.hasOwn(payload, 'acceptanceCandidateDigest');
+      const hasAcceptanceRound = Object.hasOwn(payload, 'acceptanceRound');
+      if (hasAcceptanceDigest !== hasAcceptanceRound) {
+        throw new Error('runtime schema: acceptance candidate digest and round must be bound together');
+      }
+      if (hasAcceptanceDigest) {
+        const candidateDigest = payload['acceptanceCandidateDigest'];
+        const acceptanceRound = payload['acceptanceRound'];
+        if ((candidateDigest === null) !== (acceptanceRound === null)) {
+          throw new Error('runtime schema: acceptance candidate digest and round nullability must match');
+        }
+        if (candidateDigest !== null) digest(candidateDigest, 'acceptanceCandidateDigest');
+        if (acceptanceRound !== null) safeInteger(acceptanceRound, 'acceptanceRound', 1);
+      }
+      if (payload['taskId'] !== envelope.taskId) throw new Error('runtime schema: phase-card-created taskId mismatch');
+      break;
+    }
+    case 'runtime/attempt-reserved': {
+      validateIdentity(payload['identity']);
+      safeInteger(payload['ordinal'], 'ordinal', 1);
+      nonEmptyString(payload['launchRequestId'], 'launchRequestId');
+      break;
+    }
+    case 'runtime/delivery-anchor-bound': {
+      const identity = validateIdentity(payload['identity']);
+      if (identity.target.kind !== 'task') throw new Error('runtime schema: delivery anchor requires a task identity');
+      if (payload['executionMode'] !== undefined && payload['executionMode'] !== 'checkout' && payload['executionMode'] !== 'in-repo-worktree') {
+        throw new Error('runtime schema: delivery anchor executionMode is invalid');
+      }
+      for (const key of ['repoDir', 'commonGitDir', 'worktreeDir', 'branch']) nonEmptyString(payload[key], key);
+      if (typeof payload['baseSha'] !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(payload['baseSha'])) {
+        throw new Error('runtime schema: delivery anchor baseSha must be a Git commit id');
+      }
+      if (payload['sourceTaskId'] !== null) nonEmptyString(payload['sourceTaskId'], 'sourceTaskId');
+      digest(payload['initialStatusSha256'], 'initialStatusSha256');
+      if (!Array.isArray(payload['initialFiles'])) throw new Error('runtime schema: initialFiles must be an array');
+      const paths = new Set<string>();
+      for (const raw of payload['initialFiles']) {
+        const file = record(raw, 'delivery anchor input');
+        strictKeys(file, ['path', 'status', 'sha256'], ['path', 'status', 'sha256'], 'delivery anchor input');
+        nonEmptyString(file['path'], 'initialFiles.path');
+        if ((file['path'] as string).startsWith('/') || (file['path'] as string).split('/').includes('..')) {
+          throw new Error('runtime schema: initialFiles.path must be repository-relative');
+        }
+        if (paths.has(file['path'] as string)) throw new Error('runtime schema: duplicate initialFiles.path');
+        paths.add(file['path'] as string);
+        if (typeof file['status'] !== 'string' || !/^[ MADRCU?!]{2}$/.test(file['status'])) {
+          throw new Error('runtime schema: invalid initialFiles.status');
+        }
+        if (file['sha256'] !== null) digest(file['sha256'], 'initialFiles.sha256');
+      }
+      break;
+    }
+    case 'runtime/attempt-started': {
+      validateIdentity(payload['identity']);
+      for (const key of ['turn', 'step', 'sessionStartSeq']) safeInteger(payload[key], key);
+      digest(payload['roleContextDigest'], 'roleContextDigest');
+      digest(payload['taskFactsDigest'], 'taskFactsDigest');
+      stringArray(payload['contractRefs'], 'contractRefs');
+      if (payload['reviewTarget'] !== undefined) {
+        const target = payload['reviewTarget'];
+        const errors = isPlainRecord(target) && target['kind'] === 'plan'
+          ? validatePlanReviewTargetShape(target)
+          : validateDeliveryReviewTargetShape(target);
+        if (errors.length > 0) throw new Error('runtime schema: invalid review target');
+      }
+      break;
+    }
+    case 'runtime/attempt-ended':
+      validateIdentity(payload['identity']);
+      if (!['success', 'failure', 'cancelled', 'unknown'].includes(String(payload['outcome']))) throw new Error('runtime schema: invalid attempt outcome');
+      if (payload['failure'] !== null) {
+        const failure = record(payload['failure'], 'failure');
+        strictKeys(failure, ['code', 'category', 'detail', 'blocker'], ['code', 'category', 'detail'], 'failure');
+        nonEmptyString(failure['code'], 'failure.code');
+        nonEmptyString(failure['category'], 'failure.category');
+        nonEmptyString(failure['detail'], 'failure.detail');
+        if (failure['blocker'] !== undefined) {
+          const blocker = record(failure['blocker'], 'failure.blocker');
+          strictKeys(blocker, ['kind', 'cwd'], ['kind', 'cwd'], 'failure.blocker');
+          if (blocker['kind'] !== 'ocr-preflight-unavailable' || failure['code'] !== 'real-blocker'
+            || failure['category'] !== 'environment-unavailable' || payload['outcome'] !== 'failure') {
+            throw new Error('runtime schema: invalid OCR preflight blocker');
+          }
+          nonEmptyString(blocker['cwd'], 'failure.blocker.cwd');
+        }
+      }
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    case 'runtime/retry-scheduled':
+      validateTarget(payload['target']);
+      for (const key of ['roundId', 'previousAttemptId']) nonEmptyString(payload[key], key);
+      safeInteger(payload['nextOrdinal'], 'nextOrdinal', 1);
+      safeInteger(payload['notBefore'], 'notBefore');
+      stringArray(payload['causeRefs'], 'causeRefs');
+      break;
+    case 'runtime/retry-cancelled':
+      validateTarget(payload['target']);
+      nonEmptyString(payload['roundId'], 'roundId');
+      safeInteger(payload['scheduledOrdinal'], 'scheduledOrdinal', 1);
+      if ((payload['controlRef'] === undefined) === (payload['hostCauseRef'] === undefined)) {
+        throw new Error('runtime schema: retry-cancelled requires exactly one controlRef or hostCauseRef');
+      }
+      if (payload['controlRef'] !== undefined) nonEmptyString(payload['controlRef'], 'controlRef');
+      if (payload['hostCauseRef'] !== undefined) nonEmptyString(payload['hostCauseRef'], 'hostCauseRef');
+      break;
+    case 'runtime/interrupted': {
+      const target = validateTarget(payload['target']);
+      if (payload['identity'] !== null) {
+        const identity = validateIdentity(payload['identity']);
+        if (JSON.stringify(identity.target) !== JSON.stringify(target)) throw new Error('runtime schema: interruption identity target mismatch');
+      }
+      nonEmptyString(payload['id'], 'interruption id');
+      if (!['user-cancelled', 'host-interrupted', 'model-unavailable', 'runtime-unavailable', 'configuration-invalid', 'activity-unknown', 'closeout-missing', 'runtime-limit', 'tool-limit', 'green-limit', 'rework-limit', 'unknown'].includes(String(payload['code']))) {
+        throw new Error('runtime schema: invalid interruption code');
+      }
+      if (!['correctable-input', 'contract-evidence-missing', 'real-quality-failure', 'environment-unavailable', 'runtime-assembly', 'session-protocol', 'permission-denied', 'unknown'].includes(String(payload['category']))) {
+        throw new Error('runtime schema: invalid interruption category');
+      }
+      if (!['host', 'gate', 'tool', 'role-report', 'watchdog'].includes(String(payload['source']))) throw new Error('runtime schema: invalid interruption source');
+      if (!['verified', 'reported', 'unknown'].includes(String(payload['confidence']))) throw new Error('runtime schema: invalid interruption confidence');
+      nonEmptyString(payload['detail'], 'interruption detail');
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    }
+    case 'runtime/continue-requested':
+      validateTarget(payload['target']);
+      for (const key of ['requestId', 'expectedInterruptionId', 'controlRef']) nonEmptyString(payload[key], key);
+      if (!['board', 'main-user', 'role-user', 'blocked-disposition'].includes(String(payload['sourceKind']))) throw new Error('runtime schema: invalid continue sourceKind');
+      if (payload['continuationNote'] !== undefined && typeof payload['continuationNote'] !== 'string') throw new Error('runtime schema: continuationNote must be a string');
+      if (payload['qualityScope'] !== undefined) stringArray(payload['qualityScope'], 'qualityScope');
+      break;
+    case 'runtime/tool-used':
+      validateIdentity(payload['identity']);
+      for (const key of ['callId', 'tool']) nonEmptyString(payload[key], key);
+      digest(payload['signatureDigest'], 'signatureDigest');
+      digest(payload['contextDigest'], 'contextDigest');
+      if (!['ordinary', 'closeout', 'read-only', 'heartbeat', 'host-owned'].includes(String(payload['counterClass']))) throw new Error('runtime schema: invalid counterClass');
+      if (payload['dryRun'] !== undefined && typeof payload['dryRun'] !== 'boolean') throw new Error('runtime schema: dryRun must be a boolean');
+      break;
+    case 'runtime/tool-result':
+      validateIdentity(payload['identity']);
+      nonEmptyString(payload['callId'], 'callId');
+      if (payload['stage'] !== 'dispatch' && payload['stage'] !== 'final') throw new Error('runtime schema: invalid tool result stage');
+      if (!['success', 'failure', 'cancelled', 'unknown'].includes(String(payload['outcome']))) throw new Error('runtime schema: invalid tool result outcome');
+      if (payload['stableCode'] !== null) nonEmptyString(payload['stableCode'], 'stableCode');
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    case 'runtime/tool-finalized': {
+      validateIdentity(payload['identity']);
+      nonEmptyString(payload['callId'], 'callId');
+      const result = record(payload['finalResult'], 'finalResult');
+      strictKeys(result, ['outcome', 'stableCode'], ['outcome', 'stableCode'], 'finalResult');
+      if (!['success', 'failure', 'cancelled', 'unknown'].includes(String(result['outcome']))) throw new Error('runtime schema: invalid final tool outcome');
+      if (result['stableCode'] !== null) nonEmptyString(result['stableCode'], 'finalResult.stableCode');
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    }
+    case 'runtime/launch-prepared':
+      validateIdentity(payload['identity']);
+      for (const key of ['launchRequestId', 'messageId', 'contentRef']) nonEmptyString(payload[key], key);
+      digest(payload['contentDigest'], 'contentDigest');
+      safeInteger(payload['notBefore'], 'notBefore');
+      break;
+    case 'runtime/launch-observed':
+      nonEmptyString(payload['launchRequestId'], 'launchRequestId');
+      if (!['queued', 'claimed', 'activated', 'rejected', 'unknown'].includes(String(payload['status']))) throw new Error('runtime schema: invalid launch status');
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    case 'runtime/quality-extension-granted':
+      validateWindow(payload['window']);
+      nonEmptyString(payload['controlRef'], 'controlRef');
+      stringArray(payload['expectedContractRefs'], 'expectedContractRefs');
+      break;
+    case 'runtime/quality-run-bound':
+      nonEmptyString(payload['runId'], 'runId');
+      stringArray(payload['windowIds'], 'windowIds');
+      validateIdentity(payload['identity']);
+      break;
+    case 'runtime/dt-recheck-run-bound':
+      nonEmptyString(payload['runId'], 'runId');
+      nonEmptyString(payload['deliveryTaskId'], 'deliveryTaskId');
+      validateIdentity(payload['identity']);
+      break;
+    case 'runtime/rework-bound':
+      for (const key of ['reworkTaskId', 'windowId', 'reviewRootId']) nonEmptyString(payload[key], key);
+      break;
+    case 'runtime/completion-intent':
+      nonEmptyString(payload['requestId'], 'requestId');
+      validateIdentity(payload['identity']);
+      for (const key of ['actor', 'contentRef']) nonEmptyString(payload[key], key);
+      digest(payload['digest'], 'digest');
+      stringArray(payload['contractRefs'], 'contractRefs');
+      break;
+    case 'runtime/finalization-pending':
+      for (const key of ['completionRequestId', 'operationKey', 'kind']) nonEmptyString(payload[key], key);
+      validateTarget(payload['target']);
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    case 'runtime/finalization-settled':
+      nonEmptyString(payload['operationKey'], 'operationKey');
+      if (!['success', 'failed', 'unknown'].includes(String(payload['result']))) throw new Error('runtime schema: invalid finalization result');
+      stringArray(payload['evidenceRefs'], 'evidenceRefs');
+      break;
+    default:
+      throw new Error('runtime schema: unsupported event kind');
+  }
+}
+
+export function runtimeTargetKey(target: RuntimeTarget): string {
+  validateRuntimeTarget(target);
+  return target.kind === 'task'
+    ? JSON.stringify(['task', target.chainId, target.taskId])
+    : JSON.stringify(['orchestration', target.chainId, target.phase]);
+}
+
+export function runtimeAttemptKey(identity: RuntimeIdentity): string {
+  validateRuntimeIdentity(identity);
+  return JSON.stringify([runtimeTargetKey(identity.target), identity.roundId, identity.attemptId, identity.sessionId]);
+}
+
+export function runtimeToolUseKey(identity: RuntimeIdentity, callId: string): string {
+  validateRuntimeIdentity(identity);
+  nonEmptyString(callId, 'callId');
+  return JSON.stringify([runtimeTargetKey(identity.target), identity.roundId, identity.attemptId, identity.sessionId, callId]);
+}
+
+export function copyRuntimePolicy(policy: RuntimePolicySnapshot): RuntimePolicySnapshot {
+  validateRuntimePolicySnapshot(policy);
+  return {
+    ...policy,
+    maxReworksPerRole: { ...policy.maxReworksPerRole },
+    retryDelaysMs: [...policy.retryDelaysMs],
+    heartbeat: { ...policy.heartbeat },
+  };
+}

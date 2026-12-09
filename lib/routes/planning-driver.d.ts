@@ -7,10 +7,12 @@ import { type PrefixRoutes } from '../config.js';
  *  收敛产物仍为 planning_checklist_save（KB 清单是建链数据源）。 */
 export declare function buildPlanningGuidance(routes: PrefixRoutes, opts?: {
     swarm?: boolean;
+    defaultBranch?: string | null;
+    contractPolicyApproval?: boolean;
 }): string;
 export declare function validateSpecCardForApproval(card: SpecCard): string[];
 export declare function buildPlanningContext(chainId: string, card: SpecCard, attachments: SpecCardAttachment[], routes?: PrefixRoutes): string;
-export declare function approveIfReady(message: string, service: KanbanService, cfg: PrefixRoutes, chainId: string, specCardId: string): Promise<{
+export declare function approveIfReady(message: string, service: KanbanService, cfg: PrefixRoutes, specCardId: string): Promise<{
     ok: true;
     card: SpecCard;
 } | {

@@ -1,0 +1,4053 @@
+{
+  "schemaVersion": 2,
+  "source": {
+    "commit": "bcf50f0364dd6ca2f1b12c8bb21a44de53bd71c8",
+    "branch": "feat/refact-dispatcher"
+  },
+  "fingerprints": {
+    "productionTs": [
+      {
+        "path": "src/config.ts",
+        "sha256": "c117e24f0bddedc4cffab72e99c9018418ffeec6ef8eb1c57dc1050ead858caf"
+      },
+      {
+        "path": "src/dispatcher/acceptance-wake-journal.ts",
+        "sha256": "dc0d58b32d658c2b49cc53ef780e30a2051f162675037e6b190813dee2f4e9c4"
+      },
+      {
+        "path": "src/dispatcher/agent-runner.ts",
+        "sha256": "8fb0d412f3acff678708fcb52ce231dd57ceab84a2e80909461639c3f82dce49"
+      },
+      {
+        "path": "src/dispatcher/assembly.ts",
+        "sha256": "541c3532a010331b38088c46a88f6f01b208730ed9bcdf53f70c8cf88d48afc4"
+      },
+      {
+        "path": "src/dispatcher/chain-auditor.ts",
+        "sha256": "dce0f5be86961e99a34f9fb451a43ad1ed37b89640d3a4d4eb7ad111a43ae0a5"
+      },
+      {
+        "path": "src/dispatcher/context-dedup.ts",
+        "sha256": "c90d6ee303ff8e39a3bd5cea4321a3370d7a3df4a98356f7e40ec67234c23adc"
+      },
+      {
+        "path": "src/dispatcher/contract-context.ts",
+        "sha256": "c1f92942ae7c7990a8db0a34cd89b3437c3d4a772d1772c5ee4227e28ed18fd5"
+      },
+      {
+        "path": "src/dispatcher/contract-view.ts",
+        "sha256": "578c556307debca83cbcbe6b470664ba1a92ee489be92074455c3fd52f075258"
+      },
+      {
+        "path": "src/dispatcher/dispatcher-log.ts",
+        "sha256": "c8fcc9c96ffc7f030ed66ebeda66de88abfbbf069f74e0b506cae95ebc786744"
+      },
+      {
+        "path": "src/dispatcher/dispatcher.ts",
+        "sha256": "0e5f0904c505759a0b467667182bf19445c1d45feb5b5c44f3cc3da3996beb9c"
+      },
+      {
+        "path": "src/dispatcher/event-waker.ts",
+        "sha256": "d57661a4dd5a04a52d6ba298a406f0aad8a8ed73227ecd779e1c1bb2d5018ae3"
+      },
+      {
+        "path": "src/dispatcher/git-credentials.ts",
+        "sha256": "0106e7df8dd99ff6daceca34a59c78b21a07702ba00630ce1f0bac767b200f87"
+      },
+      {
+        "path": "src/dispatcher/git-default-branch.ts",
+        "sha256": "a3b4b85b71f288afbcf12b9688a00f20e1363cf1d8f9d81a9e46a6e5c2b1edcc"
+      },
+      {
+        "path": "src/dispatcher/heartbeat-guidance.ts",
+        "sha256": "0a975a4c520c72ec90e58ccd7a5f397e47c39f9e966ae865581add2d2d87cf40"
+      },
+      {
+        "path": "src/dispatcher/injection-template.ts",
+        "sha256": "ef97624bb4efe3d66c30d10481735da542a17c737899d88dfed8b33828d05050"
+      },
+      {
+        "path": "src/dispatcher/legacy-role-instructions.ts",
+        "sha256": "1d2061ff65b76371d6431fa79350e3eddeb40fef3415447794d668745208e8ad"
+      },
+      {
+        "path": "src/dispatcher/merge-gate.ts",
+        "sha256": "d5245ad8ca8147adaf71cf9bac179606452399dbd5b0c2632881ee44c4317852"
+      },
+      {
+        "path": "src/dispatcher/model-candidates.ts",
+        "sha256": "b74d2511214e268fb51f058d84f7e0e8da6b906084bc3422d6706054a8c07a4d"
+      },
+      {
+        "path": "src/dispatcher/model-chain.ts",
+        "sha256": "f0f94fa589715bbc46fd52d41ab42eb10e6d19fcd279af50b4e69fee88a8940e"
+      },
+      {
+        "path": "src/dispatcher/phase-model.ts",
+        "sha256": "cd2db00fe9795a95bb1983d575eef406a0655301c4dabb02120455e2776d665d"
+      },
+      {
+        "path": "src/dispatcher/prompt-focus.ts",
+        "sha256": "9a554c3f4dfeabc78a093354a59f6ad4b88b30fd5ab41c230ccc487866a4bee7"
+      },
+      {
+        "path": "src/dispatcher/reconcile.ts",
+        "sha256": "d1bbe1f199f8002eb0b1d016426e546ff429937eabdee512a4cadd45d339171a"
+      },
+      {
+        "path": "src/dispatcher/review-convergence.ts",
+        "sha256": "a64058dcc89b2eb5b49121d2c87dfd29a1ced73e15d20b6b54ff7d02950ad7ca"
+      },
+      {
+        "path": "src/dispatcher/runner-setup.ts",
+        "sha256": "0a1687c8243d145d02f75755a82e90c9f246767581aed91a456cd3cb2373bf3f"
+      },
+      {
+        "path": "src/dispatcher/runtime-view.ts",
+        "sha256": "c804018814e7673bc8281a7c54471f7798b3909cfa4076e22717fb5cc9ab02cf"
+      },
+      {
+        "path": "src/dispatcher/session-admission.ts",
+        "sha256": "6387cf522eec063ab522117393fd22708497230817c97babc89194e087b8cad2"
+      },
+      {
+        "path": "src/dispatcher/session-events.ts",
+        "sha256": "a3b59c2cfa28f5370d8f1c6d4683d294ba669012bf8d03a0f9834657a5f8bc7a"
+      },
+      {
+        "path": "src/dispatcher/session-identity.ts",
+        "sha256": "61afbea1852d0fd8e864b29587787d667710ff823cb5c90ce05f9ed6d1e96708"
+      },
+      {
+        "path": "src/dispatcher/session-preset.ts",
+        "sha256": "0f7ed7a041ac0087f7339068ddaf3b58bdfec5ae02348c31171ceee3670b3f9c"
+      },
+      {
+        "path": "src/dispatcher/stall-watchdog.ts",
+        "sha256": "062875bcf1a11dc53eaf2bfc858952b7cb0d3dd4ea8c3fce8c39bc869c251d36"
+      },
+      {
+        "path": "src/dispatcher/target-repo.ts",
+        "sha256": "3463c3f84a23e613e2dd6f3e11f0d2f7bfdcec7639bc7656fc5cbddc8efd4d8e"
+      },
+      {
+        "path": "src/dispatcher/task-context.ts",
+        "sha256": "3aa34add9a192b92e90822f6c69afcbba4e634e9e4b687e2e8ea2fe94d60a4c3"
+      },
+      {
+        "path": "src/dispatcher/v-orchestrator.ts",
+        "sha256": "bf39544a556f01a831896a5a4e4ac9aa406ecfc9f81bd9c202ce8eefadfbc3b7"
+      },
+      {
+        "path": "src/dispatcher/v-session.ts",
+        "sha256": "b726856bbb4a238d1c1b7129482087bb26d664e115261fb9911861068e7cd069"
+      },
+      {
+        "path": "src/dispatcher/watchdog.ts",
+        "sha256": "79872b1bb4876c187d71d700e60ab59291b30411b34f1246d06ece737cf2f423"
+      },
+      {
+        "path": "src/dispatcher/workspace-attach.ts",
+        "sha256": "d48c034acf8c5ea2104f17c7b6cd4668e7ca6305031045253e2671135baf9398"
+      },
+      {
+        "path": "src/domain/acceptance-projection.ts",
+        "sha256": "8d88f6f72357e7e41d51208c444372a65d907a9d82532494cf8840f13e402114"
+      },
+      {
+        "path": "src/domain/advice-transfer.ts",
+        "sha256": "7c565d64e776fdac33c7043f6e0d276ab441c191eff900c660b6fe8eca1294d8"
+      },
+      {
+        "path": "src/domain/capability.ts",
+        "sha256": "ba4fde46b7acb3a6b9b35e7c74ef7871833e7a25120feaa549063f7a139288ae"
+      },
+      {
+        "path": "src/domain/checklist-reference.ts",
+        "sha256": "7d9128ee962a09d8c5cb4cd947efc5f3769ad9de449e3876dcc68dd974441278"
+      },
+      {
+        "path": "src/domain/config-override.ts",
+        "sha256": "eb629a8d46b035a48762ae6fcabe38e436a21d1dbabd20f461ffd3008bc6642a"
+      },
+      {
+        "path": "src/domain/contract-budget.ts",
+        "sha256": "a94ac444e270f66b769c5d6c21fc564299ba33bec51905fe42748a80de489076"
+      },
+      {
+        "path": "src/domain/contract-policy.ts",
+        "sha256": "7928fe36a71badf0487ccd6f5456fc6e84b7d40744862cc82d11c956753fbfd8"
+      },
+      {
+        "path": "src/domain/contract-projection.ts",
+        "sha256": "5ca2c69dfa49ca41ffb0813f04761d44c8a22fb6ac6a5a4e29c6c0a486b9bd84"
+      },
+      {
+        "path": "src/domain/current-review-evidence.ts",
+        "sha256": "3dba02014f7e1e9228dfdad0c5ebd3a158dc2ef93723cc04abf44b48bf09982f"
+      },
+      {
+        "path": "src/domain/delegation.ts",
+        "sha256": "2662ca53fe115bd91d4623710c75133a58724c2453767b774c25e024397497a6"
+      },
+      {
+        "path": "src/domain/delivery-contract.ts",
+        "sha256": "d6fe44245590e1fc8f983b8bb6654a277eb42317ed94b1ca01214fd58ea4e546"
+      },
+      {
+        "path": "src/domain/delivery-evidence.ts",
+        "sha256": "a915173d26828b5d0d67377205d718adfa4fa2a18c7767a5419d82e845937829"
+      },
+      {
+        "path": "src/domain/delivery-lint-gate.ts",
+        "sha256": "f16708104d14992baec4efcdebefdb175c7b7749c46f6f1e110d57ca19d35279"
+      },
+      {
+        "path": "src/domain/dt-recheck.ts",
+        "sha256": "fc4e1a64eac9269bcc9af02cd79e3143bd5d32373d6a5f0a1158282d5379de8d"
+      },
+      {
+        "path": "src/domain/event-store.ts",
+        "sha256": "658e139a59b6df402830793738c7ba423d4a1bece1c11cd2d44d753c5707d991"
+      },
+      {
+        "path": "src/domain/evidence-check.ts",
+        "sha256": "55d633967e841386628446406d88048f24814198d424e2c3409f5262a759d0cd"
+      },
+      {
+        "path": "src/domain/execution-contract-version.ts",
+        "sha256": "8dddc34c03463ae0ec49cb15a456e20482fde0752ab8ad79428d8247a461bd44"
+      },
+      {
+        "path": "src/domain/execution-contract.ts",
+        "sha256": "60c1d812023a62703d074ebb80a6c7b385d169769339403b4b41cd6d472096ee"
+      },
+      {
+        "path": "src/domain/failure-fact.ts",
+        "sha256": "024d7a039d2894e5e77480918f2ddf8fa35caaad24183942641a136209f3e539"
+      },
+      {
+        "path": "src/domain/failure-write.ts",
+        "sha256": "da9f02d50e9eb241fc14613d0761c2f89d5e4d96e0d4d6229b19db56c81a6f1b"
+      },
+      {
+        "path": "src/domain/gate-policy.ts",
+        "sha256": "bc55ab561a9050f14555284d66937d288c8565dcdf30feb9951ccc58192bed5c"
+      },
+      {
+        "path": "src/domain/historical-failure.ts",
+        "sha256": "a94d7385f08f9270284d0994860fc1c160a1f3ad41b09eeea9646d0de924669f"
+      },
+      {
+        "path": "src/domain/human-acceptance.ts",
+        "sha256": "0fbeb018caedee034a6ccbbebd1cddc7e4f3201ac8334b05380483870c054197"
+      },
+      {
+        "path": "src/domain/im-message.ts",
+        "sha256": "39da9bf0619d7139604ffcaf086e93ed7175a2cf68c25f5985c53288c43e453e"
+      },
+      {
+        "path": "src/domain/kanban-service.ts",
+        "sha256": "f44c721aef39b9e9d932ebf87fc14e6dad2912ca073b0bfa7a2f8bebf2924f42"
+      },
+      {
+        "path": "src/domain/memory.ts",
+        "sha256": "9a91b9505ff9a866b874fbfeaa1de3feb8630b748ddd5d6f266da073b97094af"
+      },
+      {
+        "path": "src/domain/ocr-review.ts",
+        "sha256": "158664b4f7fb71645cb96a2815c34450c7ea8fb9d7c5e8697a0d915ce29e3e2d"
+      },
+      {
+        "path": "src/domain/openspec-checklist.ts",
+        "sha256": "21d87d18594d7a1b012d26ccfb4bd4ae1d3a9e9b86d1bff7b96e0c53212a854c"
+      },
+      {
+        "path": "src/domain/permissions.ts",
+        "sha256": "06f9eb75a04537925a45453efd751268d02d2b592014e9b90de22ecf00a37cb5"
+      },
+      {
+        "path": "src/domain/planning-checklist.ts",
+        "sha256": "4fc0e4a5355ea94a46929511e3e9029752a021c5ccd7a5b31626b989b64b6a48"
+      },
+      {
+        "path": "src/domain/planning-facts.ts",
+        "sha256": "4bcb54a53980cb8c08a0912c2adbdbb8d1d5837d29ea545fe1d1c57006cc60b6"
+      },
+      {
+        "path": "src/domain/planning-journal.ts",
+        "sha256": "b9ed283770d2d4d89d5c0905be8a9bba62c4b1230d6860af70d15c07c2418ec2"
+      },
+      {
+        "path": "src/domain/planning-repo-target.ts",
+        "sha256": "228de39a8aa3e0f2bd8287e591f6338829777b45146eb7bb24ba94cdacc1b8c5"
+      },
+      {
+        "path": "src/domain/prefetch-manifest.ts",
+        "sha256": "12ee2ae833e77cd6fc22cd9d4349ae2d60c500077620c918adfd039fc59075f9"
+      },
+      {
+        "path": "src/domain/projection.ts",
+        "sha256": "ee43a5fc9c6be6b6f346649f43a7dbbbecc81a9c339bfb574793e224a72e175a"
+      },
+      {
+        "path": "src/domain/review-completion.ts",
+        "sha256": "8a7e866748759586a88b8d35003396551aaa24f67fc6ece3d8433728a72544f7"
+      },
+      {
+        "path": "src/domain/review-evidence.ts",
+        "sha256": "29d119930a1056faeb7d244cb1f4e8fe11f1abbb654afee9e78ec4a0f229f21a"
+      },
+      {
+        "path": "src/domain/review-result-validation.ts",
+        "sha256": "1f961d3f03c67c89892e1626c1fd2ec9086bdde436ce6e8d0af707cdb4607aa6"
+      },
+      {
+        "path": "src/domain/review-target.ts",
+        "sha256": "7ed33daf09d97e6ebfe02fa3b1e5efa389775e652b90b4c88e93c48c559d8f9c"
+      },
+      {
+        "path": "src/domain/revision-candidate.ts",
+        "sha256": "219d95e88b6ba2fc2fb71292fdfda59b8b3fe16330b85c660907b0d26d89d7b4"
+      },
+      {
+        "path": "src/domain/role-contract.ts",
+        "sha256": "991e3d597c38debb6ac12297c0103e77fc51fdf70882901b60fb422d3ad73f7a"
+      },
+      {
+        "path": "src/domain/run-verdict.ts",
+        "sha256": "72f34e2e3fb5c2f0a85b5030211ae1ea582fc77abd6b8696aa46ec3d0c39b870"
+      },
+      {
+        "path": "src/domain/runtime-budget.ts",
+        "sha256": "9739deff407c64c98db39b95f55460adf73c475a59adae2d6b7e347d131a7d89"
+      },
+      {
+        "path": "src/domain/runtime-execution.ts",
+        "sha256": "0c1cecddf25d0091657229d1a09cb705a24c116ea31ad4dfa5346ff30184327f"
+      },
+      {
+        "path": "src/domain/runtime-ocr-condition.ts",
+        "sha256": "67b7c0469909f0f9222bff368453b0cd85d173e388517e33895c2ad97a04a8d7"
+      },
+      {
+        "path": "src/domain/runtime-projection.ts",
+        "sha256": "066400fd3714b6437f9b676561012459d0531945aaebdc33063fb321415adeaf"
+      },
+      {
+        "path": "src/domain/runtime-statistics.ts",
+        "sha256": "c69811f4f3fe6aee07011bbe9ce9d5cbe8572e9cbed3a4cc66a7c7e4d656751a"
+      },
+      {
+        "path": "src/domain/state-machine.ts",
+        "sha256": "f7e347cf7d0acdd619f186b1031a65e90ffad634db60ed4a4ca86664435fc1c1"
+      },
+      {
+        "path": "src/domain/task-parents.ts",
+        "sha256": "64c04e96cbe3afb3870c44267ff61ad1ad35cda47becf0df7a4cb2d091654630"
+      },
+      {
+        "path": "src/domain/tdd-classify.ts",
+        "sha256": "95632da5ee5946531b2f69ebf113bd508bed72b4098498b1d0f35e2370e92466"
+      },
+      {
+        "path": "src/domain/tdd-command.ts",
+        "sha256": "d4c7f1256732722019a00c0e9eda34d5069801f8cac5251cbce16b49c7f7a617"
+      },
+      {
+        "path": "src/domain/tdd-plan-fingerprint.ts",
+        "sha256": "eea351377295440d1fce4e3567b65a8b7a314240839db2580deb6a0d4a157c5d"
+      },
+      {
+        "path": "src/domain/tdd-plan.ts",
+        "sha256": "112467765dcc5e1d5890b3876ecae6138819a46b1e83aee638507943055c2295"
+      },
+      {
+        "path": "src/domain/types.ts",
+        "sha256": "e7caefcc433678cc1b168e13c2ab2ac03628fafebd957d4f7bce1ebb1efc737b"
+      },
+      {
+        "path": "src/domain/verification-verdict.ts",
+        "sha256": "b474b82acf18137c39eb2ed8883ab6831865b392b83e1b17e10724d5aa71b6ec"
+      },
+      {
+        "path": "src/domain/w3-parent-selection.ts",
+        "sha256": "e73a987e62a96a51f9c1b19039a5b3ec403ee38ca9c863c40243ad0e2b82d64b"
+      },
+      {
+        "path": "src/domain/write-markers.ts",
+        "sha256": "f31b619f88bb0e8c4342ce3fae697fff33fc5fc52ab901751376238ea8062ac4"
+      },
+      {
+        "path": "src/index.ts",
+        "sha256": "9519943c57cbc1bceaea4f45c7d533542218388d7f82038218f7c3430d23d677"
+      },
+      {
+        "path": "src/roles/clean-fs-tools.ts",
+        "sha256": "064a9149f2492228fe671e5de8907bbefe26a0cc75fd33614b8d6185390884ed"
+      },
+      {
+        "path": "src/roles/preset-installer.ts",
+        "sha256": "33db2988716c38e93ffbdcd899b5c3ffb4b10c41891ec36a94da225bcaf41dc2"
+      },
+      {
+        "path": "src/roles/runtime-lifecycle.ts",
+        "sha256": "e536686c6d8fd4aa96af1b12d3f72f740e723a210c3bf5d8958f1087015a456d"
+      },
+      {
+        "path": "src/roles/skill-installer.ts",
+        "sha256": "dddc10f034898ffd6c998e5107091c18aeb3d3ade13026f8a7b5914a55e32a8b"
+      },
+      {
+        "path": "src/roles/toolsets.ts",
+        "sha256": "3bd943d0e45934050eb26f777be30b52ae63e161805cfa7d926b292649b4eae8"
+      },
+      {
+        "path": "src/roles/wiki-worker.ts",
+        "sha256": "2929b501d96b87dd238fddaee51a6475b1d23e3529291bba64689545f68cf8d9"
+      },
+      {
+        "path": "src/routes/kanban-http.ts",
+        "sha256": "94e8c395e1785c190d3a89a524f47c392643fbde8bc329ab2996ae424126cdc2"
+      },
+      {
+        "path": "src/routes/kanban-sse.ts",
+        "sha256": "2d42758f4fd602d024031165fc38f9ec8312b76e212ca87f4d595db64c876e76"
+      },
+      {
+        "path": "src/routes/planning-driver.ts",
+        "sha256": "06c391e1010673e473f49d9c04738a1451665dd7c3aa80f59df138217aef18e0"
+      },
+      {
+        "path": "src/routes/prefix-router.ts",
+        "sha256": "18d84c2398b5e5353b82561c3219720f9427f85509ebe379895a4e9ece1aff33"
+      },
+      {
+        "path": "src/services/capability-installer.ts",
+        "sha256": "310daa0c93687f21f1a643a23ca41ff17b947eec427f627bbe4c50183a1bbf14"
+      },
+      {
+        "path": "src/services/capability-probe.ts",
+        "sha256": "e43ec7e5f57817d94305e0a8f07f559f34e33e07cc66dcf3e38378ecf87c15de"
+      },
+      {
+        "path": "src/services/checklist-lifecycle.ts",
+        "sha256": "13addb4c2d94b63aa2ea5e7b418170693cc64d58732ec760c81ec12352241e79"
+      },
+      {
+        "path": "src/services/config-provider.ts",
+        "sha256": "094d2997d57f5dc761453e344251122c16b73dcc093817209c8a6d2ebbefa1db"
+      },
+      {
+        "path": "src/services/contract-artifacts.ts",
+        "sha256": "1bd08b8dfa7474ff915be310b398f2138576e435afa244c98c5dcc330f35cb93"
+      },
+      {
+        "path": "src/services/contract-execution.ts",
+        "sha256": "4b7b54ea16b1c8c7346add1458f1fa98f2740e802af808130afffd7a554f3bc3"
+      },
+      {
+        "path": "src/services/contract-production.ts",
+        "sha256": "e4af12437a25f30ae4df934ce9d335487c31d1a5b4e4a8ba417c831eebe41345"
+      },
+      {
+        "path": "src/services/contract-publication.ts",
+        "sha256": "4953bae759869ed0eb26678e77385e8e74314fd1d43cebbd795ffc8dffb5ebd1"
+      },
+      {
+        "path": "src/services/contract-recovery-ports.ts",
+        "sha256": "915e0f1be7fa460a3a9e9d93052abadcc0563e30a12d9abfd467b67a56cd1ff5"
+      },
+      {
+        "path": "src/services/contract-recovery.ts",
+        "sha256": "69c995519fa1b87a588197351ddf7487d5427060ef11f15672e3091834dc8475"
+      },
+      {
+        "path": "src/services/delivery-worktree.ts",
+        "sha256": "0965eea36884dfbf9806eb125d97aabb2936a5683bb7950c8f4dd650f654e429"
+      },
+      {
+        "path": "src/services/evidence-replay.ts",
+        "sha256": "86b946310bf0414fab5a48f19381110086b4d40473b30e2875a76cc3323e3725"
+      },
+      {
+        "path": "src/services/gate-evidence.ts",
+        "sha256": "6d848aad01f6c3c537dbe296f78cefd8a96f3fc8f1f380466962eb90b3d4d5d0"
+      },
+      {
+        "path": "src/services/im-bot-probe.ts",
+        "sha256": "39270fd71c2455e1cd8e84d1cd902f039f1a883d2f1c7496ad46def195ce3297"
+      },
+      {
+        "path": "src/services/im-delivery.ts",
+        "sha256": "07d0307a4495122a896ac83088966f9adfbde1e81a130d95d7be210703a7bf9a"
+      },
+      {
+        "path": "src/services/kanban-provider.ts",
+        "sha256": "86222e3c42887d78d3e40d371bc53d446815ab3918563d118412d863057656c1"
+      },
+      {
+        "path": "src/services/llm-catalog.ts",
+        "sha256": "41032a7733aee2b99192d0cceedabb56484ab2926173bf4c5ce22f820a08f23a"
+      },
+      {
+        "path": "src/services/ocr-block-recheck.ts",
+        "sha256": "f25b3563e97e8a5849767e745ced4fe8306a28813cfc29356033e2c0943dcea8"
+      },
+      {
+        "path": "src/services/ocr-cli.ts",
+        "sha256": "cc3863c7f04f01b76ee1822f71762075a33105de882d5b7a7fe7968626bd4844"
+      },
+      {
+        "path": "src/services/planning-facts-journal.ts",
+        "sha256": "2ed7729324e0d697b4f4ed0057a14f324ff322fc417fb62e63632b8b56221544"
+      },
+      {
+        "path": "src/services/planning-facts-store.ts",
+        "sha256": "0dc6ab9546d430030b1166ff47691f84be19b64f123bab0872471bb76041b805"
+      },
+      {
+        "path": "src/services/planning-scan-journal.ts",
+        "sha256": "54a76208c26a4072cef67faf6c3b560c7b61075a0f6a5349be6acbfa4fb583ba"
+      },
+      {
+        "path": "src/services/review-waiver.ts",
+        "sha256": "aeb0512d0767bd51f9a0fe6553617d53a12221df251adf88b638da24a06031df"
+      },
+      {
+        "path": "src/services/runtime-control.ts",
+        "sha256": "f4b033c008b56e6eb22ba56722420b9eaa348db45120572d4fbdeb87fbf6f380"
+      },
+      {
+        "path": "src/services/runtime-host-quiescence.ts",
+        "sha256": "e2f846ff973d56054edddd0f6e93222594966fb2467a641694286b796f747c43"
+      },
+      {
+        "path": "src/services/runtime-identity-binding.ts",
+        "sha256": "ecd87aeef167c97d03d868cf9a5e3b215f946adeffd793bd90661d4085981c25"
+      },
+      {
+        "path": "src/services/runtime-user-input.ts",
+        "sha256": "fd41b358be7e132b3b961442021d926feb9cdf3a90e72177247d9f12c3f6b6f0"
+      },
+      {
+        "path": "src/services/session-tree.ts",
+        "sha256": "b9ec68a5f3f8f8970d96d61cf2f54142f3980cb5f6ecb9a8f307cf48e49c7161"
+      },
+      {
+        "path": "src/services/shell-runner.ts",
+        "sha256": "91e1a6097a6f54f31228a7f75b25be830843939820b378fd8ff2dd68f6bb60f9"
+      },
+      {
+        "path": "src/services/tdd-bootstrap.ts",
+        "sha256": "0fb8c2eb2f66d3ba894bcd0bbc091a2e89db286434b7644d674e8d24512c1c96"
+      },
+      {
+        "path": "src/services/tdd-plan-confirmation.ts",
+        "sha256": "e97d79e2890fe0927f328194c396dd389ec221621041b7caee00455dc6df39f1"
+      },
+      {
+        "path": "src/services/tdd-plan-preflight.ts",
+        "sha256": "a20a6703b2d1317b01cd2725a0311044b688f60b358ca45e5da25619de841b78"
+      },
+      {
+        "path": "src/services/v2-chain-acceptance.ts",
+        "sha256": "ccf2c3c190ee599c663e1379f454a932e5e378b77809424a13774579dca2a1d8"
+      },
+      {
+        "path": "src/services/worktree-binding.ts",
+        "sha256": "d5b015d85ccf10206962169ddff39d0abed2b286a6a69ee81f9f76d9cf9a6faa"
+      },
+      {
+        "path": "src/tools/contract-tools.ts",
+        "sha256": "92e4ad0ed15129d6dbf66b1eed08fa21f9f4a569b6d911ed091eef07a47e6fc4"
+      },
+      {
+        "path": "src/tools/kanban-tools.ts",
+        "sha256": "44e3e771c433fdbf6c81a5f0c38cdf305705f6a7b0e1a44cd94f22997d84585b"
+      },
+      {
+        "path": "src/tools/main-session-tools.ts",
+        "sha256": "62df2f526e6a3745e09dec186bba0ff92dd81d45ddd17e00a411e065cc92462b"
+      },
+      {
+        "path": "src/tools/ocr-review-tools.ts",
+        "sha256": "dfcb779866117d3ab0171ab7bb551c6e52b0eb48cbe8355dd4c414c652585c53"
+      },
+      {
+        "path": "src/tools/planning-tools.ts",
+        "sha256": "68ed3213a4fb2831e8e4c38639b9689086048fbb5d395c7ff373f895c34ce219"
+      },
+      {
+        "path": "src/tools/prefetch-cache.ts",
+        "sha256": "2d4bdc5ae47ca22df0d04cfeefbae2c7f9cb529381aec533770cf06ea5abd23b"
+      },
+      {
+        "path": "src/tools/prefetch-tools.ts",
+        "sha256": "ef09777b216a77b0d2738cd0cc7372bf796a375037971b67b311786fc44cc66d"
+      },
+      {
+        "path": "src/tools/spec-card-tools.ts",
+        "sha256": "e6ff810fb387c3f629899bfbbf4fff876180cf9b99a33ca8cf0698b409a67fd7"
+      },
+      {
+        "path": "src/tools/tdd-bootstrap-tool.ts",
+        "sha256": "cc5516fbd3ebdcc02ade2a45ccca9606f83a544d57a5bf28aabcbf38c61fb53a"
+      },
+      {
+        "path": "src/tools/tool-call-guard.ts",
+        "sha256": "0b81fddf6136d48e137c041d678eff5b1d9f5d696262dbee6e2271653937cb17"
+      },
+      {
+        "path": "src/tools/tool-caller.ts",
+        "sha256": "333fb03fe8b37e6e1cec9209cb71d097ce72cc2361c865ddd3576301070cee05"
+      },
+      {
+        "path": "src/tools/wiki-tools.ts",
+        "sha256": "435d1e80f92a169bc6204733c9ee2d7372277246d283500a85bd63dfb2b4b7af"
+      },
+      {
+        "path": "src/wiki/kb-linkage.ts",
+        "sha256": "824cc4264b8af70dc883aa92a4fb94ab21d6e2f754063c04d4f39a91076fc575"
+      },
+      {
+        "path": "src/wiki/local-kb-client.ts",
+        "sha256": "c03d82c15c1a8cc5b266157680d568795e56b4cc5dcd0a70ef85d6cf69571b51"
+      },
+      {
+        "path": "src/wiki/local-kb.ts",
+        "sha256": "7041c801c291a8354f48c6f4dd1e531eefd56a82333faa66ca1c855dd9f3a5fe"
+      },
+      {
+        "path": "src/wiki/memory-recall.ts",
+        "sha256": "e1f4a395295bde7a944c0abfad50040cef7403a5a6f99f67d69c6a34a2f04ad4"
+      },
+      {
+        "path": "src/wiki/page-path.ts",
+        "sha256": "8b2cf8578840dd36facc0655e75223c0ba7964b9e3a500081ed68199c82b158d"
+      },
+      {
+        "path": "src/wiki/wiki-vault-client.ts",
+        "sha256": "f8e559c88518eca87d1ccdfe5be073c0c4bdce999b4ea702c1afb6e70661d731"
+      }
+    ],
+    "personas": [
+      {
+        "path": "personas/kanban-d/agent.cordis.yml",
+        "sha256": "ab49adc04814ce0d82f202ff174b7924950188c2052498a002d8b5584344d62b"
+      },
+      {
+        "path": "personas/kanban-d/preset.yml",
+        "sha256": "fae25340eb212e9189c8e25e5e092539e1a336accb6a62732017e6ba53a58d5c"
+      },
+      {
+        "path": "personas/kanban-dt/agent.cordis.yml",
+        "sha256": "d481d10b7bab40e7f891ce0f52c532947cce77bdc3ee0136086c3ce6cea2816d"
+      },
+      {
+        "path": "personas/kanban-dt/preset.yml",
+        "sha256": "fa30eb07bda3b8150cb5afa2ad1c84094329556ed87c0395fee32d568e87293b"
+      },
+      {
+        "path": "personas/kanban-p/agent.cordis.yml",
+        "sha256": "5ac505bdcdaae5e3552f0917749e43ca96a33dc9e02d85be7bf984e848f22e16"
+      },
+      {
+        "path": "personas/kanban-p/preset.yml",
+        "sha256": "8c0e8222519e4bf7b7201bac8d8819086ef3e37115ab26a0fb1480b1286c3740"
+      },
+      {
+        "path": "personas/kanban-pt/agent.cordis.yml",
+        "sha256": "a98d8634c13ce21ac746b0161ff68436eaf6b0eea4292d2f07cc6a4766e27121"
+      },
+      {
+        "path": "personas/kanban-pt/preset.yml",
+        "sha256": "ef91b43ca45489088ab6888908606e5bf05575aa420a8cfafcdb4944a2e790fe"
+      },
+      {
+        "path": "personas/kanban-v/agent.cordis.yml",
+        "sha256": "e619250c0a84226c03bdc5a5183ffdcddca0735cfa8cd3410d4d9a2af7fa452e"
+      },
+      {
+        "path": "personas/kanban-v/preset.yml",
+        "sha256": "43c5e6f0eacd8fa1a931b21015422f197fd5b8780ee5b85666012dad0d1dd570"
+      },
+      {
+        "path": "personas/kanban-w/agent.cordis.yml",
+        "sha256": "95f064dcd53056a3893a1952549ba649d5cf6f3c0afeb8ee6b0cda38b08a469e"
+      },
+      {
+        "path": "personas/kanban-w/preset.yml",
+        "sha256": "c4478a44078466f8363fc1b964abdbf57fb4deed7309d3281534bd0cf4b3932b"
+      },
+      {
+        "path": "personas/persona-d.md",
+        "sha256": "c873f7d289f919964ad63126eefa8bd20b7348f86c3430e3e13f9835ef93c14a"
+      },
+      {
+        "path": "personas/persona-dt.md",
+        "sha256": "aaa4b59e9cec9e7cea4c60622a256678c041fb1d7c149aa2750b8c8468bb3019"
+      },
+      {
+        "path": "personas/persona-p.md",
+        "sha256": "cc5dc7e55d7394f225b3220b9bb5c89971acdb5012d8fa3cff259248495dfb67"
+      },
+      {
+        "path": "personas/persona-pt.md",
+        "sha256": "63ce7ceed3a41292a7637767ffdbc0050bb901a7aa14bd92c2365b64a3bc8edd"
+      },
+      {
+        "path": "personas/persona-v.md",
+        "sha256": "a6f11eb419f8a5c899a65ba8fdc8422448e871a404aa8b22bb77ab9bb6c6d0bd"
+      },
+      {
+        "path": "personas/persona-w.md",
+        "sha256": "01b7beef4bdc0e3607df9f9accc9283e9c33da9b024b7b1f4baa00bf456a94a8"
+      },
+      {
+        "path": "personas/swarm/agent.cordis.yml",
+        "sha256": "c3f7770c04fa15191a4907cab1867ebf4df64df817db6738e794b7698ef1b189"
+      },
+      {
+        "path": "personas/swarm/preset.yml",
+        "sha256": "a3127b3370eb312f98f15ebc746c981197008159bcc68ee78415defab964649c"
+      }
+    ],
+    "corpusInputs": [
+      {
+        "path": "tests/helpers/contract-fixtures.ts",
+        "sha256": "055113215e583ab7c2c4be7712309bb0fc1f3ecadc37ccccc571c9aa4e5b0fa0"
+      },
+      {
+        "path": "tests/helpers/contract-prompt-fixture.ts",
+        "sha256": "9b7bb61dd88ee3b04c8f04df1deb3c768c554e64919bd912f2554e6b2c23c583"
+      },
+      {
+        "path": "tests/helpers/prompt-attention-corpus.ts",
+        "sha256": "9d4dfca8dc77f0bb1c101b2828278d36bd31aef05dc1af1fd8ceada2d6363bfb"
+      },
+      {
+        "path": "tests/helpers/v2-admission-fixture.ts",
+        "sha256": "ac56ab34760ce572744b88f3f55eaf826a0f422f0e68e47e10639359ac0561cc"
+      }
+    ]
+  },
+  "cells": [
+    {
+      "role": "v",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "v",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 4081,
+        "lines": 54,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 353,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6770,
+        "lines": 16,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 11204,
+        "lines": 81,
+        "headings": 5
+      }
+    },
+    {
+      "role": "v",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "v",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 4175,
+        "lines": 55,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 353,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6770,
+        "lines": 16,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 11298,
+        "lines": 82,
+        "headings": 5
+      }
+    },
+    {
+      "role": "v",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "v",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3466,
+        "lines": 42,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 353,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6770,
+        "lines": 16,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 10589,
+        "lines": 69,
+        "headings": 5
+      }
+    },
+    {
+      "role": "p",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "p",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 5872,
+        "lines": 68,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6687,
+        "lines": 18,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12974,
+        "lines": 97,
+        "headings": 7
+      }
+    },
+    {
+      "role": "p",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "p",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 5965,
+        "lines": 69,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6687,
+        "lines": 18,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13067,
+        "lines": 98,
+        "headings": 7
+      }
+    },
+    {
+      "role": "p",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "p",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3673,
+        "lines": 42,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6687,
+        "lines": 18,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 10775,
+        "lines": 71,
+        "headings": 5
+      }
+    },
+    {
+      "role": "pt",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "pt",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 5586,
+        "lines": 69,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6249,
+        "lines": 14,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12250,
+        "lines": 94,
+        "headings": 7
+      }
+    },
+    {
+      "role": "pt",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "pt",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 5679,
+        "lines": 70,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6249,
+        "lines": 14,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12343,
+        "lines": 95,
+        "headings": 7
+      }
+    },
+    {
+      "role": "pt",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "pt",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3945,
+        "lines": 46,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 415,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 6249,
+        "lines": 14,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 10609,
+        "lines": 71,
+        "headings": 5
+      }
+    },
+    {
+      "role": "w2",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w2",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 4866,
+        "lines": 61,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12958,
+        "lines": 98,
+        "headings": 7
+      }
+    },
+    {
+      "role": "w2",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w2",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 4947,
+        "lines": 62,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13039,
+        "lines": 99,
+        "headings": 7
+      }
+    },
+    {
+      "role": "w2",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w2",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3621,
+        "lines": 41,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 11713,
+        "lines": 78,
+        "headings": 5
+      }
+    },
+    {
+      "role": "d",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "d",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 5493,
+        "lines": 64,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 800,
+        "lines": 14,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7241,
+        "lines": 20,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13534,
+        "lines": 98,
+        "headings": 7
+      }
+    },
+    {
+      "role": "d",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "d",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 5586,
+        "lines": 65,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 800,
+        "lines": 14,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7241,
+        "lines": 20,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13627,
+        "lines": 99,
+        "headings": 7
+      }
+    },
+    {
+      "role": "d",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "d",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3839,
+        "lines": 41,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 800,
+        "lines": 14,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7241,
+        "lines": 20,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 11880,
+        "lines": 75,
+        "headings": 5
+      }
+    },
+    {
+      "role": "dt",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "dt",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 5420,
+        "lines": 68,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 454,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 8105,
+        "lines": 22,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13979,
+        "lines": 101,
+        "headings": 7
+      }
+    },
+    {
+      "role": "dt",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "dt",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 5513,
+        "lines": 69,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 454,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 8105,
+        "lines": 22,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 14072,
+        "lines": 102,
+        "headings": 7
+      }
+    },
+    {
+      "role": "dt",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "dt",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 4161,
+        "lines": 51,
+        "headings": 5,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 454,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 8105,
+        "lines": 22,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12720,
+        "lines": 84,
+        "headings": 6
+      }
+    },
+    {
+      "role": "w3",
+      "scenario": "initial",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w3",
+        "scenario": "initial",
+        "contractVersion": "v2",
+        "chars": 4881,
+        "lines": 61,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 12973,
+        "lines": 98,
+        "headings": 7
+      }
+    },
+    {
+      "role": "w3",
+      "scenario": "rework",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w3",
+        "scenario": "rework",
+        "contractVersion": "v2",
+        "chars": 4962,
+        "lines": 62,
+        "headings": 6,
+        "sourceRefs": {
+          "count": 17,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 13054,
+        "lines": 99,
+        "headings": 7
+      }
+    },
+    {
+      "role": "w3",
+      "scenario": "resume",
+      "contractVersion": "v2",
+      "dynamic": {
+        "role": "w3",
+        "scenario": "resume",
+        "contractVersion": "v2",
+        "chars": 3636,
+        "lines": 41,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 6,
+          "kinds": [
+            "ref",
+            "task"
+          ]
+        },
+        "sourceFields": [
+          "PromptAttentionCell.matrixNavigationCue",
+          "PromptAttentionCell.roleGuard",
+          "PromptAttentionCell.task.body",
+          "RoleContractView.bindings",
+          "buildCell.descriptor.schema.properties"
+        ],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 12,
+          "total": 12
+        },
+        "duplicateCount": 0
+      },
+      "persona": {
+        "chars": 399,
+        "lines": 11,
+        "headings": 1
+      },
+      "tools": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      },
+      "layerSum": {
+        "chars": 11728,
+        "lines": 78,
+        "headings": 5
+      }
+    }
+  ],
+  "personaSurfaces": [
+    {
+      "role": "v",
+      "path": "personas/persona-v.md",
+      "chars": 353,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "a6f11eb419f8a5c899a65ba8fdc8422448e871a404aa8b22bb77ab9bb6c6d0bd"
+    },
+    {
+      "role": "p",
+      "path": "personas/persona-p.md",
+      "chars": 415,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "cc5dc7e55d7394f225b3220b9bb5c89971acdb5012d8fa3cff259248495dfb67"
+    },
+    {
+      "role": "pt",
+      "path": "personas/persona-pt.md",
+      "chars": 415,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "63ce7ceed3a41292a7637767ffdbc0050bb901a7aa14bd92c2365b64a3bc8edd"
+    },
+    {
+      "role": "w2",
+      "path": "personas/persona-w.md",
+      "chars": 399,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "01b7beef4bdc0e3607df9f9accc9283e9c33da9b024b7b1f4baa00bf456a94a8"
+    },
+    {
+      "role": "d",
+      "path": "personas/persona-d.md",
+      "chars": 800,
+      "lines": 14,
+      "headings": 1,
+      "sha256": "c873f7d289f919964ad63126eefa8bd20b7348f86c3430e3e13f9835ef93c14a"
+    },
+    {
+      "role": "dt",
+      "path": "personas/persona-dt.md",
+      "chars": 454,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "aaa4b59e9cec9e7cea4c60622a256678c041fb1d7c149aa2750b8c8468bb3019"
+    },
+    {
+      "role": "w3",
+      "path": "personas/persona-w.md",
+      "chars": 399,
+      "lines": 11,
+      "headings": 1,
+      "sha256": "01b7beef4bdc0e3607df9f9accc9283e9c33da9b024b7b1f4baa00bf456a94a8"
+    }
+  ],
+  "toolSurfaces": [
+    {
+      "role": "v",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "524292f6a7748f658b07faf9292a26d896b89b17bda496ca72c7f46107189e3e",
+              "schemaChars": 4587,
+              "description": {
+                "chars": 1048,
+                "sha256": "7035bdfe29f6e4e26b91bc895843751e426747003827c3b01a78619071912900"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_create",
+          "description": {
+            "chars": 52,
+            "sha256": "a3b50540880df43aed589b1caefa004ebf1473fc4d6fc6b2fe7eb2a96b9fae65"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": true,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "body",
+              "required": false,
+              "schemaSha256": "f09639645f78d09689064035b6ba3ea8e4dd1e49c9ce2721e268a4583a28d24a",
+              "schemaChars": 88,
+              "description": {
+                "chars": 54,
+                "sha256": "0894aaf5c59fbc8fa4525acc4b65078da782d6a9e286ec4d6762d983f4c1b04d"
+              }
+            },
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            },
+            {
+              "name": "mode",
+              "required": true,
+              "schemaSha256": "fa2cc2fed0f300e2d6503bc9614c07d20a2c2ae6205cf51d22375cee3040e7d7",
+              "schemaChars": 106,
+              "description": null
+            },
+            {
+              "name": "parents",
+              "required": false,
+              "schemaSha256": "681004346c78d5f384b654c986b4eda8fea28010db3be7da70b19aa0080f3ff9",
+              "schemaChars": 42,
+              "description": null
+            },
+            {
+              "name": "title",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 6770,
+        "lines": 16,
+        "headings": 0
+      }
+    },
+    {
+      "role": "p",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "5b8906bc23cb605c626479575a82c7c6b567df061bc3ffd46e1a4088b22355a1",
+              "schemaChars": 4701,
+              "description": {
+                "chars": 1162,
+                "sha256": "8e3487f13705d44225e6f439573b5741e6dd34d24babab8d4184c6eba24b82c6"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        },
+        {
+          "name": "wiki_read",
+          "description": {
+            "chars": 45,
+            "sha256": "2911c955c755984e96e1a5c71aafc452c34707c06950e6f484b3483e4abd649e"
+          },
+          "parameters": [
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_search",
+          "description": {
+            "chars": 73,
+            "sha256": "b583b4fdcadfb3bd947dda83af1c43310977d3265cbe1603f1b29f6bab371a77"
+          },
+          "parameters": [
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "48cbd8f50b094dc8ccce1254208328db129ab3bacfe40afd9c3840ed8bacc1ec",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "f3a0b478a6b2f0ad6231b2e435f5734f2df5c63d3734abe5b0ebaf03ef8afa43"
+              }
+            },
+            {
+              "name": "q",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 6687,
+        "lines": 18,
+        "headings": 0
+      }
+    },
+    {
+      "role": "pt",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "9d06fa9af9ceca0cf66a5eccfc8a2c2f93a5670c907fa7397d8dbf8e06afc1ad",
+              "schemaChars": 4616,
+              "description": {
+                "chars": 1077,
+                "sha256": "d1eb0f3ec3252ddb65e040fb3ea700658a936e90514455bf6db1359fa87ac38c"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 6249,
+        "lines": 14,
+        "headings": 0
+      }
+    },
+    {
+      "role": "w2",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "e5a8965100c40eff7e36c4e008ed06604c6e399e4094971a580a4f4ab313cdf7",
+              "schemaChars": 4559,
+              "description": {
+                "chars": 1020,
+                "sha256": "cfdfde03629799db7633f6a45992d9669ec83db3573d9fe567f367fc1fb677f4"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "prefetch_external",
+          "description": {
+            "chars": 81,
+            "sha256": "a429e6a31b6dbd02b772eed436e7cb20a762c70b602546213daad4b19ba8cf2d"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": false,
+              "schemaSha256": "d3364b4dab113ed19a0345079a8386662f5b691314c6a4bb0d822f4b1c780ebf",
+              "schemaChars": 95,
+              "description": {
+                "chars": 61,
+                "sha256": "5c42a89ecdf796f27856586a37336a130853c47afd5d173c97ba9f2e7123a600"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "prefetch_file",
+          "description": {
+            "chars": 79,
+            "sha256": "d72fae296a4be9b62b05a190c957e6e8f28e6c6e0f6f8fab1a450892d80eb249"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": true,
+              "schemaSha256": "6467f599f572eed2b433e8acc1044d036a10213438c0d435c32543a514315251",
+              "schemaChars": 72,
+              "description": {
+                "chars": 38,
+                "sha256": "65483ce437f2de68f3e61ecd0c04abfb79d4e942ea673962b82184d2133abe7f"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "prefetch_kb",
+          "description": {
+            "chars": 71,
+            "sha256": "d01708b0bdb82c7fb6fdba9cadc220359e80c2c4cb6f76253bbc62d71c904043"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": false,
+              "schemaSha256": "6cc49a56ff007b05c401331bfe62b465e2a012fd773d0edbf0d1f6381f39a1af",
+              "schemaChars": 89,
+              "description": {
+                "chars": 55,
+                "sha256": "5deb579e8bcc47e123f0e64f4f94087bbb479ba2883c21d89561a6b103f88858"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        },
+        {
+          "name": "wiki_read",
+          "description": {
+            "chars": 45,
+            "sha256": "2911c955c755984e96e1a5c71aafc452c34707c06950e6f484b3483e4abd649e"
+          },
+          "parameters": [
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_search",
+          "description": {
+            "chars": 73,
+            "sha256": "b583b4fdcadfb3bd947dda83af1c43310977d3265cbe1603f1b29f6bab371a77"
+          },
+          "parameters": [
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "48cbd8f50b094dc8ccce1254208328db129ab3bacfe40afd9c3840ed8bacc1ec",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "f3a0b478a6b2f0ad6231b2e435f5734f2df5c63d3734abe5b0ebaf03ef8afa43"
+              }
+            },
+            {
+              "name": "q",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_write",
+          "description": {
+            "chars": 248,
+            "sha256": "be0bc0cab17efa9816703966f10476229e3f4c5109942e385a456d27b5f94a53"
+          },
+          "parameters": [
+            {
+              "name": "content",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      }
+    },
+    {
+      "role": "d",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "7108a289d78bc13e2d3b0f4dcf4bc6e12272b70f98ea21e1c979f9f071d0891f",
+              "schemaChars": 4605,
+              "description": {
+                "chars": 1066,
+                "sha256": "6cfa026b443d16a7b6bb6602c4671539cb3bb58d5cb7ddfee6f0285c08f811e8"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        },
+        {
+          "name": "tdd_bootstrap",
+          "description": {
+            "chars": 424,
+            "sha256": "9528ad541e59a7d5b3b4a243d47adde433d6933ff04fc28eb8fd74f5a002a4de"
+          },
+          "parameters": [
+            {
+              "name": "repo",
+              "required": false,
+              "schemaSha256": "24bfb5a0cc9ef0c0a1b8352dad5b84bb266a919485ff4a74fd0eef65f245b3ed",
+              "schemaChars": 97,
+              "description": {
+                "chars": 63,
+                "sha256": "366760c817e931049fc822fadf309d0ceea645ca3d8f03d87832d1686d39b6f9"
+              }
+            },
+            {
+              "name": "stack",
+              "required": false,
+              "schemaSha256": "ab009afe4a982e81a14625991b30689f4b673ad8e91e08cb3ec2674c79ad1e2a",
+              "schemaChars": 78,
+              "description": {
+                "chars": 44,
+                "sha256": "0361ac42da47ad85caeb6db871698feb15a2a22f22c6b9847742e99dc7208391"
+              }
+            }
+          ]
+        },
+        {
+          "name": "wiki_read",
+          "description": {
+            "chars": 45,
+            "sha256": "2911c955c755984e96e1a5c71aafc452c34707c06950e6f484b3483e4abd649e"
+          },
+          "parameters": [
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_search",
+          "description": {
+            "chars": 73,
+            "sha256": "b583b4fdcadfb3bd947dda83af1c43310977d3265cbe1603f1b29f6bab371a77"
+          },
+          "parameters": [
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "48cbd8f50b094dc8ccce1254208328db129ab3bacfe40afd9c3840ed8bacc1ec",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "f3a0b478a6b2f0ad6231b2e435f5734f2df5c63d3734abe5b0ebaf03ef8afa43"
+              }
+            },
+            {
+              "name": "q",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 7241,
+        "lines": 20,
+        "headings": 0
+      }
+    },
+    {
+      "role": "dt",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "9c36d0359ad44787f3d8b5bb0cb235d10a3176582a19feddb61237a8d0b94ae0",
+              "schemaChars": 4606,
+              "description": {
+                "chars": 1067,
+                "sha256": "ca71245fdf6520a64044a76c0673c34e3bc234154d54844746213531c7efc346"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "ocr_review",
+          "description": {
+            "chars": 586,
+            "sha256": "6d00fd7a0c31b77d8f44a1176277908bc9f9f093b15f998a596ca08398c8d376"
+          },
+          "parameters": [
+            {
+              "name": "background",
+              "required": false,
+              "schemaSha256": "558a92767269962e4ff8eb1e2046d32c4df315c899696634230a21f0d6799a65",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "b196a5a6925709c3bf1996a1f2948bf9932cf61b0a3268df66bea84b71d9f3a4"
+              }
+            },
+            {
+              "name": "commit",
+              "required": false,
+              "schemaSha256": "3813aa9e058ae4945e6880af2277285b6eb1c50c386a6fa496cbad8af5ced9ad",
+              "schemaChars": 40,
+              "description": {
+                "chars": 6,
+                "sha256": "db1f5c40506fdd9c3337e03e5c497ad34829393c349444b4a66c53bc57b467f6"
+              }
+            },
+            {
+              "name": "from",
+              "required": false,
+              "schemaSha256": "a0c47375d036c3476845d77b517892d4f228dfee11b6e02afc1b17053197733e",
+              "schemaChars": 54,
+              "description": {
+                "chars": 20,
+                "sha256": "3bb0b1c86143b51bdfec9e646e97a474ab2db0cac4eaa41153f70554a5640fdc"
+              }
+            },
+            {
+              "name": "paths",
+              "required": false,
+              "schemaSha256": "b25df3248d71308459bb7892e691153ba37c68528ddeaac4e22036b7681bd4a7",
+              "schemaChars": 74,
+              "description": {
+                "chars": 15,
+                "sha256": "60332d37aac88a4338b8100c09e8bc0d642c7ef7dd6d7b4a0f1c87ef1088012c"
+              }
+            },
+            {
+              "name": "repo",
+              "required": false,
+              "schemaSha256": "434bd9aec5bb3d226730a9a0c53f7afcb0c6125879a794b268c72f54987408cf",
+              "schemaChars": 97,
+              "description": {
+                "chars": 63,
+                "sha256": "ed7b44b80cdff61f2395bfab1d906b35fbdc129154f16af51864d5a0c3d1691f"
+              }
+            },
+            {
+              "name": "sub",
+              "required": true,
+              "schemaSha256": "d15a117c7f571e99c62557f4a6680fad8c45f0426f5650f727e0099724f3406d",
+              "schemaChars": 64,
+              "description": {
+                "chars": 30,
+                "sha256": "31c7d2c3f6733f75708a6e35f29679c68a836f7197e22b8a61bb0b45d48f318b"
+              }
+            },
+            {
+              "name": "to",
+              "required": false,
+              "schemaSha256": "6e326844ea31295a9a74c8b1c4771da623af7cd73d941910ab5c823c2a1671a8",
+              "schemaChars": 59,
+              "description": {
+                "chars": 25,
+                "sha256": "73b1fd3c1d0f67a36b8c6e53ab643dd37e267333d5c8aef2f7400967a0262a11"
+              }
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        },
+        {
+          "name": "wiki_read",
+          "description": {
+            "chars": 45,
+            "sha256": "2911c955c755984e96e1a5c71aafc452c34707c06950e6f484b3483e4abd649e"
+          },
+          "parameters": [
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_search",
+          "description": {
+            "chars": 73,
+            "sha256": "b583b4fdcadfb3bd947dda83af1c43310977d3265cbe1603f1b29f6bab371a77"
+          },
+          "parameters": [
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "48cbd8f50b094dc8ccce1254208328db129ab3bacfe40afd9c3840ed8bacc1ec",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "f3a0b478a6b2f0ad6231b2e435f5734f2df5c63d3734abe5b0ebaf03ef8afa43"
+              }
+            },
+            {
+              "name": "q",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_write",
+          "description": {
+            "chars": 248,
+            "sha256": "be0bc0cab17efa9816703966f10476229e3f4c5109942e385a456d27b5f94a53"
+          },
+          "parameters": [
+            {
+              "name": "content",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 8105,
+        "lines": 22,
+        "headings": 0
+      }
+    },
+    {
+      "role": "w3",
+      "tools": [
+        {
+          "name": "kanban_chain",
+          "description": {
+            "chars": 168,
+            "sha256": "2a962193246f6bafbe30cdd292a7b1ab3bb0a77fbe54edc886254ccc470b6b84"
+          },
+          "parameters": [
+            {
+              "name": "chainId",
+              "required": true,
+              "schemaSha256": "aac50bf12a52c7d05b251a123a261d44d0f4a26eaa27e84092a6347de44664d4",
+              "schemaChars": 51,
+              "description": {
+                "chars": 17,
+                "sha256": "15619b443bd8bb920324accac6284a15a2c7bcce273350b3ac3a4fa3ba4a4256"
+              }
+            }
+          ]
+        },
+        {
+          "name": "kanban_comment",
+          "description": {
+            "chars": 45,
+            "sha256": "dea42c0433ac6a3d764843072fa23edabcbd146cc81faad5797a29fec23f1f11"
+          },
+          "parameters": [
+            {
+              "name": "body",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_complete",
+          "description": {
+            "chars": 50,
+            "sha256": "0dda8eca20359b51856a9f62a69d71e41e3e5a74d953cef7c0237c84bc873cf2"
+          },
+          "parameters": [
+            {
+              "name": "metadata",
+              "required": false,
+              "schemaSha256": "e5a8965100c40eff7e36c4e008ed06604c6e399e4094971a580a4f4ab313cdf7",
+              "schemaChars": 4559,
+              "description": {
+                "chars": 1020,
+                "sha256": "cfdfde03629799db7633f6a45992d9669ec83db3573d9fe567f367fc1fb677f4"
+              }
+            },
+            {
+              "name": "summary",
+              "required": true,
+              "schemaSha256": "96fe86dbd0199f5131bcd2506dcd83bd63b796ce563f469d084dc06f9ce1293b",
+              "schemaChars": 67,
+              "description": {
+                "chars": 33,
+                "sha256": "d929623908e49f6ac77d7aa9501206322dced7af6bc3d9eef6a870b5e0f24e54"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_heartbeat",
+          "description": {
+            "chars": 35,
+            "sha256": "f79c6d503c828bc8ae51f918d449f2aa59ac574e7c41da0d51436d38f8d12d0d"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_list",
+          "description": {
+            "chars": 151,
+            "sha256": "bdcb1444a917833d0b3ec3207faef53980bbef935b32614aa4c5e62f4e074b41"
+          },
+          "parameters": [
+            {
+              "name": "assignee",
+              "required": false,
+              "schemaSha256": "ff8300f492a6b078bed07504df69e25c9c823c753895f38d854b7f24480cef22",
+              "schemaChars": 52,
+              "description": null
+            },
+            {
+              "name": "full",
+              "required": false,
+              "schemaSha256": "5e68e742e858917ab4f23c5352d7b417b36ad919ef3e8c226cbb7998748c95f4",
+              "schemaChars": 89,
+              "description": {
+                "chars": 54,
+                "sha256": "4bfa4793da0e941d5ff6c1fbb940923e6db502b7de1efd5c528edffff477130a"
+              }
+            },
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "aae5145f691c1d3ceadf8d7a4690bc11b830489c06f3f6ce7a3c25e89d9c30ee",
+              "schemaChars": 57,
+              "description": {
+                "chars": 22,
+                "sha256": "6b52672d9e8f96251341e7b5430b6b5617436b558e4203f9f75e635394c26ead"
+              }
+            },
+            {
+              "name": "page",
+              "required": false,
+              "schemaSha256": "1dc7f828938866a82d82c134e693f6897b97f4fa9255f35bc2cb6718702c7cd1",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "ea5cb2655d03d249fbf0ca2d4da424c7219897c9450cf5f1dd55177b97e808e8"
+              }
+            },
+            {
+              "name": "status",
+              "required": false,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "kanban_show",
+          "description": {
+            "chars": 50,
+            "sha256": "6ddd76bd97ef31f3ab1eb1f901e1e8a0e8bce4e2abe773d18fcf7403dcbcc9f8"
+          },
+          "parameters": [
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "e5a89418ba97f83cea321918147034c5a1f7acd2b92639abfddc8a1797476337",
+              "schemaChars": 49,
+              "description": {
+                "chars": 15,
+                "sha256": "a09b93ad097cb13990e98e735c5bfff801b2e380817b25313994404f7665c73e"
+              }
+            }
+          ]
+        },
+        {
+          "name": "prefetch_external",
+          "description": {
+            "chars": 81,
+            "sha256": "a429e6a31b6dbd02b772eed436e7cb20a762c70b602546213daad4b19ba8cf2d"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": false,
+              "schemaSha256": "d3364b4dab113ed19a0345079a8386662f5b691314c6a4bb0d822f4b1c780ebf",
+              "schemaChars": 95,
+              "description": {
+                "chars": 61,
+                "sha256": "5c42a89ecdf796f27856586a37336a130853c47afd5d173c97ba9f2e7123a600"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "prefetch_file",
+          "description": {
+            "chars": 79,
+            "sha256": "d72fae296a4be9b62b05a190c957e6e8f28e6c6e0f6f8fab1a450892d80eb249"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": true,
+              "schemaSha256": "6467f599f572eed2b433e8acc1044d036a10213438c0d435c32543a514315251",
+              "schemaChars": 72,
+              "description": {
+                "chars": 38,
+                "sha256": "65483ce437f2de68f3e61ecd0c04abfb79d4e942ea673962b82184d2133abe7f"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "prefetch_kb",
+          "description": {
+            "chars": 71,
+            "sha256": "d01708b0bdb82c7fb6fdba9cadc220359e80c2c4cb6f76253bbc62d71c904043"
+          },
+          "parameters": [
+            {
+              "name": "source",
+              "required": false,
+              "schemaSha256": "6cc49a56ff007b05c401331bfe62b465e2a012fd773d0edbf0d1f6381f39a1af",
+              "schemaChars": 89,
+              "description": {
+                "chars": 55,
+                "sha256": "5deb579e8bcc47e123f0e64f4f94087bbb479ba2883c21d89561a6b103f88858"
+              }
+            },
+            {
+              "name": "taskId",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "spec_card_view",
+          "description": {
+            "chars": 37,
+            "sha256": "f48531f0008d0c08e6f179621e0089188cf022c9f4ee924d19518f9f30b442a3"
+          },
+          "parameters": [
+            {
+              "name": "cardId",
+              "required": true,
+              "schemaSha256": "c832c54023f753a82721ebc831f6648e9b4b2e6b0062f856c35a71a6e809e4cc",
+              "schemaChars": 55,
+              "description": {
+                "chars": 21,
+                "sha256": "3c075d909fffde6efe79e96ede5a3954a736e6d08cf5d21991db7683ad2872d0"
+              }
+            }
+          ]
+        },
+        {
+          "name": "wiki_read",
+          "description": {
+            "chars": 45,
+            "sha256": "2911c955c755984e96e1a5c71aafc452c34707c06950e6f484b3483e4abd649e"
+          },
+          "parameters": [
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_search",
+          "description": {
+            "chars": 73,
+            "sha256": "b583b4fdcadfb3bd947dda83af1c43310977d3265cbe1603f1b29f6bab371a77"
+          },
+          "parameters": [
+            {
+              "name": "limit",
+              "required": false,
+              "schemaSha256": "48cbd8f50b094dc8ccce1254208328db129ab3bacfe40afd9c3840ed8bacc1ec",
+              "schemaChars": 66,
+              "description": {
+                "chars": 31,
+                "sha256": "f3a0b478a6b2f0ad6231b2e435f5734f2df5c63d3734abe5b0ebaf03ef8afa43"
+              }
+            },
+            {
+              "name": "q",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        },
+        {
+          "name": "wiki_write",
+          "description": {
+            "chars": 248,
+            "sha256": "be0bc0cab17efa9816703966f10476229e3f4c5109942e385a456d27b5f94a53"
+          },
+          "parameters": [
+            {
+              "name": "content",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            },
+            {
+              "name": "pagePath",
+              "required": true,
+              "schemaSha256": "00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96",
+              "schemaChars": 17,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "layer": {
+        "chars": 7693,
+        "lines": 26,
+        "headings": 0
+      }
+    }
+  ],
+  "vCases": [
+    {
+      "name": "phase:p",
+      "prompt": true,
+      "metrics": {
+        "chars": 4051,
+        "lines": 47,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 12,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "phase:pt",
+      "prompt": true,
+      "metrics": {
+        "chars": 4794,
+        "lines": 52,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 13,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "phase:w2",
+      "prompt": true,
+      "metrics": {
+        "chars": 4462,
+        "lines": 50,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 12,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "phase:d",
+      "prompt": true,
+      "metrics": {
+        "chars": 4475,
+        "lines": 50,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 12,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "phase:dt",
+      "prompt": true,
+      "metrics": {
+        "chars": 4493,
+        "lines": 50,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 12,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "phase:w3",
+      "prompt": true,
+      "metrics": {
+        "chars": 4462,
+        "lines": 50,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 12,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "blocked-review",
+      "prompt": true,
+      "metrics": {
+        "chars": 3504,
+        "lines": 38,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 5,
+          "kinds": [
+            "event",
+            "orchestration",
+            "phase",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 6,
+          "total": 6
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "rework",
+      "prompt": true,
+      "metrics": {
+        "chars": 4712,
+        "lines": 52,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 13,
+          "kinds": [
+            "chain",
+            "orchestration",
+            "phase",
+            "plan",
+            "policy",
+            "spec",
+            "task"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 8,
+          "total": 8
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "resume",
+      "prompt": true,
+      "metrics": {
+        "chars": 3180,
+        "lines": 37,
+        "headings": 4,
+        "sourceRefs": {
+          "count": 3,
+          "kinds": [
+            "event",
+            "orchestration",
+            "phase"
+          ]
+        },
+        "sourceFields": [],
+        "focusPosition": 3,
+        "sourceSha256": "9c239b8fe52dfbd95ea59bfd72058b399516a1f3667ea1950eaad1c5f0469cad",
+        "factCoverage": {
+          "present": 6,
+          "total": 6
+        },
+        "duplicateLineClusterCount": 0
+      }
+    },
+    {
+      "name": "summary-no-prompt",
+      "prompt": false,
+      "metrics": null
+    }
+  ],
+  "snapshotSha256": "d43973ba77b37342c4a2cd1e7f41b2ec2a82f8f1ac30696258ac3e0d05d8272d"
+}

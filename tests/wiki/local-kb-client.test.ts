@@ -3,7 +3,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { mkdtempSync, writeFileSync, mkdirSync, utimesSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
+import { LocalWikiClient, LocalKbPageNotFoundError } from '../../src/wiki/local-kb-client.js';
 
 describe('LocalWikiClient', () => {
   let root: string; let client: LocalWikiClient;
@@ -21,10 +21,30 @@ describe('LocalWikiClient', () => {
   it('write/read 往返', async () => {
     await client.write('wiki/queries/ch_c1/t_t1.md', '# 计划\n正文');
     const page = await client.read('wiki/queries/ch_c1/t_t1.md');
-    expect(page.rawMd).toContain('正文');
+    expect(page).toEqual({ path: 'wiki/queries/ch_c1/t_t1.md', rawMd: '# 计划\n正文' });
   });
   it('read 不存在页抛 kb-rejected', async () => {
     await expect(client.read('wiki/sources/none.md')).rejects.toThrow(/kb-rejected/);
+  });
+  it('exposes exact local ENOENT page identity without inventing an HTTP status', async () => {
+    let error: unknown;
+    try { await client.read('wiki/sources/typed-missing.md'); } catch (caught) { error = caught; }
+    expect(error).toBeInstanceOf(LocalKbPageNotFoundError);
+    expect(error).toMatchObject({ code: 'kb-rejected', pagePath: 'wiki/sources/typed-missing.md' });
+    expect((error as LocalKbPageNotFoundError).status).toBeUndefined();
+  });
+  it('keeps an existing directory read failure distinct from missing page evidence', async () => {
+    mkdirSync(join(root, 'wiki', 'queries', 'directory-page.md'), { recursive: true });
+    let error: unknown;
+    try { await client.read('wiki/queries/directory-page.md'); } catch (caught) { error = caught; }
+    expect(error).not.toBeInstanceOf(LocalKbPageNotFoundError);
+    expect(error).toMatchObject({ code: 'kb-unreachable' });
+  });
+  it('does not turn rejected paths into typed page absence', async () => {
+    let error: unknown;
+    try { await client.read('wiki/../outside.md'); } catch (caught) { error = caught; }
+    expect(error).not.toBeInstanceOf(LocalKbPageNotFoundError);
+    expect(error).toMatchObject({ code: 'kb-rejected' });
   });
   it('write 越界（.. 穿越 / 绝对路径）拒绝', async () => {
     await expect(client.write('wiki/../evil.md', 'x')).rejects.toThrow(/kb-rejected/);

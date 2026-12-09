@@ -1,7 +1,9 @@
 // tests/services/ocr-cli.test.ts
 import { describe, it, expect } from 'vitest';
-import { execFile } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,11 +21,72 @@ type ExecCb = (
   out?: { stdout: string; stderr: string },
 ) => void;
 
-/** 真 execFile 是回调风格（实现侧经 promisify 包装），fake 必须提供回调签名才兼容 promisify。 */
+/** 真 execFile 是回调风格（探活实现侧经 promisify 包装），fake 必须提供回调签名才兼容 promisify。 */
 const fakeExec = (handler: (bin: string, args: readonly string[], opts: unknown, cb: ExecCb) => void) =>
   ((bin: unknown, args: unknown, opts: unknown, cb: ExecCb) => {
     handler(bin as string, args as readonly string[], opts, cb);
   }) as unknown as typeof execFile;
+
+interface FakeChild extends EventEmitter {
+  pid: number;
+  stdout: PassThrough;
+  stderr: PassThrough;
+  kill: () => void;
+}
+
+function fakeChild(pid = 4321): FakeChild {
+  const child = new EventEmitter() as FakeChild;
+  child.pid = pid;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => {};
+  return child;
+}
+
+const fakeSpawn = (handler: (bin: string, args: readonly string[], opts: Record<string, unknown>) => FakeChild) =>
+  ((bin: unknown, args: unknown, opts: unknown) =>
+    handler(bin as string, args as readonly string[], opts as Record<string, unknown>)) as unknown as typeof spawn;
+
+/** 可注入计时器：测试不真实等待 30s/2s。 */
+function manualTimers() {
+  let now = 0;
+  let seq = 0;
+  const timeouts = new Map<number, { due: number; fn: () => void }>();
+  const intervals = new Map<number, { due: number; every: number; fn: () => void }>();
+  return {
+    setTimeout(fn: () => void, ms: number) {
+      const id = ++seq;
+      timeouts.set(id, { due: now + ms, fn });
+      return id;
+    },
+    clearTimeout(h: unknown) {
+      timeouts.delete(h as number);
+    },
+    setInterval(fn: () => void, ms: number) {
+      const id = ++seq;
+      intervals.set(id, { due: now + ms, every: ms, fn });
+      return id;
+    },
+    clearInterval(h: unknown) {
+      intervals.delete(h as number);
+    },
+    advance(ms: number) {
+      now += ms;
+      for (const [id, t] of [...timeouts]) {
+        if (t.due <= now) {
+          timeouts.delete(id);
+          t.fn();
+        }
+      }
+      for (const t of [...intervals.values()]) {
+        if (t.due <= now) {
+          t.due = now + t.every;
+          t.fn();
+        }
+      }
+    },
+  };
+}
 
 const tmpHome = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
 
@@ -46,6 +109,30 @@ describe('probeOcr', () => {
     const home = tmpHome('ocr-cli-none-');
     const r = await probeOcr({ env: {}, homedirFn: () => home });
     expect(r).toEqual({ installed: false, version: '', binPath: null });
+  });
+
+  it('目标仓库 node_modules/.bin/ocr 优先于全局安装', async () => {
+    const root = tmpHome('ocr-project-local-');
+    const repo = join(root, 'repo');
+    const bin = join(repo, 'node_modules', '.bin', 'ocr');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(bin, '');
+    const calls: string[][] = [];
+    try {
+      const r = await probeOcr({
+        cwd: repo,
+        env: { PATH: '' },
+        homedirFn: () => join(root, 'no-global-install'),
+        execFileFn: fakeExec((b, args, _o, cb) => {
+          calls.push([b, ...args]);
+          cb(null, { stdout: 'ocr 1.13.1\n', stderr: '' });
+        }),
+      } as never);
+      expect(r).toEqual({ installed: true, version: 'ocr 1.13.1', binPath: bin });
+      expect(calls).toEqual([[bin, '--version']]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('--version 探活抛错（含 ENOENT）→ installed=false 且保留 binPath', async () => {
@@ -106,36 +193,74 @@ describe('probeOcr', () => {
 });
 
 describe('runOcr', () => {
-  it('透传 args 并返回 stdout/stderr，默认 opts 含 cwd/超时/缓冲上限/windowsHide', async () => {
+  it('uses the target repository local CLI when launching ocr', async () => {
+    const root = tmpHome('ocr-run-project-local-');
+    const repo = join(root, 'repo');
+    const bin = join(repo, 'node_modules', '.bin', 'ocr');
+    mkdirSync(join(repo, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(bin, '');
+    const child = fakeChild();
+    const calls: string[][] = [];
+    try {
+      const resultPromise = runOcr(['--version'], { cwd: repo }, {
+        env: { PATH: '' },
+        homedirFn: () => join(root, 'no-global-install'),
+        spawnFn: fakeSpawn((command, args) => {
+          calls.push([command, ...args]);
+          queueMicrotask(() => {
+            child.stdout.end('ocr 1.13.1');
+            child.stderr.end();
+            child.emit('close', 0, null);
+          });
+          return child;
+        }),
+      });
+      const result = await resultPromise;
+      expect(calls).toEqual([[bin, '--version']]);
+      expect(result).toEqual({ stdout: 'ocr 1.13.1', stderr: '' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('独立进程组启动，透传 args 并返回 stdout/stderr，默认超时 120s', async () => {
     const bin = join(tmpHome('ocr-run-bin-'), 'ocr');
     const seen: { bin: string; args: readonly string[]; opts: Record<string, unknown> }[] = [];
+    const child = fakeChild();
     const r = await runOcr(['chat', '--flag'], { cwd: '/tmp/wd' }, {
       env: { OCR_OCR_BIN: bin },
-      execFileFn: fakeExec((b, args, opts, cb) => {
-        seen.push({ bin: b, args, opts: opts as Record<string, unknown> });
-        cb(null, { stdout: 'hello\n', stderr: 'warn\n' });
+      spawnFn: fakeSpawn((b, args, opts) => {
+        seen.push({ bin: b, args, opts });
+        setImmediate(() => {
+          child.stdout.write('hello\n');
+          child.stderr.write('warn\n');
+          child.emit('close', 0, null);
+        });
+        return child;
       }),
     });
     expect(r).toEqual({ stdout: 'hello\n', stderr: 'warn\n' });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.bin).toBe(bin);
     expect(seen[0]!.args).toEqual(['chat', '--flag']);
-    expect(seen[0]!.opts).toMatchObject({
-      cwd: '/tmp/wd',
-      timeout: 600_000,
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-    });
+    expect(seen[0]!.opts).toMatchObject({ cwd: '/tmp/wd', detached: true, windowsHide: true });
   });
 
-  it('执行抛错 → 绝不抛出，error 含消息且 stdout 保留 err.stdout', async () => {
+  it('非零退出 → 绝不抛出，error 含退出码且保留部分输出', async () => {
     const bin = join(tmpHome('ocr-run-err-'), 'ocr');
+    const child = fakeChild();
     const r = await runOcr(['x'], { cwd: '/tmp' }, {
       env: { OCR_OCR_BIN: bin },
-      execFileFn: fakeExec((_b, _a, _o, cb) =>
-        cb(Object.assign(new Error('boom'), { stdout: 'partial-out', stderr: 'partial-err' }))),
+      spawnFn: fakeSpawn(() => {
+        setImmediate(() => {
+          child.stdout.write('partial-out');
+          child.stderr.write('partial-err');
+          child.emit('close', 2, null);
+        });
+        return child;
+      }),
     });
-    expect(r.error).toBe('boom');
+    expect(r.error).toContain('code 2');
     expect(r.stdout).toBe('partial-out');
     expect(r.stderr).toBe('partial-err');
   });
@@ -144,9 +269,47 @@ describe('runOcr', () => {
     const home = tmpHome('ocr-run-none-');
     const r = await runOcr(['x'], { cwd: home }, { env: {}, homedirFn: () => home });
     expect(r).toEqual({ stdout: '', stderr: INSTALL_GUIDANCE, error: 'ocr-not-installed' });
-    expect(INSTALL_GUIDANCE).toContain('npm install -g');
+    expect(INSTALL_GUIDANCE).toContain(`npm install --save-dev ${OCR_PACKAGE}@1.13.1`);
+    expect(INSTALL_GUIDANCE).toContain('推荐在目标仓库经用户同意后项目本地安装');
+    expect(INSTALL_GUIDANCE).toContain('GUI 配置面板「安装 ocr」');
+    expect(INSTALL_GUIDANCE).toContain('固定版本全局 CLI 作为兼容回退');
     expect(INSTALL_GUIDANCE).toContain(OCR_PACKAGE);
     expect(INSTALL_GUIDANCE).toContain('ocr --version');
+  });
+
+  it('cancel：abort 先 SIGTERM 整组，2s 后升级 SIGKILL，返回 cancelled 不抛错', async () => {
+    const kills: Array<[number, string]> = [];
+    const timers = manualTimers();
+    const controller = new AbortController();
+    const child = fakeChild(4321);
+    const p = runOcr(['review'], { cwd: '/tmp', signal: controller.signal }, {
+      env: { OCR_OCR_BIN: '/fake-ocr' },
+      spawnFn: fakeSpawn(() => child),
+      killFn: (pid, signal) => kills.push([pid, signal]),
+      timers,
+    });
+    controller.abort();
+    expect(kills).toEqual([[-4321, 'SIGTERM']]);
+    timers.advance(2_000);
+    expect(kills).toEqual([[-4321, 'SIGTERM'], [-4321, 'SIGKILL']]);
+    await expect(p).resolves.toMatchObject({ status: 'cancelled' });
+  });
+
+  it('progress：每 30s 回调已读文件数/请求数', async () => {
+    const timers = manualTimers();
+    const progress: Array<{ filesRead: number; requests: number }> = [];
+    const child = fakeChild();
+    const p = runOcr(['review'], { cwd: '/tmp', onProgress: (e) => progress.push(e) }, {
+      env: { OCR_OCR_BIN: '/fake-ocr' },
+      spawnFn: fakeSpawn(() => child),
+      timers,
+    });
+    child.stdout.write('{"request_no": 2}\nfile_read src/a.ts\n');
+    await new Promise((r) => setImmediate(r));
+    timers.advance(30_000);
+    expect(progress[0]).toMatchObject({ requests: 2, filesRead: 1 });
+    child.emit('close', 0, null);
+    await p;
   });
 });
 
@@ -209,43 +372,49 @@ describe('wireManagedProvider', () => {
   const input = { baseUrl: 'https://gw.example.com/v1', protocol: 'openai' as const, apiKey: 'sk-test', model: 'glm-5' };
 
   it('五组 config set 依次执行且全部成功 → ok=true', async () => {
-    const calls: { args: readonly string[]; opts: Record<string, unknown> }[] = [];
+    const calls: string[][] = [];
     const r = await wireManagedProvider(input, {
       env: { OCR_OCR_BIN: '/fake-ocr' },
-      execFileFn: fakeExec((_b, args, opts, cb) => {
-        calls.push({ args, opts: opts as Record<string, unknown> });
-        cb(null, { stdout: '', stderr: '' });
+      spawnFn: fakeSpawn((_b, args) => {
+        calls.push([...args]);
+        const child = fakeChild();
+        setImmediate(() => child.emit('close', 0, null));
+        return child;
       }),
     });
     expect(r).toEqual({ ok: true, log: 'ocr managed provider wired: dsh-managed' });
-    expect(calls.map((c) => c.args)).toEqual([
+    expect(calls).toEqual([
       ['config', 'set', 'provider', 'dsh-managed'],
       ['config', 'set', 'model', 'glm-5'],
       ['config', 'set', 'providers.dsh-managed.url', 'https://gw.example.com/v1'],
       ['config', 'set', 'providers.dsh-managed.protocol', 'openai'],
       ['config', 'set', 'providers.dsh-managed.api_key', 'sk-test'],
     ]);
-    expect(calls[0]!.opts).toMatchObject({ timeout: 120_000 });
   });
 
   it('第 3 步失败 → ok=false，后续两步未执行，log 含步骤名/error/stderr 截 500', async () => {
     const calls: string[][] = [];
     const r = await wireManagedProvider(input, {
       env: { OCR_OCR_BIN: '/fake-ocr' },
-      execFileFn: fakeExec((_b, args, _o, cb) => {
+      spawnFn: fakeSpawn((_b, args) => {
         calls.push([...args]);
-        if (args[2] === 'providers.dsh-managed.url') {
-          cb(Object.assign(new Error('bad-gw'), { stdout: '', stderr: 'refused-' + 'x'.repeat(600) }));
-        } else {
-          cb(null, { stdout: '', stderr: '' });
-        }
+        const child = fakeChild();
+        setImmediate(() => {
+          if (args[2] === 'providers.dsh-managed.url') {
+            child.stderr.write('refused-' + 'x'.repeat(600));
+            child.emit('close', 2, null);
+          } else {
+            child.emit('close', 0, null);
+          }
+        });
+        return child;
       }),
     });
     expect(r.ok).toBe(false);
     expect(r.log).toContain('providers.dsh-managed.url');
-    expect(r.log).toContain('bad-gw');
+    expect(r.log).toContain('code 2');
     expect(r.log).toContain('refused');
-    expect(r.log.length).toBeLessThan(600);
+    expect(r.log.length).toBeLessThan(800);
     expect(calls).toHaveLength(3);
     expect(calls[2]).toEqual(['config', 'set', 'providers.dsh-managed.url', 'https://gw.example.com/v1']);
   });

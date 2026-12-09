@@ -1,9 +1,20 @@
 // tests/wiki/memory-recall.test.ts
-import { describe, it, expect, vi } from 'vitest';
+import { afterAll, describe, it, expect, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { recallMemoryIndex, recallLearningIndex, recallDocIndex, searchChecklists } from '../../src/wiki/memory-recall.js';
+import { resolvePlanningRepoTarget } from '../../src/domain/planning-repo-target.js';
 
 type SearchResult = { path: string; title: string; score: number; mtime: number };
 const wikiOf = (search: (q: string) => Promise<SearchResult[]>) => ({ search: vi.fn(search) }) as never;
+const TEST_WORKSPACE_BASE = mkdtempSync(join(tmpdir(), 'memory-recall-'));
+const TEST_WORKSPACE_DIR = join(TEST_WORKSPACE_BASE, 'repo');
+const DASHBOARD_WORKSPACE_DIR = join(TEST_WORKSPACE_BASE, 'dsh-dashboard');
+mkdirSync(TEST_WORKSPACE_DIR);
+mkdirSync(DASHBOARD_WORKSPACE_DIR);
+
+afterAll(() => rmSync(TEST_WORKSPACE_BASE, { recursive: true, force: true }));
 
 describe('memory-recall (KB 只读检索)', () => {
   it('recallLearningIndex: requirementName 加权合并 + 限定项目级 learnings', async () => {
@@ -12,7 +23,7 @@ describe('memory-recall (KB 只读检索)', () => {
       { path: 'projects/repo/learnings/new-1.md', title: '新经验', score: 90, mtime: 3000 },
       { path: 'projects/learnings/legacy.md', title: '全局遗留', score: 99, mtime: 9000 },
     ]);
-    const r = await recallLearningIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/repo' });
+    const r = await recallLearningIndex(wiki, { requirementName: '登录', workspaceDir: TEST_WORKSPACE_DIR });
     // 只保留项目级（全局 learnings 断代，legacy 排除）；加权后 projects/repo/learnings/new-1 最前
     expect(r.map((x) => x.path)).toEqual(['projects/repo/learnings/new-1.md', 'projects/repo/learnings/old-1.md']);
   });
@@ -20,7 +31,7 @@ describe('memory-recall (KB 只读检索)', () => {
     const wiki = wikiOf(async (q) => q === '【Learning】'
       ? [{ path: 'projects/repo/learnings/a.md', title: 'A', score: 1, mtime: 1000 }, { path: 'projects/repo/learnings/b.md', title: 'B', score: 1, mtime: 3000 }]
       : []);
-    const r = await recallLearningIndex(wiki, { requirementName: null, workspaceDir: '/ws/repo' });
+    const r = await recallLearningIndex(wiki, { requirementName: null, workspaceDir: TEST_WORKSPACE_DIR });
     expect(r.map((x) => x.path)).toEqual(['projects/repo/learnings/b.md', 'projects/repo/learnings/a.md']);
   });
   it('recallLearningIndex: KB 不可达 → 空数组（不抛）', async () => {
@@ -34,7 +45,7 @@ describe('memory-recall (KB 只读检索)', () => {
       { path: 'projects/repo/ch_1/learnings/x.md', title: '需求级经验', score: 70, mtime: 1 },
       { path: 'projects/dsh-kanban/design-2026-08-14.md', title: '非命名空间页', score: 50, mtime: 1 },
     ]);
-    const r = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/repo' });
+    const r = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: TEST_WORKSPACE_DIR });
     expect(r.map((x) => x.path)).toEqual([
       'projects/repo/ch_1/learnings/x.md',
     ]); // 项目级 learnings 走路1；旧式无 slug 路径与非命名空间页被读白名单排除
@@ -44,16 +55,16 @@ describe('memory-recall (KB 只读检索)', () => {
       { path: 'projects/checklists/legacy-page.md', title: '旧式无 slug', score: 99, mtime: 1 },
       { path: 'projects/dsh-dashboard/checklists/new-page.md', title: '新式带 slug', score: 80, mtime: 1 },
     ]);
-    const r = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/dsh-dashboard' });
+    const r = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: DASHBOARD_WORKSPACE_DIR });
     expect(r.map((x) => x.path)).toEqual(['projects/dsh-dashboard/checklists/new-page.md']);
   });
   it('learning 过滤不回归：带 slug 的 learnings 走路1，不进 doc 路', async () => {
     const wiki = wikiOf(async () => [
       { path: 'projects/repo/learnings/l1.md', title: 'L1', score: 99, mtime: 3000 },
     ]);
-    const learnings = await recallLearningIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/repo' });
+    const learnings = await recallLearningIndex(wiki, { requirementName: '登录', workspaceDir: TEST_WORKSPACE_DIR });
     expect(learnings.map((x) => x.path)).toEqual(['projects/repo/learnings/l1.md']);
-    const docs = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/repo' });
+    const docs = await recallDocIndex(wiki, { requirementName: '登录', workspaceDir: TEST_WORKSPACE_DIR });
     expect(docs).toEqual([]);
   });
   it('recallMemoryIndex: 合并两路、maxEntries 截断、返回索引块', async () => {
@@ -62,22 +73,49 @@ describe('memory-recall (KB 只读检索)', () => {
       { path: 'projects/repo/learnings/b.md', title: 'B 经验', score: 10, mtime: 2000 },
       { path: 'projects/repo/ch_1/t_2.md', title: '任务页', score: 8, mtime: 1500 },
     ]);
-    const block = await recallMemoryIndex(wiki, { requirementName: '登录', workspaceDir: '/ws/repo', maxEntries: 4 });
+    const block = await recallMemoryIndex(wiki, { requirementName: '登录', workspaceDir: TEST_WORKSPACE_DIR, maxEntries: 4 });
     expect(block).toContain('## KB 记忆索引');
     expect(block).toContain('A 经验');
     expect(block).toContain('B 经验');
     expect(block).toContain('任务页'); // learning 走路1、doc 走路2 合并
   });
+  it('remote automatic index: canonical current repository survives ranking and quota selection', async () => {
+    const workspaceDir = join(process.cwd(), 'src');
+    const target = resolvePlanningRepoTarget(workspaceDir);
+    expect(target.kind).toBe('resolved');
+    if (target.kind !== 'resolved') throw new Error(target.reason);
+    const repoSlug = target.repoSlug;
+    const wiki = wikiOf(async () => [
+      { path: `projects/${repoSlug}/learnings/current.md`, title: 'Current learning', score: 1, mtime: 10 },
+      { path: 'projects/sibling/learnings/foreign.md', title: 'Sibling learning', score: 100, mtime: 1000 },
+      { path: `projects/${repoSlug}/ch_1/t_1.md`, title: 'Current task', score: 1, mtime: 10 },
+      { path: 'projects/sibling/ch_1/t_2.md', title: 'Sibling task', score: 100, mtime: 1000 },
+      { path: 'projects/global/memories/atomic.md', title: 'Global memory', score: 1000, mtime: 2000 },
+    ]);
+
+    const block = await recallMemoryIndex(wiki, { requirementName: '登录', workspaceDir, maxEntries: 2 });
+    expect(block).toContain(`projects/${repoSlug}/learnings/current.md`);
+    expect(block).toContain(`projects/${repoSlug}/ch_1/t_1.md`);
+    expect(block).not.toContain('projects/sibling/');
+    expect(block).not.toContain('projects/global/memories/');
+  });
+  it('remote automatic index: missing workspace skips search', async () => {
+    const search = vi.fn(async () => []);
+    const wiki = wikiOf(search);
+    await recallMemoryIndex(wiki, { requirementName: '登录', workspaceDir: null, maxEntries: 4 });
+    expect(search).not.toHaveBeenCalled();
+  });
   it('recallMemoryIndex: 全空 → null', async () => {
     const wiki = wikiOf(async () => []);
     expect(await recallMemoryIndex(wiki, { requirementName: null, workspaceDir: null, maxEntries: 4 })).toBeNull();
   });
-  it('searchChecklists: 【需求】候选页 top5', async () => {
+  it('searchChecklists: returns every in-scope candidate so identity matching can disambiguate', async () => {
     const wiki = wikiOf(async (q) => q === '【需求】' ? [
       { path: 'projects/checklists/a.md', title: 't', score: 1, mtime: 1 },
       { path: 'evil/x.md', title: 't', score: 1, mtime: 1 },
+      ...Array.from({ length: 5 }, (_, i) => ({ path: `projects/p/checklists/${i}.md`, title: 't', score: 1, mtime: 1 })),
     ] : []);
-    expect(await searchChecklists(wiki, 'projects/')).toEqual(['projects/checklists/a.md']);
+    expect(await searchChecklists(wiki, 'projects/')).toEqual(['projects/checklists/a.md', ...Array.from({ length: 5 }, (_, i) => `projects/p/checklists/${i}.md`)]);
   });
   it('local 模式：learnings 取 wiki/synthesis/learnings/，docs 取其余 wiki/**', async () => {
     const wiki = wikiOf(async () => [

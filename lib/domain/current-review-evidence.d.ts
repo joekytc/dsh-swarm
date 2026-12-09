@@ -1,0 +1,17 @@
+import { type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
+import type { BoardState } from './types.js';
+export declare function normalizedReviewCodeDigest(code: CodeState): string;
+/** The latest persisted run in event order is a recorded fact, not a live filesystem proof. */
+export declare function latestRecordedCodeDigest(state: BoardState, taskId: string): string | null;
+/**
+ * Selects the latest applicable assessment for each active automated item.
+ * Historical failures remain durable, but only current execution evidence may
+ * define the delivery target.
+ */
+export declare function selectCurrentReviewEvidence(state: BoardState, chainId: string, taskId: string, policyRef: Ref, planRef: Ref): {
+    runs: readonly RunRecord[];
+    assessments: readonly RunAssessment[];
+} | null;
+/** Resolve the delivered commit while keeping every run's input evidence independent. */
+export declare function currentReviewDeliveryCommit(state: BoardState, chainId: string, taskId: string, policyRef: Ref, planRef: Ref): string | null;
+export declare function currentReviewEvidenceDigests(selected: ReturnType<typeof selectCurrentReviewEvidence>): readonly string[];

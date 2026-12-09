@@ -1,9 +1,11 @@
 // tests/roles/preset-installer.test.ts
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { installRolePresets, userPresetsRoot, mountOrRecompose } from '../../src/roles/preset-installer.js';
+import { load } from 'js-yaml';
+import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
+import { installRolePresets, userPresetsRoot, mountOrRecompose, packagePresetsDir } from '../../src/roles/preset-installer.js';
 
 describe('installRolePresets (swarm)', () => {
   let home: string;
@@ -27,6 +29,106 @@ describe('installRolePresets (swarm)', () => {
     expect(raw).toContain('name: 蜂群模式');
     expect(raw).toContain('一句话需求直达交付');
   }, 15000);
+
+  it('安装产物的子代理派发深度上限为 1：kanban-d 双工具、kanban-dt 单工具', async () => {
+    await installRolePresets({}, { registerWaitMs: 5 });
+    // 产物路径来源：安装器路径一目录写目标 = $DSH_HOME/.agent-presets/<presetId>/agent.cordis.yml（userPresetsRoot()）
+    const d = readFileSync(join(userPresetsRoot(), 'kanban-d', 'agent.cordis.yml'), 'utf8');
+    const dt = readFileSync(join(userPresetsRoot(), 'kanban-dt', 'agent.cordis.yml'), 'utf8');
+    expect((d.match(/maxDepth: 1/g) ?? []).length).toBe(2); // tool-subagent + tool-subagent-fork
+    expect((dt.match(/maxDepth: 1/g) ?? []).length).toBe(1); // tool-subagent
+    expect(d).not.toContain('maxDepth: 3');
+    expect(dt).not.toContain('maxDepth: 3');
+  }, 15000);
+
+  it('取消中的插件不会在 dispose 后迟到注册 role presets', async () => {
+    vi.useFakeTimers();
+    try {
+      const definitions: unknown[] = [];
+      let registryReady = false;
+      const registry = { register: async (definition: unknown) => { definitions.push(definition); return async () => {}; } };
+      const controller = new AbortController();
+      const pending = installRolePresets({ get: () => registryReady ? registry : undefined } as never, {
+        registerWaitMs: 60_000,
+        signal: controller.signal,
+      });
+
+      controller.abort();
+      registryReady = true;
+      await vi.advanceTimersByTimeAsync(500);
+      const report = await pending;
+      expect(report.runtimeMode).toBe('aborted');
+      expect(report.runtimeRegistered).toEqual([]);
+      expect(definitions).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('卸载等待并清理运行时注册的所有 preset', async () => {
+    let unregistered = 0;
+    let disposeLifecycle!: () => Promise<void>;
+    const registry = {
+      register: async () => async () => { await Promise.resolve(); unregistered += 1; },
+    };
+    const ctx = {
+      get: (name: string) => name === 'agentPresets' ? registry : undefined,
+      effect(execute: () => () => unknown) {
+        const cleanup = execute();
+        disposeLifecycle = async () => { await cleanup(); };
+        return disposeLifecycle;
+      },
+    };
+
+    const report = await installRolePresets(ctx as never, { registerWaitMs: 5 });
+    expect(report.runtimeMode).toBe('runtime');
+    expect(report.runtimeRegistered).toContain('swarm');
+
+    await disposeLifecycle();
+
+    expect(unregistered).toBe(report.runtimeRegistered.length);
+  });
+});
+
+describe('角色 preset 提示词变量', () => {
+  // 宿主 0.2.1 起 agent-loop 只注册 provider/model；引用其它变量会在首次组装时 fail-loud。
+  const HOST_VARIABLES = new Set(['provider', 'model']);
+
+  it('只用宿主已注册的提示词变量（未知变量会让角色会话起不来）', () => {
+    const root = packagePresetsDir();
+    const offenders: string[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = join(root, entry.name, 'agent.cordis.yml');
+      if (!existsSync(file)) continue;
+      for (const match of readFileSync(file, 'utf8').matchAll(/\{\{([^{}]*)\}\}/g)) {
+        if (!HOST_VARIABLES.has(match[1]!)) offenders.push(`${entry.name}: {{${match[1]}}}`);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe('角色会话关闭技能目录（P0-2：无 available_skills 注入）', () => {
+  const ROLE_PRESETS = ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt'];
+
+  it('角色 preset 不挂技能目录：无 skill-filesystem / tool-skill / available_skills', () => {
+    for (const id of ROLE_PRESETS) {
+      const raw = readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8');
+      expect(raw, id + ' must not mount the skill provider').not.toContain('dsh-skill-filesystem');
+      expect(raw, id + ' must not mount the skill loader').not.toContain('dsh-tool-skill');
+      expect(raw, id + ' must not render a skill catalog').not.toContain('<available_skills>');
+    }
+  });
+
+  it('首 3 条 user 消息静态部分 <20K 字符（persona 前缀，无技能目录）', () => {
+    for (const id of ROLE_PRESETS) {
+      const rows = load(readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8'), {
+        schema: entryListSchema,
+      }) as Array<{ id?: string; config?: { prefix?: string } }>;
+      const prefix = rows.find((row) => row.id === 'persona')?.config?.prefix ?? '';
+      expect(prefix.length, id + ' persona prefix').toBeGreaterThan(0);
+      expect(prefix.length, id + ' persona prefix must stay under 20K chars').toBeLessThan(20_000);
+    }
+  });
 });
 
 describe('mountOrRecompose（2026-09-21 scope 一次性绑定事故修复）', () => {

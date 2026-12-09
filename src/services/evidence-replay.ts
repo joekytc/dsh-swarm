@@ -1,10 +1,13 @@
 // src/services/evidence-replay.ts
 /** DT 评审证据三级核验编排（PR2）：L1 缺证标记 → L2 纸面核对（零执行）→ L3 重放（默认关，非沙箱）。
- * 非阻塞：任何结果只返回留痕数据，不改 verdict、不 throw。 */
-import { readFile } from 'node:fs/promises';
-import { runGateCommands, type GateRunReport, type runOne } from './gate-runner.js';
-import type { GateCommand } from '../domain/gate-policy.js';
+ * 非阻塞：任何结果只返回留痕数据，不改 verdict、不 throw。
+ * 2026-10-17 E9：L3 重放**与执行闸共用一套执行器**（`shell-runner.runTddCommand` + 宿主 ShellExecutor），
+ * 本文件不再自建 spawn（原 runReplayCommand/runReplayCommands 已删）；执行器不可用（`exec === null`）或
+ * 判 env（环境类）→ `could-not-replay` 留痕，不阻断。
+ * replay 特有安全门（allowPrefixes 前缀白名单 + forbidden 子串黑名单）留在本层**先校验**，不下沉到执行器
+ * （执行器只管执行，白名单是重放路径自己的授权面）。 */
 import { isAllowedCommand, paperCheck, parseIssueEvidence, type EvidenceState } from '../domain/evidence-check.js';
+import { runTddCommand, type ShellRunExec, type ShellRunOutcome } from './shell-runner.js';
 
 export interface EvidenceCheckResult { title: string; severity: string; state: EvidenceState; detail: string }
 
@@ -27,13 +30,15 @@ interface ReplayCfg {
   forbidden?: string[];
   worktreeDir: string | null;
   readFile: (p: string) => Promise<string | null>;
-  run?: typeof runOne;
+  /** 注入执行器（shell-runner 的 ShellRunExec，生产由 `shellExecFrom(ctx)` 提供）；null/缺省=不可用。 */
+  exec?: ShellRunExec | null;
 }
 
 export async function checkIssueEvidence(input: { issues: unknown } & ReplayCfg): Promise<EvidenceCheckResult[]> {
   const list = Array.isArray(input.issues) ? (input.issues as unknown[]) : [];
   const forbidden = input.forbidden ?? ['rm -rf /', 'git push'];
   const out: EvidenceCheckResult[] = [];
+  const replayResults = new Map<string, ShellRunOutcome>();
   for (const rawIssue of list) {
     // 评审 Important：per-issue 容错——被核验者塞 null/标量元素不得让整批核验无痕消失
     if (typeof rawIssue !== 'object' || rawIssue === null) {
@@ -65,22 +70,38 @@ export async function checkIssueEvidence(input: { issues: unknown } & ReplayCfg)
       out.push({ title, severity, state: 'could-not-replay', detail: `command not allowlisted: ${ev.command}` });
       continue;
     }
+    if (forbidden.some((f) => ev.command.includes(f))) {
+      out.push({ title, severity, state: 'could-not-replay', detail: `replay FORBIDDEN: 黑名单命中（纵深防御，不执行）— needs-human` });
+      continue;
+    }
     if (!input.worktreeDir) {
       out.push({ title, severity, state: 'could-not-replay', detail: 'no target worktree resolved' });
       continue;
     }
-    const cmd: GateCommand = { command: ev.command, cwd: input.worktreeDir, source: 'tdd' };
-    const report: GateRunReport = await runGateCommands([cmd], { timeoutMs: input.timeoutMs, forbidden }, input.run);
-    // 评审 Important：TIMEOUT/SPAWN_FAIL/FORBIDDEN ≠ 假证据——超时/派生失败/黑名单命中落 could-not-replay，
-    // 仅真实执行（含非零退出）与声明不符才判 differs（四态语义准确性）
-    if (report.failure && report.failure.code !== 'NONZERO') {
-      out.push({ title, severity, state: 'could-not-replay', detail: `replay ${report.failure.code}: ${report.failure.detail} — needs-human` });
+    if (!input.exec) {
+      out.push({ title, severity, state: 'could-not-replay', detail: 'replay executor unavailable（宿主 shell 执行器不可用）— needs-human' });
       continue;
     }
-    const rerun = report.results.at(-1)?.exitCode;
-    out.push(rerun !== null && rerun === ev.exit
-      ? { title, severity, state: 'matches', detail: `replay confirmed exit ${rerun}` }
-      : { title, severity, state: 'differs', detail: `replay exit=${rerun} ≠ claimed ${ev.exit} — 假证据疑点，needs-human` });
+    const replayKey = JSON.stringify([input.worktreeDir, ev.command]);
+    let run = replayResults.get(replayKey);
+    if (!run) {
+      run = await runTddCommand(
+        { exec: input.exec, timeoutMs: input.timeoutMs },
+        { command: ev.command, workdir: input.worktreeDir },
+      );
+      replayResults.set(replayKey, run);
+    }
+    // 环境类（超时、无退出码且无信号、执行器基础设施异常）≠ 假证据——归 could-not-replay；
+    // 命令找不到等非零退出仍是真实执行结果，与声明不符时判 differs。
+    if (run.kind === 'env') {
+      out.push({ title, severity, state: 'could-not-replay', detail: `replay env（timedOut=${run.timedOut}）: ${run.reason} — needs-human` });
+      continue;
+    }
+    out.push(!run.signal && run.exitCode !== null && run.exitCode === ev.exit
+      ? { title, severity, state: 'matches', detail: `replay confirmed exit ${run.exitCode}` }
+      : { title, severity, state: 'differs', detail: run.signal
+        ? `replay terminated by signal ${run.signal} (exit=${run.exitCode}); claimed ${ev.exit} — 假证据疑点，needs-human`
+        : `replay exit=${run.exitCode} ≠ claimed ${ev.exit} — 假证据疑点，needs-human` });
   }
   return out;
 }

@@ -27,7 +27,7 @@ const wrapped = `window.__ModuleLoader__.load({
 		var module = { exports: {} };
 		var exports = module.exports;
 		Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
-${factoryBody.split('\n').map((l) => '\t\t' + l).join('\n')}
+${factoryBody.split('\n').map((line) => line.length === 0 ? '' : '\t\t' + line).join('\n')}
 		return module.exports;
 	}
 });

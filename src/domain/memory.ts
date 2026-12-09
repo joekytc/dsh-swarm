@@ -126,8 +126,8 @@ export function buildLearningBrief(state: BoardState, chainId: string): string {
   if (reviewFailed.length > 0) {
     const lines = ['### 评审失败'];
     for (const e of reviewFailed.slice(-5)) {
-      const issues = (e.payload.evidence as { issues?: Array<{ severity: string; title: string; detail: string }> })?.issues ?? [];
-      for (const i of issues.slice(0, 5)) lines.push(`- [${i.severity}] ${i.title} — ${truncate(i.detail, 200)}`);
+      const issues = (e.payload.evidence as { issues?: Array<{ severity: string; title: string; detail?: string; problem?: string }> })?.issues ?? [];
+      for (const i of issues.slice(0, 5)) lines.push(`- [${i.severity}] ${i.title} — ${truncate(i.problem ?? i.detail ?? '', 200)}`);
     }
     sections.push(lines.join('\n'));
   }

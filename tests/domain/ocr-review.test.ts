@@ -5,6 +5,10 @@ import {
   parseManagedJson,
   SUGGEST_MANAGED_FILES,
   shouldSuggestManaged,
+  previewLineCount,
+  exceedsReviewScope,
+  OCR_SCOPE_MAX_FILES,
+  OCR_SCOPE_MAX_LINES,
   reviewPagePath,
   isStandaloneReviewNamespacePath,
 } from '../../src/domain/ocr-review.js';
@@ -217,6 +221,27 @@ describe('SUGGEST_MANAGED_FILES / shouldSuggestManaged', () => {
     expect(shouldSuggestManaged(50)).toBe(false);
     expect(shouldSuggestManaged(51)).toBe(true);
     expect(shouldSuggestManaged(0)).toBe(false);
+  });
+});
+
+describe('review scope gate', () => {
+  it('阈值：文件 20、行数 800', () => {
+    expect(OCR_SCOPE_MAX_FILES).toBe(20);
+    expect(OCR_SCOPE_MAX_LINES).toBe(800);
+  });
+
+  it('严格超过阈值才判范围过大', () => {
+    expect(exceedsReviewScope(20, 800)).toBe(false);
+    expect(exceedsReviewScope(21, 0)).toBe(true);
+    expect(exceedsReviewScope(0, 801)).toBe(true);
+  });
+
+  it('行数优先取 total_insertions+total_deletions，缺失时按文件汇总', () => {
+    expect(previewLineCount(JSON.stringify({ total_insertions: 1432, total_deletions: 137 }))).toBe(1569);
+    expect(previewLineCount(JSON.stringify({
+      reviewable_files: [{ path: 'a', insertions: 3, deletions: 4 }, { path: 'b', insertions: 1, deletions: 0 }],
+    }))).toBe(8);
+    expect(previewLineCount('not-json')).toBe(0);
   });
 });
 
