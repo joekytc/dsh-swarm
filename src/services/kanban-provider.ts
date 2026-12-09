@@ -1636,6 +1636,7 @@ async function discoverContractSelection(
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
       if (entry.name === '.git') continue;
+      if (entry.isDirectory() && entry.name === 'node_modules') continue;
       const path = relativeDir ? relativeDir + '/' + entry.name : entry.name;
       const matched = patterns.some(pattern => matchesTddTestPattern(path, [pattern]));
       if (entry.isSymbolicLink()) {
@@ -1659,6 +1660,16 @@ async function discoverContractSelection(
   if (!await visit('')) return { ok: false, code: 'green-selection-unreadable' };
   if (!found.size) return { ok: false, code: 'green-selection-empty' };
   return { ok: true, files: [...found].sort() };
+}
+
+function greenUnknownNextAction(item: PlanBody['items'][number]): string {
+  if (item.verificationType === 'command') {
+    return 'Inspect the process result, archived output completeness and unchanged declared inputs, then rerun the command.';
+  }
+  if (item.verificationType === undefined) {
+    return 'The plan item does not declare whether it is a test or a command. If it verifies a non-test command such as lint or an assertion script, request a formal plan amendment that sets verificationType to command; otherwise obtain a verified GREEN run whose report shows the selected cases actually ran.';
+  }
+  return 'The runner report did not confirm any executed case. Obtain a verified GREEN run whose report shows the selected cases actually ran.';
 }
 
 function greenRequestId(

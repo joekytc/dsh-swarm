@@ -101,7 +101,7 @@ function scopedTask(state: BoardState, caller: ToolCaller): Task {
 function requestRevisionTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_request_tdd_revision',
-    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission or environment effect has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Provide version 1 with a complete PlanBody and optional replacement PolicyBody. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. It notifies the owning top-level session to open Ask Me; this request never approves or resumes D.',
+    description: 'Request a formal D plan amendment only when an approved goal, acceptance scope, dependency, permission, environment effect or verification evidence type has changed. Runner-only method changes use the source-backed project method path or runtime interruption. Provide version 1 with a complete PlanBody and optional replacement PolicyBody. The system binds the immutable candidate to the current contract and recorded code snapshot, then blocks the same D task. It notifies the owning top-level session to open Ask Me; this request never approves or resumes D.',
     parameters: {
       // §4.4 tool table: 失效证据、可行候选、影响及理由.
       failureEvidence: { type: 'string', required: true },

@@ -65,6 +65,23 @@ describe('T08 archived revision candidate resolver', () => {
     } });
   });
 
+  it('accepts a verification evidence type correction without treating it as runner-only', () => {
+    const { policy, plan } = contractFixture();
+    const planBody = {
+      ...plan.body,
+      items: [{ ...plan.body.items[0]!, verificationType: 'command' as const }],
+    };
+    const proposal = { version: 1 as const, planBody };
+
+    const result = resolveRevisionCandidateProposal(proposal, policy, plan);
+
+    expect(result).toMatchObject({ ok: true, value: {
+      plan: { body: planBody, ref: { revision: plan.ref.revision + 1 } },
+    } });
+    if (!result.ok) return;
+    expect(isRunnerOnlyAmendment(policy, plan.body, result.value.policy, result.value.plan.body)).toBe(false);
+  });
+
   it('requires a changed policy and its plan to bind the exact next policy ref', () => {
     const { policy, plan } = contractFixture();
     const policyBody = { ...policy.body, featurePushRequired: true };
