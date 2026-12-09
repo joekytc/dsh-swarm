@@ -42,6 +42,14 @@ export declare function noCodeChangeEvidence(handoff: Handoff | undefined): NoCo
  * that bundle has to name an approved scenario and a real verification.
  */
 export declare function hasAcceptableDeliveryEvidence(handoff: Handoff | undefined): boolean;
+/**
+ * The changed files that carry executable behaviour.
+ *
+ * Used by the no-code-change delivery check: a delivery may claim it changed
+ * no code only when every changed path is documentation or an asset. The
+ * extension list is the whole judgement — no linter, no manifest, no runner.
+ */
+export declare function sourceLikeChangedFiles(changedFiles: readonly string[]): string[];
 /** The persisted facts a no-code-change delivery is verified against.
  *
  * The bundle itself is a model claim. These are the facts the system can

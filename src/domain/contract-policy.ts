@@ -30,14 +30,18 @@ const relative: Check = value => text(value) && typeof value === 'string' && !va
 const file: Check = value => relative(value) && value !== '.' && typeof value === 'string' && !value.split('/').includes('.');
 const absolute: Check = value => text(value) && typeof value === 'string' && value.startsWith('/');
 const executionMode: Check = value => value === 'checkout' || value === 'in-repo-worktree';
-const executionSourceScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+// Evidence-style refs (`spec:…`, `policy:…`, `sc_2_mx…:testing`, `… sha256:…`) name a
+// fact, not a file. A ref that carries whitespace is prose, never a path. Both are
+// skipped here so the plan never demands an artifact for a file that cannot exist.
+const executionSourceScheme = /^[a-zA-Z][a-zA-Z0-9+._-]*:/;
+const executionSourceWhitespace = /\s/;
 
 export function canonicalExecutionSourceRefs(refs: readonly string[]): string[] {
   const canonical: string[] = [];
   for (const ref of refs) {
     if (typeof ref !== 'string') continue;
     const value = ref.trim();
-    if (!value || executionSourceScheme.test(value)) continue;
+    if (!value || executionSourceScheme.test(value) || executionSourceWhitespace.test(value)) continue;
     const withoutFragment = value.split('#', 1)[0] ?? '';
     const path = withoutFragment.replace(/:\d+(?:-\d+)?$/, '');
     if (file(path) && !canonical.includes(path)) canonical.push(path);

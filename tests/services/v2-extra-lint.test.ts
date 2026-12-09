@@ -110,7 +110,6 @@ describe('V2 approved automated verification', () => {
         configurable: true,
       });
       const gate = provider as unknown as {
-        evaluateDeliveryLint: () => Promise<unknown>;
         verifyCompletionContractInputs: () => Promise<boolean>;
         contractExecutionForTool: () => Promise<{
           run: () => Promise<unknown>;
@@ -120,7 +119,6 @@ describe('V2 approved automated verification', () => {
           kind: string; code?: string; runRefs: string[]; completionGuard: (input: unknown) => Promise<boolean>;
         } }>;
       };
-      const lint = vi.spyOn(gate, 'evaluateDeliveryLint').mockRejectedValue(new Error('lint adapter unavailable'));
       const verify = vi.spyOn(gate, 'verifyCompletionContractInputs').mockResolvedValue(true);
       const context = {
         protocol: 2, taskId: task.id, taskChainId: task.chainId, sessionId: task.sessionId,
@@ -130,7 +128,6 @@ describe('V2 approved automated verification', () => {
       const result = await gate.evaluateGateV2(task, context);
       expect(result.outcome.kind).toBe('ready-for-dt');
       expect(result.outcome.runRefs).toEqual([run.id]);
-      expect(lint).not.toHaveBeenCalled();
       await expect(result.outcome.completionGuard({ ...context, chainId: task.chainId, runRefs: [run.id] })).resolves.toBe(true);
       verify.mockResolvedValue(false);
       await expect(result.outcome.completionGuard({ ...context, chainId: task.chainId, runRefs: [run.id] })).resolves.toBe(false);

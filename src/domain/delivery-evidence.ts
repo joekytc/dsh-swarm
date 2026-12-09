@@ -80,6 +80,28 @@ export function hasAcceptableDeliveryEvidence(handoff: Handoff | undefined): boo
   return noCodeChangeEvidence(handoff) !== null;
 }
 
+const SOURCE_LIKE_EXTENSIONS = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|dart|scala|swift|c|h|cc|cpp|cs|php|rb|sh|sql|vue|svelte|css|scss)$/i;
+
+/**
+ * The changed files that carry executable behaviour.
+ *
+ * Used by the no-code-change delivery check: a delivery may claim it changed
+ * no code only when every changed path is documentation or an asset. The
+ * extension list is the whole judgement — no linter, no manifest, no runner.
+ */
+export function sourceLikeChangedFiles(changedFiles: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const files: string[] = [];
+  for (const file of changedFiles) {
+    if (!file || file.split('/').includes('..')) continue;
+    if (!SOURCE_LIKE_EXTENSIONS.test(file)) continue;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    files.push(file);
+  }
+  return files;
+}
+
 /** The persisted facts a no-code-change delivery is verified against.
  *
  * The bundle itself is a model claim. These are the facts the system can

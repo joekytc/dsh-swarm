@@ -11,9 +11,8 @@ import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Hando
 import type { CapabilitySnapshot } from './capability.js';
 import {
   hasDeliveryEvidence, hasTddDeclaration,
-  noCodeChangeEvidence, verifiedNoCodeChangeEvidence,
+  noCodeChangeEvidence, sourceLikeChangedFiles, verifiedNoCodeChangeEvidence,
 } from './delivery-evidence.js';
-import { lintableChangedFiles } from './delivery-lint-gate.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { validateDelegation } from './delegation.js';
@@ -1227,7 +1226,7 @@ export class KanbanService {
       const committed = execFileSync('git', ['-C', worktreeDir, 'diff', '--name-only', '--diff-filter=ACMRTD', '-z', `${baselineSha}..${bundle.commitHash}`, '--'], {
         encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
       }).split('\0').filter(Boolean);
-      if (lintableChangedFiles(committed).length > 0) return false;
+      if (sourceLikeChangedFiles(committed).length > 0) return false;
       const status = execFileSync('git', ['-C', worktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
         encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
       });
@@ -1235,7 +1234,7 @@ export class KanbanService {
       if (entries.some(entry => entry.length < 4 || entry[2] !== ' '
         || entry.slice(0, 2).includes('U') || entry.slice(0, 2) === 'AA' || entry.slice(0, 2) === 'DD')) return false;
       const dirtyCodeFiles = entries.map(entry => entry.slice(3));
-      if (lintableChangedFiles(dirtyCodeFiles).length > 0) return false;
+      if (sourceLikeChangedFiles(dirtyCodeFiles).length > 0) return false;
     } catch {
       return false;
     }
