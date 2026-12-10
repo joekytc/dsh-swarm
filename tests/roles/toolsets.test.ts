@@ -1133,6 +1133,15 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
   const swarm = (name: string, args: Record<string, unknown>) => ({ name, arguments: args, agent: { session: { header: { agentPreset: 'swarm', cwd: '/ws/repo' } } } });
   const other = (name: string, args: Record<string, unknown>) => ({ name, arguments: args, agent: { session: { header: { agentPreset: 'kanban-d', cwd: '/ws/repo' } } } });
 
+  it('swarm 会话：只读 find 的 .git 路径文本与只读 python3 -c 放行，真实写仍拦', () => {
+    const g = buildSwarmSessionGuard();
+    const symlinkScan = `echo "--- matched symlinks (.js/.jsx/.vue/.cjs/.mjs) ---"; find . -type l \\( -name '*.js' -o -name '*.jsx' -o -name '*.vue' -o -name '*.cjs' -o -name '*.mjs' \\) -not -path './.git/*' 2>/dev/null | head -20; echo "--- count all symlinks ---"; find . -type l -not -path './.git/*' 2>/dev/null | wc -l`;
+    const artifactRead = `cd ~/.dsh/storages/kanban/contract-artifacts/objects && for f in a.json b.json; do echo "== $f"; python3 -c "\nimport json\nd=json.load(open('$f'))\nprint(str(d)[:1200])\n"; done`;
+    expect(g(swarm('bash', { command: symlinkScan }))).toBeUndefined();
+    expect(g(swarm('bash', { command: artifactRead }))).toBeUndefined();
+    expect(g(swarm('bash', { command: `python3 -c "open('$HOME/a.json','w').write('x')"` }))).toMatch(/write-to-repo-source-denied/);
+  });
+
   it('swarm 会话：直接写工具拦截', () => {
     const g = buildSwarmSessionGuard();
     expect(g(swarm('write', { file_path: '/ws/repo/a.ts', content: 'x' }))).toContain('write-to-repo-source-denied');

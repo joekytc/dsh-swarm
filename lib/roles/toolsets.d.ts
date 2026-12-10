@@ -33,6 +33,8 @@ export declare function buildReadOnlyWriteGuard(repoRoot: string, opts?: {
      *    只读探查（解释器 -e/-c 内无写 API）与仓库外非代码文件写 → 放行。
      */
     writeScope?: 'strict' | 'repo-code';
+    /** swarm 主会话专用：strict 写面下把解释器 -e/-c 改为内容感知判定。 */
+    contentAwareInline?: boolean;
 }): (execution: {
     name?: string;
     arguments?: unknown;

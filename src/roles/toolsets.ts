@@ -16,7 +16,7 @@ import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
 import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
-import { BASH_WRITE_RE, CODE_FILE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
+import { BASH_WRITE_RE, CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { analyzeBashWrite, effectiveCommandCwd } from './bash-write-analysis.js';
 export { isRoleComposed };
@@ -102,6 +102,12 @@ function inlineScriptBody(segment: string): string | null {
   if (!/^(?:node|python3?|perl|ruby|php|sh|bash)\s+-[ec]\b/.test(trimmed)) return null;
   const match = /-[ec]\s+(['"])([\s\S]*?)\1/.exec(trimmed);
   return match ? match[2]! : null;
+}
+
+/** 提取命令中所有解释器内联脚本文本（可出现在 `cd ... &&` / `do ...` 之后）。 */
+function inlineScriptBodies(command: string): string[] {
+  return [...command.matchAll(/\b(?:node|python3?|perl|ruby|php|sh|bash)\s+-[ec]\s+(['"])([\s\S]*?)\1/gi)]
+    .map(match => match[2]!);
 }
 
 /** 内联脚本里出现的 git 动词：`git <verb>` 与 `['git','<verb>']` 两种形态都取。
@@ -228,6 +234,8 @@ export function buildReadOnlyWriteGuard(
      *    只读探查（解释器 -e/-c 内无写 API）与仓库外非代码文件写 → 放行。
      */
     writeScope?: 'strict' | 'repo-code';
+    /** swarm 主会话专用：strict 写面下把解释器 -e/-c 改为内容感知判定。 */
+    contentAwareInline?: boolean;
   } = {},
 ): (execution: { name?: string; arguments?: unknown }) => string | undefined {
   const writeScope = opts.writeScope ?? 'strict';
@@ -244,11 +252,17 @@ export function buildReadOnlyWriteGuard(
       if (DIRECT_WRITE_TOOLS.has(name)) return 'write-to-repo-source-denied: read-only reviewer must not modify repo sources';
       if (name === 'bash') {
         const cmd = String(args && typeof args === 'object' ? (args as Record<string, unknown>)['command'] ?? '' : '');
-        // BASH_WRITE_RE（写动词 + git mutation + 带空格重定向）∪ GUARD_WRITE_INTENT_RE
-        // （无空格重定向 + 解释器 -c/-e）——全名拦截，写标记即拒，无论目标是否在 repo 内。
+        // 写意图统一走共享分析器：解释器 -e/-c 只有代码里确有写 API 才算写；
+        // 再叠加 BASH_WRITE_RE（写动词 / git mutation / 包管理器变更）与无空格重定向。
         // 引号内字面量先剥离：`awk 'NR>=60'` 的比较符不是重定向（实测误拒）。
         const scan = stripInertQuotedText(cmd);
-        const isWrite = BASH_WRITE_RE.test(scan) || GUARD_WRITE_INTENT_RE.test(scan);
+        const strictInline = /\b(?:node|python3?|perl|ruby|php|sh|bash)\s+-[ec]\b/i.test(scan);
+        const inlineWrite = opts.contentAwareInline
+          && inlineScriptBodies(cmd).some(body => CODE_WRITE_RE.test(body) || analyzeBashWrite(body).isWrite);
+        const isWrite = opts.contentAwareInline
+          ? inlineWrite || analyzeBashWrite(cmd).isWrite || BASH_WRITE_RE.test(scan)
+            || GUARD_WRITE_INTENT_RE.test(scan.replace(/\b(?:node|python3?|perl|ruby|php|sh|bash)\s+-[ec]\b/gi, 'interpreter'))
+          : strictInline || BASH_WRITE_RE.test(scan) || GUARD_WRITE_INTENT_RE.test(scan);
         if (cmd && isWrite) return 'write-to-repo-source-denied: ' + name + ' with write marker';
       }
       return undefined;
@@ -1142,9 +1156,11 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
             const inline = inlineScriptBody(seg);
             if (inline !== null) {
               if (inlineCodeGitVerdict(inline) === 'mutation') return SWARM_GIT_DENY;
+              if (CODE_WRITE_RE.test(inline) || analyzeBashWrite(inline).isWrite) return 'write-to-repo-source-denied: bash with write marker';
               continue;
             }
-            if (!/\bgit\b/.test(seg)) continue;
+            if (isInertShellTextSegment(seg)) continue;
+            if (!GIT_COMMAND_RE.test(seg)) continue;
             const m = seg.match(GIT_VERB_RE);
             const verb = m?.[1];
             // 反选：仅禁变更动词与双态动词的变更子形态；提取不到动词 fail-closed 拒
@@ -1155,7 +1171,7 @@ export function buildSwarmSessionGuard(deps: SubagentGuardDeps = {}): (execution
         }
       }
     }
-    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true })(execution);
+    const baseReason = buildReadOnlyWriteGuard(header.cwd || '/', { skipGitCheck: true, contentAwareInline: true })(execution);
     if (baseReason) return baseReason;
     return undefined;
   };
