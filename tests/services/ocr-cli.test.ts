@@ -91,6 +91,77 @@ function manualTimers() {
 const tmpHome = (prefix: string) => mkdtempSync(join(tmpdir(), prefix));
 
 describe('probeOcr', () => {
+  it('win32 跳过同名目录，继续寻找真正的 ocr shim', async () => {
+    const root = tmpHome('ocr-win32-dir-');
+    const windowsDir = join(root, 'Windows');
+    const globalBin = join(root, 'AppData', 'Roaming', 'npm');
+    mkdirSync(join(windowsDir, 'ocr'), { recursive: true });
+    mkdirSync(globalBin, { recursive: true });
+    writeFileSync(join(globalBin, 'ocr.cmd'), '@echo off\r\n');
+    const packageRoot = join(globalBin, 'node_modules', '@alibaba-group', 'open-code-review');
+    mkdirSync(join(packageRoot, 'bin'), { recursive: true });
+    writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({ name: OCR_PACKAGE, bin: { ocr: 'bin/ocr.js' } }));
+    writeFileSync(join(packageRoot, 'bin', 'ocr.js'), '');
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    try {
+      const deps = {
+        env: { PATH: windowsDir, NPM_CONFIG_PREFIX: globalBin },
+        homedirFn: () => root,
+        platform: 'win32' as const,
+        execFileFn: fakeExec((b, args, _o, cb) => {
+          calls.push({ command: b, args });
+          cb(null, { stdout: 'ocr from global bin\n', stderr: '' });
+        }),
+      };
+      const r = await probeOcr(deps as never);
+      expect(r.installed).toBe(true);
+      expect(r.binPath).toBe(join(globalBin, 'ocr.cmd'));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.command).toBe(process.execPath);
+      expect(calls[0]!.args).toEqual([
+        join(packageRoot, 'bin', 'ocr.js'),
+        '--version',
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('win32 npm .cmd shim executes the package Node entry without a shell', async () => {
+    const root = tmpHome('ocr-win32-shim-');
+    const globalBin = join(root, 'AppData', 'Roaming', 'npm');
+    const packageRoot = join(globalBin, 'node_modules', '@alibaba-group', 'open-code-review');
+    mkdirSync(globalBin, { recursive: true });
+    mkdirSync(packageRoot, { recursive: true });
+    writeFileSync(join(globalBin, 'ocr.cmd'), '@echo off\r\n');
+    writeFileSync(join(packageRoot, 'package.json'), JSON.stringify({
+      name: OCR_PACKAGE,
+      bin: { ocr: 'bin/ocr.js' },
+    }));
+    mkdirSync(join(packageRoot, 'bin'), { recursive: true });
+    writeFileSync(join(packageRoot, 'bin', 'ocr.js'), '');
+    const calls: Array<{ command: string; args: readonly string[]; options: Record<string, unknown> }> = [];
+    try {
+      const r = await probeOcr({
+        env: { PATH: globalBin },
+        homedirFn: () => root,
+        platform: 'win32',
+        execFileFn: fakeExec((b, args, opts, cb) => {
+          calls.push({ command: b, args, options: opts as Record<string, unknown> });
+          cb(null, { stdout: 'ocr windows\n', stderr: '' });
+        }),
+      } as never);
+      expect(r.installed).toBe(true);
+      expect(r.version).toBe('ocr windows');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.command).toBe(process.execPath);
+      expect(calls[0]!.args).toEqual([join(packageRoot, 'bin', 'ocr.js'), '--version']);
+      expect(calls[0]!.options).toMatchObject({ windowsHide: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('env OCR_OCR_BIN 优先定位且 --version 探活成功（取 stdout 首行）', async () => {
     const bin = join(tmpHome('ocr-cli-bin-'), 'ocr');
     const calls: string[][] = [];

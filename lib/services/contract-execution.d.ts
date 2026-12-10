@@ -91,6 +91,8 @@ export interface ManagedContractExecution extends ContractExecution {
     }): Promise<OperationResult<RunRecord>>;
 }
 export declare function codeStateInputDigest(state: Omit<CodeState, 'inputDigest'>): string;
+/** The argv actually executed: the declared runner followed by its arguments. */
+export declare function executionArgv(runner: string | null, argv: readonly string[]): string[];
 /** Serialize argv to the host's documented bash command string without exposing shell metacharacters. */
 export declare function quoteShellArgv(argv: readonly string[]): string;
 export declare function createContractExecution(dependencies: ContractExecutionDependencies): ManagedContractExecution;

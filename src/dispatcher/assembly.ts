@@ -415,6 +415,35 @@ export async function startDispatcherAfterRolePresets<T>(
   return start();
 }
 
+/** 进程级调度器槽位。
+ *
+ *  插件热重载会重新 import 本模块并再次调用 startDispatcher，但模块级状态随之重置，
+ *  上一实例的 dispatcher/watchdog 定时器仍在跑：两个实例会互相抢 delivery anchor
+ *  准入（busy 空转），旧实例的看门狗还会用旧判定把刚 claim 的新一轮判成 stale 回收。
+ *  槽位挂在 globalThis 上（Symbol.for 保证跨模块实例同一 key），新实例启动前先停旧实例。 */
+const RUNTIME_SLOT = Symbol.for('dsh-swarm.dispatcher.runtime');
+
+export interface DispatcherTeardown { stop(): void }
+
+export function claimRuntimeSlot(teardown: DispatcherTeardown, logFile: string): void {
+  const host = globalThis as unknown as Record<symbol, unknown>;
+  const previous = host[RUNTIME_SLOT] as DispatcherTeardown | undefined;
+  if (previous !== undefined && previous !== teardown) {
+    try {
+      previous.stop();
+      logToFile(logFile, '[startDispatcher] previous dispatcher instance stopped before replacement');
+    } catch (err) {
+      logToFile(logFile, '[startDispatcher] previous dispatcher instance stop failed: ' + String(err));
+    }
+  }
+  host[RUNTIME_SLOT] = teardown;
+}
+
+export function releaseRuntimeSlot(teardown: DispatcherTeardown): void {
+  const host = globalThis as unknown as Record<symbol, unknown>;
+  if (host[RUNTIME_SLOT] === teardown) delete host[RUNTIME_SLOT];
+}
+
 export function startDispatcher(ctx: Context, configProvider: ConfigProvider): void {
   const storageDir = resolve(configProvider.getEffective().storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? homedir()));
   const logFile = join(storageDir, 'dispatcher.log');
@@ -581,7 +610,14 @@ function startDispatcherInner(
   });
   // Global guards, standalone reviewer tools, and post-execute handlers share the role runtime lifecycle.
   provider.runner = runner; // HTTP retry 复用同一执行器（failed→claim→spawn/resume）
-  (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => { dispatcher.stop(); watchdog.stop(); vOrch.dispose(); });
+  const teardown: DispatcherTeardown = {
+    stop: () => { dispatcher.stop(); watchdog.stop(); vOrch.dispose(); },
+  };
+  (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => {
+    releaseRuntimeSlot(teardown);
+    teardown.stop();
+  });
+  claimRuntimeSlot(teardown, logFile);
   dispatcher.start(2000);
   watchdog.start(configProvider.getEffective().dispatcher.heartbeatIntervalSeconds * 1000);
   logToFile(logFile, '[startDispatcher] dispatcher started (tick=2000ms)');

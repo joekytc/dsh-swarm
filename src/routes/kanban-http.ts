@@ -105,14 +105,37 @@ export interface KanbanOcrDeps {
   wirer?: (a: { provider: string; model: string }) => Promise<{ ok: boolean; log: string }>;
 }
 
+const resolveNpmInvocation = (env: NodeJS.ProcessEnv, platform: NodeJS.Platform): { command: string; argsPrefix: string[] } => {
+  const npmCli = env.npm_execpath;
+  if (npmCli) return { command: process.execPath, argsPrefix: [npmCli] };
+  if (platform === 'win32') {
+    return { command: env.ComSpec || 'cmd.exe', argsPrefix: ['/d', '/s', '/c', 'npm.cmd'] };
+  }
+  return { command: 'npm', argsPrefix: [] };
+};
+
 const defaultOcrInstaller: OcrInstaller = (onSpawn) =>
   new Promise((resolve) => {
-    const child = execFile('npm', ['install', '-g', `${OCR_PACKAGE}@${OCR_PACKAGE_VERSION}`], { timeout: 600_000 }, (err, stdout, stderr) => {
-      if (err) resolve({ ok: false, log: `${err.message}\n${String(stderr ?? '')}`.trim() });
-      else resolve({ ok: true, log: String(stdout ?? '') });
-    });
+    const invocation = resolveNpmInvocation(process.env, process.platform);
+    const options = { timeout: 600_000, ...(process.platform === 'win32' ? { windowsHide: true } : {}) };
+    const child = execFile(
+      invocation.command,
+      [...invocation.argsPrefix, 'install', '-g', `${OCR_PACKAGE}@${OCR_PACKAGE_VERSION}`],
+      options,
+      (err, stdout, stderr) => {
+        if (err) {
+          const hint = process.platform === 'win32'
+            ? 'npm 未找到：请确认 npm.cmd 在 PATH 中，或手动执行 `npm install -g ' + OCR_PACKAGE + '`。'
+            : '';
+          resolve({ ok: false, log: [hint, err.message, String(stderr ?? '')].filter(Boolean).join('\n').trim() });
+        } else resolve({ ok: true, log: String(stdout ?? '') });
+      },
+    );
     onSpawn?.(child as unknown as { kill(sig?: string): boolean });
   });
+
+/** Test seam for the default installer; production routes still use the same function. */
+export const runDefaultOcrInstallerForTest: OcrInstaller = (onSpawn) => defaultOcrInstaller(onSpawn);
 
 /** 模块级单飞安装任务态：同一插件进程同时只允许一个 npm 全局安装在跑。 */
 let installJob: {

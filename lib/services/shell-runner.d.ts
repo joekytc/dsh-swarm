@@ -21,6 +21,8 @@ export type ShellRunExec = (req: {
     timeoutMs: number;
     stdoutMaxBytes?: number;
     signal?: AbortSignal;
+    /** Extra environment entries for this command only; the host merges them over its own. */
+    env?: Record<string, string>;
     onStarted?: (execution: Pick<ShellExecution, 'kill' | 'result'>) => Promise<void>;
 }) => Promise<{
     exitCode: number | null;

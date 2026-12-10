@@ -618,6 +618,75 @@ describe('buildReadOnlyWriteGuard（I2：全名拦截——repo 外/workspace �
     expect(AUDIT_TOOLCHAIN_RE.test('xcodebuild -scheme App test')).toBe(true);
   });
 });
+
+describe('DT 写闸门 = 不得修改交付仓库与代码文件（2026-12-10 纠正：不是「禁止一切写」）', () => {
+  const repo = '/ws/main';
+  const dt = buildDTWriteGuard(repo, 'ch_1');
+  // 真实事故命令：DT 复核导出清单的只读断言脚本（fs.readFileSync 被旧闸门当写标记误拒 38 次）
+  const readOnlyProbe = "node -e \"const fs=require('fs');const s=fs.readFileSync('src/utils/common.js','utf8');"
+    + "const b=s.slice(s.lastIndexOf('export {'));console.log('OK: exports');\"; echo \"EXIT_CODE=$?\"";
+
+  it('只读探查（解释器 -e 内只有 fs.readFileSync）→ 放行', () => {
+    expect(dt({ name: 'bash', arguments: { command: readOnlyProbe } } as never)).toBeUndefined();
+  });
+  it('只读探查（python3 -c 只读）→ 放行', () => {
+    expect(dt({ name: 'bash', arguments: { command: "python3 -c \"import json;print(json.load(open('x.json')))\"" } } as never)).toBeUndefined();
+  });
+  it('解释器内确有写 API → 按写目标判定（仓库内/代码文件拒，仓库外临时文件放行）', () => {
+    expect(dt({ name: 'bash', arguments: { command: "node -e \"require('fs').writeFileSync('/ws/main/src/foo.ts','x')\"" } } as never))
+      .toMatch(/write-to-repo-source-denied/);
+    expect(dt({ name: 'bash', arguments: { command: "node -e \"require('fs').writeFileSync('/other/src/a.ts','x')\"" } } as never))
+      .toMatch(/write-to-repo-source-denied/);
+    expect(dt({ name: 'bash', arguments: { command: "node -e \"require('fs').writeFileSync('/tmp/scratch.txt','x')\"" } } as never))
+      .toBeUndefined();
+  });
+  it('openSync 写模式 → 拒绝（补齐漏网写 API）', () => {
+    expect(dt({ name: 'bash', arguments: { command: "node -e \"require('fs').openSync('/ws/main/src/foo.ts','w')\"" } } as never))
+      .toMatch(/write-to-repo-source-denied/);
+  });
+  it('交付仓库内任何写 → 拒绝（仓库内容即交付物，改非代码文件也会让交付证据失效）', () => {
+    expect(dt({ name: 'bash', arguments: { command: 'touch /ws/main/a.txt' } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(dt({ name: 'bash', arguments: { command: 'echo x > /ws/main/src/foo.ts' } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(dt({ name: 'write', arguments: { file_path: '/ws/main/README.md' } } as never)).toMatch(/write-to-repo-source-denied/);
+  });
+  it('仓库外的代码文件写 → 拒绝（不得改其它仓库源码）', () => {
+    expect(dt({ name: 'bash', arguments: { command: 'echo x > /other/src/a.ts' } } as never)).toMatch(/write-to-repo-source-denied/);
+  });
+  it('仓库外的非代码文件写 → 放行（临时草稿不是交付物）', () => {
+    expect(dt({ name: 'bash', arguments: { command: 'echo x > /tmp/scratch.md' } } as never)).toBeUndefined();
+    expect(dt({ name: 'write', arguments: { file_path: '/tmp/scratch.md' } } as never)).toBeUndefined();
+  });
+  it('写目标不可解析 → fail-closed 拒绝', () => {
+    expect(dt({ name: 'bash', arguments: { command: 'node -e "fs.writeFileSync(process.argv[1], x)"' } } as never))
+      .toMatch(/write-to-repo-source-denied/);
+  });
+  it('git 变更动词仍拒绝（与写面范围无关）', () => {
+    expect(dt({ name: 'bash', arguments: { command: 'git add src/foo.ts' } } as never)).toMatch(/Git|git/);
+  });
+  it('内联脚本里提到 git 只读动词 → 放行（不是 shell git 命令，原为误拒）', () => {
+    expect(dt({ name: 'bash', arguments: {
+      command: "python3 -c \"import subprocess; print(subprocess.check_output(['git','show','HEAD:src/utils/common.js']).decode())\"",
+    } } as never)).toBeUndefined();
+    expect(dt({ name: 'bash', arguments: { command: 'sh -c "git show HEAD:src/utils/common.js"' } } as never)).toBeUndefined();
+  });
+  it('内联脚本里出现 git 变更动词 → 拒绝', () => {
+    expect(dt({ name: 'bash', arguments: {
+      command: "python3 -c \"import subprocess; subprocess.run(['git','commit','-m','x'])\"",
+    } } as never)).toMatch(/Git|git/);
+    expect(dt({ name: 'bash', arguments: { command: 'sh -c "git commit -m x"' } } as never)).toMatch(/Git|git/);
+  });
+  it('git update-index --assume-unchanged → 拒绝（改索引会把漂移藏起来，正是交付校验要挡的）', () => {
+    const reason = dt({ name: 'bash', arguments: { command: 'git update-index --assume-unchanged pnpm-lock.yaml' } } as never);
+    expect(reason).toMatch(/Git|git/);
+    expect(reason).toMatch(/如实报告|人工还原/);
+  });
+  it('PT/W 严格闸门语义不变：仓库外写与解释器 -e 一律拒', () => {
+    const strict = buildReadOnlyWriteGuard(repo);
+    expect(strict({ name: 'bash', arguments: { command: 'echo x > /tmp/x' } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(strict({ name: 'bash', arguments: { command: readOnlyProbe } } as never)).toMatch(/write-to-repo-source-denied/);
+    expect(strict({ name: 'write', arguments: { file_path: '/tmp/x' } } as never)).toMatch(/write-to-repo-source-denied/);
+  });
+});
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 interface PresetRow { id?: string; name?: string; disabled?: boolean }

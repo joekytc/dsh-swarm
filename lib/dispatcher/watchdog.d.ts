@@ -18,6 +18,9 @@ export declare class Watchdog {
         maxRetries: number;
     });
     tick(now?: number): Promise<void>;
+    /** Newest event that proves the host started work on this card: a claim or a
+     *  runtime attempt start both outrank an older heartbeat from a dead attempt. */
+    private lastActivityAt;
     start(intervalMs: number): void;
     stop(): void;
 }

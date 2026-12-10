@@ -390,8 +390,20 @@ describe('role delivery descriptor', () => {
       const docsWithoutRun = { itemId: 'docs-item', selectedFiles: ['docs/a.md'], analysisEvidenceRefs: ['analysis-docs'] };
 
       expect(module.validateV2RoleDelivery('d', envelope([autoMissingRed, gapWithoutRun, docsWithoutRun]), context)).toEqual([]);
-      expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: '' }, gapWithoutRun, docsWithoutRun]), context))
-        .toContain('delivery.tdd.items[0] must match exactly one allowed shape');
+      const blankRedRunErrors = module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: '' }, gapWithoutRun, docsWithoutRun]), context);
+      expect(blankRedRunErrors).toContain('delivery.tdd.items[0] must match exactly one allowed shape');
+      // The oneOf summary alone hides which key or branch was wrong, so the
+      // concrete branch diagnostics must travel with it.
+      expect(blankRedRunErrors.join('\n')).toContain('redRunRef');
+      // A payload that names the item with the wrong key must say which key is
+      // required and which one is not allowed, not only that no shape matched.
+      const { itemId, ...withoutItemId } = autoMissingRed;
+      const wrongKeyErrors = module.validateV2RoleDelivery('d', envelope([
+        { ...withoutItemId, id: itemId, redRunRef: 'run-red-a' }, gapWithoutRun, docsWithoutRun,
+      ]), context);
+      expect(wrongKeyErrors).toContain('delivery.tdd.items[0] must match exactly one allowed shape');
+      expect(wrongKeyErrors.join('\n')).toContain('itemId');
+      expect(wrongKeyErrors.join('\n')).toContain('not allowed');
       expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: 'run-red-a' }, gapWithRun, docsWithoutRun]), context)).toContain('tdd.items[1] must not include run refs for approved-gap item approved-gap-item');
       expect(module.validateV2RoleDelivery('d', envelope([{ ...autoMissingRed, redRunRef: 'run-red-a' }, gapWithoutRun, { ...docsWithoutRun, greenRunRef: 'run-wrong' }]), context)).toContain('tdd.items[2] must not include run refs for docs-only item docs-item');
 

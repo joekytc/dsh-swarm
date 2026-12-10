@@ -11,7 +11,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
 const WRITE_VERBS = 'touch|mkdir|rm|rmdir|mv|cp|tee|truncate|install|ln|dd|chmod|chown|make|cmake';
-const WRITE_API = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|rmSync|mkdirSync|renameSync|cpSync|copyFileSync|write_text|write_bytes)\s*\(|\bopen\s*\([^)]*,\s*['"][wa]/;
+const WRITE_API = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|rmSync|mkdirSync|renameSync|cpSync|copyFileSync|writeSync|ftruncateSync|ftruncate|write_text|write_bytes)\s*\(|\bopen(?:Sync)?\s*\([^)]*,\s*['"][wa]/;
 const WRITE_INTENT = new RegExp(
   `(?:\\b(?:${WRITE_VERBS})\\b|\\b(?:sed|perl|awk)\\b[^;&|]*-[A-Za-z]*i[A-Za-z]*\\b|(?<!2)(?<!>)>>?)`,
 );
@@ -79,7 +79,7 @@ function writeTargets(command: string): string[] {
   for (const match of command.matchAll(/\b(?:writeFileSync|appendFileSync|write_text|write_bytes|createWriteStream)\s*\(\s*(['"`])([^'"`]+)\1/g)) {
     targets.push(match[2]!);
   }
-  for (const match of command.matchAll(/\bopen\s*\(\s*(['"])([^'"]+)\1\s*,\s*(['"])[wa]/g)) {
+  for (const match of command.matchAll(/\bopen(?:Sync)?\s*\(\s*(['"])([^'"]+)\1\s*,\s*(['"])[wa]/g)) {
     targets.push(match[2]!);
   }
   return targets;

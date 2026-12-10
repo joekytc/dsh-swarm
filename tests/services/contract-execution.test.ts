@@ -74,6 +74,50 @@ describe('ContractExecution', () => {
     expect((repeated as { value: RunRecord }).value.id).toBe(first.id);
     expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
+  it('runs the declared command with the package-manager install side effect disabled', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    runValue(await execution.run(fixture.request));
+
+    const env = fixture.lastResolve?.env as Record<string, string> | undefined;
+    expect(env?.pnpm_config_verify_deps_before_run).toBe('false');
+    expect(env?.npm_config_verify_deps_before_run).toBe('false');
+  });
+
+  it('certifies an undeclared command item as execution facts when the approved argv cannot print a case report', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    const body = { ...priorPlan.body, items: priorPlan.body.items.map(item => ({
+      ...item, runner: 'pnpm', argv: ['pnpm', 'lint'],
+    })) };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+    fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+    fixture.index.active.set('chain-1', { ...active, planRef });
+    fixture.request.expectedPlanRef = planRef;
+    fixture.setResult({ stdout: { text: 'lint completed', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+    const assessment = assessmentFor(fixture, record.id);
+
+    expect(assessment).toMatchObject({ category: 'command-completed', caseCount: null });
+    expect(assessment?.explanation).toMatch(/does not prove.*scope.*assertions/i);
+    expect(assessment?.explanation).toMatch(/declares no verificationType/);
+  });
+
+  it('keeps an undeclared item unknown when the approved argv promises a case report', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'command finished', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(assessmentFor(fixture, record.id)).toMatchObject({ category: 'unknown', caseCount: null });
+  });
+
   it('normalizes evidence-style source refs before requiring execution artifacts', async () => {
     expect(canonicalExecutionSourceRefs([
       'spec:sc_1#user_stories[0]',
@@ -390,7 +434,7 @@ describe('ContractExecution', () => {
     expect(fixture.index.runs.get(record.id)).toEqual(record);
   });
 
-  it('runner 不参与 argv 拼接，批准 argv 保持原样执行', async () => {
+  it('declared runner 被拼进执行 argv，命令项不再 command not found', async () => {
     const fixture = createContractExecutionFixture();
     const active = fixture.index.active.get('chain-1')!;
     const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
@@ -409,8 +453,31 @@ describe('ContractExecution', () => {
 
     const record = runValue(await execution.run(fixture.request));
 
-    expect(record.argv).toEqual(['lint']);
-    expect(fixture.lastResolve?.command).toBe("'lint'");
+    expect(record.argv).toEqual(['pnpm', 'lint']);
+    expect(fixture.lastResolve?.command).toBe("'pnpm' 'lint'");
+  });
+
+  it('argv 已自带 launcher 时不重复拼接 runner', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const priorPlan = fixture.index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+    const body = {
+      ...priorPlan.body,
+      items: priorPlan.body.items.map(item => ({
+        ...item, runner: 'vitest', argv: ['pnpm', 'test:run', 'tests/x.test.js'],
+      })),
+    };
+    const planRef = { ...priorPlan.ref, digest: canonicalDigest(body) };
+    fixture.index.plans.set(`${planRef.id}:${planRef.revision}`, { ...priorPlan, ref: planRef, body });
+    fixture.index.active.set('chain-1', { ...active, planRef });
+    fixture.request.expectedPlanRef = planRef;
+    fixture.setResult({ stdout: { text: 'Tests  2 passed (2)', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const record = runValue(await execution.run(fixture.request));
+
+    expect(record.argv).toEqual(['pnpm', 'test:run', 'tests/x.test.js']);
+    expect(fixture.lastResolve?.command).toBe("'pnpm' 'test:run' 'tests/x.test.js'");
   });
 
   it('keeps a package-manager test without a test report unknown', async () => {

@@ -101,7 +101,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   requireValid(!!run && run.chainId === event.chainId);
   if (a.category === 'command-completed') {
    const item = index.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`)?.body.items.find(value => value.id === run!.itemId);
-   requireValid(item?.verificationType === 'command' && run!.origin !== 'red-capture'
+   requireValid(item?.verificationType !== 'test' && run!.origin !== 'red-capture'
     && run!.process.exitCode === 0 && run!.process.signal === null && !run!.process.timedOut
     && !run!.process.aborted && run!.process.infrastructureError === null
     && run!.stdout.complete && run!.stderr.complete && a.producer === 'system-adapter' && a.caseCount === null

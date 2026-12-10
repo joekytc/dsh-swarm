@@ -5,7 +5,7 @@ import type {
   ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, ResolvedRunRequest, RunAssessment,
   RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
-import { canonicalDigest, expectedAssessmentCategory } from '../domain/execution-contract.js';
+import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
 import { canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
@@ -274,6 +274,29 @@ function expandArgv(item: VerificationItem, selectedFiles: readonly string[]): s
   return argv;
 }
 
+/**
+ * Package-manager binaries that are themselves a complete invocation prefix.
+ *
+ * A plan item names its runner separately from its argv, and the two forms in
+ * circulation differ: `runner: 'vitest'` with `argv: ['pnpm', 'test:run', ...]`
+ * repeats the launcher inside argv, while `runner: 'pnpm'` with `argv: ['lint']`
+ * leaves it out. Executing argv alone turns the second form into
+ * `bash: lint: command not found`, so the launcher is prepended unless argv
+ * already starts with it or with another package-manager binary.
+ */
+const LAUNCHER_BINARIES: ReadonlySet<string> = new Set([
+  'npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx', 'corepack',
+]);
+
+/** The argv actually executed: the declared runner followed by its arguments. */
+export function executionArgv(runner: string | null, argv: readonly string[]): string[] {
+  if (!runner || argv.length === 0) return [...argv];
+  const head = argv[0];
+  if (head === runner) return [...argv];
+  if (LAUNCHER_BINARIES.has(head) || head.includes('/') || head.includes('\\')) return [...argv];
+  return [runner, ...argv];
+}
+
 function quoteShellToken(token: string): string {
   return `'${token.replaceAll("'", "'\\''")}'`;
 }
@@ -535,7 +558,7 @@ class ContractExecutionService implements ManagedContractExecution {
         // whether the run may serve as GREEN evidence, and the gate refuses an
         // `unknown` assessment.
         if (existingAssessment.category === 'unknown'
-          || existingAssessment.category === expectedAssessmentCategory(existingItem?.verificationType)) {
+          || certifiesAssessmentCategory(existingItem?.verificationType, existingAssessment.category)) {
           return { ok: true, value: existingRun };
         }
         return fail(
@@ -583,7 +606,7 @@ class ContractExecutionService implements ManagedContractExecution {
             `${racedRun.planRef.id}:${racedRun.planRef.revision}`,
           )?.body.items.find(value => value.id === racedRun.itemId);
           if (racedAssessment.category === 'unknown'
-            || racedAssessment.category === expectedAssessmentCategory(racedItem?.verificationType)) {
+            || certifiesAssessmentCategory(racedItem?.verificationType, racedAssessment.category)) {
             return { ok: true, value: racedRun };
           }
           return fail(
@@ -685,8 +708,12 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         const timeoutMs = await this.deps.timeoutMs(item);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return fail('needs-evidence', 'execution-timeout-unavailable', ['timeoutMs'], 'Resolve the configured bounded host timeout');
+        const executedArgv = executionArgv(item.runner, argv);
+        if (!executedArgv.length || !executedArgv[0].trim()) {
+          return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
+        }
         const resolved: ResolvedRunRequest = {
-          request, argv, cwd, command: quoteShellArgv(argv),
+          request, argv: executedArgv, cwd, command: quoteShellArgv(executedArgv),
           sourceArtifacts: typedSourceArtifacts, selectedFiles, environmentRef,
           ...(request.methodSourceRef && actualRunner ? { runner: actualRunner } : {}),
         };
@@ -750,6 +777,7 @@ class ContractExecutionService implements ManagedContractExecution {
           try {
             hostResult = await this.deps.exec({
               command: resolved.command, workdir: resolved.cwd, timeoutMs,
+              env: VERIFICATION_ENV,
               signal: controller.signal,
               onStarted: async execution => {
                 this.handles.set(request.requestId, execution);
@@ -805,7 +833,7 @@ class ContractExecutionService implements ManagedContractExecution {
           const run: RunRecord = {
             id: runId, requestId: request.requestId, chainId: request.chainId, taskId: request.taskId,
             sessionId: entry.caller.sessionId, policyRef: policy.ref, planRef: plan.ref, itemId: item.id,
-            obligationIds: item.obligationIds, origin: request.origin, argv, cwd,
+            obligationIds: item.obligationIds, origin: request.origin, argv: resolved.argv, cwd,
             before, after, startedAt, endedAt,
             process: {
               exitCode: hostResult.exitCode, signal: hostResult.signal, timedOut: hostResult.timedOut,
@@ -816,7 +844,7 @@ class ContractExecutionService implements ManagedContractExecution {
           let assessment: RunAssessment;
           try {
             assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, hostResult.stdout, hostResult.stderr,
-              resolved.runner ?? item.runner, item.verificationType);
+              resolved.runner ?? item.runner, item.verificationType, item.argv);
           } catch (error) {
             await markInterrupted();
             return fail('technical-fault', 'run-assessment-unavailable', ['assessment'], `The run was not committed because its assessment could not be constructed: ${errorText(error)}`);
@@ -912,7 +940,7 @@ class ContractExecutionService implements ManagedContractExecution {
     };
     let assessment: RunAssessment;
     try { assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, observation.stdout, observation.stderr,
-      pending.request.runner ?? item.runner, item.verificationType); }
+      pending.request.runner ?? item.runner, item.verificationType, item.argv); }
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }
@@ -1012,6 +1040,7 @@ class ContractExecutionService implements ManagedContractExecution {
     rawStdout: { text: string; truncated: boolean }, rawStderr: { text: string; truncated: boolean },
     runner: string | null = null,
     verificationType?: VerificationItem['verificationType'],
+    declaredArgv: readonly string[] = [],
   ): RunAssessment {
     const stale = codeStateChanged(run.before, run.after);
     const completeOutput = stdout.complete && stderr.complete;
@@ -1076,6 +1105,22 @@ class ContractExecutionService implements ManagedContractExecution {
       explanation = run.origin === 'red-capture'
         ? 'The trusted RED action produced an explicit assertion failure; its order relative to implementation is not proven.'
         : verdict.reason;
+    } else if (verdict.kind === 'unknown' && verificationType === undefined
+      && run.origin !== 'red-capture' && !expectsCaseReport(declaredArgv, runner)
+      && process.exitCode === 0 && completeText && caseCount === null
+      && run.before.inputCoverage === 'complete' && run.after.inputCoverage === 'complete') {
+      // An item that declares no verification type is ambiguous: its run may
+      // print a case report (a test) or only process facts (a lint gate, an
+      // assertion script). `expectsCaseReport` removes the ambiguity for this
+      // run: when the approved argv carries no test-file placeholder and the
+      // runner is not a known report protocol, no case report can be expected,
+      // so a zero exit with complete output over an unchanged, fully covered
+      // input snapshot proves exactly what a `command` item proves — and no
+      // more. Certifying that as `command-completed` keeps the evidence honest
+      // and leaves the scope and assertion review to DT.
+      category = 'command-completed';
+      explanation = 'The declared command exited zero with complete output and unchanged declared inputs; this does not prove the actual scope or semantic assertions. DT must independently review both. '
+        + 'The plan item declares no verificationType, so this run is certified as command completion only.';
     } else if (verdict.kind === 'unknown') {
       // Zero relevant tests, an entirely skipped suite and a contradictory
       // report are all "cannot confirm" outcomes, not failures and not passes.
@@ -1086,6 +1131,17 @@ class ContractExecutionService implements ManagedContractExecution {
         category = 'unknown';
         explanation = 'The runner reported passing cases but the process exited nonzero; the results conflict. '
           + 'Next step: inspect the complete runner output and rerun the verification.';
+      } else if (verificationType !== 'test' && !expectsCaseReport(declaredArgv, runner)) {
+        // A run whose approved argv promises no case report cannot be certified
+        // as a passing test suite, whatever its output claims: a lint gate or an
+        // assertion script has no cases to report, so a summary line in its
+        // output is not evidence of executed cases. Certify the process facts
+        // only and leave scope and assertion review to DT.
+        const inputsComplete = run.before.inputCoverage === 'complete' && run.after.inputCoverage === 'complete';
+        category = inputsComplete ? 'command-completed' : 'unknown';
+        explanation = inputsComplete
+          ? 'The declared command exited zero with complete output over unchanged declared inputs, so its process facts are certified. Its output claimed executed cases, but the approved argv declares no test scope, so the run is not certified as a passing suite. DT must review the actual scope and assertions.'
+          : `${verdict.reason} The controlled inputs were not fully covered, so this run cannot certify the current code. Next step: complete the input manifest and run the verification again.`;
       } else {
         // The runner's own report shows executed cases that passed. This is the
         // only outcome that becomes a satisfied GREEN — and only when the
@@ -1103,7 +1159,9 @@ class ContractExecutionService implements ManagedContractExecution {
       id: this.deps.createId(), runId: run.id, category, producer: 'system-adapter',
       failureObligationIds: category === 'true-test-failure' ? run.obligationIds : [],
       authorTaskId: null, authorSessionId: sessionId,
-      caseCount: verificationType === 'command' ? null : caseCount, observedFiles: null,
+      // A command assessment certifies process facts only, so it never carries
+      // a case count — including when an untyped item is certified as a command.
+      caseCount: category === 'command-completed' ? null : caseCount, observedFiles: null,
       evidenceRefs: [
         { id: `${run.id}:stdout`, artifact: stdout },
         { id: `${run.id}:stderr`, artifact: stderr },
@@ -1112,6 +1170,31 @@ class ContractExecutionService implements ManagedContractExecution {
     };
   }
 
+}
+
+/**
+ * Environment every verification run inherits.
+ *
+ * A package-manager script can rewrite a tracked lockfile before it runs the
+ * declared command (`pnpm` installs when its dependency check disagrees with
+ * the installed tree). That write is not part of the verified change: it makes
+ * the delivery worktree dirty and changes tracked bytes behind the reviewed
+ * diff, so the run would be disqualified by its own side effect. These entries
+ * turn that implicit install off, leaving the command's declared effects only.
+ */
+const VERIFICATION_ENV: Readonly<Record<string, string>> = Object.freeze({
+  pnpm_config_verify_deps_before_run: 'false',
+  npm_config_verify_deps_before_run: 'false',
+});
+
+/** Whether the approved argv promises a case report, so a silent report is a real gap. */
+function expectsCaseReport(declaredArgv: readonly string[], runner: string | null): boolean {
+  if (structuredProtocolOf(runner) !== null) return true;
+  if (declaredArgv.some(value => /\{testFiles?\}/.test(value))) return true;
+  // An item may name a test script or a test file without a placeholder
+  // (`pnpm test:run tests/x.test.js`). Such a run promises a case report, so a
+  // silent report stays an unknown result instead of passing as a command.
+  return declaredArgv.some(value => /(^|[/\\])tests?([/\\.]|$)|\btest(:|$)/i.test(value));
 }
 
 export function createContractExecution(dependencies: ContractExecutionDependencies): ManagedContractExecution {

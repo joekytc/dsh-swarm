@@ -13,14 +13,26 @@ export declare function isReviewNamespacePath(pagePath: string, chainId: string,
 /**
  * DT 写护栏 = PT 只读护栏（源码/git/写标记 bash 拒绝）+ wiki_write 仅 review namespace 收窄。
  * repoRoot 为 D 目标仓库；chainId 用于 wiki 评审命名空间校验。
+ *
+ * 写面语义（2026-12-10 纠正）：DT 闸门保护的是**交付仓库与代码文件**，不是「禁止一切写」。
+ * DT 要独立复核交付证据，必须能跑只读探查（`node -e "fs.readFileSync(...)"` 断言脚本等），
+ * 旧闸门把「解释器 -e/-c」一律当写意图，于是把只读复核命令误拒（真实卡 t_1_mxgxes6g 被拦 38 次）。
+ * 故 DT 用 repo-code 闸门：仓库内任何写 + 仓库外代码文件写 → 拒；只读探查与仓库外临时文件 → 放行。
  */
 export declare function buildDTWriteGuard(repoRoot: string, chainId: string, prefix?: string | (() => string)): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;
-export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
+export declare function buildReadOnlyWriteGuard(repoRoot: string, opts?: {
     skipGitCheck?: boolean;
     allowGitVerb?: (segment: string, verb: string, match: RegExpMatchArray) => boolean;
+    /**
+     * 写面范围：
+     *  - 'strict'（默认，PT/W/独立会话）：fs 写全名拦截 + bash 写标记即拒（任何写都不放行）。
+     *  - 'repo-code'（DT）：闸门保护交付仓库与代码文件——仓库内任何写、仓库外代码文件写 → 拒；
+     *    只读探查（解释器 -e/-c 内无写 API）与仓库外非代码文件写 → 放行。
+     */
+    writeScope?: 'strict' | 'repo-code';
 }): (execution: {
     name?: string;
     arguments?: unknown;
@@ -30,7 +42,9 @@ export declare function buildReadOnlyWriteGuard(_repoRoot: string, opts?: {
  *  仅 local 模式对 W/DT 装配；remote 模式仍用 buildReadOnlyWriteGuard（库根写也被拒）。
  *  bash 目标提取走共享分析器（src/roles/bash-write-analysis.ts）：与 P 写护栏同一套
  *  写意图/写目标判定，heredoc 正文与引号内的 `>` 不再被当成重定向。 */
-export declare function buildKbWriteGuard(kbRoot: string): (execution: {
+export declare function buildKbWriteGuard(kbRoot: string, opts?: {
+    writeScope?: 'strict' | 'repo-code';
+}): (execution: {
     name?: string;
     arguments?: unknown;
 }) => string | undefined;

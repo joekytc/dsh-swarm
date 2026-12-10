@@ -25,6 +25,8 @@ export interface ShellRunOutcome extends RunVerdict {
 /** 注入式执行器（生产由 {@link shellExecFrom} 用 ctx.get('shell') 包装，测试用假函数）。 */
 export type ShellRunExec = (req: {
   command: string; workdir: string; timeoutMs: number; stdoutMaxBytes?: number; signal?: AbortSignal;
+  /** Extra environment entries for this command only; the host merges them over its own. */
+  env?: Record<string, string>;
   onStarted?: (execution: Pick<ShellExecution, 'kill' | 'result'>) => Promise<void>;
 }) => Promise<{
   exitCode: number | null; signal: string | null; timedOut: boolean; aborted?: boolean;
@@ -102,6 +104,7 @@ export function shellExecFrom(ctx: { get(name: string): unknown }): ShellRunExec
       onExpiry: 'kill',
       ...(req.stdoutMaxBytes !== undefined ? { stdoutMaxBytes: req.stdoutMaxBytes } : {}),
       signal: req.signal,
+      ...(req.env !== undefined ? { env: { ...req.env } } : {}),
       sandboxPolicy: { mode: 'danger-full-access', workspaceRoot: req.workdir },
     });
     const execution = await shell.execute!(spec);

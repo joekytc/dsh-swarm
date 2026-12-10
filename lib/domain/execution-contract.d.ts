@@ -221,13 +221,26 @@ export type RunAssessment = Readonly<{
     explanation: string;
 }>;
 /**
- * The assessment category that certifies one adopted verification item.
+ * The assessment categories that certify one adopted verification item.
  *
  * A `command` item records process facts only, so its assessment is
  * `command-completed`; a `test` item keeps the stricter `satisfied`
- * requirement that the runner report names the executed cases.
+ * requirement that the runner report names the executed cases. An item that
+ * declares no type is certified by either category: the plan predates the
+ * explicit field, so the system cannot know in advance whether the runner
+ * prints a case report, and refusing the process-fact category would make
+ * such an item unverifiable forever.
+ */
+export declare function expectedAssessmentCategories(verificationType: 'test' | 'command' | undefined): readonly RunAssessment['category'][];
+/**
+ * The assessment category that certifies one adopted verification item.
+ *
+ * Prefer {@link expectedAssessmentCategories}: an untyped item accepts either
+ * certifying category, so a single-value comparison rejects valid evidence.
  */
 export declare function expectedAssessmentCategory(verificationType: 'test' | 'command' | undefined): RunAssessment['category'];
+/** Whether one assessment category certifies the item's declared verification type. */
+export declare function certifiesAssessmentCategory(verificationType: 'test' | 'command' | undefined, category: RunAssessment['category']): boolean;
 export type OperationResult<T> = {
     ok: true;
     value: T;

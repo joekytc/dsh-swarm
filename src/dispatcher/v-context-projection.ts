@@ -180,6 +180,7 @@ function planEntry(plan: VContextPlanProjection): ContentEntry {
       [itemKey + '.cwd', item.cwd],
       [itemKey + '.gapId', item.gapId],
       [itemKey + '.selection.kind', item.selection.kind],
+      [itemKey + '.verificationType', item.verificationType ?? 'undeclared'],
     ]));
     lines.push('plan.' + itemKey + '.argv=' + JSON.stringify(item.argv));
     lines.push(...list(prefix, itemKey + '.obligationIds', item.obligationIds));

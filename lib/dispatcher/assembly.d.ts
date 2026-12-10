@@ -47,4 +47,9 @@ export declare function registerGlobalRoleGuards(ctx: Context, configProvider: C
 export declare function installRolePresetsAfterGuards<T>(ctx: Context, configProvider: ConfigProvider, kanban: KanbanService, installPresets: () => T): T | Promise<Awaited<T>>;
 /** Dispatcher ticks start only after the asynchronous runtime preset registration is complete. */
 export declare function startDispatcherAfterRolePresets<T>(installation: PromiseLike<unknown>, start: () => T, signal?: AbortSignal): Promise<T | undefined>;
+export interface DispatcherTeardown {
+    stop(): void;
+}
+export declare function claimRuntimeSlot(teardown: DispatcherTeardown, logFile: string): void;
+export declare function releaseRuntimeSlot(teardown: DispatcherTeardown): void;
 export declare function startDispatcher(ctx: Context, configProvider: ConfigProvider): void;

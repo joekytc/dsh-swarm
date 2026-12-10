@@ -631,6 +631,17 @@ export async function createContractProductionExecution(deps: ContractProduction
         ...currentPolicy.body.exactFiles,
         ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
       ]);
+      // The delivered commit defines the reviewed code, so a tracked input must
+      // equal its committed blob. An untracked input (a local skill script
+      // matched by a broad lint pattern, for example) has no committed content:
+      // its bytes are still bound to the archived snapshot by the input digest
+      // comparison below, and the completion boundary ignores untracked changes.
+      const trackedAtCommit = new Set<string>();
+      const commitSha = run.after.headSha;
+      if (commitSha === null) return false;
+      const listed = await runGitBytes(checked.workdir, ['ls-tree', '-r', '--name-only', '-z', commitSha]);
+      if (listed.code !== 0) return false;
+      for (const name of listed.stdout.toString('utf8').split('\0')) if (name) trackedAtCommit.add(name);
       const committedInputs = new Map<string, Buffer>();
       const committedSourceRefs = new Set<string>();
       for (const artifact of run.after.inputs) {
@@ -646,11 +657,13 @@ export async function createContractProductionExecution(deps: ContractProduction
         if (!relativePath || !expectedPaths.has(source.relativePath)) return false;
         const priorBytes = committedInputs.get(relativePath);
         if (priorBytes && !priorBytes.equals(source.bytes)) return false;
-        const committed = await runGitBytes(
-          checked.workdir,
-          ['cat-file', 'blob', `${run.after.headSha}:${relativePath}`],
-        );
-        if (committed.code !== 0 || !committed.stdout.equals(source.bytes)) return false;
+        if (trackedAtCommit.has(relativePath)) {
+          const committed = await runGitBytes(
+            checked.workdir,
+            ['cat-file', 'blob', `${run.after.headSha}:${relativePath}`],
+          );
+          if (committed.code !== 0 || !committed.stdout.equals(source.bytes)) return false;
+        }
         committedInputs.set(relativePath, source.bytes);
         committedSourceRefs.add(source.relativePath);
       }

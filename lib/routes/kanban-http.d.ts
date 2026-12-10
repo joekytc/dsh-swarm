@@ -25,6 +25,8 @@ export interface KanbanOcrDeps {
         log: string;
     }>;
 }
+/** Test seam for the default installer; production routes still use the same function. */
+export declare const runDefaultOcrInstallerForTest: OcrInstaller;
 /** 看板 HTTP 桥（Web GUI 浏览器半消费）：GET /kanban/board 读快照；POST /kanban/action 执行状态操作；
  *  GET/PUT /kanban/config 配置读写（无 reset：各用户模型配置不同，无公共默认值）；GET /kanban/llm-catalog 模型目录；
  *  GET /kanban/ocr/status + POST /kanban/ocr/install(/cancel) + GET install/state + POST /kanban/ocr/wire ocr 评审引擎运维。

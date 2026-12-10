@@ -14,7 +14,13 @@ export const BASH_WRITE_RE = /(?:\b(?:touch|mkdir|rm|rmdir|mv|cp|tee|truncate|in
  *  JS 侧：writeFileSync 全家（writeFile/appendFile/createWriteStream/unlink/rm/mkdir/cp/rename
  *  及其 Sync 变体）；Python 侧：open() 写模式精确版（'w'/'a'/'w+'/'a+' 及 wb/ab 等变体，
  *  读模式 'r' 不命中）、os. 模块写、pathlib Path 写、shutil 复制/移动/删除。 */
-export const CODE_WRITE_RE = /(?:\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink|rmSync|rm|mkdirSync|mkdir|cpSync|renameSync)\b|\bwriteFile\(|\bfs\s*\.\s*(?:write|append|createWrite)|\bopen\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+export const CODE_WRITE_RE = /(?:\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink|rmSync|rm|mkdirSync|mkdir|cpSync|renameSync|writeSync|ftruncateSync|ftruncate)\b|\bwriteFile\(|\bfs\s*\.\s*(?:write|append|createWrite)|\bopen(?:Sync)?\(\s*['"][^'"\n]*['"]\s*,\s*(?:(?:mode|encoding|errors|buffering|newline|closefd|opener|text)\s*=\s*)?['"][wa][^'"\n]*['"]|\bos\s*\.\s*(?:remove|unlink|write|rmdir|makedirs|rename)\b|\.(?:write_text|write_bytes|unlink|mkdir|rename)\(|shutil\s*\.\s*(?:copy|move|rmtree))/i;
+
+/** 源码/配置文件（改这些文件 = 改代码）：只读角色（PT/DT/W）的写闸门据此判定
+ *  「代码文件」——仓库内任何写都拒（交付物即仓库内容），仓库外的代码/配置文件同样拒
+ *  （danger-full-access 会话不得改其它仓库源码），仓库外的非代码文件放行（临时草稿）。
+ *  配置文件计入：package.json / tsconfig.json / *.lock 改动会改构建结果。 */
+export const CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|[cm]js|vue|svelte|astro|py|go|rs|rb|php|java|kt|kts|swift|[mc]?c(?:c|pp)?|h(?:pp)?|cs|fs|vb|scala|sh|bash|zsh|fish|ps1|sql|graphql|gql|proto|css|scss|sass|less|styl|html?|xml|json5?|ya?ml|toml|ini|env|lock)$/i;
 
 /** 非 JS 语言工具链的构建/测试动词（mvn/gradle/go/pip/poetry/cargo/dotnet/xcodebuild/flutter）。
  *  **仅服务链审计**（dispatcher/chain-auditor 的越权写识别）：这些动词会写产物（target/、build/、

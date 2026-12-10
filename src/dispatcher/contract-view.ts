@@ -788,6 +788,21 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       { name: 'commitHash', status: code?.headSha ? 'bound' : 'missing', ...(code?.headSha ? { value: code.headSha } : {}) },
     );
   }
+  if (role === 'd' || role === 'dt') {
+    // 交付工作区纯净度（2026-12-10 真实卡死根因）：pnpm 默认在 `pnpm run <script>` 前自动安装依赖，
+    // 当仓库里的 pnpm-lock.yaml 格式与当前 pnpm 不兼容时，它会就地升级 lockfile 格式并改写
+    // 受版本控制的 pnpm-lock.yaml —— 交付工作区因此变脏，交付 diff 与输入绑定随之失效。
+    // 插件自己跑验证时已注入 pnpm_config_verify_deps_before_run=false；角色手动跑 pnpm 时必须自带，
+    // 且工作区若已被污染，只能如实报告请人工还原，不得自行改写仓库文件（评审者写仓库即越权）。
+    bindings.push({
+      name: 'deliveryWorktreePurity',
+      status: 'bound',
+      value: '在交付仓库里执行 pnpm 脚本前必须加 `pnpm_config_verify_deps_before_run=false`'
+        + '（pnpm 默认会在脚本前自动安装并把 pnpm-lock.yaml 升级到当前格式，改写受版本控制的锁文件，'
+        + '使交付 diff 与输入绑定失效）；不得自行改写仓库任何文件来「修复」工作区——若发现工作区已被污染，'
+        + '如实报告并请求人工还原。',
+    });
+  }
   // greenfield 的角色义务归权威侧：批准事实为真时，系统把建仓前置写进合同视图，
   // 角色照此执行；marker 由工具按同一事实注入，角色不自行书写。
   const greenfieldBasis = role === 'd' && state.specCards.get(taskChain.specCardId ?? '')?.greenfield === true

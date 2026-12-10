@@ -395,7 +395,9 @@ export function createTaskSetup(
       // remote 模式仍用 DT 收窄护栏（库根外全只读 + review namespace）。
       const kbMode = deps.configProvider.mode;
       const guardFn = task.assignee === 'dt'
-        ? (kbMode === 'local' ? buildKbWriteGuard(ensureLocalKbRoot()) : buildDTWriteGuard(repoRoot, task.chainId, () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'))
+        ? (kbMode === 'local'
+          ? buildKbWriteGuard(ensureLocalKbRoot(), { writeScope: 'repo-code' })
+          : buildDTWriteGuard(repoRoot, task.chainId, () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'))
         : buildReadOnlyWriteGuard(repoRoot);
       if (typeof toolsSvc.guard((e: unknown) => guardFn(e as { name?: string; arguments?: unknown })) !== 'function') {
         throw new Error('required reviewer ToolGuard registration failed: ' + task.assignee);

@@ -29,7 +29,7 @@ import { coerceTransportTypes, type TransportCoercion } from './transport-coerci
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './gate-policy.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
-import { canonicalDigest, expectedAssessmentCategory, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
+import { canonicalDigest, certifiesAssessmentCategory, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import {
   availableReviewReferences,
   prepareContractReviewCompletion,
@@ -835,6 +835,9 @@ const reservationQueues = reservationGlobal[reservationQueueKey] ??= new Map<str
 /** 缺跨进程写锁的存储只报告一次，避免每个服务实例刷屏。 */
 let missingWriteLockReported = false;
 
+/** Watchdog stale-reclaim reason prefix; see `staleReclaimUnsound`. */
+const STALE_RECLAIM_REASON = /^stale-reclaim:/u;
+
 export class KanbanService {
   private state: BoardState;
   private readonly store: EventStore;
@@ -1248,7 +1251,7 @@ export class KanbanService {
       const assessment = [...contracts.assessments.values()].find(value => value.runId === ref
         && value.producer === 'system-adapter' && value.authorTaskId === null
         && value.authorSessionId === run?.sessionId
-        && value.category === expectedAssessmentCategory(item?.verificationType));
+        && certifiesAssessmentCategory(item?.verificationType, value.category));
       if (!run || !item || !assessment || !allowedRuns.has(ref)
         || run.chainId !== task.chainId || run.taskId !== task.id || run.sessionId !== task.sessionId
         || run.origin !== 'd-gate' || canonicalDigest(run.policyRef) !== canonicalDigest(active.policyRef)
@@ -1326,6 +1329,18 @@ export class KanbanService {
   }
 
   /** All system-issued blockers share one persisted diagnosis shape. */
+  /** True when host activity after the newest heartbeat proves the card is live. */
+  private staleReclaimUnsound(taskId: string, task: Task): boolean {
+    const lastBeat = task.heartbeats.at(-1);
+    if (lastBeat === undefined) return false;
+    for (const event of this.state.events) {
+      if (event.taskId !== taskId) continue;
+      if (event.kind !== 'task/claimed' && event.kind !== 'runtime/attempt-started') continue;
+      if (event.at > lastBeat) return true;
+    }
+    return false;
+  }
+
   private blockedEvent(
     task: Task,
     reason: string,
@@ -6801,6 +6816,14 @@ export class KanbanService {
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('block', actor, t, opts)) throw new Error('permission denied');
     if (!reason.trim()) throw new Error('block reason required');
+    // A stale reclaim is only sound while the last heartbeat is also the newest
+    // host-activity fact. A claim or attempt start that came after it proves the
+    // card is running again, so the reclaim would kill a freshly started attempt.
+    // The guard lives here rather than in the watchdog because a host may still
+    // run an older watchdog build, and this invariant holds for every caller.
+    if (actor === 'system' && STALE_RECLAIM_REASON.test(reason) && this.staleReclaimUnsound(taskId, t)) {
+      return t;
+    }
     // Without a signed fact the historical write path is preserved unchanged.
     // S2 migrates each write site to pass its own fact; nothing is backfilled.
     if (!opts.fact) {

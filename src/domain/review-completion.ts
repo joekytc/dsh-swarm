@@ -6,7 +6,7 @@ import type {
   OperationResult,
   RunRecord,
 } from './execution-contract.js';
-import { canonicalDigest, expectedAssessmentCategory, isPlanReviewResult } from './execution-contract.js';
+import { canonicalDigest, certifiesAssessmentCategory, isPlanReviewResult } from './execution-contract.js';
 import { validateReviewReferences } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import type { BoardState, Handoff, Task } from './types.js';
@@ -211,10 +211,8 @@ export function availableReviewReferences(
       const assessments = [...contracts.assessments.values()].filter(assessment =>
         assessment.runId === run.id && assessment.producer === 'system-adapter'
         && assessment.authorSessionId === run.sessionId);
-      const expected = expectedAssessmentCategory(
-        plan.body.items.find(value => value.id === run.itemId)?.verificationType,
-      );
-      return !assessments.some(assessment => assessment.category === expected)
+      const verificationType = plan.body.items.find(value => value.id === run.itemId)?.verificationType;
+      return !assessments.some(assessment => certifiesAssessmentCategory(verificationType, assessment.category))
         || assessments.some(assessment => assessment.category === 'true-test-failure' || assessment.category === 'stale');
     })) {
       return fail('needs-evidence', 'current-review-recheck-failed', ['evidenceRefs'],
@@ -236,7 +234,7 @@ export function availableReviewReferences(
       value.runId === run.id && value.authorSessionId === run.sessionId && value.producer === 'system-adapter');
     if (assessments.some(value => value.category === 'stale'
       || (verdict !== 'fail' && value.category === 'true-test-failure'))) continue;
-    const allowed = assessments.filter(value => value.category === expectedAssessmentCategory(item.verificationType)
+    const allowed = assessments.filter(value => certifiesAssessmentCategory(item.verificationType, value.category)
       || (verdict === 'fail' && value.category === 'true-test-failure'));
     if (allowed.length === 0) continue;
     evidenceRefs.add(run.id);

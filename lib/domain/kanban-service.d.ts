@@ -228,6 +228,8 @@ export declare class KanbanService {
     /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
     private blockDiagnosis;
     /** All system-issued blockers share one persisted diagnosis shape. */
+    /** True when host activity after the newest heartbeat proves the card is live. */
+    private staleReclaimUnsound;
     private blockedEvent;
     /** Abandonment keeps the old card as a historical record and returns a
      *  structured recovery entry for the replacement's first prompt. */

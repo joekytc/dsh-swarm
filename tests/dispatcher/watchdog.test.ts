@@ -108,4 +108,111 @@ describe('Watchdog', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  /** A resume starts a new attempt while the previous attempt's heartbeat stays
+   *  in the card history. Reclaiming on that stale beat would kill the freshly
+   *  claimed attempt on the first tick, so the newest claim or attempt start is
+   *  the reclaim baseline. */
+  it('does not reclaim a re-claimed V2 task whose last heartbeat belongs to a dead attempt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wd-v2-resume-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'v2 watchdog resume', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, checklistContractVersion: 1,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const task = await seedV2TaskStateForDownstreamTest(svc, {
+        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await svc.claimTask(task.id, 'system');
+      // The heartbeat is appended after the claim because the projection only
+      // accepts it while running; its timestamp still belongs to the dead attempt.
+      const evStore = (svc as unknown as { store: FileEventStore }).store;
+      const deadAttemptBeat = Date.now() - 8 * 60 * 60_000;
+      await evStore.append({ chainId: chain.id, taskId: task.id, kind: 'task/heartbeat', payload: {}, author: 'p', at: deadAttemptBeat } as never);
+
+      const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 3 });
+      await wd.tick(Date.now() + 30_000);
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)!.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('stale reclaim guard', () => {
+  /** The guard must live in the domain layer: a host that still runs an older
+   *  watchdog build would otherwise reclaim the attempt it just started. */
+  it('refuses a system stale reclaim when the card was claimed after its last heartbeat', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wd-guard-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'v2 guard', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, checklistContractVersion: 1,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const task = await seedV2TaskStateForDownstreamTest(svc, {
+        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await svc.claimTask(task.id, 'system');
+      const evStore = (svc as unknown as { store: FileEventStore }).store;
+      await evStore.append({ chainId: chain.id, taskId: task.id, kind: 'task/heartbeat', payload: {}, author: 'p', at: Date.now() - 8 * 60 * 60_000 } as never);
+      // The guard reads the projected state, so the appended beat must be visible
+      // before the reclaim is attempted — exactly the order the watchdog uses.
+      await svc.snapshot();
+
+      await svc.blockTask(task.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)!.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/blocked')).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still blocks when the newest activity is the heartbeat itself', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wd-guard-ok-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'v2 guard ok', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        executionContractVersion: 2, checklistContractVersion: 1,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const task = await seedV2TaskStateForDownstreamTest(svc, {
+        chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+      });
+      await svc.claimTask(task.id, 'system');
+      await svc.blockTask(task.id, 'stale-reclaim: heartbeat expired; host activity is unknown', 'system');
+
+      const state = await svc.snapshot();
+      expect(state.tasks.get(task.id)!.status).toBe('blocked');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

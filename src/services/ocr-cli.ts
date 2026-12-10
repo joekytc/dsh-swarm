@@ -4,7 +4,7 @@
  * 故按常见 npm 全局 bin 目录逐个探测并进程内缓存定位结果。 */
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
@@ -115,7 +115,14 @@ function windowsBinCandidates(base: string): string[] {
 
 function findExistingBin(base: string, platform: NodeJS.Platform): string | null {
   const candidates = platform === 'win32' ? windowsBinCandidates(base) : [base];
-  return candidates.find(candidate => existsSync(candidate)) ?? null;
+  return candidates.find(candidate => {
+    if (!existsSync(candidate)) return false;
+    try {
+      return statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  }) ?? null;
 }
 
 function resolveWindowsOverride(value: string, dirs: string[]): string {
