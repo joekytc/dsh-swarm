@@ -3,7 +3,10 @@
   "commit": "9a9df8f",
   "command": "npx vitest run --no-file-parallelism --reporter=json",
   "baselineMode": "serial",
-  "totalFailedCases": 777,
-  "note": "Serial baseline is authoritative: 777 failures; after legacy-case removal, 704 failures with zero new failures.",
-  "files": []
+  "totalFailedCases": 704,
+  "files": [],
+  "afterLegacyDeletion": {
+    "totalFailedCases": 704,
+    "newFailures": 0
+  }
 }
