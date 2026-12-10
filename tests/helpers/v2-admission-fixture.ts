@@ -9,7 +9,7 @@ import {
 } from '../../src/domain/execution-contract-version.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { EventStore } from '../../src/domain/event-store.js';
-import { canonicalDigest, type ApprovalReceipt, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../../src/domain/execution-contract.js';
+import { canonicalDigest, type ApprovalReceipt, type ContractArtifactStore, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../../src/domain/execution-contract.js';
 import type { Chain, Task } from '../../src/domain/types.js';
 import type { ApprovedPolicy } from '../../src/domain/kanban-service.js';
 import { MemoryExecutionArtifacts } from './contract-execution-fixture.js';
@@ -192,7 +192,7 @@ export function approvedPolicyAdmission(
 export async function persistFixtureAcceptanceDecision(
   service: KanbanService,
   context: V2AdmissionContext,
-  artifacts: MemoryExecutionArtifacts,
+  artifacts: ContractArtifactStore,
 ): Promise<void> {
   const acceptance = context.acceptance;
   if (!acceptance) throw new Error('acceptance fixture required');
@@ -218,7 +218,7 @@ export async function persistFixtureAcceptanceDecision(
   };
   await service.registerV2AcceptanceRequest(acceptance.requestId, binding);
   await service.recordV2AcceptanceDecision(acceptance.requestId, receipt);
-  artifacts.json.set(acceptance.receiptRef.path, {
+  await artifacts.putJson({
     version: 1, kind: 'v2-chain-acceptance', receipt,
   });
 }

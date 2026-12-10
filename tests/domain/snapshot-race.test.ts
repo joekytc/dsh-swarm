@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 
 describe('snapshot and concurrent batch', () => {
   it('does not roll back the cache when an earlier read resolves after a batch', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'snapshot-race-'));
     try {
       const store = new FileEventStore(dir);
-      const service = new KanbanService(store);
+      const service = v2FixtureService(store);
       const chain = await service.createChain({ title: 'race', ownerSessionId: 's' }, 'human');
 
       let release!: () => void;
