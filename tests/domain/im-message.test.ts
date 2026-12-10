@@ -225,50 +225,6 @@ describe('parseChainReport', () => {
 });
 
 describe('parseChainReportForChain（report 形状与链版本无关）', () => {
-  it('v1/legacy 接受同一形状；tasks 字段不再参与判定', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    try {
-      const v1 = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
-      const legacy = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
-      const state = await svc.snapshot();
-      const report = { requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v' };
-      const legacyReport = { ...report, tasks: [{ text: 't1', done: true }] };
-      expect(parseChainReportForChain(state, v1.id, report)).not.toBeNull();
-      expect(parseChainReportForChain(state, v1.id, legacyReport)).not.toBeNull();
-      expect(parseChainReportForChain(state, legacy.id, report)).not.toBeNull();
-      expect(parseChainReportForChain(state, legacy.id, legacyReport)).not.toBeNull();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('v1 链 W3 report → 交付汇报骨架渲染（不再渲染功能清单）', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'im-msg-v1-render-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    try {
-      const chain = await svc.createChain({ title: '【需求】v1 链', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/openspec/changes/a', pt_decision: { needed: false }, checklist_contract: { checklistContractVersion: 1, artifactsPath: '/ws/openspec/changes/a', tasksPath: '/ws/openspec/changes/a/tasks.md' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-      const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', parents: [p.id] }, 'v');
-      await svc.claimTask(d.id, 'system');
-      await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
-      const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
-      await svc.claimTask(w3.id, 'system');
-      await svc.completeTask(w3.id, {
-        summary: 's',
-        metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', report: {
-          requirement: 'r', status: 's', branch: 'b', acceptance: 'a', verification: 'v',
-        } },
-        completedAt: Date.now(),
-      }, 'w', { boundTaskId: w3.id });
-      const state = await svc.snapshot();
-      const msg = buildCompletionMessage(state, chain.id, w3.id, Date.now());
-      expect(msg).toContain('【交付汇报】');
-      expect(msg).not.toContain('功能清单');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 });
 
 describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {

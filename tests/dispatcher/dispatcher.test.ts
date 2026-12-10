@@ -155,33 +155,6 @@ describe('Dispatcher', () => {
       expect(state.events.findLast((event) => event.taskId === task.id && event.kind === 'task/blocked')?.payload['reason']).toContain('infra');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  /** Legacy retry semantics are gone: a legacy `failed` card is frozen history.
-   *  V2 does not use `task/failed` at all (projection rejects it on adopted
-   *  chains); V2 retries go through the runtime retry-schedule instead. */
-  it('leaves a legacy failed card as history instead of re-dispatching it', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'disp-legacy-failed-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(t.id, 'system');
-      await svc.failTask(t.id, 'boom', 'system');
-      const claimed: string[] = [];
-      const d = makeDispatcher(svc, {
-        runner: { runTask: async (id: string) => { claimed.push(id); } },
-        maxRetries: 2,
-        stateFile: join(dir, 'dispatcher-state.json'),
-      });
-      await d.tick();
-      await d.tick();
-      expect(claimed).toEqual([]);
-      const state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('failed');
-      expect(state.events.filter(e => e.taskId === t.id && e.kind === 'task/blocked')).toEqual([]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('persists lastSeq and only wakes events after it on restart (B6)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-'));

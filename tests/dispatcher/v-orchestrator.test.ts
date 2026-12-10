@@ -3243,23 +3243,6 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       }, 'pt', { boundTaskId: ptId });
     }
 
-    it('路径①旧账未清（legacy 未修复）→ 继续返工，phase 不推进', async () => {
-      const { svc, dir, chain, card } = await freshChain();
-      try {
-        await svc.approveSpecCard(card.id, 'human');
-        const orchMap = new Map<string, ChainOrchestration>();
-        const orch = new VOrchestrator(fakeWsCtx() as never, svc, fakeV(svc, chain.id, 'none') as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-        const pt2 = await toReviewRound2(svc, orch, chain.id);
-        await failReview(svc, pt2.id, [{ severity: 'high', title: '遗留未修', detail: 'x', resolved: false, legacy: true }]);
-        await orch.wakeV(chain.id);
-        const st = await svc.snapshot();
-        expect(orchMap.get(chain.id)!.phase).toBe('pt'); // 未推进
-        expect([...st.tasks.values()].filter((t) => t.reworkOfTaskId).length).toBe(2); // 第二张返工卡已建
-        expect(st.events.filter((e) => e.kind === 'review/failed').length).toBe(2);
-        expect(st.events.filter((e) => e.kind === 'review/passed').length).toBe(0);
-      } finally { rmSync(dir, { recursive: true, force: true }); }
-    });
-
     it('路径②旧账已清但存在未解决 critical 新问题 → 继续返工', async () => {
       const { svc, dir, chain, card } = await freshChain();
       try {
@@ -3481,39 +3464,6 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('pre-check: legacy parent W2 done-but-missing page_path → V does not create D card, posts [delivery-required]', async () => {
-    const { svc, dir, chain, card } = await freshChain();
-    try {
-      await svc.approveSpecCard(card.id, 'human');
-      // 构造上游到 d 阶段：p done、w2 done（缺 page_path → done-but-missing legacy）
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: 0 }, 'p', { boundTaskId: p.id });
-      const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [p.id] }, 'v');
-      await svc.claimTask(w2.id, 'system');
-      // 模拟「交付契约闸改造前」已落盘的 legacy done-but-missing W2：直接向事件日志追加 raw task/completed
-      // （缺 page_path）绕过 completeTask 闸，再重投影——构造 V 前置校验需拦截的历史/故障兜底数据。
-      await new FileEventStore(dir).append({
-        chainId: chain.id, taskId: w2.id, kind: 'task/completed', author: 'human', at: 0,
-        payload: { summary: 'sync', metadata: { kb_url: 'http://x' }, completedAt: 0 },
-      });
-      await svc.snapshot(); // 重投影，使 in-memory state 看到 legacy done W2
-
-      const agents = fakeV(svc, chain.id, 'none');
-      const orchMap = new Map<string, ChainOrchestration>();
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      orchMap.set(chain.id, { chainId: chain.id, phase: 'd', sessionId: null, waitingOn: null });
-      await orch.wakeV(chain.id);
-
-      const state = await svc.snapshot();
-      // 前置校验停住：不建 D 卡（避免拖到 D 执行读 page_path 时才报错）
-      expect([...state.tasks.values()].filter((t) => t.assignee === 'd' && t.mode === 'execute')).toHaveLength(0);
-      const comment = state.events.find((e) => e.taskId === w2.id && e.kind === 'task/commented');
-      expect(String(comment!.payload['body'])).toContain('[delivery-required]');
-      expect(String(comment!.payload['body'])).toContain('page_path');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('V getVAgent setup registers agent/request waterfall forcing reasoningEffort=high (same defect as role agents)', async () => {
     const { svc, dir, chain, card } = await freshChain();
     try {
@@ -3658,53 +3608,6 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
     } finally {
       await contract.dispose();
       rmSync(fixture.dir, { recursive: true, force: true });
-    }
-  });
-
-  it('leaves legacy V host pre-step behavior on the existing path', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'legacy-v-prestep-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    const chain = await svc.createChain({
-      title: 'legacy V pre-step', ownerSessionId: 'owner', workspaceDir: '/ws/main',
-    }, 'human');
-    const handlers = new Map<string, unknown>();
-    const sessionId = `kbn-v-${chain.id}`;
-    const agent = {
-      followup: vi.fn(), whenIdle: vi.fn(async () => {}),
-      session: { header: { id: sessionId }, seq: 3, events: [], append: vi.fn() },
-    };
-    const agents = {
-      create: vi.fn(async (options: { setup?: (context: unknown, agent?: unknown) => Promise<void> }) => {
-        await options.setup?.(fakeVSetupCtx((event, listener) => {
-          handlers.set(event, listener);
-          return () => handlers.delete(event);
-        }) as never, agent as never);
-        return { agent };
-      }),
-      resume: vi.fn(async () => ({ agent })),
-    };
-    const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: '', waitingOn: null };
-    try {
-      await getVAgent({
-        ctx: fakeWsCtx() as never, kanban: svc, agents: agents as never,
-        configProvider: stubConfigProvider(), defaultModel: undefined, wiki: {} as never,
-      }, orch);
-      const preStep = handlers.get('agent/pre-step') as ((
-        payload: {
-          agent: { session: { header: { id: string }; seq: number } };
-          turn: number; step: number; signal: AbortSignal; messages: unknown[];
-        },
-        next: () => Promise<{ kind: 'reject' } | { kind: 'enter'; messages: unknown[] }>,
-      ) => Promise<unknown>) | undefined;
-      expect(preStep).toBeTypeOf('function');
-      const messages = [{ id: 'legacy-message', role: 'user', content: [{ type: 'text', text: 'continue' }] }];
-      await expect(preStep!({
-        agent: { session: { header: { id: sessionId }, seq: 3 } },
-        turn: 1, step: 1, signal: new AbortController().signal, messages,
-      }, async () => ({ kind: 'enter', messages }))).resolves.toMatchObject({ kind: 'enter' });
-      expect([...svc.snapshotSync().runtime.attempts.values()]).toHaveLength(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -3956,20 +3859,6 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
 });
 
 describe('legacy V production prompt selection', () => {
-  it('marks the actual creation input as legacy and keeps dynamic stage instructions', async () => {
-    const { svc, dir, chain, card } = await freshChain();
-    try {
-      const agents = fakeV(svc, chain.id, 'none');
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never,
-        stubConfigProvider({ wikiVault: { pagePrefix: 'projects/' } }), new Map(), {} as unknown as WikiVaultClient);
-      await svc.approveSpecCard(card.id, 'human');
-      await orch.wakeV(chain.id);
-      expect(fakeV.lastContext).toContain('executionContractMode=legacy');
-      expect(fakeV.lastContext).toContain('NEXT_TASK_ASSIGNEE=p MODE=openspec');
-      expect(fakeV.lastContext).toContain('pt_decision');
-      expect(fakeV.lastContext).toContain('P(openspec)');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 });
 
 describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {

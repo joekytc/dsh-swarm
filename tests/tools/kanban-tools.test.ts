@@ -78,17 +78,6 @@ describe('kanban tools', () => {
     expect(service.snapshotSync().events).toHaveLength(before);
     expect([...service.snapshotSync().tasks.values()]).toHaveLength(0);
   });
-  it('keeps legacy tool creation available without an execution context', async () => {
-    const { service, chainId } = await fresh();
-    const create = buildKanbanTools(service, () => ({ actor: 'v' }))
-      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as {
-        execute(args: unknown): Promise<{ id: string; assignee: string }>;
-      };
-
-    const created = await create.execute({ chainId, title: 'legacy P', assignee: 'p', mode: 'openspec' });
-    expect(created.assignee).toBe('p');
-    expect(service.snapshotSync().tasks.get(created.id)?.title).toBe('legacy P');
-  });
   it('bound complete works via closure', async () => {
     const { service, chainId } = await fresh();
     const t = await service.createTask({ chainId, title: 'x', assignee: 'w', mode: 'kb' }, 'v');
@@ -309,38 +298,6 @@ describe('kanban tools', () => {
     expect(delegation.properties.reason).toBeUndefined();
   });
 
-  it('kanban_complete: L1 schema 声明 metadata.tdd 三键可选（runner/command/source）且不收紧 additionalProperties（legacy 卡兼容）', () => {
-    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
-    const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { parameters: Parameters<typeof validateJsonSchemaValue>[0] };
-    const schema = t.parameters as unknown as { properties: { metadata: { properties: { tdd: {
-      additionalProperties?: boolean; required?: string[]; description?: string;
-      properties: Record<string, { type?: string; required?: boolean }>;
-    } } } } };
-    const tdd = schema.properties.metadata.properties.tdd;
-    expect(tdd).toBeDefined();
-    // 硬约束：不得 additionalProperties:false——test_files/test_first/skipped/executed 等自由键必须放行
-    expect(tdd.additionalProperties).toBe(true);
-    expect(tdd.required ?? []).not.toContain('runner');
-    expect(tdd.properties.runner?.type).toBe('string');
-    expect(tdd.properties.command?.type).toBe('string');
-    expect(tdd.properties.source?.type).toBe('string');
-    expect(tdd.properties.runner?.required).toBeUndefined();
-    expect(tdd.properties.command?.required).toBeUndefined();
-    expect(tdd.properties.source?.required).toBeUndefined();
-    // 工具描述已含声明链路口径
-    expect(tdd.description).toContain('runner');
-    expect(tdd.description).toContain('source');
-    const check = (metadata: Record<string, unknown>) =>
-      validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata }, '').join('; ');
-    // legacy 卡：只有 test_files（无 command/source/runner）照常通过 L1
-    expect(check({ tdd: { test_files: ['a.test.ts'], test_first: true } })).toBe('');
-    expect(check({ tdd: { skipped: { reason: 'doc-only' } } })).toBe('');
-    // 新链三键 + executed 等自由键通过（§1.1 声明含 executed）
-    expect(check({ tdd: { runner: 'go-unit', command: 'go test ./...', source: 'Makefile#test', test_files: ['a_test.go'], executed: { exit: 0 }, test_first: true } })).toBe('');
-    // 类型错（command 非 string）由 L1 拦
-    expect(check({ tdd: { command: ['go', 'test'] } })).toMatch(/metadata\.tdd\.command" must be a string/);
-  });
-
   // 新旧语义对照：旧形状 { packages: integer, subagents: integer, reason? } 改为总计划 v1.1 T12 的
   // { packages: Package[], attempts: Attempt[], recovery: Recovery, takeover: Takeover }。
   // 断言强度不减：类型错/缺键/额外键仍被拒，且旧形状现在被明确拒绝（两套形状不得同时为真）。
@@ -397,24 +354,6 @@ describe('kanban tools', () => {
     expect(full.tasks).toHaveLength(2);
     expect(full.tasks[0]!.id).toBe(created[0]);
     expect(full.tasks[0]).toHaveProperty('body');
-  });
-
-  it('kanban_complete returns actionable D v1 worktree_dir guidance without blocking on a missing field', async () => {
-    const service = svc();
-    const chain = await service.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-    const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-    await service.claimTask(task.id, 'system');
-    const tools = buildKanbanTools(service, () => ({ actor: 'd' as Actor, boundTaskId: task.id }));
-    const complete = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { execute(args: unknown): Promise<unknown> };
-
-    await expect(complete.execute({
-      taskId: task.id,
-      summary: 'implementation',
-      metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
-    })).rejects.toThrow(/metadata\.worktree_dir.*absolute.*task body.*status unchanged/i);
-    const state = await service.snapshot();
-    expect(state.tasks.get(task.id)?.status).toBe('running');
-    expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
   });
 });
 

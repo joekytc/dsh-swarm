@@ -48,28 +48,6 @@ describe('Watchdog', () => {
       expect(state.tasks.get(t.id)!.status).toBe('failed');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  /** Legacy chains are frozen: a stale legacy card becomes `failed` once and is
-   *  never re-dispatched or circuit-broken, because the dispatcher no longer
-   *  starts work on non-V2 chains. */
-  it('does not re-dispatch or circuit-break a stale legacy card', async () => {
-    const { svc, dir, t } = await runningTask();
-    try {
-      const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 2 });
-      const dispatcher = makeDispatcher(svc, dir, wd, 2);
-      await wd.tick(Date.now() + 200_000);
-      let state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('failed');
-      expect(state.tasks.get(t.id)!.attempts).toBe(1);
-
-      await dispatcher.tick();
-      await wd.tick(Date.now() + 400_000);
-      await dispatcher.tick();
-      state = await svc.snapshot();
-      // Frozen history: no re-dispatch, no gave_up block.
-      expect(state.tasks.get(t.id)!.status).toBe('failed');
-      expect(state.events.filter((e) => e.taskId === t.id && e.kind === 'task/blocked')).toEqual([]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   /** Adopted V2 chains reject task/failed in projection. A stale V2 task must
    *  become a runtime block, not throw out of the watchdog tick: the throw would

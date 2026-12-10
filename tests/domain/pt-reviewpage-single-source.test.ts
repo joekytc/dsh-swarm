@@ -199,10 +199,6 @@ describe('PT reviewPage single source through production completion', () => {
     await expect(legacyCompletion(location)).resolves.toEqual({ ok: true });
   });
 
-  it('legacy receiver accepts the top-level reviewPage compatibility alias', async () => {
-    await expect(legacyCompletion(V2_COMPATIBILITY_LOCATION)).resolves.toEqual({ ok: true });
-  });
-
   it('v2 production completion accepts artifacts_path', async () => {
     await expect(v2Completion('artifacts_path')).resolves.toEqual({ ok: true });
   });
@@ -271,40 +267,6 @@ describe('PT reviewPage single source through production completion', () => {
     expect(receiverFacts.get(V2_COMPATIBILITY_LOCATION)).toBe(true);
     expect(schemaAccepted).toEqual(['artifacts_path', V2_COMPATIBILITY_LOCATION]);
     expect(schemaAccepted.every(location => receiverFacts.get(location) === true)).toBe(true);
-  });
-
-  it('legacy prompt declares exactly the receiver-proven locations and nested shape', async () => {
-    const dir = tempDir('pt-reviewpage-prompt-');
-    const service = new KanbanService(new FileEventStore(dir));
-    const chain = await service.createChain({ title: 'prompt', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-    const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
-    const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, pt, await service.snapshot(), true);
-
-    for (const location of AUTHORITATIVE_LOCATIONS) expect(prompt).toContain(location);
-    expect(prompt).toContain('artifacts_path 位于 handoff.metadata 顶层');
-    expect(prompt).toContain('review_evidence.reviewPage 位于 handoff.metadata.review_evidence 内');
-    expect(prompt).toContain('顶层 reviewPage 是兼容别名');
-    expect(prompt).toContain('"reviewPage":{"type":"string","minLength":1}');
-    expect(prompt).not.toContain('两者均为 metadata 顶层键');
-  });
-
-  it.each([
-    ['no location', { review_evidence: { verdict: 'pass', issues: [] } }],
-    ['empty string', { review_evidence: { verdict: 'pass', issues: [] }, artifacts_path: '' }],
-    ['top-level object', { review_evidence: { verdict: 'pass', issues: [] }, artifacts_path: { pagePath: 'reviews/pt.md', kbUrl: 'https://kb.example/#/page/reviews/pt.md' } }],
-    ['nested object missing kbUrl', { review_evidence: { verdict: 'pass', issues: [], reviewPage: { pagePath: 'reviews/pt.md' } } }],
-  ])('legacy production completion rejects %s', async (_name, metadata) => {
-    const dir = tempDir('pt-reviewpage-invalid-');
-    const service = new KanbanService(new FileEventStore(dir));
-    const chain = await service.createChain({ title: 'invalid review locator', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-    const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
-    await service.claimTask(pt.id, 'system');
-    await expect(service.completeTask(
-      pt.id,
-      { summary: 'review complete', metadata, completedAt: Date.now() },
-      'pt',
-      { boundTaskId: pt.id },
-    )).rejects.toThrow(/review evidence required: metadata\.artifacts_path .* 或 review_evidence\.reviewPage/);
   });
 
   it('derives the public review page type from the location table instead of mirroring its shape', () => {

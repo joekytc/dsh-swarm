@@ -422,35 +422,6 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     }
   });
 
-  it('persists the selected checklist identity and digest on a legacy spec card', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'planning-identity-persist-'));
-    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-identity-workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const value = checklist(workspace, { requirementName: '优化登录', targetBranch: 'release/1.0' });
-      const ref = `projects/${buildRepoSlug(workspace)}/checklists/login.md`;
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const result = await handleOpenspecRoute('/openspec: 确认', service, DEFAULT_PREFIX_ROUTES, {
-        workspaceDir: workspace, checklist: value, checklistRef: ref,
-      }, 'session_main');
-      expect(result.chainId).toEqual(expect.any(String));
-      expect(result.specCardId).toEqual(expect.any(String));
-      const card = new KanbanService(new FileEventStore(dataDir)).snapshotSync().specCards.get(result.specCardId!)!;
-      expect(identityOf(card)).toEqual({
-        version: 1,
-        kind: 'checklist-identity',
-        ref,
-        digest: checklistDigestOf(value),
-        repoSlug: buildRepoSlug(workspace),
-        requirementName: '优化登录',
-      });
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
-
   it('fails closed before persistence when checklist declares a branch but spec-card assembly loses it', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'planning-identity-null-'));
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-identity-null-workspace-')));

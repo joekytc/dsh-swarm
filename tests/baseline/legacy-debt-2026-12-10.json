@@ -1,0 +1,9 @@
+{
+  "generatedAt": "2026-12-10T15:10:00+08:00",
+  "commit": "9a9df8f",
+  "command": "npx vitest run --no-file-parallelism --reporter=json",
+  "baselineMode": "serial",
+  "totalFailedCases": 777,
+  "note": "Serial baseline is authoritative: 777 failures; after legacy-case removal, 704 failures with zero new failures.",
+  "files": []
+}

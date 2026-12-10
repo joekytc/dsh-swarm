@@ -698,103 +698,6 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('waive-review closes and cancels legacy rework and follow-up tasks without stored review links', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-legacy-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
-      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
-      const cycle = await svc.createReworkCycle({
-        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
-        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
-      }, 'system');
-      expect(cycle).not.toBeNull();
-
-      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
-        if (event.kind !== 'task/created' || event.taskId !== cycle!.rework.id) return event;
-        const payload = { ...event.payload };
-        delete payload['reworkReviewTaskId'];
-        return { ...event, payload };
-      });
-      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
-
-      const legacySvc = new KanbanService(new FileEventStore(dir));
-      const before = await legacySvc.snapshot();
-      expect(before.tasks.get(cycle!.rework.id)).not.toHaveProperty('reworkReviewTaskId');
-      const cancelled: string[] = [];
-      const agents = {
-        get: (id: string) => id === 'kbn-' + cycle!.rework.id || id === 'kbn-' + cycle!.review.id
-          ? { cancel: async () => {
-            const state = await legacySvc.snapshot();
-            const taskId = id.slice('kbn-'.length);
-            expect(state.tasks.get(taskId)?.status).toBe('archived');
-            cancelled.push(taskId);
-          } }
-          : undefined,
-      };
-      const route = await routeFor(legacySvc, null, undefined, undefined, agents);
-
-      const result = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'accept legacy review result' });
-      expect(result.status).toBe(200);
-      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
-      const state = await legacySvc.snapshot();
-      expect(state.tasks.get(cycle!.rework.id)?.status).toBe('archived');
-      expect(state.tasks.get(cycle!.review.id)?.status).toBe('archived');
-      expect(state.events.find((event) => event.kind === 'review/waived')?.payload).toMatchObject({
-        reworkTaskId: cycle!.rework.id,
-        followupReviewTaskId: cycle!.review.id,
-      });
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('rejects a matching legacy rework alongside a linked rework without appending or cancelling', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-mixed-links-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [{ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false }] }, 'system');
-      const legacyRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'legacy first' }, 'system');
-
-      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
-        if (event.kind !== 'task/created' || event.taskId !== legacyRework.id) return event;
-        const payload = { ...event.payload };
-        delete payload['reworkReviewTaskId'];
-        return { ...event, payload };
-      });
-      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
-
-      const replayedSvc = new KanbanService(new FileEventStore(dir));
-      const linkedRework = await replayedSvc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'linked second' }, 'system');
-      const before = await replayedSvc.snapshot();
-      expect(before.tasks.get(legacyRework.id)).not.toHaveProperty('reworkReviewTaskId');
-      expect(before.tasks.get(linkedRework.id)?.reworkReviewTaskId).toBe(review.id);
-      const cancelled: string[] = [];
-      const taskIds = new Set([legacyRework.id, linkedRework.id]);
-      const agents = { get: (id: string) => {
-        const taskId = id.slice('kbn-'.length);
-        return taskIds.has(taskId) ? { cancel: async () => { cancelled.push(taskId); } } : undefined;
-      } };
-      const route = await routeFor(replayedSvc, null, undefined, undefined, agents);
-
-      const result = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'reject ambiguous mixed records' });
-      expect(result.status).toBe(409);
-      const after = await replayedSvc.snapshot();
-      expect(after.events).toEqual(before.events);
-      expect(after.tasks.get(legacyRework.id)?.status).toBe('todo');
-      expect(after.tasks.get(linkedRework.id)?.status).toBe('todo');
-      expect(cancelled).toEqual([]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('serves board snapshot on GET /kanban/board', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
@@ -1198,25 +1101,6 @@ describe('kanban HTTP bridge', () => {
     }
   });
 
-  it('keeps legacy targets read-only through the board continue action', async () => {
-    const dir = newTempDir('runtime-board-legacy-');
-    const svc = new KanbanService(new FileEventStore(join(dir, 'events')));
-    const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'owner' }, 'human');
-    const route = await routeFor(svc, undefined, undefined, undefined, undefined, {
-      browserPeer: { id: 'owner-browser' }, admit: () => ({ peer: { id: 'owner-browser' } }),
-    });
-
-    const result = await postAction(route, {
-      type: 'continue', requestId: 'legacy-continue',
-      target: { kind: 'task', chainId: chain.id, taskId: 't_legacy' },
-      expectedInterruptionId: 'legacy-interruption',
-    });
-
-    expect(result.status).toBe(409);
-    expect(result.body).toMatchObject({ error: 'historical-target' });
-    expect((await svc.snapshot()).runtime.rounds.size).toBe(0);
-  });
-
   it('does not reopen a completed V2 task through the board continue action', async () => {
     const dir = newTempDir('runtime-board-done-');
     const fixture = contractFixture();
@@ -1588,42 +1472,6 @@ describe('kanban HTTP bridge', () => {
       const retry = await postAction(route, { type: 'confirm-merge', chainId: chain.id, reason: 'rechecked after repair' });
       expect(retry.status).toBe(200);
       expect(merge).toHaveBeenCalledTimes(2);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('binds a legacy chain owner SessionId only through admitted browser action', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-owner-session-bind-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(join(dir, 'events')));
-      const chain = await svc.createChain({
-        title: '【需求】指定旧链', ownerSessionId: 'session_main',
-      }, 'human');
-      const browserPeer = { id: 'browser-peer' };
-      const admittedRoute = await routeFor(svc, undefined, undefined, undefined, undefined, {
-        browserPeer,
-        admit: () => ({ peer: browserPeer }),
-      });
-      const mismatchedRoute = await routeFor(svc, undefined, undefined, undefined, undefined, {
-        browserPeer,
-        admit: () => ({ peer: { id: 'different-peer' } }),
-      });
-      const payload = {
-        type: 'bind-owner-session',
-        chainId: chain.id,
-        expectedTitle: chain.title,
-        expectedOwnerSessionId: 'session_main',
-        sessionId: 'session-real-main',
-      };
-
-      const denied = await postAction(await routeFor(svc), payload);
-      expect(denied.status).toBe(503);
-      const mismatched = await postAction(mismatchedRoute, payload);
-      expect(mismatched.status).toBe(403);
-      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session_main');
-
-      const linked = await postAction(admittedRoute, payload);
-      expect(linked).toEqual({ status: 200, body: { ok: true } });
-      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session-real-main');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

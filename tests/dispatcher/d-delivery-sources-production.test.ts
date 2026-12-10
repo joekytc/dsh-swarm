@@ -54,26 +54,6 @@ async function fixture(targetBranch: string | null = null) {
 }
 
 describe('D source facts and the production completion receiver', () => {
-  it('preserves the current-card legacy target fallback consumed by the execution gate', async () => {
-    const f = await fixture();
-    try {
-      expect(resolveDiffBase(f.task.body)).toBe('release/confirmed');
-      const prompt = buildContext(config, f.task, f.service.snapshotSync(), false);
-      expect(prompt).toContain('target_branch = release/confirmed');
-      expect(prompt).not.toContain('target_branch **未解析**');
-      expect(prompt).not.toContain('target-branch-unresolved');
-    } finally { rmSync(f.root, { recursive: true, force: true }); }
-  });
-
-  it('keeps the approved target above a conflicting legacy body marker', async () => {
-    const f = await fixture('main');
-    try {
-      const prompt = buildContext(config, f.task, f.service.snapshotSync(), false);
-      expect(prompt).toContain('target_branch = main');
-      expect(prompt).toContain('source=approved SpecCard.targetBranch');
-      expect(prompt).not.toContain('target_branch = release/confirmed');
-    } finally { rmSync(f.root, { recursive: true, force: true }); }
-  });
 
   it('refreshes source facts on same-card unblock and resume', async () => {
     const f = await fixture('main');

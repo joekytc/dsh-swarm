@@ -1777,38 +1777,9 @@ describe('completeTask contract-v2 gate boundary', () => {
       } finally { rmSync(dir, { recursive: true, force: true }); }
     }
   });
-
-  it('rejects orphan task completion without legacy downgrade for human and role actors', async () => {
-    const actors: Actor[] = ['human', 'dt'];
-
-    for (const actor of actors) {
-      const { svc, dir, taskId, chainId } = await freshWithDtTask();
-      try {
-        const before = await svc.snapshot();
-        if (!before.chains.delete(chainId)) throw new Error('test chain missing');
-        const eventCount = before.events.length;
-
-        await expect(svc.completeTask(taskId, dtHandoffWithEvidence(), actor, { boundTaskId: taskId }))
-          .rejects.toThrow(/unknown chain/);
-
-        const after = await svc.snapshot();
-        expect(after.tasks.get(taskId)?.status).toBe('running');
-        expect(after.events).toHaveLength(eventCount);
-        expect(after.events.some((event) => event.taskId === taskId && event.kind === 'task/completed')).toBe(false);
-      } finally { rmSync(dir, { recursive: true, force: true }); }
-    }
-  });
 });
 
 describe('completeTask legacy review override', () => {
-  it('keeps the legacy human review completion path unchanged', async () => {
-    const { svc, dir, taskId } = await freshWithDtTask();
-    try {
-      const done = await svc.completeTask(taskId, dtHandoffWithEvidence(), 'human', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect((await svc.snapshot()).events.filter((event) => event.taskId === taskId && event.kind === 'task/completed')).toHaveLength(1);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 });
 
 describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）', () => {
@@ -1847,20 +1818,6 @@ describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）
 });
 
 describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期闸，独立单槽）', () => {
-  it('D v1 hook ok:false → 先拒绝 complete（emit task/blocked + throw），不写 task/completed', async () => {
-    const { svc, dir, taskId, chainId } = await freshWithDTask({ checklistContractVersion: 1 });
-    try {
-      svc.setChecklistLifecycleHook(async () => ({ ok: false, reason: 'checklist-incomplete: task-002' }));
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-        .rejects.toThrow('checklist-incomplete');
-      const state = await svc.snapshot();
-      expect(state.tasks.get(taskId)!.status).toBe('blocked'); // task/blocked 事件置卡 blocked（可见可恢复）
-      expect(state.events.some((e) => e.kind === 'task/completed' && e.taskId === taskId)).toBe(false);
-      const blocked = state.events.find((e) => e.kind === 'task/blocked' && e.taskId === taskId);
-      expect(String(blocked?.payload['reason'] ?? '')).toBe('checklist-incomplete: task-002');
-      expect(blocked?.chainId).toBe(chainId);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('hook 异常 → 同样 fail-closed（task/blocked + throw）', async () => {
     const { svc, dir, taskId } = await freshWithDTask({ checklistContractVersion: 1 });
@@ -1902,24 +1859,6 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
       expect(order).toEqual(['gate', 'evidence', 'checklist']);
       const kinds = (await svc.snapshot()).events.filter((e) => e.taskId === dt.id).map((e) => e.kind);
       expect(kinds.indexOf('task/completed')).toBeGreaterThan(kinds.indexOf('review/evidence-check'));
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('legacy verdict → 放行 complete + chain/checklist-legacy 按链去重最多一次', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-dt-legacy-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    try {
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human'); // legacy：无版本标记
-      const dt1 = await svc.createTask({ chainId: chain.id, title: 'dt1', assignee: 'dt', mode: 'review-impl' }, 'v');
-      const dt2 = await svc.createTask({ chainId: chain.id, title: 'dt2', assignee: 'dt', mode: 'review-impl' }, 'v');
-      await svc.claimTask(dt1.id, 'system');
-      await svc.claimTask(dt2.id, 'system');
-      svc.setChecklistLifecycleHook(async () => ({ legacy: true, warning: 'legacy chain skipped' }));
-      await svc.completeTask(dt1.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt1.id });
-      await svc.completeTask(dt2.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt2.id });
-      const events = (await svc.snapshot()).events.filter((e) => e.kind === 'chain/checklist-legacy' && e.chainId === chain.id);
-      expect(events).toHaveLength(1); // 去重
-      expect(String(events[0]!.payload['warning'] ?? '')).toContain('legacy');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

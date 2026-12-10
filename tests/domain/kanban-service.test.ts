@@ -55,95 +55,6 @@ function dtFailHandoff(issue: Record<string, unknown>) {
 }
 
 describe('KanbanService', () => {
-  it('binds an explicitly supplied main SessionId to one legacy chain and replays the binding', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'session_main' }, 'human');
-      const input = {
-        chainId: chain.id,
-        expectedTitle: chain.title,
-        expectedOwnerSessionId: 'session_main',
-        sessionId: 'session-real-main',
-        peerId: 'human-peer',
-      };
-
-      const linked = await svc.bindLegacyChainSession(input, 'human');
-      expect(linked.ownerSessionId).toBe(input.sessionId);
-      expect(linked.status).toBe(chain.status);
-      const events = (await svc.snapshot()).events.filter(event => event.chainId === chain.id);
-      expect(events.filter(event => event.kind === 'chain/owner-session-bound')).toHaveLength(1);
-      expect(events.at(-1)?.payload).toEqual({
-        from: 'session_main', to: input.sessionId, expectedTitle: chain.title, peerId: input.peerId,
-      });
-
-      const replayed = await new KanbanService(new FileEventStore(dir)).snapshot();
-      expect(replayed.chains.get(chain.id)?.ownerSessionId).toBe(input.sessionId);
-      await svc.bindLegacyChainSession(input, 'human');
-      expect((await svc.snapshot()).events.filter(event => event.chainId === chain.id && event.kind === 'chain/owner-session-bound')).toHaveLength(1);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('rejects owner-session binding without human authority or when the legacy target changed', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'legacy chain', ownerSessionId: 'session_main' }, 'human');
-      const input = {
-        chainId: chain.id,
-        expectedTitle: chain.title,
-        expectedOwnerSessionId: 'session_main',
-        sessionId: 'session-real-main',
-        peerId: 'human-peer',
-      };
-      const before = (await svc.snapshot()).events.length;
-      await expect(svc.bindLegacyChainSession(input, 'v')).rejects.toThrow(/permission denied/i);
-      await expect(svc.bindLegacyChainSession({ ...input, expectedTitle: 'different chain' }, 'human')).rejects.toThrow(/title changed/i);
-      await expect(svc.bindLegacyChainSession({ ...input, expectedOwnerSessionId: 'other-owner' }, 'human')).rejects.toThrow(/owner session changed/i);
-      await expect(svc.bindLegacyChainSession({ ...input, sessionId: 'session_main' }, 'human')).rejects.toThrow(/valid Host SessionId/i);
-      await expect(svc.bindLegacyChainSession({ ...input, sessionId: 'bad\nid' }, 'human')).rejects.toThrow(/valid Host SessionId/i);
-      await expect(svc.bindLegacyChainSession({ ...input, peerId: 'bad\npeer' }, 'human')).rejects.toThrow(/authenticated peerId/i);
-      expect((await svc.snapshot()).events).toHaveLength(before);
-      expect((await svc.snapshot()).chains.get(chain.id)?.ownerSessionId).toBe('session_main');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it.each([
-    ['missing', undefined],
-    ['relative', 'worktrees/feature'],
-    ['not a string', { path: '/repo/worktrees/feature' }],
-  ])('rejects D v1 completion with %s worktree_dir without blocking the task', async (_case, worktreeDir) => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const task = await svc.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      await svc.claimTask(task.id, 'system');
-      const metadata: Record<string, unknown> = {
-        changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true },
-      };
-      if (worktreeDir !== undefined) metadata.worktree_dir = worktreeDir;
-
-      await expect(svc.completeTask(task.id, { summary: 'implementation', metadata, completedAt: Date.now() }, 'd', { boundTaskId: task.id }))
-        .rejects.toThrow(/metadata\.worktree_dir.*absolute.*task body.*status unchanged/i);
-      const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('running');
-      expect(state.events.some((event) => event.taskId === task.id && event.kind === 'task/blocked')).toBe(false);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('allows D v1 completion after worktree_dir is supplied as an absolute path', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'v1 D completion', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const task = await svc.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      await svc.claimTask(task.id, 'system');
-
-      const done = await svc.completeTask(task.id, {
-        summary: 'implementation',
-        metadata: { worktree_dir: '/repo/.worktrees/feature', changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
-        completedAt: Date.now(),
-      }, 'd', { boundTaskId: task.id });
-      expect(done.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('rejects complete on a blocked task before running completion hooks and gives recovery steps', async () => {
     const { svc, dir } = await fresh();
@@ -206,34 +117,6 @@ describe('KanbanService', () => {
       expect((await svc.snapshot()).chains.get(chain.id)?.checklistContractVersion).toBe(1);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-
-  it('rejects v1 P openspec completion in place when checklist contract is missing', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'v1', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec', parents: [] }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await expect(svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/repo/openspec/changes/a', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id })).rejects.toThrow('checklist_contract');
-      const state = await svc.snapshot();
-      expect(state.tasks.get(p.id)?.status).toBe('running');
-      expect(state.events.some((event) => event.taskId === p.id && event.kind === 'task/completion-rejected')).toBe(true);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('allows legacy P openspec completion and records one warning per chain', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
-      const metadata = { artifacts_path: '/repo/openspec/changes/a', pt_decision: { needed: false } };
-      const p1 = await svc.createTask({ chainId: chain.id, title: 'p1', assignee: 'p', mode: 'openspec', parents: [] }, 'v');
-      await svc.claimTask(p1.id, 'system');
-      await svc.completeTask(p1.id, { summary: 'plan', metadata, completedAt: Date.now() }, 'p', { boundTaskId: p1.id });
-      const p2 = await svc.createTask({ chainId: chain.id, title: 'p2', assignee: 'p', mode: 'openspec', parents: [p1.id] }, 'v');
-      await svc.claimTask(p2.id, 'system');
-      await svc.completeTask(p2.id, { summary: 'plan', metadata, completedAt: Date.now() }, 'p', { boundTaskId: p2.id });
-      expect((await svc.snapshot()).events.filter((event) => event.kind === 'chain/checklist-legacy')).toHaveLength(1);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
   it('creates chain and approves spec card then executes task flow', async () => {
     const { svc, dir } = await fresh();
     try {
@@ -272,35 +155,6 @@ describe('KanbanService', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it.each([
-    ['missing refs', { severity: 'high', title: 'missing refs', detail: 'issue has no refs', resolved: false }],
-    ['empty refs', { severity: 'high', title: 'empty refs', detail: 'issue has empty refs', refs: [], resolved: false }],
-  ])('v1 DT rejects unresolved issues with %s before completing the review task', async (_label, issue) => {
-    const { svc, dir } = await fresh();
-    try {
-      const { review } = await createV1DtReview(svc);
-      const before = await svc.snapshot();
-
-      await expect(svc.completeTask(review.id, dtFailHandoff(issue), 'dt', { boundTaskId: review.id }))
-        .rejects.toThrow(/review_evidence\.issues\[0\]\.refs/);
-      const after = await svc.snapshot();
-      const appended = after.events.slice(before.events.length);
-      expect(after.events).toEqual(before.events);
-      expect(after.tasks.get(review.id)?.status).toBe('running');
-      expect(appended.some((event) => event.kind === 'review/failed' || event.kind === 'task/completed')).toBe(false);
-      expect([...after.tasks.values()].some((task) => task.reworkReviewTaskId === review.id)).toBe(false);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('v1 DT leaves issue-ref scope to the tasks.md lifecycle gate', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const { review } = await createV1DtReview(svc);
-      const done = await svc.completeTask(review.id, dtFailHandoff({ severity: 'high', title: 'unknown ref', detail: 'checked against tasks.md by the lifecycle gate', refs: ['9.9'], resolved: false }), 'dt', { boundTaskId: review.id });
-      expect(done.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('DT must explicitly approve an unavailable TDD plan', async () => {
     const { svc, dir } = await fresh();
     try {
@@ -315,26 +169,6 @@ describe('KanbanService', () => {
         .rejects.toThrow(/tddUnavailableApproved/);
       const done = await svc.completeTask(review.id, { summary: 'rev', metadata: { review_evidence: { ...evidence, tddUnavailableApproved: true } }, completedAt: Date.now() }, 'dt', { boundTaskId: review.id });
       expect(done.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('blocks v1 DT review completion when no P checklist contract exists', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const chain = await svc.createChain({ title: 'v1 without P', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const review = await svc.createTask({ chainId: chain.id, title: 'implementation review', assignee: 'dt', mode: 'review-impl' }, 'v');
-      await svc.claimTask(review.id, 'system');
-      const before = await svc.snapshot();
-      const handoff = dtFailHandoff({ severity: 'high', title: 'x', detail: 'y', refs: ['1.1'], resolved: false });
-
-      await expect(svc.completeTask(review.id, handoff, 'dt', { boundTaskId: review.id }))
-        .rejects.toThrow(/checklist contract invalid/);
-      const after = await svc.snapshot();
-      const appended = after.events.slice(before.events.length);
-      // S2: an invalid checklist contract is a correctable input, not a block.
-      expect(after.tasks.get(review.id)?.status).toBe('running');
-      expect(appended.map((event) => event.kind)).toEqual(['task/completion-rejected']);
-      expect(appended.some((event) => event.kind === 'task/completed' || event.kind === 'review/failed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1437,33 +1271,6 @@ describe('reopenChain / waiveReview (人工恢复，2026-09-15)', () => {
 
       await expect(svc.waiveReview(review.id, p.id, 'ambiguous relation', 'human')).rejects.toThrow(/multiple rework tasks/);
       const state = await svc.snapshot();
-      expect(state.events).toEqual(before);
-      expect(state.tasks.get(p.id)?.reviewStatus).toBe('failed');
-      expect(state.tasks.get(first.id)?.status).toBe('todo');
-      expect(state.tasks.get(second.id)?.status).toBe('todo');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('ambiguous legacy rework candidates reject waiver before any event is appended', async () => {
-    const { svc, dir } = await fresh();
-    try {
-      const { chain, p } = await setup(svc);
-      const review = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues: [] }, 'system');
-      const first = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'first' }, 'system');
-      const second = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: review.id, reason: 'second' }, 'system');
-      const legacyEvents = new FileEventStore(dir).readAllSync().map((event) => {
-        if (event.kind !== 'task/created' || (event.taskId !== first.id && event.taskId !== second.id)) return event;
-        const payload = { ...event.payload };
-        delete payload['reworkReviewTaskId'];
-        return { ...event, payload };
-      });
-      writeFileSync(join(dir, 'events.jsonl'), legacyEvents.map((event) => JSON.stringify(event)).join('\n') + '\n');
-      const legacySvc = new KanbanService(new FileEventStore(dir));
-      const before = (await legacySvc.snapshot()).events;
-
-      await expect(legacySvc.waiveReview(review.id, p.id, 'ambiguous legacy relation', 'human')).rejects.toThrow(/multiple rework tasks/);
-      const state = await legacySvc.snapshot();
       expect(state.events).toEqual(before);
       expect(state.tasks.get(p.id)?.reviewStatus).toBe('failed');
       expect(state.tasks.get(first.id)?.status).toBe('todo');

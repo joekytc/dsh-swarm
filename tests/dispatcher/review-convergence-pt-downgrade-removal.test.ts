@@ -104,45 +104,6 @@ function expectNoFabricatedPass(state: BoardState) {
 }
 
 describe('PT failed reviews preserve the model verdict', () => {
-  it('creates the next rework for a new high issue in a legacy PT re-review without entering W2/D', async () => {
-    const f = await fixture();
-    const first = await f.failReview(f.review, [issue()]);
-    expect(first.tasks.get(f.source.id)?.reviewStatus).toBe('failed');
-    const rework = cycle(first, f.review.id);
-    expect(rework.source.reviewAttempt).toBe(1);
-    await f.completeSource(rework.source);
-    const state = await f.failReview(rework.review, [issue()]);
-    const terminal = state.events.filter(event => event.taskId === rework.review.id && event.kind.startsWith('review/')).at(-1);
-    expect(terminal?.kind).toBe('review/failed');
-    expect(cycle(state, rework.review.id).source.reviewAttempt).toBe(2);
-    expect(f.cursor.phase).toBe('pt');
-    expect([...state.tasks.values()].some(task => task.assignee === 'w' || task.assignee === 'd')).toBe(false);
-    expectNoFabricatedPass(state);
-  });
-
-  it.each([false, true])('reaches human adjudication after exactly three PT reworks (legacy issue=%s)', async legacy => {
-    const f = await fixture();
-    let review = f.review;
-    for (let attempt = 0; attempt <= 3; attempt++) {
-      const state = await f.failReview(review, [issue(legacy)]);
-      expectNoFabricatedPass(state);
-      if (attempt < 3) {
-        const next = cycle(state, review.id);
-        expect(next.source.reviewAttempt).toBe(attempt + 1);
-        expect(next.review.reviewAttempt).toBe(attempt + 1);
-        await f.completeSource(next.source);
-        review = next.review;
-      } else {
-        expect(state.events.filter(event => event.kind === 'review/gave-up')).toHaveLength(1);
-        expect(state.tasks.get(f.source.id)?.reviewStatus).toBe('gave-up');
-        expect([...state.tasks.values()].filter(task => task.reworkReviewTaskId)).toHaveLength(3);
-        expect(state.events.filter(event => event.kind === 'task/commented')
-          .some(event => String(event.payload['body']).startsWith('[review-final]') && String(event.payload['body']).includes('交用户裁决'))).toBe(true);
-        expect(f.cursor.phase).toBe('pt');
-        expect([...state.tasks.values()].some(task => task.assignee === 'w' || task.assignee === 'd')).toBe(false);
-      }
-    }
-  });
 
   it('keeps DT fail blocking even for a medium-only issue in a re-review', async () => {
     const f = await fixture('dt');

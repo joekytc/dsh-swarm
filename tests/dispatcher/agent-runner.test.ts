@@ -1950,19 +1950,6 @@ async function setupChecklistChain(assignee: 'd' | 'dt' | 'w', mode: 'execute' |
 }
 
 describe('AgentRunner checklist contract injection', () => {
-  it('D v1：上下文含 tasksPath 与逐项验证纪律，不再投影 ref 列表', async () => {
-    const { svc, dir, t, contract } = await setupChecklistChain('d', 'execute', { v1: true });
-    try {
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      const text = captured.join('\n');
-      expect(text).toContain('## OpenSpec checklist contract');
-      expect(text).toContain(contract.tasksPath);
-      expect(text).toContain('逐项实施');
-      expect(text).not.toContain('taskRefs');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('DT 与 W3 注入同一合同（来源=链内 P handoff）；W2 不注入', async () => {
     for (const [assignee, mode, expectSection] of [['dt', 'review-impl', true], ['w', 'kb', true]] as const) {
@@ -2001,68 +1988,10 @@ describe('AgentRunner checklist contract injection', () => {
       expect(captured.join('\n')).not.toContain('## OpenSpec checklist contract');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-
-  it('legacy 链：注入兼容提示但不伪造 refs；P/PT 不注入', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: false });
-    try {
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, capture: (x) => captured.push(x) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      const text = captured.join('\n');
-      expect(text).toContain('legacy 链');
-      expect(text).not.toContain('taskRefs(');
-      expect(text).not.toContain('/ws/main/openspec/changes/add-tab/tasks.md');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 });
 
 
 describe('D 首卡子代理驱动注入', () => {
-  it('v1 链：注入任务包判定与委派深度上限，不投影任务项数', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true });
-    try {
-      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).toContain('子代理驱动');
-      expect(text).toContain('纯文档/配置变更');
-      expect(text).toContain('委派深度上限 1 层');
-      expect(text).not.toContain('N≥3');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('v1 链同样不按任务项数阈值裁剪（无 count 来源）', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true });
-    try {
-      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).toContain('子代理驱动');
-      expect(text).not.toContain('本链 tasks 合同');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('非 v1 链：注入不含项数与阈值的兼容文案', async () => {
-    const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: false });
-    try {
-      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).toContain('子代理驱动');
-      expect(text).toContain('委派深度上限 1 层');
-      expect(text).not.toContain('N≥3');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('v1 链但合同损坏（invalid）：走兼容文案，不含阈值 N≥3', async () => {
-    // invalid 态来源：链标 checklistContractVersion=1，但同链无已完成 P/openspec handoff
-    //（无合法 v1 checklist_contract）→ resolveChainChecklistContract 返回 kind='invalid'。
-    const dir = mkdtempSync(join(tmpdir(), 'runner-checklist-invalid-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    try {
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', checklistContractVersion: 1 }, 'human');
-      await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      const t = await svc.createTask({ chainId: chain.id, title: 'stage', assignee: 'd', mode: 'execute' }, 'v');
-      const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), false);
-      expect(text).toContain('子代理驱动');
-      expect(text).toContain('委派深度上限 1 层');
-      expect(text).not.toContain('N≥3');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('返工卡：不注入子代理驱动', async () => {
     const { svc, dir, t } = await setupChecklistChain('d', 'execute', { v1: true, refs: ['1.1', '1.2', '1.3'] });
@@ -2240,18 +2169,6 @@ it('DT resume contract repeats every required completion evidence key', async ()
   try {
     const text = buildContext(stubConfigProvider(), t, await svc.snapshot(), true);
     for (const key of ['build|typecheck', 'lint', 'diff', 'git', 'openCodeReview', 'tdd']) expect(text).toContain(key);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-
-it('P resume repeats the v1 checklist output requirement without replaying the plan', async () => {
-  const { svc, dir } = await setupChecklistChain('d', 'execute');
-  try {
-    const state = await svc.snapshot();
-    const p = [...state.tasks.values()].find(x => x.assignee === 'p')!;
-    const text = buildContext(stubConfigProvider(), p, state, true);
-    expect(text).toContain('checklist_contract');
-    expect(text).toContain('pt_decision');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

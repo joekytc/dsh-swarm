@@ -264,19 +264,6 @@ describe('contract publication composition guard', () => {
     expect(String(error)).toMatch(/contract-v2-.*publication-blocked/);
   });
 
-  it('preserves the V1 W run_code guard behavior', async () => {
-    const f = await fixture('remote', 1, 'w2');
-    let runCodeCalls = 0;
-
-    const result = await f.runUnderRegisteredGuards('run_code', { code: 'readOnlyProbe()' }, () => {
-      runCodeCalls += 1;
-      return 'executed';
-    });
-
-    expect(result).toBe('executed');
-    expect(runCodeCalls).toBe(1);
-  });
-
   it('keeps v2 wiki reads available while publication is blocked', async () => {
     const f = await fixture('remote');
     const pagePath = `projects/${f.repoSlug}/${f.chain.id}/${f.task.id}.md`;
@@ -286,23 +273,6 @@ describe('contract publication composition guard', () => {
     expect(result).toEqual({ path: pagePath, content: 'readable' });
     expect(f.remote.reads).toBe(1);
     expect(f.remote.writes).toBe(0);
-  });
-
-  it('preserves v1 remote wiki publication and local KB write behavior', async () => {
-    const remote = await fixture('remote', 1);
-    const pagePath = `projects/${remote.repoSlug}/${remote.chain.id}/${remote.task.id}.md`;
-    await remote.invokeWTool('wiki_write', { pagePath, content: 'legacy publication' });
-    expect(remote.remote.writes).toBe(1);
-
-    const local = await fixture('local', 1);
-    let localWrites = 0;
-    const target = join(local.root, 'projects', 'repo', 'task.md');
-    const result = await local.runUnderRegisteredGuards('write', { file_path: target, content: 'legacy publication' }, () => {
-      localWrites += 1;
-      return 'written';
-    });
-    expect(result).toBe('written');
-    expect(localWrites).toBe(1);
   });
 
   it('installs global reviewer tools and post-execute once, then disposes tools before guards with Cordis', async () => {

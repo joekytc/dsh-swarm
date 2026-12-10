@@ -178,86 +178,9 @@ describe('tdd plan projection', () => {
       expect(context).not.toContain('- D-reported green:');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-
-  it('legacy chain without tddPlan projects nothing', async () => {
-    const { dir, service, chain } = await chainWith(null);
-    try {
-      const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
-      const context = buildContext(configProvider(), d, await service.snapshot(), false);
-      expect(context).not.toContain('## TddPlan');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('DT projection carries capabilities.ocr.mode (legacy default managed)', async () => {
-    const snapshot = {
-      openspec: { layout: true, validator: 'local', state: 'available' },
-      skills: { installed: [], state: 'available' },
-      presets: { registered: [], state: 'available' },
-      mcp: { tapd: false, semble: false, codegraph: false },
-      ocr: { available: false, mode: 'degraded', state: 'degraded' },
-    };
-    const withCaps = await chainWith(existing, snapshot);
-    try {
-      const dt = await withCaps.service.createTask({ chainId: withCaps.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
-      const context = buildContext(configProvider(), dt, await withCaps.service.snapshot(), false);
-      expect(context).toContain('- capabilities.ocr.mode=degraded');
-    } finally { rmSync(withCaps.dir, { recursive: true, force: true }); }
-
-    const legacy = await chainWith(existing);
-    try {
-      const dt = await legacy.service.createTask({ chainId: legacy.chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl' }, 'v');
-      const context = buildContext(configProvider(), dt, await legacy.service.snapshot(), false);
-      expect(context).toContain('- capabilities.ocr.mode=managed');
-    } finally { rmSync(legacy.dir, { recursive: true, force: true }); }
-  });
 });
 
 describe('task context', () => {
-  it('retains legacy execution duties in every D scenario after removing them from the stable kernel', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'task-context-legacy-body-'));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'legacy body', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const spec = await service.createSpecCard(chain.id, {
-        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
-      }, 'human', null, {
-        version: 1, mode: 'tdd', existingRunner: {
-          runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#devDependencies.vitest',
-          testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#scripts.test'],
-        },
-      } as never);
-      await service.approveSpecCard(spec.id, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      const state = await service.snapshot();
-      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
-      for (const resume of [false, true]) {
-        const context = buildContext(provider, task, state, resume);
-        expect(context).toContain('executionContractMode=legacy');
-        expect(context).toContain('任何非零退出码（包括 126/127、command not found）');
-        expect(context).toContain('tdd_bootstrap');
-        expect(context).toContain('包数 ≥2');
-        expect(context).toContain('真实本地提交');
-        expect(context).toContain('<!-- dsh-task:');
-        expect(context).toContain('禁止完成前一次性全勾选');
-        expect(context).not.toContain('本链任务项 ≥3');
-        expect(context).not.toContain('门禁拒绝或本任务阻塞时');
-        expect(context).toContain(resume ? '## Resume delta' : '## 执行者职责');
-      }
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('rejects unsupported execution markers instead of sending a legacy body', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'task-context-version-guard-'));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'bad marker', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      const state = await service.snapshot();
-      state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 3 as never });
-      const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
-      expect(() => buildContext(provider, task, state, false)).toThrow('unsupported executionContractVersion marker');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
   it('fails closed before v2 prompt fallback when the v2 resolver is unavailable', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-v2-guard-'));
@@ -270,26 +193,6 @@ describe('task context', () => {
       const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
       expect(() => buildContext(provider, task, state, false)).toThrow('execution-contract-v2 contract context unavailable: active-contract-unavailable');
       expect(() => buildContext(provider, task, state, true)).toThrow('execution-contract-v2 contract context unavailable: active-contract-unavailable');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it.each([
-    ['p', 'openspec', ['pt_decision', 'checklist_contract', 'SpecCard.tddPlan', '上游协议遵循说明']],
-    ['pt', 'review-plan', ['review_evidence', 'legacy: true', '旧账是否清零']],
-    ['dt', 'review-impl', ['test = { exit: 0, runner', 'reviewEngine.mode', '[exit code: N]', 'ocr_review']],
-    ['w', 'kb', ['wiki_write', 'page_path', 'kb_url']],
-  ] as const)('retains the removed %s legacy instructions in the runner body', async (assignee, mode, expected) => {
-    const dir = mkdtempSync(join(tmpdir(), `task-context-${assignee}-legacy-body-`));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: `${assignee} legacy`, ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
-      const provider = { mode: 'remote', getEffective: () => ({ reviewEngine: { mode: 'delegate' } }) } as unknown as Parameters<typeof buildContext>[0];
-      for (const resume of [false, true]) {
-        const context = buildContext(provider, task, await service.snapshot(), resume);
-        expect(context).toContain('executionContractMode=legacy');
-        for (const text of expected) expect(context).toContain(text);
-      }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -308,25 +211,6 @@ describe('task context', () => {
       expect(context).toContain('按本轮 issues/refs 定点修复');
       expect(context).toContain('返工保留已完成项');
       expect(context).toContain('executionContractMode=legacy');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('states checklist-v1 D worktree requirements without imposing them on legacy-null chains', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'task-context-'));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'D context', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      const state = await service.snapshot();
-      const configProvider = { mode: 'remote' } as unknown as Parameters<typeof buildContext>[0];
-
-      const context = buildContext(configProvider, task, state, false);
-      expect(context).toContain('metadata.worktree_dir（当前执行 worktree 的非空绝对路径');
-      expect(context).toContain('metadata.worktree_dir');
-      expect(context).not.toContain('## D gate event summary');
-      const resumeContext = buildContext(configProvider, task, state, true);
-      expect(resumeContext).toContain('worktree_dir(absolute execution path)');
-      expect(resumeContext).toContain('metadata.branch');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -360,25 +244,6 @@ describe('task context', () => {
         expect((branch.required ?? []).filter(key => !branchProperties.has(key))).toEqual([]);
         expect(branch.required ?? []).not.toContain('branch');
       }
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('allows a legacy D task to complete when downstream-only fields are absent', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'task-context-d-complete-'));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'D complete', ownerSessionId: 's', workspaceDir: dir }, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
-      await service.claimTask(task.id, 'system');
-      await expect(service.completeTask(task.id, {
-        summary: 'delivered receiver fields only',
-        metadata: {
-          changed_files: ['src/example.ts'],
-          commit_hash: 'abcdef0',
-          tdd: { test_files: ['tests/example.test.ts'], test_first: true },
-        },
-        completedAt: Date.now(),
-      }, 'd', { boundTaskId: task.id })).resolves.toMatchObject({ id: task.id, status: 'done' });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

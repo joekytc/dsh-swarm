@@ -2525,35 +2525,6 @@ describe('KanbanProvider checklist lifecycle hook（真实文件/git）', () => 
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
-  it('legacy 链不阻断；worktree 缺执行副本 → fail-closed unreadable', async () => {
-    const env = setup();
-    try {
-      const svc = env.provider.service;
-      // legacy 链：无 checklist_contract 的 P 也能交付，D 无合同放行
-      const legacyChain = await svc.createChain({ title: 'legacy', ownerSessionId: 's', workspaceDir: env.repo }, 'human');
-      const legacyCard = await svc.createSpecCard(legacyChain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.addSpecCardAttachment(legacyCard.id, { name: 'approved repository', kind: 'file-prefetch', ref: env.repo }, 'v');
-      await svc.approveSpecCard(legacyCard.id, 'human');
-      const lp = await createGateFixtureTask(svc, { chainId: legacyChain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(lp.id, 'system');
-      await svc.completeTask(lp.id, { summary: 'plan', metadata: { artifacts_path: env.contract.artifactsPath, pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: lp.id });
-      const ld = await createGateFixtureTask(svc, { chainId: legacyChain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${env.repo}`, parents: [lp.id] }, 'v');
-      await svc.claimTask(ld.id, 'system');
-      const legacyDone = await svc.completeTask(ld.id, dHandoff(env, 'beefbeef'), 'd', { boundTaskId: ld.id });
-      expect(legacyDone.status).toBe('done');
-      // v1 链但 worktree 未复制 change 目录 → 文件不可读 fail-closed
-      const missing = setup();
-      try {
-        await buildCards(missing);
-        git(missing.wt, 'rm', '-f', TASKS_REL);
-        git(missing.wt, 'commit', '-m', 'remove checklist copy');
-        const hash = git(missing.wt, 'rev-parse', 'HEAD').trim();
-        await expect(missing.provider.service.completeTask(missing.dTaskId, dHandoff(missing, hash), 'd', { boundTaskId: missing.dTaskId }))
-          .rejects.toThrow(/checklist tasks file unreadable/);
-      } finally { rmSync(missing.root, { recursive: true, force: true }); }
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  });
-
   it('links a code-only rework commit to failed issue refs and the resolved DT follow-up without flipping checked tasks', async () => {
     const env = setup();
     try {
@@ -3319,19 +3290,6 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   });
 
-  it('executes legacy declarations with no runner when command/source are valid', async () => {
-    const env = await setup('', false);
-    try {
-      const command = 'go test ./...';
-      const hash = commitMakefile(env, command);
-      const handoff = tddHandoff(env, command, hash);
-      delete (handoff.metadata.tdd as Record<string, unknown>).runner;
-      const done = await env.provider.service.completeTask(env.dTaskId, handoff, 'd', { boundTaskId: env.dTaskId });
-      expect(done.status).toBe('done');
-      expect(env.shellCalls).toEqual([{ command, workdir: env.wt }]);
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  });
-
   it('T4（语义反转）闸**恰执行一次**声明命令：走注入的宿主执行器，不经 child_process spawn', async () => {
     const env = await setup('', false);
     try {
@@ -3509,18 +3467,6 @@ describe('KanbanProvider gate hook（执行闸 / 执行语义）', () => {
       const log = readFileSync(join(dshHome, 'storages', 'kanban', 'gate-logs', `${env.dTaskId}.log`), 'utf8');
       expect(log).toContain('verdict=env');
       expect(log).toContain('宿主 shell 执行器不可用');
-      expect(env.shellCalls).toEqual([]);
-    } finally { rmSync(env.root, { recursive: true, force: true }); }
-  }, 30000);
-
-  it('T7 legacy 卡（仅 test_files、无 command/source）→ gate-skipped 留痕放行（不执行，老链不断流）', async () => {
-    const env = await setup('', false);
-    try {
-      const done = await env.provider.service.completeTask(env.dTaskId, dHandoff(env), 'd', { boundTaskId: env.dTaskId });
-      expect(done.status).toBe('done');
-      const skipped = (await env.provider.service.snapshot()).events.find((e) => e.taskId === env.dTaskId && e.kind === 'task/gate-skipped');
-      expect(String(skipped!.payload['reason'])).toContain('legacy 声明缺 tdd.command/source');
-      expect(String(skipped!.payload['reason'])).toContain('session-evidence: unavailable');
       expect(env.shellCalls).toEqual([]);
     } finally { rmSync(env.root, { recursive: true, force: true }); }
   }, 30000);

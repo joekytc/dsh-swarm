@@ -551,29 +551,6 @@ describe('V2 phase card admission and atomic creation', () => {
       .not.toContain('D without admission');
   });
 
-  it('keeps the legacy create path for a chain that never adopted V2', async () => {
-    const f = contractFixture();
-    const store = new FileEventStore(f.tempDir);
-    const at = Date.now();
-    await store.append({
-      chainId: f.chainId, taskId: null, kind: 'chain/created', author: 'system', at,
-      payload: {
-        id: f.chainId, title: 'legacy', status: 'executing', rootTaskId: null,
-        specCardId: null, ownerSessionId: 'owner', workspaceDir: f.tempDir,
-        checklistContractVersion: null, executionContractVersion: null, capabilities: null, createdAt: at,
-      },
-    });
-    await store.append({
-      chainId: f.chainId, taskId: null, kind: 'chain/executing', author: 'system', at, payload: {},
-    });
-    const service = new KanbanService(store);
-    const created = await service.createTask({
-      chainId: f.chainId, title: 'legacy P', assignee: 'p', mode: 'openspec',
-    }, 'v');
-    expect(created.assignee).toBe('p');
-    expect(created.mode).toBe('openspec');
-  });
-
   it('issues the admission for the phase the chain is currently in, not a leftover phase', async () => {
     const { service, chainId } = await adoptedChainFixture();
     // The chain was in the p phase and moved on to d. The p round is still

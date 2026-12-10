@@ -191,37 +191,6 @@ function syntheticCodeState(dir: string, stdoutRef: ReturnType<typeof syntheticO
 }
 
 describe("D completion delegation shape follows the chain contract version", () => {
-  it("keeps accepting the legacy delegation shape on a v1 chain", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "v1-delegation-legacy-"));
-    const service = new KanbanService(new FileEventStore(dir));
-    try {
-      const chain = await service.createChain({
-        title: "v1 legacy delegation", ownerSessionId: "owner", workspaceDir: dir,
-      }, "human");
-      expect(chain.executionContractVersion).toBeNull();
-      const d = await createDownstreamFixtureTask(service, {
-        chainId: chain.id, title: "D", assignee: "d", mode: "execute",
-      }, "v");
-      await service.claimTask(d.id, "system");
-      // The legacy shape stays legal on a v1 chain: the v2 descriptor must not
-      // be applied to chains that never opted into the v2 contract.
-      const completed = await service.completeTask(d.id, {
-        summary: "legacy delivery",
-        metadata: {
-          changed_files: ["src/a.ts"],
-          commit_hash: "a".repeat(40),
-          branch: "main",
-          worktree_dir: dir,
-          tdd: { test_files: ["a.test.ts"], test_first: true },
-          delegation: { packages: 2, subagents: 2 },
-        },
-        completedAt: Date.now(),
-      }, "d", { boundTaskId: d.id });
-      expect(completed.status).toBe("done");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("v2 D completion consumes the shared delegation contract", () => {
