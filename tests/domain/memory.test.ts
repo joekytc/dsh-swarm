@@ -2,8 +2,8 @@
 import { describe, it, expect } from 'vitest';
 import { validateLearning, formatLearningBody, buildMemoryIndexBlock, weightedRank, buildRepoSlug } from '../../src/domain/memory.js';
 import { buildLearningBrief, resolveLearningChainId } from '../../src/domain/memory.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,7 +61,7 @@ describe('memory domain (evidence pack)', () => {
   it('buildLearningBrief extracts review-failed/blocked/rework/audit signals', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mem-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】优化登录', ownerSessionId: 'session_main' }, 'human');
       await svc.createSpecCard(chain.id, { problem: '登录慢且易卡死', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       const dTask = await svc.createTask({ chainId: chain.id, title: '实现登录', assignee: 'd', mode: 'execute' }, 'v');
@@ -89,7 +89,7 @@ describe('memory domain (evidence pack)', () => {
   it('buildLearningBrief: no signals → context header + fallback hint', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mem2-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】新功能', ownerSessionId: 'session_main' }, 'human');
       const state = await svc.snapshot();
       expect(buildLearningBrief(state, chain.id)).toContain('无机械信号');
@@ -102,7 +102,7 @@ describe('memory domain (evidence pack)', () => {
   it('resolveLearningChainId: empty→latest; exact id→hit; substring→single or candidates; none→null', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mem3-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const c1 = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main' }, 'human');
       const c2 = await svc.createChain({ title: '【需求】B', ownerSessionId: 'session_main' }, 'human');
       let state = await svc.snapshot();

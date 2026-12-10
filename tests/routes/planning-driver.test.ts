@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { validateSpecCardForApproval, approveIfReady, buildPlanningGuidance } from '../../src/routes/planning-driver.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ const card: SpecCard = { id: 'sc_1', chainId: 'ch_1', status: 'draft', sections:
 
 async function fresh() {
   const dir = mkdtempSync(join(tmpdir(), 'plan-drv-'));
-  const svc = new KanbanService(new FileEventStore(dir));
+  const svc = v2FixtureService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
   const c = await svc.createSpecCard(chain.id, FULL_SECTIONS, 'human');
   return { svc, dir, chain, c };
