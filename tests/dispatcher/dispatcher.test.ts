@@ -34,6 +34,50 @@ function makeDispatcher(
   });
 }
 
+/** Dispatcher tests exercise wake/cursor/reconcile behavior, not chain admission.
+ *  Seed V2 chain identity directly and drive the spec approval that wakes V. */
+async function seedV2ChainForDispatch(
+  store: FileEventStore,
+  input: { id: string; title?: string; workspaceDir?: string },
+) {
+  return seedControlledV2Chain(store, {
+    id: input.id, title: input.title ?? 'c', ownerSessionId: 's', workspaceDir: input.workspaceDir,
+  });
+}
+
+async function approveV2ChainForDispatch(svc: KanbanService, chainId: string): Promise<void> {
+  const card = await svc.createSpecCard(chainId, {
+    problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+  }, 'human');
+  await svc.approveSpecCard(card.id, 'human');
+}
+
+async function setupExecutingV2Chain(
+  store: FileEventStore,
+  svc: KanbanService,
+  input: { id: string; title?: string; workspaceDir?: string },
+) {
+  const chain = await seedV2ChainForDispatch(store, input);
+  await approveV2ChainForDispatch(svc, chain.id);
+  return chain;
+}
+
+/** Legacy chain identity is persisted as a historical fact; createChain no longer
+ *  mints it. This keeps the "legacy chains are read-only" regression testable. */
+async function seedLegacyChainForDispatch(store: FileEventStore, id: string, title: string) {
+  const at = Date.now();
+  const chain = {
+    id, title, status: 'planning', rootTaskId: null, specCardId: null,
+    ownerSessionId: 's', workspaceDir: null, checklistContractVersion: null,
+    executionContractVersion: null, capabilities: null, createdAt: at,
+  };
+  await store.append({
+    chainId: id, taskId: null, kind: 'chain/created',
+    payload: { ...chain }, author: 'system', at,
+  });
+  return chain;
+}
+
 describe('Dispatcher', () => {
   it('does not dispatch a reserved attempt after the dispatcher is stopped', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-stop-'));
@@ -160,10 +204,11 @@ describe('Dispatcher', () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-'));
     try {
       const stateFile = join(dir, 'dispatcher-state.json');
-      const svc1 = new KanbanService(new FileEventStore(dir));
+      const store1 = new FileEventStore(dir);
+      const svc1 = new KanbanService(store1);
       const wakes1: string[] = [];
       const d1 = makeDispatcher(svc1, { wakes: wakes1, stateFile });
-      const chain = await svc1.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+      const chain = await seedV2ChainForDispatch(store1, { id: 'ch_disp_b6_1', workspaceDir: dir });
       // v2：chain/created 不再唤醒 V（V 仅在规格卡批准后行动，见 event-waker wakeable 过滤）。
       // 修复轮 6：首轮无状态文件 → 从 -1 起重放既有事件（chain/created 被过滤，不产生唤醒）；
       // 不重复建卡由 VOrchestrator 的 B6 幂等（期望卡未终态则跳过）保证。
@@ -176,17 +221,18 @@ describe('Dispatcher', () => {
       await approve(chain.id);
       await d1.tick(); // spec-card/approved → 唤醒 V（V 从 p 起跑）
       expect(wakes1).toEqual([chain.id]);
-      const chain2 = await svc1.createChain({ title: 'c2', ownerSessionId: 's' }, 'human');
+      const chain2 = await seedV2ChainForDispatch(store1, { id: 'ch_disp_b6_2', title: 'c2', workspaceDir: dir });
       await approve(chain2.id);
       await d1.tick(); // lastSeq 推进并持久化
       expect(wakes1).toEqual([chain.id, chain2.id]);
       // 模拟重启：同目录重建服务与调度器，旧事件不再唤醒 V
-      const svc2 = new KanbanService(new FileEventStore(dir));
+      const store2 = new FileEventStore(dir);
+      const svc2 = new KanbanService(store2);
       const wakes2: string[] = [];
       const d2 = makeDispatcher(svc2, { wakes: wakes2, stateFile });
       await d2.tick();
       expect(wakes2).toEqual([]);
-      const chain3 = await svc2.createChain({ title: 'c3', ownerSessionId: 's' }, 'human');
+      const chain3 = await seedV2ChainForDispatch(store2, { id: 'ch_disp_b6_3', title: 'c3', workspaceDir: dir });
       const card3 = await svc2.createSpecCard(chain3.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc2.approveSpecCard(card3.id, 'human');
       await d2.tick();
@@ -242,9 +288,8 @@ describe('Dispatcher', () => {
       const wakes1: string[] = [];
       const d1 = makeDispatcher(svc1, { wakes: wakes1, stateFile });
       // 产生高水位游标：链1 规格批准 → 唤醒 → lastSeq 持久化为较大值
-      const chain1 = await svc1.createChain({ title: 'c1', ownerSessionId: 's' }, 'human');
-      const card1 = await svc1.createSpecCard(chain1.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc1.approveSpecCard(card1.id, 'human');
+      const chain1 = await seedV2ChainForDispatch(store, { id: 'ch_disp_purge_1', title: 'c1', workspaceDir: dir });
+      await approveV2ChainForDispatch(svc1, chain1.id);
       // 增加非唤醒事件抬高游标水位（模拟真实事故：历史链事件多，游标远高于 purge 后新事件 seq）
       for (let i = 0; i < 3; i++) await createDownstreamFixtureTask(svc1, { chainId: chain1.id, title: 't' + i, assignee: 'p', mode: 'openspec' }, 'v');
       await d1.tick(); // task/created 不唤醒 V，但 lastSeq 推进至事件尾
@@ -257,9 +302,8 @@ describe('Dispatcher', () => {
       const svc2 = new KanbanService(store);
       const wakes2: string[] = [];
       const d2 = makeDispatcher(svc2, { wakes: wakes2, stateFile });
-      const chain2 = await svc2.createChain({ title: 'c2', ownerSessionId: 's' }, 'human');
-      const card2 = await svc2.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc2.approveSpecCard(card2.id, 'human');
+      const chain2 = await seedV2ChainForDispatch(store, { id: 'ch_disp_purge_2', title: 'c2', workspaceDir: dir });
+      await approveV2ChainForDispatch(svc2, chain2.id);
       // 修前行为：lastSeq=高水位 > 新事件 seq → spec-card/approved 被永久跳过 → 零唤醒（空壳链死锁）
       // 修后行为：游标超前即钳回 -1 全量重放 → 新链被唤醒
       await d2.tick();
@@ -391,9 +435,8 @@ describe('Dispatcher', () => {
       const wakes: string[] = [];
       const d = makeDispatcher(svc, { wakes, stateFile });
       // 链1：批准唤醒 + 抬高内存游标（不重启，模拟运行中实例）
-      const chain1 = await svc.createChain({ title: 'c1', ownerSessionId: 's' }, 'human');
-      const card1 = await svc.createSpecCard(chain1.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card1.id, 'human');
+      const chain1 = await seedV2ChainForDispatch(store, { id: 'ch_disp_purge2_1', title: 'c1', workspaceDir: dir });
+      await approveV2ChainForDispatch(svc, chain1.id);
       for (let i = 0; i < 3; i++) await createDownstreamFixtureTask(svc, { chainId: chain1.id, title: 't' + i, assignee: 'p', mode: 'openspec' }, 'v');
       await d.tick();
       expect(wakes).toEqual([chain1.id]);
@@ -401,9 +444,8 @@ describe('Dispatcher', () => {
       await svc.deleteChain(chain1.id, 'human');
       await d.onPurge();
       // 删链后新建链+批准：seq 从低位重新分配；游标已同步 → 事件正常消费并唤醒
-      const chain2 = await svc.createChain({ title: 'c2', ownerSessionId: 's' }, 'human');
-      const card2 = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card2.id, 'human');
+      const chain2 = await seedV2ChainForDispatch(store, { id: 'ch_disp_purge2_2', title: 'c2', workspaceDir: dir });
+      await approveV2ChainForDispatch(svc, chain2.id);
       await d.tick();
       expect(wakes).toEqual([chain1.id, chain2.id]);
       const persisted = JSON.parse(readFileSync(stateFile, 'utf8')).lastSeq as number;
@@ -417,12 +459,24 @@ describe('Dispatcher', () => {
   it('never dispatches a task that belongs to a non-V2 (legacy) chain', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-legacy-frozen-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'legacy', ownerSessionId: 's' }, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await seedLegacyChainForDispatch(store, 'ch_disp_legacy', 'legacy');
       expect(chain.executionContractVersion).toBeNull();
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const task = await svc.createTask({ chainId: chain.id, title: 'legacy w', assignee: 'w', mode: 'kb' }, 'v');
+      // Legacy chain is read-only: task identity is persisted as a historical fact,
+      // not minted through createTask (which now rejects non-V2 chains).
+      const task = {
+        id: 't_disp_legacy', chainId: chain.id, title: 'legacy w', body: '',
+        assignee: 'w', status: 'todo', mode: 'kb', priority: 1,
+        parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [],
+        sessionId: 'kbn-t_disp_legacy', reworkOfTaskId: null, resumeSessionId: null,
+        reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+      };
+      await store.append({
+        chainId: chain.id, taskId: task.id, kind: 'task/created',
+        payload: { ...task }, author: 'v', at: Date.now(),
+      });
+      await svc.snapshot();
 
       const dispatched: string[] = [];
       const dispatcher = makeDispatcher(svc, {
@@ -443,10 +497,9 @@ describe('Dispatcher', () => {
   it('startup reconcile converges orphan running tasks to blocked with system comment (G), idempotent', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-orphan-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_disp_orphan', workspaceDir: dir });
       // 孤儿 running：上次进程派发后会话中断遗留（状态机无独立 claimed 态，claim 事件即 running）
       const orphan = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'orphan', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(orphan.id, 'system');
@@ -454,7 +507,12 @@ describe('Dispatcher', () => {
       const todo = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'todo', assignee: 'p', mode: 'openspec' }, 'v');
       const done = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'done', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(done.id, 'system');
-      await svc.completeTask(done.id, { summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: done.id });
+      // done 对照：直接记 history 事实，不走 completeTask（V2 P delivery 需活合同，非本用例关注点）
+      await store.append({
+        chainId: chain.id, taskId: done.id, kind: 'task/completed',
+        payload: { summary: 's' }, author: 'p', at: Date.now(),
+      });
+      await svc.snapshot();
       const blocked = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'blocked', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(blocked.id, 'system');
       await svc.blockTask(blocked.id, 'pre-existing block', 'system');
@@ -486,10 +544,9 @@ describe('Dispatcher', () => {
   it('startup reconcile skips running task whose host agent session is still live (hot-reload exemption)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-orphan-live-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_disp_live', workspaceDir: dir });
       // 热重载世界：dsh 插件重载重跑 startDispatcherInner → orphanReconciled 闸复位，
       // 但宿主 agents 注册表仍持有 kbn-<taskId> 的 live 会话（Task 2 同款探明）→ 卡不得被收敛
       const live = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'live', assignee: 'p', mode: 'openspec' }, 'v');
@@ -507,10 +564,9 @@ describe('Dispatcher', () => {
   it('startup reconcile converges running task when agents.get returns undefined (process restart: sessions dead)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-orphan-dead-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_disp_dead', workspaceDir: dir });
       const orphan = await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 'orphan', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(orphan.id, 'system');
       // 进程重启世界：agents 注册表随宿主进程消亡 → kbn-<taskId> 查不到 → 会话已死 → 收敛
@@ -624,10 +680,9 @@ describe('chain stall watchdog (防线①)', () => {
   it('零非终态任务 + 无在途唤醒 + 无新事件，持续 STALL_WATCHDOG_TICKS → 重唤醒', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'stallwd-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human'); // executing，零任务卡
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_stallwd_1', workspaceDir: dir }); // executing，零任务卡
       const wakes: string[] = [];
       const d = makeDispatcher(svc, { stateFile: join(dir, 'dispatcher-state.json'), stallProbe: probe('p', false, wakes) });
       for (let i = 0; i < STALL_WATCHDOG_TICKS; i++) await d.tick();
@@ -638,10 +693,9 @@ describe('chain stall watchdog (防线①)', () => {
   it('链上有新事件 / 在途唤醒 / 非终态任务 → 不计停滞', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'stallwd2-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_stallwd_2', workspaceDir: dir });
       await createDownstreamFixtureTask(svc, { chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v'); // 非终态任务卡
       const wakes: string[] = [];
       const d = makeDispatcher(svc, { stateFile: join(dir, 'dispatcher-state.json'), stallProbe: probe('p', false, wakes) });
@@ -653,10 +707,9 @@ describe('chain stall watchdog (防线①)', () => {
   it('重唤醒 STALL_WATCHDOG_REWAKE_LIMIT 次仍停滞 → [create-failed] 评论（有锚点卡时）+ chain/blocked 终态', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'stallwd3-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await setupExecutingV2Chain(store, svc, { id: 'ch_stallwd_3', workspaceDir: dir });
       const wakes: string[] = [];
       const d = makeDispatcher(svc, { stateFile: join(dir, 'dispatcher-state.json'), stallProbe: probe('p', false, wakes) });
       for (let i = 0; i < STALL_WATCHDOG_TICKS * (STALL_WATCHDOG_REWAKE_LIMIT + 1); i++) await d.tick();
