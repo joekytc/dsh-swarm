@@ -12,7 +12,6 @@ import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import type { Handoff, Task } from '../../src/domain/types.js';
 import type { Actor } from '../../src/domain/permissions.js';
 import { runTddCommand, type ShellRunExec } from '../../src/services/shell-runner.js';
-import { evaluateTddGate } from '../../src/domain/gate-policy.js';
 import { createContractProductionExecution } from '../../src/services/contract-production.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
 import { evaluateChecklistLifecycle } from '../../src/services/checklist-lifecycle.js';

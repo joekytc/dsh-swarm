@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { isSafeBranchName } from '../domain/gate-policy.js';
+import { isSafeBranchName } from '../domain/branch-name.js';
 
 export interface GitRun { (args: string[], cwd: string): string }
 

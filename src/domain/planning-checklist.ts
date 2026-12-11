@@ -2,7 +2,7 @@
 import type { SpecCardAttachment, SpecCardSections } from './types.js';
 import { validatePrefetchManifest, type PrefetchManifest } from './prefetch-manifest.js';
 import { buildChainTitle } from './kanban-service.js';
-import { isSafeBranchName } from './gate-policy.js';
+import { isSafeBranchName } from './branch-name.js';
 import { activeTddCommand, formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
 import { formatCapabilitySnapshot, MCP_SERVERS, validateCapabilitySnapshot, type CapabilitySnapshot, type McpServer } from './capability.js';
 import { validatePolicy } from './contract-policy.js';

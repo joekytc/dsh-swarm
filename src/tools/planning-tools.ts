@@ -31,7 +31,7 @@ import type { V2AdmissionMode } from '../domain/execution-contract-version.js';
 import { buildPlanningPolicyCandidate } from '../domain/planning-policy-candidate.js';
 import { planningDraftSnapshot } from '../services/planning-start-confirmation.js';
 import { replaceTemporaryChecklist, withPlanningChecklistWrite } from '../services/planning-checklist-io.js';
-import { isSafeBranchName } from '../domain/gate-policy.js';
+import { isSafeBranchName } from '../domain/branch-name.js';
 import { checklistTitleFileName, isTemporaryChecklistRef } from '../wiki/page-path.js';
 
 function isLocalChecklistRef(ref: string): boolean {

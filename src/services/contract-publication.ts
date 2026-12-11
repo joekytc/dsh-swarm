@@ -29,7 +29,7 @@ import { WikiError } from '../wiki/wiki-vault-client.js';
 import { resolveChecklistLinkPath, stripLinkedBlock, withChecklistBackLink } from '../wiki/kb-linkage.js';
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
 import { publicationBodyDigests } from '../domain/publication-body.js';
-import { isSafeBranchName } from '../domain/gate-policy.js';
+import { isSafeBranchName } from '../domain/branch-name.js';
 import { redactGitError } from '../dispatcher/merge-git.js';
 import { resolveApprovedTargetBranch, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree } from './worktree-binding.js';

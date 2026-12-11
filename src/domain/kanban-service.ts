@@ -26,7 +26,7 @@ import { resolveReviewTarget } from './review-target.js';
 import { resolveDeliveryContractContext, resolveReviewDeliveryContext, resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { coerceTransportTypes, type TransportCoercion } from './transport-coercion.js';
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
-import { isSafeBranchName } from './gate-policy.js';
+import { isSafeBranchName } from './branch-name.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
 import { canonicalDigest, certifiesAssessmentCategory, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import {

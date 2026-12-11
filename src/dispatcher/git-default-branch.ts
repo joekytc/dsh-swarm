@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { isSafeBranchName } from '../domain/gate-policy.js';
+import { isSafeBranchName } from '../domain/branch-name.js';
 
 export interface GitDefaultBranchRun { (args: string[], cwd: string): string }
 
