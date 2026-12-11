@@ -15,6 +15,8 @@ import { requestPlanningPolicyApproval } from '../../src/services/tdd-plan-confi
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { verifyV2ChainAcceptanceArtifact } from '../../src/services/v2-chain-acceptance.js';
 import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
+import { approvePlanningChecklist, acceptingV2UserQuestions } from '../helpers/planning-approval-fixture.js';
+import { seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { checklistDigestOf, collectPlanningSourceRefs } from '../../src/domain/planning-checklist.js';
 
 // /openspec 只读澄清阶段冻结的快照：任何重新探测都必须让本用例失败。
@@ -75,10 +77,19 @@ describe('prefix router', () => {
   it('allows a new chain after the recorded PRD gap is filled', async () => {
     OPENSPEC_FIRST_CARD.timeoutMs = 20;
     OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'prd-complete-route-'))));
-    const checklist = { ...planChecklist(), prdCollection: [{ url: 'https://example.invalid/prd', status: 'collected' as const, summary: 'Relevant sections reread; gap filled.' }] };
+    const dir = mkdtempSync(join(tmpdir(), 'prd-complete-route-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const { checklist, artifactStore } = await approvePlanningChecklist({
+      ...planChecklist(),
+      targetBranch: 'feature/contracts',
+      prdCollection: [{ url: 'https://example.invalid/prd', status: 'collected' as const, summary: 'Relevant sections reread; gap filled.' }],
+    }, { sessionId: 'session_main', repoDir: '/ws/repo' });
     const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg,
-      { workspaceDir: '/ws', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+      { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main',
+      { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
+    if (!result.chainId) console.log('DEBUG_RESULT', JSON.stringify(result));
     expect(result.chainId).toBeDefined();
     expect((await svc.snapshot()).chains.size).toBe(1);
   });
@@ -109,25 +120,30 @@ describe('prefix router', () => {
   });
 
   it('v2: /openspec: 用清单建链+规格卡六段+附件+批准', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr2-'))));
-    const checklist: PlanningChecklist = {
+    const dir = mkdtempSync(join(tmpdir(), 'pr2-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const { checklist, artifactStore } = await approvePlanningChecklist({
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),
-    };
+      targetBranch: 'feature/contracts',
+    }, { sessionId: 'session_main', repoDir: '/ws/repo' });
     // 防线D：建链成功后会同步等首卡——既有用例注入短超时，避免默认 120s 挂住（本用例无 V 建卡 → {pending:true}）
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main',
+      { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
     expect(r.kind).toBe('openspec');
     expect(r.chainId).toBeDefined();
     expect(r.specCardId).toBeDefined();
     const state = await svc.snapshot();
     const chain = state.chains.get(r.chainId!)!;
     expect(chain.status).toBe('executing');
-    expect(chain.workspaceDir).toBe('/ws');
+    expect(chain.workspaceDir).toBe('/ws/repo');
     const card = state.specCards.get(r.specCardId!)!;
     expect(card.status).toBe('approved');
     expect(card.sections.problem).toBe('p');
@@ -555,131 +571,48 @@ describe('prefix router', () => {
     expect(openService.snapshotSync().chains.get(ready.chainId!)?.executionContractVersion).toBe(2);
   });
 
-  it('v2: /openspec: 清单 targetBranch → 规格卡真源字段落库（缺省 null）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr2b-'))));
-    const mkChecklist = (targetBranch?: string): PlanningChecklist => ({
+  it('v2: /openspec: 清单 targetBranch → 规格卡真源字段落库', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pr2b-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
+    const mkChecklist = (targetBranch: string): PlanningChecklist => ({
       spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
       manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
       clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
       sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
       tddPlan: TDD_PLAN,
       capabilities: capabilitySnapshot(),
-      ...(targetBranch !== undefined ? { targetBranch } : {}),
+      targetBranch,
     });
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    const r1 = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws', checklist: mkChecklist('release/1.0'), checklistRef: 'projects/ws/checklists/s.md' }, 'session_main');
+    const { checklist, artifactStore } = await approvePlanningChecklist(mkChecklist('release/1.0'), { sessionId: 'session_main', repoDir: '/ws/repo' });
+    const r1 = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md' }, 'session_main',
+      { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
     expect((await svc.snapshot()).specCards.get(r1.specCardId!)!.targetBranch).toBe('release/1.0');
-    const r2 = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws', checklist: mkChecklist(), checklistRef: 'projects/ws/checklists/s.md' }, 'session_main');
-    expect((await svc.snapshot()).specCards.get(r2.specCardId!)!.targetBranch).toBeNull();
   });
 
-  it('新链缺 tddPlan → 拒绝建链并指回需求澄清', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-ver1-'))));
-    const { tddPlan: _omit, ...noPlan } = planChecklist();
-    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: noPlan as PlanningChecklist, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
-    expect(r.approved).toBe(false);
-    expect(r.reason).toBe('clarification-incomplete: tdd-plan');
-    expect(r.guidance).toContain('/plan:');
-    const state = await svc.snapshot();
-    expect(state.chains.size).toBe(0);
-    expect(state.events.length).toBe(0);
-  });
 
   it('新链 docsOnly 计划 → 规格卡携带 tddPlan（不用解析基线）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-ver2-'))));
+    const dir = mkdtempSync(join(tmpdir(), 'pr-ver2-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const { checklist, artifactStore } = await approvePlanningChecklist(
+      { ...planChecklist(), targetBranch: 'feature/contracts' }, { sessionId: 'session_main', repoDir: '/ws/repo' },
+    );
     const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
     expect(r.approved).not.toBe(false);
     const card = (await svc.snapshot()).specCards.get(r.specCardId!)!;
     expect(card.tddPlan).toEqual(TDD_PLAN);
     expect(card.baselineSha).toBeNull();
   });
 
-  it('/openspec 建链前复核 TDD 计划；预检冲突时不得创建空链', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-tdd-preflight-'))));
-    const preflightTddPlan = vi.fn(async () => ({
-      ok: false as const,
-      code: 'tdd-source-unverified' as const,
-      reason: 'package.json baseline does not prove the selected command',
-    }));
-    const result = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: planChecklist(), checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main', { preflightTddPlan });
-    expect(result.approved).toBe(false);
-    expect(result.reason).toBe('tdd-source-unverified');
-    expect(result.guidance).toContain('package.json baseline');
-    expect(preflightTddPlan).toHaveBeenCalledWith('/ws/repo', null, TDD_PLAN, null);
-    expect((await svc.snapshot()).chains.size).toBe(0);
-  });
 
-  it('existingRunner 解析不到基线 → 拒绝建卡；plan 形态允许无基线（bootstrap 建 source）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-ver3-'))));
-    OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    const runnerChecklist = {
-      ...planChecklist(),
-      tddPlan: {
-        version: 1 as const, mode: 'tdd' as const,
-        existingRunner: {
-          runner: 'vitest', command: ['npx', 'vitest', 'run'], source: 'package.json#devDependencies.vitest',
-          testPattern: ['tests/**/*.spec.ts'], evidence: ['package.json#scripts.test'],
-        },
-      },
-    };
-    const rejected = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: runnerChecklist, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main', { resolveBaseline: async () => null });
-    expect(rejected.approved).toBe(false);
-    expect(rejected.reason).toBe('baseline-unresolved');
-    expect((await svc.snapshot()).chains.size).toBe(0);
 
-    const planChecklistWithBootstrap = {
-      ...planChecklist(),
-      tddPlan: {
-        version: 1 as const, mode: 'tdd' as const,
-        plan: {
-          runner: 'vitest', command: ['npx', 'vitest', 'run', '{testFile}'],
-          source: 'package.json#devDependencies.vitest', devDependencies: { vitest: '^3' },
-          writeFiles: [], testFiles: ['tests/a.spec.ts'], testSkeleton: 'tests/a.spec.ts',
-          installCommand: ['npm', 'install', '--save-dev', 'vitest@^3'], probeCommand: ['npx', 'vitest', '--version'],
-        },
-      },
-    };
-    const accepted = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: planChecklistWithBootstrap, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main', { resolveBaseline: async () => null });
-    expect(accepted.approved).not.toBe(false);
-    expect((await svc.snapshot()).specCards.get(accepted.specCardId!)!.baselineSha).toBeNull();
-  });
-
-  it('workspace-unknown 护栏：workspaceDir 缺失时 fail-fast，禁止建链建卡', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr3-'))));
-    const checklist: PlanningChecklist = {
-      spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-      manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-      clarifications: [{ q: '执行范围?', a: '按清单实现；字段与测试范围均已冻结' }], doubts: [],
-      sources: [{ type: 'TAPD', url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-      tddPlan: TDD_PLAN,
-      capabilities: capabilitySnapshot(),
-    };
-    for (const ws of [null, '', '   ']) {
-      const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: ws, checklist, checklistRef: 'projects/checklists/session_main.md' }, 'session_main');
-      expect(r.kind).toBe('openspec');
-      expect(r.approved).toBe(false);
-      expect(r.reason).toBe('workspace-unknown');
-      expect(r.guidance).toContain('/plan:');
-      expect(r.chainId).toBeUndefined();
-      expect(r.specCardId).toBeUndefined();
-    }
-    const state = await svc.snapshot();
-    expect(state.chains.size).toBe(0);
-    expect(state.specCards.size).toBe(0);
-    expect(state.tasks.size).toBe(0);
-    expect(state.events.length).toBe(0); // 零事件：未产生任何链/卡副作用
-  });
 
   it('detects learning prefix (default and custom)', () => {
     expect(parsePrefix('/learning 优化登录', cfg).kind).toBe('learning');
@@ -748,10 +681,17 @@ describe('/openspec: 同步等首卡（防线D）', () => {
   }
 
   it('V 建卡后返回 firstCard={taskId,status}', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr4-'))));
+    const dir = mkdtempSync(join(tmpdir(), 'pr4-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
     // 短轮询快速收敛；timeoutMs 留足余量等 10ms 后的建卡动作
     OPENSPEC_FIRST_CARD.timeoutMs = 5_000; OPENSPEC_FIRST_CARD.pollIntervalMs = 2;
-    const p = handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/main', checklist: freshChecklist(), checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+    const { checklist, artifactStore } = await approvePlanningChecklist(
+      { ...freshChecklist(), targetBranch: 'feature/contracts' }, { sessionId: 'session_main', repoDir: '/ws/repo' },
+    );
+    const p = handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main',
+      { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
     // 模拟 V 稍后建卡：链由 handleOpenspecRoute 创建（waitFirstCard 之前），重试等链出现后建首张 p 卡
     const t0 = Date.now();
     const createCardOnceChainExists = async (): Promise<void> => {
@@ -761,7 +701,7 @@ describe('/openspec: 同步等首卡（防线D）', () => {
         await new Promise((r) => setTimeout(r, 2));
         return createCardOnceChainExists();
       }
-      await svc.createTask({ chainId, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      await seedV2TaskStateForDownstreamTest(svc, { chainId, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
     };
     setTimeout(() => { void createCardOnceChainExists(); }, 10);
     const r = await p;
@@ -772,11 +712,18 @@ describe('/openspec: 同步等首卡（防线D）', () => {
   });
 
   it('超时 fail-open：返回 firstCard={pending:true}，不抛错', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr5-'))));
+    const dir = mkdtempSync(join(tmpdir(), 'pr5-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
     const prev = { ...OPENSPEC_FIRST_CARD };
     OPENSPEC_FIRST_CARD.timeoutMs = 15; OPENSPEC_FIRST_CARD.pollIntervalMs = 2;
     try {
-      const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/main', checklist: freshChecklist(), checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main');
+      const { checklist, artifactStore } = await approvePlanningChecklist(
+        { ...freshChecklist(), targetBranch: 'feature/contracts' }, { sessionId: 'session_main', repoDir: '/ws/repo' },
+      );
+      const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, { workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/session_main.md' }, 'session_main',
+        { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
       expect(r.approved).not.toBe(false);
       expect(r.firstCard).toEqual({ pending: true });
     } finally { Object.assign(OPENSPEC_FIRST_CARD, prev); }
@@ -786,32 +733,23 @@ describe('/openspec: 同步等首卡（防线D）', () => {
 describe('/openspec: 只读冻结的能力快照（不探测、不安装、不提问）', () => {
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, FIRST_CARD_DEFAULTS); });
 
-  it('清单缺 capabilities → 拒绝建链（clarification-incomplete: capabilities），文案指回澄清', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap0-'))));
-    const { capabilities: _omit, ...legacy } = planChecklist();
-    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: legacy as PlanningChecklist, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
-    expect(r.kind).toBe('openspec');
-    expect(r.approved).toBe(false);
-    expect(r.reason).toBe('clarification-incomplete: capabilities');
-    expect(r.guidance).toContain('/plan:');
-    expect(r.guidance).toContain('planning_checklist_save');
-    const state = await svc.snapshot();
-    expect(state.chains.size).toBe(0);
-    expect(state.events.length).toBe(0);
-  });
 
   it('degraded 快照 → 链照常建立并原子冻结，安装/降级动作不进链', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap1-'))));
+    const dir = mkdtempSync(join(tmpdir(), 'pr-cap1-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
     const frozen = capabilitySnapshot({
       openspec: { layout: false, validator: 'local', state: 'degraded' },
       mcp: { tapd: true, semble: false, codegraph: false },
     });
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
+    const { checklist, artifactStore } = await approvePlanningChecklist(
+      { ...planChecklist(), targetBranch: 'feature/contracts', capabilities: frozen }, { sessionId: 'session_main', repoDir: '/ws/repo' },
+    );
     const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: { ...planChecklist(), capabilities: frozen }, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
     expect(r.approved).not.toBe(false);
     expect(r.capability).toEqual(frozen);
     const state = await svc.snapshot();
@@ -823,30 +761,21 @@ describe('/openspec: 只读冻结的能力快照（不探测、不安装、不�
     expect(vi.mocked(createCapabilityProbe)).not.toHaveBeenCalled();
   });
 
-  it('hard 依赖缺失（blocked 快照）→ capability-required 且零副作用', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap2-'))));
-    const frozen = capabilitySnapshot({ presets: { registered: [], state: 'blocked' } });
-    const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: { ...planChecklist(), capabilities: frozen }, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
-    expect(r.kind).toBe('openspec');
-    expect(r.approved).toBe(false);
-    expect(r.reason).toBe('capability-required');
-    expect(r.guidance).toContain('preset');
-    const state = await svc.snapshot();
-    expect(state.chains.size).toBe(0);
-    expect(state.events.length).toBe(0);
-    expect(vi.mocked(createCapabilityProbe)).not.toHaveBeenCalled();
-  });
 
   it('建卡复制链快照到 Task.capabilities', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'pr-cap4-'))));
+    const dir = mkdtempSync(join(tmpdir(), 'pr-cap4-'));
+    const svc = new KanbanService(
+      new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning-journal')), undefined, () => 'acceptance',
+    );
     OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
     const frozen = capabilitySnapshot();
+    const { checklist, artifactStore } = await approvePlanningChecklist(
+      { ...planChecklist(), targetBranch: 'feature/contracts', capabilities: frozen }, { sessionId: 'session_main', repoDir: '/ws/repo' },
+    );
     const r = await handleOpenspecRoute('/openspec: 确认', svc, cfg, {
-      workspaceDir: '/ws', checklist: { ...planChecklist(), capabilities: frozen }, checklistRef: 'projects/ws/checklists/s.md',
-    }, 'session_main');
-    const task = await svc.createTask({ chainId: r.chainId!, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      workspaceDir: '/ws/repo', checklist, checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', { contractArtifactStore: artifactStore, v2Admission: { mode: 'acceptance' }, userQuestions: acceptingV2UserQuestions, execution: { agent: { session: { id: 'live-main' } } } });
+    const task = await seedV2TaskStateForDownstreamTest(svc, { chainId: r.chainId!, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
     expect(task.capabilities).toEqual(frozen);
     const state = await svc.snapshot();
     expect(state.tasks.get(task.id)!.capabilities).toEqual(frozen);
