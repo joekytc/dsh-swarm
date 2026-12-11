@@ -11,6 +11,7 @@ import { buildRepoSlug } from '../../src/domain/memory.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import { installRoleTools } from '../../src/roles/toolsets.js';
 import type { ConfigProvider } from '../../src/services/config-provider.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from './v2-admission-fixture.js';
 
 type ToolExecution = { name?: string; arguments?: unknown; agent?: unknown };
 type ToolGuard = (execution: ToolExecution) => string | undefined;
@@ -50,19 +51,21 @@ export async function contractCompositionFixture(
   const previousDshHome = process.env.DSH_HOME;
   process.env.DSH_HOME = dir;
 
-  const seedService = new KanbanService(new FileEventStore(dir));
-  const chain = await seedService.createChain({
+  const store = new FileEventStore(dir);
+  const chain = await seedControlledV2Chain(store, {
+    id: `ch_composition_${Date.now()}`,
     title: 'publication guard fixture',
     ownerSessionId: 'session_main',
     workspaceDir: dir,
-  }, 'human');
-  const parent = phase === 'unknown' ? undefined : await seedService.createTask({
+  });
+  const seedService = new KanbanService(store);
+  const parent = phase === 'unknown' ? undefined : await seedV2TaskStateForDownstreamTest(seedService, {
     chainId: chain.id,
     title: phase === 'w2' ? 'P plan' : 'D delivery',
     assignee: phase === 'w2' ? 'p' : 'd',
     mode: phase === 'w2' ? 'openspec' : 'execute',
   }, 'v');
-  const task = await seedService.createTask({
+  const task = await seedV2TaskStateForDownstreamTest(seedService, {
     chainId: chain.id,
     title: phase === 'w2' ? 'W2 publication' : phase === 'w3' ? 'W3 publication' : 'W unknown phase',
     assignee: 'w',

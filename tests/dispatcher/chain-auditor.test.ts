@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ChainAuditor } from '../../src/dispatcher/chain-auditor.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 
 describe('ChainAuditor (D23 链完成验收核对)', () => {
   let dir: string;
@@ -16,17 +17,13 @@ describe('ChainAuditor (D23 链完成验收核对)', () => {
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'auditor-'));
     wsRoot = join(dir, 'workspaces');
-    svc = new KanbanService(new FileEventStore(join(dir, 'events')));
+    svc = v2FixtureService(new FileEventStore(join(dir, 'events')));
     const chain = await svc.createChain({ title: 'audit', ownerSessionId: 's' }, 'human');
     chainId = chain.id;
     const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
     await svc.approveSpecCard(card.id, 'human');
     const d = await svc.createTask({ chainId, title: 'd', assignee: 'd', mode: 'align' }, 'v');
-    await svc.claimTask(d.id, 'system');
-    await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'] }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
     const w3 = await svc.createTask({ chainId, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
-    await svc.claimTask(w3.id, 'system');
-    await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://x', page_path: '/kb/x' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
     taskIds = [d.id, w3.id];
   });
 

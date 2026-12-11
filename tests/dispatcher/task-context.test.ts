@@ -4,9 +4,42 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
+import { v2FixtureService, type V2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
+
+const CONTRACT_STACK_KEYS = new Set([
+  'chain-1', 'policy-1', 'plan-1', 'approval-1', 'request-1',
+]);
+
+function bindContractIndex(index: ReturnType<typeof createContractExecutionFixture>['index'], chainId: string) {
+  if (index.active.has(chainId)) return index;
+  const rebindKey = (value: string) => value.startsWith('chain-1:')
+    ? `${chainId}:${value.slice('chain-1'.length)}`
+    : value;
+  const active = index.active.get('chain-1');
+  if (active) {
+    index.active.delete('chain-1');
+    index.active.set(chainId, active);
+  }
+  for (const key of [...index.budgetLimits.keys()]) {
+    if (!key.startsWith('chain-1:')) continue;
+    index.budgetLimits.set(rebindKey(key), index.budgetLimits.get(key)!);
+    index.budgetLimits.delete(key);
+  }
+  for (const key of [...index.obligationBindings.keys()]) {
+    if (!key.startsWith('chain-1:')) continue;
+    index.obligationBindings.set(rebindKey(key), index.obligationBindings.get(key)!);
+    index.obligationBindings.delete(key);
+  }
+  return index;
+}
+
+async function contractState(service: V2FixtureService, chainId: string) {
+  const state = await service.snapshot();
+  state.contracts = bindContractIndex(createContractExecutionFixture().index, chainId);
+  return state;
+}
 
 let previousDshHome: string | undefined;
 let isolatedDshHome: string;
@@ -52,7 +85,7 @@ describe('tdd plan projection', () => {
 
   async function chainWith(tddPlan: unknown, capabilities: unknown = null) {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-tdd-'));
-    const service = new KanbanService(new FileEventStore(dir));
+    const service = v2FixtureService(new FileEventStore(dir));
     const chain = await service.createChain({ title: 'tdd', ownerSessionId: 's', workspaceDir: '/repo', capabilities: capabilities as never }, 'human');
     const card = await service.createSpecCard(chain.id, {
       problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
@@ -67,7 +100,7 @@ describe('tdd plan projection', () => {
     const { dir, service, chain } = await chainWith(existing);
     try {
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
-      const context = buildContext(configProvider(), d, await service.snapshot(), false);
+      const context = buildContext(configProvider(), d, await contractState(service, chain.id), false);
       expect(context).toContain('## TddPlan (approved verification goals and scope)');
       expect(context).toContain('mode=tdd runner=vitest command="npx vitest run" source=package.json#devDependencies.vitest');
       expect(context).toContain('测试目标、验证层次与批准范围保持不变');
@@ -185,7 +218,7 @@ describe('task context', () => {
   it('fails closed before v2 prompt fallback when the v2 resolver is unavailable', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-v2-guard-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'v2 guard', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
       const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
       const state = await service.snapshot();
@@ -199,7 +232,7 @@ describe('task context', () => {
   it('uses the rework relationship to keep current D duties distinct from an initial card', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-rework-legacy-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'rework', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
       const task = await service.createTask({ chainId: chain.id, title: 'D rework', assignee: 'd', mode: 'execute' }, 'v');
       const rework = { ...task, reworkOfTaskId: 'source-d', body: '## 本轮修复清单\nFIX_CURRENT_CRITERION' };
@@ -217,7 +250,7 @@ describe('task context', () => {
   it('keeps prompt exact-output required keys inside properties and out of the downstream-only set', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-d-schema-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'D schema', ownerSessionId: 's', checklistContractVersion: 1 }, 'human');
       const task = await service.createTask({ chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
       const prompt = buildContext(
@@ -250,7 +283,7 @@ describe('task context', () => {
   it('keeps checklist_contract conditional on the persisted chain version for P prompts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-p-checklist-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const provider = { mode: 'remote', getEffective: () => ({}) } as unknown as Parameters<typeof buildContext>[0];
       for (const version of [1, null] as const) {
         const chain = await service.createChain({
@@ -275,7 +308,7 @@ describe('task context', () => {
   it('uses D references plus repair delta instead of replaying full source context', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-progressive-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'D context', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
       await service.createSpecCard(chain.id, {
         problem: 'One sentence problem', solution: 'FULL_SPEC_SOLUTION_SHOULD_STAY_LAZY',
@@ -364,7 +397,7 @@ describe('task context', () => {
     // different, older section and keeps its own behaviour.
     const dir = mkdtempSync(join(tmpdir(), 'task-context-pt-advice-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({
         title: 'D advice', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
       }, 'human');
@@ -397,7 +430,7 @@ describe('task context', () => {
   it('resume delta omits the Progress section but keeps decisions, last failure and gate evidence', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-resume-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'resume', ownerSessionId: 's' }, 'human');
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
@@ -426,7 +459,7 @@ describe('task context', () => {
   it('PT parent handoff uses artifact and decision metadata without replaying the long plan summary', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-pt-parent-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'PT context', ownerSessionId: 's' }, 'human');
       const p = await service.createTask({ chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
       const pt = await service.createTask({ chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan', parents: [p.id], body: 'PT_TASK_DELTA' }, 'v');
@@ -465,7 +498,7 @@ describe('task context', () => {
   it('DT parent handoff keeps all reviewable branch, worktree, file, commit and test evidence without summary duplication', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-parent-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT context', ownerSessionId: 's' }, 'human');
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
@@ -505,7 +538,7 @@ describe('task context', () => {
   it('summarizes only the latest system gate event for each direct D execute parent', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gates-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT gate evidence', ownerSessionId: 's' }, 'human');
       const firstD = await service.createTask({ chainId: chain.id, title: 'First D parent', assignee: 'd', mode: 'execute' }, 'v');
       const secondD = await service.createTask({ chainId: chain.id, title: 'Second D parent', assignee: 'd', mode: 'execute' }, 'v');
@@ -535,7 +568,7 @@ describe('task context', () => {
   it('excludes non-system, non-parent and cross-chain gate events', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-scope-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT gate scope', ownerSessionId: 's' }, 'human');
       const d = await service.createTask({ chainId: chain.id, title: 'D parent', assignee: 'd', mode: 'execute' }, 'v');
       const unrelatedD = await service.createTask({ chainId: chain.id, title: 'Unrelated D', assignee: 'd', mode: 'execute' }, 'v');
@@ -562,7 +595,7 @@ describe('task context', () => {
   ])('marks %s as unverified', async (_label, gateEvents) => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-unverified-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT missing gate event', ownerSessionId: 's' }, 'human');
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
@@ -590,7 +623,7 @@ describe('task context', () => {
   it('does not expose gate detail, reason, output tail or raw command output in DT context', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-gate-redaction-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT gate redaction', ownerSessionId: 's' }, 'human');
       const d = await service.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
       const dt = await service.createTask({ chainId: chain.id, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: [d.id] }, 'v');
@@ -622,7 +655,7 @@ describe('task context', () => {
   ] as const)('DT resolves managed review base from %s', async (_case, specBranch, dBody, expectedBranch, expectedSource) => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-branch-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT target branch', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
       const card = await service.createSpecCard(chain.id, {
         problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
@@ -648,7 +681,7 @@ describe('task context', () => {
   it('DT blocks for target-branch-unresolved instead of guessing when SpecCard and D parent omit it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-dt-branch-missing-'));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: 'DT missing target branch', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
       const card = await service.createSpecCard(chain.id, {
         problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
@@ -677,7 +710,7 @@ describe('task context', () => {
   ] as const)('%s rework context retains the complete approved spec basis', async (assignee, mode) => {
     const dir = mkdtempSync(join(tmpdir(), `task-context-${assignee}-spec-`));
     try {
-      const service = new KanbanService(new FileEventStore(dir));
+      const service = v2FixtureService(new FileEventStore(dir));
       const chain = await service.createChain({ title: `${assignee} rework spec`, ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
       const card = await service.createSpecCard(chain.id, {
         problem: 'APPROVED_PROBLEM_FACT', solution: 'APPROVED_SOLUTION_FACT', user_stories: ['APPROVED_USER_STORY_FACT'],
@@ -704,7 +737,7 @@ describe('D delivery field source facts', () => {
 
   async function dChainWithTargetBranch(targetBranch: string | null) {
     const dir = mkdtempSync(join(tmpdir(), 'task-context-d-source-'));
-    const service = new KanbanService(new FileEventStore(dir));
+    const service = v2FixtureService(new FileEventStore(dir));
     const chain = await service.createChain(
       { title: 'd source', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
     const card = await service.createSpecCard(chain.id, {

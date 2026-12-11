@@ -9,10 +9,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 
 async function runningTask() {
   const dir = mkdtempSync(join(tmpdir(), 'wd-'));
-  const svc = new KanbanService(new FileEventStore(dir));
+  const svc = v2FixtureService(new FileEventStore(dir));
   const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
@@ -45,7 +46,7 @@ describe('Watchdog', () => {
       const wd = new Watchdog(svc, { staleTimeoutSeconds: 60, maxRetries: 3 });
       await wd.tick(Date.now() + 200_000); // 200s 前最后心跳
       const state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('failed');
+      expect(state.tasks.get(t.id)!.status).toBe('blocked');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
