@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { MemoryReviewArtifacts, reviewCompletionFixture, type ReviewCompletionFixture } from '../helpers/contract-review-completion-fixture.js';
 import { reviewTask, taskCreatedEvent } from '../helpers/contract-review-flow-fixture.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
@@ -141,8 +142,8 @@ async function freshChain(workspaceDir = '/ws/main') {
   fakeV.lastCreated = { assignee: '', mode: '', taskId: '' };
   fakeV.lastContext = '';
   const dir = mkdtempSync(join(tmpdir(), 'vorch-'));
-  const svc = new KanbanService(new FileEventStore(dir));
-  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir }, 'human');
+  const svc = v2FixtureService(new FileEventStore(dir));
+  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir, capabilities: syntheticCapabilitySnapshot(workspaceDir) }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   return { svc, dir, chain, card };
 }
@@ -2303,7 +2304,13 @@ function deliveryMeta(assignee: string, mode: string): Record<string, unknown> {
 async function completeBy(svc: KanbanService, assignee: string, mode: string) {
   const t = [...(await svc.snapshot()).tasks.values()].find((x) => x.assignee === assignee && x.mode === mode && x.status !== 'done')!;
   await svc.claimTask(t.id, 'system');
-  await svc.completeTask(t.id, { summary: 'done', metadata: deliveryMeta(assignee, mode), completedAt: 0 }, assignee as never, { boundTaskId: t.id });
+  // 编排用例只验证相位推进：历史卡完成事实直接落事件，不重复交付合同校验。
+  await (svc as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit({
+    chainId: t.chainId, taskId: t.id, kind: 'task/completed',
+    payload: { summary: 'done', metadata: deliveryMeta(assignee, mode), completedAt: 0 },
+    author: assignee, at: Date.now(),
+  });
+  await svc.snapshot();
   return t;
 }
 
@@ -2313,7 +2320,11 @@ async function completePWithPtDecision(svc: KanbanService, needed: boolean, reas
   await svc.claimTask(t.id, 'system');
   const meta: Record<string, unknown> = { artifacts_path: '/ws/plan.md', pt_decision: { needed } };
   if (needed) meta['pt_decision'] = { needed, reason: reason ?? '涉及多模块接口改动' };
-  await svc.completeTask(t.id, { summary: 'plan', metadata: meta, completedAt: 0 }, 'p', { boundTaskId: t.id });
+  await (svc as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit({
+    chainId: t.chainId, taskId: t.id, kind: 'task/completed',
+    payload: { summary: 'plan', metadata: meta, completedAt: 0 }, author: 'p', at: Date.now(),
+  });
+  await svc.snapshot();
   return t;
 }
 
@@ -2843,8 +2854,8 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
   it('D phase context carries the frozen tdd plan for the D card body', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vorch-tdd-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'tdd', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+      const svc = v2FixtureService(new FileEventStore(dir));
+      const chain = await svc.createChain({ title: 'tdd', ownerSessionId: 's', workspaceDir: '/ws/main', capabilities: syntheticCapabilitySnapshot('/ws/main') }, 'human');
       const plan = {
         version: 1 as const, mode: 'tdd' as const,
         existingRunner: {
@@ -3613,8 +3624,8 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
 
   it('attaches V session to chain workspace after create', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vorch-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+    const svc = v2FixtureService(new FileEventStore(dir));
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', capabilities: syntheticCapabilitySnapshot('/ws/main') }, 'human');
     const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
     await svc.approveSpecCard(card.id, 'human');
     const attaches: string[] = [];
@@ -4464,7 +4475,7 @@ describe('能力快照缺失（旧链/手工建链）', () => {
 
   it('链已带 capabilities → 不写 alarm', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'vorch-cap-'));
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const capabilities = resolveCapabilities({
       workspaceDir: '/ws/main', hasNodeToolchain: false,
       openspec: { cli: { present: false }, layout: true },
