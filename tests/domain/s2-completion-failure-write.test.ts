@@ -88,7 +88,7 @@ const SITES: Array<{ needle: string; category: FailureFactCategory; occurrences:
   { needle: "'contract-v2 gate unavailable: verified v2 gate integration is not wired'", category: 'runtime-assembly', occurrences: 2 },
   { needle: "'contract-v2 GREEN run set repeats a run reference'", category: 'correctable-input', occurrences: 1 },
   { needle: "'contract-v2 GREEN run set is not bound one-to-one to active automated items'", category: 'correctable-input', occurrences: 1 },
-  { needle: "'contract-v2 GREEN runs or TDD items do not cover the active plan'", category: 'correctable-input', occurrences: 1 },
+  { needle: "'contract-v2 GREEN runs, docs verifications or TDD items do not cover the active plan'", category: 'correctable-input', occurrences: 1 },
 ];
 
 describe('completion-check write sites carry their own signed fact', () => {

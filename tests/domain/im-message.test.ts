@@ -5,29 +5,57 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
-import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
+import type { BoardState, Handoff, KanbanEvent, Task } from '../../src/domain/types.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { buildCompletionMessage, buildBlockMessage, isFinalW3Completion, latestBlockedTasks, suggestionsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
+
+const messageStores = new WeakMap<KanbanService, FileEventStore>();
+let messageChainSequence = 0;
+
+async function seedMessageChain(svc: KanbanService, title: string) {
+  return seedControlledV2Chain(messageStores.get(svc)!, {
+    id: `ch_im_message_${++messageChainSequence}`, title, ownerSessionId: 's',
+  });
+}
+
+// Rendering consumes persisted facts; this fixture does not exercise admission,
+// role delivery gates, human acceptance or the production merge operation.
+async function seedMessageCompletion(svc: KanbanService, taskId: string, handoff: Handoff, author: string, context?: { boundTaskId: string }) {
+  if (context && context.boundTaskId !== taskId) throw new Error('message fixture task binding mismatch');
+  const store = messageStores.get(svc)!;
+  const task = svc.snapshotSync().tasks.get(taskId)!;
+  await store.append({ chainId: task.chainId, taskId, kind: 'task/completed', payload: { ...handoff }, author, at: handoff.completedAt });
+  await svc.snapshot();
+}
+
+async function seedMessageCloseout(svc: KanbanService, chainId: string) {
+  for (const kind of ['chain/executing', 'chain/merge-requested', 'chain/merge-confirmed', 'chain/completed'] as const) {
+    await messageStores.get(svc)!.append({ chainId, taskId: null, kind, payload: {}, author: 'system', at: Date.now() });
+  }
+  await svc.snapshot();
+}
 
 async function freshChain() {
   const dir = mkdtempSync(join(tmpdir(), 'im-msg-'));
-  const svc = new KanbanService(new FileEventStore(dir));
-  // 全链跑通（镜像 kanban-service.test.ts 主流程）：w1 → p → w2 → d → w3
-  const chain = await svc.createChain({ title: '【需求】测试链', ownerSessionId: 's' }, 'human');
-  const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-  await svc.approveSpecCard(card.id, 'human');
-  const w1 = await svc.createTask({ chainId: chain.id, title: 'w1 预取', assignee: 'w', mode: 'file' }, 'v');
+  const store = new FileEventStore(dir);
+  const svc = new KanbanService(store);
+  messageStores.set(svc, store);
+  const chain = await seedMessageChain(svc, '【需求】测试链');
+  await svc.snapshot();
+  // Historical delivery facts cover checklist/artifact rendering, not stage creation.
+  const w1 = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'w1 预取', assignee: 'w', mode: 'file' }, 'v');
   await svc.claimTask(w1.id, 'system');
-  await svc.completeTask(w1.id, { summary: 'facts', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: w1.id });
-  const p = await svc.createTask({ chainId: chain.id, title: 'p 计划', assignee: 'p', mode: 'openspec', parents: [w1.id] }, 'v');
+  await seedMessageCompletion(svc, w1.id, { summary: 'facts', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: w1.id });
+  const p = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'p 计划', assignee: 'p', mode: 'openspec', parents: [w1.id] }, 'v');
   await svc.claimTask(p.id, 'system');
-  await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-  const w2 = await svc.createTask({ chainId: chain.id, title: 'w2 知识同步', assignee: 'w', mode: 'kb', parents: [p.id] }, 'v');
+  await seedMessageCompletion(svc, p.id, { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+  const w2 = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'w2 知识同步', assignee: 'w', mode: 'kb', parents: [p.id] }, 'v');
   await svc.claimTask(w2.id, 'system');
-  await svc.completeTask(w2.id, { summary: 'sync', metadata: { kb_url: 'http://kb/1', page_path: 'projects/x/plan.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
-  const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute', parents: [w2.id] }, 'v');
+  await seedMessageCompletion(svc, w2.id, { summary: 'sync', metadata: { kb_url: 'http://kb/1', page_path: 'projects/x/plan.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+  const d = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute', parents: [w2.id] }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
-  const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 结果沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
+  await seedMessageCompletion(svc, d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'deadbeef', push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  const w3 = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'w3 结果沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
   return { svc, dir, chain, w3 };
 }
@@ -36,18 +64,25 @@ describe('buildCompletionMessage', () => {
   it('does not produce a completion report until a merge-confirmed chain/completed event', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
-      await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/result.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
-      const state = await svc.snapshot();
-      const pending = { ...state, chains: new Map(state.chains).set(chain.id, { ...state.chains.get(chain.id)!, status: 'awaiting-merge-confirm' as const }) };
+      await seedMessageCompletion(svc, w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/result.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      const store = messageStores.get(svc)!;
+      for (const kind of ['chain/executing', 'chain/merge-requested', 'chain/merge-confirmed'] as const) {
+        await store.append({ chainId: chain.id, taskId: null, kind, payload: {}, author: 'system', at: Date.now() });
+      }
+      const pending = await svc.snapshot();
+      expect(pending.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
       expect(isFinalW3Completion(pending, chain.id, w3.id)).toBe(false);
       expect(buildCompletionMessage(pending, chain.id, w3.id, Date.now())).toBeNull();
+      await store.append({ chainId: chain.id, taskId: null, kind: 'chain/completed', payload: {}, author: 'system', at: Date.now() });
+      expect(isFinalW3Completion(await svc.snapshot(), chain.id, w3.id)).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('W3 收尾 → 完成汇报（清单✅/产出/无关注点）', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
-      await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/result.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCompletion(svc, w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/result.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCloseout(svc, chain.id);
       const state: BoardState = await svc.snapshot();
       const msg = buildCompletionMessage(state, chain.id, w3.id, Date.now());
       expect(msg).toContain('【DSH 需求完成】【需求】测试链');
@@ -84,15 +119,15 @@ describe('buildCompletionMessage', () => {
     const { svc, dir } = await freshChain();
     try {
       // 新链场景：D 交付证据齐全，TDD 跳过声明仍作为人工关注点呈现。
-      const chain2 = await svc.createChain({ title: '【需求】关注链', ownerSessionId: 's' }, 'human');
-      const card2 = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card2.id, 'human');
-      const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
+      const chain2 = await seedMessageChain(svc, '【需求】关注链');
+      await svc.snapshot();
+      const d2 = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
-      const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
+      await seedMessageCompletion(svc, d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      const w3b = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
-      await svc.completeTask(w3b.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
+      await seedMessageCompletion(svc, w3b.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
+      await seedMessageCloseout(svc, chain2.id);
       await svc.auditWarning(chain2.id, [{ source: 'main-session-scan', detail: 'x', paths: ['/p'] }], 'system');
       const state = await svc.snapshot();
       const msg = buildCompletionMessage(state, chain2.id, w3b.id, Date.now());
@@ -104,20 +139,21 @@ describe('buildCompletionMessage', () => {
   });
 
   it('local 模式（kb_url 空）→ 无「KB 文档」行，保留「KB 页」行', async () => {
-    // local 交付契约（D5）：kb_url 空串合法仅在 strict local（kbUrlBase=''）下成立；
-    // 无 base = 宽松校验会把空 kb_url 判为缺键 → 用独立服务实例模拟 local 模式
+    // Rendering local persisted delivery facts omits the empty KB URL, not its page path.
     const dir2 = mkdtempSync(join(tmpdir(), 'im-msg-local-'));
     try {
-      const svc2 = new KanbanService(new FileEventStore(dir2), () => '');
-      const chain2 = await svc2.createChain({ title: '【需求】本地链', ownerSessionId: 's' }, 'human');
-      const card2 = await svc2.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc2.approveSpecCard(card2.id, 'human');
-      const d2 = await svc2.createTask({ chainId: chain2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
+      const store2 = new FileEventStore(dir2);
+      const svc2 = new KanbanService(store2, () => '');
+      messageStores.set(svc2, store2);
+      const chain2 = await seedMessageChain(svc2, '【需求】本地链');
+      await svc2.snapshot();
+      const d2 = await seedV2TaskStateForDownstreamTest(svc2, { chainId: chain2.id, title: 'd2', assignee: 'd', mode: 'execute' }, 'v');
       await svc2.claimTask(d2.id, 'system');
-      await svc2.completeTask(d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
-      const w3b = await svc2.createTask({ chainId: chain2.id, title: 'w3b', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
+      await seedMessageCompletion(svc2, d2.id, { summary: 'i', metadata: { changed_files: ['a'], push: true, worktree_dir: '/repo/.worktrees/feature', tdd: { test_files: ['t'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d2.id });
+      const w3b = await seedV2TaskStateForDownstreamTest(svc2, { chainId: chain2.id, title: 'w3b', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc2.claimTask(w3b.id, 'system');
-      await svc2.completeTask(w3b.id, { summary: 's', metadata: { kb_url: '', page_path: 'wiki/local.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
+      await seedMessageCompletion(svc2, w3b.id, { summary: 's', metadata: { kb_url: '', page_path: 'wiki/local.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3b.id });
+      await seedMessageCloseout(svc2, chain2.id);
       const state = await svc2.snapshot();
       const msg = buildCompletionMessage(state, chain2.id, w3b.id, Date.now());
       expect(msg).not.toContain('KB 文档：');
@@ -143,7 +179,8 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
   it('合法 report → 交付汇报骨架（标题带链 id、遗留/待办/KB）', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
-      await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta() }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCompletion(svc, w3.id, { summary: 'synced', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta() }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCloseout(svc, chain.id);
       const state: BoardState = await svc.snapshot();
       const msg = buildCompletionMessage(state, chain.id, w3.id, Date.now());
       expect(msg).toContain(`【交付汇报】【需求】测试链（${chain.id}）`);
@@ -167,20 +204,20 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
   it('report 缺待办/遗留 → 对应整节省略；机械关注点并入待办', async () => {
     const { svc, dir } = await freshChain();
     try {
-      // 关注点场景：human 收 D 卡（tdd 跳过 + 缺 git 证据）→ 机械关注点必须仍出现在待办
-      const chain2 = await svc.createChain({ title: '【需求】关注链', ownerSessionId: 's' }, 'human');
-      const card2 = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card2.id, 'human');
-      const d2 = await svc.createTask({ chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
+      // Historical human delivery includes Git evidence; TDD and audit notices remain in todos.
+      const chain2 = await seedMessageChain(svc, '【需求】关注链');
+      await svc.snapshot();
+      const d2 = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain2.id, title: 'd2 实施', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(d2.id, 'system');
-      await svc.completeTask(d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
-      const w3b = await svc.createTask({ chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
+      await seedMessageCompletion(svc, d2.id, { summary: 'impl', metadata: { changed_files: ['a.ts'], commit_hash: 'abc123', worktree_dir: '/repo/.worktrees/feature', tdd: { skipped: { reason: '纯文档改动' } } }, completedAt: Date.now() }, 'human');
+      const w3b = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain2.id, title: 'w3b 结果沉淀', assignee: 'w', mode: 'kb', parents: [d2.id] }, 'v');
       await svc.claimTask(w3b.id, 'system');
-      await svc.completeTask(w3b.id, {
+      await seedMessageCompletion(svc, w3b.id, {
         summary: 's',
         metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ todos: undefined, leftovers: undefined }) },
         completedAt: Date.now(),
       }, 'w', { boundTaskId: w3b.id });
+      await seedMessageCloseout(svc, chain2.id);
       await svc.auditWarning(chain2.id, [{ source: 'main-session-scan', detail: 'x', paths: ['/p'] }], 'system');
       const state: BoardState = await svc.snapshot();
       const msg = buildCompletionMessage(state, chain2.id, w3b.id, Date.now());
@@ -193,10 +230,11 @@ describe('buildCompletionMessage 交付汇报骨架（metadata.report）', () =>
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('report 形状不合法（缺 status）→ 回退机械格式（旧链兼容）', async () => {
+  it('V2 report 形状不合法（缺 status）→ 回退机械格式', async () => {
     const { svc, dir, chain, w3 } = await freshChain();
     try {
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ status: '' }) }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCompletion(svc, w3.id, { summary: 's', metadata: { kb_url: 'http://kb/2', page_path: 'projects/x/r.md', ...reportMeta({ status: '' }) }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await seedMessageCloseout(svc, chain.id);
       const state: BoardState = await svc.snapshot();
       expect(buildCompletionMessage(state, chain.id, w3.id, Date.now())).toContain('【DSH 需求完成】');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -225,16 +263,26 @@ describe('parseChainReport', () => {
 });
 
 describe('parseChainReportForChain（report 形状与链版本无关）', () => {
+  it('V2 链复用 report 归一化，缺 status 仍返回 null', async () => {
+    const { svc, dir, chain } = await freshChain();
+    try {
+      const state = await svc.snapshot();
+      const raw = { requirement: ' 需求 ', status: '状态', branch: '分支', acceptance: '验收', verification: '验证' };
+      expect(state.chains.get(chain.id)?.executionContractVersion).toBe(2);
+      expect(parseChainReportForChain(state, chain.id, raw)).toEqual(parseChainReport(raw));
+      expect(parseChainReportForChain(state, chain.id, { ...raw, status: '' })).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });
 
 describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
   it('阻塞消息：卡+原因+专用建议+取证路径', async () => {
     const { svc, dir } = await freshChain();
     try {
-      const chain2 = await svc.createChain({ title: '【需求】阻塞链', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain2.id, title: 'p 卡', assignee: 'p', mode: 'openspec' }, 'v');
+      const chain2 = await seedMessageChain(svc, '【需求】阻塞链');
+      await messageStores.get(svc)!.append({ chainId: chain2.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now() });
+      await svc.snapshot();
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain2.id, title: 'p 卡', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(t.id, 'system');
       await svc.blockTask(t.id, 'kb-insufficient: 知识不足', 'p', { boundTaskId: t.id });
       await svc.blockChain(chain2.id, '[create-failed] 阶段 p 连续 3 轮建卡未产生期望卡，已自动重试 3 次');
@@ -253,9 +301,9 @@ describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
   it('无 blocked 卡（看门狗场景）→ 阻塞卡节写「无（链级停滞…）」', async () => {
     const { svc, dir } = await freshChain();
     try {
-      const chain2 = await svc.createChain({ title: '【需求】停摆链', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain2.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
+      const chain2 = await seedMessageChain(svc, '【需求】停摆链');
+      await messageStores.get(svc)!.append({ chainId: chain2.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now() });
+      await svc.snapshot();
       await svc.blockChain(chain2.id, '[stall-watchdog] phase=p 持续无进展，重唤醒 3 次未建卡');
       const state = await svc.snapshot();
       const msg = buildBlockMessage(state, chain2.id, '[stall-watchdog] phase=p 持续无进展', '/s');

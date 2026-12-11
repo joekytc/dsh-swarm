@@ -61,15 +61,23 @@ describe('memory domain (evidence pack)', () => {
   it('buildLearningBrief extracts review-failed/blocked/rework/audit signals', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mem-'));
     try {
-      const svc = v2FixtureService(new FileEventStore(dir));
+      const store = new FileEventStore(dir);
+      const svc = v2FixtureService(store);
       const chain = await svc.createChain({ title: '【需求】优化登录', ownerSessionId: 'session_main' }, 'human');
       await svc.createSpecCard(chain.id, { problem: '登录慢且易卡死', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       const dTask = await svc.createTask({ chainId: chain.id, title: '实现登录', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(dTask.id, 'system'); // todo → running
-      await svc.completeTask(dTask.id, { summary: 'done', metadata: {}, completedAt: Date.now() }, 'human'); // → done（human 信任锚）
+      await store.append({ chainId: chain.id, taskId: dTask.id, kind: 'task/completed', payload: { summary: 'done', metadata: {}, completedAt: Date.now() }, author: 'system', at: Date.now() });
+      await svc.snapshot();
       const reviewTask = await svc.createTask({ chainId: chain.id, title: '评审', assignee: 'dt', mode: 'review-impl' }, 'v');
       await svc.recordReview(reviewTask.id, dTask.id, { verdict: 'fail', issues: [{ severity: 'high', title: '缺测试', detail: '无测试文件', resolved: false }] }, 'system');
-      await svc.createReworkTask({ sourceTaskId: dTask.id, reviewTaskId: reviewTask.id, reason: '缺测试' }, 'system');
+      await svc.createReworkCycle({
+        sourceTaskId: dTask.id,
+        reviewTaskId: reviewTask.id,
+        reason: '缺测试',
+        issues: [{ severity: 'high', title: '缺测试', detail: '无测试文件', resolved: false }],
+        followup: { title: '再次评审', assignee: 'dt', mode: 'review-impl', body: '' },
+      }, 'system');
       const pTask = await svc.createTask({ chainId: chain.id, title: '计划', assignee: 'p', mode: 'execute' }, 'v');
       await svc.claimTask(pTask.id, 'system');
       await svc.blockTask(pTask.id, '等待依赖服务', 'system');

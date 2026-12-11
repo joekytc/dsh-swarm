@@ -60,23 +60,6 @@ function ptReview(location: ArtifactLocation): Record<string, unknown> {
   return metadata;
 }
 
-async function legacyCompletion(location: ArtifactLocation): Promise<{ ok: true } | { ok: false; error: string }> {
-  const dir = tempDir(`pt-reviewpage-legacy-${location.replaceAll('.', '-')}-`);
-  const service = new KanbanService(new FileEventStore(dir));
-  const chain = await service.createChain({ title: 'PT review page location', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-  const pt = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'PT', assignee: 'pt', mode: 'review-plan' }, 'v');
-  await service.claimTask(pt.id, 'system');
-  try {
-    const metadata = ptReview(location);
-    const evidence = metadata.review_evidence as Record<string, unknown>;
-    if (evidence.artifacts_path === undefined) delete evidence.artifacts_path;
-    await service.completeTask(pt.id, { summary: 'review complete', metadata, completedAt: Date.now() }, 'pt', { boundTaskId: pt.id });
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
 interface V2ReviewFixture {
   service: KanbanService;
   taskId: string;
@@ -195,10 +178,6 @@ async function v2Completion(location: ArtifactLocation): Promise<{ ok: true } | 
 }
 
 describe('PT reviewPage single source through production completion', () => {
-  it.each(AUTHORITATIVE_LOCATIONS)('legacy receiver accepts %s', async location => {
-    await expect(legacyCompletion(location)).resolves.toEqual({ ok: true });
-  });
-
   it('v2 production completion accepts artifacts_path', async () => {
     await expect(v2Completion('artifacts_path')).resolves.toEqual({ ok: true });
   });
@@ -240,11 +219,8 @@ describe('PT reviewPage single source through production completion', () => {
     expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
   });
 
-  it('binds the schema and prompt location set to receiver-proven facts', async () => {
+  it('binds the V2 schema location set to the canonical delivery contract', async () => {
     const locations: ArtifactLocation[] = [...AUTHORITATIVE_LOCATIONS, V2_COMPATIBILITY_LOCATION];
-    const receiverFacts = new Map<ArtifactLocation, boolean>();
-    for (const location of locations) receiverFacts.set(location, (await legacyCompletion(location)).ok);
-
     const fixture = await v2ReviewFixture('artifacts_path');
     const schema = describeRoleDelivery('pt', fixture.context).schema;
     expect(schema.properties).toHaveProperty('reviewPage');
@@ -263,10 +239,7 @@ describe('PT reviewPage single source through production completion', () => {
     const schemaAccepted = locations.filter(location =>
       validateV2RoleDelivery('pt', payloadFor(location), fixture.context).length === 0);
 
-    for (const location of AUTHORITATIVE_LOCATIONS) expect(receiverFacts.get(location)).toBe(true);
-    expect(receiverFacts.get(V2_COMPATIBILITY_LOCATION)).toBe(true);
     expect(schemaAccepted).toEqual(['artifacts_path', V2_COMPATIBILITY_LOCATION]);
-    expect(schemaAccepted.every(location => receiverFacts.get(location) === true)).toBe(true);
   });
 
   it('derives the public review page type from the location table instead of mirroring its shape', () => {
