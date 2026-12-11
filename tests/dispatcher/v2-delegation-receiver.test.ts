@@ -190,9 +190,6 @@ function syntheticCodeState(dir: string, stdoutRef: ReturnType<typeof syntheticO
   };
 }
 
-describe("D completion delegation shape follows the chain contract version", () => {
-});
-
 describe("v2 D completion consumes the shared delegation contract", () => {
   it("rejects a T12 delegation whose second package has no completed child", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-delegation-receiver-"));
