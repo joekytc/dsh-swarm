@@ -45,12 +45,8 @@ export declare function countReviewReworks(events: readonly KanbanEvent[], chain
 export declare function nextContractAction(state: ContractActionState, chainId: string): ContractAction;
 /** Stage intent for the v2 contract: one short line per stage, no second copy of the role rules. */
 export declare const PHASE_INSTRUCTIONS: Partial<Record<VPhase, string>>;
-/** V2 stage intent is the only dispatchable instruction layer; legacy chains are read-only. */
-export declare function buildPhaseInstruction(phase: VPhase, ctx: {
-    chainId: string;
-    taskId?: string;
-    executionContractVersion?: 2 | null;
-}, _kbMode: 'remote' | 'local'): string;
+/** V2 stage intent is the only dispatchable instruction layer. */
+export declare function buildPhaseInstruction(phase: VPhase): string;
 /** 提取 P 交接里 pt_decision 的 reason（PT 阶段注入 V context，供 PT 卡 body 引用评审理由）。 */
 export declare function extractPtReason(state: BoardState, chainId: string): string;
 /** 评审 issues 统一格式化：保留定位、依据、问题/建议、refs、对账状态与证据指针。 */

@@ -73,10 +73,6 @@ export declare function installRoleTools(agentCtx: Context, role: Role, deps: {
     chainId?: string;
     kbMode?: 'remote' | 'local';
     getPagePrefix?: () => string;
-    tddBootstrap?: () => {
-        enabled?: boolean;
-        verifiedStacks?: string[];
-    } | undefined;
     runtimeIdentity?: RuntimeIdentity;
 }): Promise<void>;
 export declare function isCompletedRoleReadTool(name: string): boolean;

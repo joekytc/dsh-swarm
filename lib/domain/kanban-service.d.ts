@@ -161,6 +161,7 @@ export declare class KanbanService {
     approvePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approval: PlanningApprovalBinding, sessionId: string): Promise<PendingRunnerScan>;
     intendPendingRunnerScanWrite(scope: PlanningScope, ref: ArtifactRef, intent: PlanningWriteIntent, sessionId: string): Promise<PendingRunnerScan>;
     consumePendingRunnerScan(scope: PlanningScope, ref: ArtifactRef, approvalRef: string, savedRef: string, sessionId: string, checklistArtifact: ArtifactRef): Promise<PendingRunnerScan>;
+    /** Historical chains are replayable but not writable. */
     private assertWritableChain;
     private emit;
     /**
@@ -507,7 +508,6 @@ export declare class KanbanService {
         ownerSessionId: string;
         workspaceDir?: string | null;
         checklistContractVersion?: 1;
-        executionContractVersion?: 2;
         capabilities?: CapabilitySnapshot | null;
         v2Admission?: V2AdmissionContext;
         approvedPolicy?: ApprovedPolicy;

@@ -1,11 +1,11 @@
 /** 任务上下文纯拼装：V2 角色合同派发上下文。
  *
- * 历史 legacy 链已只读；任何非 V2 链不再生成执行 prompt，避免旧链指令层继续成为第二套
- * 运行时合同。V2 合同视图不可用时直接拒绝派发，不回退 legacy prompt。 */
+ * 历史链已只读；非 V2 链不生成执行 prompt，避免出现第二套运行时合同。
+ * V2 合同视图不可用时直接拒绝派发，不回退到任何降级 prompt。 */
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
-/** A V2 contract-view refusal stops dispatch without falling back to legacy prompts.
+/** A V2 contract-view refusal stops dispatch without falling back to a degraded prompt.
  *  The runner records a runtime interruption; after the persisted chain facts are
  *  repaired, the user can continue the same card with the full contract reloaded. */
 export declare class ContractContextUnavailableError extends Error {

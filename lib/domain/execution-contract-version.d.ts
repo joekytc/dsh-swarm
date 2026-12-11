@@ -1,5 +1,4 @@
 /** Every writable chain runs the V2 execution contract; there is no second mode. */
-export type ExecutionContractMode = 'v2';
 export type V2AdmissionMode = 'closed' | 'acceptance' | 'open';
 export declare const V2_ACCEPTANCE_TTL_MS: number;
 export declare const V2_READINESS_MAX_AGE_MS: number;
@@ -88,7 +87,15 @@ export declare function createV2AdmissionContext(context: V2AdmissionContext): V
 export declare function isTrustedV2AdmissionContext(value: unknown): value is V2AdmissionContext;
 /** Read paths (projection, audit) must tolerate historical chains; action paths must not. */
 export declare function isV2ExecutionContract(marker: unknown): boolean;
-export declare function executionContractModeOf(marker: unknown): ExecutionContractMode;
+/**
+ * The single writability predicate: a chain without the V2 execution contract is
+ * replayable history. Every gate that refuses a write, a dispatch or a role tool
+ * asks this function instead of comparing the marker itself, so the rule cannot
+ * drift between the domain, the dispatcher and the HTTP bridge.
+ */
+export declare function isHistoricalChain(chain: {
+    executionContractVersion?: 2 | null;
+} | null | undefined): boolean;
 export declare function v2AcceptanceRequestId(binding: V2AcceptanceRequestBinding, previousRequestId?: string): string;
 export declare function isV2AcceptanceBinding(value: unknown): value is V2AcceptanceBinding;
 export declare function decideV2Admission(context: V2AdmissionContext, now?: number): V2AdmissionDecision;
