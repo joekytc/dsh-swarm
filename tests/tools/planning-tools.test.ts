@@ -814,6 +814,9 @@ describe('planning tools', () => {
     }));
     const saved: Array<{ checklist: PlanningChecklist; ref: string; source: 'kb' | 'temp' }> = [];
     const pageBodies = new Map<string, string>();
+    const branchRepo = realpathSync(mkdtempSync(join(tmpdir(), 'planning-branch-repo-')));
+    execFileSync('git', ['init', '-b', 'feature/contracts', branchRepo], { stdio: 'ignore' });
+    execFileSync('git', ['-C', branchRepo, '-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
     const wikiWrite = vi.fn(async (path: string, body: string) => { pageBodies.set(path, body); return { path }; });
     const agent = { session: { id: 'planning-root', header: { origin: 'user', delegationDepth: 0 } }, ctx: { get: (name: string) => name === 'tools'
       ? { schemas: () => [] } : name === 'agentPresets' ? { list: async () => [] } : undefined } };
@@ -824,7 +827,7 @@ describe('planning tools', () => {
         return { path, rawMd };
       } } as unknown as WikiVaultClient,
       userQuestions: { ask }, contractArtifactStore: store as never,
-      tddPlanPreflight, ownerSessionId: 'session_main',
+      tddPlanPreflight, ownerSessionId: 'session_main', resolveWorkspaceDir: () => branchRepo,
       onChecklistSaved(value) { saved.push(value); },
     })).find(tool => tool.name === 'planning_checklist_save')! as unknown as {
       execute(args: unknown, exec?: { agent: unknown; signal: AbortSignal }): Promise<Record<string, unknown>>;
@@ -833,14 +836,11 @@ describe('planning tools', () => {
     const unavailablePlan = { version: 1, mode: 'unavailable', unavailable: { reason: 'No safe runner selected', evidence: ['README.md'] } };
     let message = '';
     try {
-      await save.execute({ checklist: { ...baseChecklist, targetBranch: 'feature/contracts', tddPlan: unavailablePlan } }, exec);
+      await save.execute({ checklist: { ...baseChecklist, targetBranch: 'feature/contracts', manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: branchRepo } }, tddPlan: unavailablePlan } }, exec);
     } catch (error) { message = String(error); }
     const refText = /runnerScanRef=(\{[^{}]+\})/.exec(message)?.[1];
     expect(refText).toBeDefined();
     const runnerScanRef = JSON.parse(refText!) as { path: string; sha256: string; mediaType: string; complete: boolean };
-    const branchRepo = realpathSync(mkdtempSync(join(tmpdir(), 'planning-branch-repo-')));
-    execFileSync('git', ['init', '-b', 'feature/contracts', branchRepo], { stdio: 'ignore' });
-    execFileSync('git', ['-C', branchRepo, '-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
     const policyCandidate = {
       repo: { repoDir: branchRepo, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
       targets: [{ id: 'story-1', text: 'u', mandatory: true }],
