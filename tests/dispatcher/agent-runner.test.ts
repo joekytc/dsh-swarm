@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
-import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 import { acquireCreationAdmission, admissionExists, hasStableIdentity } from '../../src/dispatcher/session-admission.js';
 import { spawnSync } from 'node:child_process';
@@ -102,7 +102,21 @@ function turnEndFake(turns: Array<{ type: string; time?: number; data: Record<st
   };
 }
 
-async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string, v2 = false) {
+/** Rebind the contract fixture's fixed chain-1 keys to the chain under test. */
+function rebindContractIndex(index: { active: Map<string, unknown>; budgetLimits: Map<string, unknown>; obligationBindings: Map<string, unknown> }, chainId: string): void {
+  const active = index.active.get('chain-1');
+  if (active !== undefined) { index.active.delete('chain-1'); index.active.set(chainId, active); }
+  const budget = index.budgetLimits.get('chain-1:obligation-tests');
+  if (budget !== undefined) { index.budgetLimits.delete('chain-1:obligation-tests'); index.budgetLimits.set(`${chainId}:obligation-tests`, budget); }
+  for (const [key, value] of [...index.obligationBindings]) {
+    if (key.startsWith('chain-1:')) {
+      index.obligationBindings.delete(key);
+      index.obligationBindings.set(chainId + key.slice('chain-1'.length), value);
+    }
+  }
+}
+
+async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 'file' | 'review-impl' = 'file', targetBranch?: string, v2 = true, injectContract = true) {
   const dir = mkdtempSync(join(tmpdir(), 'runner-'));
   const store = new FileEventStore(dir);
   if (v2) await seedControlledV2Chain(store, { id: 'ch_v2_runner', title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' });
@@ -110,7 +124,20 @@ async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 
   const chain = v2 ? (await svc.snapshot()).chains.get('ch_v2_runner')! : await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', targetBranch);
   await svc.approveSpecCard(card.id, 'human');
-  const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
+  const phaseCard = mode === 'review-impl' || assignee === 'd';
+  const t = v2 && phaseCard
+    ? await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: assignee, assignee, mode }, 'v')
+    : await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
+  if (v2 && injectContract) {
+    const index = createContractExecutionFixture().index;
+    rebindContractIndex(index, chain.id);
+    const originalSnapshot = svc.snapshot.bind(svc);
+    vi.spyOn(svc, 'snapshot').mockImplementation(async () => {
+      const state = await originalSnapshot();
+      state.contracts = index;
+      return state;
+    });
+  }
   return { svc, dir, t, card };
 }
 
@@ -270,7 +297,7 @@ describe('AgentRunner', () => {
   });
 
   it('records a durable v2 creation receipt and resumes only while the stored session matches', async () => {
-    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true, false);
     try {
       let stored = false;
       const persistence = {
@@ -294,7 +321,7 @@ describe('AgentRunner', () => {
   });
 
   it('blocks v2 resume when a receipt exists but the stored session disappeared', async () => {
-    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true);
+    const { svc, dir, t } = await setupTask(false, 'w', 'file', undefined, true, false);
     try {
       let stored = false;
       const persistence = { stat: vi.fn(async () => stored ? { header: { id: t.sessionId, cwd: '/ws/main' } } : undefined), flush: vi.fn(async () => { stored = true; }) };
