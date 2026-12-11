@@ -6,7 +6,6 @@ export type KanbanAction =
   | 'spec-approve' | 'spec-edit' | 'spec-attach' | 'wiki-write' | 'wiki-read' | 'prefetch'
   | 'audit-confirm' // 链完成验收核对确认（仅 human）
   | 'update-title' // 链/任务标题改名（仅 human，GUI）
-  | 'bind-owner-session' // 旧链主 Agent 会话显式绑定（仅 human，已认证 GUI）
   | 'delete-chain' // 整链硬删除（含角色卡；仅 human，GUI 二次确认）
   | 'create-rework-task' // 评审失败返工卡创建（仅 system）
   | 'reopen-chain' | 'waive-review' // 人工恢复/评审豁免（仅 human；角色工具面零暴露）
@@ -62,8 +61,6 @@ export function can(action: KanbanAction, actor: Actor, task: Task | null, opts:
       return actor === 'human';
     case 'update-title':
       // 链/任务标题改名仅 human（GUI）；V/角色均不可（防角色伪造链/卡标题）
-      return actor === 'human';
-    case 'bind-owner-session':
       return actor === 'human';
     case 'delete-chain':
       // 整链硬删除仅 human（GUI 二次确认）；V/角色/system 均不可

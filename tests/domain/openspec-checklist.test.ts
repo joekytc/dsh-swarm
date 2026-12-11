@@ -104,7 +104,7 @@ describe('OpenSpec checklist contract v1', () => {
     };
     expect(resolveChainChecklistContract(state, 'ch-1').kind).toBe('invalid');
     expect(resolveChainChecklistContract({ ...state, tasks: new Map([['latest', task('latest')]]), handoffs: new Map() }, 'ch-1').kind).toBe('invalid');
-    expect(resolveChainChecklistContract(state, 'other')).toEqual({ kind: 'legacy' });
+    expect(resolveChainChecklistContract(state, 'other')).toEqual({ kind: 'absent' });
 
     for (const malformed of [
       { ...contract, checklistContractVersion: 2 },
@@ -127,7 +127,7 @@ describe('OpenSpec checklist contract v1', () => {
     expect(resolved).toEqual({ kind: 'v1', contract });
   });
 
-  it('requires a completed P contract for marked v1 chains but keeps unmarked chains legacy', () => {
+  it('requires a completed P contract for marked v1 chains and reports unmarked chains as absent', () => {
     const noPState = (checklistContractVersion: 1 | null) => {
       const chain = {
         id: 'ch-1', title: 'c', status: 'planning' as const, rootTaskId: null, specCardId: null,
@@ -140,6 +140,6 @@ describe('OpenSpec checklist contract v1', () => {
     };
 
     expect(resolveChainChecklistContract(noPState(1), 'ch-1').kind).toBe('invalid');
-    expect(resolveChainChecklistContract(noPState(null), 'ch-1')).toEqual({ kind: 'legacy' });
+    expect(resolveChainChecklistContract(noPState(null), 'ch-1')).toEqual({ kind: 'absent' });
   });
 });

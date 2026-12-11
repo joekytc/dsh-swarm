@@ -29,7 +29,7 @@ export type ResolvedChecklistContract = {
     kind: 'v1';
     contract: OpenSpecChecklistContractV1;
 } | {
-    kind: 'legacy';
+    kind: 'absent';
 } | {
     kind: 'invalid';
     errors: string[];
@@ -45,4 +45,3 @@ export declare function flippedChecklistRefs(diff: string): string[];
 export declare function resolveChainChecklistContract(state: BoardState, chainId: string): ResolvedChecklistContract;
 export declare const validateChecklistContract: typeof validateOpenSpecChecklistContractV1;
 export declare function resolveChecklistContract(input: unknown): ResolvedChecklistContract;
-export declare const resolveLegacyChainContract: typeof resolveChecklistContract;

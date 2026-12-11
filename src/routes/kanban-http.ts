@@ -338,7 +338,7 @@ export function registerKanbanHttp(
               json(res, 409, { error: 'legacy-chain-read-only' });
               return;
             }
-            const requiresAdmission = body.type === 'bind-owner-session' || body.type === 'retry-closeout'
+            const requiresAdmission = body.type === 'retry-closeout'
               || body.type === 'confirm-merge' || chainIds.some(id => id !== null
               && state.chains.get(id)?.executionContractVersion === 2
               && state.runtime.adoptedChains.get(id)?.deliveryAnchorVersion === 1);
@@ -451,30 +451,6 @@ export function registerKanbanHttp(
               const error = String(err instanceof Error ? err.message : err);
               const status = error.startsWith('permission denied') ? 403
                 : error.includes('requires an adopted V2 chain') ? 404 : 409;
-              json(res, status, { error });
-            }
-            return;
-          }
-          if (body.type === 'bind-owner-session') {
-            if (!admittedPeerId) { json(res, 503, { error: 'authenticated browser admission unavailable' }); return; }
-            const chainId = String(body.chainId ?? '').trim();
-            const expectedTitle = String(body.expectedTitle ?? '');
-            const expectedOwnerSessionId = String(body.expectedOwnerSessionId ?? '').trim();
-            const sessionId = String(body.sessionId ?? '').trim();
-            if (!chainId || !expectedTitle.trim() || !expectedOwnerSessionId || !sessionId) {
-              json(res, 400, { error: 'chainId, expectedTitle, expectedOwnerSessionId and sessionId required' });
-              return;
-            }
-            try {
-              await provider.service.bindLegacyChainSession({
-                chainId, expectedTitle, expectedOwnerSessionId, sessionId, peerId: admittedPeerId,
-              }, 'human');
-              json(res, 200, { ok: true });
-            } catch (err) {
-              const error = String(err instanceof Error ? err.message : err);
-              const status = error.startsWith('unknown chain:') ? 404
-                : error === 'permission denied' ? 403
-                  : error === 'valid Host SessionId required' || error === 'expected title required' ? 400 : 409;
               json(res, status, { error });
             }
             return;

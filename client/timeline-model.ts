@@ -42,10 +42,8 @@ const STATUS_OF: Record<EventKind, TimelineStatus> = {
   'chain/root-task-set': 'neutral',
   'chain/audit-warning': 'exception',
   'chain/audit-confirmed': 'neutral',
-  'chain/checklist-legacy': 'neutral', // legacy 链兼容留痕（非状态转换注记）
   'chain/capability-missing': 'neutral', // 能力快照缺失留痕（按 local 继续）
   'chain/title-updated': 'neutral',
-  'chain/owner-session-bound': 'neutral',
   'chain/im-delivery-failed': 'exception', // IM 投递失败留痕（非状态转换注记）
   'chain/reopened': 'running', // 人工恢复（blocked → executing）
   'acceptance/requested': 'running', // 等待人工验收（链进入待验收状态）
@@ -144,10 +142,8 @@ const KIND_LABEL: Record<EventKind, string> = {
   'chain/root-task-set': '设为根任务',
   'chain/audit-warning': '越权警告',
   'chain/audit-confirmed': '越权已确认',
-  'chain/checklist-legacy': 'legacy 链兼容留痕',
   'chain/capability-missing': '能力快照缺失留痕',
   'chain/title-updated': '链路改名',
-  'chain/owner-session-bound': '主会话已关联',
   'chain/im-delivery-failed': 'IM 投递失败',
   'chain/reopened': '人工恢复链路',
   'acceptance/requested': '等待人工验收',
@@ -318,8 +314,7 @@ export function eventSummary(e: KanbanEvent): string {
     case 'task/commented':
       return truncate(strField(payload, 'body'));
     case 'task/renamed':
-    case 'chain/title-updated':
-    case 'chain/owner-session-bound': {
+    case 'chain/title-updated': {
       const from = strField(payload, 'from');
       const to = strField(payload, 'to');
       return from || to ? `${from} → ${to}` : '';

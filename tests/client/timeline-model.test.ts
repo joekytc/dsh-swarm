@@ -19,7 +19,7 @@ describe('eventLabelOf', () => {
       'task/failed', 'task/renamed',
       'chain/created', 'chain/executing', 'chain/completed',
       'chain/merge-requested', 'chain/merge-confirmed',
-      'chain/root-task-set', 'chain/title-updated', 'chain/owner-session-bound', 'chain/audit-warning', 'chain/audit-confirmed',
+      'chain/root-task-set', 'chain/title-updated', 'chain/audit-warning', 'chain/audit-confirmed',
       'spec-card/created', 'spec-card/edited', 'spec-card/approved',
       'review/passed', 'review/failed', 'review/gave-up',
     ];
@@ -99,16 +99,6 @@ describe('eventSummary', () => {
   it('shows rename as from → to', () => {
     expect(eventSummary(base({ kind: 'task/renamed', payload: { from: '旧', to: '新' } }))).toBe('旧 → 新');
     expect(eventSummary(base({ kind: 'chain/title-updated', payload: { from: 'A', to: 'B' } }))).toBe('A → B');
-  });
-
-  it('shows a bound legacy main session in the timeline', () => {
-    const event = base({
-      kind: 'chain/owner-session-bound',
-      payload: { from: 'session_main', to: 'session-real-main' },
-    });
-    expect(eventLabelOf(event.kind)).toBe('主会话已关联');
-    expect(timelineStatusOf(event.kind)).toBe('neutral');
-    expect(eventSummary(event)).toBe('session_main → session-real-main');
   });
 
   it('summarises a bound D delivery worktree with its base commit', () => {

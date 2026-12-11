@@ -231,7 +231,7 @@ export async function evaluateChecklistLifecycle(
     return finishValidation(deps, pContract.tasksPath, chain.workspaceDir);
   }
   const resolved = resolveChainChecklistContract(state, task.chainId);
-  if (resolved.kind === 'legacy') return null;
+  if (resolved.kind === 'absent') return null;
   if (resolved.kind === 'invalid') return fail('checklist contract invalid: ' + resolved.errors.join('; '));
   const contract = resolved.contract;
   // tasksPath 是 P 主工作目录绝对源路径；执行目录里按「相对链工作目录」的同路径取副本

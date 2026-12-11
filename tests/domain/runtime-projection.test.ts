@@ -199,19 +199,23 @@ describe('runtime projection', () => {
     events[6] = { ...events[6]!, payload: { ...events[6]!.payload, reviewTarget: { kind: 'delivery' } } };
     expect(() => project(events)).toThrow(/invalid review target/);
   });
-  it.each([
-    ['current child-drain evidence', {
+  it('replays blocked disposition with current child-drain evidence', () => {
+    const evidence = {
       sessionId: firstIdentity.sessionId, agentId: firstIdentity.sessionId,
       drainedContinuableChildIds: ['old-child'], liveDescendantAgentIds: [],
       terminalSessionIds: [], inactiveOneShotDescendantIds: [],
-    }],
-    ['legacy child-wait evidence', {
+    };
+    expect(project(blockedDispositionEvents(evidence)).tasks.get('task_v2')?.status).toBe('ready');
+  });
+
+  it('rejects blocked disposition evidence without the drained child set', () => {
+    const evidence = {
       sessionId: firstIdentity.sessionId, agentId: firstIdentity.sessionId,
       joinedProgressingChildren: false, liveDescendantAgentIds: [],
       terminalSessionIds: [], inactiveOneShotDescendantIds: [],
-    }],
-  ])('replays blocked disposition with %s', (_label, evidence) => {
-    expect(project(blockedDispositionEvents(evidence)).tasks.get('task_v2')?.status).toBe('ready');
+    };
+    expect(() => project(blockedDispositionEvents(evidence as unknown as RuntimeHostQuiescenceEvidence)))
+      .toThrow(/blocked disposition Host evidence is not bound to the stopped Agent/);
   });
 
   it.each(['none', 'reserved', 'settled'] as const)(

@@ -717,14 +717,6 @@ export declare class KanbanService {
     auditWarning(chainId: string, evidence: AuditEvidence[], actor: Actor): Promise<KanbanEvent>;
     /** 用户确认产物归属（仅 human，GUI confirm-audit action）；最终汇报仍须等 chain/completed。 */
     confirmAudit(chainId: string, actor: Actor): Promise<KanbanEvent>;
-    /** Bind one legacy logical main-session alias to the human-supplied Host SessionId. */
-    bindLegacyChainSession(input: {
-        chainId: string;
-        expectedTitle: string;
-        expectedOwnerSessionId: string;
-        sessionId: string;
-        peerId: string;
-    }, actor: Actor): Promise<Chain>;
     /** 链标题改名（仅 human，GUI）。发 chain/title-updated 事件（非状态转换）。 */
     updateChainTitle(chainId: string, title: string, actor: Actor): Promise<Chain>;
     /** 整链硬删除（含其下全部角色卡/规格卡事件；仅 human，GUI 二次确认）。物理 purge 事件行，不可恢复。 */

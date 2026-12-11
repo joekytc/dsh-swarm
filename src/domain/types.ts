@@ -76,11 +76,9 @@ export type EventKind =
   | 'chain/created' | 'chain/executing' | 'chain/merge-requested' | 'chain/merge-confirmed' | 'chain/completed' | 'chain/blocked' | 'chain/root-task-set'
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/closeout-stage'
-  | 'chain/checklist-legacy'
   | 'task/blocked-completion-input'
   | 'chain/capability-missing' // 链缺能力快照的机械留痕（旧链/手工建链，按 local 继续）
   | 'chain/title-updated' // 链标题改名（GUI human only）
-  | 'chain/owner-session-bound' // 人工一次性将旧链的逻辑主会话别名绑定到明确提供的 Host SessionId
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | ContractEvent['type']
   | 'spec-card/created' | 'spec-card/edited' | 'spec-card/approved' | 'spec-card/tdd-plan-amended'

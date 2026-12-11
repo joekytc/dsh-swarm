@@ -14,7 +14,7 @@ export type ChecklistContract = OpenSpecChecklistContractV1;
 export type ChecklistValidation<T> = Validation<T>;
 export type ResolvedChecklistContract =
   | { kind: 'v1'; contract: OpenSpecChecklistContractV1 }
-  | { kind: 'legacy' }
+  | { kind: 'absent' }
   | { kind: 'invalid'; errors: string[] };
 
 const PREFIX = '[checklist-contract]';
@@ -117,7 +117,7 @@ export function resolveChainChecklistContract(state: BoardState, chainId: string
   if (!candidates.length) {
     return chain?.checklistContractVersion === 1
       ? invalid(['v1 checklist chain has no completed P handoff'])
-      : { kind: 'legacy' };
+      : { kind: 'absent' };
   }
   candidates.sort((a, b) => (a.handoff?.completedAt ?? Number.POSITIVE_INFINITY) - (b.handoff?.completedAt ?? Number.POSITIVE_INFINITY) || a.task.id.localeCompare(b.task.id));
   const latest = candidates[candidates.length - 1];
@@ -130,10 +130,9 @@ export function resolveChainChecklistContract(state: BoardState, chainId: string
 
 export const validateChecklistContract = validateOpenSpecChecklistContractV1;
 export function resolveChecklistContract(input: unknown): ResolvedChecklistContract {
-  if (!isObject(input)) return { kind: 'legacy' };
+  if (!isObject(input)) return { kind: 'absent' };
   const metadata = 'metadata' in input ? input.metadata : input;
-  if (!isObject(metadata) || !Object.prototype.hasOwnProperty.call(metadata, 'checklist_contract')) return { kind: 'legacy' };
+  if (!isObject(metadata) || !Object.prototype.hasOwnProperty.call(metadata, 'checklist_contract')) return { kind: 'absent' };
   const result = validateOpenSpecChecklistContractV1(metadata.checklist_contract);
   return result.ok ? { kind: 'v1', contract: result.value } : invalid(result.errors);
 }
-export const resolveLegacyChainContract = resolveChecklistContract;

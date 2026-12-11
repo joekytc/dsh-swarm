@@ -682,15 +682,13 @@ describe('projection', () => {
     }
   });
 
-  it('normalizes checklist contract version for new and legacy chain events', () => {
+  it('normalizes checklist contract version from the chain creation marker', () => {
     const state = project([
       mk(0, 'chain/created', { id: 'ch_1', title: 'new', ownerSessionId: 's', checklistContractVersion: 1 }),
-      { ...mk(1, 'chain/created', { id: 'old', title: 'old', ownerSessionId: 's' }), chainId: 'old' },
-      { ...mk(2, 'chain/checklist-legacy', { reason: 'legacy' }), chainId: 'old' },
+      { ...mk(1, 'chain/created', { id: 'ch_2', title: 'unmarked', ownerSessionId: 's' }), chainId: 'ch_2' },
     ]);
     expect(state.chains.get('ch_1')?.checklistContractVersion).toBe(1);
-    expect(state.chains.get('old')?.checklistContractVersion).toBeNull();
-    expect(state.events.filter((event) => event.kind === 'chain/checklist-legacy')).toHaveLength(1);
+    expect(state.chains.get('ch_2')?.checklistContractVersion).toBeNull();
   });
 
   it('rebuilds board from event log', () => {

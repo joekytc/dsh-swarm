@@ -147,10 +147,9 @@ interface RuntimeHostQuiescenceEvidenceBase {
   inactiveOneShotDescendantIds: string[];
 }
 
-export type RuntimeHostQuiescenceEvidence = RuntimeHostQuiescenceEvidenceBase & (
-  | { drainedContinuableChildIds: string[]; joinedProgressingChildren?: never }
-  | { drainedContinuableChildIds?: never; joinedProgressingChildren: boolean }
-);
+export type RuntimeHostQuiescenceEvidence = RuntimeHostQuiescenceEvidenceBase & {
+  drainedContinuableChildIds: string[];
+};
 
 export type RuntimeBlockedDispositionQuiescence =
   | { kind: 'host-agent'; evidence: RuntimeHostQuiescenceEvidence }
