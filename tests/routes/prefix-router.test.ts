@@ -14,6 +14,7 @@ import type { V2AcceptanceRequestBinding } from '../../src/domain/execution-cont
 import { requestPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { verifyV2ChainAcceptanceArtifact } from '../../src/services/v2-chain-acceptance.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { checklistDigestOf, collectPlanningSourceRefs } from '../../src/domain/planning-checklist.js';
 
 // /openspec 只读澄清阶段冻结的快照：任何重新探测都必须让本用例失败。
@@ -699,7 +700,7 @@ describe('prefix router', () => {
   });
 
   it('/learning 精确 chainId → brief + guidance（零副作用）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr1-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr1-'))));
     const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main' }, 'human');
     const r = await handleLearningRoute('/learning ' + chain.id, svc, cfg, 'session_main');
     expect(r.kind).toBe('learning');
@@ -710,7 +711,7 @@ describe('prefix router', () => {
   });
 
   it('/learning 空 rest → 最近链', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr2-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr2-'))));
     await svc.createChain({ title: '【需求】B', ownerSessionId: 'session_main' }, 'human');
     const r = await handleLearningRoute('/learning', svc, cfg, 'session_main');
     expect(r.kind).toBe('learning');
@@ -718,7 +719,7 @@ describe('prefix router', () => {
   });
 
   it('/learning 歧义 → 候选列表（不猜）；无匹配 → 错误文本（不 throw）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr3-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'lr3-'))));
     const c1 = await svc.createChain({ title: '【需求】X', ownerSessionId: 'session_main' }, 'human');
     await svc.createSpecCard(c1.id, { problem: '同问题', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
     const c2 = await svc.createChain({ title: '【需求】Y', ownerSessionId: 'session_main' }, 'human');

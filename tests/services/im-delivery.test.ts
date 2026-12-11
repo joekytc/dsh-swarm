@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { wireImDelivery, resolveTarget, resolveTargetId, chooseBot, matchBotAnswer, sendWithRetry, createSender, sendChainReport, resolveReportChainId, parseSendRequest, type DshImLike, type BotAskOption, type BotChoiceDeps } from '../../src/services/im-delivery.js';
 import type { ProbeResult } from '../../src/services/im-bot-probe.js';
 import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/types.js';
@@ -38,26 +39,30 @@ function stubConfigProvider(dir: string, imDelivery: { enabled: boolean; botId?:
 }
 
 async function setupW3Chain(dir: string) {
-  const svc = new KanbanService(new FileEventStore(dir));
+  const store = new FileEventStore(dir);
+  const svc = v2FixtureService(store);
   const chain = await svc.createChain({ title: '【需求】投递链', ownerSessionId: 's' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  await store.append({ chainId: chain.id, taskId: d.id, kind: 'task/completed', author: 'system', at: Date.now(), payload: { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() } });
+  await svc.snapshot();
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
   return { svc, chain, w3 };
 }
 
 async function setupAwaitingMergeChain(dir: string) {
-  const svc = new KanbanService(new FileEventStore(dir));
+  const store = new FileEventStore(dir);
+  const svc = v2FixtureService(store);
   const chain = await svc.createChain({ title: '【需求】待确认合入', ownerSessionId: 's' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'i', metadata: { branch: 'feat/notify', changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  await store.append({ chainId: chain.id, taskId: d.id, kind: 'task/completed', author: 'system', at: Date.now(), payload: { summary: 'i', metadata: { branch: 'feat/notify', changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() } });
+  await svc.snapshot();
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
   return { svc, chain, d, w3 };

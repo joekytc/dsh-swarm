@@ -115,10 +115,19 @@ describe('scoped TDD approval', () => {
   });
   it.each([
     { answers: [] }, { answers: [{ id: 'wrong', selected: ['批准本次修订'] }] },
-    { answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'], custom: 'approve' }] },
     { answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订', '取消并保持阻塞'] }] },
   ])('rejects malformed answers %j', async (answer) => {
     await expect(requestTddPlanConfirmation({ ask: async () => answer }, request)).resolves.toMatchObject({ ok: false, reason: 'invalid-answer' });
+  });
+  it('returns custom feedback without granting a TDD approval receipt', async () => {
+    const ask = vi.fn<UserQuestionsLike['ask']>(async () => ({
+      answers: [{ id: 'tdd-plan-approval', selected: ['批准本次修订'], custom: 'Revise the verification scope first' }],
+    }));
+    const result = await requestTddPlanConfirmation({ ask }, request);
+    expect(result).toEqual({ ok: false, reason: 'custom', userFeedback: 'Revise the verification scope first' });
+    expect(result).not.toHaveProperty('planSha256');
+    expect(result).not.toHaveProperty('context');
+    expect(ask).toHaveBeenCalledTimes(1);
   });
   it('rejects a null UI response as malformed rather than a timeout', async () => {
     await expect(requestTddPlanConfirmation({ ask: async () => null as never }, request)).resolves.toMatchObject({ ok: false, reason: 'invalid-answer' });

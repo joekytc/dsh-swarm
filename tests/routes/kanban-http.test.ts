@@ -12,6 +12,7 @@ import { ConfigProvider } from '../../src/services/config-provider.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { humanAcceptanceScenariosOf } from '../../src/domain/human-acceptance.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
@@ -289,7 +290,7 @@ describe('kanban HTTP bridge', () => {
   it.each(['acceptance-submit', 'acceptance-pass'])(
     'rejects an admitted peer that is not the authenticated operator for %s',
     async type => {
-      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-confirm-')));
+      const svc = v2FixtureService(new FileEventStore(newTempDir('kb-http-acceptance-confirm-')));
       const before = svc.snapshotSync().events.length;
       const route = await routeFor(svc, undefined, undefined, undefined, undefined,
         { operator: { id: 'operator' }, admit: () => ({ peer: { id: 'other-peer' } }) });
@@ -304,7 +305,7 @@ describe('kanban HTTP bridge', () => {
   it.each(['acceptance-submit', 'acceptance-pass'])(
     'passes authenticated operator proof to the domain boundary for %s',
     async type => {
-      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-domain-')));
+      const svc = v2FixtureService(new FileEventStore(newTempDir('kb-http-acceptance-domain-')));
       const route = await routeFor(svc, undefined, undefined, undefined, undefined,
         { operator: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }) });
       const response = await postAction(route, {
@@ -366,7 +367,7 @@ describe('kanban HTTP bridge', () => {
   });
 
   it('does not let a legacy operator override a different official browserPeer', async () => {
-    const service = new KanbanService(new FileEventStore(newTempDir('kb-http-browser-peer-')));
+    const service = v2FixtureService(new FileEventStore(newTempDir('kb-http-browser-peer-')));
     const route = await routeFor(service, undefined, undefined, undefined, undefined, {
       browserPeer: { id: 'owner-browser' }, operator: { id: 'other-peer' },
       admit: () => ({ peer: { id: 'other-peer' } }),
@@ -458,7 +459,7 @@ describe('kanban HTTP bridge', () => {
   it.each(['acceptance-draft', 'acceptance-submit', 'acceptance-pass'])(
     'refuses %s without a host-authenticated operator',
     async type => {
-      const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-acceptance-auth-')));
+      const svc = v2FixtureService(new FileEventStore(newTempDir('kb-http-acceptance-auth-')));
       const before = svc.snapshotSync().events.length;
       const body = { type, chainId: 'chain-a', round: 1, candidateDigest: 'digest' };
       const missing = await postAction(await routeFor(svc), body);
@@ -476,7 +477,7 @@ describe('kanban HTTP bridge', () => {
   it('reopen-chain：blocked → 200；非 blocked → 409；缺 reason → 400（2026-09-15 恢复能力）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-reopen-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -500,7 +501,7 @@ describe('kanban HTTP bridge', () => {
   it('unblock：缺处置或理由返回 400 且不变更状态；有效处置与理由入事件', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-unblock-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -528,7 +529,7 @@ describe('kanban HTTP bridge', () => {
   it('unblock records the human disposition and reject-and-rebuild archives the blocked task', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-replace-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'replacement route', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -560,7 +561,7 @@ describe('kanban HTTP bridge', () => {
   it('TDD 计划不能通过无 caller 身份的 HTTP action 修订', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-tdd-amend-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const plan = {
         version: 1 as const, mode: 'tdd' as const,
@@ -584,7 +585,7 @@ describe('kanban HTTP bridge', () => {
   it('waive-review：未知任务 404 / 未评审目标 409 / fail 后 200 成功豁免', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -612,7 +613,7 @@ describe('kanban HTTP bridge', () => {
   it('waive-review cancels only its archived rework and follow-up agents after service success', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-cancel-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -666,7 +667,7 @@ describe('kanban HTTP bridge', () => {
   it.each(['sync', 'async'] as const)('waive-review stays committed when first cancellation fails (%s)', async (failure) => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-failure-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
@@ -701,7 +702,7 @@ describe('kanban HTTP bridge', () => {
   it('serves board snapshot on GET /kanban/board', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       const route = await routeFor(svc);
@@ -716,7 +717,7 @@ describe('kanban HTTP bridge', () => {
   });
 
   it('delete chain purges events and fires onChainDeleted hook (E/F)', async () => {
-    const svc = new KanbanService(new FileEventStore(newTempDir('kb-http-del-')));
+    const svc = v2FixtureService(new FileEventStore(newTempDir('kb-http-del-')));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     await svc.createTask({ chainId: chain.id, title: 't', assignee: 'p', mode: 'openspec' }, 'v');
     const deleted: string[] = [];
@@ -734,7 +735,7 @@ describe('kanban HTTP bridge', () => {
   it('blocks a task via POST /kanban/action', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(t.id, 'system'); // todo→running，block 才合法
@@ -1214,7 +1215,7 @@ describe('kanban HTTP bridge', () => {
   it('validates and records a human comment action', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       const route = await routeFor(svc);
@@ -1228,7 +1229,7 @@ describe('kanban HTTP bridge', () => {
   it('records a human complete action with summary', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(t.id, 'system');
@@ -1243,7 +1244,7 @@ describe('kanban HTTP bridge', () => {
   it('dispatches retry for a failed task through the runner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(t.id, 'system');
@@ -1261,7 +1262,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects retry for non-failed tasks with a friendly error', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(t.id, 'system'); // running，非 failed
@@ -1277,7 +1278,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects retry with a friendly error when the dispatcher runner is not ready', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(t.id, 'system');
@@ -1291,7 +1292,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects retry for an unknown task with 404', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const runTask = vi.fn(async () => {});
       const result = await postAction(await routeFor(svc, { runTask }), { type: 'retry', taskId: 't_does_not_exist' });
       expect(result.status).toBe(404);
@@ -1304,7 +1305,7 @@ describe('kanban HTTP bridge', () => {
   it('confirms chain audit via POST /kanban/action {type:confirm-audit, chainId}', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       await svc.auditWarning(chain.id, [{ source: 's', detail: 'd', paths: ['p'] }], 'system');
       const route = await routeFor(svc);
@@ -1320,7 +1321,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects confirm-audit without chainId', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const route = await routeFor(svc);
       const res = await postAction(route, { type: 'confirm-audit' });
       expect(res.status).toBe(400);
@@ -1416,7 +1417,7 @@ describe('kanban HTTP bridge', () => {
   it('confirm-merge requires a reason, records it, and completes only after the injected merge succeeds', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await awaitingMergeService(svc);
       const merge = vi.fn(async (chainId: string) => { await svc.completeChainMerge(chainId); return 'merged' as const; });
       const route = await routeFor(svc, undefined, undefined, merge);
@@ -1435,7 +1436,7 @@ describe('kanban HTTP bridge', () => {
   it('confirm-merge coalesces concurrent requests for one chain into a single merge execution', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-flight-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await awaitingMergeService(svc);
       const merge = vi.fn(async (chainId: string) => {
         await new Promise((resolve) => setTimeout(resolve, 15));
@@ -1456,7 +1457,7 @@ describe('kanban HTTP bridge', () => {
   it('confirm-merge failure leaves chain awaiting and permits a later human retry', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-merge-retry-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await awaitingMergeService(svc);
       let attempt = 0;
       const merge = vi.fn(async (chainId: string) => {
@@ -1478,7 +1479,7 @@ describe('kanban HTTP bridge', () => {
   it('renames a chain and a task via POST /kanban/action {type:rename}', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】旧', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'w', mode: 'kb' }, 'v');
       const route = await routeFor(svc);
@@ -1497,7 +1498,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects rename without chainId/taskId or with empty title', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const route = await routeFor(svc);
       const r1 = await postAction(route, { type: 'rename', title: 'x' });
       expect(r1.status).toBe(400);
@@ -1511,7 +1512,7 @@ describe('kanban HTTP bridge', () => {
   it('rejects unknown actions and empty required fields', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
       const route = await routeFor(svc);
@@ -1542,7 +1543,7 @@ function configRoute(svc: KanbanService): { route: { handler(req: IncomingMessag
 describe('config HTTP', () => {
   it('GET /kanban/config 返回 effective + sources', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route } = configRoute(svc);
     const { res, body } = mockRes();
     await route.handler(mockReq('GET', '/kanban/config'), res);
@@ -1554,7 +1555,7 @@ describe('config HTTP', () => {
 
   it('PUT /kanban/config 非法 baseUrl → 400 + fields', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route } = configRoute(svc);
     const { res, body } = mockRes();
     await route.handler(mockReq('PUT', '/kanban/config', JSON.stringify({ wikiVault: { baseUrl: 'bad', pagePrefix: 'x/' }, roles: { models: {} } })), res);
@@ -1564,7 +1565,7 @@ describe('config HTTP', () => {
 
   it('PUT /kanban/config 模型组合与 LLM 目录不匹配 → 400 + 明细（保存口堵源头）', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route, cp } = configRoute(svc);
     const { res, body } = mockRes();
     const snap = { wikiVault: { baseUrl: 'http://9.9.9.9:1', pagePrefix: 'projects/' }, roles: { models: { w: { provider: 'openai', model: 'no-such-model', reasoningEffort: 'high' } } } };
@@ -1578,7 +1579,7 @@ describe('config HTTP', () => {
 
   it('PUT /kanban/config 合法模型组合 → 200 热生效', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route, cp } = configRoute(svc);
     const { res } = mockRes();
     const snap = { wikiVault: { baseUrl: 'http://9.9.9.9:1', pagePrefix: 'projects/' }, roles: { models: { w: { provider: 'openai', model: 'gpt-test', reasoningEffort: 'high' } } } };
@@ -1588,7 +1589,7 @@ describe('config HTTP', () => {
   });
 
   it('PUT /kanban/config 带降级链 → effective 热生效；死降级组合 → 400 拦截', async () => {
-    const svc = new KanbanService(new FileEventStore(newTempDir('cfg-http-')));
+    const svc = v2FixtureService(new FileEventStore(newTempDir('cfg-http-')));
     const { route, cp } = configRoute(svc);
     const ok = { wikiVault: { baseUrl: 'http://9.9.9.9:1', pagePrefix: 'projects/' }, roles: { models: { w: { provider: 'openai', model: 'gpt-test', reasoningEffort: 'high', fallbacks: [{ provider: 'openai', model: 'gpt-test' }] } } } };
     const r1 = mockRes();
@@ -1606,7 +1607,7 @@ describe('config HTTP', () => {
   });
 
   it('PUT /kanban/config 未带 fallbacks 字段（旧客户端）→ 回填当前链不清空；GET 快照含 chainFallback', async () => {
-    const svc = new KanbanService(new FileEventStore(newTempDir('cfg-http-')));
+    const svc = v2FixtureService(new FileEventStore(newTempDir('cfg-http-')));
     const { route, cp } = configRoute(svc);
     // 先经服务层配好一条降级链
     cp.applyOverride({
@@ -1627,7 +1628,7 @@ describe('config HTTP', () => {
 
   it('PUT /kanban/config 合法 → 200 ok + 热生效 + GET 可见', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route } = configRoute(svc);
     const put = await (() => {
       const { res, body } = mockRes();
@@ -1646,7 +1647,7 @@ describe('config HTTP', () => {
 
   // 旧客户端 bundle 不带 imDelivery：面板保存不得清空交互里刚设的默认机器人。
   it('PUT /kanban/config 未带 imDelivery → 保留当前默认机器人；面板 GET 快照含该字段', async () => {
-    const svc = new KanbanService(new FileEventStore(newTempDir('cfg-http-')));
+    const svc = v2FixtureService(new FileEventStore(newTempDir('cfg-http-')));
     const { route, cp, dir } = configRoute(svc);
     cp.applyOverride({
       ...cp.snapshot().effective,
@@ -1670,7 +1671,7 @@ describe('config HTTP', () => {
 
   it('GET /kanban/llm-catalog 返回 providers/models/efforts', async () => {
     const dir = newTempDir('cfg-http-');
-    const svc = new KanbanService(new FileEventStore(dir));
+    const svc = v2FixtureService(new FileEventStore(dir));
     const { route } = configRoute(svc);
     const { res, body } = mockRes();
     await route.handler(mockReq('GET', '/kanban/llm-catalog'), res);
