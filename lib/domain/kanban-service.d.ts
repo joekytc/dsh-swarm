@@ -158,15 +158,6 @@ export declare class KanbanService {
     private checklistLifecycleHook;
     private readonly planningStore?;
     private readonly getV2AdmissionMode;
-    /**
-     * Test-only escape hatch for legacy-chain fixtures.
-     *
-     * Production assembly never sets it: a new chain must be V2, and historical
-     * chains stay read-only. Legacy execution tests still need to build the
-     * legacy shapes they exercise, so they opt in explicitly here instead of
-     * the guard being weakened for everyone.
-     */
-    private allowLegacyChainCreationForTests;
     /** Configured D true-failure budget per obligation; the service owns the limit. */
     private greenFailureLimit?;
     constructor(store: EventStore, getKbUrlBase?: () => string | undefined, planningStore?: EventStore<PlanningJournalEvent>, reviewContextResolver?: (task: Task, state: BoardState) => RoleDeliveryContext | null, getV2AdmissionMode?: () => V2AdmissionMode);
@@ -174,8 +165,6 @@ export declare class KanbanService {
     get crossProcessWriteLockEnabled(): boolean;
     /** Bind the service-only control authority verifier once during plugin assembly. */
     setRuntimeControlVerifier(verifier: (receipt: RuntimeControlReceipt) => boolean): void;
-    /** Legacy-chain fixtures opt in explicitly; production assembly never calls this. */
-    allowLegacyChainCreationInTests(): void;
     setRuntimeBlockedDispositionVerifier(verifier: (control: RuntimeBlockedDispositionControl, state?: BoardState) => boolean): void;
     private planningQueue;
     /** Session identity must be derived from the authenticated execution context by the caller. */

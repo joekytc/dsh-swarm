@@ -886,15 +886,6 @@ export class KanbanService {
 
   private readonly planningStore?: EventStore<PlanningJournalEvent>;
   private readonly getV2AdmissionMode: () => V2AdmissionMode;
-  /**
-   * Test-only escape hatch for legacy-chain fixtures.
-   *
-   * Production assembly never sets it: a new chain must be V2, and historical
-   * chains stay read-only. Legacy execution tests still need to build the
-   * legacy shapes they exercise, so they opt in explicitly here instead of
-   * the guard being weakened for everyone.
-   */
-  private allowLegacyChainCreationForTests = false;
   /** Configured D true-failure budget per obligation; the service owns the limit. */
   private greenFailureLimit?: number;
 
@@ -931,11 +922,6 @@ export class KanbanService {
       throw new Error('runtime control verifier is already bound');
     }
     this.runtimeControlVerifier = verifier;
-  }
-
-  /** Legacy-chain fixtures opt in explicitly; production assembly never calls this. */
-  allowLegacyChainCreationInTests(): void {
-    this.allowLegacyChainCreationForTests = true;
   }
 
   setRuntimeBlockedDispositionVerifier(verifier: (control: RuntimeBlockedDispositionControl, state?: BoardState) => boolean): void {
@@ -3474,7 +3460,7 @@ export class KanbanService {
     signal?: AbortSignal;
   }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
-    if (input.executionContractVersion !== 2 && !this.allowLegacyChainCreationForTests) {
+    if (input.executionContractVersion !== 2) {
       throw new Error('execution-contract-v2-required');
     }
     if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
