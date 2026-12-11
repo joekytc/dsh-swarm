@@ -1407,7 +1407,7 @@ describe('AgentRunner', () => {
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: target }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${target}\nGREENFIELD=1` }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${target}\nGREENFIELD=1` }, 'v');
       const asked: string[] = [];
       const createSpy = vi.fn(async () => { throw new Error('D session must not start after permission denial'); });
       const ctx = {
@@ -1450,7 +1450,7 @@ describe('AgentRunner', () => {
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: approved }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${foreign}` }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${foreign}` }, 'v');
       const createSpy = vi.fn(async () => { throw new Error('unexpected D session creation'); });
       const askSpy = vi.fn(async () => ({ answers: [{ id: 'd-repo-permission', selected: ['允许'] }] }));
       const ctx = { get: (name: string) => name === 'agents' ? { create: createSpy } : name === 'userQuestions' ? { ask: askSpy } : undefined };
@@ -1475,7 +1475,7 @@ describe('AgentRunner', () => {
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}\nGREENFIELD=1` }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}\nGREENFIELD=1` }, 'v');
       const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) };
       const createSpy = vi.fn(async () => ({ agent }));
       const askSpy = vi.fn();
@@ -1494,7 +1494,7 @@ describe('AgentRunner', () => {
       const { svc, chain } = await seedDInlineChain(dir, ws, 'reapprove');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}` }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}` }, 'v');
       const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) };
       const createSpy = vi.fn(async () => ({ agent }));
       const resumeSpy = vi.fn(async () => { throw new Error('must create a session after pre-session block'); });
