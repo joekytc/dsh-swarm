@@ -11,6 +11,9 @@ import { Context } from '@deepseek-ai/cordis';
 import { ToolRuntime } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { resolveCaller } from '../../src/tools/tool-caller.js';
+import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domain/execution-contract.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 
 type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> };
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
@@ -136,19 +139,97 @@ describe('tool execution identity authorization floor', () => {
     await expect(tools.get('planning_memory_recall')!.execute({}, exec)).rejects.toThrow(/permission denied/);
   });
   it('role completion keeps closure binding and ignores forged execution task IDs', async () => {
-    const chain = await service.createChain({ title: 'binding', ownerSessionId: 's' }, 'human');
-    const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-    await service.approveSpecCard(card.id, 'human');
-    const own = await service.createTask({ chainId: chain.id, title: 'own', assignee: 'd', mode: 'align' }, 'v');
-    const other = await service.createTask({ chainId: chain.id, title: 'other', assignee: 'd', mode: 'align' }, 'v');
+    // Admission is not the subject: seed persisted V2 facts, then keep the real role completion boundary.
+    const chain = await seedControlledV2Chain(new FileEventStore(dir), { id: 'ch_binding', title: 'binding', ownerSessionId: 's', workspaceDir: dir });
+    const own = await seedV2TaskStateForDownstreamTest(service, { chainId: chain.id, title: 'own', assignee: 'd', mode: 'align' });
+    const other = await seedV2TaskStateForDownstreamTest(service, { chainId: chain.id, title: 'other', assignee: 'd', mode: 'align' });
     await service.claimTask(own.id, 'system'); await service.claimTask(other.id, 'system');
+    // An alignment document needs docs verification, not an invented automated GREEN run.
+    const policyBody: PolicyBody = {
+      repo: { repoDir: dir, commonGitDir: null, baselineSha: 'a'.repeat(40), targetBranch: 'binding' },
+      targets: [{ id: 'alignment', text: 'Record the alignment', mandatory: true }],
+      runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'alignment', layer: 'docs', method: 'docs-only', gapId: null }],
+      exactFiles: ['alignment.md'], gaps: [], featurePushRequired: false,
+    };
+    const policyRef = { id: 'binding-policy', revision: 1, digest: canonicalDigest(policyBody) };
+    const planBody: PlanBody = {
+      policyRef, items: [{
+        id: 'alignment-doc', obligationIds: ['alignment-obligation'], targetIds: ['alignment'],
+        method: 'docs-only', layer: 'docs', runner: null, argv: [], cwd: '.', sourceRefs: ['alignment-source'],
+        selection: { kind: 'files', values: ['alignment.md'] }, expectedAssertions: ['Alignment recorded'],
+        evidenceRequirements: ['Verified alignment diff'], gapId: null,
+      }], constraintEvidence: [], artifactRefs: [], bootstrap: [], dependencies: [],
+    };
+    const planRef = { id: 'binding-plan', revision: 1, digest: canonicalDigest(planBody) };
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await service.appendContractEvent({
+      type: 'contract/policy-approved', chainId: chain.id,
+      policy: { ref: policyRef, body: policyBody, previous: null, sourceRefs: ['binding-approval'] },
+      approval: {
+        id: 'binding-approval', requestId: 'binding-request', candidateDigest: policyRef.digest,
+        context: { kind: 'planning', sessionId: 's', repoDir: dir }, decision: 'approved', source: 'userQuestions', answeredAt: 1,
+      },
+    }, null);
+    await service.appendContractEvent({
+      type: 'contract/plan-proposed', chainId: chain.id, producerTaskId: own.id,
+      plan: { ref: planRef, body: planBody, previous: null, sourceRefs: ['alignment-source'] },
+    }, own.id);
+    await service.appendContractEvent({
+      type: 'contract/plan-adopted', chainId: chain.id, planRef, expectedPolicyRef: policyRef, expectedPlanRef: null,
+      basisRefs: ['accepted-alignment-plan'], budgetSnapshot: { 'alignment-obligation': 5 },
+      obligationBindings: [{ itemId: 'alignment-doc', obligationIds: ['alignment-obligation'], basisRefs: ['accepted-alignment-plan'] }],
+    }, null);
+    const metadata = {
+      changed_files: ['alignment.md'], worktree_dir: dir, branch: 'binding', commit_hash: 'b'.repeat(40),
+      tdd: { items: [{ itemId: 'alignment-doc', selectedFiles: ['alignment.md'] }] },
+    };
+    const verificationId = 'binding-doc-verification';
+    await service.recordDocsVerification({
+      id: verificationId, chainId: chain.id, taskId: own.id, sessionId: own.sessionId!, policyRef, planRef,
+      itemId: 'alignment-doc', category: 'satisfied', changedFiles: metadata.changed_files, approvedFiles: ['alignment.md'],
+      expectedAssertions: ['Alignment recorded'], commitHash: metadata.commit_hash, baseSha: policyBody.repo.baselineSha!,
+      evidenceRefs: ['verified-alignment-diff'], explanation: 'The approved alignment document was verified.',
+    });
+    let gateCalls = 0;
+    service.setGateV2Hook(async (task, handoff, gateContext) => {
+      gateCalls += 1;
+      expect(task.id).toBe(own.id);
+      expect(handoff).toMatchObject({ summary: 'done', metadata });
+      expect(gateContext).toEqual({
+        protocol: 2, taskId: own.id, taskChainId: chain.id, sessionId: own.sessionId,
+        policyRef, planRef, worktreeDir: dir, branch: metadata.branch, commitHash: metadata.commit_hash,
+        selectedFiles: ['alignment.md'],
+      });
+      expect(service.snapshotSync().contracts?.docsVerifications.get(verificationId)).toMatchObject({
+        taskId: own.id, chainId: chain.id, policyRef, planRef, category: 'satisfied', commitHash: metadata.commit_hash,
+      });
+      return { run: null, outcome: {
+        kind: 'ready-for-dt', runRefs: [], semanticUnknowns: [], docsVerificationIds: [verificationId],
+        completionGuard: async (binding) => {
+          expect(binding).toEqual({
+            chainId: chain.id, taskId: own.id, worktreeDir: dir, branch: metadata.branch,
+            commitHash: metadata.commit_hash, policyRef, planRef, runRefs: [],
+          });
+          return true;
+        },
+      } };
+    });
     const scoped = new Map<string, Tool>();
     await installRoleTools({ tools: registry(scoped), get: ctx.get } as never, 'd', { kanban: service, wiki: ctx.wiki as never, taskId: own.id });
     const tool = scoped.get('kanban_complete')!;
     const forged = { ...execution('kanban-d'), boundTaskId: other.id, taskId: other.id };
+    const beforeDenied = structuredClone(service.snapshotSync());
     await expect(tool.execute({ taskId: other.id, summary: 'wrong' }, forged)).rejects.toThrow(/permission denied/);
     await expect(tool.execute({ taskId: own.id, summary: 'done' }, execution('kanban-p'))).rejects.toThrow(/permission denied/);
-    await expect(tool.execute({ taskId: own.id, summary: 'done', metadata: { changed_files: [] } }, forged)).resolves.toMatchObject({ status: 'done' });
+    expect(service.snapshotSync()).toEqual(beforeDenied);
+    expect(gateCalls).toBe(0);
+    await expect(tool.execute({ taskId: own.id, summary: 'done', metadata }, forged)).resolves.toMatchObject({ id: own.id, status: 'done' });
+    const completed = service.snapshotSync();
+    expect(gateCalls).toBe(1);
+    expect(completed.tasks.get(other.id)?.status).toBe('running');
+    expect(completed.events.filter(event => event.kind === 'task/completed').map(event => event.taskId)).toEqual([own.id]);
+    expect(completed.handoffs.has(other.id)).toBe(false);
   });
   it('W prefetch tools reject execution by another role', async () => {
     const scoped = new Map<string, Tool>();

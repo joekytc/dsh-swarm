@@ -7,11 +7,22 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { syncKbLinks } from '../../src/wiki/kb-linkage.js';
 import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 
 function makeState(_chainId: string) {
   const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'kbl-')));
-  const svc = new KanbanService(store);
+  const svc = v2FixtureService(store);
   return { store, svc };
+}
+
+async function completeHistoricalTask(svc: KanbanService, taskId: string, handoff: {
+  summary: string; metadata: Record<string, unknown>; completedAt: number;
+}): Promise<void> {
+  const state = svc.snapshotSync();
+  const task = state.tasks.get(taskId)!;
+  const store = (svc as unknown as { store: FileEventStore }).store;
+  await store.append({ chainId: task.chainId, taskId, kind: 'task/completed', payload: handoff, author: 'system', at: Date.now() });
+  await svc.snapshot();
 }
 
 describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
@@ -23,11 +34,11 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     await svc.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: 'projects/ws/checklists/req.md' }, 'v');
     const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
     await svc.claimTask(w2.id, 'system');
-    await svc.completeTask(w2.id, {
+    await completeHistoricalTask(svc, w2.id, {
       summary: 's',
       metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' },
       completedAt: Date.now(),
-    }, 'w', { boundTaskId: w2.id });
+    });
 
     const readFn = vi.fn(async (p: string) => {
       if (p === 'projects/ws/checklists/req.md') return { path: p, rawMd: '# 需求清单\n## Spec\n' };
@@ -63,7 +74,7 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     await svc.addSpecCardAttachment(card.id, { name: '清单', kind: 'kb', ref: 'projects/ws/checklists/req.md' }, 'v');
     const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
     await svc.claimTask(w2.id, 'system');
-    await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+    await completeHistoricalTask(svc, w2.id, { summary: 's', metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' }, completedAt: Date.now() });
 
     const readFn = vi.fn(async (p: string) => {
       if (p === 'projects/ws/checklists/req.md') return { path: p, rawMd: '# 需求清单\n' };
@@ -91,7 +102,7 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     await svc.addSpecCardAttachment(card.id, { name: '清单', kind: 'kb', ref: 'projects/ws/checklists/req.md' }, 'v');
     const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
     await svc.claimTask(w2.id, 'system');
-    await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+    await completeHistoricalTask(svc, w2.id, { summary: 's', metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' }, completedAt: Date.now() });
 
     // read 全部失败（KB 不可达），write 也失败
     const wiki = {
@@ -109,7 +120,7 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec', parents: [] }, 'v');
     await svc.claimTask(p.id, 'system');
-    await svc.completeTask(p.id, { summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+    await completeHistoricalTask(svc, p.id, { summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } }, completedAt: Date.now() });
     const wiki = { baseUrl: 'http://x', read: vi.fn(), write: vi.fn() } as unknown as WikiVaultClient;
     const state = await svc.snapshot();
     await syncKbLinks(wiki, state, p.id);
@@ -128,11 +139,11 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     await svc.addSpecCardAttachment(card.id, { name: '需求澄清清单(完整资料)', kind: 'kb', ref: 'wiki/queries/checklists/x.md' }, 'v');
     const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
     await svc.claimTask(w2.id, 'system');
-    await svc.completeTask(w2.id, {
+    await completeHistoricalTask(svc, w2.id, {
       summary: 's',
       metadata: { kb_url: 'http://x/#/page/wiki/sources/ch_c1/t_t1.md', page_path: 'wiki/sources/ch_c1/t_t1.md' },
       completedAt: Date.now(),
-    }, 'w', { boundTaskId: w2.id });
+    });
 
     await client.write('wiki/queries/checklists/x.md', '# 需求清单\n## Spec\n');
     await client.write('wiki/sources/ch_c1/t_t1.md', '# 计划\n');
@@ -150,11 +161,11 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     await svc.addSpecCardAttachment(card.id, { name: '清单', kind: 'kb', ref: 'archive/projects/ws/checklists/req.md' }, 'v');
     const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
     await svc.claimTask(w2.id, 'system');
-    await svc.completeTask(w2.id, {
+    await completeHistoricalTask(svc, w2.id, {
       summary: 's',
       metadata: { kb_url: 'http://x/#/page/archive/projects/ws/ch_x/t_1.md', page_path: 'archive/projects/ws/ch_x/t_1.md' },
       completedAt: Date.now(),
-    }, 'w', { boundTaskId: w2.id });
+    });
     const readFn = vi.fn(async (p: string) => ({ path: p, rawMd: '# page\n' }));
     const writeFn = vi.fn(async (p: string, _content: string) => ({ path: p }));
 

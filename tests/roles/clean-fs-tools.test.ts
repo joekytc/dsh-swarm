@@ -2,8 +2,12 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { installCleanFsTools, ESCALATION_PARAM_KEYS } from '../../src/roles/clean-fs-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
-import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
-import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
+import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
+import { getSessionComposition } from '../../src/dispatcher/session-identity.js';
+import type { Role, TaskMode } from '../../src/domain/types.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -170,64 +174,75 @@ describe('installCleanFsTools（danger-full-access 会话 shadow 去毒，sandbo
   });
 });
 
-describe('agent-runner 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/V 与 D 非 execute 不挂）', () => {
-  /** 与 toolsets.test.ts「agent-runner mounts kanban-<role> preset」同款装配：捕获 setup 后
-   *  以仿 agentCtx 直呼，断言 shadow 注册面。 */
-  async function setupFor(assignee: 'p' | 'w' | 'd' | 'pt' | 'dt', mode: string) {
+describe('runner setup 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/V 与 D 非 execute 不挂）', () => {
+  /** Exercise the same setup factory AgentRunner uses, without dispatching a
+   * model turn. D worktree admission and W3 publication context are covered by
+   * v2-role-prompt-dt-w3.test.ts; this fixture owns only role composition. */
+  async function shadowNamesFor(assignee: Exclude<Role, 'v'>, mode: TaskMode): Promise<string[]> {
     const dir = mkdtempSync(join(tmpdir(), 'runner-cleanfs-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const workspaceDir = assignee === 'd' ? dir : '/ws/main';
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
-      if (assignee === 'd') {
-        await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: workspaceDir }, 'v');
-        await svc.approveSpecCard(card.id, 'human');
-        const approved = (await svc.snapshot()).specCards.get(card.id)!;
-        expect(approved.status).toBe('approved');
-        expect(approved.attachments.filter((attachment) => attachment.kind === 'file-prefetch')).toEqual([
-          expect.objectContaining({ kind: 'file-prefetch', ref: workspaceDir }),
-        ]);
-      }
-      const t = await svc.createTask({ chainId: chain.id, title: 't', assignee, mode: mode as never, ...(assignee === 'd' ? { body: `TARGET_REPO=${workspaceDir}` } : {}) }, 'v');
-      if (assignee === 'd') expect(t.body).toBe(`TARGET_REPO=${workspaceDir}`);
-      let capturedSetup: unknown = null;
-      const agents = {
-        create: async (o: { setup?: unknown }) => {
-          capturedSetup = o.setup;
-          return { agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { seq: 0, snapshotEvents: () => [], events: [] } } };
-        },
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined,
+        new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
+      const artifacts = new MemoryExecutionArtifacts();
+      svc.setContractArtifactStore(artifacts);
+      const body: PolicyBody = {
+        repo: { repoDir: dir, commonGitDir: null, baselineSha: null, targetBranch: 'main' },
+        targets: [{ id: 'shadow-target', text: 'Preserve role shadow mounting', mandatory: true }],
+        runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+        verificationRequirements: [{ targetId: 'shadow-target', layer: 'unit', method: 'automated', gapId: null }],
+        exactFiles: [], gaps: [], featurePushRequired: false,
       };
-      const ctx = { get: (n: string) => (n === 'agents' ? agents : undefined) };
-      const runner = new AgentRunner(ctx as never, svc, { getEffective: () => ({}) } as never, {} as unknown as WikiVaultClient, undefined,
-        // dt 走 spawn 前 ocr 预检：注入已装 fake 保持本文件聚焦 shadow 挂载条件（其他角色不触发探活）
-        { probeOcrFn: async () => ({ installed: true, version: 't', binPath: null }) });
-      await runner.runTask(t.id);
-      return capturedSetup as (agentCtx: unknown) => Promise<void>;
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  }
+      const policy = { ref: { id: 'shadow-policy', revision: 1, digest: canonicalDigest(body) },
+        body, previous: null, sourceRefs: ['shadow-approval'] };
+      const admission = approvedPolicyAdmission(policy, {
+        id: 'shadow-approval', requestId: 'shadow-approval-request', candidateDigest: policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: dir },
+        decision: 'approved', source: 'userQuestions', answeredAt: Date.now(),
+      });
+      await persistFixtureAcceptanceDecision(svc, admission.v2Admission, artifacts);
+      const chain = await svc.createChain({ title: 'shadow composition', ownerSessionId: 'owner', workspaceDir: dir,
+        executionContractVersion: 2, ...admission }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      // Historical V2 task facts are sufficient for setup; no phase-admission
+      // or upstream delivery behavior is claimed by this composition test.
+      const task = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'shadow role', assignee, mode });
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await svc.openRuntimeRound(target);
+      const identity = await svc.reserveRuntimeAttempt(target, round.id);
+      expect(svc.snapshotSync().chains.get(chain.id)?.executionContractVersion).toBe(2);
+      expect(svc.snapshotSync().specCards.get(card.id)?.status).toBe('approved');
 
-  async function shadowNamesFor(assignee: 'p' | 'w' | 'd' | 'pt' | 'dt', mode: string): Promise<string[]> {
-    const setup = await setupFor(assignee, mode);
-    const host = {
-      write: hostLikeDefinition('write'),
-      edit: hostLikeDefinition('edit'),
-      bash: hostLikeDefinition('bash'),
-      read: hostLikeDefinition('read'),
-    };
-    const { runtime, own } = fakeRuntime(host);
-    const agentPresets = { mount: async () => undefined };
-    const agentCtx = {
-      get: (name: string) => name === 'agentPresets' ? agentPresets : undefined,
-      agent: { session: { append: vi.fn() } },
-      on: () => () => {},
-      tools: Object.assign(runtime, {
-        guard: vi.fn(() => () => undefined),
-        restrict: vi.fn(() => () => undefined),
-      }),
-    };
-    await setup(agentCtx);
-    return [...own.keys()].filter((n) => ['write', 'edit', 'bash'].includes(n)).sort();
+      const host = { write: hostLikeDefinition('write'), edit: hostLikeDefinition('edit'),
+        bash: hostLikeDefinition('bash'), read: hostLikeDefinition('read') };
+      const { runtime, global, own } = fakeRuntime(host);
+      const tools = Object.assign(runtime, {
+        schemas: vi.fn((_scope?: unknown) => [...new Map([...global, ...own]).values()]),
+        guard: vi.fn(() => () => undefined), restrict: vi.fn(() => () => undefined),
+      });
+      const agentPresets = { mount: vi.fn(async (_ctx: unknown, _id: string) => undefined) };
+      const agentCtx = {
+        get: (name: string) => name === 'agentPresets' ? agentPresets : name === 'tools' ? tools : undefined,
+        on: vi.fn(() => () => undefined), tools,
+      };
+      const agent = { session: { header: { id: identity.sessionId, cwd: dir }, append: vi.fn() } };
+      const isDExecute = assignee === 'd' && mode === 'execute';
+      const setup = createTaskSetup({ ctx: { get: () => undefined } as never, kanban: svc, wiki: {} as never,
+        configProvider: { getEffective: () => ({}), mode: 'remote' } as never }, {
+        task, taskId: task.id, isDExecute, dRepo: null, sessionCwd: dir, runtimeIdentity: identity,
+      });
+      await setup(agentCtx as never, agent);
+      expect(agentPresets.mount).toHaveBeenCalledExactlyOnceWith(agentCtx, `kanban-${assignee}`);
+      expect(tools.get('kanban_complete', agent)).toBeTruthy();
+      expect(tools.schemas).toHaveBeenCalledWith(agent);
+      expect(getSessionComposition(agent)).toEqual({ role: assignee, taskId: task.id });
+      expect(agent.session.append).toHaveBeenCalledWith('approval/policy', { policy: 'never', source: 'delegation' });
+      expect(agent.session.append).toHaveBeenCalledWith('sandbox/mode', {
+        mode: isDExecute || assignee === 'p' || assignee === 'w' ? 'danger-full-access' : 'workspace-write',
+        source: 'delegation',
+      });
+      return [...own.keys()].filter((name) => ['write', 'edit', 'bash'].includes(name)).sort();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   }
 
   it('P(openspec)：挂 write/edit/bash shadow', async () => {
