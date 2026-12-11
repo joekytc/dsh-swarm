@@ -50,6 +50,8 @@ async function setupW3Chain(dir: string) {
   await svc.snapshot();
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
+  await seedW3Publication(store, chain.id, w3.id);
+  await svc.snapshot();
   return { svc, chain, w3 };
 }
 
@@ -65,10 +67,28 @@ async function setupAwaitingMergeChain(dir: string) {
   await svc.snapshot();
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
+  await seedW3Publication(store, chain.id, w3.id);
+  await svc.snapshot();
   return { svc, chain, d, w3 };
 }
 
 function flush(): Promise<void> { return new Promise((r) => setTimeout(r, 20)); }
+
+const publicationSourceRefs = [{ id: 'publication-source', revision: 1, digest: 'a'.repeat(64) }];
+const publicationResult = { path: 'pages/p.md', sha256: 'c'.repeat(64), mediaType: 'text/markdown', complete: true as const };
+async function seedW3Publication(store: FileEventStore, chainId: string, taskId: string, pagePath = 'p.md'): Promise<void> {
+  const base = { requestId: `publication-${taskId}`, taskId, phase: 'w3' as const, sourceRefs: publicationSourceRefs, pagePath, contentDigest: 'b'.repeat(64) };
+  const seed = (kind: string, publication: Record<string, unknown>, boundTaskId = taskId) => ({
+    chainId, taskId: boundTaskId, kind, payload: { chainId, publication }, author: 'system', at: Date.now(),
+  });
+  await store.appendBatch([
+    seed('contract/publication-checkpoint', { ...base, step: 'requested', result: null }),
+    seed('contract/publication-checkpoint', { ...base, step: 'written', result: publicationResult }),
+    seed('contract/publication-checkpoint', { ...base, step: 'verified', result: publicationResult }),
+    seed('contract/publication-recorded', { taskId, phase: 'w3', sourceRefs: publicationSourceRefs, pagePath, contentDigest: 'b'.repeat(64), result: publicationResult }),
+  ] as never);
+}
+
 
 describe('parseSendRequest（/sms 三岔判定 + -s 剥离）', () => {
   it('blocked 前缀 → variant blocked，query 去前缀，-s 剥离', () => {
@@ -157,7 +177,7 @@ describe('wireImDelivery', () => {
       const im = fakeIm();
       const { svc, chain, w3 } = await setupAwaitingMergeChain(dir);
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       const state = await svc.snapshot();
       expect(state.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
@@ -172,7 +192,7 @@ describe('wireImDelivery', () => {
     try {
       const im = fakeIm();
       const { svc, chain, w3 } = await setupAwaitingMergeChain(dir);
-      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
       await flush();
       expect((await svc.snapshot()).chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
@@ -187,7 +207,7 @@ describe('wireImDelivery', () => {
       const { svc, w3 } = await setupW3Chain(dir);
       const logs: string[] = [];
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: false }), { log: (m) => logs.push(m) });
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(im.calls).toHaveLength(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -198,7 +218,7 @@ describe('wireImDelivery', () => {
       const { svc, chain, w3 } = await setupW3Chain(dir);
       const logs: string[] = [];
       wireImDelivery(fakeCtx(undefined), svc, stubConfigProvider(dir, { enabled: true }), { log: (m) => logs.push(m), retryDelaysMs: [] });
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(logs.some((l) => l.includes('dshIm 服务缺失或形状不符'))).toBe(true);
       // 0.3.1：缺插件属环境问题不重试，链事件友好提醒安装（GUI 可见）
@@ -216,7 +236,7 @@ describe('wireImDelivery', () => {
       // 故 w2 用独立链验证（见下一用例）；本用例只验证 W3 投递。
       void chain;
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(im.calls).toHaveLength(1);
       expect(im.calls[0]!.botId).toBe('wecom_a');
@@ -239,7 +259,7 @@ describe('wireImDelivery', () => {
       const { svc, chain, w3 } = await setupW3Chain(dir);
       await svc.auditWarning(chain.id, [{ source: 'main-session-scan', detail: 'x', paths: ['/p'] }], 'system');
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(im.calls).toHaveLength(1);
       expect(im.calls[0]!.text).toContain('【DSH 需求完成】');
@@ -251,12 +271,12 @@ describe('wireImDelivery', () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw4-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】半程链', ownerSessionId: 's' }, 'human');
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
       await flush();
       expect(im.calls).toHaveLength(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -265,7 +285,7 @@ describe('wireImDelivery', () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw5-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】阻塞链', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -285,7 +305,7 @@ describe('wireImDelivery', () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw-gaveup-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】超限链', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -309,7 +329,7 @@ describe('wireImDelivery', () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw10-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】建卡失败链', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -336,7 +356,7 @@ describe('wireImDelivery', () => {
       const { svc, chain, w3 } = await setupW3Chain(dir);
       const logs: string[] = [];
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: (m) => logs.push(m), retryDelaysMs: [0, 0] });
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush(); await flush();
       const st = await svc.snapshot();
       expect(st.events.some((e: KanbanEvent) => e.kind === 'chain/im-delivery-failed' && e.chainId === chain.id)).toBe(true);
@@ -350,7 +370,7 @@ describe('wireImDelivery', () => {
       const { svc, w3 } = await setupW3Chain(dir);
       const dispose = wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
       dispose();
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(im.calls).toHaveLength(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -369,7 +389,7 @@ describe('wireImDelivery', () => {
       expect(snap).not.toHaveBeenCalled();
       expect(im.calls).toHaveLength(0);
       // 正向对照：关心事件仍走 snapshot 路径（证明 spy 有效，非订阅失效假阳性）
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       await flush();
       expect(snap).toHaveBeenCalled();
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -471,7 +491,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
     try {
       const im = fakeIm();
       const { svc, chain, w3 } = await setupW3Chain(dir);
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       const r = await sendChainReport(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: false }), { log: () => {}, retryDelaysMs: [] }, 'completion', '');
       expect(r).toMatchObject({ ok: true, chainId: chain.id, botId: 'wecom_a', targetId: 'tgt_g' });
       expect(im.calls).toHaveLength(1);
@@ -487,7 +507,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ims2-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】阻塞链', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -503,7 +523,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ims3-'));
     try {
       const { svc, w3 } = await setupW3Chain(dir);
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       const r = await sendChainReport(fakeCtx(undefined), svc, stubConfigProvider(dir, { enabled: false }), { log: () => {}, retryDelaysMs: [] }, 'completion', '');
       expect(r.ok).toBe(false);
       if (!r.ok) {
@@ -518,7 +538,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
       let sendCalls = 0;
       const im = fakeIm({ async send() { sendCalls += 1; const e = new Error('down'); (e as never as { code: string }).code = 'delivery-failed'; throw e; } });
       const { svc, chain, w3 } = await setupW3Chain(dir);
-      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
       const logs: string[] = [];
       const r = await sendChainReport(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: (m) => logs.push(m), retryDelaysMs: [] }, 'completion', '');
       expect(r.ok).toBe(false);
@@ -532,11 +552,11 @@ describe('sendChainReport (/sms 手动投递)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ims5-'));
     try {
       const im = fakeIm();
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: '【需求】半程链', ownerSessionId: 's' }, 'human');
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
-      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
       const r = await sendChainReport(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: false }), { log: () => {}, retryDelaysMs: [] }, 'completion', chain.id);
       expect(r.ok).toBe(false);
       if (!r.ok) {
