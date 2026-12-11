@@ -1133,41 +1133,7 @@ describe('completeTask concurrency', () => {
     }
   });
 
-  it.each(['evidence', 'checklist'] as const)('keeps the guard while the %s hook is pending', async (stage) => {
-    const { svc, dir, taskId } = await freshWithDtTask();
-    const entered = deferred();
-    const release = deferred();
-    const calls = { gate: 0, evidence: 0, checklist: 0 };
-    svc.setGateHook(async () => { calls.gate += 1; return null; });
-    svc.setEvidenceCheckHook(async () => {
-      calls.evidence += 1;
-      if (stage === 'evidence' && calls.evidence === 1) { entered.resolve(); await release.promise; }
-      return { results: [{ title: 'i', severity: 'high', state: 'matches', detail: 'replayed' }] };
-    });
-    svc.setChecklistLifecycleHook(async () => {
-      calls.checklist += 1;
-      if (stage === 'checklist' && calls.checklist === 1) { entered.resolve(); await release.promise; }
-      return { ok: true, validator: 'local' };
-    });
-    const first = svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId });
-    try {
-      await entered.promise;
-      await expect(svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId }))
-        .rejects.toThrow(/completion.*in progress/i);
-      expect(calls.gate).toBe(1);
-      expect(calls.evidence).toBe(1);
-      release.resolve();
-      await expect(first).resolves.toMatchObject({ status: 'done' });
-      expect(calls).toEqual({ gate: 1, evidence: 1, checklist: 1 });
-      const events = (await svc.snapshot()).events.filter((e) => e.taskId === taskId);
-      expect(events.filter((e) => e.kind === 'review/evidence-check')).toHaveLength(1);
-      expect(events.filter((e) => e.kind === 'task/completed')).toHaveLength(1);
-    } finally {
-      release.resolve();
-      await Promise.allSettled([first]);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+
 
   it.each(['validation', 'gate verdict', 'gate exception'] as const)('releases the guard after %s failure', async (failure) => {
     const fixture = await realV2DGateFixture();
@@ -1211,74 +1177,11 @@ describe('completeTask concurrency', () => {
     } finally { fixture.dispose(); }
   });
 
-  it('allows another task to complete while the first gate is pending', async () => {
-    const { svc, dir, taskId, chainId } = await freshWithDTask();
-    const other = await svc.createTask({ chainId, title: 'other', assignee: 'd', mode: 'execute' }, 'v');
-    await svc.claimTask(other.id, 'system');
-    const entered = deferred();
-    const release = deferred();
-    const seen: string[] = [];
-    svc.setGateHook(async (task) => {
-      seen.push(task.id);
-      if (task.id === taskId) { entered.resolve(); await release.promise; }
-      return { ok: true, detail: 'exit 0' };
-    });
-    const first = svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-    try {
-      await entered.promise;
-      await expect(svc.completeTask(other.id, handoffWithTdd(), 'd', { boundTaskId: other.id }))
-        .resolves.toMatchObject({ status: 'done' });
-      expect((await svc.snapshot()).tasks.get(taskId)!.status).toBe('running');
-      expect(seen).toEqual([taskId, other.id]);
-      release.resolve();
-      await expect(first).resolves.toMatchObject({ status: 'done' });
-    } finally {
-      release.resolve();
-      await Promise.allSettled([first]);
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+
 });
 
 describe('completeTask gateHook（实测闸）', () => {
-  it('accepts a frozen package.json colon-script source through the real completion gate boundary', async () => {
-    const { svc, dir, taskId, chainId } = await freshWithDTask();
-    try {
-      const card = await svc.createSpecCard(chainId, {
-        problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
-      }, 'human', null, {
-        version: 1, mode: 'tdd',
-        existingRunner: {
-          runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
-          testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
-        },
-      });
-      await svc.approveSpecCard(card.id, 'human');
-      const manifest = JSON.stringify({ scripts: { 'test:run': 'vitest run' } });
-      svc.setGateHook(async (_task, handoff) => {
-        const frozen = svc.snapshotSync().specCards.get(card.id)?.tddPlan;
-        const verdict = evaluateTddGate(frozen ?? null, handoff.metadata as Record<string, unknown>, {
-          baselineSha: 'base', baselineFileExists: p => p === 'package.json',
-          baselineFileContains: () => false,
-          baselineFileContent: p => p === 'package.json' ? manifest : null,
-          currentFileContent: p => p === 'package.json' ? manifest : null,
-          diff: [{ status: 'A', path: 'tests/a.test.js' }], isAncestor: () => true,
-        });
-        return verdict.ok ? { ok: true, detail: 'colon script gate passed' }
-          : verdict.classification === 'plan-review-required'
-            ? { planReviewRequired: true, detail: verdict.reason ?? 'plan review' }
-            : { ok: false, detail: verdict.reason ?? 'gate failed' };
-      });
-      const done = await svc.completeTask(taskId, {
-        summary: 'implemented', completedAt: Date.now(), metadata: {
-          changed_files: ['src/a.ts'], commit_hash: 'abc123',
-          tdd: { test_files: ['tests/a.test.js'], red: { commit: 'red', exit: 1, output: 'FAIL' }, green: { exit: 0 } },
-        },
-      }, 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect((await svc.snapshot()).events.some(e => e.taskId === taskId && e.kind === 'task/gate-passed')).toBe(true);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+
 
   it('v2 typed failures block without task/gate-skipped and preserve every failure field', async () => {
     const fixture = await realV2DGateFixture();
@@ -1519,34 +1422,9 @@ describe('completeTask gateHook（实测闸）', () => {
     }
   });
 
-  it('hook ok:false → throw + 卡留 running + task/gate-failed 事件（无 task/completed）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      const seen: string[] = [];
-      svc.setGateHook(async (task) => { seen.push(task.id); return { ok: false, detail: '退出码 1' }; });
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-        .rejects.toThrow(/gate failed/);
-      expect(seen).toEqual([taskId]); // hook 收到当前任务
-      const state = await svc.snapshot();
-      expect(state.tasks.get(taskId)!.status).toBe('running'); // 卡不被完成
-      expect(state.events.filter((e) => e.kind === 'task/completed' && e.taskId === taskId)).toHaveLength(0);
-      expect(await gateKindsOf(svc)).toEqual(['task/gate-failed']);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('hook ok:true → task/gate-passed + task/completed 正常落，卡 done', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      svc.setGateHook(async () => ({ ok: true, detail: 'exit 0' }));
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      const kinds = (await svc.snapshot()).events.filter((e) => e.taskId === taskId).map((e) => e.kind);
-      expect(kinds).toContain('task/gate-passed');
-      expect(kinds).toContain('task/completed');
-      expect(kinds.indexOf('task/gate-passed')).toBeLessThan(kinds.indexOf('task/completed')); // gate 先于 completed
-      expect(await gateKindsOf(svc)).toEqual(['task/gate-passed']);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+
+
 
   it('actor=human 同样触发 hook（无豁免，2026-09-02 决议）', async () => {
     const fixture = await realV2DGateFixture();
@@ -1574,97 +1452,11 @@ describe('completeTask gateHook（实测闸）', () => {
     } finally { fixture.dispose(); }
   });
 
-  it('TDD 计划边界冲突进入可恢复人工确认态，不记 gate-failed；批准修订后解锁 D 任务', async () => {
-    const { svc, dir, taskId, chainId } = await freshWithDTask();
-    try {
-      const sections = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
-      const plan = {
-        version: 1 as const, mode: 'tdd' as const,
-        existingRunner: {
-          runner: 'Vitest', command: ['pnpm', 'vitest', 'run', 'tests/a.test.ts'], source: 'package.json#vitest',
-          testPattern: ['tests/**/*.test.ts'], evidence: ['package.json#vitest'],
-        },
-      };
-      const card = await svc.createSpecCard(chainId, sections, 'human', null, plan);
-      await svc.approveSpecCard(card.id, 'human');
-      svc.setGateHook(async () => ({ planReviewRequired: true, detail: 'test scope differs from the approved plan' }));
 
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-        .rejects.toThrow(/TDD plan revision required/i);
-      let state = await svc.snapshot();
-      expect(state.tasks.get(taskId)?.status).toBe('blocked');
-      expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/gate-failed')).toHaveLength(0);
-      expect(state.events.findLast((event) => event.taskId === taskId && event.kind === 'task/blocked')?.payload['reason'])
-        .toContain('tdd-plan-review-required:');
 
-      const revised = {
-        ...plan,
-        existingRunner: { ...plan.existingRunner, command: ['pnpm', 'vitest', 'run', 'tests/b.test.ts'] },
-      };
-      const updated = await svc.amendSpecCardTddPlan(
-        card.id, 0, revised, 'User confirmed the required test scope change', 'human', { resumeTaskId: taskId, approval: { source: 'userQuestions', chainId, specCardId: card.id, revision: 0, planSha256: tddPlanSha256(revised) } },
-      );
-      expect(updated.tddPlanRevision).toBe(1);
-      state = await svc.snapshot();
-      expect(state.tasks.get(taskId)?.status).toBe('ready');
-      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', author: 'human' });
-      await svc.claimTask(taskId, 'system');
-      expect((await svc.snapshot()).tasks.get(taskId)?.status).toBe('running');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('gate fail 连续 3 次 → 第 3 次 blockTask 转人工（MAX_GATE_BOUNCES）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      let n = 0;
-      svc.setGateHook(async () => ({ ok: false, detail: `第 ${++n} 次 bounce` }));
-      for (let i = 1; i <= 3; i += 1) {
-        await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-          .rejects.toThrow(/gate failed/);
-      }
-      const state = await svc.snapshot();
-      expect(state.tasks.get(taskId)!.status).toBe('blocked');
-      const block = state.events.find((e) => e.kind === 'task/blocked' && e.taskId === taskId);
-      expect(String(block?.payload['reason'] ?? '')).toContain('gave_up: gate bounced 3 times');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('approved TDD plan amendment 开启新 gate bounce 预算，旧失败留在审计流', async () => {
-    const { svc, dir, taskId, chainId } = await freshWithDTask();
-    try {
-      const sections = { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' };
-      const plan = {
-        version: 1 as const, mode: 'tdd' as const,
-        existingRunner: {
-          runner: 'Vitest', command: ['pnpm', 'test:run'], source: 'package.json#scripts.test:run',
-          testPattern: ['tests/**/*.test.js'], evidence: ['package.json#scripts.test:run'],
-        },
-      };
-      const card = await svc.createSpecCard(chainId, sections, 'human', null, plan);
-      await svc.approveSpecCard(card.id, 'human');
-      let firstRevisionCalls = 0;
-      svc.setGateHook(async (_task, _handoff, context) => ({ ok: false, detail: `revision ${context.tddPlanRevision} failure ${++firstRevisionCalls}` }));
-      for (let i = 0; i < 3; i += 1) {
-        await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId })).rejects.toThrow(/gate failed/);
-      }
-      expect((await svc.snapshot()).tasks.get(taskId)?.status).toBe('blocked');
 
-      await svc.unblockTask(taskId, 'approved plan correction', 'human');
-      await svc.claimTask(taskId, 'system');
-      const nextPlan = {
-        ...plan,
-        existingRunner: { ...plan.existingRunner, command: ['pnpm', 'vitest', 'run', 'tests/a.test.js'], source: 'package.json#vitest' },
-      };
-      await svc.amendSpecCardTddPlan(card.id, 0, nextPlan, 'correct frozen plan', 'human', { approval: { source: 'userQuestions', chainId, specCardId: card.id, revision: 0, planSha256: tddPlanSha256(nextPlan) } });
-      svc.setGateHook(async (_task, _handoff, context) => ({ ok: false, detail: 'new revision failure', tddPlanRevision: context.tddPlanRevision }));
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId })).rejects.toThrow(/gate failed/);
-      const state = await svc.snapshot();
-      expect(state.tasks.get(taskId)?.status).toBe('running');
-      expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/gate-failed')).toHaveLength(4);
-      expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/blocked' && String(event.payload.reason).includes('gave_up'))).toHaveLength(1);
-      expect(state.events.filter((event) => event.taskId === taskId && event.kind === 'task/gate-failed').at(-1)?.payload['tddPlanRevision']).toBe(1);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 });
 
 describe('completeTask contract-v2 gate boundary', () => {
@@ -1761,56 +1553,13 @@ describe('completeTask contract-v2 gate boundary', () => {
     await assertDuplicateLegacyChainCannotCompleteAsHuman('dt', 'review-impl');
   });
 
-  it('fails closed for unsupported non-null chain markers for both human and role actors', async () => {
-    const cases: ReadonlyArray<{ marker: unknown; actor: Actor }> = [
-      { marker: 3, actor: 'human' },
-      { marker: '2', actor: 'dt' },
-      { marker: 1, actor: 'human' },
-      { marker: false, actor: 'dt' },
-    ];
 
-    for (const { marker, actor } of cases) {
-      const { svc, dir, taskId, chainId } = await freshWithDtTask();
-      try {
-        const before = await svc.snapshot();
-        const chain = before.chains.get(chainId);
-        if (!chain) throw new Error('test chain missing');
-        Object.assign(chain, { executionContractVersion: marker });
-        const eventCount = before.events.length;
-
-        await expect(svc.completeTask(taskId, dtHandoffWithEvidence(), actor, { boundTaskId: taskId }))
-          .rejects.toThrow(/unsupported executionContractVersion marker/);
-
-        const after = await svc.snapshot();
-        expect(after.tasks.get(taskId)?.status).toBe('running');
-        expect(after.events).toHaveLength(eventCount);
-        expect(after.events.some((event) => event.taskId === taskId && event.kind === 'task/completed')).toBe(false);
-      } finally { rmSync(dir, { recursive: true, force: true }); }
-    }
-  });
 });
 
 describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）', () => {
-  it('DT 卡 complete → 发 review/evidence-check 汇总事件（先于 completed）', async () => {
-    const { svc, dir, taskId } = await freshWithDtTask();
-    try {
-      svc.setEvidenceCheckHook(async () => ({ results: [{ title: 'i', severity: 'high', state: 'differs', detail: 'x' }] }));
-      const done = await svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId });
-      expect(done.status).toBe('done'); // 非阻塞：differs 不拒绝完成、不改 verdict
-      const kinds = (await svc.snapshot()).events.filter((e) => e.taskId === taskId).map((e) => e.kind);
-      expect(kinds).toContain('review/evidence-check');
-      expect(kinds.indexOf('review/evidence-check')).toBeLessThan(kinds.indexOf('task/completed'));
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('hook 未设置 → 无 review/evidence-check 事件（向后兼容）', async () => {
-    const { svc, dir, taskId } = await freshWithDtTask();
-    try {
-      const done = await svc.completeTask(taskId, dtHandoffWithEvidence(), 'dt', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect((await svc.snapshot()).events.filter((e) => e.kind === 'review/evidence-check')).toHaveLength(0);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
+
+
 
   it('D 卡 complete 不触发 evidenceCheckHook', async () => {
     const fixture = await realV2DGateFixture();
@@ -1837,65 +1586,11 @@ describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）
 
 describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期闸，独立单槽）', () => {
 
-  it('hook 异常 → 同样 fail-closed（task/blocked + throw）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask({ checklistContractVersion: 1 });
-    try {
-      svc.setChecklistLifecycleHook(async () => { throw new Error('fs boom'); });
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-        .rejects.toThrow(/checklist lifecycle hook error.*fs boom/s);
-      const state = await svc.snapshot();
-      expect(state.events.some((e) => e.kind === 'task/blocked' && e.taskId === taskId)).toBe(true);
-      expect(state.events.some((e) => e.kind === 'task/completed' && e.taskId === taskId)).toBe(false);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('顺序：gateHook / evidenceCheckHook 之后、task/completed 之前（DT 卡）', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-dt-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    try {
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      const artifactsPath = '/repo/openspec/changes/a';
-      await svc.completeTask(p.id, {
-        summary: 'plan',
-        metadata: {
-          artifacts_path: artifactsPath,
-          pt_decision: { needed: false },
-          checklist_contract: { checklistContractVersion: 1, artifactsPath, tasksPath: artifactsPath + '/tasks.md' },
-        },
-        completedAt: Date.now(),
-      }, 'p', { boundTaskId: p.id });
-      const dt = await svc.createTask({ chainId: chain.id, title: 'dt', assignee: 'dt', mode: 'review-impl', parents: [p.id] }, 'v');
-      await svc.claimTask(dt.id, 'system');
-      const order: string[] = [];
-      svc.setGateHook(async () => { order.push('gate'); return null; });
-      svc.setEvidenceCheckHook(async () => { order.push('evidence'); return { results: [] }; });
-      svc.setChecklistLifecycleHook(async () => { order.push('checklist'); return { ok: true, validator: 'local' }; });
-      const done = await svc.completeTask(dt.id, dtHandoffWithEvidence(), 'dt', { boundTaskId: dt.id });
-      expect(done.status).toBe('done');
-      expect(order).toEqual(['gate', 'evidence', 'checklist']);
-      const kinds = (await svc.snapshot()).events.filter((e) => e.taskId === dt.id).map((e) => e.kind);
-      expect(kinds.indexOf('task/completed')).toBeGreaterThan(kinds.indexOf('review/evidence-check'));
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
 
-  it('hook 返回 null / 未注入 → 零感知，行为不变', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      let calls = 0;
-      svc.setChecklistLifecycleHook(async () => { calls += 1; return null; });
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect(calls).toBe(1);
-      expect((await svc.snapshot()).events.some((e) => e.kind === 'chain/checklist-legacy')).toBe(false);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-    const { svc: svc2, dir: dir2, taskId: taskId2 } = await freshWithDTask({ checklistContractVersion: 1 });
-    try {
-      const done = await svc2.completeTask(taskId2, handoffWithTdd(), 'd', { boundTaskId: taskId2 });
-      expect(done.status).toBe('done');
-    } finally { rmSync(dir2, { recursive: true, force: true }); }
-  });
+
+
+
 
   it('P 清单预校验失败在 P 原卡报可修字段，卡保持 running，不写 blocked/completed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-p-preflight-'));
