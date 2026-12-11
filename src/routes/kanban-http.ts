@@ -21,6 +21,7 @@ import { runtimeIndexToWire, type RuntimeBlockedDisposition, type RuntimePolicyS
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import { serveKanbanEvents } from './kanban-sse.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
+import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { logToDispatcherLog } from '../dispatcher/dispatcher-log.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
@@ -334,7 +335,7 @@ export function registerKanbanHttp(
             const taskId = body.taskId == null ? '' : String(body.taskId);
             const task = state.tasks.get(taskId);
             const chainIds = [body.chainId == null ? null : String(body.chainId).trim(), task?.chainId ?? null];
-            if (chainIds.some(id => id && state.chains.has(id) && state.chains.get(id)?.executionContractVersion !== 2)) {
+            if (chainIds.some(id => isHistoricalChain(id ? state.chains.get(id) : null))) {
               json(res, 409, { error: 'legacy-chain-read-only' });
               return;
             }

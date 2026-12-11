@@ -5,6 +5,7 @@ import type { BoardState, KanbanEvent, ReviewEvidence, Role, Task, TaskMode } fr
 import { resolveTaskParents } from '../domain/task-parents.js';
 import type { ArtifactRef, ContractReviewRecord, Ref, ReviewTarget } from '../domain/execution-contract.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
+import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { evaluatePtRisk } from '../domain/contract-policy.js';
 import { validatePlanReviewResult } from '../domain/review-result-validation.js';
 import { acceptanceAppliesTo, humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
@@ -323,7 +324,7 @@ function contractHumanAcceptanceScenariosOf(
   chainId: string,
 ): readonly { ref: string; expected: string }[] {
   const chain = state.board.chains.get(chainId);
-  if (!chain || chain.executionContractVersion !== 2) return [];
+  if (!chain || isHistoricalChain(chain)) return [];
   const active = state.board.contracts?.active.get(chainId);
   if (!active || !active.planRef) return [];
   const policy = state.board.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
@@ -404,7 +405,7 @@ export function nextContractAction(state: ContractActionState, chainId: string):
   const baseCursor = actionCursor(state, chainId, phase);
   const chain = state.board.chains.get(chainId);
   if (!chain || state.cursor.chainId !== chainId) return { kind: 'coordinate', phase, reason: 'chain-or-cursor-mismatch', cursor: baseCursor };
-  if (chain.executionContractVersion !== 2) return { kind: 'coordinate', phase, reason: 'execution-contract-v2-required', cursor: baseCursor };
+  if (isHistoricalChain(chain)) return { kind: 'coordinate', phase, reason: 'execution-contract-v2-required', cursor: baseCursor };
   if (chain.status !== 'executing') return { kind: 'coordinate', phase, reason: 'chain-not-executing', cursor: baseCursor };
   if (phase === 'summary') return { kind: 'coordinate', phase, reason: 'summary-has-no-task', cursor: baseCursor };
 
@@ -524,47 +525,37 @@ export const PHASE_INSTRUCTIONS: Partial<Record<VPhase, string>> = {
   w3: '## W3 阶段任务\n按本轮 W 角色合同归档当前交付。',
 };
 
-/** V2 stage intent is the only dispatchable instruction layer; legacy chains are read-only. */
-export function buildPhaseInstruction(
-  phase: VPhase,
-  ctx: { chainId: string; taskId?: string; executionContractVersion?: 2 | null },
-  _kbMode: 'remote' | 'local',
-): string {
-  return ctx.executionContractVersion === 2 ? PHASE_INSTRUCTIONS[phase] ?? '' : '';
+/** V2 stage intent is the only dispatchable instruction layer. */
+export function buildPhaseInstruction(phase: VPhase): string {
+  return PHASE_INSTRUCTIONS[phase] ?? '';
 }
 
 /** 提取 P 交接里 pt_decision 的 reason（PT 阶段注入 V context，供 PT 卡 body 引用评审理由）。 */
 export function extractPtReason(state: BoardState, chainId: string): string {
-  const chain = state.chains.get(chainId);
-  if (chain?.executionContractVersion === 2) {
-    const contracts = state.contracts;
-    const active = contracts?.active.get(chainId);
-    if (!contracts || !active) return '';
-    const currentProposals = [...contracts.planProposals.values()].filter((proposal) => proposal.chainId === chainId);
-    const proposal = currentProposals.at(-1);
-    if (!proposal || currentProposals.filter((candidate) => candidate.producerTaskId === proposal.producerTaskId).length !== 1) return '';
-    const producer = state.tasks.get(proposal.producerTaskId);
-    if (!producer || producer.chainId !== chainId || producer.assignee !== 'p' || producer.mode !== 'openspec'
-      || producer.status !== 'done') return '';
-    const trustedPlan = contracts.plans.get(`${proposal.plan.ref.id}:${proposal.plan.ref.revision}`);
-    const policy = contracts.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
-    if (!trustedPlan || !policy
-      || canonicalDigest(trustedPlan.ref) !== canonicalDigest(proposal.plan.ref)
-      || canonicalDigest(trustedPlan.body) !== canonicalDigest(proposal.plan.body)
-      || canonicalDigest(proposal.plan.body.policyRef) !== canonicalDigest(active.policyRef)) return '';
-    const metadata = state.handoffs.get(producer.id)?.metadata;
-    const rawRisk = metadata?.['pt_risk'];
-    if (!rawRisk || typeof rawRisk !== 'object' || Array.isArray(rawRisk)) return '';
-    const risk = rawRisk as Record<string, unknown>;
-    if (risk['policyRef'] === undefined || risk['planRef'] === undefined
-      || canonicalDigest(risk['policyRef']) !== canonicalDigest(active.policyRef)
-      || canonicalDigest(risk['planRef']) !== canonicalDigest(proposal.plan.ref)) return '';
-    const evaluated = evaluatePtRisk({ ...risk, policyRef: active.policyRef, planRef: proposal.plan.ref } as never);
-    return evaluated.ok && evaluated.value.needed ? evaluated.value.reason : '';
-  }
-  const pTask = [...state.tasks.values()].find((t) => t.chainId === chainId && t.assignee === 'p' && t.mode === 'openspec');
-  const d = (pTask ? state.handoffs.get(pTask.id)?.metadata?.['pt_decision'] : undefined) as { reason?: string } | undefined;
-  return typeof d?.reason === 'string' ? d.reason : '';
+  const contracts = state.contracts;
+  const active = contracts?.active.get(chainId);
+  if (!contracts || !active) return '';
+  const currentProposals = [...contracts.planProposals.values()].filter((proposal) => proposal.chainId === chainId);
+  const proposal = currentProposals.at(-1);
+  if (!proposal || currentProposals.filter((candidate) => candidate.producerTaskId === proposal.producerTaskId).length !== 1) return '';
+  const producer = state.tasks.get(proposal.producerTaskId);
+  if (!producer || producer.chainId !== chainId || producer.assignee !== 'p' || producer.mode !== 'openspec'
+    || producer.status !== 'done') return '';
+  const trustedPlan = contracts.plans.get(`${proposal.plan.ref.id}:${proposal.plan.ref.revision}`);
+  const policy = contracts.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+  if (!trustedPlan || !policy
+    || canonicalDigest(trustedPlan.ref) !== canonicalDigest(proposal.plan.ref)
+    || canonicalDigest(trustedPlan.body) !== canonicalDigest(proposal.plan.body)
+    || canonicalDigest(proposal.plan.body.policyRef) !== canonicalDigest(active.policyRef)) return '';
+  const metadata = state.handoffs.get(producer.id)?.metadata;
+  const rawRisk = metadata?.['pt_risk'];
+  if (!rawRisk || typeof rawRisk !== 'object' || Array.isArray(rawRisk)) return '';
+  const risk = rawRisk as Record<string, unknown>;
+  if (risk['policyRef'] === undefined || risk['planRef'] === undefined
+    || canonicalDigest(risk['policyRef']) !== canonicalDigest(active.policyRef)
+    || canonicalDigest(risk['planRef']) !== canonicalDigest(proposal.plan.ref)) return '';
+  const evaluated = evaluatePtRisk({ ...risk, policyRef: active.policyRef, planRef: proposal.plan.ref } as never);
+  return evaluated.ok && evaluated.value.needed ? evaluated.value.reason : '';
 }
 
 /** 评审 issues 统一格式化：保留定位、依据、问题/建议、refs、对账状态与证据指针。 */
@@ -590,36 +581,30 @@ export function formatIssues(issues: ReviewEvidence['issues']): string {
 
 /** 最近一次 PT review/passed 的 issues（pass 时即非阻塞建议留档）。 */
 export function extractPtPassSuggestions(state: BoardState, chainId: string): ReviewEvidence['issues'] {
-  const v2 = state.chains.get(chainId)?.executionContractVersion === 2;
   const passed = [...state.events]
-    .filter((e) => e.kind === 'review/passed' && (!v2 || (e.chainId === chainId
-      && e.taskId === e.payload['reviewTaskId'] && e.author === 'system')))
+    .filter((e) => e.kind === 'review/passed' && e.chainId === chainId
+      && e.taskId === e.payload['reviewTaskId'] && e.author === 'system')
     .map((e) => ({ e, rt: state.tasks.get(String(e.payload['reviewTaskId'] ?? '')) }))
     .filter(({ rt }) => !!rt && rt.chainId === chainId && rt.assignee === 'pt' && rt.mode === 'review-plan')
     .at(-1);
-  if (v2) {
-    if (!passed?.rt) return [];
-    const bound = boundContractReviewOf(state.events, chainId, passed.rt.id);
-    if (!bound || bound.terminalKind !== 'review/passed' || bound.record.reasonKind !== 'accepted'
-      || bound.record.target.kind !== 'plan' || bound.record.result.mediaType !== 'application/json') return [];
-    const active = state.contracts?.active.get(chainId);
-    if (!active?.planRef || canonicalDigest(active.planRef) !== canonicalDigest(bound.record.target.planRef)
-      || canonicalDigest(active.policyRef) !== canonicalDigest(bound.record.target.policyRef)) return [];
-    // The completion handoff is only a content-addressed copy; the recorded
-    // artifact ref and accepted contract review remain authoritative.
-    const candidate = state.handoffs.get(passed.rt.id)?.metadata['review_evidence'];
-    try {
-      if (canonicalDigest(candidate) !== bound.record.result.sha256) return [];
-    } catch {
-      return [];
-    }
-    const validated = validatePlanReviewResult(candidate, bound.record.target);
-    return validated.ok && validated.value.verdict === 'pass'
-      ? validated.value.issues.filter(issue => !issue.resolved) : [];
+  if (!passed?.rt) return [];
+  const bound = boundContractReviewOf(state.events, chainId, passed.rt.id);
+  if (!bound || bound.terminalKind !== 'review/passed' || bound.record.reasonKind !== 'accepted'
+    || bound.record.target.kind !== 'plan' || bound.record.result.mediaType !== 'application/json') return [];
+  const active = state.contracts?.active.get(chainId);
+  if (!active?.planRef || canonicalDigest(active.planRef) !== canonicalDigest(bound.record.target.planRef)
+    || canonicalDigest(active.policyRef) !== canonicalDigest(bound.record.target.policyRef)) return [];
+  // The completion handoff is only a content-addressed copy; the recorded
+  // artifact ref and accepted contract review remain authoritative.
+  const candidate = state.handoffs.get(passed.rt.id)?.metadata['review_evidence'];
+  try {
+    if (canonicalDigest(candidate) !== bound.record.result.sha256) return [];
+  } catch {
+    return [];
   }
-  const ev = passed?.e.payload['evidence'] as ReviewEvidence | undefined;
-  if (!Array.isArray(ev?.issues)) return [];
-  return ev!.issues;
+  const validated = validatePlanReviewResult(candidate, bound.record.target);
+  return validated.ok && validated.value.verdict === 'pass'
+    ? validated.value.issues.filter(issue => !issue.resolved) : [];
 }
 
 /** 仅评审卡：archived 且从未处理过 verdict = 作废（void）。human 归档评审卡即作废，编排器视其不存在。

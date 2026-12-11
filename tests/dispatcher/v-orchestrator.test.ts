@@ -3404,7 +3404,7 @@ describe('v2 stage intent boundary', () => {
   it.each(['remote', 'local'] as const)('keeps %s stage delivery identical to its short intent', mode => {
     for (const phase of Object.keys(intents) as Array<keyof typeof intents>) {
       const expected = `## ${phase.toUpperCase()} 阶段任务\n${intents[phase]}`;
-      expect(buildPhaseInstruction(phase, { chainId: 'ch_intent', executionContractVersion: 2 }, mode)).toBe(expected);
+      expect(buildPhaseInstruction(phase)).toBe(expected);
       expect(PHASE_INSTRUCTIONS[phase]).toBe(expected);
     }
   });

@@ -38,7 +38,7 @@ import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.j
 import { evaluatePtRisk, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
 import {
   decideV2Admission,
-  executionContractModeOf,
+  isHistoricalChain,
   isV2AcceptanceBinding,
   isTrustedV2AdmissionContext,
   V2_ACCEPTANCE_TTL_MS,
@@ -1091,9 +1091,10 @@ export class KanbanService {
       ? null : { chainId: null, taskId: null, author: 'system', at: Date.now(), kind: 'planning/scan-consumed', payload: { scope, ref, approvalRef, savedRef, checklistArtifact } });
   }
 
+  /** Historical chains are replayable but not writable. */
   private assertWritableChain(chainId: string | null): void {
-    const chain = chainId && this.state.chains.get(chainId);
-    if (chain && chain.executionContractVersion !== 2) throw new Error('legacy-chain-read-only: ' + chainId);
+    const chain = chainId ? this.state.chains.get(chainId) : null;
+    if (isHistoricalChain(chain)) throw new Error('legacy-chain-read-only: ' + chainId);
   }
 
   private async emit(ev: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> {
@@ -5757,9 +5758,8 @@ export class KanbanService {
     const contractChain = this.state.chains.get(t.chainId);
     this.assertWritableChain(t.chainId);
     if (!contractChain || contractChain.id !== t.chainId) throw new Error('unknown chain: ' + t.chainId);
-    const executionContractMode = executionContractModeOf(contractChain.executionContractVersion);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');
-    if (executionContractMode === 'v2' && ((t.assignee === 'd' && t.mode === 'execute') || (t.assignee === 'p' && t.mode === 'openspec')) && t.status === 'done') {
+    if (((t.assignee === 'd' && t.mode === 'execute') || (t.assignee === 'p' && t.mode === 'openspec')) && t.status === 'done') {
       const stored = this.state.handoffs.get(taskId);
       if (stored && sameV2CompletionRequest(handoff, stored, t.assignee !== 'p')) return t;
       throw new Error('task already completed with a different delivery request: ' + taskId);
@@ -5790,7 +5790,7 @@ export class KanbanService {
     // 所以该字段不参与硬拒收。自动 RED 引用另绑定真实持久 run/assessment。v1 保留 legacy delegation。
     {
       const metadata = handoff.metadata ?? {};
-      if (executionContractMode === 'v2' && t.assignee === 'd' && t.mode === 'execute' && actor !== 'human') {
+      if (t.assignee === 'd' && t.mode === 'execute' && actor !== 'human') {
         const delivery = this.v2DDeliveryErrors(t, handoff);
         if (delivery.redOrderUnproven) {
           // Persist the current assessment, including an empty list to supersede
@@ -5832,7 +5832,7 @@ export class KanbanService {
     // PT pass 建议转交闸（v2）：PT pass 留档的非阻塞建议必须由 D 原文完整复制进卡正文
     // 末尾的「评审遗留建议」节。权威原文来自已接受的 PT 评审记录，建议行由唯一渲染器
     // formatIssues 产出（提示词注入与此处校验读同一份文本），角色可自行取舍但不得改写转交形式。
-    if (executionContractMode === 'v2' && t.assignee === 'd' && t.mode === 'execute') {
+    if (t.assignee === 'd' && t.mode === 'execute') {
       const adviceLines = formatIssues(extractPtPassSuggestions(this.state, t.chainId))
         .split('\n')
         .filter(line => line.trim().length > 0);
@@ -5845,9 +5845,8 @@ export class KanbanService {
     }
     // 评审证据闸：PT/DT 完成必须带机械校验合法的 review_evidence（缺证据拒绝 pass）。
     // human 为信任锚（GUI 强制收尾）可豁免。
-    const executionContractV2 = executionContractMode === 'v2';
     let preparedReview: PreparedReviewCompletion | null = null;
-    if ((t.assignee === 'pt' || t.assignee === 'dt') && (executionContractV2 || actor !== 'human')) {
+    if (t.assignee === 'pt' || t.assignee === 'dt') {
       if (t.assignee === 'dt' && t.mode === 'review-impl' && this.state.chains.get(t.chainId)?.checklistContractVersion === 1) {
         const resolved = resolveChainChecklistContract(this.state, t.chainId);
         if (resolved.kind === 'invalid') {
@@ -5926,7 +5925,7 @@ export class KanbanService {
         await this.rejectCompletion(t, 'delivery-required', missing, formatDeliveryRequiredReason(missing, handoff.metadata ?? {}));
       }
     }
-    if (executionContractMode === 'v2' && t.assignee === 'w' && t.mode === 'kb') {
+    if (t.assignee === 'w' && t.mode === 'kb') {
       const publication = this.state.contracts?.publications.get(taskId) ?? null;
       const phase = t.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
       const errors = validatePublicationDeliveryAgainstDescriptor(phase, handoff.metadata ?? {}, publication, taskId);
@@ -5954,9 +5953,10 @@ export class KanbanService {
       docsVerificationIds?: readonly string[];
       verifyCurrent: GateV2CompletionGuard | null;
     } | null = null;
-    // Contract-v2 branches before the legacy verdict path; a v2 failure never degrades into
-    // task/gate-skipped or task/completed. PT/DT share the trusted current-target boundary.
-    if (executionContractMode === 'v2' && (t.assignee === 'd' || t.assignee === 'dt')) {
+    // The gate branches run before any completion write; a gate failure never degrades
+    // into task/gate-skipped or task/completed. PT/DT share the trusted current-target
+    // boundary.
+    if (t.assignee === 'd' || t.assignee === 'dt') {
       const gateV2Hook = this.gateV2Hook;
       if (t.assignee === 'd') {
         const worktreeDir = String((handoff.metadata ?? {})['worktree_dir'] ?? '');
@@ -6206,7 +6206,7 @@ export class KanbanService {
         preparedReview = null;
       }
     }
-    if (executionContractMode === 'v2' && t.assignee === 'pt' && preparedReview) {
+    if (t.assignee === 'pt' && preparedReview) {
       v2CompletionGuard = {
         policyRef: preparedReview.review.target.policyRef,
         planRef: preparedReview.review.target.planRef,
@@ -6238,7 +6238,7 @@ export class KanbanService {
       }
       if (verdict) {
         if (!verdict.ok) {
-          if (executionContractMode === 'v2' && t.assignee === 'd' && t.mode === 'execute'
+          if (t.assignee === 'd' && t.mode === 'execute'
             && verdict.reason.startsWith('checklist-incomplete:')) {
             const refs = verdict.reason.slice('checklist-incomplete:'.length)
               .split(',').map(value => value.trim()).filter(Boolean);
@@ -6459,7 +6459,7 @@ export class KanbanService {
         throw error instanceof Error && error.message.includes('changed before completed')
           ? error : new Error(reason);
       }
-    } else if (executionContractMode === 'v2' && t.assignee === 'p' && t.mode === 'openspec') {
+    } else if (t.assignee === 'p' && t.mode === 'openspec') {
       await this.emitBatch(state => {
         const current = state.tasks.get(taskId);
         if (!current || current.status !== 'running') throw new Error('contract-v2 P task changed before completed');

@@ -577,7 +577,7 @@ describe('trusted v2 publication coordinator', () => {
     markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
     const content = `# ${phase} current publication\n`;
     const intent = phase === 'w2' ? '按本轮 W 角色合同发布当前计划。' : '按本轮 W 角色合同归档当前交付。';
-    expect(buildPhaseInstruction(phase, { chainId: fixture.chainId, executionContractVersion: 2 }, 'remote'))
+    expect(buildPhaseInstruction(phase))
       .toBe(`## ${phase.toUpperCase()} 阶段任务\n${intent}`);
     const prompt = buildContext({ mode: 'remote', getEffective: () => ({}) } as never,
       fixture.task, fixture.service.snapshotSync(), false);

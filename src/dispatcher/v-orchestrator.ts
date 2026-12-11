@@ -34,7 +34,6 @@ import { runtimeAttemptKey, runtimeTargetKey, type RuntimePhase, type RuntimeTar
 import type { AcceptanceCandidate } from '../domain/human-acceptance.js';
 import { acceptanceAppliesTo } from '../domain/human-acceptance.js';
 import { humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
-import { executionContractModeOf } from '../domain/execution-contract-version.js';
 
 function acceptedDeliveryReviewCount(state: BoardState, chainId: string, taskId: string): number {
   return [...(state.contracts?.reviews.values() ?? [])].filter(review =>
@@ -86,18 +85,6 @@ function lastTurnErrorOf(agent: AgentLike): { code: string | null; message: stri
   return null;
 }
 
-const SEVERITY_RANK: Record<ReviewEvidence['issues'][number]['severity'], number> = { low: 0, medium: 1, high: 2, critical: 3 };
-const EXCLUSIVE_CONSTRAINTS = ['不加轮询', '定时器', '构建受限时用项目既有静态检查'];
-
-/** 非阻塞建议只留 severity >= medium；两条独有约束无论级别保留。 */
-function filterNonBlockingSuggestions(issues: ReviewEvidence['issues']): ReviewEvidence['issues'] {
-  return issues.filter((issue) => {
-    const text = [issue.title, issue.problem, issue.detail, issue.suggestion, issue.fix, issue.basis].filter(Boolean).join(' ');
-    if (EXCLUSIVE_CONSTRAINTS.some((needle) => text.includes(needle))) return true;
-    return SEVERITY_RANK[issue.severity] >= SEVERITY_RANK['medium'];
-  });
-}
-
 function vEntry(
   id: string,
   text: string,
@@ -108,11 +95,11 @@ function vEntry(
   return { id, text, sourceRefs, producer, status };
 }
 
-function vParentEntries(state: BoardState, taskId: string, includePtDecision = true): RoleContractView['upstream'] {
+function vParentEntries(state: BoardState, taskId: string): RoleContractView['upstream'] {
   const task = state.tasks.get(taskId);
   if (!task) return [];
   const handoff = state.handoffs.get(task.id);
-  const fields = ['artifacts_path', ...(includePtDecision ? ['pt_decision'] : []), 'checklist_contract', 'page_path', 'kb_url', 'branch', 'worktree_dir', 'changed_files', 'commit_hash', 'push'];
+  const fields = ['artifacts_path', 'checklist_contract', 'page_path', 'kb_url', 'branch', 'worktree_dir', 'changed_files', 'commit_hash', 'push'];
   const delivery = handoff
     ? fields.filter(key => handoff.metadata[key] !== undefined).map(key => {
       const value = handoff.metadata[key];
@@ -318,7 +305,7 @@ export function buildV2VContext(input: {
   if (requiresActivePlan && !plan) throw new Error(`v2 active plan binding missing: ${chainId} phase=${phase}`);
   const policyRef = `${policy.ref.id}@${policy.ref.revision}:${policy.ref.digest}`;
   const planRef = plan ? `${plan.ref.id}@${plan.ref.revision}:${plan.ref.digest}` : null;
-  const parentEntries = parents.flatMap(id => vParentEntries(state, id, chain.executionContractVersion !== 2));
+  const parentEntries = parents.flatMap(id => vParentEntries(state, id));
   const currentPhaseTasks = [...state.tasks.values()]
     .filter(task => task.chainId === chainId && task.assignee === expect.assignee && task.mode === expect.mode)
     .map(task => `${task.id} ${task.assignee}/${task.mode} status=${task.status}`);
@@ -335,7 +322,7 @@ export function buildV2VContext(input: {
         : `Create the system-selected ${expect.assignee}/${expect.mode} task from the active plan and accepted parent delivery.`;
   const phaseInstruction = blockedReview
     ? 'For each listed blocked task, use kanban_comment once with [blocked-review], the recorded cause, required phase delivery, and a supported recovery direction. Do not create a task or change status.'
-    : buildPhaseInstruction(phase, { chainId, executionContractVersion: 2 }, configProvider.mode).replace(/\s+/g, ' ').trim();
+    : buildPhaseInstruction(phase).replace(/\s+/g, ' ').trim();
   const issues = v2IssueViews(state, blockedReview ? blockedTasks : parents.flatMap(id => {
     const task = state.tasks.get(id);
     return task?.reworkOfTaskId ? [task] : [];
@@ -709,35 +696,21 @@ export class VOrchestrator {
     });
     if (blockedReview.length > 0) {
       const blockedExpect = R20_PHASE_EXPECT[orch.phase];
-      const context = chain.executionContractVersion === 2
-        ? blockedExpect
-          ? buildV2VContext({
-            state,
-            chainId,
-            phase: orch.phase,
-            expect: blockedExpect,
-            parents: [...new Set(blockedReview.flatMap(task => task.parents))],
-            specCard: specCard ?? null,
-            orch,
-            configProvider: this.configProvider,
-            ptReason: '',
-            ptSuggestions: [],
-            blockedTasks: blockedReview,
-          })
-          : (() => { throw new Error(`v2 blocked-review phase binding missing: ${orch.phase}`); })()
-        : [
-        '# V 编排轮次（阻塞复核）',
-        `chain=${chainId}`,
-        '## 阻塞任务',
-        blockedReview.map((t) => {
-          const lastBlock = [...state.events].reverse().find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-          return `${t.id} ${t.assignee}/${t.mode} blocked (reason: ${String(lastBlock?.payload['reason'] ?? '')})`;
-        }).join('\n'),
-        '## 立即动作（本轮唯一任务）',
-        '对上述每个阻塞任务调用 kanban_comment 评论，正文以 [blocked-review] 开头给出协调方向：阻塞原因 + 阶段应交付 + 建议修复方向。',
-        'gave_up 任务说明链路已停止，建议查看对应 [blocked-final] 证据链（block 时间线 + 复核/评论时间线 + 最终原因），给出终态解释。',
-        '规则：只评论、不建卡、不改任务状态；已有 [blocked-review] 评论的任务不要重复评论。',
-      ].join('\n\n');
+      const context = blockedExpect
+        ? buildV2VContext({
+          state,
+          chainId,
+          phase: orch.phase,
+          expect: blockedExpect,
+          parents: [...new Set(blockedReview.flatMap(task => task.parents))],
+          specCard: specCard ?? null,
+          orch,
+          configProvider: this.configProvider,
+          ptReason: '',
+          ptSuggestions: [],
+          blockedTasks: blockedReview,
+        })
+        : (() => { throw new Error(`v2 blocked-review phase binding missing: ${orch.phase}`); })();
       const agent = await getVAgent({ ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider, defaultModel: this.defaultModel, wiki: this.wiki }, orch);
       agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
       await agent.whenIdle();
@@ -1032,65 +1005,20 @@ export class VOrchestrator {
       }
 
       // 2026-09-03 P/PT 定位决议：D 卡创建上下文注入 PT pass 留档的非阻塞建议（评审遗留建议随卡传递）。
-      const ptSuggestions = orch.phase === 'd'
-        ? chain.executionContractVersion === 2
-          ? extractPtPassSuggestions(state, chainId)
-          : filterNonBlockingSuggestions(extractPtPassSuggestions(state, chainId))
-        : [];
+      const ptSuggestions = orch.phase === 'd' ? extractPtPassSuggestions(state, chainId) : [];
 
-      // KB 页路径规则（W2/W3 wiki_write pagePath 确定性下发）——repoSlug 由链 workspaceDir 派生，
-      // V 不需计算，直接把路径模板写入建卡 context；链无 workspaceDir 时注入空串（不拦截建卡）。
-      const pagePrefix = this.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
-      const kbPageRoot = chain.executionContractVersion !== 2 && chain.workspaceDir
-        ? `${pagePrefix}${buildRepoSlug(chain.workspaceDir)}`
-        : null;
-
-      const context = chain.executionContractVersion === 2
-        ? buildV2VContext({
-          state,
-          chainId,
-          phase: orch.phase,
-          expect,
-          parents,
-          specCard,
-          orch,
-          configProvider: this.configProvider,
-          ptReason,
-          ptSuggestions,
-        })
-        : [
-        '# V 编排轮次（逐阶段创建）',
-        `chain=${chainId} phase=${orch.phase}`,
-        `executionContractMode=${executionContractModeOf(chain.executionContractVersion)}`,
-        `NEXT_TASK_ASSIGNEE=${expect.assignee} MODE=${expect.mode}`,
-        `PARENT_DEPS=${parents.length > 0 ? parents.join(',') : '(无)'}`,
-        // D 阶段额外注入 testing 段（执行指令依赖 solution/testing）；附件 ref 供 V 取真实仓库路径写 TARGET_REPO；
-        // target_branch 值随卡下发（D 卡 body 的 TARGET_BRANCH 必须逐字回显，与 TARGET_REPO 同款载体闭环）
-        specCard ? `## 规格卡\n${specCard.sections.problem}\n${specCard.sections.solution}${orch.phase === 'd' ? '\n' + specCard.sections.testing : ''}\n附件：${specCard.attachments.map((a) => `${a.kind}:${a.ref}`).join(' | ') || '(无)'}${orch.phase === 'd' && specCard.targetBranch ? `\n目标分支 target_branch：${specCard.targetBranch}（D 卡 body 的 TARGET_BRANCH 必须逐字回显此值，禁止改写/猜测）` : ''}` : '',
-        '## 当前任务\n' + [...state.tasks.values()].filter((t) => t.chainId === chainId)
-          .map((t) => {
-            const lastBlock = [...state.events].reverse().find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-            const reason = t.status === 'blocked' && lastBlock ? ` (${String(lastBlock.payload['reason'] ?? '')})` : '';
-            return `${t.id} ${t.assignee}/${t.mode} ${t.status}${reason}`;
-          }).join('\n'),
-        ((orch.stallCount ?? 0) > 0
-          ? `(rewake-nonce: ${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}——系统再唤醒标记，与任务无关，忽略本行)`
-          : ''),
-        '## 立即动作（本轮唯一任务）',
-        `调用 kanban_create 创建本阶段唯一任务卡：chainId=${chainId}，assignee=${expect.assignee}，mode=${expect.mode}，parents=${JSON.stringify(parents)}，title 自拟（按本阶段语义命名），body 按下述阶段要求撰写。`,
-        (kbPageRoot
-          ? `## KB 页路径规则（W2/W3 wiki_write pagePath 固定格式）\n${kbPageRoot}/${chainId}/<新建卡id>.md（repoSlug=${buildRepoSlug(chain!.workspaceDir!)}，系统由链 workspaceDir 派生；W2/W3 均用本链此规则，禁止自造路径）`
-          : ''),
-        buildPhaseInstruction(orch.phase, {
-          chainId: orch.chainId,
-          executionContractVersion: chain.executionContractVersion,
-        }, this.configProvider.mode),
-        (ptReason ? '## P 判定需要计划评审的理由\n' + ptReason : ''),
-        (ptSuggestions.length > 0
-          ? '## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n' + formatIssues(ptSuggestions)
-          : ''),
-        '规则：只创建一张卡（上一阶段完成事件后才进入下一阶段）；禁止跨阶段并行；禁止自己实现任务；不要调用 kanban_heartbeat/kanban_list 探测（看板状态已在上文给出）。',
-      ].join('\n\n');
+      const context = buildV2VContext({
+        state,
+        chainId,
+        phase: orch.phase,
+        expect,
+        parents,
+        specCard,
+        orch,
+        configProvider: this.configProvider,
+        ptReason,
+        ptSuggestions,
+      });
 
       let agent: AgentLike | null = null;
       let turnError: unknown = null;

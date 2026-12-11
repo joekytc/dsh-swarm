@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
+import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { probeOcr } from '../services/ocr-cli.js';
@@ -96,12 +97,11 @@ export class AgentRunner {
     // todo（V 建卡默认态，无父任务即就绪）/ ready / failed（重试）均可调度；其余状态拒
     if (task.status !== 'ready' && task.status !== 'todo' && task.status !== 'failed') throw new Error('task not schedulable: ' + task.status);
     const taskChain = state.chains.get(task.chainId);
-    const taskIsV2 = taskChain?.executionContractVersion === 2;
-    if (!taskIsV2) throw new Error('legacy-chain-read-only: ' + task.chainId);
-    if (taskIsV2 && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1 && !runtimeIdentity) {
+    if (isHistoricalChain(taskChain)) throw new Error('legacy-chain-read-only: ' + task.chainId);
+    if (state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1 && !runtimeIdentity) {
       throw new Error('new V2 task dispatch requires a reserved runtime identity');
     }
-    if (taskIsV2 && state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1
+    if (state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1
       && task.assignee === 'w' && task.mode === 'kb' && taskChain?.status !== 'executing') {
       return;
     }
@@ -114,7 +114,8 @@ export class AgentRunner {
       // 归组：角色会话 cwd 恒为主 agent 工作空间（Chain.workspaceDir）。
       // 缺失时询问用户注册工作区；仍不可得 → block('workspace-unknown')，绝不静默落 kanban 存储目录。
       const chain = taskChain;
-      const isV2 = taskIsV2;
+      // 到这里链必然是 V2：runTask 入口已按执行合同拒绝历史链。
+      const isV2 = true;
     if (runtimeIdentity) {
       const expectedSessionId = task.resumeSessionId ?? `kbn-${task.id}`;
       const current = state.runtime.currentByTarget.get(runtimeTargetKey(runtimeIdentity.target));
@@ -677,25 +678,25 @@ export class AgentRunner {
       await attachSessionToWorkspace(this.ctx, attachId, sessionCwd, 'task ' + task.id + ' ' + task.assignee + '/' + task.mode);
 
       try {
-        const contextSnapshot = taskIsV2 ? await this.kanban.snapshot() : undefined;
+        const contextSnapshot = await this.kanban.snapshot();
         const contextTask = contextSnapshot?.tasks.get(taskId) ?? task;
-        if (taskIsV2 && (!contextSnapshot?.tasks.has(taskId)
+        if (!contextSnapshot.tasks.has(taskId)
           || contextTask.chainId !== task.chainId
           || contextTask.assignee !== task.assignee
           || contextTask.mode !== task.mode
-          || contextSnapshot.chains.get(contextTask.chainId)?.executionContractVersion !== 2)) {
+          || contextSnapshot.chains.get(contextTask.chainId)?.executionContractVersion !== 2) {
           throw new ContractContextUnavailableError(
             'execution-contract-v2 latest task snapshot unavailable or changed role identity; refusing stale or legacy prompt fallback');
         }
-        const contextState = contextSnapshot ?? state;
-        if (taskIsV2 && contextTask.assignee === 'dt' && contextTask.mode === 'review-impl') {
+        const contextState = contextSnapshot;
+        if (contextTask.assignee === 'dt' && contextTask.mode === 'review-impl') {
           const inputFailure = await this.kanban.verifyReviewInputs(contextTask);
           if (inputFailure) {
             throw new ContractContextUnavailableError(`${inputFailure.code}: ${inputFailure.nextAction}`);
           }
         }
         context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
-        if (runtimeIdentity && taskIsV2 && (contextTask.assignee === 'pt' || contextTask.assignee === 'dt')) {
+        if (runtimeIdentity && (contextTask.assignee === 'pt' || contextTask.assignee === 'dt')) {
           context += '\n\n本轮评审目标由系统在执行开始时绑定；kanban_complete 的 review_evidence 无需填写 target。目标发生变化时必须重新评审。';
         }
         if (ocrUnavailable) context += '\n\n## OCR unavailable\nOCR 本轮不可用，不要重复调用 OCR preview/rule。根据批准的目标版本和 git diff、源码调用链及真实 TDD/测试证据独立审查；在评审交付中如实记录 OCR 未执行和实际依据。证据不足不得自动通过。';

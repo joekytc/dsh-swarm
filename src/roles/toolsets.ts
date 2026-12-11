@@ -18,6 +18,7 @@ import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { BASH_WRITE_RE, CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { analyzeBashWrite, effectiveCommandCwd } from './bash-write-analysis.js';
 export { isRoleComposed };
 import { buildKanbanTools, type ToolCaller } from '../tools/kanban-tools.js';
@@ -836,7 +837,7 @@ export function buildCompletedRoleSessionGuard(
     const task = taskState.tasks.get(taskId);
     if (!task) return 'permission denied: unknown bound task';
     const chain = taskState.chains.get(task.chainId);
-    if (chain?.executionContractVersion !== 2 && !ROLE_READ_TOOLS.has(name)) return 'legacy-chain-read-only';
+    if (isHistoricalChain(chain) && !ROLE_READ_TOOLS.has(name)) return 'legacy-chain-read-only';
     if (task.status === 'done' || task.status === 'archived') {
       if (ROLE_READ_TOOLS.has(name)) return undefined;
       return '任务已完成，当前角色会话权限已终止；请走链级工作流/创建获授权新任务。';

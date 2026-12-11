@@ -1,7 +1,6 @@
 import { canonicalDigest } from './execution-contract.js';
 
 /** Every writable chain runs the V2 execution contract; there is no second mode. */
-export type ExecutionContractMode = 'v2';
 
 export type V2AdmissionMode = 'closed' | 'acceptance' | 'open';
 
@@ -124,9 +123,14 @@ export function isV2ExecutionContract(marker: unknown): boolean {
   return marker === 2;
 }
 
-export function executionContractModeOf(marker: unknown): ExecutionContractMode {
-  if (marker === 2) return 'v2';
-  throw new Error('unsupported executionContractVersion marker; only numeric 2 is supported');
+/**
+ * The single writability predicate: a chain without the V2 execution contract is
+ * replayable history. Every gate that refuses a write, a dispatch or a role tool
+ * asks this function instead of comparing the marker itself, so the rule cannot
+ * drift between the domain, the dispatcher and the HTTP bridge.
+ */
+export function isHistoricalChain(chain: { executionContractVersion?: 2 | null } | null | undefined): boolean {
+  return !!chain && chain.executionContractVersion !== 2;
 }
 
 function digest(value: unknown): value is string {
