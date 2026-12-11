@@ -11,18 +11,18 @@ import { WikiWorker } from '../../src/roles/wiki-worker.js';
 import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
 import { buildRepoSlug } from '../../src/domain/memory.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
-import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
-import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
+import { approvedPolicyAdmission, createDownstreamFixtureTask, seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 async function cards() {
   const dir = mkdtempSync(join(tmpdir(), 'role-boundary-')); dirs.push(dir);
-  const service = new KanbanService(new FileEventStore(dir));
-  const chain = await service.createChain({ title: 'boundary', ownerSessionId: 'owner', workspaceDir: dir }, 'human');
-  const own = await service.createTask({ chainId: chain.id, title: 'own', assignee: 'w', mode: 'file' }, 'v');
-  const other = await service.createTask({ chainId: chain.id, title: 'other', assignee: 'w', mode: 'file' }, 'v');
+  const store = new FileEventStore(dir);
+  const service = new KanbanService(store);
+  const chain = await seedControlledV2Chain(store, { id: `ch_boundary_${dirs.length}`, title: 'boundary', ownerSessionId: 'owner', workspaceDir: dir });
+  const own = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'own', assignee: 'w', mode: 'file' }, 'v');
+  const other = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'other', assignee: 'w', mode: 'file' }, 'v');
   await service.claimTask(own.id, 'system');
   await service.claimTask(other.id, 'system');
   return { service, own, other };
@@ -126,7 +126,7 @@ describe('role boundary execution', () => {
     const target = `archive/projects/${buildRepoSlug(dirs[0]!)}/${own.chainId}/${own.id}.md`;
     expect(guard({ name: 'wiki_write', arguments: { pagePath: target }, agent })).toBeUndefined();
     expect(guard({ name: 'wiki_write', arguments: { pagePath: target.replace('archive/projects/', 'projects/') }, agent })).toMatch(/outside-task-namespace/);
-    const dt = await service.createTask({ chainId: own.chainId, title: 'review', assignee: 'dt', mode: 'review-impl' }, 'v');
+    const dt = await createDownstreamFixtureTask(service, { chainId: own.chainId, title: 'review', assignee: 'dt', mode: 'review-impl' }, 'v');
     await service.claimTask(dt.id, 'system');
     const dtAgent = { id: `kbn-${dt.id}`, session: { header: { id: `kbn-${dt.id}`, cwd: '/repo' } } };
     const review = `archive/projects/${buildRepoSlug(dirs[0]!)}/${dt.chainId}/review/report.md`;
