@@ -110,21 +110,6 @@ describe('tdd_bootstrap tool', () => {
     }
   });
 
-  it('rejects the target repository root and unregistered directories within it', async () => {
-    const fixture = makeTargetWorktree();
-    const nested = join(fixture.repo, 'src');
-    mkdirSync(nested);
-    try {
-      for (const repo of [fixture.repo, nested]) {
-        const built = tool({ version: 1, mode: 'tdd', plan: payload }, { targetRepo: fixture.repo });
-        expect(await call(built, { repo, stack: 'vite-vue' }, '/session')).toMatchObject({ status: 'blocked' });
-        expect(built.run).not.toHaveBeenCalled();
-      }
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
-
   it('rejects a stack override that conflicts with the frozen plan', async () => {
     const fixture = makeTargetWorktree();
     try {

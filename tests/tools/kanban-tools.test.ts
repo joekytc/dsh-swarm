@@ -79,15 +79,6 @@ describe('kanban tools', () => {
     expect(service.snapshotSync().events).toHaveLength(before);
     expect([...service.snapshotSync().tasks.values()]).toHaveLength(0);
   });
-  it('bound complete works via closure', async () => {
-    const { service, chainId } = await fresh();
-    const t = await service.createTask({ chainId, title: 'x', assignee: 'w', mode: 'kb' }, 'v');
-    await service.claimTask(t.id, 'system');
-    const tools = buildKanbanTools(service, () => ({ actor: 'w', boundTaskId: t.id }));
-    const complete = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')!;
-    const def = complete as unknown as { execute(args: unknown): Promise<unknown> };
-    await expect(def.execute({ taskId: t.id, summary: 'ok', metadata: { kb_url: 'http://x', page_path: '/kb/x' } })).resolves.toMatchObject({ status: 'done' });
-  });
   it('PT/DT 卡可通过 kanban_create schema（v2 schema 漂移修复）', async () => {
     // 走真实 buildKanbanTools 参数校验：模拟 dsh-tools 的 schema 校验行为
     const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-'))));

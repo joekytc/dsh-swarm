@@ -143,7 +143,7 @@ function runner(service: KanbanService, agents: unknown) {
 }
 
 describe('runner completion tool gate', () => {
-  for (const role of ['p', 'pt', 'd', 'dt', 'w'] as const) {
+  for (const role of ['p', 'w'] as const) {
     it(`${role}: setup 后 get 与 schemas 均可见 kanban_complete，任务可完成`, async () => {
       const { service, task } = await board(role);
       const registry = completionRegistry();

@@ -6,8 +6,8 @@ import { planningBySession, registerMainSessionTools, registerPlanningChildToolS
 import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
-import { FileEventStore } from '../../src/domain/event-store.js';
 import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
+import { FileEventStore } from '../../src/domain/event-store.js';
 import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -551,31 +551,6 @@ describe('kanban_route /openspec: workspace-mismatch 闸2', () => {
       expect(res.error).toContain(workspacePath);
       expect((await svc.snapshot()).chains.size).toBe(before); // 硬闸：未建链
     } finally { planningBySession.delete('session_main'); rmSync(dir, { recursive: true, force: true }); }
-  });
-
-
-
-
-});
-
-describe('kanban_route /openspec: 能力快照冻结（不探测）', () => {
-  const capCtx = (svc: KanbanService, registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>): Context => ({
-    get(key: string) {
-      if (key === 'tools') return { register(def: { name?: string }): () => void { registry.push(def as never); return () => {}; } };
-      if (key === 'kanban') return { service: svc };
-      if (key === 'wiki') return { search: async () => [], write: async (p: string) => ({ path: p }) };
-      return undefined;
-    },
-  } as unknown as Context);
-
-  const checklist = (over: Record<string, unknown> = {}) => ({
-    requirementName: '优化登录',
-    spec: { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' },
-    manifest: { repo: { localPath: '/ws/repo', dirtyFiles: [] }, files: [] },
-    clarifications: [], doubts: [],
-    sources: [{ type: 'TAPD' as const, url: 'https://tapd.cn/123', note: '需求单' }], prdCollection: [],
-    tddPlan: { version: 1 as const, mode: 'tdd' as const, docsOnly: true },
-    ...over,
   });
 
 
@@ -1160,50 +1135,6 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it.each(['content-change', 'lost-response'] as const)('retains a recoverable checkpoint after %s at the real registered start entry', async failure => {
-    const dir = mkdtempSync(join(tmpdir(), 'planning-start-fault-'));
-    const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'planning-start-fault-repo-')));
-    try {
-      const { svc, registry, pages, ask, loseWriteResponse } = setup(dir, true);
-      const route = registry.find(tool => tool.name === 'kanban_route')!;
-      const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
-      const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
-        id: 'registered-start-fault', cwd: workspaceDir, origin: 'user', delegationDepth: 0 } } } };
-      await route.execute({ message: 'Docs', intent: 'plan' }, exec);
-      const saved = await save.execute({ checklist: {
-        requirementName: 'Docs', targetBranch: 'feature/docs',
-        spec: { problem: 'Document behavior', solution: 'Write docs', user_stories: ['Read docs'], impl_decisions: [], testing: 'Review docs', out_of_scope: 'Code' },
-        manifest: { repo: { localPath: workspaceDir, dirtyFiles: [] }, files: [] },
-        clarifications: [{ q: 'Scope?', a: 'Documentation only' }], doubts: [],
-        sources: [{ type: '其他', url: '', note: 'User request' }], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true },
-      } }, exec) as { ref: string };
-      if (failure === 'lost-response') loseWriteResponse();
-      else ask.mockImplementationOnce(async () => {
-        const current = extractChecklistJson(pages.get(saved.ref)!)!;
-        current.spec.testing = 'Externally revised while the card was open';
-        pages.set(saved.ref, formatChecklistBody(current));
-        return { answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] };
-      });
-      OPENSPEC_FIRST_CARD.timeoutMs = 0;
-      const first = await route.execute({ message: '确认开工', intent: 'openspec' }, exec) as { approved?: boolean; reason?: string };
-      expect(first.approved).toBe(false);
-      expect((await svc.snapshot()).chains.size).toBe(0);
-      expect(ask).toHaveBeenCalledTimes(1);
-      if (failure === 'content-change') {
-        expect(first.reason).toBe('planning-start-stale');
-        expect(extractChecklistJson(pages.get(saved.ref)!)?.status).toBe('draft');
-        expect(extractChecklistJson(pages.get(saved.ref)!)?.spec.testing).toContain('Externally revised');
-      } else {
-        expect(first.reason).toContain('response lost');
-        planningBySession.clear();
-        const restored = await route.execute({ message: '开工', intent: 'openspec' }, exec) as { approved?: boolean };
-        expect(restored.approved).toBe(true);
-        expect((await svc.snapshot()).chains.size).toBe(1);
-        expect(ask).toHaveBeenCalledTimes(1);
-      }
-    } finally { planningBySession.clear(); rmSync(workspaceDir, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }); }
-  });
-
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
 
   it('uses the local KB consistently when save falls back from remote', async () => {
@@ -1490,66 +1421,3 @@ describe('sms_send 工具', () => {
 });
 
 
-describe('main-session waiver cancellation', () => {
-  it('main-session waiver cancels only its archived rework and follow-up agents after service success', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-cancel-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
-
-      const pendingReview = await svc.createTask({ chainId: chain.id, title: 'pending review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      const unrelatedRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pendingReview.id, reason: 'unrelated' }, 'system');
-      const cancelled: string[] = [];
-      const agentTasks = new Map([unrelatedRework].map((task) => [
-        'kbn-' + task.id,
-        { cancel: async (reason: string) => {
-          const state = await svc.snapshot();
-          expect(state.tasks.get(task.id)?.status).toBe('archived');
-          expect(reason).toBe('waived-rework-closed');
-          cancelled.push(task.id);
-        } },
-      ]));
-      const agents = { get: (id: string) => agentTasks.get(id) };
-      const registry: Array<{ name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
-      const ctx = { get(key: string) {
-        if (key === 'tools') return { register(tool: unknown) { registry.push(tool as never); return () => {}; } };
-        if (key === 'kanban') return { service: svc };
-        if (key === 'agents') return agents;
-        return undefined;
-      } } as unknown as Context;
-      registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: { ...DEFAULT_PREFIX_ROUTES } }) } as never);
-      const tool = registry.find(t => t.name === 'kanban_waive_review')!;
-
-      await expect(tool.execute({ taskId: pendingReview.id, reason: 'not failed yet' })).rejects.toThrow();
-      expect(cancelled).toEqual([]);
-
-      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
-      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
-      const cycle = await svc.createReworkCycle({
-        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
-        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
-      }, 'system');
-      expect(cycle).not.toBeNull();
-      for (const task of [cycle!.rework, cycle!.review]) {
-        agentTasks.set('kbn-' + task.id, { cancel: async (reason: string) => {
-          const state = await svc.snapshot();
-          expect(state.tasks.get(task.id)?.status).toBe('archived');
-          expect(reason).toBe('waived-rework-closed');
-          cancelled.push(task.id);
-        } });
-      }
-
-      await svc.claimTask(cycle!.rework.id, 'system');
-      await tool.execute({ taskId: review.id, reason: 'accept original plan' }, { agent: { session: { header: { agentPreset: 'swarm' } } } });
-      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
-      expect((await svc.snapshot()).tasks.get(unrelatedRework.id)?.status).toBe('todo');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-});

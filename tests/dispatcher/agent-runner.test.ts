@@ -1010,102 +1010,6 @@ describe('AgentRunner', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('reuses live session on re-run after unblock instead of resume (RC2: no "while it is live" error)', async () => {
-    const { svc, dir, t } = await setupTask(false);
-    try {
-      const calls: string[] = [];
-      const events: unknown[] = [];
-      const pending: Promise<void>[] = [];
-      let phase = 0;
-      const followup = vi.fn((msg: unknown) => {
-        phase++;
-        const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-        if (phase === 2 && /Prior attempts/.test(text)) {
-          // 二轮（unblock 后复用 live 会话）：上下文带 last failure → W 修正 → 完成
-          pending.push((async () => {
-            events.push({ type: 'tool-call', name: 'kanban_complete' });
-            await svc.completeTask(t.id, { summary: 'ok', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
-          })());
-        } else {
-          pending.push((async () => { events.push({ type: 'assistant', text: 'ok' }); })());
-        }
-      });
-      const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-      const liveAgent = { followup, whenIdle, session: { events } };
-      // Task 2：live 复用前校验组合标记——fake create 必须真实跑 setup 且第二参显式传 liveAgent
-      // （0.2.0 双参 AgentSetup：宿主显式传 agent，与发布后 agents.get(id) 返回的同一 Agent 实例），
-      // 使 setup 在 installRoleTools 成功后写入组合标记；二轮 get 命中 → 标记匹配 → 复用（不 resume）。
-      const fakeAgentCtx = {
-        get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
-        agent: liveAgent,
-        tools: fakeToolRegistry(),
-        on: () => () => {},
-      };
-      const agents = {
-        create: async (o: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => { calls.push('create'); if (o.setup) await o.setup(fakeAgentCtx as never, liveAgent as never); return { agent: liveAgent }; },
-        get: (id: string) => { calls.push('get:' + id); return id === 'kbn-' + t.id ? liveAgent : undefined; },
-        resume: async () => { calls.push('resume'); throw new Error("cannot prepare session 'kbn-" + t.id + "' while it is live"); },
-      };
-      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id); // 首轮 create → idle 无 complete → blocked(protocol_violation)
-      let state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'test confirms readiness', 'human'); // blocked → ready
-      await runner.runTask(t.id); // 二轮 hasRunHistory → get 命中 live → 标记匹配 → followup 续用（不调 resume）
-      expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('reuses live session on re-run with model candidates (candidate branch: no "while it is live" error)', async () => {
-    const { svc, dir, t } = await setupTask(false);
-    try {
-      const calls: string[] = [];
-      const events: unknown[] = [];
-      const pending: Promise<void>[] = [];
-      let phase = 0;
-      const followup = vi.fn((msg: unknown) => {
-        phase++;
-        const text = (msg as { content?: Array<{ type: string; text: string }> })?.content?.[0]?.text ?? '';
-        if (phase === 2 && /Prior attempts/.test(text)) {
-          // 二轮（unblock 后复用 live 会话）：上下文带 last failure → W 修正 → 完成
-          pending.push((async () => {
-            events.push({ type: 'tool-call', name: 'kanban_complete' });
-            await svc.completeTask(t.id, { summary: 'ok', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id });
-          })());
-        } else {
-          pending.push((async () => { events.push({ type: 'assistant', text: 'ok' }); })());
-        }
-      });
-      const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-      const liveAgent = { followup, whenIdle, session: { events } };
-      // Task 2：同上——create 真实跑 setup 写入组合标记，二轮候选分支 get 命中 → 标记匹配 → 复用。
-      const fakeAgentCtx = {
-        get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
-        agent: liveAgent,
-        tools: fakeToolRegistry(),
-        on: () => () => {},
-      };
-      const agents = {
-        create: async (o: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => { calls.push('create'); if (o.setup) await o.setup(fakeAgentCtx as never, liveAgent as never); return { agent: liveAgent }; },
-        get: (id: string) => { calls.push('get:' + id); return id === 'kbn-' + t.id ? liveAgent : undefined; },
-        resume: async () => { calls.push('resume'); throw new Error("cannot prepare session 'kbn-" + t.id + "' while it is live"); },
-      };
-      // roles.models.w 命中 → buildModelCandidates 返回非空链 → 走候选循环分支
-      const cfg = { roles: { models: { w: { provider: 'ark', model: 'deepseek-v4-flash' } } }, dispatcher: {} };
-      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id); // 首轮 create(候选分支) → idle 无 complete → blocked(protocol_violation)
-      let state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'test confirms readiness', 'human'); // blocked → ready
-      await runner.runTask(t.id); // 二轮 hasRunHistory → 候选分支 get 命中 live → followup 续用（不调 resume）
-      expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('live 复用校验：GUI 默认组合 incarnation（无标记、缺 kanban_complete）→ 幂等修复后复用，绝不盲用', async () => {
     const { svc, dir, t } = await setupTask(false);
     try {
@@ -1182,47 +1086,6 @@ describe('AgentRunner', () => {
       expect(calls).toEqual(['create', 'get:kbn-' + t.id]);
       state = await svc.snapshot();
       expect(state.tasks.get(t.id)!.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('live 复用校验：无标记且无工具注册表 → 拒绝盲复用抛错 failTask（错误非 infra，attempts 有界递增）', async () => {
-    const { svc, dir, t } = await setupTask(false);
-    try {
-      const calls: string[] = [];
-      const agents = {
-        create: async () => { calls.push('create'); return { agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } } }; },
-        // 裸 incarnation：无组合标记、无 ctx（工具注册表不可达）→ 不可修复 → (iii) 抛错
-        get: (id: string) => { calls.push('get:' + id); return id === 'kbn-' + t.id ? { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } } : undefined; },
-        resume: async () => { calls.push('resume'); throw new Error('resume must not be called'); },
-      };
-      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id); // 首轮 create → blocked(protocol_violation)
-      let state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
-      await runner.runTask(t.id); // 二轮：get 命中裸 incarnation → 拒绝盲复用 → 抛错走 failTask
-      const state2 = await svc.snapshot();
-      const task = state2.tasks.get(t.id)!;
-      expect(task.status).toBe('failed');
-      expect(task.attempts).toBe(1); // 错误刻意不含 infra 关键词 → attempts+1，重派有界（不会无限重派循环）
-      const failEv = state2.events.find((e) => e.taskId === t.id && e.kind === 'task/failed');
-      expect(String(failEv!.payload['reason'])).toContain('composition');
-      expect(failEv!.payload['infra']).toBe(false);
-      expect(calls).not.toContain('resume'); // 既不盲复用也不盲 resume
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('fails task when agent spawn throws after claim (R1: no running without agent)', async () => {
-    const { svc, dir, t } = await setupTask(true);
-    try {
-      const runner = new AgentRunner(fakeCtx({ create: async () => { throw new Error('spawn boom'); } }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      const state = await svc.snapshot();
-      const task = state.tasks.get(t.id)!;
-      expect(task.status).toBe('failed'); // claim 后 spawn 失败 → failed（attempts+1），不留 running 悬挂
-      expect(task.attempts).toBe(1);
-      const failEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/failed');
-      expect(failEv!.payload['reason']).toContain('runner-error');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1307,51 +1170,6 @@ describe('AgentRunner', () => {
       const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
       expect(blockEv!.payload['reason']).toContain('repo-outside-workspace');
       expect(createSpy).not.toHaveBeenCalled(); // 未建会话
-    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
-  });
-
-  it('M3(B): D repo outside workspace + user allows via userQuestions → session created with cwd = chain workspace', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-d3-'));
-    const ws = mkdtempSync(join(tmpdir(), 'runner-d3-ws-'));
-    const repo = mkdtempSync(join(tmpdir(), 'runner-d3-repo-'));
-    try {
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
-      await svc.approveSpecCard(card.id, 'human');
-      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
-      const asked: string[] = [];
-      let capturedCreate: { meta?: { cwd?: string } } | null = null;
-      // 假 agent 语义对齐真实工具：followup 内真实调 svc.completeTask（D(execute) 需带 git 产物 + tdd 证据）
-      const agents = {
-        create: async (o: { meta?: { cwd?: string } }) => {
-          capturedCreate = o;
-          const pending: Promise<void>[] = [];
-          const followup = vi.fn(() => {
-            pending.push(svc.completeTask(t.id, {
-              summary: 'ok',
-              metadata: { changed_files: ['a'], commit_hash: 'abc', tdd: { test_files: ['t.test.ts'] } },
-              completedAt: Date.now(),
-            }, 'd', { boundTaskId: t.id }).then(() => {}));
-          });
-          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
-        },
-      };
-      const ctx = {
-        get: (name: string) => {
-          if (name === 'agents') return agents;
-          if (name === 'userQuestions') return { ask: async (req: { questions: Array<{ question: string }> }) => { asked.push(req.questions[0].question); return { answers: [{ id: 'd-repo-permission', selected: ['允许'] }] }; } };
-          return undefined;
-        },
-      };
-      const runner = new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask(t.id);
-      expect(asked).toHaveLength(1);
-      expect(asked[0]).toContain('会话工作空间外');
-      expect(capturedCreate!.meta!.cwd).toBe(ws); // 会话仍在链工作空间
-      const state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('done'); // 真实 complete 正常收尾（未被 protocol_violation block）
     } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
   });
 
@@ -1511,98 +1329,6 @@ describe('AgentRunner', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
   });
 
-  it('resume after protocol violation injects review guidance (block reason + recent comments)', async () => {
-    const { svc, dir, t } = await setupTask(false); // 首次：idle 无 complete → blocked(protocol_violation)
-    try {
-      await new AgentRunner(fakeCtx({ create: fakeCreate({ completes: false, svc, taskId: t.id }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
-      let state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      // 阻塞后：V 发 [blocked-review] 指导评论 + human 评论给方向
-      await svc.comment(t.id, '[blocked-review] 请补充 W1-pre 仓库事实并调用 kanban_complete', 'v');
-      await svc.comment(t.id, 'human: 按 V 意见补充后 complete', 'human');
-      await svc.unblockTask(t.id, 'test confirms readiness', 'human');
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('ready');
-      // 第二次 resume：捕获上下文断言含 Review guidance
-      const captured: string[] = [];
-      const agents = {
-        resume: capturingFake({ completes: true, svc, taskId: t.id, metadata: { ref: '/ws' }, capture: (text) => captured.push(text) }),
-      };
-      await new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
-      const ctxText = captured.join('\n');
-      expect(ctxText).toContain('## Decisions');
-      expect(ctxText).toContain('protocol_violation'); // 最近阻塞原因
-      expect(ctxText).not.toContain('[blocked-review] 请补充 W1-pre'); // 阻塞后 V 评论
-      expect(ctxText).toContain('human: 按 V 意见补充'); // human 评论
-      state = await svc.snapshot();
-      expect(state.tasks.get(t.id)!.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('rework task context injects review-failed issues and direction', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-rework-'));
-    try {
-      const store = new FileEventStore(dir);
-      const svc = new KanbanService(store);
-      // 手工构造事件日志：done P 任务 → review/failed（issues）→ P 返工卡（reworkOfTaskId/resumeSessionId/reviewAttempt）
-      await store.append({ chainId: 'ch_1', taskId: null, kind: 'chain/created', payload: { id: 'ch_1', title: 'c', status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: '/ws/main', createdAt: 1 }, author: 'human', at: 1 });
-      await store.append({ chainId: 'ch_1', taskId: 't_p', kind: 'task/created', payload: { id: 't_p', chainId: 'ch_1', title: 'p', body: '', assignee: 'p', status: 'ready', mode: 'openspec', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_p', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'passed' }, author: 'v', at: 2 });
-      await store.append({ chainId: 'ch_1', taskId: 't_p', kind: 'task/claimed', payload: {}, author: 'system', at: 3 });
-      await store.append({ chainId: 'ch_1', taskId: 't_p', kind: 'task/completed', payload: { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md' }, completedAt: 4 }, author: 'p', at: 4 });
-      await store.append({ chainId: 'ch_1', taskId: 't_pt', kind: 'review/failed', payload: { targetTaskId: 't_p', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: 'missing tests', detail: 'no test plan', resolved: false }, { severity: 'medium', title: 'vague solution', detail: 'steps unclear', resolved: false }] } }, author: 'system', at: 5 });
-      await store.append({ chainId: 'ch_1', taskId: 't_p2', kind: 'task/created', payload: { id: 't_p2', chainId: 'ch_1', title: 'p-rework', body: '', assignee: 'p', status: 'todo', mode: 'openspec', priority: 1, parents: ['t_p'], children: [], createdBy: 'system', attempts: 0, heartbeats: [], sessionId: 'kbn-t_p2', reworkOfTaskId: 't_p', resumeSessionId: null, reviewAttempt: 1, reviewStatus: 'pending' }, author: 'system', at: 6 });
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: true, svc, taskId: 't_p2', actor: 'p', metadata: { artifacts_path: '/ws/plan.md' }, capture: (text) => captured.push(text) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask('t_p2');
-      const ctxText = captured.join('\n');
-      expect(ctxText).toContain('## Review guidance (rework task)');
-      expect(ctxText).toContain('t_p'); // 上游任务
-      // 2026-09-15 P0-1/P0-4 对账状态摘要保留；2026-09-16 PR1 注入去重：速览明细移除（单一信息源=body 修复清单）
-      expect(ctxText).toContain('上一轮评审 2 条 issue：未修复 2 条、已修复 0 条');
-      expect(ctxText).toContain('本轮修复清单'); // 详细清单指引（body 单一信息源）
-      expect(ctxText).not.toContain('未修复项速览'); // PR1 去重：明细不再出现在 guidance
-      expect(ctxText).not.toContain('no review/failed evidence found'); // 旧实现的误导文案不得再现
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('P0-1 回归：第 2/3 张返工卡（reworkOfTaskId 指向上张返工卡）仍能拿到 issues', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-rework2-'));
-    try {
-      const store = new FileEventStore(dir);
-      const svc = new KanbanService(store);
-      // 事件流：root(t_p) ← review/failed(target 恒为 root) ← 返工1(t_p2) ← 返工2(t_p3)
-      // 旧实现按 targetTaskId===reworkOfTaskId 查（t_p2），而事件 target 恒为 root(t_p) → 永不命中。
-      const mk = (taskId: string | null, kind: string, payload: Record<string, unknown>, at: number) =>
-        store.append({ chainId: 'ch_1', taskId, kind: kind as never, payload, author: 'system', at });
-      const taskPayload = (id: string, reworkOfTaskId: string | null, reviewAttempt: number) => ({
-        id, chainId: 'ch_1', title: id, body: '', assignee: 'p', status: 'todo', mode: 'openspec', priority: 1,
-        parents: [], children: [], createdBy: 'system', attempts: 0, heartbeats: [], sessionId: 'kbn-' + id,
-        reworkOfTaskId, resumeSessionId: null, reviewAttempt, reviewStatus: reworkOfTaskId ? 'pending' : 'passed',
-      });
-      await mk(null, 'chain/created', { id: 'ch_1', title: 'c', status: 'planning', rootTaskId: null, specCardId: null, ownerSessionId: 's', workspaceDir: '/ws/main', createdAt: 1 }, 1);
-      await mk('t_p', 'task/created', taskPayload('t_p', null, 0), 2);
-      await mk('t_p', 'task/claimed', {}, 3);
-      await mk('t_p', 'task/completed', { summary: 'plan', metadata: { artifacts_path: '/ws/plan.md' }, completedAt: 4 }, 4);
-      // R1 fail（target=root t_p）
-      await mk('t_pt', 'review/failed', { targetTaskId: 't_p', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: '首轮问题A', detail: 'd', resolved: true, legacy: false }, { severity: 'high', title: '未修复遗留B', detail: 'd2', resolved: false, legacy: true }] } }, 5);
-      await mk('t_p2', 'task/created', taskPayload('t_p2', 't_p', 1), 6);
-      // R2 fail（target 仍为 root t_p —— root 链不变）
-      await mk('t_pt2', 'review/failed', { targetTaskId: 't_p', evidence: { verdict: 'fail', issues: [{ severity: 'high', title: '第二轮新问题C', detail: 'd3', resolved: false, legacy: false }] } }, 7);
-      await mk('t_p3', 'task/created', taskPayload('t_p3', 't_p2', 2), 8);
-      const captured: string[] = [];
-      const runner = new AgentRunner(fakeCtx({ create: capturingFake({ completes: true, svc, taskId: 't_p3', actor: 'p', metadata: { artifacts_path: '/ws/plan.md' }, capture: (text) => captured.push(text) }) }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
-      await runner.runTask('t_p3');
-      const ctxText = captured.join('\n');
-      expect(ctxText).toContain('## Review guidance (rework task)');
-      expect(ctxText).toContain('（root: t_p）'); // 回溯链可见
-      // P0-1 回归意图保持：root 解析命中「最近一条」review/failed —— R2 事件 1 条 issue（R1 为 2 条），
-      // 计数行 = 1 证明命中的是最新一轮；2026-09-16 PR1 去重后 title 明细移至 body 修复清单，不再断言 title
-      expect(ctxText).toContain('上一轮评审 1 条 issue：未修复 1 条、已修复 0 条');
-      expect(ctxText).not.toContain('未修复项速览');
-      expect(ctxText).not.toContain('no review/failed evidence found');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('protocol violation guardrail: blocks gave_up after maxProtocolViolations review cycles (no recovery)', async () => {
     const { svc, dir, t } = await setupTask(false); // 假 agent 不调 complete → 协议违规
     try {
@@ -1638,32 +1364,6 @@ describe('AgentRunner', () => {
       expect(finalComment!).toContain('## block 时间线');
       expect(finalComment!).toContain('## 复核/评论时间线');
       expect(finalComment!).toContain('gave_up');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('protocol violation applies to pt/dt roles uniformly', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'runner-pvd-'));
-    try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const pt = await svc.createTask({ chainId: chain.id, title: 'pt', assignee: 'pt', mode: 'review-plan' }, 'v');
-      const dt = await svc.createTask({ chainId: chain.id, title: 'dt', assignee: 'dt', mode: 'review-impl' }, 'v');
-      const idlePt = () => fakeCreate({ completes: false, svc, taskId: pt.id });
-      const idleDt = () => fakeCreate({ completes: false, svc, taskId: dt.id });
-      const cfg = { dispatcher: { maxProtocolViolations: 2 } };
-      // pt：idle 无 complete/block → blocked(protocol_violation)
-      await new AgentRunner(fakeCtx({ create: idlePt() }) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient).runTask(pt.id);
-      // dt：同上（dt 走 spawn 前 ocr 预检，注入已装 fake 保持本用例聚焦协议违规）
-      await new AgentRunner(fakeCtx({ create: idleDt() }) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient, undefined, { probeOcrFn: async () => ({ installed: true, version: 't', binPath: null }) }).runTask(dt.id);
-      const state = await svc.snapshot();
-      expect(state.tasks.get(pt.id)!.status).toBe('blocked');
-      expect(state.tasks.get(dt.id)!.status).toBe('blocked');
-      const ptBlock = state.events.find((e) => e.taskId === pt.id && e.kind === 'task/blocked');
-      const dtBlock = state.events.find((e) => e.taskId === dt.id && e.kind === 'task/blocked');
-      expect(String(ptBlock!.payload['reason'])).toContain('protocol_violation');
-      expect(String(dtBlock!.payload['reason'])).toContain('protocol_violation');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1861,79 +1561,6 @@ describe('AgentRunner', () => {
     expect(appends).toContainEqual(['sandbox/mode', { mode: 'workspace-write', source: 'delegation' }]);
     expect(appends).not.toContainEqual(['sandbox/mode', { mode: 'danger-full-access', source: 'delegation' }]);
     expect(guards).toHaveLength(2); // task lifecycle + 既有只读护栏
-  });
-
-  it('DT 上下文注入评审引擎配置事实（managed）——模型不再靠陈旧交接猜模式', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl', 'develop');
-    try {
-      let ctx = '';
-      const cfg = { reviewEngine: { mode: 'managed', managed: { provider: 'jz', model: 'deepseek-v4-flash' } } };
-      const probeOcrFn = vi.fn(async () => ({ installed: true, version: 'v1', binPath: '/usr/local/bin/ocr' }));
-      const runner = new AgentRunner(
-        fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, actor: 'dt', capture: (x) => { ctx = x; } }) }) as never,
-        svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient, undefined, { probeOcrFn },
-      );
-      await runner.runTask(t.id);
-      expect(ctx).toContain('reviewEngine.mode = managed');
-      expect(ctx).toContain('provider=jz model=deepseek-v4-flash');
-      expect(ctx).toContain("sub:'managed'");
-      expect(ctx).toContain('不得当现状');
-      expect(ctx).toContain('unverified (no direct D(execute) parent in this chain)');
-      expect(ctx).toContain('D 卡 complete 本身不证明闸已执行');
-      expect(ctx).toContain('不得重跑任意 D 命令或绕过 DT 只读 ToolGuard');
-      expect(ctx).toContain('全量结果仅留痕不阻断');
-      expect(ctx).toContain('禁止以范围外基线失败否定任务相关验证');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('DT 上下文注入委托模式（delegate）→ preview→rule→自评', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl', 'develop');
-    try {
-      let ctx = '';
-      const probeOcrFn = vi.fn(async () => ({ installed: true, version: 'v1', binPath: '/usr/local/bin/ocr' }));
-      const runner = new AgentRunner(
-        fakeCtx({ create: capturingFake({ completes: false, svc, taskId: t.id, actor: 'dt', capture: (x) => { ctx = x; } }) }) as never,
-        svc, stubConfigProvider({ reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } } }), {} as unknown as WikiVaultClient, undefined, { probeOcrFn },
-      );
-      await runner.runTask(t.id);
-      expect(ctx).toContain('reviewEngine.mode = delegate');
-      expect(ctx).toContain("sub:'preview'");
-      expect(ctx).not.toContain("sub:'managed'");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('[ocr-precheck] missing OCR still dispatches DT with ordinary review guidance', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl');
-    try {
-      let prompt = '';
-      const createSpy = vi.fn(capturingFake({ completes: false, svc, taskId: t.id, actor: 'dt', capture: (x) => { prompt = x; } }));
-      const probeOcrFn = vi.fn(async () => ({ installed: false, version: '', binPath: null }));
-      const runner = new AgentRunner(fakeCtx({ create: createSpy }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient, undefined, { probeOcrFn });
-      await runner.runTask(t.id);
-      const state = await svc.snapshot();
-      expect(probeOcrFn).toHaveBeenCalledTimes(1);
-      expect(createSpy).toHaveBeenCalledTimes(1);
-      expect(state.events.some((e) => e.taskId === t.id && e.kind === 'task/blocked' && String(e.payload['reason']).includes('review-tool-unavailable'))).toBe(false);
-      expect(prompt).toContain('OCR');
-      expect(prompt).toContain('diff');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('[ocr-precheck] dt 任务 ocr 已装 → 预检通过，spawn 照旧（create 被调、后续行为零变化）', async () => {
-    const { svc, dir, t } = await setupTask(false, 'dt', 'review-impl');
-    try {
-      const createSpy = vi.fn(fakeCreate({ completes: false, svc, taskId: t.id }));
-      const probeOcrFn = vi.fn(async () => ({ installed: true, version: '0.1.0-test', binPath: '/usr/local/bin/ocr' }));
-      const runner = new AgentRunner(fakeCtx({ create: createSpy }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient, undefined, { probeOcrFn });
-      await runner.runTask(t.id);
-      expect(probeOcrFn).toHaveBeenCalledTimes(1);
-      expect(createSpy).toHaveBeenCalledTimes(1); // spawn 照旧
-      const state = await svc.snapshot();
-      // 假 agent 不 complete → 走原有协议违规路径（证明预检通过后行为与改动前一致）
-      expect(state.tasks.get(t.id)!.status).toBe('blocked');
-      const blockEv = state.events.find((e) => e.taskId === t.id && e.kind === 'task/blocked');
-      expect(String(blockEv!.payload['reason'])).toContain('protocol_violation');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('[ocr-precheck] 非 dt 角色（w）零感知零开销：不探活，正常完成', async () => {

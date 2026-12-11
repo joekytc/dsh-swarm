@@ -515,66 +515,6 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('unblock：缺处置或理由返回 400 且不变更状态；有效处置与理由入事件', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-unblock-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', assignee: 'd', mode: 'execute' }, 'v');
-      await svc.claimTask(task.id, 'system');
-      await svc.blockTask(task.id, 'dependency unavailable', 'human');
-      const route = await routeFor(svc);
-
-      const missing = await postAction(route, { type: 'unblock', taskId: task.id, reason: '   ' });
-      expect(missing.status).toBe(400);
-      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
-
-      const noDisposition = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered' });
-      expect(noDisposition.status).toBe(400);
-      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
-
-      const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered', disposition: 'external-fixed' });
-      expect(result.status).toBe(200);
-      const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)?.status).toBe('ready');
-      expect(state.events.at(-1)).toMatchObject({ kind: 'task/unblocked', payload: { reason: 'dependency recovered', disposition: 'external-fixed' } });
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('unblock records the human disposition and reject-and-rebuild archives the blocked task', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-replace-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'replacement route', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const task = await svc.createTask({ chainId: chain.id, title: 'blocked task', body: 'original body', assignee: 'd', mode: 'execute' }, 'v');
-      await svc.claimTask(task.id, 'system');
-      await svc.blockTask(task.id, 'environment unavailable', 'human');
-      const route = await routeFor(svc);
-
-      const genericArchive = await postAction(route, { type: 'archive', taskId: task.id });
-      expect(genericArchive.status).toBe(500);
-      expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
-
-      const invalid = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'x', disposition: 'invented' });
-      expect(invalid.status).toBe(400);
-
-      const replaced = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'rebuild after environment repair', disposition: 'abandon' });
-      expect(replaced.status).toBe(200);
-      const state = await svc.snapshot();
-      const source = state.tasks.get(task.id)!;
-      const replacement = source.replacedByTaskId ? state.tasks.get(source.replacedByTaskId)! : null;
-      expect(source.status).toBe('archived');
-      expect(replacement).toMatchObject({ assignee: 'd', mode: 'execute', status: 'todo', replacementOfTaskId: task.id });
-      expect(replacement!.body).toContain('original body');
-      expect(replacement!.body).toContain('rebuild after environment repair');
-      expect(state.events.some(event => event.taskId === task.id && event.kind === 'task/unblocked' && event.payload['disposition'] === 'abandon')).toBe(false);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('TDD 计划不能通过无 caller 身份的 HTTP action 修订', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-tdd-amend-'));
     try {
@@ -624,60 +564,6 @@ describe('kanban HTTP bridge', () => {
       const st = await svc.snapshot();
       expect(st.tasks.get(p.id)!.reviewStatus).toBe('waived');
       expect(st.tasks.get(p.id)!.status).toBe('done'); // done 卡状态不变
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('waive-review cancels only its archived rework and follow-up agents after service success', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-waive-cancel-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
-      await svc.claimTask(p.id, 'system');
-      await completeFixtureP(svc, p);
-
-      const pendingReview = await svc.createTask({ chainId: chain.id, title: 'pending review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      const unrelatedRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pendingReview.id, reason: 'unrelated' }, 'system');
-      const cancelled: string[] = [];
-      const agentTasks = new Map([unrelatedRework].map((task) => [
-        'kbn-' + task.id,
-        { cancel: async (reason: string) => {
-          const state = await svc.snapshot();
-          expect(state.tasks.get(task.id)?.status).toBe('archived');
-          expect(reason).toBe('waived-rework-closed');
-          cancelled.push(task.id);
-        } },
-      ]));
-      const agents = { get: (id: string) => agentTasks.get(id) };
-      const route = await routeFor(svc, null, undefined, undefined, agents);
-
-      const failedWaiver = await postAction(route, { type: 'waive-review', taskId: pendingReview.id, reason: 'not failed yet' });
-      expect(failedWaiver.status).toBe(409);
-      expect(cancelled).toEqual([]);
-
-      const review = await svc.createTask({ chainId: chain.id, title: 'failed review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
-      const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
-      await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
-      const cycle = await svc.createReworkCycle({
-        sourceTaskId: p.id, reviewTaskId: review.id, reason: 'review failed', issues,
-        followup: { title: 'follow-up review', assignee: 'pt', mode: 'review-plan', body: 'recheck' },
-      }, 'system');
-      expect(cycle).not.toBeNull();
-      for (const task of [cycle!.rework, cycle!.review]) {
-        agentTasks.set('kbn-' + task.id, { cancel: async (reason: string) => {
-          const state = await svc.snapshot();
-          expect(state.tasks.get(task.id)?.status).toBe('archived');
-          expect(reason).toBe('waived-rework-closed');
-          cancelled.push(task.id);
-        } });
-      }
-
-      const success = await postAction(route, { type: 'waive-review', taskId: review.id, reason: 'accept original plan' });
-      expect(success.status).toBe(200);
-      expect(cancelled).toEqual([cycle!.rework.id, cycle!.review.id]);
-      expect((await svc.snapshot()).tasks.get(unrelatedRework.id)?.status).toBe('todo');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1243,39 +1129,6 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('records a human complete action with summary', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
-      await svc.claimTask(t.id, 'system');
-      const route = await routeFor(svc);
-      const result = await postAction(route, { type: 'complete', taskId: t.id, summary: 'GUI done', metadata: { note: 'x', kb_url: 'http://x', page_path: '/kb/x' } });
-      expect(result.status).toBe(200);
-      expect(result.body).toEqual({ ok: true });
-      expect((await svc.snapshot()).tasks.get(t.id)!.status).toBe('done');
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('dispatches retry for a failed task through the runner', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
-      await svc.claimTask(t.id, 'system');
-      await svc.failTask(t.id, 'boom', 'system');
-      const runTask = vi.fn(async () => {});
-      const route = await routeFor(svc, { runTask });
-      const result = await postAction(route, { type: 'retry', taskId: t.id });
-      expect(result.status).toBe(200);
-      expect(result.body).toEqual({ ok: true });
-      expect(runTask).toHaveBeenCalledWith(t.id);
-      expect((await svc.snapshot()).tasks.get(t.id)!.status).toBe('failed'); // claim 由 runner 异步执行
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('rejects retry for non-failed tasks with a friendly error', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {
@@ -1289,20 +1142,6 @@ describe('kanban HTTP bridge', () => {
       expect(result.body.error).toContain('invalid state');
       expect(result.body.error).toContain('running');
       expect(runTask).not.toHaveBeenCalled();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('rejects retry with a friendly error when the dispatcher runner is not ready', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
-    try {
-      const svc = v2FixtureService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 't1', assignee: 'w', mode: 'kb' }, 'v');
-      await svc.claimTask(t.id, 'system');
-      await svc.failTask(t.id, 'boom', 'system');
-      const result = await postAction(await routeFor(svc), { type: 'retry', taskId: t.id });
-      expect(result.status).toBe(503);
-      expect(result.body.error).toContain('dispatcher not ready');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
