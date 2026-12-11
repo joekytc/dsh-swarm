@@ -35,7 +35,6 @@ import type { AcceptanceCandidate } from '../domain/human-acceptance.js';
 import { acceptanceAppliesTo } from '../domain/human-acceptance.js';
 import { humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
 import { executionContractModeOf } from '../domain/execution-contract-version.js';
-import { legacyVInstruction } from './legacy-role-instructions.js';
 
 function acceptedDeliveryReviewCount(state: BoardState, chainId: string, taskId: string): number {
   return [...(state.contracts?.reviews.values() ?? [])].filter(review =>
@@ -1091,7 +1090,6 @@ export class VOrchestrator {
           ? '## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n' + formatIssues(ptSuggestions)
           : ''),
         '规则：只创建一张卡（上一阶段完成事件后才进入下一阶段）；禁止跨阶段并行；禁止自己实现任务；不要调用 kanban_heartbeat/kanban_list 探测（看板状态已在上文给出）。',
-        legacyVInstruction(executionContractModeOf(chain.executionContractVersion)),
       ].join('\n\n');
 
       let agent: AgentLike | null = null;

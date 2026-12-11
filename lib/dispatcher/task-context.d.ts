@@ -1,6 +1,7 @@
-/** 任务上下文纯拼装（agent-runner.ts 三拆之第一拆）：按角色/链状态组装派发给角色 agent 的
- *  prompt 上下文。纯函数——只读 configProvider 与 snapshot，无状态机写、无副作用
- *  （ensureLocalKbRoot 幂等建库根除外，与原实现一致）。 */
+/** 任务上下文纯拼装：V2 角色合同派发上下文。
+ *
+ * 历史 legacy 链已只读；任何非 V2 链不再生成执行 prompt，避免旧链指令层继续成为第二套
+ * 运行时合同。V2 合同视图不可用时直接拒绝派发，不回退 legacy prompt。 */
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
@@ -10,6 +11,5 @@ import type { Task } from '../domain/types.js';
 export declare class ContractContextUnavailableError extends Error {
     constructor(message: string);
 }
-/** 组装派发上下文（原 AgentRunner 私有方法拆模块函数）：方法体与全部技术注释逐字随迁，
- *  唯一差异 this.configProvider → configProvider 显式传参。 */
-export declare function buildContext(configProvider: ConfigProvider, task: Task, state: Awaited<ReturnType<KanbanService['snapshot']>>, resume: boolean): string;
+/** 组装派发上下文。仅 V2 链可执行；legacy 链为只读历史，不生成执行 prompt。 */
+export declare function buildContext(_configProvider: ConfigProvider, task: Task, state: Awaited<ReturnType<KanbanService['snapshot']>>, resume: boolean): string;

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
-import { legacyDInstructions, legacyRoleInstructions } from '../../src/dispatcher/legacy-role-instructions.js';
 import type { RoleContractView } from '../../src/domain/role-contract.js';
 import { promptFixture } from '../helpers/contract-prompt-fixture.js';
 
@@ -31,26 +30,10 @@ describe('heartbeat guidance in role prompts', () => {
     }
   });
 
-  it('renders the heartbeat guidance on the legacy path for the task roles', () => {
-    for (const role of ['p', 'pt', 'w', 'dt'] as const) {
-      const rendered = legacyRoleInstructions({ assignee: role }, 'remote');
-      expect(rendered, role).toContain(HEARTBEAT_MARK);
-      expect(rendered, role).toContain('心跳是幂等的保活动作');
-    }
-
-    const dInstructions = legacyDInstructions(null);
-    expect(dInstructions).toContain(HEARTBEAT_MARK);
-    expect(dInstructions).toContain('心跳是幂等的保活动作');
-  });
-
   it('keeps hard call limits out of the prompt so the runtime stays the single authority', () => {
     const rendered = renderRoleContract(asView(fixture.matrix.find(entry => entry.role === 'd')!.view));
-    const legacy = legacyDInstructions(null);
-
-    for (const text of [rendered, legacy]) {
-      expect(text).not.toMatch(/最多\s*\d+\s*次/);
-      expect(text).not.toMatch(/上限\s*\d+\s*次/);
-    }
+    expect(rendered).not.toMatch(/最多\s*\d+\s*次/);
+    expect(rendered).not.toMatch(/上限\s*\d+\s*次/);
   });
 
   it('describes the heartbeat action without promising a specific frequency', () => {

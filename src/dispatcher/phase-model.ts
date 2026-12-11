@@ -1,4 +1,3 @@
-import { buildLegacyPhaseInstruction } from './legacy-role-instructions.js';
 // src/dispatcher/phase-model.ts
 // 七相阶段模型（纯搬移自 v-orchestrator.ts）：VPhase / ChainOrchestration（orchestration.json
 // 落盘类型，一字不改）/ R20 阶段序与期望建卡 / PHASE_INSTRUCTIONS 指令模板 + 建卡 body 纯函数。
@@ -525,15 +524,13 @@ export const PHASE_INSTRUCTIONS: Partial<Record<VPhase, string>> = {
   w3: '## W3 阶段任务\n按本轮 W 角色合同归档当前交付。',
 };
 
-/** Keep legacy instruction assembly separate from v2 role-contract intent. */
+/** V2 stage intent is the only dispatchable instruction layer; legacy chains are read-only. */
 export function buildPhaseInstruction(
   phase: VPhase,
   ctx: { chainId: string; taskId?: string; executionContractVersion?: 2 | null },
-  kbMode: 'remote' | 'local',
+  _kbMode: 'remote' | 'local',
 ): string {
-  return ctx.executionContractVersion === 2
-    ? PHASE_INSTRUCTIONS[phase] ?? ''
-    : buildLegacyPhaseInstruction(phase, ctx, kbMode);
+  return ctx.executionContractVersion === 2 ? PHASE_INSTRUCTIONS[phase] ?? '' : '';
 }
 
 /** 提取 P 交接里 pt_decision 的 reason（PT 阶段注入 V context，供 PT 卡 body 引用评审理由）。 */

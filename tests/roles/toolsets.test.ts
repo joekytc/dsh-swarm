@@ -14,7 +14,6 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
-import { legacyDInstructions } from '../../src/dispatcher/legacy-role-instructions.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
@@ -792,13 +791,9 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     const sub = rows.find((r) => r.id === 'tool-subagent') as { config?: { maxDepth?: number } } | undefined;
     expect(sub?.config?.maxDepth).toBe(1);
   });
-  it('D package-based delegation is supplied by the runtime body while the preset keeps depth at 1', () => {
+  it('kanban-d preset keeps delegation depth at 1', () => {
     const rows = loadComposition('kanban-d');
     const maxDepth = (id: string): unknown => (rows.find((r) => r.id === id) as { config?: { maxDepth?: number } } | undefined)?.config?.maxDepth;
-    const body = legacyDInstructions(null);
-    expect(body).toContain('包数 ≥2');
-    expect(body).toContain('委派深度上限 1 层');
-    expect(body).not.toContain('本链任务项 ≥3');
     expect(maxDepth('tool-subagent')).toBe(1);
     expect(maxDepth('tool-subagent-fork')).toBe(1);
   });

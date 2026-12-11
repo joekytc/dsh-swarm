@@ -809,7 +809,7 @@ describe('canonical role prompt kernel composition', () => {
     const repoRoot = join(packagePresetsDir(), '..');
     const read = (relative: string): string => readFileSync(join(repoRoot, relative), 'utf8');
     const dynamicText = (): string => readdirSync(join(repoRoot, 'src/dispatcher'))
-      .filter(name => name.endsWith('.ts') && name !== 'legacy-role-instructions.ts')
+      .filter(name => name.endsWith('.ts'))
       .map(name => read(`src/dispatcher/${name}`)).join('\n');
     const toolText = (): string => read('src/roles/toolsets.ts') + '\n' + read('src/tools/kanban-tools.ts');
     const personaText = (role: string): string => read(`personas/persona-${role}.md`);
