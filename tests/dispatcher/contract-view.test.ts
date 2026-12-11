@@ -21,7 +21,7 @@ import { validateReviewEvidence } from '../../src/domain/review-evidence.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
 
-function adoptedIndex(policyOverrides?: Partial<PolicyBody>): { chainId: string; index: ContractIndex; pTaskId: string } {
+function adoptedIndex(policyOverrides?: Partial<PolicyBody>): { chainId: string; index: ContractIndex; pTaskId: string; fixture: ReturnType<typeof contractFixture> } {
   const fixture = contractFixture();
   const pTaskId = 't_contract_p';
   const policyBody = policyOverrides ? { ...fixture.policy.body, ...policyOverrides } : fixture.policy.body;
@@ -601,7 +601,7 @@ describe('production role contract view resolver', () => {
       reviewTaskId: dt.id,
       target: {
         kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
-        codeDigest: f.run.after.headSha,
+        codeDigest: f.run.after.headSha!,
       },
       result: { path: 'reviews/dt-current.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
       reasonKind: 'accepted',
@@ -669,7 +669,7 @@ describe('production role contract view resolver', () => {
         taskId: d.id,
         policyRef: active.policyRef,
         planRef: active.planRef!,
-        codeDigest: currentRun.after.headSha,
+        codeDigest: currentRun.after.headSha!,
       },
       result: { path: 'reviews/dt-stale-recovery.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
       reasonKind: 'accepted',
@@ -713,7 +713,7 @@ describe('production role contract view resolver', () => {
         reviewTaskId,
         target: {
           kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
-          codeDigest: f.run.after.headSha,
+          codeDigest: f.run.after.headSha!,
         },
         result: { path: `reviews/${reviewTaskId}.json`, sha256: digest.repeat(64), mediaType: 'application/json', complete: true },
         reasonKind: 'accepted',
@@ -937,7 +937,7 @@ describe('production role contract view resolver', () => {
       expect(fixtureProjection.contracts?.runs.get('run-dt-current')?.after.inputDigest).toBe(code.inputDigest);
       expect(resolveReviewDeliveryContext(fixtureProjection, fixtureProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.headSha },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha! },
       });
       await svc.claimTask(dt.id, 'system');
       const serviceProjection = svc.snapshotSync();
@@ -945,16 +945,16 @@ describe('production role contract view resolver', () => {
       expect(serviceProjection.tasks.get(dt.id)?.status).toBe('running');
       expect(resolveReviewDeliveryContext(serviceProjection, serviceProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.headSha },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha! },
       });
       expect(resolveReviewDeliveryContext(svc.snapshotSync(), svc.snapshotSync().tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.headSha },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha! },
       });
       const currentTarget = {
         kind: 'delivery' as const, taskId: d.id,
         policyRef: f.policy.ref, planRef: f.plan.ref,
-        codeDigest: code.headSha,
+        codeDigest: code.headSha!,
       };
       const staleReview = {
         summary: 'stale review', completedAt: 10,
