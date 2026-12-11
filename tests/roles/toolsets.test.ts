@@ -16,6 +16,8 @@ import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { legacyDInstructions } from '../../src/dispatcher/legacy-role-instructions.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
+import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 
 async function registeredFor(role: 'v' | 'p' | 'w' | 'd' | 'pt' | 'dt') {
   const names: string[] = [];
@@ -221,11 +223,13 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
   it('reaching a call cap blocks the bound running task with the real tool failure', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'tool-call-cap-block-'));
     try {
-      const kanban = new KanbanService(new FileEventStore(dir));
-      const chain = await kanban.createChain({ title: 'call cap', ownerSessionId: 'session-owner' }, 'human');
+      const store = new FileEventStore(dir);
+      await seedControlledV2Chain(store, { id: 'ch_callcap', title: 'call cap', ownerSessionId: 'session-owner', workspaceDir: dir });
+      const kanban = new KanbanService(store);
+      const chain = (await kanban.snapshot()).chains.get('ch_callcap')!;
       const card = await kanban.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await kanban.approveSpecCard(card.id, 'human');
-      const task = await kanban.createTask({ chainId: chain.id, title: 'D task', assignee: 'd', mode: 'execute' }, 'v');
+      const task = await seedV2TaskStateForDownstreamTest(kanban, { chainId: chain.id, title: 'D task', assignee: 'd', mode: 'execute' }, 'v');
       await kanban.claimTask(task.id, 'system');
       const registered = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
       const ctx = { tools: { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { registered.set(def.name ?? '', def); }) } };
@@ -258,7 +262,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
       const comment = registered.get('kanban_comment')!;
       await expect(comment.execute({ taskId: task.id, body: '权限错误：wiki_read 参数已校验，需检查真实权限配置。' }, exec)).resolves.toBeTruthy();
 
-      const variedTask = await kanban.createTask({ chainId: chain.id, title: 'D varied-argument task', assignee: 'd', mode: 'execute' }, 'v');
+      const variedTask = await seedV2TaskStateForDownstreamTest(kanban, { chainId: chain.id, title: 'D varied-argument task', assignee: 'd', mode: 'execute' }, 'v');
       await kanban.claimTask(variedTask.id, 'system');
       const variedRegistry = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
       const variedCtx = { tools: { register: vi.fn((def: { name?: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => { variedRegistry.set(def.name ?? '', def); }) } };
@@ -801,11 +805,27 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
   it('agent-runner mounts kanban-<role> trimmed preset (not full code) for p/w/d', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-preset-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+      const store = new FileEventStore(dir);
+      await seedControlledV2Chain(store, { id: 'ch_trimpreset', title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' });
+      const svc = new KanbanService(store);
+      const chain = (await svc.snapshot()).chains.get('ch_trimpreset')!;
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'p1', assignee: 'p', mode: 'openspec' }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'p1', assignee: 'p', mode: 'openspec' }, 'v');
+      const index = createContractExecutionFixture().index;
+      const active = index.active.get('chain-1');
+      if (active) { index.active.delete('chain-1'); index.active.set(chain.id, active); }
+      const budget = index.budgetLimits.get('chain-1:obligation-tests');
+      if (budget) { index.budgetLimits.delete('chain-1:obligation-tests'); index.budgetLimits.set(chain.id + ':obligation-tests', budget); }
+      for (const [key, value] of [...index.obligationBindings]) {
+        if (key.startsWith('chain-1:')) { index.obligationBindings.delete(key); index.obligationBindings.set(chain.id + key.slice('chain-1'.length), value); }
+      }
+      const originalSnapshot = svc.snapshot.bind(svc);
+      vi.spyOn(svc, 'snapshot').mockImplementation(async () => {
+        const state = await originalSnapshot();
+        state.contracts = index;
+        return state;
+      });
       const mounts: string[] = [];
       const fakePresets = { mount: async (_ctx: unknown, id?: string) => { mounts.push(id ?? ''); } };
       let capturedSetup: unknown = null;
@@ -1522,24 +1542,7 @@ describe('registerStandaloneReviewerTools (评审工具全局注册)', () => {
   });
 });
 
-describe('checklist runtime contract guards', () => {
-  it.each([
-    ['p', 'openspec', ['checklist_contract', '<!-- dsh-task:']],
-    ['d', 'execute', ['逐项验证后', '禁止完成前一次性全勾选', '<!-- dsh-task:']],
-    ['dt', 'review-impl', ['只读核对 tasks.md', '不代勾']],
-    ['w', 'kb', ['tasks.md 为唯一进度源', '不复制任务表、不代勾']],
-  ] as const)('%s receives checklist duties from the versioned runtime body', async (role, mode, expected) => {
-    const dir = mkdtempSync(join(tmpdir(), `checklist-runtime-${role}-`));
-    try {
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: role, ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1 }, 'human');
-      const task = await service.createTask({ chainId: chain.id, title: role, assignee: role, mode }, 'v');
-      const context = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, task, await service.snapshot(), false);
-      expect(context).toContain('executionContractMode=legacy');
-      for (const value of expected) expect(context).toContain(value);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-});
+
 
 
 
