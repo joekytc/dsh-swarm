@@ -11,6 +11,7 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { V2_ACCEPTANCE_TTL_MS } from '../../src/domain/execution-contract-version.js';
@@ -22,9 +23,14 @@ function fixture() {
     async readJson(ref) { if (!objects.has(ref.path)) throw new Error('missing'); return structuredClone(objects.get(ref.path)); },
     async putOutput() { throw new Error('unused'); },
   };
+  const repoDir = mkdtempSync(join(tmpdir(), 'planning-start-repo-'));
+  execFileSync('git', ['-C', repoDir, 'init', '-q', '-b', 'feature/docs']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+  execFileSync('git', ['-C', repoDir, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', repoDir, 'commit', '-q', '--allow-empty', '-m', 'init']);
   const capabilities = { openspec: { layout: true, validator: 'local' as const, state: 'available' as const }, skills: { installed: [], state: 'available' as const }, presets: { registered: [], state: 'available' as const }, mcp: { tapd: false, semble: false, codegraph: false }, ocr: { available: false, mode: 'degraded' as const, state: 'degraded' as const } };
-  const checklist: PlanningChecklist = { status: 'draft', requirementName: 'Docs', targetBranch: 'feature/docs', spec: { problem: 'Explain', solution: 'Write docs', user_stories: ['Read docs'], impl_decisions: [], testing: 'Review docs', out_of_scope: 'Code' }, manifest: { repo: { localPath: '/repo', dirtyFiles: [] }, files: [] }, clarifications: [{ q: 'Scope?', a: 'Documentation only' }], doubts: [], sources: [{ type: '其他', url: '', note: 'User request' }], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true }, capabilities };
-  return { objects, store, checklist, checklistRef: 'projects/repo/checklists/docs.md', sessionId: 'root', policyCandidate: buildPlanningPolicyCandidate(checklist, null), impact: { tddPlan: checklist.tddPlan, tddPreflight: { ok: true, baseline: null, scope: null, source: { ok: true, path: null, anchor: null } }, runnerScanArtifact: null, capabilities, capabilityActions: [], targetBranch: checklist.targetBranch }, execution: { agent: {}, signal: new AbortController().signal } };
+  const checklist: PlanningChecklist = { status: 'draft', requirementName: 'Docs', targetBranch: 'feature/docs', spec: { problem: 'Explain', solution: 'Write docs', user_stories: ['Read docs'], impl_decisions: [], testing: 'Review docs', out_of_scope: 'Code' }, manifest: { repo: { localPath: repoDir, dirtyFiles: [] }, files: [] }, clarifications: [{ q: 'Scope?', a: 'Documentation only' }], doubts: [], sources: [{ type: '其他', url: '', note: 'User request' }], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true }, capabilities };
+  return { objects, store, checklist, repoDir, checklistRef: 'projects/repo/checklists/docs.md', sessionId: 'root', policyCandidate: buildPlanningPolicyCandidate(checklist, null), impact: { tddPlan: checklist.tddPlan, tddPreflight: { ok: true, baseline: null, scope: null, source: { ok: true, path: null, anchor: null } }, runnerScanArtifact: null, capabilities, capabilityActions: [], targetBranch: checklist.targetBranch }, execution: { agent: {}, signal: new AbortController().signal } };
 }
 
 it('records one actual start decision and reconstructs only matching trusted evidence', async () => {
@@ -41,7 +47,7 @@ it('records one actual start decision and reconstructs only matching trusted evi
   expect(result.checklist.status).toBeUndefined();
   const proof = await verifyPlanningStart({ ...f, startRef: result.startRef, checklist: result.checklist });
   expect(proof).not.toBeNull();
-  const binding = { sessionId: f.sessionId, repoDir: '/repo', workspaceDir: '/repo', checklistIdentity: { ref: f.checklistRef, digest: proof!.checklistDigest }, requestText: 'Start', policyRef: result.checklist.executionContract!.policy.ref, policyDigest: proof!.policyDigest, approvalDigest: proof!.approvalDigest, artifactIdentity: proof!.artifactIdentity };
+  const binding = { sessionId: f.sessionId, repoDir: f.repoDir, workspaceDir: f.repoDir, checklistIdentity: { ref: f.checklistRef, digest: proof!.checklistDigest }, requestText: 'Start', policyRef: result.checklist.executionContract!.policy.ref, policyDigest: proof!.policyDigest, approvalDigest: proof!.approvalDigest, artifactIdentity: proof!.artifactIdentity };
   const records = new Map<string, V2AcceptanceJournalRecord>();
   const journal = {
     async readV2AcceptanceRequest(id: string) { return records.get(id) ?? null; },
@@ -124,7 +130,7 @@ it('creates exactly one real V2 chain after one combined question and reuses it 
     if (!proof) throw new Error('start proof missing');
     const deps = { contractArtifactStore: f.store, execution: f.execution, v2Admission: { mode: 'acceptance' as const },
       confirmDraft: async () => ({ ok: true as const, checklist: checkpoint, proof }), restoreStart: restore };
-    const planning = { workspaceDir: '/repo', checklist: f.checklist, checklistRef: f.checklistRef };
+    const planning = { workspaceDir: f.repoDir, checklist: f.checklist, checklistRef: f.checklistRef };
     const first = await handleOpenspecRoute('/openspec: Start', svc, DEFAULT_PREFIX_ROUTES, planning, f.sessionId, deps);
     expect(first.chainId, JSON.stringify(first)).toBeDefined();
     const repeated = await handleOpenspecRoute('/openspec: Start', svc, DEFAULT_PREFIX_ROUTES,
@@ -160,7 +166,7 @@ it('renews an expired unused decision once and never creates another chain for a
     const deps = { contractArtifactStore: f.store, execution: f.execution, v2Admission: { mode: 'acceptance' as const },
       confirmDraft: start, restoreStart: async () => verifyPlanningStart({ ...f, checklist: checkpoint, startRef: checkpoint.startApprovalRef! }) };
     const run = () => handleOpenspecRoute('/openspec: Start', svc, DEFAULT_PREFIX_ROUTES,
-      { workspaceDir: '/repo', checklist: checkpoint, checklistRef: f.checklistRef }, f.sessionId, deps);
+      { workspaceDir: f.repoDir, checklist: checkpoint, checklistRef: f.checklistRef }, f.sessionId, deps);
     const first = await run();
     expect(first.chainId, JSON.stringify(first)).toBeDefined();
     expect(ask).toHaveBeenCalledTimes(2);

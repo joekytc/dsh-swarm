@@ -139,13 +139,16 @@ async function routeFor(
   onChainDeleted?: (chainId: string) => Promise<void> | void,
   onMergeConfirmed?: (chainId: string) => Promise<'merged' | 'failed' | 'skipped'>,
   agents?: { get(id: string): { cancel(reason: string): void | Promise<void> } | undefined },
-  connection?: { operator?: { id: string }; browserPeer?: { id: string }; admit(request: unknown): unknown },
+  connection?: { operator?: { id: string }; browserPeer?: { id: string }; admit(request: unknown): unknown } | null,
   runtimeServices?: { agents?: unknown; terminals?: unknown; jobs?: unknown; subagents?: unknown },
 ) {
   const provider = { service: svc, runner, onChainDeleted: onChainDeleted ?? null, onMergeConfirmed: onMergeConfirmed ?? null } as unknown as KanbanProvider;
   let route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> } | undefined;
   const webServerObj = { register(r: { handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) { route = r; return () => {}; } };
-  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj, agents, connection, ...runtimeServices });
+  const admitted = connection === undefined
+    ? { operator: { id: 'operator' }, browserPeer: { id: 'operator' }, admit: () => ({ peer: { id: 'operator' } }) }
+    : connection ?? undefined;
+  const { ctx: fakeCtx } = stubEffectCtx({ webServer: webServerObj, agents, connection: admitted, ...runtimeServices });
   registerKanbanHttp(fakeCtx, provider, stubConfigProvider(), stubLlm());
   return route!;
 }
@@ -462,7 +465,7 @@ describe('kanban HTTP bridge', () => {
       const svc = v2FixtureService(new FileEventStore(newTempDir('kb-http-acceptance-auth-')));
       const before = svc.snapshotSync().events.length;
       const body = { type, chainId: 'chain-a', round: 1, candidateDigest: 'digest' };
-      const missing = await postAction(await routeFor(svc), body);
+      const missing = await postAction(await routeFor(svc, undefined, undefined, undefined, undefined, null), body);
       expect(missing.status).toBe(503);
       const denied = await postAction(await routeFor(svc, undefined, undefined, undefined, undefined,
         { admit: () => ({ rejection: 401 }) }), body);
