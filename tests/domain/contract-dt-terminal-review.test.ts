@@ -330,6 +330,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
       // service's own completion checks: the service still refuses a
       // completion whose run set is not persisted and one-to-one bound to the
       // active automated items.
+      service.setReviewCompletionPreflight(async () => null);
       service.setGateV2Hook(async (task, _handoff, context) => {
         const current = service.snapshotSync();
         const contracts = current.contracts!;
@@ -432,7 +433,7 @@ describe('v2 DT completion leaves an advanceable terminal review', () => {
               taskId: d.id,
               policyRef,
               planRef,
-              codeDigest: codeWithInputs.inputDigest,
+              codeDigest: codeWithInputs.headSha,
             },
             verdict: 'pass',
             acceptance: 'accepted',
