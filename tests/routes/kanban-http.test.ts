@@ -536,7 +536,6 @@ describe('kanban HTTP bridge', () => {
       expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
 
       const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered', disposition: 'external-fixed' });
-      console.log('UNBLOCK_BODY', result.status, JSON.stringify(result.body));
       expect(result.status).toBe(200);
       const state = await svc.snapshot();
       expect(state.tasks.get(task.id)?.status).toBe('ready');
