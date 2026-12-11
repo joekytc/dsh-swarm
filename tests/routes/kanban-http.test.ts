@@ -800,7 +800,7 @@ describe('kanban HTTP bridge', () => {
         { type: 'delete', chainId: [chain.id] },
       ];
       const cases = [
-        { connection: undefined, status: 503 },
+        { connection: null, status: 503 },
         { connection: { browserPeer: { id: 'owner' }, admit: () => ({ rejection: 401 }) }, status: 401 },
         { connection: { browserPeer: { id: 'owner' }, admit: () => ({ rejection: 403 }) }, status: 403 },
         { connection: { browserPeer: { id: 'owner' }, admit: () => ({ peer: { id: 'other' } }) }, status: 403 },
@@ -1024,7 +1024,7 @@ describe('kanban HTTP bridge', () => {
         actor: 'v',
       };
 
-      const noAdmission = await routeFor(svc);
+      const noAdmission = await routeFor(svc, undefined, undefined, undefined, undefined, null);
       const deniedAdmission = await routeFor(svc, undefined, undefined, undefined, undefined, {
         browserPeer: { id: 'owner-browser' }, admit: () => ({ rejection: 403 }),
       });
