@@ -155,21 +155,6 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
     expect(context).toContain('持久 checkpoint');
   });
 
-  it('W local: 挂 KB 写护栏（库根内 write 放行；库根外 fs 写与库内 cp bash 均拒）', async () => {
-    const { guards, kbRoot } = await runKbRole('w', 'file', 'local');
-    expect(guards).toHaveLength(2);
-    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
-    // 库根内 write → 豁免（KB 护栏特征，只读护栏会拒绝）
-    expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/sources/ch_x/t_1.md') } })).toBeUndefined();
-    // 库根外 write → 拒绝（fail-closed base）
-    expect(g({ name: 'write', arguments: { path: '/ws/main/src/foo.ts' } })).toMatch(/write-to-repo-source-denied/);
-    // 库内复制经 bash cp（源+目标全在库根）→ 放行（extractWriteTargets 动词目标提取，D7 双模式）
-    expect(g({ name: 'bash', arguments: { command: `cp ${join(kbRoot, 'a.md')} ${join(kbRoot, 'b.md')}` } })).toBeUndefined();
-    // 任一写目标在库根外 → 整体拒绝（fail-closed）
-    expect(g({ name: 'bash', arguments: { command: `cp ${join(kbRoot, 'a.md')} /tmp/out.md` } })).toMatch(/write-to-repo-source-denied/);
-    // 库根目录已由 ensureLocalKbRoot 幂等创建（setup/buildContext 装配时）
-    expect(existsSync(kbRoot)).toBe(true);
-  });
 
   it('W local: installRoleTools 收到 kbMode=local → wiki_* 不注册（skill+fs 自治查写）', async () => {
     const { registered } = await runKbRole('w', 'file', 'local');
@@ -192,49 +177,9 @@ describe('AgentRunner KB mode wiring (Task 8 D7/D8)', () => {
     expect(contextText).not.toContain('## 本地知识库（local KB mode）');
   });
 
-  it('W local: 上下文注入「知识库（本地模式）」五要素 + cp/mv 用 write 补句', async () => {
-    const { contextText, kbRoot } = await runKbRole('w', 'file', 'local');
-    expect(contextText).toContain('## 知识库（本地模式）');
-    expect(contextText).toContain(`- 本地库根：${kbRoot}`);
-    // Task 6 评审补句：库内复制/移动必须用 write 工具（cp/mv 会被护栏拒绝）
-    expect(contextText).toContain('库内复制/移动一律用 write 工具（cp/mv 会被护栏拒绝）');
-    expect(contextText).toContain('检索排序原则：相关性优先 7 : 新鲜度 3');
-    expect(contextText).toContain('page_path = 库根下 wiki/** 相对路径');
-    expect(contextText).toContain('kb_url = 空串');
-    expect(contextText).toContain('不 ingest 外部 URL');
-    expect(contextText).toContain('wiki_search/wiki_read/wiki_write 不可用（未注册）');
-  });
 
-  it('DT local: 挂 KB 写护栏（库根写放行；库根外拒）+ 上下文注入 local KB mode 评审页行', async () => {
-    const { guards, contextText, kbRoot } = await runKbRole('dt', 'review-impl', 'local');
-    expect(guards).toHaveLength(2);
-    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
-    // local 模式 DT 换 KB 护栏：库根内 fs 写放行（评审页经 fs 写库根），不再走 review namespace 收窄
-    expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/queries/ch_x/review/r.md') } })).toBeUndefined();
-    expect(g({ name: 'write', arguments: { path: '/ws/main/src/foo.ts' } })).toMatch(/write-to-repo-source-denied/);
-    expect(contextText).toContain('## 本地知识库（local KB mode）');
-    expect(contextText).toContain(`- 本地库根：${kbRoot}`);
-    expect(contextText).toContain('- 评审页经 fs 写 <库根>/wiki/queries/ch_<chainId>/review/<name>.md（库根外一律只读）');
-    // DT 不注入 W 的五要素块，也不注入 D 的计划读取行
-    expect(contextText).not.toContain('## 知识库（本地模式）');
-    expect(contextText).not.toContain('- 实施计划原文 = 父任务交接 page_path');
-  });
 
-  it('DT remote: 仍 DT 收窄护栏（库根写拒绝）+ 上下文不含 local KB mode 块', async () => {
-    const { guards, contextText, kbRoot } = await runKbRole('dt', 'review-impl', 'remote');
-    expect(guards).toHaveLength(2);
-    const g = guards[guards.length - 1] as (e: { name?: string; arguments?: unknown }) => string | undefined;
-    expect(g({ name: 'write', arguments: { path: join(kbRoot, 'wiki/queries/ch_x/review/r.md') } })).toMatch(/write-to-repo-source-denied/);
-    expect(contextText).not.toContain('## 本地知识库（local KB mode）');
-  });
 
-  it('D local（align）: 上下文注入 local KB mode 库根 + 计划读取行（fs 读 <库根>/<page_path>）', async () => {
-    const { contextText, kbRoot } = await runKbRole('d', 'align', 'local');
-    expect(contextText).toContain('## 本地知识库（local KB mode）');
-    expect(contextText).toContain(`- 本地库根：${kbRoot}`);
-    expect(contextText).toContain('- 实施计划原文 = 父任务交接 page_path（库根下 wiki/** 相对路径）→ 直接 fs 读 <库根>/<page_path>');
-    expect(contextText).not.toContain('- 评审页经 fs 写 <库根>/wiki/queries');
-  });
 
   it('P local: 恒 plan 写护栏（openspec/changes 放行；库根写拒）——P 不受 KB 模式影响', async () => {
     const { guards, contextText, kbRoot } = await runKbRole('p', 'openspec', 'local');

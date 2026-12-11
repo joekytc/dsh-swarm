@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { can } from '../../src/domain/permissions.js';
 import { buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain } from '../../src/roles/toolsets.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -43,16 +44,10 @@ describe('anti-escalation red team', () => {
   it('主 agent 越权写工作区产物 → 链完成后发 chain/audit-warning；用户确认后 chain/audit-confirmed 放行', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rt-audit-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'escalation', ownerSessionId: 's' }, 'human');
-      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-      await svc.approveSpecCard(card.id, 'human');
-      const d = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'align' }, 'v');
-      await svc.claimTask(d.id, 'system');
-      await svc.completeTask(d.id, { summary: 'impl', metadata: { changed_files: ['a.ts'] }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
-      const w3 = await svc.createTask({ chainId: chain.id, title: 'w3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
-      await svc.claimTask(w3.id, 'system');
-      await svc.completeTask(w3.id, { summary: 'synced', metadata: { kb_url: 'http://x', page_path: '/kb/x' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+      const store = new FileEventStore(dir);
+      const svc = new KanbanService(store);
+      const chain = await seedControlledV2Chain(store, { id: 'ch_rt_audit', title: 'escalation', ownerSessionId: 's' });
+      await svc.snapshot();
       // 核对发现主会话（非 kbn- 会话）对 workspaces/ 的写
       await svc.auditWarning(chain.id, [{ source: 'main-session-scan', detail: 'main session wrote under workspaces', paths: ['/s/kanban/workspaces/' + chain.id + '/leak.md'] }], 'system');
       const state = await svc.snapshot();
