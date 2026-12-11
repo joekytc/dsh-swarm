@@ -12,7 +12,7 @@
 - 闸门：`scripts/check-test-debt.mjs --json <out>`，按失败用例 identity 比较，检查报告完整性/计数一致性/新失败为零
 - 末次全量结果：699 / 当前 412 / resolved 287 / new 0，exit 0
 
-## 本阶段已提交迁移（14 提交）
+## 本阶段已提交迁移（16 提交）
 
 - `29be3cf` 删除 legacy-only delivery source 用例
 - `5104da5`–`8284593` dispatcher/route/service/domain/kanban gate 夹具迁 V2
@@ -20,6 +20,7 @@
 - `636edc9` dispatcher，`db25bf1` redteam role-boundary
 - `0ba324d`–`073edfe` agent-runner（setupTask 默认 V2 + contract index 注入 + D 内联夹具）+ phase card opt-out
 - `c9f5ce5` kbmode + completion-tool-gate 夹具迁 V2
+- `43d9c5f` 本交接文档
 
 关键 helper：`tests/helpers/v2-admission-fixture.ts`（`seedControlledV2Chain` / `seedV2TaskStateForDownstreamTest` / `createDownstreamFixtureTask`）。模式：裸 `createChain` → `seedControlledV2Chain`；V2 phase card 不裸 `createTask`，用 `seedV2TaskStateForDownstreamTest`；需 buildContext 的用例注入 `createContractExecutionFixture().index`（rebind `chain-1` 到目标链）+ snapshot spy。
 
@@ -28,7 +29,7 @@
 ### A. 验证已废弃 legacy 语义（改 V2 会让被测语义消失，需确认删除 / 重写为 V2 语义）
 - `kanban-provider.test.ts` 53：50 项 legacy gate hook（`allowLegacyChainCreationInTests` 裸链，断言 `task/gate-passed|failed`、legacy tdd plan gate）；换 V2 链会走 `completeTask` V2 分支、`gateV2Hook` 与 worktree 绑定，被测 legacy 门禁消失。另 3 项是产品行为漂移（review 变更检测 / rework lint scope / TDD-order 证据），非迁移。
 - `v-orchestrator.test.ts` 48：45 项 `execution-contract-v2-required`（`freshChain()` 裸链，V2 下 phase card 建卡走 server-issued admission，与 legacy 编排断言冲突）；2 项 review target；1 项 phase 断言。
-- `merge-gate-confirmed.test.ts` 18：裸链 fixture，改 V2 后 D `completeTask` 需 active contract（实测 `D delivery invalid: active contract unavailable`，identity 不变无净收益，已回退）。
+- `merge-gate-confirmed.test.ts` 18：裸链 fixture（v-orchestrator 亦经探针确认：改 V2 后 41 项转为 no capability snapshot、错误性质变但 identity 不变，非安全迁移），改 V2 后 D `completeTask` 需 active contract（实测 `D delivery invalid: active contract unavailable`，identity 不变无净收益，已回退）。
 - `kanban-service-gates.test.ts` 17：15 项裸链 v2-required；2 项 V2 门禁断言。
 - `main-session-tools.test.ts` 18 项 v2-required（夹具分散，无统一 helper）。
 - `toolsets.test.ts` 6、`agent-runner.test.ts` 12、`im-delivery.test.ts` 6、`planning-tools.test.ts` 6：裸链或 v2-required，按用例逐一迁移。
