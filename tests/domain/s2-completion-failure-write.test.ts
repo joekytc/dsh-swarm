@@ -124,9 +124,11 @@ describe('completion-check write sites carry their own signed fact', () => {
     expect(branch).not.toContain('this.blockTask(');
   });
 
-  it('leaves exactly the 7 S0 rows marked keep/undecided on the historical path', () => {
+  it('leaves exactly the 6 S0 rows marked keep/undecided on the historical path', () => {
+    // The seventh site lived in the legacy execution-gate branch of completeTask;
+    // that branch is gone with the v1 gate, so the keep/undecided inventory shrinks.
     const bare = SOURCE.match(/this\.emit\(this\.blockedEvent\(t, reason\)\)/g) ?? [];
-    expect(bare).toHaveLength(7);
+    expect(bare).toHaveLength(6);
   });
 });
 

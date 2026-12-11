@@ -21,28 +21,6 @@ export type KanbanListener = (event: KanbanEvent) => void;
 export declare function firstSentence(text: string): string;
 /** 默认链标题：【需求】<一句话需求描述>。来源优先级 /plan: rest 首句 → checklist.problem 首句 → 未命名需求。 */
 export declare function buildChainTitle(requirementName: string | null, _openspecRest: string, problem: string): string;
-/** gate hook 裁决：null=不适用；skipped=环境/兼容告警放行；planReviewRequired=计划边界冲突，阻塞等人确认但不计执行失败；ok=false=真实执行/证据闸失败。
- * 2026-10-17 执行闸 v2：
- * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed；含**环境类**执行失败）；
- * {ok,detail}=执行闸裁决（ok=false → gate-failed + throw 同会话修复重交）。 */
-export type GateHookVerdict = {
-    ok: boolean;
-    detail: string;
-    canonicalTdd?: {
-        runner: string;
-        command: string;
-        source: string;
-    };
-} | {
-    planReviewRequired: true;
-    detail: string;
-} | {
-    skipped: true;
-    reason: string;
-} | null;
-export interface GateHookContext {
-    tddPlanRevision: number;
-}
 export interface GateV2HookContext {
     protocol: 2;
     taskId: string;
@@ -112,10 +90,6 @@ export declare function formatCompletionPreflightReason(result: CompletionPrefli
  * completion rejection in both paths; they keep the richer preflight message.
  */
 export declare function completionPreflightRequiresAuthoritativeGate(result: CompletionPreflightResult): boolean;
-/** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
- * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
- * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
-export declare const MAX_GATE_BOUNCES = 3;
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
  * （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。 */
 export type EvidenceCheckSummary = {
@@ -150,7 +124,6 @@ export declare class KanbanService {
     private readonly listeners;
     private onChainExecutionDoneHook;
     private onTaskCompletedHook;
-    private gateHook;
     private gateV2Hook;
     private gateV2CompletionHook;
     private reviewCompletionPreflight;
@@ -238,8 +211,6 @@ export declare class KanbanService {
     setOnChainExecutionDone(hook: (chainId: string) => void | Promise<void>): void;
     /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
     setOnTaskCompleted(hook: (taskId: string) => void | Promise<void>): void;
-    /** 注入实测闸钩子（由装配层设置；null=关闭实测闸，行为与旧版逐字节一致）。 */
-    setGateHook(hook: ((task: Task, handoff: Handoff, context: GateHookContext) => Promise<GateHookVerdict>) | null): void;
     /** Inject the execution-contract-v2 gate boundary. It cannot return a legacy skip verdict. */
     setGateV2Hook(hook: ((task: Task, handoff: Handoff, context: GateV2HookContext) => Promise<GateV2HookResult>) | null): void;
     /** Re-read current inputs at the final serialized completion boundary. */

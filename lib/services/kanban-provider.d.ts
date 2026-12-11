@@ -25,8 +25,6 @@ export declare class KanbanProvider extends Service {
     onChainDeleted: ((chainId: string) => Promise<void> | void) | null;
     /** 人工确认后的 dispatcher merge handler；没有 dispatcher 时 GUI 返回 503。 */
     onMergeConfirmed: ((chainId: string) => Promise<'merged' | 'failed' | 'skipped'>) | null;
-    /** 闸执行证据落盘根（构造期算好，来自 `config.storageDir`；writeGateLog 内部再拼 `gate-logs/<taskId>.log`）。 */
-    private readonly gateLogDir;
     private readonly contractArtifacts?;
     /** Provider-local optional injection used by the main-session wiring after KanbanProvider construction. */
     private runtimeContractArtifacts?;
@@ -90,11 +88,6 @@ export declare class KanbanProvider extends Service {
     private approvedLintBaseline;
     /** Verify the durable worktree binding before deriving this D task's diff base. */
     private lintDiffBase;
-    /** 环境类放行留痕计数（F4，只观测不拦截）：数同 task 已发生的「环境类」`task/gate-skipped` 事件，
-     *  把本次算作第 N 次拼进 reason（`环境类放行（本任务累计第 N 次）：<原因>`）——让"闸长期环境类放行、
-     *  实际没在把关"这件事在事件流里可见。E5 不变：**不计 D 的账、不消耗 bounces**，也不改 verdict。
-     *  事件读取失败只降级为不计数（可观测增强绝不阻断闸）。 */
-    private annotateEnvSkip;
 }
 /** 评审证据核验 hook 的装配依赖（PR2）：配置热读 + 看板状态快照。
  *  抽成工厂把「父卡 delegation 留痕 + issues 三级核验 + 合并返回」这段装配路径变为可单测（此前仅纯函数被覆盖）。 */
@@ -108,9 +101,3 @@ export interface EvidenceCheckHookDeps {
  *  函数体逐字搬移自 KanbanProvider 构造期闭包：只把 this.service.snapshot()/configProvider 换成 deps 注入。
  *  行为不变（非阻塞）：无新 throw；意外异常记日志返回 null；issues 为空且无 delegation 条目 → null。 */
 export declare function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task, handoff: Handoff) => Promise<EvidenceCheckSummary>;
-/** 只读解析 TDD 计划的基线提交（/openspec 建卡前填充 baselineRef/baselineSha）：
- *  目标分支（或 origin/HEAD / HEAD）的 commit。失败返回 null——domain 不 spawn，调用方决定放行或拒绝。 */
-export declare function resolveTddBaseline(repoDir: string, ref: string | null): Promise<{
-    ref: string;
-    sha: string;
-} | null>;

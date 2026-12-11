@@ -1460,13 +1460,11 @@ describe('completeTask gateHook（实测闸）', () => {
 });
 
 describe('completeTask contract-v2 gate boundary', () => {
-  it('fails closed instead of treating a legacy green verdict as contract-v2 verification', async () => {
+  it('fails closed when the contract-v2 gate is not wired', async () => {
     const fixture = await realV2DGateFixture();
     const { svc, task, handoff } = fixture;
     const taskId = task.id;
     try {
-      svc.setGateHook(async () => ({ ok: true, detail: 'legacy green' }));
-
       await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId }))
         .rejects.toThrow(/contract-v2 gate/i);
 

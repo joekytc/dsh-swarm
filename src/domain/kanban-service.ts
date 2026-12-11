@@ -10,7 +10,7 @@ import { can, type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import type { CapabilitySnapshot } from './capability.js';
 import {
-  hasDeliveryEvidence, hasTddDeclaration,
+  hasDeliveryEvidence,
   noCodeChangeEvidence, sourceLikeChangedFiles, verifiedNoCodeChangeEvidence,
 } from './delivery-evidence.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
@@ -353,15 +353,6 @@ function reworkChecklistSection(issues: ReviewIssue[] | undefined): string {
   return lines.join('\n');
 }
 
-/** gate hook 裁决：null=不适用；skipped=环境/兼容告警放行；planReviewRequired=计划边界冲突，阻塞等人确认但不计执行失败；ok=false=真实执行/证据闸失败。
- * 2026-10-17 执行闸 v2：
- * {skipped,reason}=警报放行（task/gate-skipped 留痕后照常 completed；含**环境类**执行失败）；
- * {ok,detail}=执行闸裁决（ok=false → gate-failed + throw 同会话修复重交）。 */
-export type GateHookVerdict = { ok: boolean; detail: string; canonicalTdd?: { runner: string; command: string; source: string } }
-  | { planReviewRequired: true; detail: string }
-  | { skipped: true; reason: string }
-  | null;
-export interface GateHookContext { tddPlanRevision: number }
 export interface GateV2HookContext {
   protocol: 2;
   taskId: string;
@@ -785,11 +776,6 @@ function optionalReviewTarget(schema: RoleDeliverySchema): RoleDeliverySchema {
     ...(schema.allOf ? { allOf: schema.allOf.map(optionalReviewTarget) } : {}),
   };
 }
-/** 每个 TDD 计划版本独立计算执行闸打回次数；当前版本达到上限后 blockTask 转人工。
- * gate fail 不走 failTask、attempts 不递增，故按带 tddPlanRevision 的 gate-failed 事件计数。
- * 旧事件没有 revision 时按版本 0 兼容；环境类失败走 task/gate-skipped，不消耗预算。 */
-export const MAX_GATE_BOUNCES = 3;
-
 /** 评审证据核验汇总（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发事件留痕
  * （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。 */
 export type EvidenceCheckSummary = { results: Array<{ title: string; severity: string; state: string; detail: string }> } | null;
@@ -859,11 +845,6 @@ export class KanbanService {
   private onChainExecutionDoneHook: ((chainId: string) => void | Promise<void>) | null = null;
   // W2/W3 完成互链登记钩子（dispatcher 注入：拿 page_path → 机械写三方互链，失败不阻塞完成）
   private onTaskCompletedHook: ((taskId: string) => void | Promise<void>) | null = null;
-  // 执行闸钩子（装配层注入：gate-policy 派生前置门 + 宿主 ShellExecutor 真执行 + 日志闸降级留痕 + 分支核对）。
-  // 三态（PR1 互证 → 2026-10-17 执行闸 v2）：null=不适用（静默零事件，行为不变）；{skipped,reason}=警报放行
-  //（含环境类失败，**不计入 bounces 预算**）；{ok,detail}=执行闸裁决（ok=false → gate-failed + throw 打回，同会话修复重交）。
-  // **无 actor 参数——human 无豁免**（2026-09-02 决议收紧）。
-  private gateHook: ((task: Task, handoff: Handoff, context: GateHookContext) => Promise<GateHookVerdict>) | null = null;
   private gateV2Hook: ((task: Task, handoff: Handoff, context: GateV2HookContext) => Promise<GateV2HookResult>) | null = null;
   private gateV2CompletionHook: ((input: {
     chainId: string;
@@ -1471,11 +1452,6 @@ export class KanbanService {
   /** 注入任务完成互链登记钩子（由调度层设置；仅一个消费者）。 */
   setOnTaskCompleted(hook: (taskId: string) => void | Promise<void>): void {
     this.onTaskCompletedHook = hook;
-  }
-
-  /** 注入实测闸钩子（由装配层设置；null=关闭实测闸，行为与旧版逐字节一致）。 */
-  setGateHook(hook: ((task: Task, handoff: Handoff, context: GateHookContext) => Promise<GateHookVerdict>) | null): void {
-    this.gateHook = hook;
   }
 
   /** Inject the execution-contract-v2 gate boundary. It cannot return a legacy skip verdict. */
@@ -5814,16 +5790,11 @@ export class KanbanService {
     }
     // D(execute) 完成必须带 git 产物证据（changed_files + commit/push 至少其一）——
     // 执行者语义硬校验；human 为信任锚（GUI 强制收尾）可豁免，但链完成门禁仍会拦截无证据链。
+    // v2 的 no_code_change 交付证据由共享 descriptor 校验，此处只在无该证据时要求常规产物。
     if (t.assignee === 'd' && t.mode === 'execute' && actor !== 'human'
       && !hasDeliveryEvidence(handoff)
-      && (executionContractMode !== 'v2' || !noCodeChangeEvidence(handoff))) {
+      && !noCodeChangeEvidence(handoff)) {
       throw new Error('delivery evidence required: D(execute) complete must carry changed_files + (commit_hash|push)');
-    }
-    // TDD 声明闸（2026-08-26）：D(execute) 完成必须带 tdd 声明（test_files 非空 或 skipped.reason 非空），
-    // 否则抛错——防止 D 完全不声明测试；顺序真伪由 DT 评审闸兜底。human 信任锚可豁免（同上）。
-    if (executionContractMode !== 'v2' && t.assignee === 'd' && t.mode === 'execute'
-      && actor !== 'human' && !hasTddDeclaration(handoff)) {
-      throw new Error('tdd declaration required: D(execute) complete must carry tdd = { test_files: [...] } or tdd = { skipped: { reason } }');
     }
     // v2 D 的完整交付由共享 descriptor 校验；系统生成的 package_assessment 视图是软输入，
     // 所以该字段不参与硬拒收。自动 RED 引用另绑定真实持久 run/assessment。v1 保留 legacy delegation。
@@ -6252,48 +6223,6 @@ export class KanbanService {
         runRefs: [],
         verifyCurrent: async () => true,
       };
-    }
-    // v2 断代：w:file 交付键随旧 w1 预取阶段移除，manifest 校验块同步删除
-    // （validatePrefetchManifest 仍保留于 prefetch-manifest.ts，供清单 schema 校验复用）。
-    // 执行闸：hook 由装配层注入（gate-policy 派生前置门 + 宿主 ShellExecutor 真执行 + 日志闸降级留痕），
-    // 三态语义：null=silent-skip（不适用，零事件）；{skipped}=alarm-skip（legacy/核验不可得/**环境类**，
-    // **不计入 bounces 预算**——走 task/gate-skipped，天然不增长下面的计数）；
-    // 计划边界冲突进可恢复人工确认态，不计执行失败；真实执行/证据闸失败才计 bounces。**无 human 豁免**（2026-09-02 决议收紧）；
-    // ok=false → gate-failed 事件 + 拒绝 complete（卡留 running，throw 经工具边界回 D 会话）；
-    // 当前 TDD 计划版本打回 ≥MAX_GATE_BOUNCES → gave_up 转人工；新计划版本有独立预算。
-    if (executionContractMode !== 'v2' && this.gateHook) {
-      const specCardId = this.state.chains.get(t.chainId)?.specCardId;
-      const tddPlanRevision = specCardId ? this.state.specCards.get(specCardId)?.tddPlanRevision ?? 0 : 0;
-      const verdict = await this.gateHook(t, handoff, { tddPlanRevision });
-      if (verdict !== null) {
-        if ('planReviewRequired' in verdict) {
-          const reason = `tdd-plan-review-required: ${verdict.detail}`;
-          await this.emit(this.blockedEvent(t, reason));
-          throw new Error('TDD plan revision required; task blocked until the human confirms a revised plan: ' + verdict.detail);
-        } else if ('skipped' in verdict) {
-          // 警报放行：留痕后照常 completed（④ 诚实纯文档场景不被打扰，谎报由 DT/人工下游兜底）
-          await this.emit({ chainId: t.chainId, taskId, kind: 'task/gate-skipped', payload: { reason: verdict.reason }, author: 'system', at: Date.now() });
-        } else {
-          if (verdict.ok && verdict.canonicalTdd) {
-            const priorTdd = handoff.metadata?.['tdd'];
-            const tddMetadata = priorTdd && typeof priorTdd === 'object' && !Array.isArray(priorTdd)
-              ? priorTdd as Record<string, unknown> : {};
-            handoff = { ...handoff, metadata: { ...(handoff.metadata ?? {}), tdd: { ...tddMetadata, ...verdict.canonicalTdd } } };
-          }
-          await this.emit({ chainId: t.chainId, taskId, kind: verdict.ok ? 'task/gate-passed' : 'task/gate-failed',
-            payload: { detail: verdict.detail, tddPlanRevision }, author: 'system', at: Date.now() });
-          if (!verdict.ok) {
-            const bounces = this.state.events.filter((e) => e.taskId === taskId && e.kind === 'task/gate-failed'
-              && (typeof e.payload['tddPlanRevision'] === 'number' ? e.payload['tddPlanRevision'] : 0) === tddPlanRevision).length;
-            const escalated = bounces >= MAX_GATE_BOUNCES;
-            if (escalated) {
-              await this.blockTask(taskId, `gave_up: gate bounced ${bounces} times — 转人工核对`, 'system');
-            }
-            // throw 文案区分升级态（评审 Minor）：blocked 后 D 会话不应误以为还能重试
-            throw new Error('gate failed' + (escalated ? '（已转人工核对，请勿盲目重试）' : '') + ': ' + verdict.detail);
-          }
-        }
-      }
     }
     // PR2 评审证据核验（非阻塞，仅 DT）：结果发 review/evidence-check 汇总事件（先于 completed）。
     // hook 异常不阻断 complete；differs/could-not-replay 不改 verdict——转人工信号走事件流。

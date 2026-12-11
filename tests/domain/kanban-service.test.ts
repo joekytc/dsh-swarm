@@ -89,8 +89,6 @@ describe('KanbanService', () => {
       const task = await createTestTask(svc, { chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute' }, 'v');
       await svc.claimTask(task.id, 'system');
       await svc.blockTask(task.id, 'checklist execution dir unresolved', 'system');
-      let gateCalls = 0;
-      svc.setGateHook(async () => { gateCalls += 1; return { ok: true, detail: 'gate passed' }; });
       const eventCount = (await svc.snapshot()).events.length;
 
       await expect(svc.completeTask(task.id, {
@@ -98,7 +96,6 @@ describe('KanbanService', () => {
         metadata: { changed_files: ['src/model.ts'], commit_hash: 'abcd1234', tdd: { test_files: ['src/model.test.ts'], test_first: true } },
         completedAt: Date.now(),
       }, 'd', { boundTaskId: task.id })).rejects.toThrow(/illegal transition.*kanban_comment.*任务级人工恢复.*claim/i);
-      expect(gateCalls).toBe(0);
       expect((await svc.snapshot()).events).toHaveLength(eventCount);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
