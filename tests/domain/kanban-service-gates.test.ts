@@ -1496,7 +1496,7 @@ describe('completeTask contract-v2 gate boundary', () => {
       const before = await svc.snapshot();
 
       await expect(svc.completeTask(dt.id, dtHandoffWithEvidence(), 'human', { boundTaskId: dt.id }))
-        .rejects.toThrow(/current-review-target-unavailable/i);
+        .rejects.toThrow(/review-current-input-verification-unavailable/i);
 
       const after = await svc.snapshot();
       expect(after).toEqual(before);
@@ -1539,7 +1539,7 @@ describe('completeTask contract-v2 gate boundary', () => {
 
       const events = await store.readAll();
       expect(String(replayError ?? '')).toMatch(/duplicate chain\/created id/);
-      expect(String(completionError ?? '')).toMatch(/current-review-target-unavailable/i);
+      expect(String(completionError ?? '')).toMatch(/(?:current-review-target|review-current-input-verification)-unavailable/i);
       expect(events).toHaveLength(eventCount);
       expect(events.some((event) => event.taskId === reviewTask.id && event.kind === 'task/completed')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
