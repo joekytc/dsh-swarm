@@ -266,7 +266,7 @@ describe('kanban tools', () => {
     const ok = validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } } }, '');
     expect(ok).toEqual([]);
     const schema = t.parameters as unknown as { properties?: { metadata?: { description?: string } } };
-    expect(schema.properties?.metadata?.description).toContain('metadata.worktree_dir');
+    expect(schema.properties?.metadata?.description).toContain('Delivery keys follow the system-provided role completion descriptor');
   });
 
   // 新旧语义对照（总计划 v1.1 T12 Interfaces 行）：
