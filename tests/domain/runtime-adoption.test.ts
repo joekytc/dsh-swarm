@@ -44,7 +44,6 @@ describe('new V2 runtime adoption', () => {
         title: 'new V2 runtime chain',
         ownerSessionId: 'owner',
         workspaceDir: fixture.tempDir,
-        executionContractVersion: 2,
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -85,8 +84,7 @@ describe('new V2 runtime adoption', () => {
         const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
         const initial = new KanbanService(store, undefined, undefined, undefined, () => 'open');
         const chain = await initial.createChain({
-          title: 'blocked V2', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-          executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+          title: 'blocked V2', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
         }, 'human');
         const taskId = 'task_blocked';
         await store.appendBatch([
@@ -131,8 +129,7 @@ describe('new V2 runtime adoption', () => {
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const initial = new KanbanService(store, undefined, undefined, undefined, () => 'open');
       const chain = await initial.createChain({
-        title: 'block tool fence', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'block tool fence', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       const taskId = 'task_block_fence';
       await store.appendBatch([

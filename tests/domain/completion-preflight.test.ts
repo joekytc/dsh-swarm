@@ -29,8 +29,7 @@ async function pFixture() {
   };
   const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
   const chain = await service.createChain({
-    title: 'completion preflight', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-    executionContractVersion: 2, checklistContractVersion: 1,
+    title: 'completion preflight', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
     v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
   }, 'human');
   const task = await seedV2TaskStateForDownstreamTest(service, {

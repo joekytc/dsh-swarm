@@ -78,7 +78,6 @@ async function v2TaskService() {
     title: 'runtime recovery target',
     ownerSessionId: 'owner',
     workspaceDir: fixture.tempDir,
-    executionContractVersion: 2,
     v2Admission: admission.v2Admission,
     approvedPolicy: admission.approvedPolicy,
   }, 'human');

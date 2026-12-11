@@ -96,8 +96,7 @@ async function v2ReviewFixture(location: ArtifactLocation): Promise<V2ReviewFixt
   const admitted = approvedPolicyAdmission(policy, approval);
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
-    title: 'PT review page location', ownerSessionId: 'owner', workspaceDir: dir,
-    executionContractVersion: 2, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy,
+    title: 'PT review page location', ownerSessionId: 'owner', workspaceDir: dir, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy,
   }, 'human');
   const card = await service.createSpecCard(chain.id, {
     problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',

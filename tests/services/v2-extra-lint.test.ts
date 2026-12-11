@@ -35,8 +35,7 @@ describe('V2 approved docs-only verification', () => {
       const admission = approvedPolicyAdmission(policy, approval);
       await persistFixtureAcceptanceDecision(provider.service, admission.v2Admission, artifacts);
       const chain = await provider.service.createChain({
-        title: 'approved documentation', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'approved documentation', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       await provider.service.appendContractEvent({ type: 'contract/policy-approved', chainId: chain.id, policy, approval }, null);
       const producer = await seedV2TaskStateForDownstreamTest(provider.service, {

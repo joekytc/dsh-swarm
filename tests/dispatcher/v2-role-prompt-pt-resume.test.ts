@@ -60,7 +60,6 @@ async function board() {
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
     title: 'PT and P followup contract', ownerSessionId: 'owner', workspaceDir: dir,
-    executionContractVersion: 2,
     v2Admission: admitted.v2Admission,
     approvedPolicy: admitted.approvedPolicy,
   }, 'human');

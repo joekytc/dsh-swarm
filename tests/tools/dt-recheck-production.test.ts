@@ -164,7 +164,6 @@ describe('production DT recheck', () => {
         title: 'production red',
         ownerSessionId: 'owner',
         workspaceDir: repoDir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');

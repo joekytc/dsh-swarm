@@ -71,8 +71,7 @@ describe('role boundary execution', () => {
     };
     const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
     const chain = await service.createChain({
-      title: 'w2 interrupted', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-      executionContractVersion: 2, checklistContractVersion: 1,
+      title: 'w2 interrupted', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
       v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
     }, 'human');
     const planTask = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');

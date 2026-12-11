@@ -88,7 +88,6 @@ async function adviceChain(withAdvice: boolean) {
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
     title: "v2 advice transfer", ownerSessionId: "owner", workspaceDir: repo,
-    executionContractVersion: 2,
     v2Admission: admitted.v2Admission,
     approvedPolicy: admitted.approvedPolicy,
   }, "human");

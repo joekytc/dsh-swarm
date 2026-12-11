@@ -76,7 +76,7 @@ describe('shared runtime view', () => {
     });
   });
 
-  it('replays a historical chain but refuses new legacy chains, writes and deletion', async () => {
+  it('replays a historical chain but refuses admission-less creation, writes and deletion', async () => {
     const { service, taskId } = await chainFixture({ adopted: false, version: null });
     const state = await service.snapshot();
     const blocked = { ...state.tasks.get(taskId)!, status: 'blocked' as const };
@@ -84,7 +84,8 @@ describe('shared runtime view', () => {
 
     expect(view.v2).toBe(false);
     expect(view.actions).toEqual([{ kind: 'none' }]);
-    await expect(service.createChain({ title: 'old', ownerSessionId: 'owner' }, 'human')).rejects.toThrow('execution-contract-v2-required');
+    await expect(service.createChain({ title: 'old', ownerSessionId: 'owner' }, 'human'))
+      .rejects.toThrow('execution-contract-v2-admission-untrusted');
     await expect(service.comment(taskId, 'edit history', 'human')).rejects.toThrow('legacy-chain-read-only');
     await expect(service.deleteChain(blocked.chainId, 'human')).rejects.toThrow('legacy-chain-read-only');
     expect(service.snapshotSync().events).toEqual(state.events);

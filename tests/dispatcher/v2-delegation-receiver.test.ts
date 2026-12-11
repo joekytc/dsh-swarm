@@ -77,7 +77,6 @@ async function v2Chain(service: KanbanService, dir: string) {
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
     title: "v2 delegation receiver", ownerSessionId: "owner", workspaceDir: dir,
-    executionContractVersion: 2,
     v2Admission: admitted.v2Admission,
     approvedPolicy: admitted.approvedPolicy,
   }, "human");

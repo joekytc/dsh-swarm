@@ -81,7 +81,6 @@ export class V2FixtureService extends KanbanService {
       ...input,
       ownerSessionId,
       workspaceDir: this.repoDir,
-      executionContractVersion: 2,
       v2Admission: admitted.v2Admission,
       approvedPolicy: admitted.approvedPolicy,
     }, actor);

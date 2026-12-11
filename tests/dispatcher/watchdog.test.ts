@@ -64,8 +64,7 @@ describe('Watchdog', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'v2 watchdog', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, checklistContractVersion: 1,
+        title: 'v2 watchdog', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
         v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       const task = await seedV2TaskStateForDownstreamTest(svc, {
@@ -103,8 +102,7 @@ describe('Watchdog', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'v2 watchdog resume', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, checklistContractVersion: 1,
+        title: 'v2 watchdog resume', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
         v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       const task = await seedV2TaskStateForDownstreamTest(svc, {
@@ -143,8 +141,7 @@ describe('stale reclaim guard', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'v2 guard', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, checklistContractVersion: 1,
+        title: 'v2 guard', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
         v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       const task = await seedV2TaskStateForDownstreamTest(svc, {
@@ -178,8 +175,7 @@ describe('stale reclaim guard', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'v2 guard ok', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, checklistContractVersion: 1,
+        title: 'v2 guard ok', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
         v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       const task = await seedV2TaskStateForDownstreamTest(svc, {

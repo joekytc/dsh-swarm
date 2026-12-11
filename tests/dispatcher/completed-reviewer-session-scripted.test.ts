@@ -80,8 +80,7 @@ describe('completed reviewer session with scripted model output', () => {
       const approval = { ...f.index.approvals.get('approval-a')!, candidateDigest: f.policy.ref.digest,
         context: { kind: 'planning' as const, sessionId: 'owner', repoDir: f.tempDir } };
       const admission = approvedPolicyAdmission(f.policy, approval, 'open');
-      const chain = await service.createChain({ title: 'scripted PT session', ownerSessionId: 'owner', workspaceDir: f.tempDir,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      const chain = await service.createChain({ title: 'scripted PT session', ownerSessionId: 'owner', workspaceDir: f.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
       const spec = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await service.approveSpecCard(spec.id, 'human');
       // Historical cards are seeded by the existing fixture; phase admission is not under test.

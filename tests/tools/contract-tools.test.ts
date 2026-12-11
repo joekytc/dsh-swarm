@@ -487,7 +487,6 @@ describe('contract tools', () => {
         title: 'production red',
         ownerSessionId: 'owner',
         workspaceDir: repoDir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -666,7 +665,7 @@ describe('contract tools', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, acceptanceArtifacts);
       const chain = await service.createChain({
         title: 'multi-source', ownerSessionId: 'owner',
-        workspaceDir: repoDir, executionContractVersion: 2,
+        workspaceDir: repoDir,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');

@@ -96,7 +96,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -205,7 +204,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -311,7 +309,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -393,7 +390,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -477,7 +473,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -562,7 +557,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -651,7 +645,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan batch atomicity', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -744,7 +737,6 @@ describe('v2 P plan proposal and adoption batch atomicity', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 persisted PT decision', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');

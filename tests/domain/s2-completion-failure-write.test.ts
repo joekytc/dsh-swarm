@@ -26,8 +26,7 @@ async function activeV2Task() {
   };
   const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
   const chain = await service.createChain({
-    title: 'S2 completion fact', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-    executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+    title: 'S2 completion fact', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
   }, 'human');
   const spec = await service.createSpecCard(chain.id, {
     problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',

@@ -85,8 +85,7 @@ describe('completed developer session with scripted model output', () => {
       decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: 1 };
     const admitted = approvedPolicyAdmission(policy, approval);
     await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
-    const chain = await service.createChain({ title: 'D session', ownerSessionId: 'owner', workspaceDir: repo,
-      executionContractVersion: 2, v2Admission: admitted.v2Admission,
+    const chain = await service.createChain({ title: 'D session', ownerSessionId: 'owner', workspaceDir: repo, v2Admission: admitted.v2Admission,
       approvedPolicy: admitted.approvedPolicy }, 'human');
     const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [],
       impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');

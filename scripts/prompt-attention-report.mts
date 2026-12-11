@@ -484,7 +484,6 @@ async function buildVCase(name: string, phase: VPhase, variant: 'phase' | 'block
       title: 'V prompt metric chain',
       ownerSessionId: 'owner',
       workspaceDir: fixture.tempDir,
-      executionContractVersion: 2,
       v2Admission: admission.v2Admission,
       approvedPolicy: admission.approvedPolicy,
     }, 'human');

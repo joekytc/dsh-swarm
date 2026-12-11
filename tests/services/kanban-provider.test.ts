@@ -334,7 +334,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 pattern gate', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -506,7 +506,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'budget gate', ownerSessionId: 'owner',
-        workspaceDir: policy.body.repo.repoDir, executionContractVersion: 2,
+        workspaceDir: policy.body.repo.repoDir,
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -815,7 +815,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 real failure budget', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -948,8 +948,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       const planBody = { ...fixture.plan.body, policyRef: ref, items: [item], constraintEvidence: [] };
       const planRef = { ...fixture.plan.ref, digest: canonicalDigest(planBody) };
       const chain = await provider.service.createChain({
-        title: 'docs only', ownerSessionId: 'owner', workspaceDir: repo,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'docs only', ownerSessionId: 'owner', workspaceDir: repo, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       await provider.service.appendContractEvent({ type: 'contract/policy-approved', chainId: chain.id, policy, approval }, null);
       const producer = await seedV2TaskFact(provider.service, {
@@ -1067,8 +1066,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       ] };
       const planRef = { ...fixture.plan.ref, digest: canonicalDigest(planBody) };
       const chain = await provider.service.createChain({
-        title: 'docs only mixed scope', ownerSessionId: 'owner', workspaceDir: repo,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'docs only mixed scope', ownerSessionId: 'owner', workspaceDir: repo, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       await provider.service.appendContractEvent({ type: 'contract/policy-approved', chainId: chain.id, policy, approval }, null);
       const producer = await seedV2TaskFact(provider.service, {
@@ -1176,7 +1174,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 production gate', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -1325,7 +1323,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 evidence reuse', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -1463,7 +1461,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 stale gate', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -1601,7 +1599,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 final current input', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -1765,7 +1763,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 commit content', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -1919,7 +1917,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 stale recovery', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');
@@ -2062,7 +2060,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, acceptanceArtifacts);
       const chain = await svc.createChain({
         title: 'v2 infrastructure recovery', ownerSessionId: 'owner',
-        workspaceDir: realpathSync(repo), executionContractVersion: 2,
+        workspaceDir: realpathSync(repo),
         v2Admission: admission.v2Admission,
         approvedPolicy: admission.approvedPolicy,
       }, 'human');

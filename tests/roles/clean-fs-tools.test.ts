@@ -200,8 +200,7 @@ describe('runner setup 挂载条件（仅 P 与 D(execute) 挂 shadow；W/PT/DT/
         decision: 'approved', source: 'userQuestions', answeredAt: Date.now(),
       });
       await persistFixtureAcceptanceDecision(svc, admission.v2Admission, artifacts);
-      const chain = await svc.createChain({ title: 'shadow composition', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2, ...admission }, 'human');
+      const chain = await svc.createChain({ title: 'shadow composition', ownerSessionId: 'owner', workspaceDir: dir, ...admission }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
       // Historical V2 task facts are sufficient for setup; no phase-admission

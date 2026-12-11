@@ -405,7 +405,6 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
     title: "v2 role prompt", ownerSessionId: "owner", workspaceDir: repoDir,
-    executionContractVersion: 2,
     v2Admission: admitted.v2Admission,
     approvedPolicy: admitted.approvedPolicy,
   }, "human");

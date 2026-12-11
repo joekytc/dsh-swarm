@@ -23,8 +23,7 @@ async function adoptedChain(maxCallsPerToolPerRound = 10) {
   };
   const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
   const chain = await service.createChain({
-    title: 'policy upgrade', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-    executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+    title: 'policy upgrade', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
     runtimePolicySnapshot: { ...DEFAULT_RUNTIME_POLICY, maxCallsPerToolPerRound },
   }, 'human');
   const spec = await service.createSpecCard(chain.id, {

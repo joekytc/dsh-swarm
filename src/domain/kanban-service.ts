@@ -3427,7 +3427,6 @@ export class KanbanService {
     ownerSessionId: string;
     workspaceDir?: string | null;
     checklistContractVersion?: 1;
-    executionContractVersion?: 2;
     capabilities?: CapabilitySnapshot | null;
     v2Admission?: V2AdmissionContext;
     approvedPolicy?: ApprovedPolicy;
@@ -3435,88 +3434,79 @@ export class KanbanService {
     signal?: AbortSignal;
   }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
-    if (input.executionContractVersion !== 2) {
-      throw new Error('execution-contract-v2-required');
-    }
     if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
     // 工具边界硬拦：空标题链不得入库
     if (!input.title || !input.title.trim()) throw new Error('title required');
     let admissionMode: 'acceptance' | 'open' | null = null;
-    if (input.executionContractVersion === 2) {
-      if (!isTrustedV2AdmissionContext(input.v2Admission)) {
-        throw new Error('execution-contract-v2-admission-untrusted');
+    if (!isTrustedV2AdmissionContext(input.v2Admission)) {
+      throw new Error('execution-contract-v2-admission-untrusted');
+    }
+    if (!input.approvedPolicy) {
+      throw new Error('execution-contract-v2 policy approval is required with chain creation');
+    }
+    const { policy, approval, approvalRef, artifactIdentity } = input.approvedPolicy;
+    const expectedIdentity = canonicalDigest({ approvalRef, policyRef: policy.ref });
+    if (!input.workspaceDir || input.workspaceDir !== input.v2Admission.expectedRepoDir
+      || !validatePolicy(policy.body).ok
+      || canonicalDigest(policy.body) !== policy.ref.digest
+      || policy.ref.digest !== input.v2Admission.expectedPolicyDigest
+      || approval.candidateDigest !== policy.ref.digest
+      || approval.context.kind !== 'planning'
+      || approval.context.sessionId !== input.ownerSessionId
+      || approval.context.repoDir !== input.v2Admission.expectedRepoDir
+      || canonicalDigest(approval) !== input.v2Admission.expectedApprovalDigest
+      || typeof approvalRef !== 'string' || !approvalRef.trim()
+      || artifactIdentity !== expectedIdentity
+      || artifactIdentity !== input.v2Admission.expectedArtifactIdentity
+      || !policy.sourceRefs.includes(approval.id)
+      || (approval.source === 'userMessage' && !/^[a-f0-9]{64}$/.test(input.approvedPolicy.deltaDigest ?? ''))
+       || (approval.source === 'userQuestions' && input.approvedPolicy.deltaDigest !== undefined)
+       || policy.body.repo.repoDir !== input.v2Admission.expectedRepoDir) {
+      throw new Error('execution-contract-v2 policy approval does not match the trusted admission context');
+    }
+    const acceptance = input.v2Admission.acceptance;
+    if (acceptance) {
+      if (!isV2AcceptanceBinding(acceptance)
+        || acceptance.sessionId !== input.ownerSessionId
+        || acceptance.repoDir !== input.workspaceDir || acceptance.workspaceDir !== input.workspaceDir
+        || acceptance.policyDigest !== policy.ref.digest
+        || canonicalDigest(acceptance.policyRef) !== canonicalDigest(policy.ref)
+        || acceptance.approvalDigest !== canonicalDigest(approval)
+        || acceptance.artifactIdentity !== artifactIdentity
+        || acceptance.requestId !== input.v2Admission.expectedAcceptanceRequestId
+        || canonicalDigest(acceptance.checklistIdentity) !== input.v2Admission.expectedChecklistIdentityDigest) {
+        throw new Error('execution-contract-v2 acceptance receipt does not match the approved policy');
       }
-      if (!input.approvedPolicy) {
-        throw new Error('execution-contract-v2 policy approval is required with chain creation');
-      }
-      const { policy, approval, approvalRef, artifactIdentity } = input.approvedPolicy;
-      const expectedIdentity = canonicalDigest({ approvalRef, policyRef: policy.ref });
-      if (!input.workspaceDir || input.workspaceDir !== input.v2Admission.expectedRepoDir
-        || !validatePolicy(policy.body).ok
-        || canonicalDigest(policy.body) !== policy.ref.digest
-        || policy.ref.digest !== input.v2Admission.expectedPolicyDigest
-        || approval.candidateDigest !== policy.ref.digest
-        || approval.context.kind !== 'planning'
-        || approval.context.sessionId !== input.ownerSessionId
-        || approval.context.repoDir !== input.v2Admission.expectedRepoDir
-        || canonicalDigest(approval) !== input.v2Admission.expectedApprovalDigest
-        || typeof approvalRef !== 'string' || !approvalRef.trim()
-        || artifactIdentity !== expectedIdentity
-        || artifactIdentity !== input.v2Admission.expectedArtifactIdentity
-        || !policy.sourceRefs.includes(approval.id)
-        || (approval.source === 'userMessage' && !/^[a-f0-9]{64}$/.test(input.approvedPolicy.deltaDigest ?? ''))
-         || (approval.source === 'userQuestions' && input.approvedPolicy.deltaDigest !== undefined)
-         || policy.body.repo.repoDir !== input.v2Admission.expectedRepoDir) {
-        throw new Error('execution-contract-v2 policy approval does not match the trusted admission context');
-      }
-      const acceptance = input.v2Admission.acceptance;
-      if (acceptance) {
-        if (!isV2AcceptanceBinding(acceptance)
-          || acceptance.sessionId !== input.ownerSessionId
-          || acceptance.repoDir !== input.workspaceDir || acceptance.workspaceDir !== input.workspaceDir
-          || acceptance.policyDigest !== policy.ref.digest
-          || canonicalDigest(acceptance.policyRef) !== canonicalDigest(policy.ref)
-          || acceptance.approvalDigest !== canonicalDigest(approval)
-          || acceptance.artifactIdentity !== artifactIdentity
-          || acceptance.requestId !== input.v2Admission.expectedAcceptanceRequestId
-          || canonicalDigest(acceptance.checklistIdentity) !== input.v2Admission.expectedChecklistIdentityDigest) {
-          throw new Error('execution-contract-v2 acceptance receipt does not match the approved policy');
-        }
-        const existing = this.findV2AcceptanceChain(acceptance);
-        if (existing) {
-          await this.verifyPersistedV2Acceptance(acceptance);
-          if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
-          return existing;
-        }
-      }
-      const admission = decideV2Admission({
-        ...input.v2Admission,
-        mode: this.getV2AdmissionMode(),
-        ownerSessionId: input.ownerSessionId,
-      });
-      if (!admission.ok) throw new Error(admission.code);
-      admissionMode = admission.mode;
-      if (admission.mode === 'acceptance' && !acceptance) {
-        throw new Error('execution-contract-v2 acceptance receipt is required');
-      }
-      if (admission.mode === 'acceptance' && acceptance) {
+      const existing = this.findV2AcceptanceChain(acceptance);
+      if (existing) {
         await this.verifyPersistedV2Acceptance(acceptance);
         if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
+        return existing;
       }
-      if (admission.mode === 'open' && acceptance !== null) {
-        throw new Error('execution-contract-v2 open admission must not consume an acceptance request');
-      }
-    } else if (input.approvedPolicy) {
-      throw new Error('policy approval is only valid for an execution-contract-v2 chain');
     }
-    const runtimePolicySnapshot = input.executionContractVersion === 2
-      ? copyRuntimePolicy({
-        ...(input.runtimePolicySnapshot ?? DEFAULT_RUNTIME_POLICY),
-        deliveryAnchorVersion: 1,
-        blockedDispositionVersion: 1,
-        blockedConditionVersion: 1,
-      })
-      : null;
+    const admission = decideV2Admission({
+      ...input.v2Admission,
+      mode: this.getV2AdmissionMode(),
+      ownerSessionId: input.ownerSessionId,
+    });
+    if (!admission.ok) throw new Error(admission.code);
+    admissionMode = admission.mode;
+    if (admission.mode === 'acceptance' && !acceptance) {
+      throw new Error('execution-contract-v2 acceptance receipt is required');
+    }
+    if (admission.mode === 'acceptance' && acceptance) {
+      await this.verifyPersistedV2Acceptance(acceptance);
+      if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
+    }
+    if (admission.mode === 'open' && acceptance !== null) {
+      throw new Error('execution-contract-v2 open admission must not consume an acceptance request');
+    }
+    const runtimePolicySnapshot = copyRuntimePolicy({
+      ...(input.runtimePolicySnapshot ?? DEFAULT_RUNTIME_POLICY),
+      deliveryAnchorVersion: 1,
+      blockedDispositionVersion: 1,
+      blockedConditionVersion: 1,
+    });
     const chain: Chain = {
       id: nid('ch'),
       title: input.title,
@@ -3526,7 +3516,7 @@ export class KanbanService {
       ownerSessionId: input.ownerSessionId,
       workspaceDir: input.workspaceDir ?? null,
       checklistContractVersion: input.checklistContractVersion === 1 ? 1 : null,
-      executionContractVersion: input.executionContractVersion === 2 ? 2 : null,
+      executionContractVersion: 2,
       capabilities: input.capabilities ?? null,
       ...(admissionMode === 'acceptance' && input.v2Admission?.acceptance
         ? { v2Acceptance: input.v2Admission.acceptance }

@@ -385,7 +385,6 @@ export async function handleOpenspecRoute(
       ownerSessionId,
       workspaceDir: planning.workspaceDir,
       checklistContractVersion: 1,
-      executionContractVersion: 2,
       capabilities: planning.checklist.capabilities,
       v2Admission,
       approvedPolicy: verified.receipt.source === 'userMessage' ? {

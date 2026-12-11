@@ -231,8 +231,7 @@ async function realV2DGateFixture(
   svc.setContractArtifactStore(artifacts);
   await persistFixtureAcceptanceDecision(svc, admitted.v2Admission, artifacts);
   const chain = await svc.createChain({
-    title: 'v2 gate', ownerSessionId: 'owner', workspaceDir: repo,
-    executionContractVersion: 2, v2Admission: admitted.v2Admission,
+    title: 'v2 gate', ownerSessionId: 'owner', workspaceDir: repo, v2Admission: admitted.v2Admission,
     ...(withChecklist ? { checklistContractVersion: 1 as const } : {}),
     approvedPolicy: admitted.approvedPolicy,
   }, 'human');
@@ -850,7 +849,6 @@ describe('completeTask concurrency', () => {
         title: 'forged v2',
         ownerSessionId: 'owner',
         workspaceDir: '/repo',
-        executionContractVersion: 2,
         v2Admission: { ...trusted },
       }, 'human')).rejects.toThrow(/admission-untrusted/);
       expect((await svc.snapshot()).events).toHaveLength(0);
@@ -935,7 +933,6 @@ describe('completeTask concurrency', () => {
         title: 'forged acceptance',
         ownerSessionId: 'owner',
         workspaceDir: f.tempDir,
-        executionContractVersion: 2,
         v2Admission: forged.v2Admission,
         approvedPolicy: forged.approvedPolicy,
       }, 'human')).rejects.toThrow(/acceptance.*(journal|artifact|unverified)/);
@@ -967,7 +964,7 @@ describe('completeTask concurrency', () => {
       await persistAcceptance(svc, admission);
       const chain = await svc.createChain({
         title: 'chat-confirmed policy', ownerSessionId: admission.ownerSessionId,
-        workspaceDir: admission.expectedRepoDir, executionContractVersion: 2,
+        workspaceDir: admission.expectedRepoDir,
         v2Admission: admission, approvedPolicy: atomicAdmission.approvedPolicy,
       }, 'human');
       const state = svc.snapshotSync();
@@ -1013,7 +1010,6 @@ describe('completeTask concurrency', () => {
         title: 'atomic v2',
         ownerSessionId: admission.ownerSessionId,
         workspaceDir: admission.expectedRepoDir,
-        executionContractVersion: 2,
         v2Admission: admission,
         approvedPolicy: admittedPolicy,
       }, 'human');
@@ -1049,7 +1045,6 @@ describe('completeTask concurrency', () => {
         title: 'mismatch',
         ownerSessionId: admission.ownerSessionId,
         workspaceDir: admission.expectedRepoDir,
-        executionContractVersion: 2,
         v2Admission: admission,
         approvedPolicy: {
           policy: admittedPolicy.policy,
@@ -1077,8 +1072,7 @@ describe('completeTask concurrency', () => {
     const service = admittedV2Service(new FileEventStore(dir));
     try {
       await expect(service.createChain({
-        title: 'public factory forgery', ownerSessionId: 'owner', workspaceDir: f.tempDir,
-        executionContractVersion: 2, ...issued,
+        title: 'public factory forgery', ownerSessionId: 'owner', workspaceDir: f.tempDir, ...issued,
       }, 'human')).rejects.toThrow(/acceptance|journal|artifact|untrusted/);
       const state = service.snapshotSync();
       expect(state.chains.size).toBe(0);

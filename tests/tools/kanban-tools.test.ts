@@ -371,7 +371,6 @@ describe('kanban_create assembles the D target bindings from the approved chain'
     await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
     return service.createChain({
       title: 'v2 D target', ownerSessionId: 'owner', workspaceDir: repo,
-      executionContractVersion: 2,
       v2Admission: admitted.v2Admission,
       approvedPolicy: admitted.approvedPolicy,
     }, 'human');

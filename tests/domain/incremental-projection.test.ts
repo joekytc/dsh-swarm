@@ -26,8 +26,7 @@ async function v2Service() {
   };
   const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
   const chain = await service.createChain({
-    title: 'incremental', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-    executionContractVersion: 2, checklistContractVersion: 1,
+    title: 'incremental', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, checklistContractVersion: 1,
     v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
   }, 'human');
   const task = await seedV2TaskStateForDownstreamTest(service, {

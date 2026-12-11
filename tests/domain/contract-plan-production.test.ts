@@ -103,7 +103,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan producer', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -217,7 +216,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan adoption', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -333,7 +331,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan adoption refusal', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -438,7 +435,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 plan without PT', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -519,7 +515,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 P rework cannot skip PT', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
@@ -614,7 +609,6 @@ describe('v2 P plan production', () => {
       await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
       const chain = await service.createChain({
         title: 'v2 P rework after PT failure', ownerSessionId: 'owner', workspaceDir: dir,
-        executionContractVersion: 2,
         v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');

@@ -184,8 +184,7 @@ async function humanAcceptanceRouteFixture() {
   const admitted = approvedPolicyAdmission(policy, approval);
   await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
   const chain = await service.createChain({
-    title: 'HTTP human acceptance', ownerSessionId: 'owner', workspaceDir: policyBody.repo.repoDir,
-    executionContractVersion: 2, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy,
+    title: 'HTTP human acceptance', ownerSessionId: 'owner', workspaceDir: policyBody.repo.repoDir, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy,
   }, 'human');
   const card = await service.createSpecCard(chain.id, {
     problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
@@ -663,8 +662,7 @@ describe('kanban HTTP bridge', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await service.createChain({
-        title: 'board writes', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'board writes', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       await store.appendBatch([{
         chainId: chain.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now(),
@@ -748,8 +746,7 @@ describe('kanban HTTP bridge', () => {
       };
       const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await service.createChain({
-        title: 'board blocked disposition', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        title: 'board blocked disposition', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
       }, 'human');
       await store.appendBatch([{
         chainId: chain.id, taskId: null, kind: 'chain/executing', payload: {}, author: 'system', at: Date.now(),
@@ -877,8 +874,7 @@ describe('kanban HTTP bridge', () => {
       };
       const admitted = approvedPolicyAdmission(policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'board continue', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        title: 'board continue', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
       const card = await svc.createSpecCard(chain.id, {
@@ -972,8 +968,7 @@ describe('kanban HTTP bridge', () => {
       };
       const admitted = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'blocked V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        title: 'blocked V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
       const card = await svc.createSpecCard(chain.id, {
@@ -1019,8 +1014,7 @@ describe('kanban HTTP bridge', () => {
       };
       const admitted = approvedPolicyAdmission(fixture.policy, approval, 'open');
       const chain = await svc.createChain({
-        title: 'done V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
-        executionContractVersion: 2, v2Admission: admitted.v2Admission,
+        title: 'done V2 chain', ownerSessionId: 'owner', workspaceDir: fixture.tempDir, v2Admission: admitted.v2Admission,
         approvedPolicy: admitted.approvedPolicy,
       }, 'human');
       const card = await svc.createSpecCard(chain.id, {
