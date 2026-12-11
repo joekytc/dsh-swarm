@@ -767,7 +767,7 @@ describe('contract tools', () => {
         expect(rejected).toMatchObject({
           ok: false,
           kind: 'needs-evidence',
-          code: 'plan-source-unavailable',
+          code: 'worktree-binding-unverified',
         });
         expect([...(service.snapshotSync().contracts?.runs.values() ?? [])]).toHaveLength(1);
       } finally {

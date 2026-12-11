@@ -452,7 +452,7 @@ describe('production DT recheck', () => {
       }
       writeFileSync(join(worktree, 'tests', 'example.test.ts'), 'tampered after delivery\n');
       expect(await execute(args, { agent, signal: new AbortController().signal }))
-        .toMatchObject({ ok: false, code: 'review-delivery-changed' });
+        .toMatchObject({ ok: false, code: 'worktree-binding-unverified' });
       expect(shellStarts).toBe(outcome === 'passing' || outcome === 'approved-pattern' ? 2 : 1);
       expect(service.currentGreenFailureBudget(chain.id, 'obligation-red')).toEqual(budgetBefore);
     } finally {
