@@ -8,6 +8,7 @@ import type { ContractIndex, PlanBody, PolicyBody } from '../../src/domain/execu
 import type { BoardState, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { resolveReviewDeliveryContext, resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
+import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -64,7 +65,7 @@ function adoptedIndex(policyOverrides?: Partial<PolicyBody>): { chainId: string;
       basisRefs: ['approved-obligation'],
     }],
   });
-  return { chainId: fixture.chainId, index, pTaskId };
+  return { chainId: fixture.chainId, index, pTaskId, fixture };
 }
 
 function task(id: string, chainId: string, assignee: Task['assignee'], mode: Task['mode'], parents: string[] = []): Task {
@@ -115,6 +116,35 @@ function stateWith(index: ContractIndex, tasks: Task[], pTaskId: string): BoardS
     ],
     contracts: index,
   };
+}
+
+
+
+function completeRunCode(f: ReturnType<typeof contractFixture>) {
+  const inputs = [f.run.stdout];
+  return {
+    ...f.code, inputs, inputCoverage: 'complete' as const,
+    inputDigest: canonicalDigest({
+      repo: f.code.repo, worktreeDir: f.code.worktreeDir, branch: f.code.branch,
+      inputs, inputCoverage: 'complete',
+    }),
+  };
+}
+
+
+function pushRecordedReview(state: BoardState, reviewTaskId: string): void {
+  const review = state.contracts!.reviews.get(reviewTaskId)!;
+  const chainId = state.tasks.get(reviewTaskId)?.chainId ?? [...state.chains.keys()][0]!;
+  const seq = state.events.length + 1;
+  state.events.push({ seq, chainId, taskId: reviewTaskId, kind: 'contract/review-recorded',
+    payload: { chainId, review }, author: 'system', at: seq });
+}
+
+function bindDeliveryHandoff(state: BoardState, d: Task, code: { headSha: string | null; worktreeDir: string; branch: string }): void {
+  state.handoffs.set(d.id, {
+    summary: 'delivered', completedAt: 1,
+    metadata: { commit_hash: code.headSha, worktree_dir: code.worktreeDir, branch: code.branch },
+  });
 }
 
 function appendSatisfiedAssessment(
@@ -440,13 +470,22 @@ describe('production role contract view resolver', () => {
       budgetSnapshot: { 'obligation-a': 5 },
       obligationBindings: [{ itemId: docsItem.id, obligationIds: docsItem.obligationIds, basisRefs: ['approved-obligation'] }],
     });
+    index.docsVerifications.set('docs-verify', {
+      id: 'docs-verify', chainId: f.chainId, taskId: 't_d_docs_digest',
+      sessionId: 'kbn-t_d_docs_digest', policyRef: docsPolicy.ref, planRef: docsPlan.ref,
+      itemId: docsItem.id, category: 'satisfied',
+      changedFiles: ['README.md'], approvedFiles: ['README.md'],
+      expectedAssertions: ['README ends with the badge line'],
+      commitHash: 'a'.repeat(40), baseSha: 'b'.repeat(40),
+      evidenceRefs: [], explanation: 'docs only change stays inside approved files',
+    });
     const d = task('t_d_docs_digest', f.chainId, 'd', 'execute');
     d.status = 'done';
     const dt = task('t_dt_docs_digest', f.chainId, 'dt', 'review-impl', [d.id]);
     const state = stateWith(index, [dt, d], 't_contract_p');
     state.handoffs.set(d.id, {
       summary: 'docs delivered',
-      metadata: { commit_hash: 'a'.repeat(40) },
+      metadata: { commit_hash: 'a'.repeat(40), worktree_dir: f.code.worktreeDir, branch: 'feature/contracts' },
       completedAt: 1,
     });
 
@@ -458,8 +497,7 @@ describe('production role contract view resolver', () => {
   });
 
   it('does not turn handoff review prose into accepted history for W3', () => {
-    const f = contractFixture();
-    const { index, pTaskId } = adoptedIndex();
+    const { index, pTaskId, fixture: f } = adoptedIndex();
     const d = task('t_d_w3', f.chainId, 'd', 'execute');
     d.status = 'done';
     const dt = task('t_dt_w3', f.chainId, 'dt', 'review-impl', [d.id]);
@@ -507,8 +545,7 @@ describe('production role contract view resolver', () => {
   });
 
   it('excludes same-chain accepted plan reviews from the current W3 delivery context', () => {
-    const f = contractFixture();
-    const { index, pTaskId } = adoptedIndex();
+    const { index, pTaskId, fixture: f } = adoptedIndex();
     const p = task(pTaskId, f.chainId, 'p', 'openspec');
     p.status = 'done';
     const pt = task('t_pt_unrelated_accepted', f.chainId, 'pt', 'review-plan', [p.id]);
@@ -538,8 +575,7 @@ describe('production role contract view resolver', () => {
   });
 
   it('includes only the accepted DT review bound to the current final D', () => {
-    const f = contractFixture();
-    const { index, pTaskId } = adoptedIndex();
+    const { index, pTaskId, fixture: f } = adoptedIndex();
     const p = task(pTaskId, f.chainId, 'p', 'openspec');
     p.status = 'done';
     const pt = task('t_pt_other_accepted', f.chainId, 'pt', 'review-plan', [p.id]);
@@ -551,7 +587,8 @@ describe('production role contract view resolver', () => {
     const w3 = task('t_w3_positive', f.chainId, 'w', 'kb', [dt.id, d.id]);
     const state = stateWith(index, [w3, pt, p, dt, d], pTaskId);
     const active = index.active.get(f.chainId)!;
-    const currentRun = { ...f.run, id: 'run-current', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef! };
+    const code = completeRunCode(f);
+    const currentRun = { ...f.run, id: 'run-current', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!, before: code, after: code };
     state.contracts!.runs.set('run-current', currentRun);
     appendSatisfiedAssessment(state, currentRun, 'w3-current');
     state.contracts!.reviews.set(pt.id, {
@@ -564,18 +601,18 @@ describe('production role contract view resolver', () => {
       reviewTaskId: dt.id,
       target: {
         kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
-        codeDigest: f.run.after.inputDigest,
+        codeDigest: f.run.after.headSha,
       },
       result: { path: 'reviews/dt-current.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
       reasonKind: 'accepted',
     });
+    bindDeliveryHandoff(state, d, code);
     state.events.push(contractReviewEvent('pt', 'accepted', pt.id, {
       chainId: f.chainId, targetTaskId: p.id, seq: state.events.length + 1,
     }));
-    state.events.push(contractReviewEvent('dt', 'accepted', dt.id, {
-      chainId: f.chainId, targetTaskId: d.id, seq: state.events.length + 2,
-    }));
+    pushRecordedReview(state, dt.id);
 
+    console.log('CV', JSON.stringify({ commit: currentReviewDeliveryCommit(state, f.chainId, d.id, active.policyRef, active.planRef!), ev: selectCurrentReviewEvidence(state, f.chainId, d.id, active.policyRef, active.planRef!), handoff: state.handoffs.get(d.id)?.metadata }));
     const result = resolveRoleContractView(state, w3);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -586,8 +623,7 @@ describe('production role contract view resolver', () => {
   });
 
   it('ignores a stale historical run when W3 binds the later satisfied current delivery', () => {
-    const f = contractFixture();
-    const { index, pTaskId } = adoptedIndex();
+    const { index, pTaskId, fixture: f } = adoptedIndex();
     const d = task('t_d_w3_stale_recovery', f.chainId, 'd', 'execute');
     d.status = 'done';
     const dt = task('t_dt_w3_stale_recovery', f.chainId, 'dt', 'review-impl', [d.id]);
@@ -595,20 +631,23 @@ describe('production role contract view resolver', () => {
     const w3 = task('t_w3_stale_recovery', f.chainId, 'w', 'kb', [dt.id, d.id]);
     const state = stateWith(index, [w3, dt, d], pTaskId);
     const active = index.active.get(f.chainId)!;
+    const code = completeRunCode(f);
     const currentRun = {
       ...f.run,
       id: 'run-w3-current',
       taskId: d.id,
       policyRef: active.policyRef,
       planRef: active.planRef!,
+      before: code,
+      after: code,
     };
     const historicalRun = {
       ...currentRun,
       id: 'run-w3-history-stale',
       after: { ...currentRun.after, inputDigest: 'e'.repeat(64) },
     };
-    state.contracts!.runs.set(currentRun.id, currentRun);
     state.contracts!.runs.set(historicalRun.id, historicalRun);
+    state.contracts!.runs.set(currentRun.id, currentRun);
     appendSatisfiedAssessment(state, currentRun, 'w3-stale-current');
     state.contracts!.assessments.set('assessment-w3-history-stale', {
       id: 'assessment-w3-history-stale',
@@ -630,14 +669,13 @@ describe('production role contract view resolver', () => {
         taskId: d.id,
         policyRef: active.policyRef,
         planRef: active.planRef!,
-        codeDigest: currentRun.after.inputDigest,
+        codeDigest: currentRun.after.headSha,
       },
       result: { path: 'reviews/dt-stale-recovery.json', sha256: 'd'.repeat(64), mediaType: 'application/json', complete: true },
       reasonKind: 'accepted',
     });
-    state.events.push(contractReviewEvent('dt', 'accepted', dt.id, {
-      chainId: f.chainId, targetTaskId: d.id, seq: state.events.length + 1,
-    }));
+    bindDeliveryHandoff(state, d, currentRun.after);
+    pushRecordedReview(state, dt.id);
 
     const result = resolveRoleContractView(state, w3);
     expect(result.ok).toBe(true);
@@ -652,8 +690,7 @@ describe('production role contract view resolver', () => {
   });
 
   it('fails closed when multiple accepted DT reviews match the current final D', () => {
-    const f = contractFixture();
-    const { index, pTaskId } = adoptedIndex();
+    const { index, pTaskId, fixture: f } = adoptedIndex();
     const d = task('t_d_ambiguous', f.chainId, 'd', 'execute');
     d.status = 'done';
     const dtOne = task('t_dt_ambiguous_one', f.chainId, 'dt', 'review-impl', [d.id]);
@@ -663,18 +700,20 @@ describe('production role contract view resolver', () => {
     const w3 = task('t_w3_ambiguous', f.chainId, 'w', 'kb', [dtOne.id, dtTwo.id, d.id]);
     const state = stateWith(index, [w3, dtOne, dtTwo, d], pTaskId);
     const active = index.active.get(f.chainId)!;
+    const code = completeRunCode(f);
     const ambiguousRun = {
       ...f.run, id: 'run-ambiguous', taskId: d.id,
-      policyRef: active.policyRef, planRef: active.planRef!,
+      policyRef: active.policyRef, planRef: active.planRef!, before: code, after: code,
     };
     state.contracts!.runs.set('run-ambiguous', ambiguousRun);
     appendSatisfiedAssessment(state, ambiguousRun, 'w3-review-ambiguous');
+    bindDeliveryHandoff(state, d, ambiguousRun.after);
     for (const [reviewTaskId, digest] of [[dtOne.id, 'd'], [dtTwo.id, 'e']] as const) {
       state.contracts!.reviews.set(reviewTaskId, {
         reviewTaskId,
         target: {
           kind: 'delivery', taskId: d.id, policyRef: active.policyRef, planRef: active.planRef!,
-          codeDigest: f.run.after.inputDigest,
+          codeDigest: f.run.after.headSha,
         },
         result: { path: `reviews/${reviewTaskId}.json`, sha256: digest.repeat(64), mediaType: 'application/json', complete: true },
         reasonKind: 'accepted',
@@ -820,6 +859,7 @@ describe('production role contract view resolver', () => {
       let svc = new KanbanService(new FileEventStore(dir), undefined, undefined,
         (reviewTask, board) => resolveReviewDeliveryContext(board, reviewTask, 'dt'));
       svc.setContractArtifactStore(reviewArtifacts);
+      svc.setReviewCompletionPreflight(async () => null);
       stateForRun = svc.snapshotSync();
       const active = stateForRun.contracts!.active.get(f.chainId)!;
       const codeCore = {
@@ -891,12 +931,13 @@ describe('production role contract view resolver', () => {
       svc = new KanbanService(new FileEventStore(dir), undefined, undefined,
         (reviewTask, board) => resolveReviewDeliveryContext(board, reviewTask, 'dt'));
       svc.setContractArtifactStore(reviewArtifacts);
+      svc.setReviewCompletionPreflight(async () => null);
       const fixtureProjection = project(new FileEventStore(dir).readAllSync());
       expect(fixtureProjection.tasks.get(d.id)?.status).toBe('done');
       expect(fixtureProjection.contracts?.runs.get('run-dt-current')?.after.inputDigest).toBe(code.inputDigest);
       expect(resolveReviewDeliveryContext(fixtureProjection, fixtureProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha },
       });
       await svc.claimTask(dt.id, 'system');
       const serviceProjection = svc.snapshotSync();
@@ -904,16 +945,16 @@ describe('production role contract view resolver', () => {
       expect(serviceProjection.tasks.get(dt.id)?.status).toBe('running');
       expect(resolveReviewDeliveryContext(serviceProjection, serviceProjection.tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha },
       });
       expect(resolveReviewDeliveryContext(svc.snapshotSync(), svc.snapshotSync().tasks.get(dt.id)!, 'dt')).toMatchObject({
         phase: 'dt',
-        currentTarget: { taskId: d.id, codeDigest: code.inputDigest },
+        currentTarget: { taskId: d.id, codeDigest: code.headSha },
       });
       const currentTarget = {
         kind: 'delivery' as const, taskId: d.id,
         policyRef: f.policy.ref, planRef: f.plan.ref,
-        codeDigest: code.inputDigest,
+        codeDigest: code.headSha,
       };
       const staleReview = {
         summary: 'stale review', completedAt: 10,
