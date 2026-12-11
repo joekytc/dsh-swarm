@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -9,6 +9,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
+import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 
 /** Task 8：agent-runner KB 模式接线（D7/D8）——configProvider.mode 线程化验证。
  *  覆盖：installRoleTools 收到 kbMode（W 本地不注册 wiki_*）、两段 guard 装配分支
@@ -49,12 +51,28 @@ interface RunResult {
  *  假 agent 以真实 svc.blockTask 收尾（blocked=确定态，不触发 protocol_violation）。 */
 async function runKbRole(assignee: 'w' | 'd' | 'dt' | 'p', mode: string, kbMode: KbMode): Promise<RunResult> {
   const dir = mkdtempSync(join(tmpdir(), 'runner-kbmode-'));
-  const svc = new KanbanService(new FileEventStore(dir));
+  const store = new FileEventStore(dir);
+  await seedControlledV2Chain(store, { id: 'ch_kbmode', title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' });
+  const svc = new KanbanService(store);
   try {
-    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+    const chain = (await svc.snapshot()).chains.get('ch_kbmode')!;
     const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
     await svc.approveSpecCard(card.id, 'human');
-    const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode: mode as never }, 'v');
+    const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: assignee, assignee, mode: mode as never }, 'v');
+    const index = createContractExecutionFixture().index;
+    const active = index.active.get('chain-1');
+    if (active) { index.active.delete('chain-1'); index.active.set(chain.id, active); }
+    const budget = index.budgetLimits.get('chain-1:obligation-tests');
+    if (budget) { index.budgetLimits.delete('chain-1:obligation-tests'); index.budgetLimits.set(chain.id + ':obligation-tests', budget); }
+    for (const [key, value] of [...index.obligationBindings]) {
+      if (key.startsWith('chain-1:')) { index.obligationBindings.delete(key); index.obligationBindings.set(chain.id + key.slice('chain-1'.length), value); }
+    }
+    const originalSnapshot = svc.snapshot.bind(svc);
+    vi.spyOn(svc, 'snapshot').mockImplementation(async () => {
+      const state = await originalSnapshot();
+      state.contracts = index;
+      return state;
+    });
     const registry = fakeToolRegistry();
     const captured: string[] = [];
     const fakeAgentCtx = {

@@ -8,6 +8,8 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import type { Role } from '../../src/domain/types.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
+import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
+import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -45,11 +47,27 @@ function completionRegistry(options: RegistryOptions = {}) {
 async function board(assignee: Role) {
   const dir = mkdtempSync(join(tmpdir(), 'completion-gate-'));
   tempDirs.push(dir);
-  const service = new KanbanService(new FileEventStore(dir));
-  const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: dir }, 'human');
+  const store = new FileEventStore(dir);
+  await seedControlledV2Chain(store, { id: 'ch_completion', title: 'c', ownerSessionId: 's', workspaceDir: dir });
+  const service = new KanbanService(store);
+  const chain = (await service.snapshot()).chains.get('ch_completion')!;
   const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await service.approveSpecCard(card.id, 'human');
-  const task = await service.createTask({ chainId: chain.id, title: assignee, assignee, mode: 'file' }, 'v');
+  const task = await seedV2TaskStateForDownstreamTest(service, { chainId: chain.id, title: assignee, assignee, mode: 'file' }, 'v');
+  const index = createContractExecutionFixture().index;
+  const active = index.active.get('chain-1');
+  if (active) { index.active.delete('chain-1'); index.active.set(chain.id, active); }
+  const budget = index.budgetLimits.get('chain-1:obligation-tests');
+  if (budget) { index.budgetLimits.delete('chain-1:obligation-tests'); index.budgetLimits.set(chain.id + ':obligation-tests', budget); }
+  for (const [key, value] of [...index.obligationBindings]) {
+    if (key.startsWith('chain-1:')) { index.obligationBindings.delete(key); index.obligationBindings.set(chain.id + key.slice('chain-1'.length), value); }
+  }
+  const originalSnapshot = service.snapshot.bind(service);
+  vi.spyOn(service, 'snapshot').mockImplementation(async () => {
+    const state = await originalSnapshot();
+    state.contracts = index;
+    return state;
+  });
   return { dir, service, task };
 }
 
