@@ -7,6 +7,7 @@ import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import type { CapabilitySnapshot } from '../../src/domain/capability.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -844,17 +845,34 @@ function smsConfigProvider(dir: string) {
     imDelivery: { enabled: false, botId: '', targetId: '' },
   }) } as never;
 }
+const publicationSourceRefs = [{ id: 'publication-source', revision: 1, digest: 'a'.repeat(64) }];
+const publicationResult = { path: 'pages/p.md', sha256: 'c'.repeat(64), mediaType: 'text/markdown', complete: true as const };
+async function seedW3Publication(store: FileEventStore, chainId: string, taskId: string, pagePath = 'p.md'): Promise<void> {
+  const base = { requestId: `publication-${taskId}`, taskId, phase: 'w3' as const, sourceRefs: publicationSourceRefs, pagePath, contentDigest: 'b'.repeat(64) };
+  const seed = (kind: string, publication: Record<string, unknown>) => ({ chainId, taskId, kind, payload: { chainId, publication }, author: 'system', at: Date.now() });
+  await store.appendBatch([
+    seed('contract/publication-checkpoint', { ...base, step: 'requested', result: null }),
+    seed('contract/publication-checkpoint', { ...base, step: 'written', result: publicationResult }),
+    seed('contract/publication-checkpoint', { ...base, step: 'verified', result: publicationResult }),
+    seed('contract/publication-recorded', { taskId, phase: 'w3', sourceRefs: publicationSourceRefs, pagePath, contentDigest: 'b'.repeat(64), result: publicationResult }),
+  ] as never);
+}
+
 async function completedChain(dir: string) {
-  const svc = new KanbanService(new FileEventStore(dir));
+  const store = new FileEventStore(dir);
+  const svc = v2FixtureService(store);
   const chain = await svc.createChain({ title: '【需求】完成链', ownerSessionId: 's' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'd 实施', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
+  await store.append({ chainId: chain.id, taskId: d.id, kind: 'task/completed', author: 'system', at: Date.now(), payload: { summary: 'i', metadata: { changed_files: ['a.ts'], commit_hash: 'h', push: true, tdd: { test_files: ['t.ts'], test_first: true } }, completedAt: Date.now() } } as never);
+  await svc.snapshot();
   const w3 = await svc.createTask({ chainId: chain.id, title: 'w3 沉淀', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
   await svc.claimTask(w3.id, 'system');
-  await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://k', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+  await seedW3Publication(store, chain.id, w3.id);
+  await svc.snapshot();
+  await svc.completeTask(w3.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
   return { svc, chainId: chain.id };
 }
 
