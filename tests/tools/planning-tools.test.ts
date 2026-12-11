@@ -18,6 +18,7 @@ import { requestPlanningStart, verifyPlanningStart } from '../../src/services/pl
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval } from '../../src/services/tdd-plan-confirmation.js';
 import { planningFixture } from '../helpers/contract-planning-fixture.js';
+import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, readFileSync, unlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1385,8 +1386,9 @@ describe('planning tools', () => {
     expect(wiki.write).not.toHaveBeenCalled();
   });
   it('planning_learning_save: scope=chain → projects/<repoSlug>/<chainId>/learnings/ + ref', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_scope_chain', title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO });
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ service: svc, wiki }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
@@ -1397,8 +1399,9 @@ describe('planning tools', () => {
     expect(body).toContain('type: learning');
   });
   it('planning_learning_save: scope=project → projects/<repoSlug>/learnings/', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl2-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: '/ws/vueadmin' }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl2-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_scope_project', title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: '/ws/vueadmin' });
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ service: svc, wiki }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
@@ -1406,21 +1409,23 @@ describe('planning tools', () => {
     expect(res.ref).toMatch(/^projects\/vueadmin\/learnings\//);
   });
   it('planning_learning_save: 硬校验——非法 schema / 未知链 / 无 workspaceDir 均 throw', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl3-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main' }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl3-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_checks', title: '【需求】A', ownerSessionId: 'session_main' });
     const tools = buildPlanningTools(deps({ service: svc, wiki: { write: vi.fn(async () => ({ path: 'x' })) } as never }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
     await expect(t.execute({ learning: { title: '', lesson: 'l', evidence: 'e', tags: [] }, scope: 'chain', chainId: chain.id })).rejects.toThrow(/learning.title/);
     await expect(t.execute({ learning: { title: 't', lesson: 'l', evidence: 'e', tags: [] }, scope: 'chain', chainId: chain.id })).rejects.toThrow(/类别标签/); // 类别硬闸：tags 必含五类之一
     await expect(t.execute({ learning: { title: 't', lesson: 'l', evidence: 'e', tags: ['reusable'] }, scope: 'chain', chainId: 'ch_不存在' })).rejects.toThrow(/unknown chain/);
     await expect(t.execute({ learning: { title: 't', lesson: 'l', evidence: 'e', tags: ['reusable'] }, scope: 'project', chainId: chain.id })).rejects.toThrow(/workspaceDir/); // 该链无 workspaceDir
-    const chainNoWs = await svc.createChain({ title: '【需求】B', ownerSessionId: 'session_main' }, 'human');
+    const chainNoWs = await seedControlledV2Chain(store, { id: 'ch_learn_nows', title: '【需求】B', ownerSessionId: 'session_main' });
     await expect(t.execute({ learning: { title: 't', lesson: 'l', evidence: 'e', tags: ['reusable'] }, scope: 'chain', chainId: chainNoWs.id })).rejects.toThrow(/workspaceDir/);
     await expect(t.execute({ learning: { title: 't', lesson: 'l', evidence: 'e', tags: ['reusable'] }, scope: 'project', chainId: chainNoWs.id })).rejects.toThrow(/workspaceDir/);
   });
   it('planning_learning_save: mistake 标签 A 类硬复核——链信号累计 <2 throw，≥2 放行', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl6-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl6-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_mistake', title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO });
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ service: svc, wiki }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
@@ -1433,8 +1438,9 @@ describe('planning tools', () => {
     expect(res.ok).toBe(true);
   });
   it('planning_learning_save: KB 不可达 → {ok:false, reason:kb-unreachable}（不 throw、无临时兜底）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl4-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl4-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_kbdown', title: '【需求】A', ownerSessionId: 'session_main', workspaceDir: TEST_REPO });
     const wiki = { write: vi.fn(async () => { const e = new Error('kb-unreachable'); (e as { code?: string }).code = 'kb-unreachable'; throw e; }) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ service: svc, wiki }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
@@ -1552,8 +1558,9 @@ describe('planning tools', () => {
     expect(String(writes[0]![0]).startsWith('wiki/queries/checklists/')).toBe(true);
   });
   it('local 模式：learning scope=chain 落 wiki/synthesis/learnings/<chainId>/', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl5-'))));
-    const chain = await svc.createChain({ title: '【需求】A', ownerSessionId: 'session_main' }, 'human');
+    const store = new FileEventStore(mkdtempSync(join(tmpdir(), 'ptl5-')));
+    const svc = new KanbanService(store);
+    const chain = await seedControlledV2Chain(store, { id: 'ch_learn_local', title: '【需求】A', ownerSessionId: 'session_main' });
     const wiki = { write: vi.fn(async (p: string) => ({ path: p })) } as unknown as WikiVaultClient;
     const tools = buildPlanningTools(deps({ service: svc, wiki, kbMode: 'local' }));
     const t = tools.find((x) => x.name === 'planning_learning_save')! as unknown as { execute(args: unknown): Promise<unknown> };
