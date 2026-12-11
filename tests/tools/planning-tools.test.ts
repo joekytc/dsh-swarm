@@ -838,8 +838,11 @@ describe('planning tools', () => {
     const refText = /runnerScanRef=(\{[^{}]+\})/.exec(message)?.[1];
     expect(refText).toBeDefined();
     const runnerScanRef = JSON.parse(refText!) as { path: string; sha256: string; mediaType: string; complete: boolean };
+    const branchRepo = realpathSync(mkdtempSync(join(tmpdir(), 'planning-branch-repo-')));
+    execFileSync('git', ['init', '-b', 'feature/contracts', branchRepo], { stdio: 'ignore' });
+    execFileSync('git', ['-C', branchRepo, '-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
     const policyCandidate = {
-      repo: { repoDir: TEST_REPO, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
+      repo: { repoDir: branchRepo, commonGitDir: null, baselineSha: null, targetBranch: 'feature/contracts' },
       targets: [{ id: 'story-1', text: 'u', mandatory: true }],
       runnerConstraints: ['runner=vitest; source=package.json#scripts.test; command=["npx","vitest","run","{testFile}"]'],
       dependencyGrants: [], environmentEffects: [],
@@ -848,7 +851,7 @@ describe('planning tools', () => {
     };
 
     const result = await save.execute({
-      checklist: { ...baseChecklist, requirementName: 'Scan-bound planning', targetBranch: 'feature/contracts' }, policyCandidate, runnerScanRef,
+      checklist: { ...baseChecklist, requirementName: 'Scan-bound planning', targetBranch: 'feature/contracts', manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: branchRepo } } }, policyCandidate, runnerScanRef,
     }, exec);
     const frozen = saved.at(-1)!.checklist;
     expect(frozen.runnerScanRef).toEqual(runnerScanRef);
@@ -2062,10 +2065,14 @@ describe('planning_checklist_save: checklist 差异补充确认', () => {
   function draftFlow() {
     const { wiki, pages } = makeMemoryWiki();
     const { store } = planningArtifactStore();
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), 'planning-draft-repo-')));
+    execFileSync('git', ['init', '-b', 'feature/contracts', repo], { stdio: 'ignore' });
+    execFileSync('git', ['-C', repo, '-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
     const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
     const save = buildPlanningTools(deps({ wiki, contractArtifactStore: store as never, userQuestions: { ask },
+      resolveWorkspaceDir: () => repo,
       tddPlanPreflight: async () => successfulPreflight() })).find(tool => tool.name === 'planning_checklist_save')!;
-    const initial: PlanningChecklist = { ...baseChecklist, requirementName: 'Requirements', targetBranch: 'feature/contracts', tddPlan: { version: 1, mode: 'tdd', docsOnly: true } };
+    const initial: PlanningChecklist = { ...baseChecklist, requirementName: 'Requirements', targetBranch: 'feature/contracts', manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: repo } }, tddPlan: { version: 1, mode: 'tdd', docsOnly: true } };
     const read = (ref: string) => extractChecklistJson(pages.get(ref)!)!;
     const persist = async (checklist: PlanningChecklist, restoreRef?: string) => (save.execute as Function)({ checklist, ...(restoreRef ? { restoreRef } : {}) }, planningExec) as Promise<Record<string, unknown>>;
     const start = async (ref: string) => {

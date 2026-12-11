@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -23,6 +24,8 @@ export async function planningFixture() {
   const root = mkdtempSync(join(tmpdir(), 'contract-planning-'));
   const repoPath = join(root, 'repo');
   mkdirSync(repoPath);
+  execFileSync('git', ['init', '-b', 'feature/contracts', repoPath], { stdio: 'ignore' });
+execFileSync('git', ['-C', repoPath, '-c', 'user.email=test@test', '-c', 'user.name=test', 'commit', '--allow-empty', '-m', 'init'], { stdio: 'ignore' });
   const repoDir = realpathSync(repoPath);
   const artifactObjects = new Map<string, unknown>();
   const pages = new Map<string, string>();
