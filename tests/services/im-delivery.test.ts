@@ -12,6 +12,16 @@ import type { BoardState, Chain, KanbanEvent, Task } from '../../src/domain/type
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 
+
+/** IM 用例只验证通知链路：历史 V2 卡的完成事实直接落事件，不走交付合同校验。 */
+async function completeFixtureTask(svc: KanbanService, task: Task, metadata: Record<string, unknown>, author: 'p' | 'w'): Promise<void> {
+  await (svc as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit({
+    chainId: task.chainId, taskId: task.id, kind: 'task/completed',
+    payload: { summary: 's', metadata, completedAt: Date.now() }, author, at: Date.now(),
+  });
+  await svc.snapshot();
+}
+
 function fakeCtx(dshIm: unknown) {
   return { get: (name: string) => (name === 'dshIm' ? dshIm : undefined) } as never;
 }
@@ -276,7 +286,7 @@ describe('wireImDelivery', () => {
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+      await completeFixtureTask(svc, w2, { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, 'w');
       await flush();
       expect(im.calls).toHaveLength(0);
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -311,7 +321,7 @@ describe('wireImDelivery', () => {
       await svc.approveSpecCard(card.id, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p 卡', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await completeFixtureTask(svc, p, { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, 'p');
       const pt = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
       await svc.reviewGaveUp(pt.id, p.id, 'exceeded max reworks (3)', 'system');
@@ -556,7 +566,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
       const chain = await svc.createChain({ title: '【需求】半程链', ownerSessionId: 's' }, 'human');
       const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb' }, 'v');
       await svc.claimTask(w2.id, 'system');
-      await svc.completeTask(w2.id, { summary: 's', metadata: { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w2.id });
+      await completeFixtureTask(svc, w2, { kb_url: 'http://kb/#/page/p.md', page_path: 'p.md' }, 'w');
       const r = await sendChainReport(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: false }), { log: () => {}, retryDelaysMs: [] }, 'completion', chain.id);
       expect(r.ok).toBe(false);
       if (!r.ok) {
