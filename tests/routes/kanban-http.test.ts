@@ -276,16 +276,30 @@ async function humanAcceptanceRouteFixture() {
   return { service, chainId: chain.id, candidate };
 }
 
+
+/** HTTP 路由用例只验证动作结果：历史 P 卡的完成事实直接落事件，不重复交付合同校验。 */
+async function completeFixtureP(svc: KanbanService, task: { id: string; chainId: string }): Promise<void> {
+  await (svc as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit({
+    chainId: task.chainId, taskId: task.id, kind: 'task/completed',
+    payload: { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() },
+    author: 'p', at: Date.now(),
+  });
+  await svc.snapshot();
+}
+
 async function awaitingMergeService(svc: KanbanService) {
   const chain = await svc.createChain({ title: 'awaiting merge', ownerSessionId: 's' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
   const d = await svc.createTask({ chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute' }, 'v');
   await svc.claimTask(d.id, 'system');
-  await svc.completeTask(d.id, { summary: 'impl', metadata: { branch: 'feat/confirm', changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now() }, 'd', { boundTaskId: d.id });
-  const w3 = await svc.createTask({ chainId: chain.id, title: 'W3', assignee: 'w', mode: 'kb', parents: [d.id] }, 'v');
-  await svc.claimTask(w3.id, 'system');
-  await svc.completeTask(w3.id, { summary: 'report', metadata: { kb_url: 'https://kb/report', page_path: 'projects/report.md' }, completedAt: Date.now() }, 'w', { boundTaskId: w3.id });
+  const emit = (svc as unknown as { emit(event: Omit<KanbanEvent, 'seq'>): Promise<KanbanEvent> }).emit.bind(svc);
+  // 路由用例只验证 confirm-merge 动作；用历史完成事实构造 awaiting-merge-confirm。
+  await emit({ chainId: chain.id, taskId: d.id, kind: 'task/completed', payload: {
+    summary: 'impl', metadata: { branch: 'feat/confirm', changed_files: ['a.ts'], commit_hash: 'abc123', tdd: { test_files: ['a.test.ts'], test_first: true } }, completedAt: Date.now(),
+  }, author: 'd', at: Date.now() });
+  await emit({ chainId: chain.id, taskId: null, kind: 'chain/merge-requested', payload: { dTaskId: d.id }, author: 'system', at: Date.now() });
+  await svc.snapshot();
   return chain;
 }
 
@@ -522,6 +536,7 @@ describe('kanban HTTP bridge', () => {
       expect((await svc.snapshot()).tasks.get(task.id)?.status).toBe('blocked');
 
       const result = await postAction(route, { type: 'unblock', taskId: task.id, reason: 'dependency recovered', disposition: 'external-fixed' });
+      console.log('UNBLOCK_BODY', result.status, JSON.stringify(result.body));
       expect(result.status).toBe(200);
       const state = await svc.snapshot();
       expect(state.tasks.get(task.id)?.status).toBe('ready');
@@ -594,7 +609,7 @@ describe('kanban HTTP bridge', () => {
       await svc.approveSpecCard(card.id, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await completeFixtureP(svc, p);
       const pt = await svc.createTask({ chainId: chain.id, title: '计划复审', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       const route = await routeFor(svc);
       // 未知评审任务 → 404
@@ -622,7 +637,7 @@ describe('kanban HTTP bridge', () => {
       await svc.approveSpecCard(card.id, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await completeFixtureP(svc, p);
 
       const pendingReview = await svc.createTask({ chainId: chain.id, title: 'pending review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       const unrelatedRework = await svc.createReworkTask({ sourceTaskId: p.id, reviewTaskId: pendingReview.id, reason: 'unrelated' }, 'system');
@@ -674,7 +689,7 @@ describe('kanban HTTP bridge', () => {
       const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
       const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
       await svc.claimTask(p.id, 'system');
-      await svc.completeTask(p.id, { summary: 'plan', metadata: { artifacts_path: '/x/plan', pt_decision: { needed: true, reason: 'r' } }, completedAt: Date.now() }, 'p', { boundTaskId: p.id });
+      await completeFixtureP(svc, p);
       const review = await svc.createTask({ chainId: chain.id, title: 'review', assignee: 'pt', mode: 'review-plan', parents: [p.id] }, 'v');
       const issues = [{ severity: 'high' as const, title: 'x', detail: 'y', refs: ['1.1'], resolved: false }];
       await svc.recordReview(review.id, p.id, { verdict: 'fail', issues }, 'system');
