@@ -164,11 +164,13 @@ function fakeToolRegistry(options: { hiddenSchemas?: string[]; hiddenGet?: strin
 /** Q3：跑一次指定角色任务，捕获 sandbox/mode appends 与 tools.guard 注册的守卫函数（agent-runner 同款假 agentCtx）。 */
 async function runRoleCaptureGuards(assignee: 'p' | 'w' | 'pt', mode: 'openspec' | 'file' | 'review-plan') {
   const dir = mkdtempSync(join(tmpdir(), 'runner-guard-'));
-  const svc = new KanbanService(new FileEventStore(dir));
-  const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
+  const store = new FileEventStore(dir);
+  await seedControlledV2Chain(store, { id: 'ch_guard', title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' });
+  const svc = new KanbanService(store);
+  const chain = (await svc.snapshot()).chains.get('ch_guard')!;
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
   await svc.approveSpecCard(card.id, 'human');
-  const t = await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
+  const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: assignee, assignee, mode }, 'v');
   const appends: Array<[string, unknown]> = [];
   const guards: Array<(e: unknown) => string | undefined> = [];
   const guardRegistry = fakeToolRegistry();
@@ -1813,8 +1815,10 @@ describe('AgentRunner', () => {
 
   it('blocks workspace-unknown when chain has no workspaceDir and user cannot provide one', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-'));
-    const svc = new KanbanService(new FileEventStore(dir));
-    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human'); // 无 workspaceDir
+    const store = new FileEventStore(dir);
+    await seedControlledV2Chain(store, { id: 'ch_no_ws', title: 'c', ownerSessionId: 's' }); // 无 workspaceDir
+    const svc = new KanbanService(store);
+    const chain = (await svc.snapshot()).chains.get('ch_no_ws')!;
     const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
     await svc.approveSpecCard(card.id, 'human');
     const t = await svc.createTask({ chainId: chain.id, title: 'w1', assignee: 'w', mode: 'file' }, 'v');
