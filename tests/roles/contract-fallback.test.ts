@@ -84,10 +84,7 @@ describe('role-contract fallback delivery evidence', () => {
     const payload = fixture.dtWithDirectUnavailableReview();
     const errors = validateReviewEvidence('dt', {
       summary: 'Direct fallback review', metadata: payload, completedAt: 1,
-    } satisfies Handoff, false, undefined, false, {
-      executionContractVersion: 2,
-      context: fixture.dtContext,
-    });
+    } satisfies Handoff, { context: fixture.dtContext });
     expect(errors).toEqual([]);
   });
 

@@ -5,7 +5,7 @@ import type { ContractEvent } from './execution-contract.js';
 import { transitionChain, transitionSpecCard, transitionTask } from './state-machine.js';
 import type { TddPlanV1 } from './tdd-plan.js';
 import { tddPlanSha256 } from './tdd-plan-fingerprint.js';
-import { executionContractModeOf, isV2AcceptanceBinding } from './execution-contract-version.js';
+import { isV2AcceptanceBinding, isV2ExecutionContract } from './execution-contract-version.js';
 import { applyRuntimeEvent } from './runtime-projection.js';
 import {
   emptyRuntimeIndex, isRuntimeEventKind, runtimeAttemptKey, runtimeBlockedDispositionActionDigest,
@@ -489,9 +489,14 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       if (state.chains.has(p.id)) {
         throw new Error('projection: duplicate chain/created id ' + p.id);
       }
-      const executionContractMode = executionContractModeOf(p.executionContractVersion);
+      // 旧事件回放：历史 chain/created 可能缺 marker，只读投影为 null 链；
+      // 未识别的 marker 仍抛错，避免把半旧半新的日志静默接受。
+      const executionContractV2 = isV2ExecutionContract(p.executionContractVersion);
+      if (p.executionContractVersion !== undefined && p.executionContractVersion !== null && !executionContractV2) {
+        throw new Error('projection: unsupported executionContractVersion marker');
+      }
       if (p.v2Acceptance !== undefined
-        && (executionContractMode !== 'v2' || !isV2AcceptanceBinding(p.v2Acceptance))) {
+        && (!executionContractV2 || !isV2AcceptanceBinding(p.v2Acceptance))) {
         throw new Error('projection: malformed v2 acceptance binding');
       }
       next.chains = new Map(state.chains).set(p.id, {
@@ -499,7 +504,7 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         status: 'planning',
         workspaceDir: p.workspaceDir ?? null,
         checklistContractVersion: p.checklistContractVersion === 1 ? 1 : null,
-        executionContractVersion: executionContractMode === 'v2' ? 2 : null,
+        executionContractVersion: executionContractV2 ? 2 : null,
         capabilities: p.capabilities ?? null,
       });
       break;

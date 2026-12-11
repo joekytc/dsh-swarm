@@ -323,10 +323,7 @@ export async function prepareContractReviewCompletion(
     return fail('needs-evidence', 'current-review-context-unavailable', ['target'],
       'Restore the trusted active policy, adopted plan, completed D and current run binding');
   }
-  const validation = validateReviewEvidence(task.assignee, handoff, false, undefined, false, {
-    executionContractVersion: 2,
-    context,
-  });
+  const validation = validateReviewEvidence(task.assignee, handoff, { context });
   if (validation.length > 0) {
     return fail('correctable', 'invalid-review-result', validation,
       'Correct review_evidence to match the canonical v2 ReviewResult and current target');

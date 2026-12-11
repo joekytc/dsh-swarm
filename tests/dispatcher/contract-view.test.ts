@@ -790,10 +790,8 @@ describe('production role contract view resolver', () => {
     expect(validateV2RoleDelivery('pt', review, view.view.deliveryContext))
       .toContain('[contract-v2] review target does not match current context');
     const handoff = { summary: 'PT review', metadata: review, completedAt: 1 };
-    expect(validateReviewEvidence('pt', handoff, false, undefined, false, {
-      executionContractVersion: 2,
-      context: view.view.deliveryContext,
-    })).toContain('[contract-v2] review target does not match current context');
+    expect(validateReviewEvidence('pt', handoff, { context: view.view.deliveryContext }))
+      .toContain('[contract-v2] review target does not match current context');
   });
 
   it('persists an exact production DT ReviewResult before completing and exposes the accepted relation', async () => {

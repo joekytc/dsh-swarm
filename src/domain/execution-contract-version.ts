@@ -1,6 +1,7 @@
 import { canonicalDigest } from './execution-contract.js';
 
-export type ExecutionContractMode = 'legacy' | 'v2';
+/** Every writable chain runs the V2 execution contract; there is no second mode. */
+export type ExecutionContractMode = 'v2';
 
 export type V2AdmissionMode = 'closed' | 'acceptance' | 'open';
 
@@ -118,16 +119,14 @@ export function isTrustedV2AdmissionContext(value: unknown): value is V2Admissio
   return typeof value === 'object' && value !== null && trustedAdmissionContexts.has(value);
 }
 
+/** Read paths (projection, audit) must tolerate historical chains; action paths must not. */
+export function isV2ExecutionContract(marker: unknown): boolean {
+  return marker === 2;
+}
+
 export function executionContractModeOf(marker: unknown): ExecutionContractMode {
-  switch (marker) {
-    case undefined:
-    case null:
-      return 'legacy';
-    case 2:
-      return 'v2';
-    default:
-      throw new Error('unsupported executionContractVersion marker; only missing, null, or numeric 2 are supported');
-  }
+  if (marker === 2) return 'v2';
+  throw new Error('unsupported executionContractVersion marker; only numeric 2 is supported');
 }
 
 function digest(value: unknown): value is string {

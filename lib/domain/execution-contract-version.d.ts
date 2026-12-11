@@ -1,4 +1,5 @@
-export type ExecutionContractMode = 'legacy' | 'v2';
+/** Every writable chain runs the V2 execution contract; there is no second mode. */
+export type ExecutionContractMode = 'v2';
 export type V2AdmissionMode = 'closed' | 'acceptance' | 'open';
 export declare const V2_ACCEPTANCE_TTL_MS: number;
 export declare const V2_READINESS_MAX_AGE_MS: number;
@@ -85,6 +86,8 @@ export type V2AdmissionDecision = {
 export declare function createV2AdmissionContext(context: V2AdmissionContext): V2AdmissionContext;
 /** Plain caller JSON cannot stand in for a route-issued admission context. */
 export declare function isTrustedV2AdmissionContext(value: unknown): value is V2AdmissionContext;
+/** Read paths (projection, audit) must tolerate historical chains; action paths must not. */
+export declare function isV2ExecutionContract(marker: unknown): boolean;
 export declare function executionContractModeOf(marker: unknown): ExecutionContractMode;
 export declare function v2AcceptanceRequestId(binding: V2AcceptanceRequestBinding, previousRequestId?: string): string;
 export declare function isV2AcceptanceBinding(value: unknown): value is V2AcceptanceBinding;
