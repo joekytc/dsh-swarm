@@ -3,7 +3,7 @@
 # 官方 agent-presets 无 include/patch 语义，本文件为手写最小组合（取舍见 git 提交历史）。
 # 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + jobs
 # + compaction + ask-user + todo（无 run_code：宿主 0.2.1 起呈现模式仅 native|ptc）。
-# 0.1.0 调整（2026-08-21）：开放 delegation（spawn/fork + control/list-agents，one-shot；
+# 0.1.0 调整（2026-08-21）：开放 delegation（spawn/fork + control（含 list-agents），one-shot；
 # 子代理继承 D 权限与沙箱，产物归属 D 的 feature 分支 git 证据）。
 # 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web、skill
 # （角色会话不注入 available_skills：技能目录 ~24.5K 字符且规则不依赖 skill）。
@@ -88,11 +88,11 @@
     toolName: subagent_fork
     maxDepth: 1
 
+# list_agents 由本行的 apply() 注册（宿主 0.2.2-rc.1 起从独立子路径插件并入父插件；
+# 旧的 '@deepseek-ai/dsh-tool-subagent-control/list-agents' 行已无 exports 子路径，
+# 保留会让整份 preset 挂载失败）。
 - id: tool-subagent-control
   name: '@deepseek-ai/dsh-tool-subagent-control'
-
-- id: tool-subagent-list-agents
-  name: '@deepseek-ai/dsh-tool-subagent-control/list-agents'
 
 
 # ── MCP（模板，默认注释——接入具体 server 时取消注释并填参）─────────────────

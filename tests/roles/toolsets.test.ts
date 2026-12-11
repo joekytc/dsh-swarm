@@ -743,14 +743,17 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     }
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
-  it('kanban-d: keeps full dev set + delegation(spawn/fork/control/list-agents); no skill/goal/workflow/ralph/plan-mode/web', () => {
+  it('kanban-d: keeps full dev set + delegation(spawn/fork/control incl. list_agents); no skill/goal/workflow/ralph/plan-mode/web', () => {
     const list = rowIds(loadComposition('kanban-d'));
     expect(list).toEqual(expect.arrayContaining([
       'persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search',
       'tool-jobs', 'tool-todo', 'tool-ask-user', 'tool-presentation',
       // D delegation inherits permissions and attributes artifacts to its feature branch.
-      'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control', 'tool-subagent-list-agents',
+      'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control',
     ]));
+    // 宿主 0.2.2-rc.1 起 list_agents 由 tool-subagent-control 的 apply() 注册，独立子路径行
+    // （'@deepseek-ai/dsh-tool-subagent-control/list-agents'）已无 exports，存在即整份 preset 挂载失败。
+    expect(list).not.toContain('tool-subagent-list-agents');
     for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph', 'skill-filesystem', 'tool-skill']) {
       expect(list, 'kanban-d must not contain ' + banned).not.toContain(banned);
     }
