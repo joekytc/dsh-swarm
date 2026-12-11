@@ -9,13 +9,14 @@ import { canonicalDigest, type PlanBody, type PolicyBody } from '../../src/domai
 import { canonicalizeAuthorizationPath } from '../../src/dispatcher/target-repo.js';
 import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import type { Actor } from '../../src/domain/permissions.js';
 import type { KanbanEvent, Task } from '../../src/domain/types.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-function svc() { return new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kb-tool-')))); }
+function svc() { return v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kb-tool-')))); }
 
 async function fresh() {
   const service = svc();
@@ -89,7 +90,7 @@ describe('kanban tools', () => {
   });
   it('PT/DT 卡可通过 kanban_create schema（v2 schema 漂移修复）', async () => {
     // 走真实 buildKanbanTools 参数校验：模拟 dsh-tools 的 schema 校验行为
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-'))));
     await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     // kanban_create 工具 execute 内部直接调 service.createTask（服务层无 enum 校验），
     // schema 校验由 dsh-tools 参数层完成；此处断言工具 schema 的 enum 值已扩展。
@@ -107,7 +108,7 @@ describe('kanban tools', () => {
   });
 
   it('kanban_create no longer accepts v, so no card can be assigned to a role without a completion tool', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-v-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-v-'))));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     const tools = buildKanbanTools(svc, () => ({ actor: 'v' as Actor }));
     const create = tools.find((t) => (t as { name?: string }).name === 'kanban_create') as unknown as {
@@ -124,7 +125,7 @@ describe('kanban tools', () => {
   });
 
   it('spec_card_edit 拒绝数组进 string 段（type bug 回归：testing.trim is not a function）', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt2-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt2-'))));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
     const tools = buildSpecCardTools(svc, () => ({ actor: 'human' as Actor }));
@@ -138,7 +139,7 @@ describe('kanban tools', () => {
   });
 
   it('TDD 卡片修订先预检、再要求人类确认，并追加审计版本', async () => {
-    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-card-tool-'))));
+    const service = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-card-tool-'))));
     const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
     const plan = {
       version: 1 as const, mode: 'tdd' as const,
@@ -179,7 +180,7 @@ describe('kanban tools', () => {
 
 
   it.each(['unavailable', 'missing-ui', 'incomplete', 'scan-change', 'plan-change', 'card-change'])('rechecks scoped amendment approval: %s', async (scenario) => {
-    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-recheck-'))));
+    const service = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'tdd-recheck-'))));
     const chain = await service.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/repo' }, 'human');
     const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human', null, { version: 1, mode: 'tdd', docsOnly: true });
     await service.approveSpecCard(card.id, 'human');
@@ -230,7 +231,7 @@ describe('kanban tools', () => {
   });
 
   it('Q2: kanban_chain 链级只读——链+规格卡+全卡(handoff/评论/blocked原因)+审计告警', async () => {
-    const svc = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kch-'))));
+    const svc = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kch-'))));
     const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
     const t1 = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
@@ -321,7 +322,7 @@ describe('kanban tools', () => {
   });
 
   it('kanban_list summary by default with limit/page and full=true for whole tasks', async () => {
-    const service = new KanbanService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-list-'))));
+    const service = v2FixtureService(new FileEventStore(mkdtempSync(join(tmpdir(), 'kt-list-'))));
     const chain = await service.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
     const created: string[] = [];
     for (let i = 0; i < 23; i++) {

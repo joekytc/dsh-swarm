@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import type { Context } from '@deepseek-ai/cordis';
 import { registerMainSessionTools } from '../../src/tools/main-session-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -9,6 +10,7 @@ import { OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { WikiError } from '../../src/wiki/wiki-vault-client.js';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -29,6 +31,10 @@ function mainExecution(cwd: string) {
   return { agent: { ctx: { get: (name: string) => services[name] }, session: { header: { id: 'planning-route-main', origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd } } } };
 }
 
+function initializePlanningRepository(workspaceDir: string) {
+  execFileSync('git', ['init', '--initial-branch=feature/login', workspaceDir], { stdio: 'pipe', timeout: 5000 });
+}
+
 function planningRuntime(dir: string) {
   const svc = new KanbanService(new FileEventStore(dir), undefined, new PlanningScanJournal(join(dir, 'planning')), undefined, () => 'acceptance');
   mkdirSync(join(dir, 'artifacts'));
@@ -47,6 +53,7 @@ describe('main-session planning route (v2)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-workspace-')));
     try {
+      initializePlanningRepository(workspaceDir);
       const runtime = planningRuntime(dir);
       const { svc } = runtime;
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
@@ -225,7 +232,7 @@ describe('main-session planning route (v2)', () => {
   it('/learning 分支返回 brief + guidance（最近链）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr9-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       await svc.createChain({ title: '【需求】优化登录', ownerSessionId: 'session_main' }, 'human');
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];
       const ctx = { get: (k: string) => k === 'tools' ? { register: (d: never) => { registry.push(d as never); return () => {}; } } : k === 'kanban' ? { service: svc } : k === 'wiki' ? { search: async () => [], write: async (p: string) => ({ path: p }) } : undefined } as unknown as Context;
@@ -246,6 +253,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
     const dir = mkdtempSync(join(tmpdir(), 'mr-swarm-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'mr-swarm-workspace-')));
     try {
+      initializePlanningRepository(workspaceDir);
       const runtime = planningRuntime(dir);
       const { svc } = runtime;
       const registry: Array<{ name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }> = [];

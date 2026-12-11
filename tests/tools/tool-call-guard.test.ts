@@ -3,7 +3,7 @@ import { defineTool, ToolRuntime } from '@deepseek-ai/dsh-tools';
 import { Context } from '@deepseek-ai/cordis';
 import { clearToolCallSession, guardToolDefinition } from '../../src/tools/tool-call-guard.js';
 import { Watchdog } from '../../src/dispatcher/watchdog.js';
-import { KanbanService } from '../../src/domain/kanban-service.js';
+import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -434,7 +434,7 @@ describe('guardToolDefinition', () => {
   it('keeps a long task alive: 12 identical heartbeats succeed and the watchdog does not reclaim the task', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'heartbeat-guard-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'long task chain', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -474,7 +474,7 @@ describe('guardToolDefinition', () => {
       // weaken the reclaim path.
       await watchdog.tick(Date.now() + 14401_000);
       state = await svc.snapshot();
-      expect(state.tasks.get(task.id)!.status).toBe('failed');
+      expect(state.tasks.get(task.id)!.status).toBe('blocked');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -517,7 +517,7 @@ describe('guardToolDefinition', () => {
     vi.useFakeTimers();
     const dir = mkdtempSync(join(tmpdir(), 'heartbeat-window-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
+      const svc = v2FixtureService(new FileEventStore(dir));
       const chain = await svc.createChain({ title: 'stale window chain', ownerSessionId: 's' }, 'human');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
       await svc.approveSpecCard(card.id, 'human');
@@ -562,7 +562,7 @@ describe('guardToolDefinition', () => {
       const watchdog = new Watchdog(svc, { staleTimeoutSeconds: STALE_WINDOW_SECONDS, maxRetries: 3 });
       await watchdog.tick(Date.now() + (STALE_WINDOW_SECONDS + 1) * 1000);
       const state = await svc.snapshot();
-      expect(state.tasks.get(task.id)!.status).toBe('failed');
+      expect(state.tasks.get(task.id)!.status).toBe('blocked');
     } finally {
       vi.useRealTimers();
       rmSync(dir, { recursive: true, force: true });

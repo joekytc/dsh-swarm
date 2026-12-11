@@ -98,13 +98,8 @@ describe('production DT recheck', () => {
         : (outcome === 'late' || outcome === 'restart-pending' || outcome === 'canceled' || outcome === 'changed-during-run') ? 'node -e "setTimeout(() => console.log(\'Tests: 1 passed\'), 1000)"'
           : 'node -e "console.log(\'Tests: 1 passed\')"' },
     }, null, 2));
-    const testBlob = git(repo, 'hash-object', '-w', 'tests/example.test.ts').trim();
-    const packageBlob = git(repo, 'hash-object', '-w', 'package.json').trim();
-    const makeTree = (input: string) => execFileSync('git', ['mktree'], { cwd: repo, encoding: 'utf8', input }).trim();
-    const testsTree = makeTree(`100644 blob ${testBlob}\texample.test.ts\n`);
-    const tree = makeTree(`100644 blob ${packageBlob}\tpackage.json\n040000 tree ${testsTree}\ttests\n`);
-    const commit = git(repo, 'commit-tree', tree, '-m', 'initial').trim();
-    git(repo, 'update-ref', 'refs/heads/main', commit);
+    git(repo, 'add', 'package.json', 'tests/example.test.ts');
+    git(repo, 'commit', '-m', 'initial');
 
     const ctx = new Context();
     const data = join(root, 'dsh');

@@ -23,6 +23,7 @@ import { handleOpenspecRoute, OPENSPEC_FIRST_CARD } from '../../src/routes/prefi
 import { planningBySession, registerMainSessionTools } from '../../src/tools/main-session-tools.js';
 import { buildPlanningTools } from '../../src/tools/planning-tools.js';
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
+import { seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
 
 const CAPABILITIES = {
   openspec: { layout: true, validator: 'local' as const, state: 'available' as const },
@@ -249,8 +250,9 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     try {
       const value = checklist(workspace, { requirementName: '优化登录', targetBranch: 'release/readback' });
       const ref = `projects/${buildRepoSlug(workspace)}/checklists/readback.md`;
-      const service = new KanbanService(new FileEventStore(join(root, 'kanban')));
-      const chain = await service.createChain({ title: 'readback', ownerSessionId: 'session_main' }, 'human');
+      const store = new FileEventStore(join(root, 'kanban'));
+      const chain = await seedControlledV2Chain(store, { id: 'ch_readback', title: 'readback', ownerSessionId: 'session_main', workspaceDir: workspace });
+      const service = new KanbanService(store);
       const card = await service.createSpecCard(chain.id, value.spec, 'human', value.targetBranch, value.tddPlan);
       const identity = checklistIdentityOf(ref, value)!;
       const attachment = { name: 'checklist-identity', kind: 'other' as const, ref: JSON.stringify(identity) };
@@ -263,8 +265,9 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
         .toMatchObject({ ok: false, errors: expect.arrayContaining([expect.stringContaining('exactly one')]) });
 
       const malformedDir = join(root, 'malformed-kanban');
-      const malformedService = new KanbanService(new FileEventStore(malformedDir));
-      const malformedChain = await malformedService.createChain({ title: 'malformed', ownerSessionId: 'session_main' }, 'human');
+      const malformedStore = new FileEventStore(malformedDir);
+      const malformedChain = await seedControlledV2Chain(malformedStore, { id: 'ch_malformed', title: 'malformed', ownerSessionId: 'session_main', workspaceDir: workspace });
+      const malformedService = new KanbanService(malformedStore);
       const malformedCard = await malformedService.createSpecCard(malformedChain.id, value.spec, 'human', value.targetBranch, value.tddPlan);
       await malformedService.addSpecCardAttachment(malformedCard.id, { ...attachment, ref: '{broken' }, 'v');
       const replayedMalformed = new KanbanService(new FileEventStore(malformedDir)).snapshotSync().specCards.get(malformedCard.id)!;
@@ -569,8 +572,9 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       const ref = `projects/${buildRepoSlug(workspace)}/checklists/replay.md`;
       const value = checklist(workspace, { requirementName: '优化登录' });
       const identity = checklistIdentityOf(ref, value)!;
-      const service = new KanbanService(new FileEventStore(dir));
-      const chain = await service.createChain({ title: 'identity replay', ownerSessionId: 'session_main' }, 'human');
+      const store = new FileEventStore(dir);
+      const chain = await seedControlledV2Chain(store, { id: 'ch_identity_replay', title: 'identity replay', ownerSessionId: 'session_main', workspaceDir: workspace });
+      const service = new KanbanService(store);
       const card = await service.createSpecCard(chain.id, value.spec, 'human');
       await service.addSpecCardAttachment(card.id, {
         name: 'checklist-identity', kind: 'other', ref: JSON.stringify(identity),
