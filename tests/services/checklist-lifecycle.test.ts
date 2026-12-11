@@ -643,17 +643,14 @@ describe('evaluateChecklistLifecycle', () => {
     })).toEqual({ ok: false, reason: 'checklist baseline unreadable: ' + contract.tasksPath });
   });
 
-  it('v1 chain without a completed P contract fails closed while an unmarked chain stays legacy', async () => {
+  it('v1 chain without a completed P contract fails closed while an unmarked chain is not applicable', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const v1NoP = makeState({ chain: { checklistContractVersion: 1 }, tasks: [d] });
     const v1Verdict = await evaluateChecklistLifecycle(d, dHandoff(), v1NoP, baseDeps({}));
     expect(v1Verdict && 'reason' in v1Verdict && v1Verdict.reason.startsWith('checklist contract invalid:')).toBe(true);
 
     const unmarkedNoP = makeState({ chain: { checklistContractVersion: null }, tasks: [d] });
-    expect(await evaluateChecklistLifecycle(d, dHandoff(), unmarkedNoP, baseDeps({}))).toEqual({
-      legacy: true,
-      warning: 'checklist lifecycle skipped: legacy chain ch-1 (no checklist contract)',
-    });
+    expect(await evaluateChecklistLifecycle(d, dHandoff(), unmarkedNoP, baseDeps({}))).toBeNull();
   });
 
   it('DT 只读复核：全勾即过；W3 不再要求 report', async () => {
@@ -689,10 +686,10 @@ describe('evaluateChecklistLifecycle', () => {
     expect(failed).toEqual({ ok: false, reason: 'checklist validation failed: strict failed' });
   });
 
-  it('legacy 链（无版本标记 / 无已完成 P）→ legacy verdict 不阻断；W2 阶段 → null', async () => {
+  it('无版本标记链不适用（null）；W2 阶段 → null', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const legacyState = makeState({ chain: { checklistContractVersion: null }, tasks: [makeTask({ id: 'p1', assignee: 'p', mode: 'openspec', status: 'done' }), d], handoffs: { p1: { summary: 'plan', metadata: {}, completedAt: 1 } } });
-    expect(await evaluateChecklistLifecycle(d, { summary: 'impl', metadata: {}, completedAt: 2 }, legacyState, baseDeps({}))).toEqual({ legacy: true, warning: 'checklist lifecycle skipped: legacy chain ch-1 (no checklist contract)' });
+    expect(await evaluateChecklistLifecycle(d, { summary: 'impl', metadata: {}, completedAt: 2 }, legacyState, baseDeps({}))).toBeNull();
     const noPState = makeState({ tasks: [d] });
     expect(await evaluateChecklistLifecycle(d, { summary: 'impl', metadata: {}, completedAt: 2 }, noPState, baseDeps({}))).toEqual({ ok: false, reason: 'checklist contract invalid: [checklist-contract] v1 checklist chain has no completed P handoff' });
     const w2 = makeTask({ id: 'w2', assignee: 'w', mode: 'kb' });

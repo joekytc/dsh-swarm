@@ -15,7 +15,6 @@ import {
 } from './delivery-evidence.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
-import { validateDelegation } from './delegation.js';
 import { deliveryFieldName, missingDeliveryKeys, missingChecklistContractKeys, publicationKbUrl } from './delivery-contract.js';
 import { adviceTransferErrors, extractAdviceSection } from './advice-transfer.js';
 import { validateReviewEvidence } from './review-evidence.js';
@@ -5429,7 +5428,7 @@ export class KanbanService {
       } catch (error) {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
-      if (verdict && !('legacy' in verdict) && !verdict.ok) {
+      if (verdict && !verdict.ok) {
         errors.push({
           layer: 'checklist-lifecycle', path: 'checklist.tasks',
           expected: 'a valid tasks.md whose dsh-task items cover the declared targets',
@@ -5646,7 +5645,6 @@ export class KanbanService {
     try {
       const verdict = await this.checklistLifecycleHook(task, handoff, this.state);
       if (!verdict) return { ok: false };
-      if ('legacy' in verdict) return { ok: true };
       return { ok: verdict.ok };
     } catch {
       return { ok: false };
@@ -5863,9 +5861,7 @@ export class KanbanService {
           throw new Error(reason);
         }
       } else if (metadata['delegation'] !== undefined) {
-        const errs = executionContractMode === 'v2'
-          ? this.v2DelegationErrors(t, metadata['delegation'])
-          : validateDelegation(metadata['delegation']);
+        const errs = this.v2DelegationErrors(t, metadata['delegation']);
         if (errs.length > 0) {
           const reason = 'delegation invalid: ' + errs.join('; ');
           await this.rejectCompletion(t, 'delegation-invalid', errs, reason);
@@ -6015,9 +6011,6 @@ export class KanbanService {
       if (chain.checklistContractVersion === 1 && missing.length > 0) {
         const reason = 'checklist_contract required: ' + missing.join(', ');
         await this.rejectCompletion(t, 'checklist-contract-required', missing, reason);
-      }
-      if (chain.checklistContractVersion !== 1 && !this.state.events.some((event) => event.chainId === t.chainId && event.kind === 'chain/checklist-legacy')) {
-        await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: {}, author: 'system', at: Date.now() });
       }
 
     }
@@ -6354,11 +6347,7 @@ export class KanbanService {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
       if (verdict) {
-        if ('legacy' in verdict) {
-          if (!this.state.events.some((e) => e.chainId === t.chainId && e.kind === 'chain/checklist-legacy')) {
-            await this.emit({ chainId: t.chainId, taskId, kind: 'chain/checklist-legacy', payload: { warning: verdict.warning }, author: 'system', at: Date.now() });
-          }
-        } else if (!verdict.ok) {
+        if (!verdict.ok) {
           if (executionContractMode === 'v2' && t.assignee === 'd' && t.mode === 'execute'
             && verdict.reason.startsWith('checklist-incomplete:')) {
             const refs = verdict.reason.slice('checklist-incomplete:'.length)

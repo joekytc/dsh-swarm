@@ -337,7 +337,6 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           // 形状与总计划 v1.1 T12 的 `delegation: { packages, attempts, recovery, takeover }` 一致，
           // 与 D 角色合同的 descriptor（src/domain/role-contract.ts 的 delegationSchema）同源：
           // 工具层只挡结构错，值域与语义由 L2 接收器（kanban-service.completeTask）用同一份合同校验。
-          // v1（legacy）链仍用旧的 packages/subagents 计数形状，由 executionContractVersion 分流。
           delegation: {
             type: 'object', additionalProperties: false,
             description: 'D(execute) 串行委派留痕（可选；提供即严格校验）：按实际独立边界划分的 packages、逐包子代理 attempts、委派故障恢复 recovery、以及 D 接手 takeover。不接受额外键。',

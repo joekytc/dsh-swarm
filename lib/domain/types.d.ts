@@ -76,7 +76,7 @@ export interface SpecCardSections {
     out_of_scope: string;
 }
 /** OpenSpec checklist 生命周期闸裁决（checklistLifecycleHook，独立于 gateHook 单槽）：
- *  ok=false → task/blocked + 拒绝 complete；legacy → 兼容放行（链级 warning 去重留痕）；null=阶段不适用。 */
+ *  ok=false → task/blocked + 拒绝 complete；null=阶段不适用。 */
 export type ChecklistValidator = 'local' | 'cli';
 export type ChecklistLifecycleVerdict = {
     ok: true;
@@ -84,9 +84,6 @@ export type ChecklistLifecycleVerdict = {
 } | {
     ok: false;
     reason: string;
-} | {
-    legacy: true;
-    warning: string;
 } | null;
 export interface SpecCardAttachment {
     name: string;

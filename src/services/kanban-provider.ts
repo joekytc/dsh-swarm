@@ -18,7 +18,7 @@ import { runTddCommand, shellExecFrom, type ShellRunExec, type ShellRunOutcome }
 import { writeGateLog } from './gate-evidence.js';
 import { collectSessionTreeEvents, defaultSessionsRoot, type LiveAgentLike } from './session-tree.js';
 import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js';
-import { delegationT12TraceResults, delegationTraceResults } from '../domain/delegation.js';
+import { delegationT12TraceResults } from '../domain/delegation.js';
 import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
 import type { EvidenceCheckSummary, GateHookVerdict, GateV2HookContext, GateV2HookResult } from '../domain/kanban-service.js';
 import { greenBudgetDecision } from '../domain/contract-budget.js';
@@ -1344,16 +1344,10 @@ export function buildEvidenceCheckHook(deps: EvidenceCheckHookDeps): (task: Task
         .filter((t): t is NonNullable<typeof t> => Boolean(t));
       // D 交卡 delegation 留痕：父卡直接取全部 parents（首评卡父卡=D 交卡，复审卡父卡=D 返工卡），
       // 只留痕不阻断——结果并入同一汇总，故 issues 为空时也可能有内容可落。
-      // The delegation trace follows the chain's contract version: v1 chains
-      // carry the legacy packages/subagents count, v2 chains carry the T12
-      // packages/attempts/recovery/takeover shape (master plan v1.1 T12).
-      const chainVersion = state.chains.get(task.chainId)?.executionContractVersion ?? null;
-      const delegationResults = (chainVersion === 2
-        ? delegationT12TraceResults
-        : delegationTraceResults)(parentTasks.map((t) => ({
-          taskId: t.id,
-          metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
-        })));
+      const delegationResults = delegationT12TraceResults(parentTasks.map((t) => ({
+        taskId: t.id,
+        metadata: (state.handoffs.get(t.id)?.metadata ?? {}) as Record<string, unknown>,
+      })));
       const issues = (handoff.metadata?.['review_evidence'] as { issues?: unknown } | undefined)?.issues;
       // Replay may only execute in the canonical, repository-bound parent-D directory.
       let worktreeDir: string | null = null;

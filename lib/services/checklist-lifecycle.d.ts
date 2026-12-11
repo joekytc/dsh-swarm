@@ -27,5 +27,5 @@ type LifecycleStage = 'p' | 'd' | 'dt' | 'w3';
 export declare function checklistStageOf(task: Task, state: BoardState): LifecycleStage | null;
 /** 绑定提交 diff 中某 ref 是否从 [ ] 变为 [x]（CRLF 已归一）。 */
 export declare function commitDiffProvesTransition(diff: string, ref: string): boolean;
-/** 纯编排核对（IO 经 deps 注入）。null=阶段不适用；legacy=旧链兼容放行；ok=false=fail-closed。 */
+/** 纯编排核对（IO 经 deps 注入）。null=阶段不适用；ok=false=fail-closed。 */
 export declare function evaluateChecklistLifecycle(task: Task, handoff: Handoff, state: BoardState, deps: ChecklistLifecycleDeps): Promise<ChecklistLifecycleVerdict>;

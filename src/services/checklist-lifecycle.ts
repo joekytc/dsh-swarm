@@ -64,9 +64,6 @@ export function commitDiffProvesTransition(diff: string, ref: string): boolean {
 }
 
 const fail = (reason: string): ChecklistLifecycleVerdict => ({ ok: false, reason });
-const legacySkip = (chainId: string): ChecklistLifecycleVerdict => ({
-  legacy: true, warning: 'checklist lifecycle skipped: legacy chain ' + chainId + ' (no checklist contract)',
-});
 
 function containsExactReference(text: string, ref: string): boolean {
   const referenceChar = (char: string | undefined): boolean => char !== undefined && /[\p{L}\p{N}_.-]/u.test(char);
@@ -174,7 +171,7 @@ function validCommitHash(handoff: Handoff): string | null {
   return commitHash.trim();
 }
 
-/** 纯编排核对（IO 经 deps 注入）。null=阶段不适用；legacy=旧链兼容放行；ok=false=fail-closed。 */
+/** 纯编排核对（IO 经 deps 注入）。null=阶段不适用；ok=false=fail-closed。 */
 export async function evaluateChecklistLifecycle(
   task: Task,
   handoff: Handoff,
@@ -184,8 +181,8 @@ export async function evaluateChecklistLifecycle(
   const stage = checklistStageOf(task, state);
   if (!stage) return null;
   const chain = state.chains.get(task.chainId);
-  // 升级前旧链无版本标记 → legacy 兼容不阻断；合同存在但链未标记 v1 视为旧链
-  if (!chain || chain.checklistContractVersion !== 1) return legacySkip(task.chainId);
+  // 只有显式声明 checklist-v1 合同的链才适用本闸；其余链不适用。
+  if (!chain || chain.checklistContractVersion !== 1) return null;
   if (stage === 'p') {
     // The plan author is still running, so its own delivery is the contract
     // under review. A chain-level contract is only resolved once P is done.
@@ -234,7 +231,7 @@ export async function evaluateChecklistLifecycle(
     return finishValidation(deps, pContract.tasksPath, chain.workspaceDir);
   }
   const resolved = resolveChainChecklistContract(state, task.chainId);
-  if (resolved.kind === 'legacy') return legacySkip(task.chainId);
+  if (resolved.kind === 'legacy') return null;
   if (resolved.kind === 'invalid') return fail('checklist contract invalid: ' + resolved.errors.join('; '));
   const contract = resolved.contract;
   // tasksPath 是 P 主工作目录绝对源路径；执行目录里按「相对链工作目录」的同路径取副本

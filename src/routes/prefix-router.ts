@@ -201,8 +201,7 @@ export async function handleOpenspecRoute(
       kind: 'openspec', approved: false, reason: 'execution-contract-v2-required', rest: parsed.rest,
       guidance: [
         `当前 contracts.v2Admission=${admissionMode}，但澄清清单缺少已批准并可回读的 executionContract。`,
-        '为避免新链静默落入 executionContractMode=legacy，本次没有创建链、规格卡或任务。',
-        `回到 ${cfg.plan} 补齐有明确来源的 policyCandidate，经用户批准并保存回读后，再发 ${cfg.openspec}。`,
+        '本次没有创建链、规格卡或任务；请补齐有明确来源的 policyCandidate，经用户批准并保存回读后，再重新发起。',
       ].join('\n'),
     };
   }

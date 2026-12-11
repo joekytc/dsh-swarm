@@ -32,7 +32,17 @@ const dtTask = (parents: string[]): Task => ({ id: 'dt1', chainId: 'ch1', parent
 describe('buildEvidenceCheckHook（装配路径：delegation 留痕 + issues 三级核验）', () => {
   it('父卡 delegation 声明多包未派子代理 → 返回非 null 且含 delegation 留痕（differs）', async () => {
     const handoffs = new Map<string, Handoff>([
-      ['d1', noopHandoff({ delegation: { packages: 2, subagents: 0 } })],
+      ['d1', noopHandoff({
+        delegation: {
+          packages: [
+            { id: 'package-0', itemIds: ['item-0'], dependsOn: [], basisRefs: ['boundary-0'] },
+            { id: 'package-1', itemIds: ['item-1'], dependsOn: ['package-0'], basisRefs: ['boundary-1'] },
+          ],
+          attempts: [],
+          recovery: { status: 'not-required', basisRefs: [], evidenceRefs: [], supportedEffort: null },
+          takeover: { status: 'not-taken-over', packageIds: [], evidenceRefs: [], preservedChangeRefs: [] },
+        },
+      })],
     ]);
     const state = fakeState({ parents: [{ id: 'd1', assignee: 'd', mode: 'execute' }], handoffs });
     const hook = buildEvidenceCheckHook({

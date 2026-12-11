@@ -165,7 +165,7 @@ describe('prefix router', () => {
     );
 
     expect(result).toMatchObject({ kind: 'openspec', approved: false, reason: 'execution-contract-v2-required' });
-    expect(result.guidance).toContain('executionContractMode=legacy');
+    expect(result.guidance).toContain('executionContract');
     const state = await svc.snapshot();
     expect(state.chains.size).toBe(0);
     expect(state.specCards.size).toBe(0);
