@@ -26,7 +26,7 @@ const readArg = (flag, fallback) => {
 
 const baselineFile = path.resolve(
   repoRoot,
-  readArg('--baseline', 'tests/baseline/legacy-debt-2026-12-10.json'),
+  readArg('--baseline', 'tests/baseline/legacy-debt-2026-12-11.json'),
 );
 const reportFile = path.resolve(
   repoRoot,
