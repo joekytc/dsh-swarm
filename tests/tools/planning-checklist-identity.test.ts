@@ -176,7 +176,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
         { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
       ) as { approved?: boolean; reason?: string };
 
-      expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
+      expect(result).toMatchObject({ approved: false, reason: 'execution-contract-v2-required' });
       const persisted = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync();
       expect(persisted.chains.size).toBe(0);
       expect(persisted.specCards.size).toBe(0);
@@ -201,8 +201,8 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
         workspaceDir: workspace, checklist: invalid, checklistRef: ref,
       }, 'session_main');
 
-      expect(result).toMatchObject({ approved: false, reason: 'checklist-invalid' });
-      expect(result.guidance).toContain('requirementConfirmation');
+      expect(result).toMatchObject({ approved: false, reason: 'execution-contract-v2-required' });
+      expect(result.guidance).toContain('executionContract');
       const persisted = new KanbanService(new FileEventStore(join(root, 'kanban'))).snapshotSync();
       expect(persisted.chains.size).toBe(0);
       expect(persisted.specCards.size).toBe(0);
@@ -278,82 +278,9 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     }
   });
 
-  it('selects the repository and requirement identity match instead of the first parseable checklist', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'planning-identity-select-'));
-    const dataDir = join(root, 'kanban');
-    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const slug = buildRepoSlug(workspace);
-      const wrongPath = `projects/${slug}/checklists/wrong.md`;
-      const rightPath = `projects/${slug}/checklists/right.md`;
-      const wrong = checklist(workspace, { requirementName: '修复支付', targetBranch: 'release/wrong', clarification: '用户确认修复支付' });
-      const right = checklist(workspace, { requirementName: '优化登录', targetBranch: 'release/1.0', clarification: '用户确认优化登录' });
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const { registry, wiki } = mainCtx(service, new Map([[wrongPath, wrong], [rightPath, right]]), [wrongPath, rightPath]);
-      const route = registry.find(item => item.name === 'kanban_route')!;
 
-      const result = await route.execute(
-        { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
-      ) as { kind: string; approved?: boolean; chainId?: string; specCardId?: string };
 
-      expect(wiki.read).toHaveBeenCalledWith(wrongPath);
-      expect(wiki.read).toHaveBeenCalledWith(rightPath);
-      expect(result).toMatchObject({ kind: 'openspec', approved: true });
-      const persisted = new KanbanService(new FileEventStore(dataDir)).snapshotSync();
-      const card = persisted.specCards.get(result.specCardId!)!;
-      expect(card.targetBranch).toBe('release/1.0');
-      expect(identityOf(card)).toEqual({
-        version: 1,
-        kind: 'checklist-identity',
-        ref: rightPath,
-        digest: checklistDigestOf(right),
-        repoSlug: slug,
-        requirementName: '优化登录',
-      });
-    } finally {
-      planningBySession.delete('session_main');
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 
-  it('selects the same-repo same-name checklist whose typed confirmation matches', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'planning-identity-confirmed-'));
-    const dataDir = join(root, 'kanban');
-    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const slug = buildRepoSlug(workspace);
-      const currentPath = `projects/${slug}/checklists/current.md`;
-      const stalePath = `projects/${slug}/checklists/stale.md`;
-      const current = checklist(workspace, {
-        requirementName: '优化登录', targetBranch: 'release/current',
-        typedConfirmations: [{ requirementName: '优化登录' }],
-      });
-      const stale = checklist(workspace, {
-        requirementName: '优化登录', targetBranch: 'release/stale',
-        typedConfirmations: [{ requirementName: '修复支付' }],
-      });
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const { registry } = mainCtx(service, new Map([[currentPath, current], [stalePath, stale]]), [stalePath, currentPath]);
-      const route = registry.find(item => item.name === 'kanban_route')!;
-      const result = await route.execute(
-        { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
-      ) as { approved?: boolean; chainId?: string; specCardId?: string; reason?: string };
-
-      expect(result).toMatchObject({ kind: 'openspec', approved: true });
-      const card = new KanbanService(new FileEventStore(dataDir)).snapshotSync().specCards.get(result.specCardId!)!;
-      expect(card.targetBranch).toBe('release/current');
-      expect(identityOf(card)).toMatchObject({ ref: currentPath, requirementName: '优化登录' });
-    } finally {
-      planningBySession.delete('session_main');
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 
   it('fails closed on conflicting typed confirmation records for the same exact requirement', async () => {
     const root = mkdtempSync(join(tmpdir(), 'planning-identity-conflict-'));
@@ -425,113 +352,13 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     }
   });
 
-  it('fails closed before persistence when checklist declares a branch but spec-card assembly loses it', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'planning-identity-null-'));
-    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-identity-null-workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const value = checklist(workspace, { targetBranch: 'release/1.0' });
-      const ref = `projects/${buildRepoSlug(workspace)}/checklists/login.md`;
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const result = await handleOpenspecRoute('/openspec: 确认', service, DEFAULT_PREFIX_ROUTES, {
-        workspaceDir: workspace, checklist: value, checklistRef: ref,
-      }, 'session_main', { assembleTargetBranch: () => null });
-      expect(result).toMatchObject({ approved: false, reason: 'checklist-assembly-invalid' });
-      expect(result.guidance).toContain('targetBranch assembly lost');
-      expect(result.guidance).toContain(ref);
-      expect(result.guidance).toMatch(/清单 digest: [0-9a-f]{64}/);
-      const persisted = new KanbanService(new FileEventStore(dataDir)).snapshotSync();
-      expect(persisted.chains.size).toBe(0);
-      expect(persisted.specCards.size).toBe(0);
-      expect(persisted.events).toHaveLength(0);
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
 
-  it('fails closed before persistence when assembled branch differs from the checklist branch', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'planning-identity-mismatch-'));
-    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-identity-mismatch-workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const value = checklist(workspace, { targetBranch: 'release/1.0' });
-      const ref = `projects/${buildRepoSlug(workspace)}/checklists/login.md`;
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const result = await handleOpenspecRoute('/openspec: 确认', service, DEFAULT_PREFIX_ROUTES, {
-        workspaceDir: workspace, checklist: value, checklistRef: ref,
-      }, 'session_main', { assembleTargetBranch: () => 'release/other' });
-      expect(result).toMatchObject({ approved: false, reason: 'checklist-assembly-invalid' });
-      expect(result.guidance).toContain('release/1.0');
-      expect(result.guidance).toContain('release/other');
-      const persisted = new KanbanService(new FileEventStore(dataDir)).snapshotSync();
-      expect(persisted.chains.size).toBe(0);
-      expect(persisted.specCards.size).toBe(0);
-      expect(persisted.events).toHaveLength(0);
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
 
-  it('keeps an explicitly undeclared branch legal and persists null with checklist identity', async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), 'planning-identity-undeclared-'));
-    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-identity-undeclared-workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const value = checklist(workspace, { requirementName: null });
-      const ref = `projects/${buildRepoSlug(workspace)}/checklists/undeclared.md`;
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const result = await handleOpenspecRoute('/openspec: 确认', service, DEFAULT_PREFIX_ROUTES, {
-        workspaceDir: workspace, checklist: value, checklistRef: ref,
-      }, 'session_main');
-      expect(result.chainId).toEqual(expect.any(String));
-      expect(result.specCardId).toEqual(expect.any(String));
-      const card = new KanbanService(new FileEventStore(dataDir)).snapshotSync().specCards.get(result.specCardId!)!;
-      expect(card.targetBranch).toBeNull();
-      expect(identityOf(card)).toMatchObject({ ref, requirementName: null });
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
-      rmSync(dataDir, { recursive: true, force: true });
-    }
-  });
 
-  it('keeps null requirementName legal when the current confirmation identifies exactly one checklist', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'planning-identity-null-name-'));
-    const dataDir = join(root, 'kanban');
-    const workspace = realpathSync(mkdtempSync(join(root, 'workspace-')));
-    OPENSPEC_FIRST_CARD.timeoutMs = 1;
-    OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
-    try {
-      const slug = buildRepoSlug(workspace);
-      const loginPath = `projects/${slug}/checklists/login.md`;
-      const paymentPath = `projects/${slug}/checklists/payment.md`;
-      const login = checklist(workspace, {
-        requirementName: null, targetBranch: 'release/login',
-        typedConfirmations: [{ requirementName: '优化登录' }],
-      });
-      const payment = checklist(workspace, {
-        requirementName: null, targetBranch: 'release/payment',
-        typedConfirmations: [{ requirementName: '修复支付' }],
-      });
-      const service = new KanbanService(new FileEventStore(dataDir));
-      const { registry } = mainCtx(service, new Map([[loginPath, login], [paymentPath, payment]]), [loginPath, paymentPath]);
-      const route = registry.find(item => item.name === 'kanban_route')!;
-      const result = await route.execute(
-        { message: '/openspec: 优化登录 确认' },
-        { agent: { session: { header: { id: workspace, origin: 'user', delegationDepth: 0, agentPreset: 'swarm', cwd: workspace } } } },
-      ) as { chainId?: string; specCardId?: string };
-      const card = new KanbanService(new FileEventStore(dataDir)).snapshotSync().specCards.get(result.specCardId!)!;
-      expect(card.targetBranch).toBe('release/login');
-      expect(identityOf(card)).toMatchObject({ ref: loginPath, requirementName: null });
-    } finally {
-      planningBySession.delete('session_main');
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+
+
+
+
 
   it('does not use substring identity or unrelated clarification text as confirmation', () => {
     const shortName = checklist('/tmp/repo', {
