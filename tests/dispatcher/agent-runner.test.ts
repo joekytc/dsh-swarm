@@ -124,7 +124,7 @@ async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 
   const chain = v2 ? (await svc.snapshot()).chains.get('ch_v2_runner')! : await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main' }, 'human');
   const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human', targetBranch);
   await svc.approveSpecCard(card.id, 'human');
-  const phaseCard = mode === 'review-impl' || assignee === 'd';
+  const phaseCard = mode === 'review-impl';
   const t = v2 && phaseCard
     ? await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: assignee, assignee, mode }, 'v')
     : await svc.createTask({ chainId: chain.id, title: assignee, assignee, mode }, 'v');
@@ -139,6 +139,15 @@ async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 
     });
   }
   return { svc, dir, t, card };
+}
+
+/** Seed a V2 chain + card for inline dispatcher fixtures that block before buildContext. */
+async function seedDInlineChain(dir: string, ws: string, title = 'c') {
+  const store = new FileEventStore(dir);
+  await seedControlledV2Chain(store, { id: 'ch_d_inline', title, ownerSessionId: 's', workspaceDir: ws });
+  const svc = new KanbanService(store);
+  const chain = (await svc.snapshot()).chains.get('ch_d_inline')!;
+  return { svc, chain };
 }
 
 /** 假 ctx：经 get('agents') 提供 agents（cordis 4 可选服务读取路径）。 */
@@ -1229,12 +1238,11 @@ describe('AgentRunner', () => {
       execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@b.c']);
       execFileSync('git', ['-C', repo, 'config', 'user.name', 'a']);
 
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo + '\n执行规格卡 solution/testing' }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo + '\n执行规格卡 solution/testing' }, 'v');
 
       let capturedCreate: { meta?: { cwd?: string } } | null = null;
       const appends: Array<[string, unknown]> = [];
@@ -1285,12 +1293,11 @@ describe('AgentRunner', () => {
     const ws = mkdtempSync(join(tmpdir(), 'runner-d2-ws-'));
     const repo = mkdtempSync(join(tmpdir(), 'runner-d2-repo-')); // 仓库在工作空间外
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
       const createSpy = vi.fn();
       const runner = new AgentRunner(fakeCtx({ create: createSpy }) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
@@ -1308,12 +1315,11 @@ describe('AgentRunner', () => {
     const ws = mkdtempSync(join(tmpdir(), 'runner-d3-ws-'));
     const repo = mkdtempSync(join(tmpdir(), 'runner-d3-repo-'));
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + repo }, 'v');
       const asked: string[] = [];
       let capturedCreate: { meta?: { cwd?: string } } | null = null;
       // 假 agent 语义对齐真实工具：followup 内真实调 svc.completeTask（D(execute) 需带 git 产物 + tdd 证据）
@@ -1356,12 +1362,11 @@ describe('AgentRunner', () => {
     const alias = join(ws, 'repo-link');
     try {
       symlinkSync(externalRepo, alias, 'dir');
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: alias }, 'v');
       await svc.approveSpecCard(card.id, 'human');
-      const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + alias }, 'v');
+      const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: 'TARGET_REPO=' + alias }, 'v');
       const asked: string[] = [];
       const createSpy = vi.fn(async () => { throw new Error('D session must not start after permission denial'); });
       const ctx = {
@@ -1398,8 +1403,7 @@ describe('AgentRunner', () => {
     try {
       symlinkSync(externalParent, alias, 'dir');
       expect(existsSync(target)).toBe(false);
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'greenfield', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: target }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1442,8 +1446,7 @@ describe('AgentRunner', () => {
     try {
       execFileSync('git', ['init', '-q', approved]);
       execFileSync('git', ['init', '-q', foreign]);
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: approved }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1468,8 +1471,7 @@ describe('AgentRunner', () => {
     const repo = join(ws, 'new project');
     try {
       expect(existsSync(repo)).toBe(false);
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'greenfield', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1489,8 +1491,7 @@ describe('AgentRunner', () => {
     const ws = mkdtempSync(join(tmpdir(), 'runner-d-reapprove-ws-'));
     const repo = join(ws, 'new repo');
     try {
-      const svc = new KanbanService(new FileEventStore(dir));
-      const chain = await svc.createChain({ title: 'reapprove', ownerSessionId: 's', workspaceDir: ws }, 'human');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'reapprove');
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
       const t = await svc.createTask({ chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}` }, 'v');
