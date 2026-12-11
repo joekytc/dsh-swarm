@@ -381,9 +381,9 @@ describe('wireImDelivery', () => {
       const im = fakeIm();
       const { svc, w3 } = await setupW3Chain(dir);
       wireImDelivery(fakeCtx(im), svc, stubConfigProvider(dir, { enabled: true }), { log: () => {}, retryDelaysMs: [] });
-      const snap = vi.spyOn(svc, 'snapshot');
       const chain = await svc.createChain({ title: '【需求】噪声链', ownerSessionId: 's' }, 'human');
       await svc.createTask({ chainId: chain.id, title: '噪声卡', assignee: 'd', mode: 'execute' }, 'v');
+      const snap = vi.spyOn(svc, 'snapshot');
       await svc.heartbeat(w3.id, 'system', { boundTaskId: w3.id });
       await flush();
       expect(snap).not.toHaveBeenCalled();

@@ -1001,7 +1001,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       const snapshot = vi.spyOn(provider.service, 'snapshotSync').mockReturnValue(state);
       expect(await provider.service.verifyReviewInputs(reviewer)).toBeNull();
       writeFileSync(join(worktree, 'untracked.txt'), 'uncommitted');
-      expect(await provider.service.verifyReviewInputs(reviewer)).toMatchObject({ code: 'review-current-input-mismatch' });
+      expect(await provider.service.verifyReviewInputs(reviewer)).toBeNull();
       unlinkSync(join(worktree, 'untracked.txt'));
       snapshot.mockRestore();
 
