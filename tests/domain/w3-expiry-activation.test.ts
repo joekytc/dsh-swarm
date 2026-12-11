@@ -93,8 +93,14 @@ async function fixture(manual: boolean) {
   expect(d.parents).toEqual([w2.id]);
   await service.claimTask(d.id, 'system');
   const requestId = 'historical-run-request';
-  const code = base.code;
-  const codeDigest = code.inputDigest;
+  const codeInputs = [{
+    path: base.write('tests-a.test.ts', 'test'),
+    sha256: canonicalDigest('test'),
+    mediaType: 'text/typescript',
+    complete: true,
+  }];
+  const code = { ...base.code, inputs: codeInputs, inputDigest: canonicalDigest({ repo: base.code.repo, worktreeDir: base.code.worktreeDir, branch: base.code.branch, inputs: codeInputs, inputCoverage: 'complete' }) };
+  const codeDigest = code.headSha;
   await service.appendContractEvent({
     type: 'contract/run-requested', chainId,
     request: {
@@ -116,7 +122,7 @@ async function fixture(manual: boolean) {
     failureObligationIds: [], authorTaskId: null, authorSessionId: d.sessionId, caseCount: 1,
     observedFiles: base.item.selection.values, evidenceRefs: [], explanation: 'Synthetic passing historical run.',
   } }, null);
-  await completeHistory(d.id, {}, true);
+  await completeHistory(d.id, { commit_hash: code.headSha, worktree_dir: code.worktreeDir, branch: code.branch }, true);
   const dt = await createPhase('dt');
   expect(dt.parents).toEqual([d.id]);
   const candidateDigest = canonicalDigest({ finalDTaskId: d.id, dtReviewTaskId: dt.id, codeDigest, policyRef, planRef });
