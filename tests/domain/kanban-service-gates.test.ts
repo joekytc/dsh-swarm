@@ -19,6 +19,8 @@ import { evaluateChecklistLifecycle } from '../../src/services/checklist-lifecyc
 import { buildContractTools } from '../../src/tools/contract-tools.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { canonicalDigest, type PlanBody, type PolicyBody, type RunRecord } from '../../src/domain/execution-contract.js';
+import { selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
+import { resolveCurrentReviewTarget, resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import {
   acceptanceAdmission,
@@ -27,6 +29,7 @@ import {
   approvedPolicyAdmission,
   persistFixtureAcceptanceDecision,
   seedControlledV2Chain,
+  seedV2TaskStateForDownstreamTest,
 } from '../helpers/v2-admission-fixture.js';
 import { decideV2Admission, V2_ACCEPTANCE_TTL_MS, type V2AdmissionContext, type V2AcceptanceRequestBinding } from '../../src/domain/execution-contract-version.js';
 import type { PlanningJournalEvent } from '../../src/domain/planning-journal.js';
@@ -322,7 +325,7 @@ async function realV2DGateFixture(
   });
   const { worktreeDir: worktree, branch } = anchor;
   if (withChecklist) {
-    mkdirSync(join(worktree, 'openspec'));
+    mkdirSync(join(worktree, 'openspec'), { recursive: true });
     writeFileSync(join(worktree, 'openspec', 'tasks.md'),
       '- [ ] Complete the approved task <!-- dsh-task:1.1 -->\n');
   }
@@ -389,7 +392,7 @@ async function realV2DGateFixture(
       })) },
     },
   };
-  return { svc, root, repo, worktree, task, chain, policyRef, planRef, planBody, redRuns, greenRuns, handoff,
+  return { svc, root, repo, worktree, task, chain, policyRef, planRef, planBody, artifacts, redRuns, greenRuns, handoff,
     produceGreen: (itemIndex: number) => produceGreen(planBody.items[itemIndex]!),
     dispose: () => rmSync(root, { recursive: true, force: true }) };
 }
@@ -1090,23 +1093,27 @@ describe('completeTask concurrency', () => {
   });
 
   it('rejects duplicate completion before a second gate execution', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    const taskId = task.id;
     const entered = deferred();
     const release = deferred();
     let executions = 0;
-    const exec: ShellRunExec = async () => {
+    svc.setGateV2Hook(async () => {
       executions += 1;
       if (executions === 1) { entered.resolve(); await release.promise; }
-      return { exitCode: 0, signal: null, timedOut: false, output: 'PASS', durationMs: 1 };
-    };
-    svc.setGateHook(async () => {
-      const run = await runTddCommand({ exec, timeoutMs: 1000 }, { command: 'npm test', workdir: '/wt' });
-      return { ok: run.kind === 'pass', detail: run.reason };
+      return {
+        run: greenRuns[0]!,
+        outcome: {
+          kind: 'ready-for-dt', runRefs: [greenRuns[0]!.id], semanticUnknowns: [],
+          completionGuard: async () => true,
+        },
+      };
     });
-    const first = svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
+    const first = svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId });
     try {
       await entered.promise;
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'human'))
+      await expect(svc.completeTask(taskId, handoff, 'human'))
         .rejects.toThrow(/completion.*in progress/i);
       expect(executions).toBe(1);
       release.resolve();
@@ -1114,13 +1121,15 @@ describe('completeTask concurrency', () => {
       const events = (await svc.snapshot()).events.filter((e) => e.taskId === taskId);
       expect(events.filter((e) => e.kind === 'task/gate-passed')).toHaveLength(1);
       expect(events.filter((e) => e.kind === 'task/completed')).toHaveLength(1);
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
-        .rejects.not.toThrow(/in progress/i);
+      // The same V2 delivery replays idempotently after the lock is released.
+      await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId }))
+        .resolves.toMatchObject({ status: 'done' });
       expect(executions).toBe(1);
+      expect(svc.snapshotSync().events.filter(event => event.taskId === taskId && event.kind === 'task/completed')).toHaveLength(1);
     } finally {
       release.resolve();
       await Promise.allSettled([first]);
-      rmSync(dir, { recursive: true, force: true });
+      fixture.dispose();
     }
   });
 
@@ -1161,21 +1170,45 @@ describe('completeTask concurrency', () => {
   });
 
   it.each(['validation', 'gate verdict', 'gate exception'] as const)('releases the guard after %s failure', async (failure) => {
-    const { svc, dir, taskId } = await freshWithDTask();
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    const taskId = task.id;
     try {
-      svc.setGateHook(async () => {
+      let failedGateCalls = 0;
+      svc.setGateV2Hook(async () => {
+        failedGateCalls += 1;
         if (failure === 'gate exception') throw new Error('executor failed');
-        return { ok: false, detail: 'exit 1' };
+        return {
+          run: greenRuns[0]!,
+          outcome: {
+            ok: false, kind: 'correctable', code: 'delivery-lint-not-clean', paths: ['lint'],
+            evidenceRefs: [], nextAction: 'fix lint',
+          },
+        };
       });
-      const invalid = handoffWithTdd();
+      const invalid = structuredClone(handoff);
       if (failure === 'validation') invalid.summary = '';
-      const error = failure === 'validation' ? /handoff summary required/ : failure === 'gate verdict' ? /gate failed/ : /executor failed/;
+      const error = failure === 'validation' ? /handoff summary required/ : failure === 'gate verdict' ? /delivery-lint-not-clean/ : /executor failed/;
       await expect(svc.completeTask(taskId, invalid, 'd', { boundTaskId: taskId })).rejects.toThrow(error);
-      svc.setGateHook(async () => ({ ok: true, detail: 'exit 0' }));
-      await expect(svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId }))
+      expect(failedGateCalls).toBe(failure === 'validation' ? 0 : 1);
+      expect(svc.snapshotSync().tasks.get(taskId)?.status).toBe('running');
+      expect(svc.snapshotSync().events.filter(event => event.taskId === taskId && event.kind === 'task/completed')).toHaveLength(0);
+      let successfulGateCalls = 0;
+      svc.setGateV2Hook(async () => {
+        successfulGateCalls += 1;
+        return {
+          run: greenRuns[0]!,
+          outcome: {
+            kind: 'ready-for-dt', runRefs: [greenRuns[0]!.id], semanticUnknowns: [],
+            completionGuard: async () => true,
+          },
+        };
+      });
+      await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId }))
         .resolves.toMatchObject({ status: 'done' });
+      expect(successfulGateCalls).toBe(1);
       expect((await svc.snapshot()).events.filter((e) => e.taskId === taskId && e.kind === 'task/completed')).toHaveLength(1);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+    } finally { fixture.dispose(); }
   });
 
   it('allows another task to complete while the first gate is pending', async () => {
@@ -1414,7 +1447,7 @@ describe('completeTask gateHook（实测闸）', () => {
       }));
 
       await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id }))
-        .rejects.toThrow(/GREEN runs or TDD items do not cover the active plan/);
+        .rejects.toThrow('contract-v2 GREEN runs, docs verifications or TDD items do not cover the active plan');
       const state = await svc.snapshot();
       // S2: a missing plan-coverage binding is re-submittable input evidence.
       expect(state.tasks.get(task.id)?.status).toBe('running');
@@ -1515,52 +1548,30 @@ describe('completeTask gateHook（实测闸）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('hook 返回 null → 无 gate 事件（向后兼容零感知）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      let calls = 0;
-      svc.setGateHook(async () => { calls += 1; return null; });
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect(calls).toBe(1);
-      expect(await gateKindsOf(svc)).toEqual([]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('hook 未注入（null）→ 行为不变、无 gate 事件', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done');
-      expect(await gateKindsOf(svc)).toEqual([]);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
   it('actor=human 同样触发 hook（无豁免，2026-09-02 决议）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
     try {
       let calls = 0;
-      svc.setGateHook(async () => { calls += 1; return { ok: true, detail: 'exit 0' }; });
-      // human 信任锚可豁免 C2/TDD 声明闸，但实测闸无豁免：hook 仍被调用
-      const done = await svc.completeTask(taskId, { summary: 'impl', metadata: {}, completedAt: Date.now() }, 'human');
+      svc.setGateV2Hook(async (currentTask) => {
+        expect(currentTask.id).toBe(task.id);
+        calls += 1;
+        return {
+          run: greenRuns[0]!,
+          outcome: {
+            kind: 'ready-for-dt', runRefs: [greenRuns[0]!.id], semanticUnknowns: [],
+            completionGuard: async () => true,
+          },
+        };
+      });
+      const done = await svc.completeTask(task.id, handoff, 'human');
       expect(done.status).toBe('done');
       expect(calls).toBe(1);
       expect(await gateKindsOf(svc)).toEqual(['task/gate-passed']);
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
-  it('hook 返回 skipped → 先发 task/gate-skipped 再 completed，不 throw（PR1 警报放行）', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
-    try {
-      svc.setGateHook(async () => ({ skipped: true, reason: 'tdd skipped by declaration: pure docs/config change' }));
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
-      expect(done.status).toBe('done'); // 放行：照常完成
-      const events = (await svc.snapshot()).events.filter((e) => e.taskId === taskId);
-      const kinds = events.map((e) => e.kind);
-      expect(kinds).toContain('task/gate-skipped');
-      expect(kinds.indexOf('task/gate-skipped')).toBeLessThan(kinds.indexOf('task/completed')); // 警报先于 completed
-      expect(await gateKindsOf(svc)).toEqual(['task/gate-skipped']); // 无 gate-passed/failed
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      const kinds = svc.snapshotSync().events.filter(event => event.taskId === task.id).map(event => event.kind);
+      expect(kinds.indexOf('task/gate-passed')).toBeLessThan(kinds.indexOf('task/completed'));
+      expect(kinds).not.toContain('task/gate-skipped');
+    } finally { fixture.dispose(); }
   });
 
   it('TDD 计划边界冲突进入可恢复人工确认态，不记 gate-failed；批准修订后解锁 D 任务', async () => {
@@ -1779,9 +1790,6 @@ describe('completeTask contract-v2 gate boundary', () => {
   });
 });
 
-describe('completeTask legacy review override', () => {
-});
-
 describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）', () => {
   it('DT 卡 complete → 发 review/evidence-check 汇总事件（先于 completed）', async () => {
     const { svc, dir, taskId } = await freshWithDtTask();
@@ -1805,15 +1813,25 @@ describe('completeTask evidenceCheckHook（PR2 评审证据核验，非阻塞）
   });
 
   it('D 卡 complete 不触发 evidenceCheckHook', async () => {
-    const { svc, dir, taskId } = await freshWithDTask();
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
     try {
       let calls = 0;
       svc.setEvidenceCheckHook(async () => { calls += 1; return { results: [{ title: 'x', severity: 'low', state: 'matches', detail: '' }] }; });
-      svc.setGateHook(async () => null);
-      const done = await svc.completeTask(taskId, handoffWithTdd(), 'd', { boundTaskId: taskId });
+      svc.setGateV2Hook(async () => ({
+        run: greenRuns[0]!,
+        outcome: {
+          kind: 'ready-for-dt', runRefs: [greenRuns[0]!.id], semanticUnknowns: [],
+          completionGuard: async () => true,
+        },
+      }));
+      const done = await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id });
       expect(done.status).toBe('done');
-      expect(calls).toBe(0); // 仅 DT 触发
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+      expect(calls).toBe(0); // Only DT invokes the optional evidence hook.
+      const events = svc.snapshotSync().events.filter(event => event.taskId === task.id);
+      expect(events.filter(event => event.kind === 'review/evidence-check')).toHaveLength(0);
+      expect(events.filter(event => event.kind === 'task/completed')).toHaveLength(1);
+    } finally { fixture.dispose(); }
   });
 });
 
@@ -1881,14 +1899,16 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
 
   it('P 清单预校验失败在 P 原卡报可修字段，卡保持 running，不写 blocked/completed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-p-preflight-'));
-    const svc = new KanbanService(new FileEventStore(dir));
+    const store = new FileEventStore(dir);
+    const svc = new KanbanService(store);
     try {
-      const chain = await svc.createChain({
-        title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
-      }, 'human');
-      const p = await svc.createTask({
+      // Seed only the preflight input; claim and completion use the real service.
+      const chain = await seedControlledV2Chain(store, {
+        id: 'p-preflight-chain', title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
+      });
+      const p = await seedV2TaskStateForDownstreamTest(svc, {
         chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec',
-      }, 'v');
+      });
       await svc.claimTask(p.id, 'system');
       svc.setChecklistLifecycleHook(async () => ({
         ok: false,
@@ -1930,12 +1950,13 @@ describe('completeTask checklistLifecycleHook（OpenSpec checklist 生命周期�
 
   it('P checklist path outside chain workspace is a correctable same-card rejection', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kanban-gates-p-path-preflight-'));
-    const svc = new KanbanService(new FileEventStore(dir));
+    const store = new FileEventStore(dir);
+    const svc = new KanbanService(store);
     try {
-      const chain = await svc.createChain({
-        title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
-      }, 'human');
-      const p = await svc.createTask({ chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' }, 'v');
+      const chain = await seedControlledV2Chain(store, {
+        id: 'p-path-preflight-chain', title: 'c', ownerSessionId: 's', workspaceDir: '/repo', checklistContractVersion: 1,
+      });
+      const p = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'p', assignee: 'p', mode: 'openspec' });
       await svc.claimTask(p.id, 'system');
       svc.setChecklistLifecycleHook(async () => ({
         ok: false, reason: '[checklist-contract] tasksPath outside chain workspace: /outside/tasks.md',
