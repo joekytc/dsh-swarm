@@ -320,7 +320,6 @@ export function createTaskSetup(
       taskId: task.id,
       kbMode: deps.configProvider.mode,
       getPagePrefix: () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
-      tddBootstrap: () => deps.configProvider.getEffective().tddBootstrap,
       runtimeIdentity: scope.runtimeIdentity,
     });
     const kanbanProvider = deps.ctx.get('kanban') as {

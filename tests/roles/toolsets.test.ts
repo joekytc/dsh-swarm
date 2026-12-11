@@ -45,7 +45,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
   it('W: task tools + spec view + wiki + prefetch', async () => {
     const names = await registeredFor('w');
     expect(names).toEqual(expect.arrayContaining([
-      'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'spec_card_view',
+      'kanban_complete', 'kanban_heartbeat', 'spec_card_view',
       'wiki_search', 'wiki_read', 'wiki_write', 'prefetch_file', 'prefetch_external', 'prefetch_kb',
     ]));
     expect(names).not.toContain('kanban_create');
@@ -156,31 +156,27 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     expect(names).not.toContain('wiki_write');
     expect(names).not.toContain('contract_publish');
   });
-  it('D registers tdd_bootstrap on legacy chains only, not on V2 chains', async () => {
-    const namesForD = async (version: 2 | null): Promise<string[]> => {
-      const names: string[] = [];
-      const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) } };
-      const kanban = {
-        snapshot: async () => ({
-          tasks: new Map([['t_d', {
-            id: 't_d', chainId: 'ch_d', assignee: 'd', mode: 'execute', status: 'running',
-            parents: [], body: '', title: 'D', priority: 1, children: [], createdBy: 'v',
-            attempts: 0, heartbeats: [], sessionId: 'kbn-t_d',
-          }]]),
-          chains: new Map([['ch_d', { id: 'ch_d', executionContractVersion: version }]]),
-          events: [],
-        }),
-      };
-      await installRoleTools(ctx as never, 'd', { kanban: kanban as never, wiki: {} as never, taskId: 't_d' });
-      return names;
+  it('D never registers tdd_bootstrap', async () => {
+    const names: string[] = [];
+    const ctx = { tools: { register: vi.fn((def: { name?: string }) => { names.push(def.name ?? ''); }) } };
+    const kanban = {
+      snapshot: async () => ({
+        tasks: new Map([['t_d', {
+          id: 't_d', chainId: 'ch_d', assignee: 'd', mode: 'execute', status: 'running',
+          parents: [], body: '', title: 'D', priority: 1, children: [], createdBy: 'v',
+          attempts: 0, heartbeats: [], sessionId: 'kbn-t_d',
+        }]]),
+        chains: new Map([['ch_d', { id: 'ch_d', executionContractVersion: 2 }]]),
+        events: [],
+      }),
     };
-    expect(await namesForD(2)).not.toContain('tdd_bootstrap');
-    expect(await namesForD(null)).toContain('tdd_bootstrap');
+    await installRoleTools(ctx as never, 'd', { kanban: kanban as never, wiki: {} as never, taskId: 't_d' });
+    expect(names).not.toContain('tdd_bootstrap');
   });
   it('D: read-only KB (search+read) + spec view; no wiki_write/create', async () => {
     const names = await registeredFor('d');
     expect(names).toEqual(expect.arrayContaining([
-      'wiki_search', 'wiki_read', 'spec_card_view', 'kanban_complete', 'kanban_block', 'kanban_heartbeat',
+      'wiki_search', 'wiki_read', 'spec_card_view', 'kanban_complete', 'kanban_heartbeat',
     ]));
     expect(names).not.toContain('wiki_write');
     expect(names).not.toContain('kanban_create');
@@ -284,7 +280,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
   it('P: task tools + spec view + read-only KB; no create/write', async () => {
     const names = await registeredFor('p');
     expect(names).toEqual(expect.arrayContaining([
-      'spec_card_view', 'wiki_read', 'wiki_search', 'kanban_complete', 'kanban_block', 'kanban_heartbeat',
+      'spec_card_view', 'wiki_read', 'wiki_search', 'kanban_complete', 'kanban_heartbeat',
     ]));
     expect(names).not.toContain('kanban_create');
     expect(names).not.toContain('wiki_write');
@@ -292,7 +288,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
   it('PT: task tools + spec view; no create/wiki/exec', async () => {
     const names = await registeredFor('pt');
     expect(names).toEqual(expect.arrayContaining([
-      'spec_card_view', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment', 'kanban_show', 'kanban_list',
+      'spec_card_view', 'kanban_complete', 'kanban_heartbeat', 'kanban_comment', 'kanban_show', 'kanban_list',
     ]));
     expect(names).not.toContain('kanban_create');
     expect(names).not.toContain('wiki_write');
@@ -319,7 +315,7 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
     const names = await registeredFor('dt');
     expect(names).toEqual(expect.arrayContaining([
       'wiki_read', 'wiki_search', 'wiki_write', 'spec_card_view', 'ocr_review',
-      'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment', 'kanban_show', 'kanban_list',
+      'kanban_complete', 'kanban_heartbeat', 'kanban_comment', 'kanban_show', 'kanban_list',
     ]));
     expect(names).not.toContain('kanban_create');
   });
@@ -830,7 +826,15 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
           return { agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [{ type: 'tool-call', name: 'kanban_complete' }] } } };
         },
       };
-      const ctx = { get: (n: string) => (n === 'agents' ? agents : n === 'agentPresets' ? fakePresets : undefined) };
+      // V2 dispatch verifies the session through host persistence; a fake that cannot
+      // answer stat/flush is reported as session-persistence-unavailable and never dispatches.
+      const fakePersistence = { stat: async () => undefined, flush: async () => {} };
+      const ctx = {
+        get: (n: string) => (n === 'agents' ? agents
+          : n === 'agentPresets' ? fakePresets
+          : n === 'sessionPersistence' ? fakePersistence
+          : undefined),
+      };
       const runner = new AgentRunner(ctx as never, svc, { getEffective: () => ({}) } as never, {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
       const setup = capturedSetup as (agentCtx: unknown) => Promise<void>;
@@ -1635,8 +1639,8 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
   });
 });
 
-// S3: on an adopted V2 chain the role model must not have a tool that writes
-// task state from a free-form reason. Legacy chains keep the original surface.
+// S3: the role model must not have a tool that writes task state from a
+// free-form reason.
 describe('S3 V2 role state authority (tool surface)', () => {
   const roles = ['v', 'p', 'w', 'd', 'pt', 'dt'] as const;
 
@@ -1667,10 +1671,9 @@ describe('S3 V2 role state authority (tool surface)', () => {
     }
   });
 
-  it('legacy chain: worker roles still register kanban_block; V never does', async () => {
-    expect(await namesFor('v', null)).not.toContain('kanban_block');
-    for (const role of roles.filter(role => role !== 'v')) {
-      expect(await namesFor(role, null), role).toContain('kanban_block');
+  it('an unmarked chain marker still never registers kanban_block', async () => {
+    for (const role of roles) {
+      expect(await namesFor(role, null), role).not.toContain('kanban_block');
     }
   });
 });

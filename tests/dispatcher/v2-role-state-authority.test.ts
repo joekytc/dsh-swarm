@@ -135,11 +135,10 @@ describe('S3 — V2 role tool surface has no second blocked write channel', () =
     }
   });
 
-  it('legacy chains keep kanban_block for worker roles; V has no self-block channel', async () => {
+  it('no role ever registers kanban_block, whatever the chain marker says', async () => {
     for (const role of ROLES) {
       const names = await registered(role, null);
-      if (role === 'v') expect(names, role).not.toContain('kanban_block');
-      else expect(names, role).toContain('kanban_block');
+      expect(names, role).not.toContain('kanban_block');
     }
   });
 

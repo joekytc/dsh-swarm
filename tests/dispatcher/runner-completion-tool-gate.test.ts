@@ -134,8 +134,23 @@ function contextsAndAgents(
 }
 
 function runner(service: KanbanService, agents: unknown) {
+  // V2 派发要经宿主 sessionPersistence 核对会话：create 解析后 stat 必须可见。
+  const created = new Map<string, string | undefined>();
+  const observableAgents = agents && typeof (agents as { create?: unknown }).create === 'function'
+    ? {
+      create: async (options: { sessionId?: unknown; meta?: { cwd?: string }; setup?: unknown }) => {
+        const result = await (agents as { create(o: unknown): Promise<unknown> }).create(options);
+        created.set(String(options.sessionId), options.meta?.cwd);
+        return result;
+      },
+    }
+    : agents;
+  const sessionPersistence = {
+    stat: async (id: unknown) => (created.has(String(id)) ? { header: { id: String(id), cwd: created.get(String(id)) } } : undefined),
+    flush: async () => {},
+  };
   return new AgentRunner(
-    { get: (name: string) => (name === 'agents' ? agents : undefined) } as never,
+    { get: (name: string) => (name === 'agents' ? observableAgents : name === 'sessionPersistence' ? sessionPersistence : undefined) } as never,
     service,
     { getEffective: () => ({}), mode: 'remote' } as never,
     {} as unknown as WikiVaultClient,

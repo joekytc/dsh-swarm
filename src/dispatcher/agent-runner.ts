@@ -340,18 +340,11 @@ export class AgentRunner {
       // v2 的“会话是否已存在”只认持久化事实：有回执或存储里有该会话才算存在过。
       // claimed/attempts 只是调度痕迹，create 可能在其之前或之后失败，不能当作成立证据。
       let v2SessionExists = false;
-      let v2SessionFactsAvailable = false;
       if (isV2) {
         let reason: string | null = null;
         if (sessionId !== task.sessionId || task.resumeSessionId !== null) reason = 'session-identity-unknown: task session binding conflicts with v2 identity';
         else if (typeof persistence?.stat !== 'function' || typeof persistence.flush !== 'function') {
-          if (state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1) {
-            reason = 'session-persistence-unavailable: cannot verify or durably record the V2 session';
-          } else {
-            // Historical V2 snapshots retain their previous dispatch behavior.
-            v2SessionFactsAvailable = false;
-            logToDispatcherLog(this.configProvider, '[session-start] task=' + taskId + ' session persistence unavailable; falling back to legacy dispatch');
-          }
+          reason = 'session-persistence-unavailable: cannot verify or durably record the V2 session';
         }
         else if (sessionReceipts.length > 1 || (sessionReceipts.length === 1 && (
           sessionReceipts[0]?.payload['sessionId'] !== sessionId || sessionReceipts[0]?.chainId !== task.chainId
@@ -359,7 +352,6 @@ export class AgentRunner {
         ))) {
           reason = 'session-identity-unknown: creation receipt conflicts with task session';
         } else {
-          v2SessionFactsAvailable = true;
           try {
             const stored = await persistence.stat(SessionId(sessionId));
             v2SessionExists = !!stored;
@@ -404,7 +396,7 @@ export class AgentRunner {
         event.taskId === taskId && event.kind === 'task/blocked' && String(event.payload['reason'] ?? '').startsWith('target-repo-'));
       const targetRepairNeedsSession = task.attempts === 0 && !!lastTargetRepoBlock &&
         !state.events.some((event) => event.taskId === taskId && event.kind === 'task/claimed' && event.seq > lastTargetRepoBlock.seq);
-      const hasRunHistory = (isV2 && v2SessionFactsAvailable)
+      const hasRunHistory = isV2
         ? (sessionReceipts.length === 1 || v2SessionExists)
         : !permissionBlockedTasks.has(taskId) &&
         !targetRepairNeedsSession &&
@@ -484,7 +476,7 @@ export class AgentRunner {
           // create/flush/receipt cycle. Recheck while holding admission;
           // a stale dispatch must not create again or claim the shared task.
           // The next dispatch resolves existing/mismatched identity normally.
-          if (v2SessionFactsAvailable && await persistence!.stat(SessionId(sessionId))) {
+          if (await persistence!.stat(SessionId(sessionId))) {
             logToDispatcherLog(this.configProvider,
               '[session-start] task=' + taskId + ' skipped: stored session appeared before creation admission');
             return;
@@ -637,7 +629,7 @@ export class AgentRunner {
             comment: async (body: string) => { await this.kanban.comment(taskId, body, 'system'); },
           });
         }
-        if (agent && isV2 && v2SessionFactsAvailable && !hasRunHistory) {
+        if (agent && isV2 && !hasRunHistory) {
           await persistence!.flush();
           const stored = await persistence!.stat(SessionId(sessionId));
           if (!stored || stored.header.id !== sessionId || stored.header.cwd !== sessionCwd) {

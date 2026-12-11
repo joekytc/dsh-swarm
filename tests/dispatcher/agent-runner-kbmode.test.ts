@@ -94,8 +94,21 @@ async function runKbRole(assignee: 'w' | 'd' | 'dt' | 'p', mode: string, kbMode:
         return { agent: { followup, whenIdle, session: { events: [] } } };
       },
     };
+    // V2 派发要经宿主 sessionPersistence 核对会话（create 后 stat 必须可见）。
+    const created = new Map<string, string | undefined>();
+    const sessionPersistence = {
+      stat: async (id: unknown) => (created.has(String(id)) ? { header: { id: String(id), cwd: created.get(String(id)) } } : undefined),
+      flush: async () => {},
+    };
+    const observableAgents = {
+      create: async (o: { sessionId?: unknown; meta?: { cwd?: string }; setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
+        const result = await agents.create(o);
+        created.set(String(o.sessionId), o.meta?.cwd);
+        return result;
+      },
+    };
     const runner = new AgentRunner(
-      { get: (n: string) => (n === 'agents' ? agents : undefined) } as never,
+      { get: (n: string) => (n === 'agents' ? observableAgents : n === 'sessionPersistence' ? sessionPersistence : undefined) } as never,
       svc,
       stubConfigProvider(kbMode),
       {} as unknown as WikiVaultClient,

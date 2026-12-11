@@ -408,7 +408,6 @@ async function toolSurface(role: string): Promise<ToolSurfaceMetrics> {
     chainId,
     kbMode: 'remote',
     getPagePrefix: () => 'projects/',
-    tddBootstrap: () => ({ enabled: false, verifiedStacks: [] }),
   });
   const byName = new Map<string, ToolDefinitionMetrics>();
   const layerParts: string[] = [];

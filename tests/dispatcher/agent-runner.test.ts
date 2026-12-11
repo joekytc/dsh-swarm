@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { getSessionComposition, markRoleComposition } from '../../src/dispatcher/session-identity.js';
@@ -151,11 +151,47 @@ async function seedDInlineChain(dir: string, ws: string, title = 'c') {
 }
 
 /** 假 ctx：经 get('agents') 提供 agents（cordis 4 可选服务读取路径）。 */
-function fakeCtx(agents: unknown, extras: Record<string, unknown> = {}) {
-  return { get: (name: string) => (name === 'agents' ? agents : extras[name]) };
+/**
+ * 宿主会话存储替身。宿主契约：create 解析后同一进程内 stat/list/open 立即可见，
+ * flush 是持久化屏障。V2 派发要求 stat 到的 header.cwd 与链工作区一致，因此这里
+ * 按 create 时传入的 meta.cwd 记账；跨用例共享以模拟进程级存储，每个用例开始时清空。
+ */
+const sessionStore = new Map<string, string | undefined>();
+beforeEach(() => { sessionStore.clear(); });
+
+function fakeSessionPersistence() {
+  return {
+    async stat(id: unknown) {
+      const key = String(id);
+      return sessionStore.has(key) ? { header: { id: key, cwd: sessionStore.get(key) } } : undefined;
+    },
+    async flush() { /* 内存后端无需落盘 */ },
+  };
 }
 
-/** 假工具注册表（对齐宿主 ToolRuntime 能力子集）：register/get 按 name 查，schemas 暴露模型可见面。 */
+/**
+ * 宿主 ctx 替身。sessionPersistence 是宿主常驻服务，默认给内存替身；
+ * 要验证「服务缺失 / stat 异常 / 会话冲突」时在 extras 里显式传 sessionPersistence。
+ */
+function fakeCtx(agents: unknown, extras: Record<string, unknown> = {}) {
+  const observableAgents = agents && typeof (agents as { create?: unknown }).create === 'function'
+    ? new Proxy(agents as Record<string, unknown>, {
+      get(target, prop, receiver) {
+        if (prop === 'create') {
+          return async (options: { sessionId?: unknown; meta?: { cwd?: string } }) => {
+            const result = await (target['create'] as (o: unknown) => Promise<unknown>)(options);
+            sessionStore.set(String(options?.sessionId), options?.meta?.cwd);
+            return result;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    })
+    : agents;
+  const services: Record<string, unknown> = { sessionPersistence: fakeSessionPersistence(), ...extras };
+  return { get: (name: string) => (name === 'agents' ? observableAgents : services[name]) };
+}
+
 function fakeToolRegistry(options: { hiddenSchemas?: string[]; hiddenGet?: string[] } = {}) {
   const registered: Array<{ name?: string }> = [];
   const hiddenSchemas = new Set(options.hiddenSchemas ?? []);
@@ -251,7 +287,7 @@ describe('AgentRunner', () => {
       await svc.claimTask(t.id, 'system');
       await svc.failTask(t.id, 'old failed startup', 'system', { infra: true });
       const agents = { create: vi.fn(), resume: vi.fn(async () => ({ agent: { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) } })), get: vi.fn() };
-      const persistence = { stat: vi.fn(async () => ({ header: { id: t.sessionId, cwd: '/ws/main' } })) };
+      const persistence = { stat: vi.fn(async () => ({ header: { id: t.sessionId, cwd: '/ws/main' } })), flush: vi.fn() };
       await new AgentRunner(fakeCtx(agents, { sessionPersistence: persistence }) as never, svc, stubConfigProvider({ storageDir: dir }), {} as WikiVaultClient).runTask(t.id);
       const state = await svc.snapshot();
       expect(agents.create).not.toHaveBeenCalled();
@@ -803,7 +839,7 @@ describe('AgentRunner', () => {
         listModels: async () => [{ id: 'gpt-test', name: 'GPT Test' }],
         resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'high', name: 'High' }] } }),
       };
-      const ctx = { get: (name: string) => (name === 'agents' ? agents : name === 'llm' ? llm : undefined) };
+      const ctx = fakeCtx(agents, { llm });
       const cfg = { roles: { models: { w: { provider: 'jz', model: 'deepseek-v4-flash', reasoningEffort: 'high', fallbacks: [] } } } };
       const runner = new AgentRunner(ctx as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
@@ -1297,7 +1333,7 @@ describe('AgentRunner', () => {
       const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: mockSession([]) };
       const createSpy = vi.fn(async () => ({ agent }));
       const askSpy = vi.fn();
-      const ctx = { get: (name: string) => name === 'agents' ? { create: createSpy } : name === 'userQuestions' ? { ask: askSpy } : undefined };
+      const ctx = fakeCtx({ create: createSpy }, { userQuestions: { ask: askSpy } });
       await new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient).runTask(t.id);
       expect(createSpy).toHaveBeenCalledTimes(1);
       expect(askSpy).not.toHaveBeenCalled();
@@ -1495,17 +1531,13 @@ describe('AgentRunner', () => {
         return { agent };
       },
     };
-    const ctx = {
-      get: (name: string) => {
-        if (name === 'agents') return fakeAgents;
-        if (name === 'workspaceRegistry') return {
-          // attachSession 在 Workspace 实体上（Task 1 共享模块的接口：resolveByPath/create 返回实体）
-          resolveByPath: async (p: string) => (p === '/ws/main' ? { id: 'ws-1', attachSession: async (sid: unknown) => { attaches.push('attach:' + String(sid)); } } : undefined),
-          create: async () => ({ id: 'ws-1', attachSession: async (sid: unknown) => { attaches.push('attach:' + String(sid)); } }),
-        };
-        return undefined;
+    // attachSession 在 Workspace 实体上（Task 1 共享模块的接口：resolveByPath/create 返回实体）
+    const ctx = fakeCtx(fakeAgents, {
+      workspaceRegistry: {
+        resolveByPath: async (p: string) => (p === '/ws/main' ? { id: 'ws-1', attachSession: async (sid: unknown) => { attaches.push('attach:' + String(sid)); } } : undefined),
+        create: async () => ({ id: 'ws-1', attachSession: async (sid: unknown) => { attaches.push('attach:' + String(sid)); } }),
       },
-    };
+    });
     try {
       const runner = new AgentRunner(ctx as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);

@@ -25,7 +25,6 @@ import { buildSpecCardTools } from '../tools/spec-card-tools.js';
 import { buildContractPublicationTool, buildWikiTools } from '../tools/wiki-tools.js';
 import { buildPrefetchTools } from '../tools/prefetch-tools.js';
 import { buildOcrReviewTool } from '../tools/ocr-review-tools.js';
-import { buildTddBootstrapTool } from '../tools/tdd-bootstrap-tool.js';
 import { WikiWorker } from './wiki-worker.js';
 import { buildRepoSlug } from '../domain/memory.js';
 
@@ -461,7 +460,7 @@ export function roleDescriptorKey(role: Role): RoleContractRole | undefined {
 /** 按角色在 agent scope 注册工具面（统一注册策略）：
  *  所有 kanban 工具从工具工厂选取；执行身份来自 exec.agent，任务绑定来自装配闭包。
  *  can() 权限兜底仍保留在工具 execute 内（纵深防御第二道）。 */
-export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; chainId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; tddBootstrap?: () => { enabled?: boolean; verifiedStacks?: string[] } | undefined; runtimeIdentity?: RuntimeIdentity }): Promise<void> {
+export async function installRoleTools(agentCtx: Context, role: Role, deps: { kanban: KanbanService; wiki: WikiVaultClient; taskId?: string; chainId?: string; kbMode?: 'remote' | 'local'; getPagePrefix?: () => string; runtimeIdentity?: RuntimeIdentity }): Promise<void> {
   const kbMode = deps.kbMode ?? 'remote';
   const getPagePrefix = deps.getPagePrefix ?? (() => 'projects/');
   console.error('[dsh-swarm][debug] installRoleTools role=' + role + ' task=' + deps.taskId);
@@ -509,13 +508,10 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     dt: ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'kanban_complete', 'kanban_block', 'kanban_heartbeat', 'kanban_comment'],
   };
   const want = new Set(namesFor[role]);
-  // A3 / S3: on an adopted V2 chain, task state is written only by the
-  // server-side FailureFact gate. Do not expose a tool that lets the role
-  // model seal its own task into blocked from a free-form reason string.
-  // Legacy chains keep the original tool surface (runtime-blocked-recovery-plan:211).
-  if (taskChain?.executionContractVersion === 2) {
-    want.delete('kanban_block');
-  }
+  // A3 / S3: task state is written only by the server-side FailureFact gate.
+  // Do not expose a tool that lets the role model seal its own task into
+  // blocked from a free-form reason string.
+  want.delete('kanban_block');
   const registry = resolvedRegistry && {
     register(definition: unknown) {
       return resolvedRegistry.register(guardToolDefinition(definition as ToolDefinition, {
@@ -633,9 +629,6 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     }
     for (const tool of buildSpecCardTools(deps.kanban, caller)) {
       if ((tool as { name?: string }).name === 'spec_card_view') registry.register(tool);
-    }
-    if (taskChain?.executionContractVersion !== 2) {
-      registry.register(buildTddBootstrapTool({ kanban: deps.kanban, config: deps.tddBootstrap, getCaller: caller }));
     }
   } else if (role === 'p') {
     // P：KB 只读（仅 remote 模式）+ spec_card_view；wiki_write 不暴露；openspec 写工具由 base 提供
