@@ -14,6 +14,7 @@ import { probeStartupCapabilities } from './services/capability-probe.js';
 import { wireImDelivery } from './services/im-delivery.js';
 import type { LlmRuntimeLike } from './services/llm-catalog.js';
 import { FileContractArtifactStore } from './services/contract-artifacts.js';
+import { assertTemplateInvariants } from './dispatcher/injection-template.js';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -49,6 +50,10 @@ export function wireAllAvailable(
 }
 
 export function apply(ctx: Context, config: KanbanConfig) {
+  // 注入表不变式必须在生产路径也跑一次：只在测试里跑意味着表被改坏时静默通过，
+  // 症状是某角色某场景少发/多发整块规则，而日志里没有任何线索。
+  // 抛错=插件加载失败，比带着坏表跑整条链便宜。
+  assertTemplateInvariants();
   // cordis 4：Service 构造即注册（super(ctx,'kanban') 调 ctx.reflect.provide），无需手动 provide。
   // ConfigProvider 在 apply 中创建一次（override 存放于 storageDir，$DSH_HOME 占位符在此解析），
   // 全链路（KanbanProvider/HTTP 桥/主会话工具/调度器）共享同一实例实现配置面板热生效。
