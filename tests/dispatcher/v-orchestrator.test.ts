@@ -1,8 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
+import { Context } from '@deepseek-ai/cordis';
+import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
+import { ToolRuntime } from '@deepseek-ai/dsh-tools';
+import { getVAgent, type AgentLike } from '../../src/dispatcher/v-session.js';
 import { buildV2VContext, VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { startupRewakeExecutingChains } from '../../src/dispatcher/reconcile.js';
-import { getVAgent } from '../../src/dispatcher/v-session.js';
 import { extractPtReason, formatIssues, PHASE_INSTRUCTIONS, R20_PHASE_EXPECT, buildPhaseInstruction, type ChainOrchestration, type VPhase } from '../../src/dispatcher/phase-model.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { resolveCapabilities } from '../../src/domain/capability.js';
@@ -109,30 +112,49 @@ fakeV.lastCreated = { assignee: '', mode: '', taskId: '' };
 fakeV.lastRequested = { assignee: '', mode: '' };
 fakeV.lastContext = '';
 
-/** 假 V agent（阻塞复核版）：从注入上下文提取"阻塞任务 id 列表"，对每个任务真实调用 svc.comment
- *  以 [blocked-review] 开头评论（模拟 V 经 kanban_comment 工具给方向）。 */
-function fakeReviewV(svc: KanbanService) {
-  const events: Array<{ name: string }> = [];
-  const pending: Promise<void>[] = [];
-  const followup = vi.fn((msg: { content: { text: string }[] }) => {
-    pending.push((async () => {
-      const text = msg.content.map((b) => b.text).join('\n');
-      const taskIds = [...new Set([
-        ...[...text.matchAll(/^(\S+)\s+\S+\/\S+\s+blocked/gm)].map((match) => match[1]!),
-        ...[...text.matchAll(/blocked:([^\s)]+)/g)].map((match) => match[1]!),
-      ])];
-      for (const id of taskIds) {
-        events.push({ name: 'kanban_comment' });
-        await svc.comment(id, '[blocked-review] 请按阶段要求补充交付后调用 kanban_complete（阻塞原因见上文）', 'v');
-      }
-    })());
-  });
-  const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-  const agent = { followup, whenIdle, session: { events } };
+type RunReviewTool = (name: string, args: Record<string, unknown>) => ReturnType<Context['tools']['execute']>;
+
+function scriptedReviewV(chainId: string, runModel: (execute: RunReviewTool) => Promise<void>) {
+  type Message = Parameters<AgentLike['followup']>[0];
+  const ctx = new Context();
+  ctx.provide('systemPrompt', { tools: () => () => {} } as never);
+  ctx.provide('agentPresets', { mount: async () => {} } as never);
+  new ToolRuntime(ctx);
+  const id = `kbn-v-${chainId}`;
+  let pending: Message | undefined;
+  let turn = 0;
+  let call = 0;
+  const followup = vi.fn((msg: Message) => { pending = msg; });
+  const agent = {
+    id,
+    ctx: undefined as Context | undefined,
+    followup,
+    session: { header: { id, agentPreset: 'kanban-v' }, seq: 0 },
+    async whenIdle() {
+      if (!pending) throw new Error('missing scripted V followup');
+      const messages = [pending];
+      pending = undefined;
+      const signal = new AbortController().signal;
+      const decision = await ctx.waterfall(scopeTarget(agent, agent) as never, 'agent/pre-step', {
+        agent, turn: ++turn, step: 1, signal, messages,
+      } as never, async () => ({ kind: 'enter' as const, messages }));
+      if (decision.kind !== 'enter') return;
+      await runModel((name, args) => ctx.tools.execute({
+        name, arguments: args, agent, signal, callId: `blocked-review:${++call}`,
+      } as never));
+    },
+  };
+  const scope = createScope(ctx, agent);
+  agent.ctx = scope.ctx;
   return {
     followup,
-    create: vi.fn(async (opts: { setup?: (c: never) => void }) => { opts.setup?.(fakeVSetupCtx() as never); return { agent }; }),
+    create: vi.fn(async (options: { setup: (ctx: Context, agent: unknown) => Promise<void> }) => {
+      await options.setup(scope.ctx, agent);
+      return { agent };
+    }),
     resume: vi.fn(async () => ({ agent })),
+    get: () => agent,
+    dispose: () => scope.dispose(),
   };
 }
 
@@ -1025,11 +1047,7 @@ async function persistV2Handoff(
 }
 
 function expectV2RoleSections(text: string) {
-  expect(text.match(/^## .+$/gm)).toEqual([
-    '## 本轮任务',
-    '## 依据与边界',
-    '## 交付与受阻处理',
-  ]);
+  expect(text.match(/^## .+$/gm)).toEqual(['## 本轮任务', '## 规则', '## 交付', '## 依据与审计']);
 }
 
 function expectVContextField(text: string, key: string, value: string) {
@@ -1366,8 +1384,8 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       const text = fakeV.lastContext as string;
       expectV2RoleSections(text);
       expect(text).toContain(`chainId=${chain.id}`);
-      expect(text).toContain('taskId=null (legal for V)');
-      expect(text).toContain('contractVersion=v2; scenario=首卡');
+      expect(text).toContain('· null (legal for V) ·');
+      expect(text).toContain('· 首卡');
       expect(text).toContain('chain.status=executing');
       expect(text).toContain('orchestration.phase=d');
       expect(text).toContain(`specCard=${card.id}`);
@@ -1724,7 +1742,7 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(text).toContain('changed_files=["src/attention-target.ts"]');
       expect(text).toContain('commit_hash=' + 'b'.repeat(40));
       expect(text).toContain('handoff-origin=agent-reported');
-      expect(text).toContain('contractVersion=v2; scenario=首卡');
+      expect(text).toContain('· 首卡');
     } finally {
       orchestrator?.dispose();
       await contract.dispose();
@@ -1779,7 +1797,7 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expectVContextField(text, 'publication.codeDigest', fixture.codeDigest);
       expect(text).toContain(fixture.d.id);
       expect(text).toContain('handoff-origin=agent-reported');
-      expect(text).toContain('contractVersion=v2; scenario=首卡');
+      expect(text).toContain('· 首卡');
     } finally {
       orchestrator?.dispose();
       await fixture.dispose();
@@ -1793,6 +1811,7 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       capabilities: contractCapabilitySnapshot,
     });
     let orchestrator: VOrchestrator | undefined;
+    let agents: ReturnType<typeof scriptedReviewV> | undefined;
     try {
       const state = await fixture.service.snapshot();
       const d = state.tasks.get(fixture.d.id)!;
@@ -1836,34 +1855,58 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
         && (event.payload['publication'] as { step?: unknown } | undefined)?.step === 'uncertain');
       expect(publicationEvent).toBeDefined();
 
-      const agents = fakeReviewV(fixture.service);
+      agents = scriptedReviewV(fixture.chainId, async execute => {
+        const args = { taskId: w3.id, body: '[blocked-review] Recheck the publication readback before completion.' };
+        const create = await execute('kanban_create', {
+          chainId: fixture.chainId, title: 'Unexpected duplicate publication', assignee: 'w', mode: 'kb',
+        });
+        expect(create).toMatchObject({ isError: true, error: { message: expect.stringContaining('blocked review') } });
+        const comment = await execute('kanban_comment', args);
+        expect(comment, JSON.stringify(comment)).toMatchObject({
+          isError: false, value: { kind: 'task/commented', author: 'v', taskId: w3.id },
+        });
+        const duplicate = await execute('kanban_comment', args);
+        expect(duplicate).toMatchObject({ isError: true, error: { message: expect.stringContaining('already reviewed') } });
+      });
       const orchMap = new Map<string, ChainOrchestration>([[fixture.chainId, {
         chainId: fixture.chainId, phase: 'w3', sessionId: null, waitingOn: 'task/blocked', stallCount: 0,
       }]]);
       orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.service, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
-      const tasksBefore = blockedState.tasks.size;
-      const receiptsBefore = blockedState.runtime.phaseCards.size;
-      await orchestrator.wakeV(fixture.chainId);
+      const reviewComments = (events: KanbanEvent[]) => events.filter(event => event.taskId === w3.id
+        && event.kind === 'task/commented' && event.author === 'v'
+        && String(event.payload['body'] ?? '').startsWith('[blocked-review]'));
+      const wakeForReview = async (before: BoardState) => {
+        const { phase, waitingOn, stallCount } = orchMap.get(fixture.chainId)!;
+        await orchestrator!.wakeV(fixture.chainId);
+        const after = await fixture.service.snapshot();
+        expect(after.events.slice(before.events.length)).toEqual(reviewComments(after.events).slice(-1));
+        expect(after.tasks).toEqual(before.tasks);
+        expect(after.chains).toEqual(before.chains);
+        expect(after.runtime).toEqual(before.runtime);
+        expect(orchMap.get(fixture.chainId)).toMatchObject({ phase, waitingOn, stallCount });
+        return after;
+      };
+      const firstReview = await wakeForReview(blockedState);
       const submitted = agents.followup.mock.calls[0]?.[0];
-      const text = submitted?.content.map(block => block.text).join('\n') ?? '';
+      const text = submitted?.content.map(block => block.type === 'text' ? block.text : '').join('\n') ?? '';
       expect(agents.followup).toHaveBeenCalledTimes(1);
       expect(text).toContain('action=review blocked task(s); create=false');
-      let after = await fixture.service.snapshot();
-      const comments = after.events.filter(event => event.taskId === w3.id && event.kind === 'task/commented'
-        && String(event.payload['body'] ?? '').startsWith('[blocked-review]'));
-      expect(comments).toHaveLength(1);
-      expect(after.tasks.get(w3.id)?.status).toBe('blocked');
-      expect(after.tasks.size).toBe(tasksBefore);
-      expect(after.runtime.phaseCards.size).toBe(receiptsBefore);
+      expect(reviewComments(firstReview.events)).toHaveLength(1);
 
       await orchestrator.wakeV(fixture.chainId);
-      after = await fixture.service.snapshot();
       expect(agents.followup).toHaveBeenCalledTimes(1);
-      expect(after.events.filter(event => event.taskId === w3.id && event.kind === 'task/commented'
-        && String(event.payload['body'] ?? '').startsWith('[blocked-review]'))).toHaveLength(1);
-      expect(after.tasks.get(w3.id)?.status).toBe('blocked');
-      expect(after.tasks.size).toBe(tasksBefore);
-      expect(after.runtime.phaseCards.size).toBe(receiptsBefore);
+      expect((await fixture.service.snapshot()).events).toEqual(firstReview.events);
+
+      await fixture.service.unblockTask(w3.id, { disposition: 'continue', reason: 'Retry the publication readback.' }, 'human');
+      await fixture.service.claimTask(w3.id, 'system');
+      await fixture.service.blockTask(w3.id, 'publication is still uncertain', 'w', { boundTaskId: w3.id });
+      const blockedAgain = await fixture.service.snapshot();
+      const secondReview = await wakeForReview(blockedAgain);
+      expect(agents.followup).toHaveBeenCalledTimes(2);
+      expect(reviewComments(secondReview.events)).toHaveLength(2);
+      await orchestrator.wakeV(fixture.chainId);
+      expect(agents.followup).toHaveBeenCalledTimes(2);
+      expect((await fixture.service.snapshot()).events).toEqual(secondReview.events);
 
       expectVContextField(text, 'policy.repo.targetBranch', 'feature/contracts');
       expectVContextField(text, 'plan.active adopted plan ref', fixture.planRef.id + '@' + fixture.planRef.revision + ':' + fixture.planRef.digest);
@@ -1880,6 +1923,7 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expectVContextField(text, 'publication.acceptedReview.eventRef', 'event:' + reviewEvent!.seq);
     } finally {
       orchestrator?.dispose();
+      await agents?.dispose();
       await fixture.dispose();
     }
   });
@@ -1915,8 +1959,10 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(text).toContain('handoff-origin=agent-reported');
       expect(text).toContain('task:' + p.id);
       expect(text).toContain(`PARENT_DEPS=["${p.id}"]`);
-      const stageLine = text.split('\n').find(line => line.endsWith('(id=stage-delivery)'));
-      expect(stageLine).toBe('- [current; producer=system] ## W2 阶段任务 按本轮 W 角色合同发布当前计划。 (id=stage-delivery)');
+      const stageLine = text.split('\n').find(line => line.trim().endsWith('(id=stage-delivery)'));
+      // The stage instruction is a demoted list item now (one indent level), so the
+      // assertion compares the content, not the leading whitespace.
+      expect(stageLine?.trim()).toBe('- [current; producer=system] ## W2 阶段任务 按本轮 W 角色合同发布当前计划。 (id=stage-delivery)');
       expect(fakeV.lastRequested).toMatchObject({ assignee: 'w', mode: 'kb' });
       expect([...svc.snapshotSync().runtime.phaseCards.values()].some(receipt => receipt.target.phase === 'w2')).toBe(false);
     } finally { orchestrator?.dispose(); await contract.dispose(); rmSync(dir, { recursive: true, force: true }); }
@@ -2031,16 +2077,17 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(agents.followup).toHaveBeenCalledTimes(1);
       const text = fakeV.lastContext;
       expectV2RoleSections(text);
-      expect(text).toContain('contractVersion=v2; scenario=返工');
+      expect(text).toContain('· 返工');
       expect(text).toContain(`chainId=${chain.id}`);
       expect(text).toContain('chain.status=executing');
       expect(text).toContain(`${rework.id} p/openspec status=blocked`);
       expect(text).toContain('waiting for the approved target clarification');
       expect(text).toContain('Continue only after the target clarification is recorded.');
       expect(text).toContain('### 本轮焦点');
-      expect(text).toContain('MATRIX_NAVIGATION_CUES.v.rework');
-      expect(text).toContain('导航提示（仅定位，不代表状态或授权）');
-      expect(text).toContain('sourceField=MATRIX_NAVIGATION_CUES.v.rework');
+      // 导航提示与 cue id 已从渲染里删除（§18.7 P10）：它们是审计定位符，
+      // 不是角色需要的状态事实；重跑场景仍由 identity 的「返工」标签表达。
+      expect(text).not.toContain('导航提示');
+      expect(text).not.toContain('sourceField=');
       expect(text).toContain('Missing approved state transition');
       expect(text).toContain('approved target target-a');
       expect(text).toContain(`system-recorded review/failed event seq=${reviewFailure.seq}`);
@@ -2218,7 +2265,7 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(agents.followup).toHaveBeenCalledTimes(1);
       const text = fakeV.lastContext as string;
       expectV2RoleSections(text);
-      expect(text).toContain('contractVersion=v2; scenario=返工');
+      expect(text).toContain('· 返工');
       expect(text).toContain('issue ref=old-resolved-ref status=unknown');
       expect(text).toContain('metadata claims resolved=true');
       expect(text).not.toContain('Resolved issue must not reopen');
@@ -2255,13 +2302,16 @@ describe('V2 orchestration prompt construction from persisted stage facts', () =
       expect(orchMap.get(chain.id)?.reopenConsumedSeq).toBe(reopened.seq);
       const text = fakeV.lastContext;
       expectV2RoleSections(text);
-      expect(text).toContain('contractVersion=v2; scenario=续跑');
+      expect(text).toContain('· 续跑');
       expect(text).toContain('chain.status=executing');
       expect(text).toContain('phase=p');
       expect(text).toContain('waitingOn=chain/reopened');
-      expect(text).toContain(`event:${reopened.seq}`);
+      expect(text).toContain(`eventSeq=${reopened.seq}`);
       expect(text).toContain('Human approved resuming from the saved P phase.');
       expect(text).toContain('NEXT_TASK_ASSIGNEE=p MODE=openspec');
+      // The saved phase does not imply that a prior model prompt is present.
+      // V must still see that this phase has no prerequisite delivery.
+      expect(text).toContain('No semantic parent delivery is required for this phase.');
     } finally {
       orchestrator?.dispose();
       await contract.dispose();
@@ -2958,7 +3008,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       await svc.approveSpecCard(card.id, 'human');
       await orch.wakeV(chain.id); // p 阶段触发 getVAgent → create 带 setup
       // setup 被调用 → waterfall 已注册（fake agents 未调用 setup 时此断言失败）
-      expect([...listeners.keys()].sort()).toEqual(['agent/pre-step', 'agent/request']);
+      expect([...listeners.keys()].sort()).toEqual(['agent/pre-step', 'agent/request', 'tools/pre-execute']);
       const requestListener = listeners.get('agent/request') as (
         payload: unknown, next: () => Promise<Record<string, unknown>>,
       ) => Promise<Record<string, unknown>>;
@@ -3156,7 +3206,7 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('stall>0 的重唤醒上下文带 rewake-nonce（变请求指纹防缓存再命中）', async () => {
+  it('stall>0 的重唤醒上下文不带缓存破坏标记（缓存前缀必须稳定）', async () => {
     const { svc, dir, chain, card } = await freshChain();
     try {
       await svc.approveSpecCard(card.id, 'human');
@@ -3169,8 +3219,34 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
         await vi.advanceTimersByTimeAsync(6_000); // 触发第 1 次 rewake
         await (orch.wakeV as unknown as { flush?: () => Promise<void> }).flush?.(); // 无此 API → no-op（brief 适配：fake timers 下不能换 setTimeout(0)）
       } finally { vi.useRealTimers(); }
-      expect(fakeV.lastContext).toContain('rewake-nonce:');
+      expect(orchMap.get(chain.id)!.stallCount).toBeGreaterThan(0);
+      const rendered = String(fakeV.lastContext);
+      expect(rendered).not.toContain('cache-busting wake marker');
+      expect(rendered).not.toMatch(/rewake[-_]nonce/i);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('worker body 交付段是自由文本，不强制小标题顺序', async () => {
+    const contract = attentionContractFixture();
+    const { svc, store, dir, chain, card } = await freshContractV2Chain(contract.code.worktreeDir);
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, store, chain.id);
+      const producer = await createV2FixturePhaseCard(svc, chain.id, 'p', 'Approved plan source');
+      await appendV2AdoptedPlan(svc, chain.id, contract, producer.id);
+      const state = await svc.snapshot();
+      const orch: ChainOrchestration = {
+        chainId: chain.id, phase: 'd', sessionId: null, waitingOn: null, stallCount: 0,
+      };
+      const text = buildDirectV2VContext(state, chain.id, 'd', orch);
+      expect(text).not.toContain('headings, in order');
+      expect(text).not.toContain('本轮任务 → 依据与边界');
+      expect(text).toContain('Worker task body is free-form text');
+      expect(state.specCards.get(card.id)).toBeDefined();
+    } finally {
+      await contract.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

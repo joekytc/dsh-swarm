@@ -72,9 +72,6 @@ export declare class VOrchestrator {
     /** 链级看门狗重唤醒入口（Dispatcher 防线①）：复用 wakeV（同链并发合并/补跑幂等内建）。 */
     wake(chainId: string): Promise<void>;
     private wakeVInner;
-    /** 阻塞复核幂等判定：任务最近一次 task/blocked 之后已存在 [blocked-review] 开头的评论。
-     *  注：at 为 Date.now() 毫秒精度，block 与评论可能同毫秒（测试/快路径实测碰撞）→ 用 seq 比较（确定性）。 */
-    private hasBlockReview;
     private advance;
     /**
      * Open the orchestration round of the current phase.

@@ -5,7 +5,7 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, KanbanEvent, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import type { RoleContractView } from '../domain/role-contract.js';
-import { renderRoleContract } from './contract-context.js';
+import { renderCardFacts } from './contract-context.js';
 import { handleReviewCompletion } from './review-convergence.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
@@ -15,7 +15,7 @@ import { buildRepoSlug } from '../domain/memory.js';
 import { toolArgs, toolName, replayModel, turnEndOf } from './session-events.js';
 import { classifyTurnError, describeConfigError } from './agent-runner.js';
 import type { AgentModelOptions } from './model-candidates.js';
-import { getVAgent, sessionEventsOf, type AgentLike } from './v-session.js';
+import { blockReviewState, getVAgent, runVBlockedReview, sessionEventsOf, type AgentLike } from './v-session.js';
 import {
   R20_PHASE_EXPECT,
   R20_PHASE_ORDER,
@@ -405,7 +405,7 @@ export function buildV2VContext(input: {
           ? 'No worker task body is created in this turn; comment only on blocked tasks.'
           : phase === 'p' || phase === 'pt'
             ? `${phase.toUpperCase()} task body states the objective, scope, task-specific constraints and acceptance references. Do not copy V delivery keys, schemas, examples or delivery rules; the role receives its own contract from the system. Use current facts above; keep unknown values explicit.`
-            : 'Worker task body headings, in order: 本轮任务 → 依据与边界 → 交付与受阻处理. Use the current facts above; keep unknown values explicit.', [`phase:${phase}`]),
+            : 'Worker task body is free-form text; structure comes from the system segments. Use the current facts above; keep unknown values explicit.', [`phase:${phase}`]),
         vEntry('stage-delivery', phaseInstruction || 'stage-specific delivery instruction=unknown', [`phase:${phase}`]),
         ...(!blockedReview && ptSuggestions.length > 0
           ? [vEntry('pt-nonblocking-advice', `## 评审遗留建议（PT 评审 pass 留档，非阻塞；原文完整复制进 D 卡 body 末尾「评审遗留建议」节，不得删改省略）\n${formatIssues(ptSuggestions)}`, ['review:pt-pass'], 'agent', 'unknown')]
@@ -417,14 +417,15 @@ export function buildV2VContext(input: {
       upstream: parentEntries.length > 0 ? parentEntries : [vEntry('no-parent', 'No semantic parent delivery is required for this phase.', [`phase:${phase}`])],
       issues, bindings, errorRoutes: [], recovery, revisions: { active: [], pending: [] },
       deliveryContext: { phase: 'v', items: [], featurePushRequired: policy.body.featurePushRequired, roleBindings: bindings },
+      // V's own view carries no bound card (taskId is null), so it has no
+      // completion rejection of its own to read. Worker rejections reach V as
+      // orchestration facts, not as this card's rejection history.
+      recentRejections: [],
     },
     task: [
       vEntry('chain-state', `chain.status=${chain.status}; chainId=${chainId}`, [`chain:${chainId}`]),
       vEntry('orchestration-state', `orchestration.phase=${phase}; waitingOn=${orch.waitingOn ?? 'unknown'}; sessionId=${orch.sessionId ?? 'unknown'}`, [`orchestration:${chainId}`]),
       vEntry('current-task', `current stage=${phase}; current tasks=${currentPhaseTasks.join(' | ') || 'none'}; ${planTask}`, [`phase:${phase}`, ...currentPhaseTasks.map(task => `task:${task.split(' ')[0]}`)]),
-      ...((orch.stallCount ?? 0) > 0
-        ? [vEntry('rewake-nonce', `rewake-nonce: ${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}; this is a cache-busting wake marker, not task data.`, [`orchestration:${chainId}`])]
-        : []),
       vEntry('allowed-action', actionText, [`phase:${phase}`]),
       ...blockedEntries,
       vEntry('pt-reason', ptReason ? `P pt_decision.reason=${JSON.stringify(ptReason)}` : 'P pt_decision.reason=not applicable to this phase', [`phase:${phase}`], ptReason ? 'agent' : 'system', ptReason ? 'unknown' : 'current'),
@@ -435,7 +436,9 @@ export function buildV2VContext(input: {
     ],
     specCard, policy, plan: planProjection, ...(publication ? { publication } : {}),
   });
-  return renderRoleContract(view);
+  // The current phase and prerequisites may differ from the previous wake,
+  // or its prompt may have been compacted. Reload facts alongside recovery.
+  return renderCardFacts(view);
 }
 
 export class VOrchestrator {
@@ -687,13 +690,17 @@ export class VOrchestrator {
     // 阻塞复核 pass（全量阻塞恢复）：链上有 status=blocked 且尚无 [blocked-review] 复核评论的任务
     // → 向 V 发一轮阻塞复核（本轮 V 唯一动作），V 用 kanban_comment 以 [blocked-review] 开头逐一
     // 评论给方向后待命；无此类任务则正常推进。扩展为所有 blocked（含 kb-insufficient 等），
-    // 幂等由 hasBlockReview 保证（每次阻塞至多一轮复核评论，blocked→unblocked→再 blocked
-    // 因新 block 事件 seq 更新才重新评论）。置于阶段门控之前：即使规格卡未批准（planning/draft），
-    // 阻塞也可复核（恢复不依赖批准）。
-    const blockedReview = [...state.tasks.values()].filter((t) => {
-      if (t.chainId !== chainId || t.status !== 'blocked') return false;
-      return !this.hasBlockReview(state, t);
-    });
+    // 每次阻塞最多一条复核评论，只有新的 task/blocked 事件才开启下次复核。
+    // 置于阶段门控之前，阻塞复核无需等待规格卡批准。
+    const blockedReview: Task[] = [];
+    const blockEpochs = new Map<string, number>();
+    for (const task of state.tasks.values()) {
+      if (task.chainId !== chainId || task.status !== 'blocked') continue;
+      const { blockSeq, reviewed } = blockReviewState(state, task.id);
+      if (reviewed) continue;
+      blockedReview.push(task);
+      blockEpochs.set(task.id, blockSeq);
+    }
     if (blockedReview.length > 0) {
       const blockedExpect = R20_PHASE_EXPECT[orch.phase];
       const context = blockedExpect
@@ -712,8 +719,8 @@ export class VOrchestrator {
         })
         : (() => { throw new Error(`v2 blocked-review phase binding missing: ${orch.phase}`); })();
       const agent = await getVAgent({ ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider, defaultModel: this.defaultModel, wiki: this.wiki }, orch);
-      agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
-      await agent.whenIdle();
+      await runVBlockedReview(agent,
+        { role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } }, blockEpochs);
       return; // 本轮 V 唯一动作是阻塞复核，不再推进阶段
     }
 
@@ -1163,15 +1170,6 @@ export class VOrchestrator {
       // 建卡后停止本轮，等本阶段完成事件推进下一阶段（不跨阶段并行建卡）
       return;
     }
-  }
-
-  /** 阻塞复核幂等判定：任务最近一次 task/blocked 之后已存在 [blocked-review] 开头的评论。
-   *  注：at 为 Date.now() 毫秒精度，block 与评论可能同毫秒（测试/快路径实测碰撞）→ 用 seq 比较（确定性）。 */
-  private hasBlockReview(state: BoardState, t: { id: string }): boolean {
-    const lastBlockSeq = [...state.events].reverse().find((e) => e.taskId === t.id && e.kind === 'task/blocked')?.seq ?? -1;
-    return state.events.some((e) =>
-      e.taskId === t.id && e.kind === 'task/commented' && e.seq > lastBlockSeq &&
-      String(e.payload['body'] ?? '').startsWith('[blocked-review]'));
   }
 
   private advance(phase: VPhase): VPhase {
