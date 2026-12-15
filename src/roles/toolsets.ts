@@ -15,6 +15,7 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
 import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
+import { roleForTask } from '../dispatcher/contract-view.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { BASH_WRITE_RE, CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
@@ -445,7 +446,7 @@ function safeKeys(ctx: unknown): string {
   try { return Object.keys(ctx as object).slice(0, 12).join(','); } catch { return '<unkeyed>'; }
 }
 
-// w 在 V2 里拆成 w2/w3；工具层不带 mode，无法判定具体阶段，故返回 undefined 走降级文案。
+// The unbound W surface has no phase. A bound V2 W card uses the same phase resolver as its descriptor.
 export function roleDescriptorKey(role: Role): RoleContractRole | undefined {
   switch (role) {
     case 'v': return 'v';
@@ -468,7 +469,6 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
   const caller = (exec?: ToolExecContext): ToolCaller => exec === undefined
     ? { actor: role, boundTaskId: deps.taskId } // Bare direct-call compatibility for tests.
     : resolveCaller(exec, deps.taskId, agentCtx);
-  const allKanban = buildKanbanTools(deps.kanban, caller, undefined, roleDescriptorKey(role));
   const resolvedRegistry = resolveToolRegistry(agentCtx);
   const getAgentService = (agentCtx as { get?: (name: string) => unknown }).get;
   const publication = (typeof getAgentService === 'function' ? getAgentService.call(agentCtx, 'kanban') : undefined) as {
@@ -541,7 +541,11 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     throw new Error('[dsh-swarm] tool registry unavailable — role=' + role + ' task=' + (deps.taskId ?? '-') + ' ctxKeys=' + safeKeys(agentCtx));
   }
 
-  for (const tool of allKanban) {
+  const descriptorRole = role === 'w' && taskState && currentTask?.assignee === 'w'
+    && taskChain?.executionContractVersion === 2
+    ? roleForTask(taskState, currentTask)
+    : roleDescriptorKey(role);
+  for (const tool of buildKanbanTools(deps.kanban, caller, undefined, descriptorRole)) {
     const name = (tool as { name?: string }).name;
     if (name && want.has(name)) registry.register(tool);
   }

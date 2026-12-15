@@ -19,6 +19,8 @@ type Tool = { name: string; execute(args: unknown, exec?: unknown): Promise<unkn
 const roles = ['p', 'pt', 'dt', 'w', 'd', 'v'] as const;
 const execution = (preset = 'swarm') => ({ agent: { session: { header: { agentPreset: preset, cwd: '/repo' } } } });
 const mainOnly = ['planning_checklist_save', 'planning_capability_install', 'planning_learning_save', 'planning_memory_recall', 'kanban_route', 'sms_send', 'kanban_waive_review', 'kanban_reopen_chain', 'kanban_continue', 'kanban_submit_acceptance', 'spec_card_tdd_preflight', 'spec_card_amend_tdd_plan', 'kanban_approve_tdd_revision'];
+/** Read-only kanban is main-session-only as well: same identity floor, scoped like mainOnly. */
+const mainReadOnly = ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_comment'];
 
 describe('tool execution identity authorization floor', () => {
   let dir: string;
@@ -245,14 +247,16 @@ describe('tool execution identity authorization floor', () => {
     let cleanup: (() => void) | undefined;
     const lifecycle = { ...ctx, effect: (fn: () => () => void) => { cleanup = fn(); }, on: (name: string, fn: (event: { agent: unknown; source?: string }) => void) => { listeners.set(name, fn); return () => {}; } };
     registerMainSessionTools(lifecycle as never, config as never);
-    expect(mainOnly.filter((name) => tools.has(name))).toEqual([]);
+    const scopedNames = [...mainOnly, ...mainReadOnly];
+    expect(scopedNames.filter((name) => tools.has(name))).toEqual([]);
     const own = new Map<string, Tool>();
     const agent = { ...execution().agent, ctx: { tools: registry(own) } };
     const created = listeners.get('agent/created')!;
     await created({ agent, source: 'fresh' });
-    expect(mainOnly.filter((name) => own.has(name))).toEqual(mainOnly);
+    expect(scopedNames.filter((name) => own.has(name))).toEqual(scopedNames);
+    const boundSize = own.size;
     await created({ agent, source: 'resume' }); await created({ agent, source: 'compaction' });
-    expect(own.size).toBe(mainOnly.length);
+    expect(own.size).toBe(boundSize);
     const roleTools = new Map<string, Tool>();
     await created({ agent: { ...execution('kanban-p').agent, ctx: { tools: registry(roleTools) } }, source: 'fresh' });
     expect(roleTools.size).toBe(0);
@@ -260,7 +264,7 @@ describe('tool execution identity authorization floor', () => {
     expect(own.size).toBe(0);
     listeners.get('agent/disposed')!({ agent });
     await created({ agent, source: 'clear' });
-    expect(own.size).toBe(mainOnly.length);
+    expect(own.size).toBe(boundSize);
     cleanup!();
     expect(own.size).toBe(0);
   });

@@ -1,8 +1,9 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
-import { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { completionPreflightRequiresAuthoritativeGate, KanbanService } from '../domain/kanban-service.js';
 import { describeRoleDelivery, type RoleContractRole } from '../domain/role-contract.js';
+import type { VerificationItem } from '../domain/execution-contract.js';
 import { can } from '../domain/permissions.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
 import { resolveApprovedRepoDir, resolveApprovedTargetBranch } from '../dispatcher/target-repo.js';
@@ -161,36 +162,90 @@ async function assembleTargetBindings(
 }
 
 /**
- * Expand the role completion descriptor into the handoff.metadata key names the
- * model must supply. The names come from the descriptor itself, so the tool
- * schema and the receiving gate cannot drift into two different lists.
+ * A placeholder plan item used only to derive the descriptor's top-level key
+ * names. D/DT descriptors refuse to render without current plan items, while the
+ * top-level names they declare do not depend on item values (only `tdd`'s nested
+ * shape does), so a placeholder keeps the key list derivable at tool-build time
+ * without inventing plan facts.
  */
-export function describeDeliveryKeys(role?: RoleContractRole): { text: string; fallbackReason: string | null } {
-  if (role === undefined) {
-    return { text: 'Delivery keys follow the system-provided role completion descriptor; consult the current plan for required keys.', fallbackReason: 'role-unspecified' };
-  }
+const KEY_DERIVATION_ITEM: VerificationItem = {
+  id: '<plan item id>', obligationIds: [], targetIds: [], method: 'docs-only', layer: '<layer>',
+  runner: null, argv: [], cwd: '.', sourceRefs: [],
+  selection: { kind: 'files', values: [] },
+  expectedAssertions: [], evidenceRequirements: [], gapId: null,
+};
+
+/**
+ * The handoff.metadata key names the role descriptor declares. The names come
+ * from the descriptor itself, so the tool schema and the receiving gate cannot
+ * drift into two different lists.
+ */
+export function deliveryKeyNames(role: RoleContractRole): { names: readonly string[]; fallbackReason: string | null } {
   try {
-    const descriptor = describeRoleDelivery(role, { phase: role, items: [], featurePushRequired: false });
-    const required = descriptor.schema.required ?? [];
-    const declared = Object.keys(descriptor.schema.properties ?? {});
-    return {
-      text: 'Delivery keys (handoff.metadata top level; derived from describeRoleDelivery for ' + role + '): required=[' + required.join(', ') + ']; declared=[' + declared.join(', ') + '].',
-      fallbackReason: null,
-    };
+    const descriptor = describeRoleDelivery(role, { phase: role, items: [KEY_DERIVATION_ITEM], featurePushRequired: false });
+    return { names: Object.keys(descriptor.schema.properties ?? {}), fallbackReason: null };
   } catch (error) {
+    return { names: [], fallbackReason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * L1 declaration of one D delegation value: structure only. The four T12 keys
+ * and their container types are declared so a wrong container or a missing key
+ * is rejected before dispatch, while everything inside them is validated by the
+ * D receiver against the same descriptor (`delegationSchema` in
+ * `src/domain/role-contract.ts`). Field-level prose stays in the descriptor;
+ * repeating it here only duplicated the payload the model already receives.
+ */
+const DELEGATION_L1_SCHEMA: ParameterPropertySpec = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    packages: { type: 'array', required: true },
+    attempts: { type: 'array', required: true },
+    recovery: { type: 'object', required: true, additionalProperties: true },
+    takeover: { type: 'object', required: true, additionalProperties: true },
+  },
+};
+
+/**
+ * The `metadata` parameter.
+ *
+ * Key names come from the role descriptor; values stay unconstrained at L1
+ * (`type: 'json'`) because the receiving gate validates them against that same
+ * descriptor and reports the field path, expectation and fix. Declaring a closed
+ * object is what stops the schema from inviting keys the gate then rejects.
+ *
+ * `delegation` is declared for `d` only: no other role delivers it, and the
+ * closed object would reject it there anyway.
+ *
+ * A toolset built without a role binding cannot know the key set, so that object
+ * stays open and the receiver stays the single authority. In production only the
+ * W toolset reaches this path, and W completion derives page_path/kb_url/
+ * publication from the durable publication record.
+ */
+function buildMetadataParameter(role?: RoleContractRole): ParameterPropertySpec {
+  if (role === undefined) {
     return {
-      text: 'Delivery keys for ' + role + ' follow the system-provided completion descriptor and its current-plan items; the descriptor needs a live plan and cannot be expanded here.',
-      fallbackReason: error instanceof Error ? error.message : String(error),
+      type: 'object', additionalProperties: true,
+      description: 'Handoff metadata; fields are defined by the role completion descriptor (kanban_completion_descriptor). No role binding here, so the object stays open and the receiver names any rejected field. Pass the object itself, never a JSON-encoded string.',
     };
   }
+  const properties: ParameterSchemaSpec = {};
+  for (const name of deliveryKeyNames(role).names) {
+    if (name === 'delegation') continue;
+    properties[name] = { type: 'json' };
+  }
+  if (role === 'd') properties['delegation'] = DELEGATION_L1_SCHEMA;
+  return {
+    type: 'object', additionalProperties: false,
+    description: 'Handoff metadata; fields are defined by the role completion descriptor (kanban_completion_descriptor). Pass the object itself, never a JSON-encoded string.',
+    properties,
+  };
 }
 
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
 export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole) {
-  const deliveryKeys = describeDeliveryKeys(role).text;
-  const pCompletionShapeHint = role === 'p'
-    ? ' For execution-contract-v2 P, execution_plan.bootstrap must be an array (use [] when no bootstrap is planned); pt_risk.items must name each of the six risk categories exactly once; pt_risk.lowRisk must declare goalClear/localized/noSharedImpact/verificationSufficient/noImportantUnknown plus a non-empty reason; pt_decision.needed must agree with pt_risk and pt_decision.reason must be non-empty.'
-    : '';
+  const metadataParameter = buildMetadataParameter(role);
   return [
     defineTool({
       name: 'kanban_show',
@@ -329,72 +384,9 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         taskId: { type: 'string', required: true },
         summary: { type: 'string', required: true, description: 'Human-readable completion summary' },
         dryRun: { type: 'boolean', description: 'Check completion fields without completing or advancing the task. A passing preflight does not run the formal quality gate or guarantee completion.' },
-        // metadata 用官方 object schema（2026-09-21：{type:'json'} 不施加约束，模型双重编码字符串静默
-        // 穿透到 delivery 闸才爆出误导性 "delivery required"——open object = 必须对象、键值任意，字符串
-        // 由运行时 ToolArgsError "must be an object" 单轮拦截。additionalProperties 必填（DSL 硬规则）。
-        metadata: { type: 'object', additionalProperties: true, description: deliveryKeys + pCompletionShapeHint + ' Pass metadata as an object. The current role descriptor defines its fields and evidence requirements.', properties: {
-          // L1 工具层：delegation 对象形态声明（宿主 dsh-tools 运行时递归校验对象类型/必填键/未声明键）。
-          // 形状与总计划 v1.1 T12 的 `delegation: { packages, attempts, recovery, takeover }` 一致，
-          // 与 D 角色合同的 descriptor（src/domain/role-contract.ts 的 delegationSchema）同源：
-          // 工具层只挡结构错，值域与语义由 L2 接收器（kanban-service.completeTask）用同一份合同校验。
-          delegation: {
-            type: 'object', additionalProperties: false,
-            description: 'D(execute) 串行委派留痕（可选；提供即严格校验）：按实际独立边界划分的 packages、逐包子代理 attempts、委派故障恢复 recovery、以及 D 接手 takeover。不接受额外键。',
-            properties: {
-              packages: {
-                type: 'array', required: true,
-                description: '按实际独立实现与验证边界划分的任务包；不从任务条数猜包数。',
-                items: {
-                  type: 'object', additionalProperties: false,
-                  properties: {
-                    id: { type: 'string', required: true, description: '包标识，唯一。' },
-                    itemIds: { type: 'array', required: true, items: { type: 'string' }, description: '本包覆盖的当前计划验证项 id。' },
-                    dependsOn: { type: 'array', required: true, items: { type: 'string' }, description: '前置包 id；按依赖顺序串行。' },
-                    basisRefs: { type: 'array', required: true, items: { type: 'string' }, description: '划包依据的引用。' },
-                  },
-                },
-              },
-              attempts: {
-                type: 'array', required: true,
-                description: '逐包子代理尝试记录；sequence 从 1 连续递增，同一时刻只能有一个活动子代理。',
-                items: {
-                  type: 'object', additionalProperties: false,
-                  properties: {
-                    sequence: { type: 'integer', required: true, description: '从 1 连续的序号。' },
-                    attemptId: { type: 'string', required: true, description: '尝试标识，唯一。' },
-                    packageId: { type: 'string', required: true, description: '本尝试所属的包 id。' },
-                    status: { type: 'string', required: true, enum: ['unsupported-effort', 'started', 'completed', 'failed', 'stopped'], description: '尝试状态。' },
-                    childTaskId: { type: 'string', description: '子代理任务 id；unsupported-effort 时不提供。' },
-                    effort: { type: 'string', description: '本次使用的推理程度。' },
-                    evidenceRefs: { type: 'array', required: true, items: { type: 'string' }, description: '本次尝试的证据引用。' },
-                    partialChangeRefs: { type: 'array', required: true, items: { type: 'string' }, description: '本次尝试留下的部分改动引用。' },
-                    selfCheckRefs: { type: 'array', required: true, items: { type: 'string' }, description: '本包自检证据引用；completed 时必填。' },
-                  },
-                },
-              },
-              recovery: {
-                type: 'object', required: true, additionalProperties: false,
-                description: '委派故障恢复事实；无故障时 status=not-required 且不带证据。',
-                properties: {
-                  status: { type: 'string', required: true, enum: ['not-required', 'recovered', 'exhausted'], description: '恢复状态。' },
-                  basisRefs: { type: 'array', required: true, items: { type: 'string' }, description: '恢复依据引用。' },
-                  evidenceRefs: { type: 'array', required: true, items: { type: 'string' }, description: '恢复证据引用。' },
-                  supportedEffort: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '恢复后支持的推理程度；未恢复时为 null。' },
-                },
-              },
-              takeover: {
-                type: 'object', required: true, additionalProperties: false,
-                description: 'D 接手事实；仅在恢复耗尽且 D 直接接手时为 taken-over。',
-                properties: {
-                  status: { type: 'string', required: true, enum: ['not-taken-over', 'taken-over'], description: '是否由 D 接手。' },
-                  packageIds: { type: 'array', required: true, items: { type: 'string' }, description: '由 D 接手完成的包 id。' },
-                  evidenceRefs: { type: 'array', required: true, items: { type: 'string' }, description: '接手证据引用。' },
-                  preservedChangeRefs: { type: 'array', required: true, items: { type: 'string' }, description: '已保留的部分改动引用。' },
-                },
-              },
-            },
-          },
-        } },
+        // metadata 声明：键名来自角色 descriptor，值域交给接收器按同一份 descriptor 校验。
+        // additionalProperties:false 让"未声明键"在 L1 就被拒，而不是先邀请再被 L2 拒绝。
+        metadata: metadataParameter,
       },
       output: { schema: { type: 'json' }, render: (args, value) => {
         const result = value as { id?: unknown; status?: unknown };

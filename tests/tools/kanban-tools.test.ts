@@ -249,29 +249,69 @@ describe('kanban tools', () => {
     const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { execute(args: unknown): Promise<unknown> };
     await expect(t.execute({ taskId: 't_x', summary: 's', metadata: '{"artifacts_path":"/x","pt_decision":{"needed":false}}' })).rejects.toThrow(/"metadata" must be an object/);
   });
-  it('kanban_complete: schema L1——字符串 metadata 被参数校验拦截、对象放行（validateJsonSchemaValue 同源）', () => {
-    const tools = buildKanbanTools(svc(), () => ({ actor: 'p' as Actor }));
-    const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { parameters: Parameters<typeof validateJsonSchemaValue>[0] };
-    const bad = validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: '{"artifacts_path":"/x"}' }, '');
-    expect(bad.join('; ')).toMatch(/metadata.*must be an object/);
-    const ok = validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { artifacts_path: '/x', pt_decision: { needed: false } } }, '');
-    expect(ok).toEqual([]);
-    const schema = t.parameters as unknown as { properties?: { metadata?: { description?: string } } };
-    expect(schema.properties?.metadata?.description).toContain('Delivery keys follow the system-provided role completion descriptor');
+  it('kanban_complete: metadata schema 按角色 descriptor 声明键名——非 d 角色不含 delegation', () => {
+    const metaOf = (role?: 'p' | 'pt' | 'd' | 'dt' | 'v' | 'w2' | 'w3') => {
+      const tools = buildKanbanTools(svc(), () => ({ actor: (role ?? 'p') as Actor }), undefined, role);
+      const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
+        parameters: { properties: { metadata: { additionalProperties?: boolean; properties?: Record<string, unknown> } } };
+      };
+      return t.parameters.properties.metadata;
+    };
+    // 声明键名集合 == 角色 descriptor 的顶层键名集合（delegation 归 d）。
+    const declared = (role: 'p' | 'pt' | 'd' | 'dt' | 'v' | 'w2' | 'w3') => Object.keys(metaOf(role).properties ?? {}).sort();
+    expect(declared('p')).toEqual(['artifacts_path', 'checklist_contract', 'execution_plan', 'pt_decision', 'pt_risk']);
+    expect(declared('pt')).toEqual(['artifacts_path', 'reviewPage', 'review_evidence']);
+    expect(declared('dt')).toEqual(['reviewMode', 'review_evidence']);
+    expect(declared('v')).toEqual(['goal', 'increment']);
+    expect(declared('w2')).toEqual(['kb_url', 'page_path', 'publication']);
+    expect(declared('w3')).toEqual(['kb_url', 'page_path', 'publication', 'report']);
+    expect(declared('d')).toEqual([
+      'branch', 'changed_files', 'commit_hash', 'delegation', 'no_code_change',
+      'package_assessment', 'push', 'tdd', 'worktree_dir',
+    ]);
+    // 非 d 角色不声明 delegation；d 角色才声明。
+    for (const role of ['p', 'pt', 'dt', 'v', 'w2', 'w3'] as const) {
+      expect(metaOf(role).properties).not.toHaveProperty('delegation');
+      expect(metaOf(role).additionalProperties).toBe(false);
+    }
+    expect(metaOf('d').properties).toHaveProperty('delegation');
+    expect(metaOf('d').additionalProperties).toBe(false);
+    // The unbound tool cannot infer a role; the receiver still validates against the bound task.
+    expect(metaOf(undefined).additionalProperties).toBe(true);
   });
 
-  // 新旧语义对照（总计划 v1.1 T12 Interfaces 行）：
-  //   旧形状 = { packages: integer, subagents: integer, reason?: string }（v1 派工规模计数留痕）
-  //   新形状 = { packages: Package[], attempts: Attempt[], recovery: Recovery, takeover: Takeover }
-  // T12 明确「Produces D delivery 中的 `delegation: { packages, attempts, recovery, takeover }`」，
-  // 且全文检索 `subagents` 在总计划中 0 次命中。旧形状保留在 v1 链，由 executionContractVersion 分流；
-  // 工具层在 v2 链上必须放行新形状，否则 D 按正式合同交付会在工具边界被拒。
-  it('kanban_complete: L1 schema 声明 metadata.delegation 为 T12 形状（packages/attempts/recovery/takeover）', () => {
-    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
+  it('kanban_complete: 封闭 metadata 拒绝未声明键，descriptor 声明的键全部放行', () => {
+    const toolOf = (role: 'p' | 'd') => buildKanbanTools(svc(), () => ({ actor: role as Actor }), undefined, role)
+      .find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
+        parameters: Parameters<typeof validateJsonSchemaValue>[0];
+      };
+    const p = toolOf('p');
+    const check = (params: Parameters<typeof validateJsonSchemaValue>[0], metadata: unknown) =>
+      validateJsonSchemaValue(params, { taskId: 't', summary: 's', metadata }, '').join('; ');
+    // descriptor 声明的键：L1 放行（值域由接收器按同一份 descriptor 校验）。
+    expect(check(p.parameters, { artifacts_path: '/x', pt_decision: { needed: false } })).toBe('');
+    // 未声明键与 delegation 在 p 上被 L1 拒（旧 schema 的 open object 会放行，随后被接收器拒）。
+    expect(check(p.parameters, { artifacts_path: '/x', delegation: {} }))
+      .toMatch(/metadata\.delegation" is not a declared property/);
+    expect(check(p.parameters, { kb_url: 'x' })).toMatch(/metadata\.kb_url" is not a declared property/);
+    // d 角色声明 delegation，且其容器类型在 L1 就挡住结构错。
+    const d = toolOf('d');
+    expect(check(d.parameters, { delegation: 'packages' })).toMatch(/metadata\.delegation" must be an object/);
+    expect(check(d.parameters, { delegation: { packages: [] } }))
+      .toMatch(/missing required property "metadata\.delegation\.attempts"/);
+    expect(check(d.parameters, { delegation: { packages: [], attempts: [], recovery: {}, takeover: {}, extra: 1 } }))
+      .toMatch(/metadata\.delegation\.extra" is not a declared property/);
+  });
+
+  // T12 形状 = { packages, attempts, recovery, takeover }；旧 v1 形状（packages: integer,
+  // subagents: integer, reason?: string）在 v2 工具面上不得同时为真。工具层只挡容器类型与
+  // 缺键/额外键，字段级值域与语义由 L2 接收器用同一份 D descriptor 校验（L1 不重复枚举字段）。
+  it('kanban_complete: L1 只声明 delegation 的 T12 容器形状，字段值域留给接收器', () => {
+    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }), undefined, 'd');
     const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
-      parameters: { properties: { metadata: { properties: { delegation: {
-        additionalProperties?: boolean; required?: string[]; description?: string;
-        properties: Record<string, { type?: string; required?: boolean; items?: { properties?: Record<string, unknown> } }>;
+      parameters: Parameters<typeof validateJsonSchemaValue>[0] & { properties: { metadata: { properties: { delegation: {
+        additionalProperties?: boolean; required?: string[];
+        properties: Record<string, { type?: string }>;
       } } } } };
     };
     const delegation = t.parameters.properties.metadata.properties.delegation;
@@ -279,8 +319,7 @@ describe('kanban tools', () => {
     expect(delegation.additionalProperties).toBe(false);
     // DSL 的 property 级 `required: true` 在 dsh-tools 编译期收敛为对象级 required 数组
     // （runSchemaCompiler property-map-tail），故此处按编译产物断言必填键。
-    expect(delegation.required).toEqual(expect.arrayContaining(['packages', 'attempts', 'recovery', 'takeover']));
-    expect(delegation.required).toHaveLength(4);
+    expect(delegation.required).toEqual(['packages', 'attempts', 'recovery', 'takeover']);
     expect(delegation.properties.packages.type).toBe('array');
     expect(delegation.properties.attempts.type).toBe('array');
     expect(delegation.properties.recovery.type).toBe('object');
@@ -288,28 +327,14 @@ describe('kanban tools', () => {
     // 旧形状的键不再出现在 v2 工具 schema 上（否则两套形状同时为真）。
     expect(delegation.properties.subagents).toBeUndefined();
     expect(delegation.properties.reason).toBeUndefined();
-  });
-
-  // 新旧语义对照：旧形状 { packages: integer, subagents: integer, reason? } 改为总计划 v1.1 T12 的
-  // { packages: Package[], attempts: Attempt[], recovery: Recovery, takeover: Takeover }。
-  // 断言强度不减：类型错/缺键/额外键仍被拒，且旧形状现在被明确拒绝（两套形状不得同时为真）。
-  it('kanban_complete: L1 用同源 validateJsonSchemaValue 校验 delegation（T12 形状）——类型错/缺键/额外键被拒，合法放行', () => {
-    const tools = buildKanbanTools(svc(), () => ({ actor: 'd' as Actor }));
-    const t = tools.find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as { parameters: Parameters<typeof validateJsonSchemaValue>[0] };
-    const check = (delegation: unknown) => validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { delegation } }, '').join('; ');
+    // 合法 T12 值在 L1 放行；同一份值仍由接收器按 descriptor 校验值域（此处不断言接收器）。
     const valid = {
       packages: [{ id: 'package-a', itemIds: ['item-a'], dependsOn: [], basisRefs: ['boundary-a'] }],
       attempts: [],
       recovery: { status: 'not-required', basisRefs: [], evidenceRefs: [], supportedEffort: null },
       takeover: { status: 'not-taken-over', packageIds: [], evidenceRefs: [], preservedChangeRefs: [] },
     };
-    expect(check({ ...valid, packages: '2' })).toMatch(/metadata\.delegation\.packages" must be an array/);
-    expect(check({ ...valid, attempts: undefined })).toMatch(/missing required property "metadata\.delegation\.attempts"/);
-    expect(check({ ...valid, foo: 1 })).toMatch(/metadata\.delegation\.foo" is not a declared property/);
-    // 旧形状的键不再被放行：subagents/reason 不是声明属性。
-    expect(check({ packages: 1, subagents: 0 })).toMatch(/metadata\.delegation\.subagents" is not a declared property/);
-    expect(check(valid)).toBe('');
-    expect(validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { changed_files: ['a.ts'] } }, '')).toEqual([]);
+    expect(validateJsonSchemaValue(t.parameters, { taskId: 't', summary: 's', metadata: { delegation: valid } }, '')).toEqual([]);
   });
 
   it('kanban_list summary by default with limit/page and full=true for whole tasks', async () => {

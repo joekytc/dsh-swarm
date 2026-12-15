@@ -990,8 +990,10 @@ async function registeredWLocalWithPublication() {
           assignee: 'w',
           mode: 'kb',
           status: 'running',
+          parents: [],
         }]]),
         chains: new Map([['ch_local', { id: 'ch_local', executionContractVersion: 2 }]]),
+        events: [],
       };
     },
   };

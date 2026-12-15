@@ -494,6 +494,14 @@ describe('registerMainSessionTools (ConfigProvider 接线)', () => {
       expect(globalTools.has('spec_card_tdd_preflight')).toBe(false);
       expect(globalTools.has('spec_card_amend_tdd_plan')).toBe(false);
       expect(globalTools.has('kanban_approve_tdd_revision')).toBe(false);
+      // Read-only kanban is main-session-only too: it must never reach the shared
+      // registry, or presets outside swarm/ptc/kanban-* (the host's own `cordis`)
+      // would see tools whose identity check always fails closed.
+      for (const name of ['kanban_show', 'kanban_chain', 'kanban_list', 'kanban_comment']) {
+        expect(globalTools.has(name), name).toBe(false);
+        expect(scopedTools.has(name), name).toBe(true);
+        expect(roleTools.has(name), name).toBe(false);
+      }
 
       await expect(route.execute({ message: false }, { agent })).rejects.toThrow(/本次调用未执行.*按上述字段路径修正对应参数后重新调用/);
       expect((await svc.snapshot()).chains.size).toBe(0);

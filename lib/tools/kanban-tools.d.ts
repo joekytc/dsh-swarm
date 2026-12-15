@@ -4,12 +4,12 @@ import { type RoleContractRole } from '../domain/role-contract.js';
 import type { GetToolCaller } from './tool-caller.js';
 export type { ToolCaller } from './tool-caller.js';
 /**
- * Expand the role completion descriptor into the handoff.metadata key names the
- * model must supply. The names come from the descriptor itself, so the tool
- * schema and the receiving gate cannot drift into two different lists.
+ * The handoff.metadata key names the role descriptor declares. The names come
+ * from the descriptor itself, so the tool schema and the receiving gate cannot
+ * drift into two different lists.
  */
-export declare function describeDeliveryKeys(role?: RoleContractRole): {
-    text: string;
+export declare function deliveryKeyNames(role: RoleContractRole): {
+    names: readonly string[];
     fallbackReason: string | null;
 };
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
