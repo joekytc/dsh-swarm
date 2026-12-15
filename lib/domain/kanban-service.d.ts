@@ -16,6 +16,7 @@ import type { ArtifactRef, RevisionCandidateRecord } from './execution-contract.
 import type { PlanningChecklist } from './planning-checklist.js';
 import type { AcceptanceCandidate, AcceptanceHumanSource, AcceptanceIssueBatch, AcceptanceScenarioResult } from './human-acceptance.js';
 import { type RoleDeliveryContext } from './role-contract.js';
+export type { RecentRejection } from './role-contract.js';
 export type KanbanListener = (event: KanbanEvent) => void;
 /** 首句：trim 后按首个换行或「。？！ 」截断；超长兜底 40 字（需求标题规范化）。 */
 export declare function firstSentence(text: string): string;

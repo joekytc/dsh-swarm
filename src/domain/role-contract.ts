@@ -9,6 +9,7 @@ import { evaluatePtRisk } from './contract-policy.js';
 import { canonicalDigest, type PublicationRecord, type Ref, type VerificationItem } from './execution-contract.js';
 import { DT_ACCEPTANCE_VERDICTS, validateContractReviewResult } from './review-result-validation.js';
 import { noCodeChangeEvidence } from './delivery-evidence.js';
+import type { KanbanEvent } from './types.js';
 export { DT_ACCEPTANCE_VERDICTS } from './review-result-validation.js';
 
 export type RoleContractRole = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'v';
@@ -19,6 +20,24 @@ export interface ContentEntry {
   sourceRefs: readonly string[];
   producer: 'system' | 'agent' | 'user';
   status: 'current' | 'historical' | 'unknown';
+}
+
+/**
+ * One completion rejection as the rejected role reads it.
+ *
+ * A rejection used to exist only as an event, so the role had to re-derive the
+ * rule and the way out from its own transcript. The projection carries both,
+ * because a bare refusal is what sends a model looking for a way around the
+ * gate instead of correcting the delivery.
+ */
+export interface RecentRejection {
+  code: string;
+  fields: readonly string[];
+  /** The rule that rejected the delivery. */
+  rule: string;
+  /** What to do about it on the same task. Never empty. */
+  nextAction: string;
+  attempt: number;
 }
 
 export interface RoleContractView {
@@ -38,6 +57,8 @@ export interface RoleContractView {
   recovery: RoleContractRecovery | null;
   revisions: RoleContractRevisions;
   deliveryContext: RoleDeliveryContext;
+  /** Newest-first rejections of this same task, at most three. */
+  recentRejections: readonly RecentRejection[];
 }
 
 export interface RoleContractIssue {
@@ -1438,4 +1459,58 @@ export function buildDeliverySkeleton(
     }
   }
   return fallback;
+}
+
+const RECENT_REJECTION_LIMIT = 3;
+const RECENT_REJECTION_TEXT_LIMIT = 400;
+
+function boundedText(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return fallback;
+  return trimmed.length > RECENT_REJECTION_TEXT_LIMIT
+    ? trimmed.slice(0, RECENT_REJECTION_TEXT_LIMIT) + '…'
+    : trimmed;
+}
+
+/**
+ * The last few completion rejections of one task, newest first.
+ *
+ * A rejection only existed as an event, so the rejected role had to re-derive
+ * why it was refused from its own transcript. The projection pairs the rule
+ * with the next action for the same reason the gate itself does: a bare
+ * refusal is what pushes a model toward bypassing the gate instead of
+ * correcting the delivery.
+ */
+export function recentRejections(
+  events: readonly KanbanEvent[],
+  taskId: string,
+  limit: number = RECENT_REJECTION_LIMIT,
+): RecentRejection[] {
+  if (limit <= 0) return [];
+  return events
+    .filter(event => event.taskId === taskId && event.kind === 'task/completion-rejected')
+    .slice(-limit)
+    .reverse()
+    .map((event, index) => {
+      const payload = event.payload ?? {};
+      const fields = Array.isArray(payload['fields'])
+        ? [...new Set(payload['fields'].filter((field): field is string => typeof field === 'string' && field.length > 0))]
+        : [];
+      const attempt = typeof payload['attempt'] === 'number' && Number.isFinite(payload['attempt'])
+        ? payload['attempt']
+        : events.filter(candidate => candidate.taskId === taskId && candidate.kind === 'task/completion-rejected').length - index;
+      return {
+        code: boundedText(payload['code'], 'completion-rejected'),
+        fields,
+        rule: boundedText(payload['reason'], 'completion rejected by the delivery gate'),
+        nextAction: boundedText(
+          payload['nextAction'],
+          fields.length > 0
+            ? 'Correct ' + fields.join(', ') + ' and call kanban_complete again on this same task.'
+            : 'Correct the listed fields and call kanban_complete again on this same task.',
+        ),
+        attempt,
+      };
+    });
 }

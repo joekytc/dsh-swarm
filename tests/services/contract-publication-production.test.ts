@@ -252,9 +252,14 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
     kanban: fixture.service, artifacts, mode: 'local',
     ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
   });
-  const tools = new Map<string, { execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+  type RegisteredTool = {
+    name: string;
+    parameters: { properties: { metadata?: { properties?: Record<string, unknown>; additionalProperties?: boolean } } };
+    execute(args: unknown, exec?: unknown): Promise<unknown>;
+  };
+  const tools = new Map<string, RegisteredTool>();
   const ctx = {
-    tools: { register: (tool: { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) => {
+    tools: { register: (tool: RegisteredTool) => {
       tools.set(tool.name, tool);
       return () => tools.delete(tool.name);
     } },
@@ -269,6 +274,8 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
   return {
     root, wiki, publication, artifacts, agent,
+    completionSchema: tools.get('kanban_complete')!.parameters.properties.metadata!,
+    completionDescriptor: () => tools.get('kanban_completion_descriptor')!.execute({}, { agent }),
     publish: async (content: string) => await tools.get('local_w_write')!.execute({
       pagePath: 'model-supplied.md', content,
     }, { agent }) as PublishedToolReceipt,
@@ -399,6 +406,13 @@ describe('trusted v2 publication coordinator', () => {
     const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const tools = await localPublicationTools(fixture);
     const receipt = await tools.publish('# published without a complete echo\n');
+    const descriptor = await tools.completionDescriptor() as { role: string; properties: Record<string, unknown>; required: string[] };
+    expect(descriptor.role).toBe(phase);
+    expect(tools.completionSchema.additionalProperties).toBe(false);
+    expect(Object.keys(tools.completionSchema.properties ?? {}).sort()).toEqual(Object.keys(descriptor.properties).sort());
+    expect(descriptor.required).toEqual([]);
+    const invalid = phase === 'w2' ? 'report' : 'delegation';
+    await expect(tools.complete({ [invalid]: {} })).rejects.toThrow(`"metadata.${invalid}" is not a declared property`);
     await tools.complete({});
     const state = fixture.service.snapshotSync();
     expect(state.tasks.get(fixture.task.id)?.status).toBe('done');

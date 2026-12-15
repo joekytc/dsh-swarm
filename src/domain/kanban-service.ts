@@ -106,12 +106,15 @@ import {
 import {
   buildDeliverySkeleton,
   describeRoleDelivery,
+  recentRejections,
   validatePDeliveryAgainstDescriptor,
   validatePublicationDeliveryAgainstDescriptor,
   validateV2RoleDelivery,
+  type RecentRejection,
   type RoleDeliveryContext,
   type RoleDeliverySchema,
 } from './role-contract.js';
+export type { RecentRejection } from './role-contract.js';
 import { latestRecordedCodeDigest } from './current-review-evidence.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
@@ -151,7 +154,6 @@ function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false
       case 'worktree-unavailable':
       case 'green-infrastructure':
       case 'project-method-source-unreadable':
-      case 'delivery-lint-coverage-unverified':
         return 'environment-unavailable';
     }
   }
@@ -5745,6 +5747,10 @@ export class KanbanService {
           requirementRefs: [...reviewReferences.value.requirementRefs],
           approvedGapIds: [...reviewReferences.value.approvedGapIds],
         } : null,
+        // Why this task was refused last time, as rule + next action. The
+        // rejected role can only correct itself if the refusal it sees names
+        // both the rule and the step that clears it.
+        recentRejections: recentRejections(this.state.events, task.id),
       },
       preflight: { ok: preflight.ok, errors: preflight.errors },
       contractReady: true,

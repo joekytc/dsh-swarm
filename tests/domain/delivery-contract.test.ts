@@ -263,3 +263,70 @@ describe('per-item contract delivery coverage', () => {
     expect(resolveCoverage?.({ phase: 'p', items: [], featurePushRequired: false })).toEqual([]);
   });
 });
+
+describe('delegation contract shape is fail-closed', () => {
+  const items = contractDeliveryFixture().dContext.items;
+  const validDelegation = (): Record<string, unknown> => {
+    const delivery = contractDeliveryFixture().normalSequentialD();
+    return delivery['delegation'] as Record<string, unknown>;
+  };
+  const malformed = (patch: Record<string, unknown>): unknown => ({ ...validDelegation(), ...patch });
+
+  it('accepts a well-formed sequential delegation', () => {
+    expect(deliveryContractModule.validateDelegationContract(validDelegation(), items)).toEqual([]);
+  });
+
+  it('rejects a delegation that is not an object', () => {
+    expect(deliveryContractModule.validateDelegationContract('package-a', items)).toEqual(['delegation must be an object']);
+    expect(deliveryContractModule.validateDelegationContract(null, items)).toEqual(['delegation must be an object']);
+    expect(deliveryContractModule.validateDelegationContract(['package-a'], items)).toEqual(['delegation must be an object']);
+  });
+
+  it('rejects packages that are not an array', () => {
+    expect(deliveryContractModule.validateDelegationContract(malformed({ packages: 'package-a' }), items))
+      .toEqual(['delegation.packages must be an array']);
+  });
+
+  it('rejects attempts that are not an array', () => {
+    expect(deliveryContractModule.validateDelegationContract(malformed({ attempts: { attemptId: 'attempt-a' } }), items))
+      .toEqual(['delegation.attempts must be an array']);
+  });
+
+  it('rejects recovery that is not an object', () => {
+    expect(deliveryContractModule.validateDelegationContract(malformed({ recovery: 'not-required' }), items))
+      .toEqual(['delegation.recovery must be an object']);
+  });
+
+  it('rejects takeover that is not an object', () => {
+    expect(deliveryContractModule.validateDelegationContract(malformed({ takeover: null }), items))
+      .toEqual(['delegation.takeover must be an object']);
+  });
+
+  it('reports every malformed section at once instead of stopping at the first', () => {
+    expect(deliveryContractModule.validateDelegationContract(
+      malformed({ packages: null, attempts: 0, recovery: [], takeover: 'not-taken-over' }),
+      items,
+    )).toEqual([
+      'delegation.packages must be an array',
+      'delegation.attempts must be an array',
+      'delegation.recovery must be an object',
+      'delegation.takeover must be an object',
+    ]);
+  });
+
+  it('names a package entry that is not an object instead of skipping it', () => {
+    const errors = deliveryContractModule.validateDelegationContract(
+      malformed({ packages: ['package-a', validDelegation()['packages']] }),
+      items,
+    );
+    expect(errors).toContain('delegation.packages[0] must be an object');
+  });
+
+  it('names an attempt entry that is not an object instead of skipping it', () => {
+    const errors = deliveryContractModule.validateDelegationContract(
+      malformed({ attempts: ['attempt-a'] }),
+      items,
+    );
+    expect(errors).toContain('delegation.attempts[0] must be an object');
+  });
+});

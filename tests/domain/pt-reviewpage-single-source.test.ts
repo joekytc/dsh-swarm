@@ -215,7 +215,9 @@ describe('PT reviewPage single source through production completion', () => {
     expect(prompt).not.toContain('顶层 reviewPage 是兼容别名');
     expect(JSON.stringify(describeRoleDelivery('pt', fixture.context).schema))
       .toContain('顶层 reviewPage 是兼容别名，权威位置是 review_evidence.reviewPage');
-    expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
+    expect(prompt).toMatch(/交付对象挂载位置：handoff\.metadata/);
+    expect(prompt).toContain('- 交付键：required=[review_evidence]');
+    expect(prompt).toContain('declared=[review_evidence, artifacts_path, reviewPage]');
   });
 
   it('binds the V2 schema location set to the canonical delivery contract', async () => {

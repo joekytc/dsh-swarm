@@ -72,7 +72,14 @@ export declare function validateReviewReferences(review: Pick<ReviewResult, 'evi
 export declare function validateReviewReferences(review: unknown, available: unknown): string[];
 /** Derives evidence obligations independently; an approved gap never covers another item. */
 export declare function deriveDeliveryCoverage(context: DeliveryContext): readonly DeliveryItemCoverage[];
-/** Checks ordered delegation events against the current plan item boundaries. */
+/**
+ * Checks ordered delegation events against the current plan item boundaries.
+ *
+ * A malformed delegation is reported, never accepted: the payload is a model
+ * claim about child work, so an unreadable shape must not read as "nothing to
+ * check". Every rejected shape names the offending path and the shape it
+ * expects, which is also what the role has to correct before resubmitting.
+ */
 export declare function validateDelegationContract(value: unknown, plannedItems: readonly VerificationItem[]): string[];
 /** Ensures a stated review mode and its evidence are part of the current DT result. */
 export declare function validateReviewModeEvidence(value: unknown, reviewEvidence: unknown): string[];

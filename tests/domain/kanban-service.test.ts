@@ -5,7 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
-import { createDownstreamFixtureTask, seedControlledV2Chain } from '../helpers/v2-admission-fixture.js';
+import { recentRejections } from '../../src/domain/role-contract.js';
+import type { KanbanEvent } from '../../src/domain/types.js';
+import { contractFixture } from '../helpers/contract-fixtures.js';
+import {
+  approvedPolicyAdmission, createDownstreamFixtureTask, seedControlledV2Chain, seedV2TaskStateForDownstreamTest,
+} from '../helpers/v2-admission-fixture.js';
 
 let fixtureChainSequence = 0;
 
@@ -652,6 +657,64 @@ describe('SpecCard tddPlan（TDD 计划合同）', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('recentRejections 取最近 N 条、newest-first、fields 去重，缺字段时兜底出规则与下一步', () => {
+    const rejection = (seq: number, payload: Record<string, unknown>): KanbanEvent => ({
+      seq, chainId: 'ch_r', taskId: 't_r', kind: 'task/completion-rejected', author: 'system', at: seq, payload,
+    });
+    const events: KanbanEvent[] = [
+      rejection(1, { code: 'oldest', fields: ['a'], reason: 'old reason', attempt: 1 }),
+      rejection(2, { code: 'middle', fields: ['b', 'b', ''], reason: 'middle reason', attempt: 2 }),
+      rejection(3, { code: 'newest', fields: ['c'], reason: 'newest reason', attempt: 3 }),
+      { seq: 4, chainId: 'ch_r', taskId: 't_other', kind: 'task/completion-rejected', author: 'system', at: 4, payload: { code: 'other-task' } },
+    ];
+
+    const two = recentRejections(events, 't_r', 2);
+    expect(two.map(r => r.code)).toEqual(['newest', 'middle']);
+    expect(two[1]!.fields).toEqual(['b']);
+    expect(two.every(r => r.nextAction.trim().length > 0)).toBe(true);
+
+    // 旧事件的 payload 缺 code/reason/attempt/nextAction：仍要给出规则与可执行的下一步。
+    const bare = recentRejections([{ ...rejection(9, {}), payload: {} }], 't_r');
+    expect(bare).toHaveLength(1);
+    expect(bare[0]!.rule.trim().length).toBeGreaterThan(0);
+    expect(bare[0]!.nextAction).toContain('kanban_complete');
+    expect(bare[0]!.attempt).toBe(1);
+    expect(recentRejections(events, 't_r', 0)).toEqual([]);
+  });
+
+  it('完成被拒后 completionDescriptor 暴露最近 3 次 {code, fields, rule, nextAction}', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-svc-'));
+    const fixture = contractFixture();
+    try {
+      const svc = new KanbanService(new FileEventStore(join(dir, 'events')), undefined, undefined, undefined, () => 'open');
+      const approval = {
+        ...fixture.index.approvals.get('approval-a')!,
+        candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+      };
+      const admission = approvedPolicyAdmission(fixture.policy, approval, 'open');
+      const chain = await svc.createChain({
+        title: 'rejections', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        checklistContractVersion: 1, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+      }, 'human');
+      const p = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'plan', assignee: 'p', mode: 'openspec' });
+      await svc.claimTask(p.id, 'system');
+      for (let i = 0; i < 4; i += 1) {
+        await svc.completeTask(p.id, { summary: 'missing delivery fields', metadata: {}, completedAt: Date.now() }, 'p', { boundTaskId: p.id })
+          .then(() => { throw new Error('delivery gate must reject a handoff without artifacts_path/pt_decision'); }, () => undefined);
+      }
+
+      const descriptor = await svc.completionDescriptor(p.id, 'p', { boundTaskId: p.id });
+      const systemFacts = descriptor['systemFacts'] as { recentRejections: Array<{ code: string; fields: string[]; rule: string; nextAction: string; attempt: number }> };
+      const projected = systemFacts.recentRejections;
+      expect(projected).toHaveLength(3);
+      expect(projected.map(r => r.attempt)).toEqual([4, 3, 2]);
+      expect(projected[0]!.code).toBe('delivery-required');
+      expect(projected[0]!.fields).toEqual(['artifacts_path', 'pt_decision']);
+      expect(projected[0]!.rule).toContain('delivery required');
+      expect(projected[0]!.nextAction).toContain('kanban_complete');
+    } finally { rmSync(dir, { recursive: true, force: true }); rmSync(fixture.tempDir, { recursive: true, force: true }); }
+  });
 
 });
 

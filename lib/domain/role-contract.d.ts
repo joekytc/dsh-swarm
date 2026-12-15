@@ -1,5 +1,6 @@
 import type { DeliveryContext, DeliveryItemCoverage } from './delivery-contract.js';
 import { type PublicationRecord, type Ref } from './execution-contract.js';
+import type { KanbanEvent } from './types.js';
 export { DT_ACCEPTANCE_VERDICTS } from './review-result-validation.js';
 export type RoleContractRole = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'v';
 export interface ContentEntry {
@@ -8,6 +9,23 @@ export interface ContentEntry {
     sourceRefs: readonly string[];
     producer: 'system' | 'agent' | 'user';
     status: 'current' | 'historical' | 'unknown';
+}
+/**
+ * One completion rejection as the rejected role reads it.
+ *
+ * A rejection used to exist only as an event, so the role had to re-derive the
+ * rule and the way out from its own transcript. The projection carries both,
+ * because a bare refusal is what sends a model looking for a way around the
+ * gate instead of correcting the delivery.
+ */
+export interface RecentRejection {
+    code: string;
+    fields: readonly string[];
+    /** The rule that rejected the delivery. */
+    rule: string;
+    /** What to do about it on the same task. Never empty. */
+    nextAction: string;
+    attempt: number;
 }
 export interface RoleContractView {
     role: RoleContractRole;
@@ -26,6 +44,8 @@ export interface RoleContractView {
     recovery: RoleContractRecovery | null;
     revisions: RoleContractRevisions;
     deliveryContext: RoleDeliveryContext;
+    /** Newest-first rejections of this same task, at most three. */
+    recentRejections: readonly RecentRejection[];
 }
 export interface RoleContractIssue {
     ref: string;
@@ -268,3 +288,13 @@ export declare function describeRoleDelivery(role: RoleContractRole, context: Ro
  * the model.
  */
 export declare function buildDeliverySkeleton(role: RoleContractRole, context: RoleDeliveryContext, descriptor: DeliveryDescriptor): Readonly<Record<string, unknown>>;
+/**
+ * The last few completion rejections of one task, newest first.
+ *
+ * A rejection only existed as an event, so the rejected role had to re-derive
+ * why it was refused from its own transcript. The projection pairs the rule
+ * with the next action for the same reason the gate itself does: a bare
+ * refusal is what pushes a model toward bypassing the gate instead of
+ * correcting the delivery.
+ */
+export declare function recentRejections(events: readonly KanbanEvent[], taskId: string, limit?: number): RecentRejection[];

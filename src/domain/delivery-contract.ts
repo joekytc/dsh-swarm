@@ -221,31 +221,49 @@ function addMissingReferences(errors: string[], actual: readonly string[], requi
   });
 }
 
-/** Checks ordered delegation events against the current plan item boundaries. */
+/**
+ * Checks ordered delegation events against the current plan item boundaries.
+ *
+ * A malformed delegation is reported, never accepted: the payload is a model
+ * claim about child work, so an unreadable shape must not read as "nothing to
+ * check". Every rejected shape names the offending path and the shape it
+ * expects, which is also what the role has to correct before resubmitting.
+ */
 export function validateDelegationContract(value: unknown, plannedItems: readonly VerificationItem[]): string[] {
-  if (!isPlainRecord(value)
-    || !Array.isArray(value['packages'])
-    || !Array.isArray(value['attempts'])
-    || !isPlainRecord(value['recovery'])
-    || !isPlainRecord(value['takeover'])) return [];
-
+  if (!isPlainRecord(value)) return ['delegation must be an object'];
   const errors: string[] = [];
-  const packages = value['packages'] as readonly Record<string, unknown>[];
-  const attempts = value['attempts'] as readonly Record<string, unknown>[];
-  const recovery = value['recovery'];
-  const takeover = value['takeover'];
+  const packagesValue = value['packages'];
+  const attemptsValue = value['attempts'];
+  const recoveryValue = value['recovery'];
+  const takeoverValue = value['takeover'];
+  if (!Array.isArray(packagesValue)) errors.push('delegation.packages must be an array');
+  if (!Array.isArray(attemptsValue)) errors.push('delegation.attempts must be an array');
+  if (!isPlainRecord(recoveryValue)) errors.push('delegation.recovery must be an object');
+  if (!isPlainRecord(takeoverValue)) errors.push('delegation.takeover must be an object');
+  if (errors.length > 0) return errors;
+
+  const packages = packagesValue as readonly Record<string, unknown>[];
+  const attempts = attemptsValue as readonly Record<string, unknown>[];
+  const recovery = recoveryValue as Record<string, unknown>;
+  const takeover = takeoverValue as Record<string, unknown>;
   if (packages.length === 0) return ['delegation.packages requires at least one current package boundary'];
 
   const packageIndex = new Map<string, number>();
   const packageItemIds = new Set<string>();
   packages.forEach((entry, index) => {
-    if (!isPlainRecord(entry)) return;
+    if (!isPlainRecord(entry)) {
+      errors.push(`delegation.packages[${index}] must be an object`);
+      return;
+    }
     errors.push(...referenceListErrors(entry['itemIds'], `delegation.packages[${index}].itemIds`, true));
     errors.push(...referenceListErrors(entry['dependsOn'], `delegation.packages[${index}].dependsOn`));
     errors.push(...referenceListErrors(entry['basisRefs'], `delegation.packages[${index}].basisRefs`, true));
   });
   attempts.forEach((entry, index) => {
-    if (!isPlainRecord(entry)) return;
+    if (!isPlainRecord(entry)) {
+      errors.push(`delegation.attempts[${index}] must be an object`);
+      return;
+    }
     errors.push(...referenceListErrors(entry['evidenceRefs'], `delegation.attempts[${index}].evidenceRefs`));
     errors.push(...referenceListErrors(entry['partialChangeRefs'], `delegation.attempts[${index}].partialChangeRefs`));
     errors.push(...referenceListErrors(entry['selfCheckRefs'], `delegation.attempts[${index}].selfCheckRefs`));
@@ -262,7 +280,10 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
     const itemIds = entry['itemIds'];
     const dependsOn = entry['dependsOn'];
     const basisRefs = entry['basisRefs'];
-    if (typeof id !== 'string' || !id.trim() || !stringList(itemIds) || !Array.isArray(dependsOn) || !stringList(basisRefs)) return;
+    if (typeof id !== 'string' || !id.trim() || !stringList(itemIds) || !Array.isArray(dependsOn) || !stringList(basisRefs)) {
+      errors.push(`delegation.packages[${index}] must name an id, a unique itemIds list and a unique basisRefs list`);
+      return;
+    }
     if (packageIndex.has(id)) errors.push(`delegation.packages[${index}].id must be unique`);
     else packageIndex.set(id, index);
     itemIds.forEach((itemId, itemIndex) => {
