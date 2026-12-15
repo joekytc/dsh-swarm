@@ -8,6 +8,7 @@ workspace/
 /docs/
 
 # build artifacts / tool caches
+benchmarks/
 *.tgz
 __pycache__/
 .DS_Store
