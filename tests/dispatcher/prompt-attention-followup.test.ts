@@ -238,7 +238,7 @@ describe('V2 initial P followup context', () => {
         ['spec implementation decision', 'spec.impl_decisions[0]=' + spec.impl_decisions[0]],
         ['spec testing requirements', 'spec.testing=' + spec.testing],
         ['spec out of scope', 'spec.out_of_scope=' + spec.out_of_scope],
-        ['spec source ref', 'spec:' + card.id + ' [task:spec-state, view]'],
+        ['spec source ref', 'spec:' + card.id],
         ['policy ref and digest', 'policy.ref=' + policy.ref.id + '@' + policy.ref.revision + ':' + policy.ref.digest],
         ['policy source receipt', 'policy.sourceRefs[0]=' + policy.sourceRefs[0]],
         ['policy source ref', 'policy.sourceRefs[1]=' + policy.sourceRefs[1]],

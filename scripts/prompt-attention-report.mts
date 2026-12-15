@@ -188,7 +188,15 @@ export function countRepeatedLineClusters(text: string): number {
 function renderedMetrics(text: string, sourceSha256: string, expectedFacts: readonly string[] = []): VPromptMetrics {
   const normalized = normalizeMetricText(text);
   const lines = normalized.length === 0 ? [] : normalized.split('\n');
-  const references = sortedUnique(normalized.match(/(?:ref|task|event|chain|orchestration|spec|phase|policy|plan|review):[A-Za-z0-9_.:/-]+/g) ?? []);
+  // Provenance evidence is either an inline locator (`sourceField=`) or a
+  // reference token. Once facts carry ` <prov refs="N" />` instead of a locator
+  // per fact, the marker itself is the evidence: it states how many source refs
+  // back the fact, so a prompt that lost all provenance still measures zero.
+  const provMarkers = [...normalized.matchAll(/<prov refs="(\d+)" \/>/g)].map(match => 'prov:' + match[1]!);
+  const references = sortedUnique([
+    ...(normalized.match(/(?:ref|task|event|chain|orchestration|spec|phase|policy|plan|review):[A-Za-z0-9_.:/-]+/g) ?? []),
+    ...provMarkers,
+  ]);
   const fields = sortedUnique([...normalized.matchAll(/sourceField=([^\s]+)/g)].map(match => match[1]!));
   const focusLine = lines.findIndex(line => line.trim() === '### 本轮焦点');
   const focusPosition = focusLine < 0 ? null : lines.slice(0, focusLine + 1).filter(line => line.trim().length > 0).length;

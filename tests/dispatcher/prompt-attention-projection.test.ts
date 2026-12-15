@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { renderRoleContractDetailed } from '../../src/dispatcher/contract-context.js';
+import { projectPromptFocus, promptFocusLines } from '../../src/dispatcher/prompt-focus.js';
 import {
   assertProductionSourcesClean,
   buildMetricBaseline,
@@ -43,6 +44,21 @@ function resignSnapshot(snapshot: MetricBaseline): MetricBaseline {
   return { ...snapshot, snapshotSha256: canonicalSnapshotDigest(payload) };
 }
 
+/**
+ * The focus section runs from its heading to the next heading or the first
+ * content entry. A continuation omits the `### 当前任务详细上下文` heading, so the
+ * entry block follows the focus bullets directly; slicing on that heading alone
+ * would swallow the rest of the prompt.
+ */
+function focusSection(lines: string[], headingIndex: number): string[] {
+  // The section ends at the next heading or at the first detail entry. Detail
+  // entries are indented list items now (one level, per the prompt template),
+  // so the entry marker is matched after trimming the indent.
+  const end = lines.findIndex((line, index) => index > headingIndex
+    && (/^#{1,6} /.test(line) || line.trimStart().startsWith('- [')));
+  return lines.slice(headingIndex + 1, end < 0 ? undefined : end);
+}
+
 function authoritativeTask(task: { title: string; body: string; status: string }): {
   title: string; body: string; status: 'blocked' | 'running';
 } {
@@ -68,17 +84,22 @@ describe('prompt attention projection', () => {
     expect(focusStart).toBeLessThanOrEqual(7);
     expect(nonEmpty.slice(0, 8)).toContain('### 本轮焦点');
 
-    const focusEnd = nonEmpty.indexOf('### 当前任务详细上下文', focusStart + 1);
-    const focusLines = nonEmpty.slice(focusStart + 1, focusEnd < 0 ? undefined : focusEnd);
+    const focusLines = focusSection(nonEmpty, focusStart);
     const bullets = focusLines.filter(line => line.startsWith('- '));
+    // `## 本轮任务` carries the same four facts for every role: the D execution
+    // anchor is evidence for the delivery, so it renders in the binding block
+    // under `## 依据与审计`, not as a fifth through eighth focus bullet.
+    expect(bullets.filter(line => /^- (目标|状态|下一步|边界)：/.test(line))).toHaveLength(4);
     expect(bullets).toHaveLength(4);
     expect(focusLines.join('\n')).toContain('目标：' + cell.task.title);
     expect(focusLines.join('\n')).toContain('Task.status=' + authoritativeTask(cell.task).status);
     expect(focusLines.join('\n')).toContain('- 下一步：');
     expect(focusLines.join('\n')).toContain('- 边界：');
-    expect(focusLines.join('\n')).toContain('MATRIX_NAVIGATION_CUES.' + cell.role + '.' + cell.scenario);
+    // 导航提示句与定位符都不再进模型可见文本（只在事件/审计层）：
+    // 焦点行只剩 `- 标签：正文 <prov refs="N" />`。
+    expect(focusLines.join('\n')).not.toContain('导航提示');
+    expect(focusLines.join('\n')).not.toContain('sourceField=');
     expect(focusLines.join('\n')).not.toContain('ROLE_SCENARIO_ACTION_MATRIX.');
-    expect(focusLines.join('\n')).toContain('导航提示');
     if (cell.scenario === 'resume') {
       expect(focusLines.join('\n')).toContain('recovery.nextAction=');
       expect(focusLines.join('\n')).not.toContain('正文首条内容（原文）=');
@@ -91,12 +112,41 @@ describe('prompt attention projection', () => {
     expect(focusLines.join('\n')).toContain('environment=unknown');
     expect(focusLines.join('\n')).not.toContain('missing-binding 当前命中');
     if (dAnchor) {
-      for (const value of Object.values(dAnchor)) expect(focusLines.join('\n')).toContain(value);
-      expect(focusLines.join('\n')).toContain('repoDir=' + dAnchor.repoDir);
-      expect(focusLines.join('\n')).toContain('worktreeDir=' + dAnchor.worktreeDir);
-      expect(focusLines.join('\n')).toContain('branch=' + dAnchor.branch);
-      expect(focusLines.join('\n')).toContain('baseSha=' + dAnchor.baseSha);
+      // The anchor is delivery evidence: it belongs to the binding block, and
+      // the focus section keeps the same four facts every other role has.
+      for (const value of Object.values(dAnchor)) expect(focusLines.join('\n')).not.toContain(value);
+      expect(rendered).toContain('repoDir=' + dAnchor.repoDir);
+      expect(rendered).toContain('worktreeDir=' + dAnchor.worktreeDir);
+      expect(rendered).toContain('branch=' + dAnchor.branch);
+      expect(rendered).toContain('baseSha=' + dAnchor.baseSha);
     }
+  });
+
+  it('renders the complete D delivery anchor in the binding block, one readable line each', () => {
+    const cell = promptAttentionCorpus.find(item => item.role === 'd' && item.scenario === 'initial')!;
+    const dAnchor = {
+      repoDir: '/Users/jc/Documents/awsome-dsh-plugins/dsh-swarm/targets/customer-repository',
+      worktreeDir: '/private/tmp/dsh-delivery-worktrees/chain-123/task-456/review',
+      branch: 'feat/prompt-budget/role-d-execution',
+      baseSha: 'a'.repeat(40),
+    };
+    const rendered = renderRoleContractDetailed(cell.view, {
+      task: authoritativeTask(cell.task), dAnchor,
+    }).text;
+    const renderedLines = rendered.split('\n');
+    const anchorLines = renderedLines.filter(line => /^\s*- (?:repoDir|worktreeDir|branch|baseSha)=/.test(line));
+    expect(anchorLines).toHaveLength(4);
+    expect(Math.max(...anchorLines.map(line => line.length))).toBeLessThanOrEqual(200);
+    expect(anchorLines.map(line => line.trim())).toEqual([
+      '- repoDir=' + dAnchor.repoDir,
+      '- worktreeDir=' + dAnchor.worktreeDir,
+      '- branch=' + dAnchor.branch,
+      '- baseSha=' + dAnchor.baseSha,
+    ]);
+    // The binding block sits under `## 依据与审计`, after the heading.
+    const basisIndex = renderedLines.indexOf('## 依据与审计');
+    expect(basisIndex).toBeGreaterThanOrEqual(0);
+    for (const anchorLine of anchorLines) expect(renderedLines.indexOf(anchorLine)).toBeGreaterThan(basisIndex);
   });
 
   it.each(PROMPT_ATTENTION_ROLES)('%s resume keeps task and recovery facts distinct', role => {
@@ -104,18 +154,22 @@ describe('prompt attention projection', () => {
     const rendered = renderRoleContractDetailed(cell.view, { task: authoritativeTask(cell.task) }).text;
     const nonEmpty = rendered.split('\n').filter(line => line.trim().length > 0);
     const focusIndex = nonEmpty.indexOf('### 本轮焦点');
-    const focusEnd = nonEmpty.indexOf('### 当前任务详细上下文', focusIndex + 1);
-    const focus = nonEmpty.slice(focusIndex + 1, focusEnd < 0 ? undefined : focusEnd).join('\n');
+    const focus = focusSection(nonEmpty, focusIndex).join('\n');
     expect(focus).toContain('Task.status=blocked');
     expect(focus).toContain('recovery.status=blocked');
     expect(focus).toContain('recovery.checkpoint=checkpoint-current');
     expect(focus).toContain('recovery.nextAction=inspect the latest bound receipt');
-    expect(focus).toContain('recovery.blockReason=');
-    expect(focus).toContain('recovery.unblockReason=');
-    expect(focus).toContain('recovery.disposition=');
+    // 缺的恢复字段按组报一次 unknown，而不是每个键一行（每组省 ~70 字符）。
+    expect(focus).toContain('recovery.blockReason/recovery.unblockReason/recovery.disposition=unknown');
     expect(focus).toContain('userComment=USER_RECOVERY_DIRECTION_CURRENT');
     expect(focus).toContain('非授权');
-    expect(focus).toContain('ref:user-comment-current');
+    // ref 标识不再进文本：状态事实只留 <prov refs="N" />，具体 ref 在事实对象上。
+    expect(focus).toMatch(/状态：.*<prov refs="\d+" \/>/);
+    const projection = projectPromptFocus(cell.view, {
+      task: authoritativeTask(cell.task), effectiveScenario: 'resume',
+    });
+    const stateFact = projection.facts.find(fact => fact.label === '状态')!;
+    expect(stateFact.sourceRefs).toContain('ref:user-comment-current');
     expect(rendered).not.toContain('本次恢复：status=blocked');
     expect(rendered).toContain('USER_RECOVERY_DIRECTION_CURRENT');
   });
@@ -124,8 +178,10 @@ describe('prompt attention projection', () => {
     const resumeCell = promptAttentionCorpus.find(item => item.role === 'p' && item.scenario === 'resume')!;
     const view = { ...resumeCell.view, scenario: 'initial' as const };
     const rendered = renderRoleContractDetailed(view, { task: authoritativeTask(resumeCell.task), resume: true }).text;
-    expect(rendered).toContain('scenario=续跑');
-    expect(rendered).toContain('MATRIX_NAVIGATION_CUES.p.resume');
+    expect(rendered).toContain('· 续跑');
+    // 焦点行不再带导航提示与 locator；任务正文里由语料植入的 `sourceField=`
+    // 标记是「事实定位符必须可被 metrics 量到」的探针，不属于焦点渲染。
+    expect(rendered).not.toContain('导航提示');
     expect(rendered).not.toContain('ROLE_SCENARIO_ACTION_MATRIX.p.resume');
     expect(rendered).toContain('issue-open-current');
     expect(rendered).not.toContain('issue-open-stale');
@@ -148,9 +204,11 @@ describe('prompt attention projection', () => {
     const resume = promptAttentionCorpus.find(item => item.role === 'p' && item.scenario === 'resume')!;
     const withoutRecovery = { ...resume.view, recovery: null };
     const resumed = renderRoleContractDetailed(withoutRecovery, { task: authoritativeTask(resume.task), resume: true }).text;
-    for (const field of ['status', 'checkpoint', 'nextAction', 'blockReason', 'unblockReason', 'disposition']) {
-      expect(resumed).toContain('recovery.' + field + '=unknown');
+    for (const field of ['status', 'checkpoint', 'blockReason', 'unblockReason', 'disposition']) {
+      expect(resumed).toContain(field);
     }
+    expect(resumed).toContain('recovery=unknown（status/checkpoint/blockReason/unblockReason/disposition）');
+    expect(resumed).toContain('recovery.nextAction=unknown');
     expect(resumed).toContain('userComment=unknown');
     expect(resumed).toContain('非授权');
   });
@@ -159,8 +217,10 @@ describe('prompt attention projection', () => {
     const d = promptAttentionCorpus.find(item => item.role === 'd' && item.scenario === 'initial')!;
     const dPrompt = renderRoleContractDetailed(d.view, { task: authoritativeTask(d.task) }).text;
     for (const field of ['repoDir', 'worktreeDir', 'branch', 'baseSha']) {
-      expect(dPrompt).toContain('runtime.deliveryAnchors[taskId].' + field);
+      // 锚点字段名仍逐项出现在边界行；locator（runtime.deliveryAnchors[...]）
+      // 只在事实对象上，模型可见文本里由 <prov refs="N" /> 代替。
       expect(dPrompt).toContain(field + '=unknown');
+      expect(dPrompt).not.toContain('runtime.deliveryAnchors[taskId].' + field);
     }
   });
 
@@ -188,6 +248,16 @@ describe('prompt attention projection', () => {
     const rendered = renderRoleContractDetailed(view, { task: authoritativeTask(cell.task) }).text;
     expect(rendered).toContain('environment=unknown');
     expect(rendered).toContain('- environment=   ');
+  });
+
+  it('keeps semicolon-space inside a bound path as one boundary fact', () => {
+    const cell = promptAttentionCorpus.find(item => item.role === 'w2' && item.scenario === 'initial')!;
+    const value = '/approved/repository segment; literal suffix/' + 'x'.repeat(190);
+    const view = { ...cell.view, bindings: [...cell.view.bindings,
+      { name: 'branch', status: 'bound' as const, value }] };
+    const rendered = renderRoleContractDetailed(view, { task: authoritativeTask(cell.task) }).text;
+    expect(rendered).toContain('- branch=' + value);
+    expect(rendered).not.toContain('- literal suffix/');
   });
 
   it('keeps conflicting same-name D bindings in detailed context when deduping the anchor', () => {
@@ -289,7 +359,9 @@ describe('prompt attention projection', () => {
       expect(metrics.sourceRefs.count).toBeGreaterThan(0);
       expect(metrics.sourceRefs.kinds).toContain('task');
       expect(metrics.sourceFields).toContain('PromptAttentionCell.matrixNavigationCue');
-      expect(metrics.sourceFields).toContain('MATRIX_NAVIGATION_CUES.' + cell.role + '.' + cell.scenario);
+      // focus 的 provenance 折成 <prov refs="N" />，不再逐个渲染 sourceField=。
+      expect(rendered.text).toMatch(/<prov refs="\d+" \/>/);
+      expect(metrics.sourceFields).not.toContain('MATRIX_' + 'NAVIGATION_CUES.' + cell.role + '.' + cell.scenario);
       expect(metrics.sourceFields).not.toContain('ROLE_SCENARIO_ACTION_MATRIX.' + cell.role + '.' + cell.scenario);
       expect(JSON.stringify(metrics)).not.toMatch(/synthetic-chain-id|synthetic-task-id|TASK_BODY_/);
     }
