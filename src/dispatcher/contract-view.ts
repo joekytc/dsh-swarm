@@ -8,19 +8,22 @@ import {
 import type {
   ContractIndex,
   ContractReviewRecord,
+  PlanBody,
   PlanProposalRecord,
   PolicyBody,
   Ref,
   ReviewTarget,
+  VerificationItem,
 } from '../domain/execution-contract.js';
-import type {
-  ContentEntry,
-  RoleContractBinding,
-  RoleContractIssue,
-  RoleContractRecovery,
-  RoleContractRole,
-  RoleContractView,
-  RoleDeliveryContext,
+import {
+  recentRejections,
+  type ContentEntry,
+  type RoleContractBinding,
+  type RoleContractIssue,
+  type RoleContractRecovery,
+  type RoleContractRole,
+  type RoleContractView,
+  type RoleDeliveryContext,
 } from '../domain/role-contract.js';
 import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
 
@@ -129,7 +132,7 @@ export function resolveDeliveryContractContext(
   };
 }
 
-function roleForTask(state: BoardState, task: Task): RoleContractRole {
+export function roleForTask(state: BoardState, task: Task): RoleContractRole {
   if (task.assignee === 'w') return task.mode === 'kb' && isW3(state, task) ? 'w3' : 'w2';
   return task.assignee;
 }
@@ -194,6 +197,75 @@ function runnerConstraintSummary(policy: PolicyBody): string {
     const kind = policy.runnerConstraintKinds?.[index] ?? 'user-requirement';
     return `${index + 1}. ${kind}: ${value}`;
   }).join('\n');
+}
+
+/**
+ * The approved acceptance targets and their verification requirements.
+ *
+ * A role used to receive only the policy label, so a delivery that had to name
+ * the target it satisfied had no id to name and was refused for it. The digest
+ * already proves which body this is, so the payload only has to carry the ids,
+ * the acceptance text and the layer each target must be verified at.
+ */
+function policyTargetSummary(policy: PolicyBody): string {
+  const targets = policy.targets.length === 0
+    ? 'none declared'
+    : policy.targets
+      .map(target => `- ${target.id}=${target.text}${target.mandatory ? ' (mandatory)' : ''}`)
+      .join('\n');
+  const verification = policy.verificationRequirements.length === 0
+    ? 'none declared'
+    : policy.verificationRequirements
+      .map(requirement => `- targetId=${requirement.targetId}; layer=${requirement.layer}`)
+      .join('\n');
+  return `approved targets:\n${targets}\nverification requirements:\n${verification}`;
+}
+
+/**
+ * The adopted/proposed plan as one semantic line.
+ *
+ * The plan body reached the model as `body={"policyRef":…}` — 722–734 characters
+ * of JSON whose only actionable content (target, method, layer, command) is four
+ * short tokens. The digest in the same line already proves which body this is,
+ * so the payload only has to name what must be executed.
+ */
+function planSummary(plan: { items: readonly VerificationItem[] }, withAssertions = false): string {
+  if (plan.items.length === 0) return 'items=none declared';
+  const described = plan.items.map(item => {
+    const command = [item.runner ?? '', ...item.argv].filter(part => part.length > 0).join(' ');
+    const targets = item.targetIds.length > 0 ? item.targetIds.join('+') : 'no-target';
+    // The plan review needs the assertions it is reviewing; a delivery role only
+    // needs what to execute, so the assertion text stays on the PT line alone.
+    const assertions = withAssertions && item.expectedAssertions.length > 0
+      ? ` / assertions: ${item.expectedAssertions.join(' | ')}` : '';
+    return `${item.id}: ${targets} / ${item.method} / ${item.layer}`
+      + (command.length > 0 ? ` / ${command}` : '') + assertions;
+  });
+  return `items=${plan.items.length} (` + described.join('; ') + ')';
+}
+
+/**
+ * The payload of an approved revision, as semantics instead of JSON.
+ *
+ * This line used to carry five `JSON.stringify` dumps (targets,
+ * verificationRequirements, dependencyGrants, environmentEffects, plan.body) —
+ * the same anti-pattern the plan/policy lines dropped: the digests in the same
+ * line already prove *which* body this is, so the payload only has to say what
+ * the role must now execute. Serialized bodies also made the line unbounded,
+ * which is how a single prompt line reached four figures.
+ *
+ * Dependency grants and environment effects have no compact projection yet, so
+ * they are reported as a count plus their ids — never as a serialized body.
+ */
+function revisionPayloadSummary(policy: PolicyBody, plan: PlanBody): string {
+  const grants = policy.dependencyGrants.length === 0
+    ? '依赖授权 none declared'
+    : `依赖授权 ${policy.dependencyGrants.length} 项：`
+      + policy.dependencyGrants.map(grant => `${grant.name}@${grant.requestedRange} (${grant.scope})`).join(', ');
+  const effects = policy.environmentEffects.length === 0
+    ? '环境影响 none declared'
+    : `环境影响 ${policy.environmentEffects.length} 项：${policy.environmentEffects.join(', ')}`;
+  return [policyTargetSummary(policy), `生效计划：${planSummary(plan)}`, grants, effects].join('; ');
 }
 
 function sameRef(left: unknown, right: unknown): boolean {
@@ -636,33 +708,65 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       state, task.chainId, dtTarget.taskId, resolved.value.policy.ref, resolved.value.plan.ref,
     )
     : null;
+  // One run used to be one 550-character line: the process facts, the artifact
+  // digests and the "a green command is not a review" caveat shared a single
+  // bullet, so the reader could not tell which half was the record and which
+  // half was the obligation. They are three entries now — the run, the files it
+  // produced, and what DT still has to judge — each inside the line budget.
   const dtExecutionEntries: ContentEntry[] = dtTarget && dtSelectedEvidence
-    ? dtSelectedEvidence.runs.map(run => {
+    ? dtSelectedEvidence.runs.flatMap(run => {
       const pending = contracts?.pendingRuns.get(run.requestId)?.request;
       const item = resolved.value.plan?.body.items.find(value => value.id === run.itemId);
       const assessment = dtSelectedEvidence.assessments.find(value => value.runId === run.id);
       const methodSourceRef = pending?.request.methodSourceRef ?? null;
       const runner = pending?.runner ?? item?.runner ?? 'unrecorded';
       const runnerBasis = pending?.runner ? 'project method' : item?.runner ? 'approved plan' : 'unrecorded';
-      return entry(
-        `execution:${run.id}`,
-        `D verified run item=${run.itemId}; actualRunner=${runner} (${runnerBasis}); methodSourceRef=${methodSourceRef ?? 'approved plan'}; `
-          + `argv=${JSON.stringify([...run.argv])}; cwd=${run.cwd}; exitCode=${run.process.exitCode}; signal=${run.process.signal ?? 'none'}; `
-          + `timedOut=${run.process.timedOut}; assessment=${assessment?.category ?? 'missing'}; cases=${assessment?.caseCount ?? 'unknown'}; `
-          + `observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}; stdout=${run.stdout.path}@${run.stdout.sha256}; stderr=${run.stderr.path}@${run.stderr.sha256}`
-          + (assessment?.category === 'command-completed'
-            ? `; command execution alone does not prove actual scope or assertions; DT must independently review all expected assertions=${JSON.stringify(item?.expectedAssertions ?? [])} and evidence requirements=${JSON.stringify(item?.evidenceRequirements ?? [])}`
-            : ''),
-        [
-          `task:${dtTarget.taskId}`,
-          `plan:${run.planRef.id}@${run.planRef.revision}:${run.planRef.digest}`,
-          `policy:${run.policyRef.id}@${run.policyRef.revision}:${run.policyRef.digest}`,
-          `run:${run.id}`,
-          ...(assessment ? [`assessment:${assessment.id}`, ...assessment.evidenceRefs.map(value => value.id)] : []),
-          ...(methodSourceRef ? [methodSourceRef] : []),
-        ],
-        'system',
-      );
+      const refs = [
+        `task:${dtTarget.taskId}`,
+        `plan:${run.planRef.id}@${run.planRef.revision}:${run.planRef.digest}`,
+        `policy:${run.policyRef.id}@${run.policyRef.revision}:${run.policyRef.digest}`,
+        `run:${run.id}`,
+        ...(assessment ? [`assessment:${assessment.id}`, ...assessment.evidenceRefs.map(value => value.id)] : []),
+        ...(methodSourceRef ? [methodSourceRef] : []),
+      ];
+      return [
+        entry(
+          `execution:${run.id}`,
+          `D verified run item=${run.itemId}; actualRunner=${runner} (${runnerBasis}); methodSourceRef=${methodSourceRef ?? 'approved plan'}`,
+          refs,
+          'system',
+        ),
+        entry(
+          `execution:${run.id}:result`,
+          `exitCode=${run.process.exitCode}; signal=${run.process.signal ?? 'none'}; timedOut=${run.process.timedOut}; `
+            + `assessment=${assessment?.category ?? 'missing'}; cases=${assessment?.caseCount ?? 'unknown'}`,
+          refs,
+          'system',
+        ),
+        entry(
+          `execution:${run.id}:argv`,
+          `argv=${JSON.stringify([...run.argv])}`,
+          refs,
+          'system',
+        ),
+        entry(
+          `execution:${run.id}:artifacts`,
+          `run artifacts: cwd=${run.cwd}; observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}`,
+          refs,
+          'system',
+        ),
+        entry(`execution:${run.id}:stdout`, `stdout=${run.stdout.path}@${run.stdout.sha256}`, refs, 'system'),
+        entry(`execution:${run.id}:stderr`, `stderr=${run.stderr.path}@${run.stderr.sha256}`, refs, 'system'),
+        ...(assessment?.category === 'command-completed'
+          ? [entry(
+            `execution:${run.id}:review`,
+            '命令跑通不等于范围与断言成立：DT 必须独立复核 expectedAssertions='
+              + `${JSON.stringify(item?.expectedAssertions ?? [])} 与 evidenceRequirements=${JSON.stringify(item?.evidenceRequirements ?? [])}`,
+            refs,
+            'system',
+          )]
+          : []),
+      ];
     })
     : [];
   const context = deliveryContext(state, task, role, reviewTarget ?? undefined, proposedPlan);
@@ -750,7 +854,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       const refLabel = (ref: Ref) => `${ref.id}@${ref.revision}:${ref.digest}`;
       return entry(
         `approved-plan-revision:${request.candidate.id}`,
-        `原 D 卡计划修订已获 Ask Me 明确批准并应用；same task=${request.taskId}; approval=${approval.id} (userQuestions); old policy/plan=${refLabel(oldPolicyRef)} / ${refLabel(oldPlanRef)}; active policy/plan=${refLabel(resolved.value.policy.ref)} / ${refLabel(resolved.value.plan!.ref)}; candidate=${request.candidate.ref.digest}; codeDigest=${request.codeDigest}; ${quiescenceLabel}; new runtime round=${String(disposition['roundId'])}; archived evidence=${candidateArtifact.path} sha256=${candidateArtifact.sha256}. 当前批准目标=${JSON.stringify(resolved.value.policy.body.targets)}; 验证要求=${JSON.stringify(resolved.value.policy.body.verificationRequirements)}; 依赖授权=${JSON.stringify(resolved.value.policy.body.dependencyGrants)}; 环境影响=${JSON.stringify(resolved.value.policy.body.environmentEffects)}; 生效计划=${JSON.stringify(resolved.value.plan!.body)}。以当前生效计划继续，不创建新 D 卡。`,
+        `原 D 卡计划修订已获 Ask Me 明确批准并应用；same task=${request.taskId}; approval=${approval.id} (userQuestions); old policy/plan=${refLabel(oldPolicyRef)} / ${refLabel(oldPlanRef)}; active policy/plan=${refLabel(resolved.value.policy.ref)} / ${refLabel(resolved.value.plan!.ref)}; candidate=${request.candidate.ref.digest}; codeDigest=${request.codeDigest}; ${quiescenceLabel}; new runtime round=${String(disposition['roundId'])}; archived evidence=${candidateArtifact.path} sha256=${candidateArtifact.sha256}. ${revisionPayloadSummary(resolved.value.policy.body, resolved.value.plan!.body)}。以当前生效计划继续，不创建新 D 卡。`,
         [
           `task:${request.taskId}`, `policy:${oldPolicyRef.id}@${oldPolicyRef.revision}`,
           `plan:${oldPlanRef.id}@${oldPlanRef.revision}`, `approval:${approval.id}`,
@@ -797,10 +901,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     bindings.push({
       name: 'deliveryWorktreePurity',
       status: 'bound',
-      value: '在交付仓库里执行 pnpm 脚本前必须加 `pnpm_config_verify_deps_before_run=false`'
-        + '（pnpm 默认会在脚本前自动安装并把 pnpm-lock.yaml 升级到当前格式，改写受版本控制的锁文件，'
-        + '使交付 diff 与输入绑定失效）；不得自行改写仓库任何文件来「修复」工作区——若发现工作区已被污染，'
-        + '如实报告并请求人工还原。',
+      value: 'pnpm 脚本前加 pnpm_config_verify_deps_before_run=false；工作区已污染则如实报告请人工还原，不自行改写仓库。',
     });
   }
   // greenfield 的角色义务归权威侧：批准事实为真时，系统把建仓前置写进合同视图，
@@ -873,6 +974,10 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         ? 'Resume the existing W3 publication using its persisted checkpoint and the bound publication tool.'
         : 'W3 has an accepted review and no publication checkpoint yet. Use the bound publication tool once with the prepared archive and use the current result. Missing pagePath and publicationCheckpoint are expected before the first successful publication. After the tool succeeds, submit kanban_complete using the durable receipt.';
   }
+  // The versioned ref already appears in `绑定：activePolicy=`/`activePlan=`; the
+  // basis lines carry only the label form so the digest is not printed twice
+  // per section.
+  const basisPolicyRef = resolved.value.policy.ref;
   const view: RoleContractView = {
     role,
     scenario: scenarioFor(task, state, resumeOverride),
@@ -884,17 +989,17 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       entry(
         `policy:${resolved.value.policy.ref.id}`,
         role === 'pt'
-          ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; body=${JSON.stringify(resolved.value.policy.body)}`
+          ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`
           : role === 'd' || role === 'dt'
-            ? `Approved active policy ref=${resolved.value.policy.ref.id}@${resolved.value.policy.ref.revision} digest=${resolved.value.policy.ref.digest}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}`
-            : 'Approved active policy',
+            ? `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; runner constraints:\n${runnerConstraintSummary(resolved.value.policy.body)}\n${policyTargetSummary(resolved.value.policy.body)}`
+            : `Approved active policy ${basisPolicyRef.id}@${basisPolicyRef.revision}; ${policyTargetSummary(resolved.value.policy.body)}`,
         resolved.value.policy.sourceRefs,
         'user',
       ),
       ...(role === 'pt' && proposedPlan
         ? [entry(
           `plan:${proposedPlan.plan.ref.id}`,
-          `Proposed plan (not yet adopted) ref=${proposedPlan.plan.ref.id}@${proposedPlan.plan.ref.revision} digest=${proposedPlan.plan.ref.digest}; body=${JSON.stringify(proposedPlan.plan.body)}`,
+          `Proposed plan (not yet adopted) ref=${proposedPlan.plan.ref.id}@${proposedPlan.plan.ref.revision}; ${planSummary(proposedPlan.plan.body, true)}`,
           [`task:${proposedPlan.producerTaskId}`, `policy:${proposedPlan.plan.body.policyRef.id}`, `plan:${proposedPlan.plan.ref.id}`],
           'agent',
         )]
@@ -902,7 +1007,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
           ? [entry(
             `plan:${resolved.value.plan.ref.id}`,
             role === 'w2' || role === 'd'
-              ? `Adopted active plan ref=${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision} digest=${resolved.value.plan.ref.digest}; body=${JSON.stringify(resolved.value.plan.body)}`
+              ? `Adopted active plan ref=${resolved.value.plan.ref.id}@${resolved.value.plan.ref.revision}; ${planSummary(resolved.value.plan.body)}`
               : 'Adopted active plan',
             resolved.value.plan.sourceRefs,
             'agent',
@@ -926,8 +1031,8 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     issues: issuesAndRevisions.issues,
     bindings,
     errorRoutes: [
-      { condition: 'missing-binding', reasonCode: 'contract-context-unavailable', owner: 'system', machineCheck: 'bindings.noneMissing', nextAction: '如实报告当前缺失的绑定事实，不要自行决定状态；状态由服务端判定' },
-      { condition: 'stale-target', reasonCode: 'review-target-stale', owner: 'system', machineCheck: 'reviewTarget.current', nextAction: '重读当前计划与交付绑定，如实报告当前事实，不要自行决定状态；状态由服务端判定' },
+      { condition: 'missing-binding', reasonCode: 'contract-context-unavailable', owner: 'system', machineCheck: 'bindings.noneMissing', nextAction: '如实报告当前缺失的绑定事实' },
+      { condition: 'stale-target', reasonCode: 'review-target-stale', owner: 'system', machineCheck: 'reviewTarget.current', nextAction: '重读当前计划与交付绑定并如实报告当前事实' },
       // 执行事实只由系统闸记录证明：合同里的 runs/assessments 是唯一执行证据来源，
       // 角色自报的退出码、测试数或 handoff 摘要都不是命令已运行的证明。
       ...((role === 'd' || role === 'dt')
@@ -936,7 +1041,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
             reasonCode: 'execution-evidence-unavailable',
             owner: 'system' as const,
             machineCheck: 'contractRunsOrAssessments.recorded',
-            nextAction: '只有系统闸记录（contract runs/assessments）能证明命令已运行；如实报告当前事实，不要自行决定状态；不以自报退出码、测试数或 handoff 摘要充当执行证明',
+            nextAction: '只有系统闸记录（contract runs/assessments）能证明命令已运行；如实报告当前事实，不以自报退出码、测试数或 handoff 摘要充当执行证明',
           }]
         : []),
       ...(role === 'dt'
@@ -945,7 +1050,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
             reasonCode: 'target-branch-unresolved',
             owner: 'human-decision' as const,
             machineCheck: 'approvedTargetBranch.bound',
-            nextAction: '当前目标未解析出已批准分支，如实报告并请求人工补充分支，不要自行决定状态；不得猜测',
+            nextAction: '当前目标未解析出已批准分支；如实报告并请求人工补充分支，不要猜测',
           }]
         : []),
       ...(role === 'w3'
@@ -961,6 +1066,7 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       ],
     },
     deliveryContext: context,
+    recentRejections: recentRejections(state.events, task.id),
   };
   return { ok: true, view };
 }
@@ -994,7 +1100,8 @@ export function resolveW3StopContractView(state: BoardState, task: Task, resumeO
   const blocked = entry('publication-stop', blockedText, [`task:${task.id}`], 'system');
   const legacyStop = entry(
     'publication-stop-details',
-    '旧 review/passed 不能替代 accepted contract D/DT review；缺少持久 checkpoint 时保留 blocked/uncertain。',
+    '旧 review/passed 不能替代 accepted contract D/DT review；缺少持久 checkpoint 时保留 blocked/uncertain，'
+      + '并如实报告缺的是哪一条 review 记录，由人工补跑 accepted review 后再发布。',
     [`task:${task.id}`],
     'system',
   );
@@ -1023,6 +1130,7 @@ export function resolveW3StopContractView(state: BoardState, task: Task, resumeO
       ? resolveRecoveryFacts(state, task)[0] ?? null : null,
       revisions: { active: [], pending: [] },
       deliveryContext: context,
+      recentRejections: recentRejections(state.events, task.id),
     },
   };
 }

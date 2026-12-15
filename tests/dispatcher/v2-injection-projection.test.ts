@@ -37,12 +37,12 @@ describe('per-role stable block projection', () => {
       expect(new Set(result.emittedKinds).size).toBe(result.emittedKinds.length);
     }
   });
-  it('keeps the three section headings in order', () => {
+  it('keeps the four section headings in order', () => {
     for (const row of promptFixture().matrix) {
       const text = renderRoleContractDetailed(row.view as never).text;
       const a = text.indexOf('## 本轮任务');
-      const b = text.indexOf('## 依据与边界');
-      const c = text.indexOf('## 交付与受阻处理');
+      const b = text.indexOf('## 规则');
+      const c = text.indexOf('## 交付');
       expect(a).toBeGreaterThanOrEqual(0);
       expect(b).toBeGreaterThan(a);
       expect(c).toBeGreaterThan(b);

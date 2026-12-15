@@ -116,19 +116,23 @@ describe('D delivery field source facts', () => {
       const task = state.tasks.get(p.id)!;
       expect(task.status).toBe('running');
       const provider = configProvider();
-      expect(buildContext(provider, task, state, false)).toContain('scenario=首卡');
+      expect(buildContext(provider, task, state, false)).toContain('· 首卡');
 
       const rework = { ...task, reworkOfTaskId: 'prior-d' };
       state.tasks.set(task.id, rework);
-      expect(buildContext(provider, rework, state, false)).toContain('scenario=返工');
-      expect(buildContext(provider, rework, state, true)).toContain('scenario=续跑');
+      expect(buildContext(provider, rework, state, false)).toContain('· 返工');
+      expect(buildContext(provider, rework, state, true)).toContain('· 续跑');
+      const delta = buildContext(provider, rework, state, true, 'delta');
+      expect(delta).toContain('## 续跑');
+      expect(delta).not.toContain('## 本轮任务');
+      expect(delta).toContain('- 当前任务 body（建卡时任务说明；当前状态和合同以系统信息为准）：');
 
       state.events.push({
         seq: (state.events.at(-1)?.seq ?? 0) + 1,
         chainId: chain.id, taskId: task.id, kind: 'task/blocked',
         payload: { reason: 'resume after a real stop' }, author: 'system', at: Date.now(),
       });
-      expect(buildContext(provider, rework, state, false)).toContain('scenario=续跑');
+      expect(buildContext(provider, rework, state, false)).toContain('· 续跑');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -180,7 +184,7 @@ describe('D delivery field source facts', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('keeps the full persisted D anchor in the detail section after focus', async () => {
+  it('delivers each persisted D anchor once across focus and detail sections', async () => {
     const { dir, service, chain, d } = await dChainWithTargetBranch('main');
     try {
       const state = await service.snapshot();
@@ -207,10 +211,12 @@ describe('D delivery field source facts', () => {
 
       const context = buildContext(configProvider(), d, state, false);
       const details = context.split('## D delivery worktree anchor')[1];
-      expect(details).toContain('repoDir=/approved/repo');
-      expect(details).toContain('worktreeDir=/bound/worktree');
-      expect(details).toContain('branch=feature/test');
-      expect(details).toContain('baseSha=base-sha');
+      expect(context.match(/repoDir=\/approved\/repo/g)).toHaveLength(1);
+      expect(context.match(/worktreeDir=\/bound\/worktree/g)).toHaveLength(1);
+      expect(context.match(/branch=feature\/test/g)).toHaveLength(1);
+      expect(context.match(/baseSha=base-sha/g)).toHaveLength(1);
+      expect(details).toContain('initial status sha256: status-sha');
+      expect(details).toContain('initial files: none');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

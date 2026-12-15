@@ -98,6 +98,7 @@ function viewWithRecovery(recovery: RoleContractRecovery): RoleContractView {
       roleBindings: [],
       currentTarget: null,
     } as unknown as RoleContractView['deliveryContext'],
+    recentRejections: [],
   };
 }
 

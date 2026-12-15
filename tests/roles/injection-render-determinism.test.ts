@@ -23,9 +23,24 @@ describe('V2 injection determinism', () => {
       const initial = renderRoleContract(row.view as never);
       const resumed = renderRoleContract(row.view as never, { resume: true });
       expect(resumed.length).toBeLessThan(initial.length);
-      expect(resumed).not.toContain('有效引用（去重）：');
-      expect(resumed).toContain('- shape example:');
-      expect(resumed).toContain('- delivery rules:');
+      // 原来锁的是 `有效引用（去重）：`——F5 把多行 ref 合并成单行 `引用：…` 之后，
+      // 那个前缀在渲染里根本不再出现，于是这条断言恒真、什么都没验。改成锁真正
+      // 存在的那一行，并保留原本的意图（首卡有引用、续跑不重发）。
+      expect(initial).toContain('引用：');
+      expect(resumed).not.toContain('引用：');
+      // The missing-field list and the delivery rules are cross-card rules, not
+      // card facts: the first card carries them and the continuation does not
+      // repeat them. Their authority on a later turn is the static rule layer,
+      // so the first card must still render them — a role that never sees which
+      // fields are still missing has no way to complete its delivery. Only a
+      // role whose descriptor declares not-yet-known fields has such a list, so
+      // the presence half is asserted on the delivery rules, which every role has.
+      expect(initial).toContain('- delivery rules:');
+      expect(resumed).not.toContain('- delivery rules:');
+      expect(resumed).not.toContain('- 待补字段：');
+      // The key set is a card fact (the receiver validates against it), so it
+      // survives the continuation even though the rules do not.
+      expect(resumed).toContain('delivery keys');
     }
   });
   it('never emits a kind that the resume cell forbids', () => {

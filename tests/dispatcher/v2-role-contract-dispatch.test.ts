@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -143,7 +144,7 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
               agent, turn: 1, step: 1, signal: new AbortController().signal, messages: [],
             }, async () => ({ kind: 'enter', messages: [] }));
             if (cancellation) events.push({
-              type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'aborted', reason: { kind: cancellation } } },
+              type: 'turn/end', seq: events.length + 1, data: { turn: events.length + 1, reason: { kind: 'aborted', reason: { kind: cancellation } } },
             });
           })
           : Promise.resolve());
@@ -183,7 +184,7 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
   const agents = {
     create: vi.fn(makeAgent),
     resume: vi.fn(makeAgent),
-    get: vi.fn(() => undefined),
+    get: vi.fn((_id: string): Awaited<ReturnType<typeof makeAgent>>['agent'] | undefined => undefined),
   };
   createdSessions.set(agents as object, sessions);
   return { agents };
@@ -320,13 +321,19 @@ describe('v2 role contract reaches the real model prompt', () => {
       const prompt = captured[0]!;
       // The real dispatch path renders the three-section role contract.
       expect(prompt).toContain('## 本轮任务');
-      expect(prompt).toContain('## 依据与边界');
-      expect(prompt).toContain('## 交付与受阻处理');
-      expect(prompt).toContain('contractVersion=v2');
-      expect(prompt).toContain('phase=w2');
+      expect(prompt).toContain('## 规则');
+      expect(prompt).toContain('## 交付');
+      expect(prompt).toContain('## 依据与审计');
+      expect(prompt).toMatch(/^- w2 · /m);
+      expect(prompt).toContain('· 首卡');
       const activePlanRef = service.snapshotSync().contracts!.active.get(chain.id)!.planRef!;
-      expect(prompt).toContain(`Adopted active plan ref=${activePlanRef.id}@${activePlanRef.revision} digest=${activePlanRef.digest}`);
-      expect(prompt).toContain(JSON.stringify(planBody));
+      // F2: the plan body no longer reaches the model as JSON; the line is a
+      // structured summary. The versioned ref and digest still arrive, once, in
+      // `绑定：activePlan=` (the basis line carries only the label form).
+      expect(prompt).toContain(`Adopted active plan ref=${activePlanRef.id}@${activePlanRef.revision}`);
+      expect(prompt).toContain('items=1 (item-a: target-a / automated / unit / npm test -- tests/a.test.ts)');
+      expect(prompt).not.toContain(JSON.stringify(planBody));
+      expect(prompt).toContain(`activePlan=${activePlanRef.id}@${activePlanRef.revision}:${activePlanRef.digest}`);
       expect(prompt).toContain(`plan:${activePlanRef.id}`);
       expect(prompt).toContain('kernel=w');
       // The legacy role duties must NOT be mixed into the v2 prompt.
@@ -361,7 +368,7 @@ describe('v2 role contract reaches the real model prompt', () => {
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
-      expect(prompt).toContain(`role=pt; kernel=pt; phase=pt; chainId=${chain.id}; taskId=${pt.id}; contractVersion=v2; scenario=首卡`);
+      expect(prompt).toContain(`- pt · ${pt.id} · 首卡`);
       expect(prompt).toContain(planRef.id);
       expect(prompt).toContain(planRef.digest);
       expect(prompt).toContain(policyRef.id);
@@ -372,9 +379,11 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(prompt).toContain('kanban_complete 的 review_evidence 无需填写 target');
       expect(prompt).toContain('activePlan=missing');
       expect(prompt).toContain('## 本轮任务');
-      expect(prompt).toContain('## 依据与边界');
-      expect(prompt).toContain('## 交付与受阻处理');
-      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
+      expect(prompt).toContain('## 规则');
+      expect(prompt).toContain('## 交付');
+      expect(prompt).toMatch(/交付对象挂载位置：handoff\.metadata/);
+      expect(prompt).toContain('- 交付键：required=[review_evidence]');
+      expect(prompt).toContain('declared=[review_evidence, artifacts_path, reviewPage]');
       expect(prompt).toContain('reviewPage or artifactsPath');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
@@ -576,6 +585,43 @@ describe('v2 role contract reaches the real model prompt', () => {
     }
   });
 
+  it('binds a reused Agent to the second dispatch digest, not the old setup closure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-live-dispatch-'));
+    const service = new KanbanService(new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')), undefined, () => 'acceptance');
+    try {
+      const { chain } = await v2Chain(service, dir);
+      const task = await createAdmittedW2(service, chain.id, 'W2 live recovery');
+      const captured: string[] = [];
+      const { agents } = v2Agents(captured, undefined, true, 'user');
+      const runner = new AgentRunner(fakeCtx(agents) as never, service,
+        stubConfigProvider({ storageDir: dir }), {} as never, { provider: 'test', model: 'test-model' });
+      const first = await reserveAttempt(service, chain.id, task.id);
+      await runner.runTask(task.id, first);
+      const { agent } = await agents.create.mock.results[0]!.value;
+      const stopped = service.snapshotSync().events.findLast(event => event.taskId === task.id && event.kind === 'runtime/interrupted');
+      expect(stopped?.payload.code).toBe('user-cancelled');
+      const note = 'Reconfirm the local publication before trying again';
+      const recovery = await runtimeControlFor(service).continueFromBoard({
+        requestId: 'w2-live-recovery', target: first.target, expectedInterruptionId: String(stopped?.payload.id), continuationNote: note,
+      }, quiescenceHostStub());
+      if (!recovery.ok) throw new Error('fixture continuation failed: ' + recovery.code);
+      const second = await service.reserveRuntimeAttempt(first.target, recovery.roundId);
+      agents.get.mockImplementation(id => id === first.sessionId ? agent : undefined);
+      await runner.runTask(task.id, second);
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(captured).toHaveLength(2);
+      expect(captured[1]).toContain(note);
+      const started = service.snapshotSync().events.filter(event => event.kind === 'runtime/attempt-started' && event.taskId === task.id);
+      const digests = captured.map(context => createHash('sha256')
+        .update(JSON.stringify({ role: 'w', mode: 'kb', context })).digest('hex'));
+      expect(digests[0]).not.toBe(digests[1]);
+      expect(started.map(event => event.payload['roleContextDigest'])).toEqual(digests);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sends the approved policy and pending plan duty to a P first-card followup', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v2-p-first-card-'));
     const service = new KanbanService(
@@ -601,10 +647,10 @@ describe('v2 role contract reaches the real model prompt', () => {
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
-      expect(prompt).toContain(`role=p; kernel=p; phase=p; chainId=${chain.id}; taskId=${pCard.id}; contractVersion=v2; scenario=首卡`);
+      expect(prompt).toContain(`- p · ${pCard.id} · 首卡`);
       expect(prompt).toContain('## 本轮任务');
-      expect(prompt).toContain('## 依据与边界');
-      expect(prompt).toContain('## 交付与受阻处理');
+      expect(prompt).toContain('## 规则');
+      expect(prompt).toContain('## 交付');
       // The approved policy is a bound system fact.
       expect(prompt).toContain(policyRef.id);
       expect(prompt).toContain(policyRef.digest);
@@ -650,14 +696,15 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(captured).toHaveLength(1);
       expect(agents.resume).toHaveBeenCalledOnce();
       const prompt = captured[0]!;
-      expect(prompt).toContain('scenario=续跑');
+      expect(prompt).toContain('· 续跑');
       expect(prompt).toContain('## 本轮任务');
-      expect(prompt).toContain('## 依据与边界');
-      expect(prompt).toContain('## 交付与受阻处理');
+      expect(prompt).toContain('## 规则');
+      expect(prompt).toContain('## 交付');
       expect(prompt).toContain('human continuation note（人工续跑说明');
       expect(prompt).toContain(continuationNote);
       expect(prompt).toContain(interruption);
-      expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
+      // 续跑是增量：交付键以两字标签单行给出，键集本身必须逐字仍在。
+      expect(prompt).toContain('- 交付键：required=[page_path, kb_url, publication]');
       expect(prompt).not.toContain('## Legacy execution contract');
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -827,10 +874,10 @@ describe('v2 role contract reaches the real model prompt', () => {
 
       expect(captured).toHaveLength(1);
       const prompt = captured[0]!;
-      expect(prompt).toContain('scenario=返工');
+      expect(prompt).toContain('· 返工');
       expect(prompt).toContain('## 本轮任务');
-      expect(prompt).toContain('## 依据与边界');
-      expect(prompt).toContain('## 交付与受阻处理');
+      expect(prompt).toContain('## 规则');
+      expect(prompt).toContain('## 交付');
       expect(prompt).toContain('The proposed plan omits the required verification for this obligation.');
       expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
       expect(prompt).not.toContain('## Legacy execution contract');

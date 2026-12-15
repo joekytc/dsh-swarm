@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { runtimeAttemptKey } from '../../src/domain/runtime-execution.js';
-import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
+import { bindRuntimeActivation, createTaskSetup } from '../../src/dispatcher/runner-setup.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { bindRuntimeIdentity, runtimeIdentityForAgent } from '../../src/services/runtime-identity-binding.js';
 import type { RuntimeQuiescenceHost } from '../../src/services/runtime-host-quiescence.js';
@@ -331,6 +331,13 @@ describe('runtime pre-step activation', () => {
     );
     expect(nextIdentity.sessionId).toBe(runtime.identity.sessionId);
     bindRuntimeIdentity(runtime.agent, nextIdentity);
+    await expect(preStep({
+      agent: runtime.agent, turn: 2, step: 1, signal, messages: [],
+    }, async () => ({ kind: 'enter', messages: [] }))).rejects.toThrow(/context evidence is unavailable for the current attempt/);
+    expect(runtime.service.snapshotSync().runtime.attempts.get(runtimeAttemptKey(nextIdentity))?.status).toBe('reserved');
+    bindRuntimeActivation(runtime.agent, nextIdentity, () => ({
+      roleContextDigest: 'c'.repeat(64), taskFactsDigest: 'd'.repeat(64), contractRefs: [],
+    }));
 
     await preStep({
       agent: runtime.agent, turn: 2, step: 1, signal, messages: [],

@@ -8,7 +8,7 @@ import type { Task } from '../domain/types.js';
 import { isV2W3Task } from '../domain/review-target.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { resolveRoleContractView, resolveW3StopContractView } from './contract-view.js';
-import { renderRoleContract } from './contract-context.js';
+import { renderCardFacts, renderTurnDelta } from './contract-context.js';
 
 /** A V2 contract-view refusal stops dispatch without falling back to a degraded prompt.
  *  The runner records a runtime interruption; after the persisted chain facts are
@@ -20,12 +20,22 @@ export class ContractContextUnavailableError extends Error {
   }
 }
 
+export function runnerContextAdditions(assignee: Task['assignee'], boundReviewTarget: boolean, ocrUnavailable: boolean): string {
+  let text = '';
+  if (boundReviewTarget && (assignee === 'pt' || assignee === 'dt')) {
+    text += '\n\n本轮评审目标由系统在执行开始时绑定；kanban_complete 的 review_evidence 无需填写 target。目标发生变化时必须重新评审。';
+  }
+  if (ocrUnavailable) text += '\n\n## OCR unavailable\nOCR 本轮不可用，不要重复调用 OCR preview/rule。根据批准的目标版本和 git diff、源码调用链及真实 TDD/测试证据独立审查；在评审交付中如实记录 OCR 未执行和实际依据。证据不足不得自动通过。';
+  return text;
+}
+
 /** 组装派发上下文。仅 V2 链可执行；legacy 链为只读历史，不生成执行 prompt。 */
 export function buildContext(
   _configProvider: ConfigProvider,
   task: Task,
   state: Awaited<ReturnType<KanbanService['snapshot']>>,
   resume: boolean,
+  delivery: 'card' | 'delta' | 'retained-delta' | 'snapshot-action' = 'card',
 ): string {
   const chain = state.chains.get(task.chainId);
   if (!chain) throw new Error(`missing chain binding for task ${task.id}`);
@@ -47,21 +57,30 @@ export function buildContext(
     || !anchor.repoDir.trim() || !anchor.worktreeDir.trim() || !anchor.branch.trim() || !anchor.baseSha.trim())) {
     throw new Error('delivery-anchor-unavailable: refusing V2 D prompt without a persisted worktree anchor');
   }
-  const contract = renderRoleContract(resolved.view, {
+  const renderOptions = {
     resume,
     task: { title: task.title, body: task.body, status: task.status },
     ...(anchor ? { dAnchor: { repoDir: anchor.repoDir, worktreeDir: anchor.worktreeDir, branch: anchor.branch, baseSha: anchor.baseSha } } : {}),
-  });
-  if (!anchorRequired || !anchor) return contract;
+  };
+  // A persisted session is not proof that the first card survives in the
+  // model's context. Reload current L2 facts and keep the real recovery state.
+  const retained = delivery === 'retained-delta' || delivery === 'snapshot-action';
+  const contract = delivery === 'card'
+    ? renderCardFacts(resolved.view, renderOptions)
+    : renderTurnDelta(resolved.view, {
+      ...renderOptions,
+      ...(delivery === 'retained-delta' ? { retainedCard: true } : {}),
+      ...(delivery === 'snapshot-action' ? { snapshotCard: true } : {}),
+    });
+  // The exact L2 proof includes the validated persisted anchor appendix, which
+  // the required Host snapshot carries when this text is not the followup.
+  if (retained || !anchorRequired || !anchor) return contract;
   return [contract, [
     '## D delivery worktree anchor',
     `- source D task: ${anchor.sourceTaskId ?? 'initial approved baseline'}`,
-    `- repoDir=${anchor.repoDir}`,
-    `- worktreeDir=${anchor.worktreeDir}`,
-    `- branch=${anchor.branch}`,
-    `- baseSha=${anchor.baseSha}`,
     `- initial status sha256: ${anchor.initialStatusSha256}`,
     `- initial files: ${anchor.initialFiles.length === 0 ? 'none' : anchor.initialFiles.map(file => `${file.status} ${file.path}`).join(', ')}`,
-    '- execute all edits, tests, and Git operations in the bound worktree; do not create, select, or report another worktree.',
+    // The worktree-scope rule itself is a cross-card D rule: it lives in the D
+    // static layer (L1, the system prompt), not in the per-card anchor.
   ].join('\n')].join('\n\n');
 }

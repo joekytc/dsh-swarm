@@ -11,19 +11,20 @@ import { probeOcr } from '../services/ocr-cli.js';
 import { registerDtTaskChain, unregisterDtTaskChain } from '../roles/toolsets.js';
 import { buildModelCandidates, isModelUnavailableError, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
 import { registerModelChain } from './model-chain.js';
-import { toolName, isGuardSynthesizedReply, lastTurnEnd, eventType } from './session-events.js';
+import { toolName, isGuardSynthesizedReply, lastTurnEnd, eventType, sumTurnUsage } from './session-events.js';
 import { logToDispatcherLog } from './dispatcher-log.js';
 import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import { classifyPathContainment, resolveTargetRepoDir } from './target-repo.js';
-import { buildContext, ContractContextUnavailableError } from './task-context.js';
+import { buildContext, ContractContextUnavailableError, runnerContextAdditions } from './task-context.js';
 import { resolveCurrentReviewTarget } from './contract-view.js';
-import { createTaskSetup } from './runner-setup.js';
+import { bindRuntimeActivation, createTaskSetup, roleContractFallbackFor } from './runner-setup.js';
 import type { AgentLike } from './session-identity.js';
 import { resumeOrReuse } from './session-identity.js';
 import { acquireCreationAdmission, type CreationAdmission } from './session-admission.js';
 import type { RuntimeActivationContext, RuntimeFailureCategory, RuntimeIdentity, RuntimeInterruption } from '../domain/runtime-execution.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { registerRetainedCardContext } from './retained-card-context.js';
 import { prepareDeliveryWorktree, resolveReworkDeliverySource } from '../services/delivery-worktree.js';
 import { bindRuntimeIdentity, hasRuntimeIdentityBinding, runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 
@@ -413,28 +414,28 @@ export class AgentRunner {
       // setup 家族（effort waterfall → approval/sandbox 种子 → preset mountOrRecompose → installRoleTools
       // → installCleanFsTools → markRoleComposition → PT/DT 护栏 → P/W 护栏 → git 凭据注入）已整体外迁
       // runner-setup.ts（createTaskSetup 工厂）；V 与 runner 的 setup 差异是刻意行为，不互相吸收。
+      const getRuntimeActivationContext = (messages: readonly unknown[]): RuntimeActivationContext | null => {
+        if (!runtimeContext) return null;
+        for (const message of messages) {
+          if (!message || typeof message !== 'object') continue;
+          const item = message as { source?: { kind?: unknown; rpcId?: unknown }; content?: unknown };
+          if (item.source?.kind === 'user' && typeof item.source.rpcId === 'string') {
+            runtimeUserInputs.set(item.source.rpcId, item.content);
+          }
+        }
+        return {
+          roleContextDigest: runtimeContext.roleContextDigest,
+          taskFactsDigest: createHash('sha256').update(JSON.stringify({
+            digest: runtimeContext.taskFactsDigest,
+            userInputs: [...runtimeUserInputs.entries()],
+          })).digest('hex'),
+          contractRefs: runtimeContext.contractRefs,
+          ...(runtimeContext.reviewTarget ? { reviewTarget: runtimeContext.reviewTarget } : {}),
+        };
+      };
       const setup = createTaskSetup({ ctx: this.ctx, kanban: this.kanban, wiki: this.wiki, configProvider: this.configProvider }, {
         task, taskId, isDExecute, dRepo, sessionCwd, getReasoningEffort: () => activeEffort,
-        runtimeIdentity,
-        getRuntimeActivationContext: (messages) => {
-          if (!runtimeContext) return null;
-          for (const message of messages) {
-            if (!message || typeof message !== 'object') continue;
-            const item = message as { source?: { kind?: unknown; rpcId?: unknown }; content?: unknown };
-            if (item.source?.kind === 'user' && typeof item.source.rpcId === 'string') {
-              runtimeUserInputs.set(item.source.rpcId, item.content);
-            }
-          }
-          return {
-            roleContextDigest: runtimeContext.roleContextDigest,
-            taskFactsDigest: createHash('sha256').update(JSON.stringify({
-              digest: runtimeContext.taskFactsDigest,
-              userInputs: [...runtimeUserInputs.entries()],
-            })).digest('hex'),
-            contractRefs: runtimeContext.contractRefs,
-            ...(runtimeContext.reviewTarget ? { reviewTarget: runtimeContext.reviewTarget } : {}),
-          };
-        },
+        runtimeIdentity, getRuntimeActivationContext,
       });
       // 跨实例创建准入占位（见 session-admission.ts）。声明在 try 之外：
       // catch 块必须能看到它，否则创建失败时占位不会被释放。
@@ -695,11 +696,8 @@ export class AgentRunner {
             throw new ContractContextUnavailableError(`${inputFailure.code}: ${inputFailure.nextAction}`);
           }
         }
-        context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory);
-        if (runtimeIdentity && (contextTask.assignee === 'pt' || contextTask.assignee === 'dt')) {
-          context += '\n\n本轮评审目标由系统在执行开始时绑定；kanban_complete 的 review_evidence 无需填写 target。目标发生变化时必须重新评审。';
-        }
-        if (ocrUnavailable) context += '\n\n## OCR unavailable\nOCR 本轮不可用，不要重复调用 OCR preview/rule。根据批准的目标版本和 git diff、源码调用链及真实 TDD/测试证据独立审查；在评审交付中如实记录 OCR 未执行和实际依据。证据不足不得自动通过。';
+        const additions = runnerContextAdditions(contextTask.assignee, Boolean(runtimeIdentity), ocrUnavailable);
+        context = buildContext(this.configProvider, contextTask, contextState, hasRunHistory) + additions;
         if (runtimeIdentity) {
           const activationState = contextSnapshot ?? await this.kanban.snapshot();
           const activeContracts = activationState.contracts?.active.get(contextTask.chainId);
@@ -725,7 +723,28 @@ export class AgentRunner {
             ...(reviewTarget && 'target' in reviewTarget ? { reviewTarget: reviewTarget.target } : {}),
           };
         }
-        agent.followup({ role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } });
+        const staticFallback = await roleContractFallbackFor(agent, contextTask.assignee);
+        let followupText = context;
+        if (runtimeIdentity) {
+          const retained = {
+            role: contextTask.assignee,
+            taskId: contextTask.id,
+            attemptKey: runtimeAttemptKey(runtimeIdentity),
+            text: context,
+          };
+          const registered = await registerRetainedCardContext(agent, retained);
+          // The required Host snapshot carries this exact full L2, and the stream
+          // guard verifies it reaches every frozen request. Repeating the same text
+          // in the followup would deliver the current card facts twice.
+          if (registered) {
+            followupText = buildContext(this.configProvider, contextTask, contextState, hasRunHistory, 'snapshot-action');
+          }
+        }
+        const content = [{ type: 'text' as const, text: followupText }];
+        if (staticFallback) content.push({ type: 'text', text: '## 角色固定规则（系统提示降级）\n' + staticFallback });
+        // Keep the fallback durable without changing the runtime card/activation digests.
+        if (runtimeIdentity) bindRuntimeActivation(agent, runtimeIdentity, getRuntimeActivationContext);
+        agent.followup({ role: 'user', id: randomUUID(), content, source: { kind: 'user' } });
         console.error('[dsh-swarm][debug] runner followup sent ' + taskId);
         await agent.whenIdle();
         console.error('[dsh-swarm][debug] runner whenIdle resolved ' + taskId);
@@ -755,10 +774,18 @@ export class AgentRunner {
           ? sessionLike.snapshotEvents(eventsBase) : (sessionLike.events ?? []);
         const runtimeTurnInfo = lastTurnEnd(finalEvents, eventsBase);
         const turns = finalEvents.filter(e => eventType(e) === 'turn/end').length;
-        const bytes = Buffer.byteLength(context, 'utf8');
+        const bytes = content.reduce((total, block) => total + Buffer.byteLength(block.text, 'utf8'), 0);
         if (turns > 5 || bytes > 30_000) {
           logToDispatcherLog(this.configProvider, `[context-bloat] task=${taskId} role=${task.assignee} turns=${turns} bytes=${bytes}`);
         }
+        // A cache total is complete only when every counted model call reports that field.
+        const turnUsage = sumTurnUsage(finalEvents, eventsBase);
+        logToDispatcherLog(this.configProvider,
+          `[prompt-usage] task=${taskId} role=${task.assignee} round=${hasRunHistory ? 'followup' : 'first'}`
+          + ` promptChars=${content.reduce((total, block) => total + block.text.length, 0)} promptBytes=${bytes} turns=${turns}`
+          + ` calls=${turnUsage.calls} input=${turnUsage.input} cached=${turnUsage.cacheReadSamples ? turnUsage.cached : 'unknown'}`
+          + ` cacheWrite=${turnUsage.cacheWriteSamples ? turnUsage.cacheWrite : 'unknown'} out=${turnUsage.out}`
+          + ` cacheReadSamples=${turnUsage.cacheReadSamples} cacheWriteSamples=${turnUsage.cacheWriteSamples}`);
         // 终态判据（session 10 事故修复）：whenIdle resolve 后一次 snapshot，只看任务真实状态——
         // 不再扫 session.events 全历史工具名（旧 incarnation 的 kanban_* 事件会污染判据，
         // 「历史上调过工具名」≠「本轮成功提交」，骗过检查后卡永驻 running）。

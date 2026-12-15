@@ -857,6 +857,21 @@ describe("v2 D method revision request (T08 D-1)", () => {
         const prompt = renderRoleContract(resumedView.view, { resume: true });
         expect(prompt).toContain(changedPolicyBody.targets[0]!.text);
         expect(prompt).toContain(`approval=${approval.id}`);
+        // The approved-revision line names what to execute, not a serialized
+        // copy of the bodies: the digests on the same line already prove which
+        // policy/plan this is, and a JSON dump made one prompt line unbounded.
+        // Targets, verification requirements, grants and the plan must all still
+        // be readable — as semantics, not as JSON.
+        expect(prompt).toContain('approved targets:');
+        expect(prompt).toContain('verification requirements:');
+        expect(prompt).toContain('生效计划：');
+        expect(prompt).toContain('依赖授权');
+        expect(prompt).toContain('环境影响');
+        expect(prompt, '策略体不得以 JSON 形态进入提示词').not.toContain('{"policyRef"');
+        expect(prompt).not.toContain('"targetIds"');
+        const revisionLine = amendmentEvidence!.text;
+        expect(revisionLine).not.toContain('{"');
+        expect(revisionLine.length, '批准修订行必须保持单行可读').toBeLessThan(1200);
       }
       expect(after.contracts!.consumedApprovals.get(approval!.id)).toBe(canonicalDigest(approval));
     } finally {

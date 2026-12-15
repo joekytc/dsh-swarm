@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
+import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools';
 import { Config, type KanbanConfig } from '../../src/config.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -163,10 +164,11 @@ describe('completed developer session with scripted model output', () => {
       },
     };
 
-    const registered = new Map<string, { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+    type RegisteredTool = { name: string; parameters: JsonSchemaNode; execute(args: unknown, exec?: unknown): Promise<unknown> };
+    const registered = new Map<string, RegisteredTool>();
     const handlers = new Map<string, (payload: never, next: () => Promise<unknown>) => Promise<unknown>>();
     const registry = {
-      register(definition: { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) {
+      register(definition: RegisteredTool) {
         registered.set(definition.name, definition); return () => registered.delete(definition.name);
       },
       get(name: string) { return registered.get(name); }, guard() { return () => {}; }, restrict() { return () => {}; },
@@ -191,11 +193,40 @@ describe('completed developer session with scripted model output', () => {
     const enter = (turn: number, step: number) => preStep({ agent, turn, step, signal, messages: [] } as never,
       async () => ({ kind: 'enter', messages: [] }));
 
+    const call = (name: string, args: unknown, callId: string) => execute({ agent, name, arguments: args,
+      callId, rootCallId: callId, signal } as never,
+      async () => ({ isError: false, value: await registered.get(name)!.execute(args, { agent, signal }), content: [] }));
+
     expect(await enter(1, 1)).toMatchObject({ kind: 'enter' });
-    const complete = await execute({ agent, name: 'kanban_complete', arguments: completion, callId: 'complete-d',
-      rootCallId: 'complete-d', signal } as never,
-      async () => ({ isError: false, value: await registered.get('kanban_complete')!.execute(completion, { agent, signal }), content: [] }));
-    expect(complete).toMatchObject({ isError: false });
+    const metadata = registered.get('kanban_complete')?.parameters.properties?.metadata;
+    const descriptor = await call('kanban_completion_descriptor', {}, 'descriptor-d');
+    expect(descriptor).toMatchObject({ isError: false, value: {
+      taskId: d.id, role: 'd', contractReady: true, properties: expect.any(Object),
+    } });
+    expect(metadata).toMatchObject({ type: 'object', additionalProperties: false, properties: expect.any(Object) });
+    const descriptorValue = (descriptor as { value: { properties: Record<string, unknown> } }).value;
+    expect(Object.keys(metadata!.properties!).sort()).toEqual(Object.keys(descriptorValue.properties).sort());
+
+    await expect(call('kanban_complete', {
+      ...completion, metadata: { ...completion.metadata, unexpected_key: true },
+    }, 'complete-extra-key-d')).rejects.toMatchObject({
+      code: 'INVALID_ARGS', violations: expect.arrayContaining([
+        expect.stringContaining('"metadata.unexpected_key" is not a declared property'),
+        expect.stringContaining('请按上述字段路径修正对应参数'),
+      ]),
+    });
+    await expect(call('kanban_complete', {
+      ...completion, metadata: { ...completion.metadata, delegation: { packages: 1, attempts: [], recovery: {}, takeover: {} } },
+    }, 'complete-malformed-delegation-d')).rejects.toMatchObject({
+      code: 'INVALID_ARGS', violations: expect.arrayContaining([
+        '"metadata.delegation.packages" must be an array',
+        expect.stringContaining('请按上述字段路径修正对应参数'),
+      ]),
+    });
+    expect(service.snapshotSync().tasks.get(d.id)?.status).toBe('running');
+    expect(service.snapshotSync().handoffs.has(d.id)).toBe(false);
+    const complete = await call('kanban_complete', completion, 'complete-d');
+    expect(complete).toMatchObject({ isError: false, value: { id: d.id, status: 'done' } });
     const completed = structuredClone(service.snapshotSync().tasks.get(d.id));
     const handoff = structuredClone(service.snapshotSync().handoffs.get(d.id));
     const completedEvents = structuredClone(service.snapshotSync().events);

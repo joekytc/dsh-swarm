@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
 import type { KanbanService } from '../domain/kanban-service.js';
+import type { BoardState } from '../domain/types.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type AgentModelOptions } from './model-candidates.js';
@@ -19,6 +20,11 @@ export interface AgentLike {
         events?: Array<Record<string, unknown>>;
     } | undefined;
 }
+export declare function blockReviewState(state: BoardState, taskId: string): {
+    blockSeq: number;
+    reviewed: boolean;
+};
+export declare function runVBlockedReview(agent: AgentLike, message: Parameters<AgentLike['followup']>[0], blockEpochs: ReadonlyMap<string, number>): Promise<void>;
 /** 宿主形态防御：dsh 0.1.2-rc.1 移除 Session.events（DSH-0.1.2-A4-03）→ 优先 snapshotEvents()；
  *  旧宿主/测试回退 events；两者皆无 = 缺事件=零产出语义（stall 计数），不崩。 */
 export declare function sessionEventsOf(agent: AgentLike): Array<Record<string, unknown>>;

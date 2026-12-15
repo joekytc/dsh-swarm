@@ -127,3 +127,57 @@ export function lastTurnEnd(events: ReadonlyArray<unknown>, fromSeq: number): Tu
   }
   return best;
 }
+
+/** 单次模型调用累计的 token 用量。宿主 TokenUsage 口径（dsh-llm）：
+ *  `inputTokens` 只计**未缓存**输入，缓存命中单列 `cacheReadTokens`/`cacheWriteTokens`，
+ *  三者互斥：已报告输入量 = input + cached + cacheWrite。
+ *  样本数区分未报告、部分报告和全部报告；网关合成回复不计入模型样本。 */
+export interface TurnUsage {
+  calls: number;
+  input: number;
+  cached: number;
+  cacheWrite: number;
+  out: number;
+  cacheReadSamples: number;
+  cacheWriteSamples: number;
+}
+
+/** 取 assistant/message 的 usage 对象（兼容落盘 `data.usage` 与 live 顶层 `usage` 两种形态）。 */
+function usageOf(e: unknown): { input: number; cached: number | null; cacheWrite: number | null; out: number } | null {
+  const rec = e as {
+    usage?: Record<string, unknown>; data?: { usage?: Record<string, unknown> };
+  } | null;
+  const u = rec?.data?.usage ?? rec?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const count = (v: unknown): number | null => typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : null;
+  const input = count(u['inputTokens']);
+  const out = count(u['outputTokens']);
+  if (input === null || out === null) return null;
+  return { input, out, cached: count(u['cacheReadTokens']), cacheWrite: count(u['cacheWriteTokens']) };
+}
+
+/** 汇总 seq > fromSeq 的 assistant/message 用量（本轮增量）。
+ *  无 usage 的宿主/测试桩返回 calls=0 且各字段 0，调用方据此判定「无采样」而不是当 0 命中。 */
+export function sumTurnUsage(events: ReadonlyArray<unknown>, fromSeq: number): TurnUsage {
+  const total: TurnUsage = { calls: 0, input: 0, cached: 0, cacheWrite: 0, out: 0, cacheReadSamples: 0, cacheWriteSamples: 0 };
+  for (const e of events) {
+    if (eventType(e as { type?: unknown; data?: { type?: unknown } }) !== 'assistant/message') continue;
+    const rec = e as { seq?: unknown; data?: { seq?: unknown } } | null;
+    const seq = Number(rec?.seq ?? rec?.data?.seq) || 0;
+    if (seq <= fromSeq || isGuardSynthesizedReply(e)) continue;
+    const u = usageOf(e);
+    if (!u) continue;
+    total.calls += 1;
+    total.input += u.input;
+    if (u.cached !== null) {
+      total.cached += u.cached;
+      total.cacheReadSamples += 1;
+    }
+    if (u.cacheWrite !== null) {
+      total.cacheWrite += u.cacheWrite;
+      total.cacheWriteSamples += 1;
+    }
+    total.out += u.out;
+  }
+  return total;
+}

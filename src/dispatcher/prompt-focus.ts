@@ -6,12 +6,21 @@ export interface PromptFocusFact {
   readonly text: string;
   readonly sourceRefs: readonly string[];
   readonly sourceFields?: readonly string[];
+  readonly lineParts?: readonly string[];
 }
 
 export interface PromptFocusProjection {
   readonly facts: readonly PromptFocusFact[];
   readonly movedTaskEntryIds: readonly string[];
   readonly movedBindingNames: readonly string[];
+  /**
+   * Evidence bindings that are not focus facts: the persisted D execution
+   * anchor. They render under `## 依据与审计` beside `绑定：`, because a worktree
+   * path and a base sha are what the delivery is judged against, not work the
+   * card asks for. Names already bound with the same value are dropped here so
+   * one fact never prints twice.
+   */
+  readonly evidenceBindingLines?: readonly string[];
 }
 
 export interface PromptFocusContext {
@@ -42,8 +51,11 @@ function issueState(view: RoleContractView, scenario: RoleContractView['scenario
     resolved: issues.filter(issue => issue.status === 'resolved').length,
     unknown: issues.filter(issue => issue.status === 'unknown').length + missingCurrentRefs.length,
   };
+  const issueText = counts.open === 0 && counts.resolved === 0 && counts.unknown === 0
+    ? ''
+    : '; issues open=' + counts.open + '; resolved=' + counts.resolved + '; unknown=' + counts.unknown;
   return {
-    text: 'issues open=' + counts.open + '; resolved=' + counts.resolved + '; unknown=' + counts.unknown,
+    text: issueText,
     refs: unique([
       ...issues.flatMap(issue => [issue.ref, ...(issue.sourceRefs ?? [])]),
       ...missingCurrentRefs,
@@ -61,57 +73,13 @@ function bindingFactLines(view: RoleContractView): { lines: string[]; names: str
     }
     return binding.name + '=' + binding.status;
   });
-  const conditions = view.errorRoutes.map(route => route.condition);
-  lines.push(conditions.length > 0
-    ? 'conditional routes (only when matched)=' + unique(conditions).join(',')
-    : 'no additional conditional route in this view');
-  lines.push('unknown/missing facts stay explicit; state transitions belong to system gates');
-  if (view.deliveryContext.currentTarget) {
-    lines.push('PT/DT review must match the exact versioned currentTarget shown below');
-  }
-  if (view.role === 'd') {
-    lines.push('D execution follows the bound worktree and branch; do not switch or infer either');
-  }
+  // 边界行只放本卡事实：条件路由清单与 d 的执行锚点。三句通用约束
+  // （unknown 保持显式 / PT-DT 按 currentTarget 复核 / d 不切换 worktree）
+  // 是稳定角色规则，已经各自在「规则」与「条件路由」里有一条可执行版本；
+  // 在这里再抄一遍，等于让每条事实行都背一段 200+ 字符的样板。
   return { lines, names: focused.map(binding => binding.name) };
 }
 
-const MATRIX_NAVIGATION_CUES: Readonly<Record<RoleContractView['role'], Readonly<Record<RoleContractView['scenario'], string>>>> = {
-  v: {
-    initial: '定位唯一下一阶段动作、负责人/模式、依赖与消费者事实',
-    rework: '按系统事件、当前阻塞和评论边界定位协调动作',
-    resume: '核对当前阶段、等待项、重开事件、检查点和唯一动作',
-  },
-  p: {
-    initial: '先看计划产物、已批准规格与策略',
-    rework: '对准当前评审问题和验收条件',
-    resume: '从当前检查点、计划版本和恢复方向继续',
-  },
-  pt: {
-    initial: '先看待审提案、规格、评审标准与目标版本',
-    rework: '先看未通过标准、对应问题和证据',
-    resume: '继续评当前绑定候选版本与检查点',
-  },
-  w2: {
-    initial: '先看资料交付、采纳计划、来源和目标页面',
-    rework: '只处理当前页面或资料问题',
-    resume: '从当前页面和持久化写入检查点继续',
-  },
-  d: {
-    initial: '先看获批范围、仓库锚点和验证要求',
-    rework: '按当前评审问题和验收条件修复',
-    resume: '沿持久化锚点从当前检查点和问题继续',
-  },
-  dt: {
-    initial: '先核对精确交付目标、refs、摘要与评审标准',
-    rework: '聚焦仍未解决的评审项与修订版本',
-    resume: '继续评同一绑定版本与代码摘要',
-  },
-  w3: {
-    initial: '先核对最终交付、已接受评审和持久化发布检查点',
-    rework: '只处理当前发布或页面问题',
-    resume: '从持久化回执和检查点核对同一页面',
-  },
-};
 
 function currentTaskRef(view: RoleContractView): string[] {
   return view.taskId ? [`task:${view.taskId}`] : [];
@@ -129,7 +97,10 @@ function firstTaskBodyContent(body: string): string | null {
   return characters.length > 240 ? characters.slice(0, 240).join('') + '…' : line;
 }
 
-function contextBindingFactLines(view: RoleContractView, context: PromptFocusContext): { lines: string[]; names: string[] } {
+function contextBindingFactLines(
+  view: RoleContractView,
+  context: PromptFocusContext,
+): { lines: string[]; names: string[]; evidence: string[] } {
   const bindings = [...view.bindings];
   if (view.role !== 'v' && view.taskId === null) bindings.push({ name: 'taskId', status: 'missing' });
   const anchor = context.dAnchor;
@@ -137,13 +108,8 @@ function contextBindingFactLines(view: RoleContractView, context: PromptFocusCon
     ['repoDir', anchor?.repoDir ?? 'unknown'], ['worktreeDir', anchor?.worktreeDir ?? 'unknown'],
     ['branch', anchor?.branch ?? 'unknown'], ['baseSha', anchor?.baseSha ?? 'unknown'],
   ] as const) : [];
-  const duplicateNames = new Set<string>(anchorPairs.filter(([name, value]) => {
-    const sameName = bindings.filter(binding => binding.name === name);
-    return sameName.length > 0 && sameName.every(binding =>
-      binding.status === 'bound' && Boolean(binding.value?.trim()) && binding.value === value);
-  }).map(([name]) => name));
   const focused = bindings.filter(binding =>
-    (FOCUS_BINDINGS.has(binding.name) || binding.status !== 'bound') && !duplicateNames.has(binding.name));
+    FOCUS_BINDINGS.has(binding.name) || binding.status !== 'bound');
   const expectedPlan = (context.effectiveScenario === 'initial' && (view.role === 'p' || view.role === 'pt'))
     || (view.contractVersion === 'v2' && view.role === 'p'
       && view.bindings.some(binding => binding.name === 'activePolicy' && binding.status === 'bound' && !!binding.value));
@@ -156,28 +122,40 @@ function contextBindingFactLines(view: RoleContractView, context: PromptFocusCon
     }
     return binding.name + '=' + (binding.status === 'bound' ? 'unknown' : binding.status);
   });
-  if (view.role === 'd') {
-    lines.push(anchorPairs.map(([name, value]) => name + '=' + (value.trim() || 'unknown')).join('; '));
-  }
-  const conditions = unique(view.errorRoutes.map(route => route.condition));
-  lines.push(conditions.length > 0
-    ? 'conditional routes (only when matched)=' + conditions.join(',')
-    : 'conditional routes=none');
-  lines.push('unknown/missing facts stay explicit; state transitions belong to system gates');
-  if (view.deliveryContext.currentTarget) {
-    lines.push('PT/DT review must match the exact versioned currentTarget shown below');
-  }
-  if (view.role === 'd') {
-    lines.push('D execution follows the persisted worktree and branch; do not switch or infer either');
-  }
+  // The D execution anchor is evidence for this delivery, not work this card
+  // asks for: it renders under `## 依据与审计` beside `绑定：`. Keeping it here
+  // spent four of the six bullets `## 本轮任务` is allowed to have on facts a
+  // resumed D already read one round earlier. A binding that already carries the
+  // same name and value owns the fact, so the anchor does not repeat it.
+  const evidence = anchorPairs
+    .filter(([name, value]) => !bindings.some(binding =>
+      binding.name === name && binding.status === 'bound' && binding.value === value))
+    .map(([name, value]) => '- ' + name + '=' + (value.trim() || 'unknown'));
   const nonExactPresentationNames = new Set(bindings.filter(binding => binding.status === 'bound'
     && typeof binding.value === 'string' && binding.value.length > 0 && binding.value.trim().length === 0)
     .map(binding => binding.name));
   const nameCounts = new Map<string, number>();
   for (const binding of bindings) nameCounts.set(binding.name, (nameCounts.get(binding.name) ?? 0) + 1);
-  const movedNames = unique([...focused.map(binding => binding.name), ...duplicateNames])
+  const movedNames = unique(focused.map(binding => binding.name))
     .filter(name => nameCounts.get(name) === 1 && !nonExactPresentationNames.has(name));
-  return { lines, names: movedNames };
+  return { lines, names: movedNames, evidence };
+}
+
+/**
+ * One state line for a partial record: known fields as `name=value`, and every
+ * field the record does not carry named once as a group. A per-field `unknown`
+ * spent a token per missing key on the same fact.
+ */
+function compactState(prefix: string, fields: ReadonlyArray<readonly [string, unknown]>): string {
+  const known = fields.filter(([, value]) => value !== null && value !== undefined && value !== '');
+  const unknown = fields.filter(([, value]) => value === null || value === undefined || value === '');
+  // 整组字段都缺时逐个点名一次：模型要能区分「这条恢复事实不存在」和
+  // 「存在但每个字段都空」，字段名是后者的唯一证据（prompt-attention 用例锁定）。
+  if (known.length === 0) return prefix + '=unknown（' + fields.map(([name]) => name).join('/') + '）';
+  const head = known.map(([name, value]) => prefix + '.' + name + '=' + String(value)).join('; ');
+  return unknown.length > 0
+    ? head + '; ' + prefix + '.' + unknown.map(([name]) => name).join('/' + prefix + '.') + '=unknown'
+    : head;
 }
 
 export function projectPromptFocus(view: RoleContractView, context?: PromptFocusContext): PromptFocusProjection {
@@ -190,30 +168,27 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
     const stateRefs = unique([
       ...currentRef, ...(recovery?.sourceRefs ?? []), ...issues.refs,
     ]);
+    // Fields the recovery state does not carry are named once as a group
+    // instead of printed one by one as `unknown` (that cost 219 characters).
     const recoveryState = context.effectiveScenario === 'resume'
-      ? [
-          'recovery.status=' + (recovery?.status || 'unknown'),
-          'recovery.checkpoint=' + (recovery?.checkpoint ?? 'unknown'),
-          'recovery.blockReason=' + (recovery?.blockReason ?? 'unknown'),
-          'recovery.unblockReason=' + (recovery?.unblockReason ?? 'unknown'),
-          'recovery.disposition=' + (recovery?.disposition ?? 'unknown'),
-          'userComment=' + (recovery?.userComment ?? 'unknown') + '（用户留言，非授权）',
-        ].join('; ')
+      ? compactState('recovery', [
+          ['status', recovery?.status],
+          ['checkpoint', recovery?.checkpoint],
+          ['blockReason', recovery?.blockReason],
+          ['unblockReason', recovery?.unblockReason],
+          ['disposition', recovery?.disposition],
+        ]) + '; userComment=' + (recovery?.userComment ?? 'unknown') + '（非授权）'
       : '';
     const bindings = contextBindingFactLines(view, context);
-    const matrixField = 'MATRIX_NAVIGATION_CUES.' + view.role + '.' + context.effectiveScenario;
-    const matrixCue = '导航提示（仅定位，不代表状态或授权）：' + matrixField + '；'
-      + MATRIX_NAVIGATION_CUES[view.role][context.effectiveScenario];
     const vAction = view.role === 'v' ? view.task.find(entry => entry.id === 'allowed-action') : undefined;
     const bodyContent = firstTaskBodyContent(context.task.body);
     const actionText = vAction?.text?.trim()
       || (context.effectiveScenario === 'resume'
-        ? 'recovery.nextAction=' + (recovery?.nextAction?.trim() || 'unknown (recovery nextAction unavailable)')
+        ? 'recovery.nextAction=' + (recovery?.nextAction?.trim() || 'unknown')
         : '正文首条内容（原文）=' + (bodyContent ?? 'unknown (current Task body has no non-heading content)'));
-    const nextText = actionText + '；' + matrixCue;
+    const nextText = actionText;
     const nextRefs = vAction?.sourceRefs ?? (context.effectiveScenario === 'resume' ? (recovery?.sourceRefs ?? []) : currentRef);
     const nextSourceFields = unique([
-      matrixField,
       ...(vAction ? ['RoleContractView.task[id=allowed-action].text'] : context.effectiveScenario === 'resume' ? ['RoleContractView.recovery.nextAction'] : ['Task.body']),
     ]);
     const taskTitleEntry = view.task.find(entry =>
@@ -225,7 +200,8 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
         { label: '目标', text: title, sourceRefs: objectiveRefs, sourceFields: ['Task.title'] },
         {
           label: '状态',
-          text: ['Task.status=' + (context.task.status || 'unknown'), recoveryState, issues.text].filter(Boolean).join('; '),
+          text: ['Task.status=' + (context.task.status || 'unknown'), recoveryState, issues.text.replace(/^;\s*/, '')]
+            .filter(part => part.trim().length > 0).join('; '),
           sourceRefs: stateRefs,
           sourceFields: [
             'Task.status',
@@ -244,14 +220,15 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
         },
         {
           label: '边界', text: bindings.lines.join('; '), sourceRefs: [],
-          sourceFields: unique([
+          sourceFields: [
             'RoleContractView.bindings[].{name,status,value}', 'RoleContractView.errorRoutes[].condition', 'RoleDeliveryContext.currentTarget',
-            ...(view.role === 'd' ? ['runtime.deliveryAnchors[taskId].repoDir', 'runtime.deliveryAnchors[taskId].worktreeDir', 'runtime.deliveryAnchors[taskId].branch', 'runtime.deliveryAnchors[taskId].baseSha'] : []),
-          ]),
+          ],
+          lineParts: bindings.lines,
         },
       ],
       movedTaskEntryIds: taskTitleEntry ? [taskTitleEntry.id] : [],
       movedBindingNames: bindings.names,
+      ...(bindings.evidence.length > 0 ? { evidenceBindingLines: bindings.evidence } : {}),
     };
   }
   const objective = view.role === 'v'
@@ -265,13 +242,13 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
   const issues = issueState(view);
   const bindings = bindingFactLines(view);
   const recoveryState = recovery
-    ? [
-        'status=' + (recovery.status || 'unknown'),
-        'checkpoint=' + (recovery.checkpoint ?? 'unknown'),
-        'blockReason=' + (recovery.blockReason ?? 'unknown'),
-        'unblockReason=' + (recovery.unblockReason ?? 'unknown'),
-        'disposition=' + (recovery.disposition ?? 'unknown'),
-      ].join('; ')
+    ? compactState('recovery', [
+        ['status', recovery.status],
+        ['checkpoint', recovery.checkpoint],
+        ['blockReason', recovery.blockReason],
+        ['unblockReason', recovery.unblockReason],
+        ['disposition', recovery.disposition],
+      ])
     : 'scenario=' + view.scenario;
   const stateRefs = unique([
     ...(recovery?.sourceRefs ?? []),
@@ -285,15 +262,8 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
   const actionRefs = v2V
     ? hasVAction ? action!.sourceRefs : []
     : action?.sourceRefs ?? (recovery ? recovery.sourceRefs : fallbackObjective?.sourceRefs ?? []);
-  const v2VMatrixField = v2V ? 'MATRIX_NAVIGATION_CUES.v.' + view.scenario : undefined;
-  const v2VNavigationCue = v2VMatrixField
-    ? '导航提示（仅定位，不代表状态或授权）：' + v2VMatrixField + '；'
-      + MATRIX_NAVIGATION_CUES.v[view.scenario]
-    : undefined;
-  const nextText = [actionText, v2VNavigationCue].filter(Boolean).join('；');
-  const nextSourceFields = v2VMatrixField
-    ? unique([...(hasVAction ? ['RoleContractView.task[id=allowed-action].text'] : []), v2VMatrixField])
-    : undefined;
+  const nextText = actionText;
+  const nextSourceFields = v2V && hasVAction ? ['RoleContractView.task[id=allowed-action].text'] : undefined;
   const movedTaskEntryIds = unique([
     ...(fallbackObjective ? [fallbackObjective.id] : []),
     ...(action ? [action.id] : []),
@@ -303,20 +273,31 @@ export function projectPromptFocus(view: RoleContractView, context?: PromptFocus
       { label: '目标', text: fallbackObjective?.text ?? 'unknown', sourceRefs: fallbackObjective?.sourceRefs ?? [] },
       { label: '状态', text: recoveryState + '; ' + issues.text, sourceRefs: stateRefs },
       { label: '下一步', text: nextText, sourceRefs: actionRefs, ...(nextSourceFields ? { sourceFields: nextSourceFields } : {}) },
-      { label: '边界', text: bindings.lines.join('; '), sourceRefs: [], sourceFields: ['bindings', 'errorRoutes', 'deliveryContext.currentTarget'] },
+      { label: '边界', text: bindings.lines.join('; '), sourceRefs: [], sourceFields: ['bindings', 'errorRoutes', 'deliveryContext.currentTarget'], lineParts: bindings.lines },
     ],
     movedTaskEntryIds,
     movedBindingNames: unique(bindings.names),
   };
 }
 
+/**
+ * Provenance is folded into one machine marker per fact.
+ *
+ * The reference list and source-field locators stay on the fact object (they
+ * feed the event stream and the attention report), but they never enter the
+ * model-visible text: a per-fact ` <prov refs="N" />` carries only the count,
+ * which is enough to tell "this fact is sourced" from "this fact is invented"
+ * without spending a line per locator.
+ */
 export function promptFocusLines(projection: PromptFocusProjection): string[] {
-  return projection.facts.map(fact => {
-    const sourceFields = fact.sourceFields?.map(field => 'sourceField=' + field).join(' ');
-    const provenance = fact.sourceRefs.length > 0
-      ? '[sourceRefs: ' + fact.sourceRefs.join(', ')
-        + (sourceFields ? '; ' + sourceFields : '') + ']'
-      : '[source fields: ' + (sourceFields || 'unknown') + ']';
-    return '- ' + fact.label + '：' + fact.text + ' ' + provenance;
+  // `refs="0"` says nothing the absence of a marker does not already say.
+  return projection.facts.flatMap(fact => {
+    const marker = fact.sourceRefs.length > 0 ? ' <prov refs="' + fact.sourceRefs.length + '" />' : '';
+    const line = '- ' + fact.label + '：' + fact.text + marker;
+    if (fact.label !== '边界' || line.length <= 200) return [line];
+    // Keep exact paths and digests intact; split only between independent fields.
+    const fields = fact.lineParts ?? [fact.text];
+    return fields.map((field, index) => '- ' + (index === 0 ? fact.label + '：' : '') + field
+      + (index === fields.length - 1 ? marker : ''));
   });
 }

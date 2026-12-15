@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { JsonSchemaNode } from '@deepseek-ai/dsh-tools';
+import type { Task } from '../../src/domain/types.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
@@ -14,14 +16,15 @@ import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.
 import { reviewCompletionFixture, v2PDelivery } from '../helpers/contract-review-completion-fixture.js';
 
 // Scripted model decisions and a minimal host adapter: this is not a real Host conversation.
-async function exercise(service: KanbanService, task: any, cwd: string, completion: Record<string, unknown>, eventDir: string) {
+async function exercise(service: KanbanService, task: Task, cwd: string, completion: { taskId: string; summary: string; metadata: Record<string, unknown> }, eventDir: string) {
   const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
   const round = await service.openRuntimeRound(target);
   const identity = await service.reserveRuntimeAttempt(target, round.id);
-  const registered = new Map<string, { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }>();
+  type RegisteredTool = { name: string; parameters: JsonSchemaNode; execute(args: unknown, exec?: unknown): Promise<unknown> };
+  const registered = new Map<string, RegisteredTool>();
   const handlers = new Map<string, (payload: never, next: () => Promise<any>) => Promise<any>>();
   const registry = {
-    register(definition: { name: string; execute(args: unknown, exec?: unknown): Promise<unknown> }) { registered.set(definition.name, definition); return () => registered.delete(definition.name); },
+    register(definition: RegisteredTool) { registered.set(definition.name, definition); return () => registered.delete(definition.name); },
     get(name: string) { return registered.get(name); }, guard() { return () => {}; }, restrict() { return () => {}; },
   };
   const ctx = { tools: registry, get: (name: string) => name === 'tools' ? registry : name === 'agentPresets' ? { mount: async () => {} } : undefined,
@@ -40,6 +43,24 @@ async function exercise(service: KanbanService, task: any, cwd: string, completi
     async () => ({ isError: false, value: await registered.get(name)!.execute(args, { agent, signal }), content: [] }));
 
   expect(await enter(1, 1)).toMatchObject({ kind: 'enter' });
+  const metadata = registered.get('kanban_complete')?.parameters.properties?.metadata;
+  const descriptor = await call('kanban_completion_descriptor', {}, 'descriptor-1');
+  expect(descriptor).toMatchObject({ isError: false, value: {
+    taskId: task.id, role: task.assignee, contractReady: true, properties: expect.any(Object),
+  } });
+  expect(metadata).toMatchObject({ type: 'object', additionalProperties: false, properties: expect.any(Object) });
+  expect(Object.keys(metadata!.properties!).sort()).toEqual(Object.keys(descriptor.value.properties).sort());
+
+  await expect(call('kanban_complete', {
+    ...completion, metadata: { ...completion.metadata, unexpected_key: true },
+  }, 'complete-extra-key')).rejects.toMatchObject({
+    code: 'INVALID_ARGS', violations: expect.arrayContaining([
+      expect.stringContaining('"metadata.unexpected_key" is not a declared property'),
+      expect.stringContaining('请按上述字段路径修正对应参数'),
+    ]),
+  });
+  expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+  expect(service.snapshotSync().handoffs.has(task.id)).toBe(false);
   expect(await call('kanban_complete', completion, 'complete-1')).toMatchObject({ isError: false, value: { id: task.id, status: 'done' } });
   const completed = structuredClone(service.snapshotSync().tasks.get(task.id));
   const handoff = structuredClone(service.snapshotSync().handoffs.get(task.id));

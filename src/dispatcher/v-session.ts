@@ -1,7 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
+import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools';
 import type { KanbanService } from '../domain/kanban-service.js';
+import type { BoardState } from '../domain/types.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   runtimeAttemptKey, runtimeTargetKey,
@@ -37,6 +39,36 @@ interface SetupAgent {
  *  写入，live 复用前校验。与 agent-runner.ts roleCompositions 同款机制（进程内 WeakMap 按 incarnation
  *  键控：GUI 重开同名会话/宿主自建 incarnation 查不到标记 → 拒绝盲复用；实例回收标记随 GC 消失）。 */
 const V_SESSION_PRESET_ID = 'kanban-v';
+const BLOCK_REVIEW_PREFIX = '[blocked-review]';
+const reviewReadTools = new Set(['kanban_show', 'kanban_chain', 'kanban_list', 'spec_card_view']);
+
+type BlockedReviewDispatch = {
+  messageId: string;
+  blockEpochs: ReadonlyMap<string, number>;
+  turn?: number;
+};
+const blockedReviewByAgent = new WeakMap<object, BlockedReviewDispatch>();
+
+export function blockReviewState(state: BoardState, taskId: string) {
+  const blockSeq = state.events.findLast(event => event.taskId === taskId && event.kind === 'task/blocked')?.seq ?? -1;
+  const reviewed = state.events.some(event => event.taskId === taskId && event.kind === 'task/commented'
+    && event.seq > blockSeq && String(event.payload['body'] ?? '').startsWith(BLOCK_REVIEW_PREFIX));
+  return { blockSeq, reviewed };
+}
+
+export async function runVBlockedReview(
+  agent: AgentLike,
+  message: Parameters<AgentLike['followup']>[0],
+  blockEpochs: ReadonlyMap<string, number>,
+): Promise<void> {
+  blockedReviewByAgent.set(agent, { messageId: message.id, blockEpochs });
+  try {
+    agent.followup(message);
+    await agent.whenIdle();
+  } finally {
+    blockedReviewByAgent.delete(agent);
+  }
+}
 
 /** 宿主形态防御：dsh 0.1.2-rc.1 移除 Session.events（DSH-0.1.2-A4-03）→ 优先 snapshotEvents()；
  *  旧宿主/测试回退 events；两者皆无 = 缺事件=零产出语义（stall 计数），不崩。 */
@@ -77,6 +109,8 @@ export async function getVAgent(
       on(event: 'agent/pre-step', listener: (payload: {
         agent: Agent; turn: number; step: number; signal: AbortSignal; messages: readonly UserMessage[];
       }, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): unknown;
+      on(event: 'tools/pre-execute', listener: (execution: ToolExecution,
+        next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>): unknown;
     };
     scoped.on('agent/request', async (_payload, next) => {
       // 异常不吞：await next() 失败原样向上抛
@@ -101,10 +135,6 @@ export async function getVAgent(
         || !Number.isSafeInteger(payload.agent.session.seq) || payload.agent.session.seq < 0) {
         throw new Error('orchestration pre-step host position is invalid');
       }
-      const target: RuntimeTargetOrchestration = {
-        kind: 'orchestration', chainId: orch.chainId, phase: orch.phase as RuntimePhase,
-      };
-      const key = runtimeTargetKey(target);
       const state = await deps.kanban.snapshot();
       const chain = state.chains.get(orch.chainId);
       if (!chain) throw new Error('orchestration pre-step chain is unavailable');
@@ -112,6 +142,18 @@ export async function getVAgent(
       if (!state.runtime.adoptedChains.has(chain.id)) {
         throw new Error('orchestration pre-step activation requires an adopted V2 chain');
       }
+      const review = blockedReviewByAgent.get(payload.agent);
+      if (review) {
+        // Bind only the orchestrator's own review message and its later steps.
+        // Comment-only review has no phase-card round or admission to activate.
+        if (payload.messages.some(message => message.id === review.messageId)) review.turn = payload.turn;
+        if (review.turn === payload.turn) return decision;
+        return { kind: 'reject' };
+      }
+      const target: RuntimeTargetOrchestration = {
+        kind: 'orchestration', chainId: orch.chainId, phase: orch.phase as RuntimePhase,
+      };
+      const key = runtimeTargetKey(target);
       const current = state.runtime.currentByTarget.get(key);
       if (!current || current.interruptionId) {
         throw new Error('orchestration pre-step has no current, uninterrupted runtime round');
@@ -162,6 +204,23 @@ export async function getVAgent(
         identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
       );
       return decision;
+    });
+    scoped.on('tools/pre-execute', async (execution, next) => {
+      const review = execution.agent && blockedReviewByAgent.get(execution.agent);
+      if (!review || reviewReadTools.has(execution.name)) return next();
+      const args = execution.arguments as { taskId?: unknown; body?: unknown } | null;
+      if (execution.name !== 'kanban_comment' || review.turn === undefined
+        || typeof args?.taskId !== 'string' || !review.blockEpochs.has(args.taskId)
+        || typeof args.body !== 'string' || !args.body.startsWith(BLOCK_REVIEW_PREFIX)) {
+        return { kind: 'deny', reason: 'V blocked review only allows [blocked-review] comments on the listed blocked tasks.' };
+      }
+      const state = await deps.kanban.snapshot();
+      const { blockSeq, reviewed } = blockReviewState(state, args.taskId);
+      if (state.tasks.get(args.taskId)?.status !== 'blocked' || blockSeq !== review.blockEpochs.get(args.taskId)) {
+        return { kind: 'deny', reason: 'This task block has changed. Wait for the next blocked review.' };
+      }
+      if (reviewed) return { kind: 'deny', reason: 'This task block is already reviewed. Wait for the task to resume.' };
+      return next();
     });
     // approval/sandbox 种子事件经 AgentSetup 第二参的 agent 显式直写（0.2.0 起 ctx.agent 挂载已移除）。
     const session = agent?.session;

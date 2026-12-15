@@ -1,6 +1,6 @@
 // tests/dispatcher/session-events.test.ts
 import { describe, it, expect } from 'vitest';
-import { replayModel, isGuardSynthesizedReply, GUARD_SYNTH_REPLAY_MODELS, turnEndOf, lastTurnEnd, isRunCodeDispatchEvent, RUN_CODE_DISPATCH_EVENT_TYPES } from '../../src/dispatcher/session-events.js';
+import { replayModel, isGuardSynthesizedReply, GUARD_SYNTH_REPLAY_MODELS, turnEndOf, lastTurnEnd, isRunCodeDispatchEvent, RUN_CODE_DISPATCH_EVENT_TYPES, sumTurnUsage } from '../../src/dispatcher/session-events.js';
 
 const msgEvent = (responseModel: string | null, live = false) => (live
   ? { type: 'assistant/message', seq: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'x' }], source: { replayState: { response: { responseModel } } } } }
@@ -92,5 +92,55 @@ describe('turnEndOf / lastTurnEnd（环境中止与协议违规区分的 turn �
   it('lastTurnEnd：无 turn 事件（测试桩）→ null', () => {
     expect(lastTurnEnd([{ type: 'assistant', seq: 1 }, { type: 'tool/call', seq: 2, data: { name: 'bash' } }], 0)).toBeNull();
     expect(lastTurnEnd([], 0)).toBeNull();
+  });
+});
+
+describe('sumTurnUsage（提示词预算埋点的用量聚合）', () => {
+  const call = (seq: number, usage: Record<string, unknown> | undefined, live = false) => (live
+    ? { type: 'assistant/message', seq, usage }
+    : { type: 'assistant/message', seq, data: { usage } });
+
+  it('只累计 seq > fromSeq 的 assistant/message，input 与 cached 分开求和（宿主口径互斥）', () => {
+    const events = [
+      call(1, { inputTokens: 999, cacheReadTokens: 999, outputTokens: 9 }),
+      call(11, { inputTokens: 100, cacheReadTokens: 4000, cacheWriteTokens: 50, outputTokens: 30 }),
+      call(12, { inputTokens: 20, cacheReadTokens: 8000, outputTokens: 40 }),
+      { type: 'tool/call', seq: 13, data: { name: 'bash' } },
+    ];
+    expect(sumTurnUsage(events, 10)).toEqual({ calls: 2, input: 120, cached: 12000, cacheWrite: 50, out: 70, cacheReadSamples: 2, cacheWriteSamples: 1 });
+    expect(sumTurnUsage(events, 0)).toEqual({ calls: 3, input: 1119, cached: 12999, cacheWrite: 50, out: 79, cacheReadSamples: 3, cacheWriteSamples: 1 });
+  });
+
+  it('live 顶层 usage 形态兼容读取', () => {
+    expect(sumTurnUsage([call(5, { inputTokens: 7, cacheReadTokens: 0, outputTokens: 3 }, true)], 0))
+      .toEqual({ calls: 1, input: 7, cached: 0, cacheWrite: 0, out: 3, cacheReadSamples: 1, cacheWriteSamples: 0 });
+  });
+
+  it('无 usage 的宿主/测试桩 → calls=0 全零，供调用方判定「无采样」而非 0 命中', () => {
+    expect(sumTurnUsage([call(5, undefined), { type: 'assistant/message', seq: 6, data: {} }], 0))
+      .toEqual({ calls: 0, input: 0, cached: 0, cacheWrite: 0, out: 0, cacheReadSamples: 0, cacheWriteSamples: 0 });
+    expect(sumTurnUsage([], 0)).toEqual({ calls: 0, input: 0, cached: 0, cacheWrite: 0, out: 0, cacheReadSamples: 0, cacheWriteSamples: 0 });
+  });
+
+  it('distinguishes explicit zero cache counters from absent or invalid counters', () => {
+    const samples = [
+      call(1, { inputTokens: 7, outputTokens: 3 }),
+      call(2, { inputTokens: 9, cacheReadTokens: 0, cacheWriteTokens: -1, outputTokens: 2 }),
+      call(3, { inputTokens: 4, cacheReadTokens: '0', cacheWriteTokens: 0, outputTokens: 1 }),
+    ];
+    expect(sumTurnUsage(samples, 0)).toMatchObject({ calls: 3, cacheReadSamples: 1, cacheWriteSamples: 1 });
+    expect(sumTurnUsage(samples, 2)).toMatchObject({ calls: 1, cacheReadSamples: 0, cacheWriteSamples: 1 });
+  });
+
+  it('does not count synthetic gateway zero counters as observations', () => {
+    const synthetic = call(2, { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 });
+    expect(sumTurnUsage([{ ...synthetic, message: {
+      source: { replayState: { response: { responseModel: 'from-cache' } } },
+    } }], 0)).toMatchObject({ calls: 0, cacheReadSamples: 0, cacheWriteSamples: 0 });
+  });
+
+  it('retains an explicit zero usage report when the provider marks no replay', () => {
+    expect(sumTurnUsage([call(2, { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 })], 0))
+      .toEqual({ calls: 1, input: 0, cached: 0, cacheWrite: 0, out: 0, cacheReadSamples: 1, cacheWriteSamples: 0 });
   });
 });

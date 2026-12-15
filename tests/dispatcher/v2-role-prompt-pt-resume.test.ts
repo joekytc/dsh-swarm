@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
@@ -306,7 +307,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     expect(capture.captured).toHaveLength(1);
     const prompt = capture.captured[0]!;
     const currentIssues = prompt.split('当前问题：')[1]?.split('绑定：')[0] ?? '';
-    expect(prompt).toContain(`role=pt; kernel=pt; phase=pt; chainId=${chain.id}; taskId=${reviewPt.id}; contractVersion=v2; scenario=返工`);
+    expect(prompt).toContain(`- pt · ${reviewPt.id} · 返工`);
     expect(currentIssues).toContain(open.title);
     expect(currentIssues).toContain(open.basis);
     expect(currentIssues).toContain(open.problem);
@@ -329,7 +330,9 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     expect(taskDetails).toContain(resolved.title);
     expect(currentIssues).not.toContain(resolved.problem);
     expect(currentIssues).not.toContain(resolved.title);
-    expect(prompt).toContain('- delivery keys (handoff.metadata; derived from describeRoleDelivery):');
+    expect(prompt).toMatch(/交付对象挂载位置：handoff\.metadata/);
+    expect(prompt).toContain('- 交付键：required=[review_evidence]');
+    expect(prompt).toContain('declared=[review_evidence, artifacts_path, reviewPage]');
     // The plan review target must not be polluted by a delivery code digest,
     // and the receiver schema must not accept one either.
     expect(prompt).not.toMatch(/currentTarget\.codeDigest=[0-9a-f]{64}/);
@@ -356,7 +359,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     assertProductionSetup(capture, 'pt');
     expect(capture.captured).toHaveLength(1);
     const prompt = capture.captured[0]!;
-    expect(prompt).toContain(`role=pt; kernel=pt; phase=pt; chainId=${chain.id}; taskId=${pt.id}; contractVersion=v2; scenario=续跑`);
+    expect(prompt).toContain(`- pt · ${pt.id} · 续跑`);
     expect(prompt).toContain('系统中断原因（运行事实');
     expect(prompt).toContain(continuationNote);
     expect(prompt).toContain(interruption);
@@ -364,6 +367,11 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     expect(prompt).toContain(`currentTarget.taskId=${p.id}`);
     expect(prompt).toContain(`currentTarget.policyRef=${policyRef.id}@${policyRef.revision}:${policyRef.digest}`);
     expect(prompt).toContain(`currentTarget.planRef=${planRef.id}@${planRef.revision}:${planRef.digest}`);
+    // Opening a session is not proof that the model still sees its first card.
+    // The review must be actionable even if all previous card messages were removed.
+    expect(prompt).toContain('target-a=Preserve boundary behavior');
+    expect(prompt).toContain('targetId=target-a; layer=unit');
+    expect(prompt).toContain('Preserves established behavior');
     // Master plan v1.1 T10 Step 4 and prompt-assembly-contract §6 require the
     // Continuation note is persisted separately from the system interruption;
     // neither replaces the approved plan binding.
@@ -392,7 +400,7 @@ describe('PT and P v2 prompts through KanbanService, AgentRunner setup and follo
     assertProductionSetup(capture, 'p');
     expect(capture.captured).toHaveLength(1);
     const prompt = capture.captured[0]!;
-    expect(prompt).toContain(`role=p; kernel=p; phase=p; chainId=${chain.id}; taskId=${p.id}; contractVersion=v2; scenario=续跑`);
+    expect(prompt).toContain(`- p · ${p.id} · 续跑`);
     expect(prompt).toContain(continuationNote);
     expect(prompt).toContain(interruption);
     expect(prompt).toMatch(/nextAction=\S/);

@@ -29,6 +29,75 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { ToolDispatchExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import { runtimeToolCounterClass } from '../domain/runtime-budget.js';
 import { toolArgsDigest } from '../tools/tool-call-guard.js';
+import { renderRoleContractStatic } from './contract-context.js';
+import type { RoleContractRole } from '../domain/role-contract.js';
+
+type ActivationReader = (messages: readonly unknown[]) => RuntimeActivationContext | null;
+const activationByAgent = new WeakMap<object, { attemptKey: string; read: ActivationReader }>();
+
+/** Live reuse keeps the scoped hook but must replace its per-attempt dispatch evidence. */
+export function bindRuntimeActivation(agent: object, identity: RuntimeIdentity, read: ActivationReader): void {
+  const bound = runtimeIdentityForAgent(agent);
+  const attemptKey = runtimeAttemptKey(identity);
+  if (!bound || runtimeAttemptKey(bound) !== attemptKey) {
+    throw new Error('runtime dispatch context belongs to a different or quiesced attempt');
+  }
+  activationByAgent.set(agent, { attemptKey, read });
+}
+
+/** Static contract delivery status belongs to the exact agent incarnation. */
+const staticFallbackByAgent = new WeakMap<object, { role: RoleContractRole | 'w'; text: string | undefined }>();
+
+function staticContractRole(role: RoleContractRole | 'w'): RoleContractRole {
+  // W2 and W3 render the same static rules; only the card facts differ.
+  return role === 'w' ? 'w2' : role;
+}
+
+/** Registers stable rules in the agent scope; returns their text only on degradation. */
+export async function installRoleContractSection(
+  agent: object | undefined, role: RoleContractRole | 'w',
+): Promise<string | undefined> {
+  const contractRole = staticContractRole(role);
+  const text = renderRoleContractStatic(contractRole);
+  if (!text.trim()) return;
+  const degrade = (detail: string) => {
+    console.warn(`[prompt-layer-degraded] ${detail}; including static rules in task message role=${contractRole}`);
+    return text;
+  };
+  try {
+    // Agent.ctx is the Host's exact lifecycle-bound scope, including on live reuse.
+    const agentCtx = (agent as Partial<Pick<Agent, 'ctx'>> | undefined)?.ctx;
+    const systemPrompt = agentCtx?.get('systemPrompt');
+    if (!systemPrompt) return degrade('systemPrompt service unavailable');
+    const name = 'dsh-swarm:role-contract-static:' + contractRole;
+    try {
+      // The Host owns the effect in the calling agent scope. Keep literal {{...}} examples.
+      systemPrompt.section({ name, order: systemPrompt.getSectionOrder('TEAM_POLICY'), text, interpolate: false });
+    } catch (error) {
+      // A same-scope duplicate is expected on recheck; verify its actual content below.
+      if (!(error instanceof Error) || error.message !== `prompt section "${name}" is already registered in this scope`) {
+        return degrade(`systemPrompt registration failed: ${String(error)}`);
+      }
+    }
+    // Check the effective sections in this scope, not the global config. Omit
+    // the Agent field: this preflight does not run the Host's turn-time agent upkeep.
+    const assembly = await systemPrompt.assemble({ scope: agent });
+    if (!assembly.sections.some(section => section.name === name && section.text === text && section.interpolate === false)) {
+      return degrade('static section not effective in agent scope');
+    }
+  } catch (error) {
+    return degrade(`systemPrompt lookup or scoped assembly failed: ${String(error)}`);
+  }
+}
+
+/** Setup can be skipped for a live session; verify an untracked incarnation through its own context. */
+export async function roleContractFallbackFor(agent: object, role: RoleContractRole | 'w'): Promise<string | undefined> {
+  const status = staticFallbackByAgent.get(agent);
+  if (status?.role === role) return status.text;
+  const text = await installRoleContractSection(agent, role);
+  staticFallbackByAgent.set(agent, { role, text });
+  return text;
+}
 
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
@@ -76,13 +145,14 @@ export function createTaskSetup(
     if (scope.runtimeIdentity) {
       if (!agent) throw new Error('runtime setup requires the Host Agent for identity binding');
       bindRuntimeIdentity(agent as object, scope.runtimeIdentity);
+      if (scope.getRuntimeActivationContext) bindRuntimeActivation(agent, scope.runtimeIdentity, scope.getRuntimeActivationContext);
     }
     session?.append?.('approval/policy', { policy: 'never', source: 'delegation' });
     const fullAccess = isDExecute || task.assignee === 'p' || task.assignee === 'w';
     session?.append?.('sandbox/mode', fullAccess ? { mode: 'danger-full-access', source: 'delegation' } : { mode: 'workspace-write', source: 'delegation' });
     if (scope.runtimeIdentity) {
       const setupAgent = agent as object;
-      let runtimeContextDigest: string | null = null;
+      let activatedContext: { attemptKey: string; digest: string } | null = null;
       const runtimeCallIds = new Set<string>();
       const runtimeCallOutcomes = new Map<string, { signatureDigest: string; result: Promise<ToolExecutionResult> }>();
       const resolveRuntimeIdentity = (candidate?: object): RuntimeIdentity => {
@@ -171,12 +241,16 @@ export function createTaskSetup(
         }
         const decision = await next();
         if (decision.kind !== 'enter') return decision;
-        const activation = scope.getRuntimeActivationContext?.(payload.messages);
-        if (!activation) throw new Error('runtime pre-step context evidence is unavailable');
-        runtimeContextDigest = activation.taskFactsDigest;
+        const attemptKey = runtimeAttemptKey(identity);
+        const dispatch = activationByAgent.get(payload.agent);
+        const currentIdentity = runtimeIdentityForAgent(payload.agent);
+        const activation = dispatch?.attemptKey === attemptKey && currentIdentity
+          && runtimeAttemptKey(currentIdentity) === attemptKey ? dispatch.read(payload.messages) : null;
+        if (!activation) throw new Error('runtime pre-step context evidence is unavailable for the current attempt');
         await deps.kanban.activateRuntimeAttempt(
           identity, payload.turn, payload.step, payload.agent.session.seq, payload.signal, activation,
         );
+        activatedContext = { attemptKey, digest: activation.taskFactsDigest };
         const activeState = deps.kanban.snapshotSync();
         const activeTask = activeState.tasks.get(taskId);
         if (activeTask?.assignee === 'd' && activeTask.mode === 'execute'
@@ -227,14 +301,14 @@ export function createTaskSetup(
         }
         const pending = (async () => {
           if (execution.signal.aborted) throw new Error('runtime tool execution cancelled before accounting');
-          if (!runtimeContextDigest) throw new Error('runtime tool context digest is unavailable');
+          if (activatedContext?.attemptKey !== runtimeAttemptKey(identity)) throw new Error('runtime tool context digest is unavailable');
           const toolArguments = execution.arguments as Readonly<Record<string, unknown>> | undefined;
           const dryRun = execution.name === 'kanban_complete' && toolArguments?.['dryRun'] === true;
           const admission = await deps.kanban.recordRuntimeToolUse(identity, {
             callId,
             tool: execution.name,
             signatureDigest,
-            contextDigest: runtimeContextDigest,
+            contextDigest: activatedContext.digest,
             counterClass: runtimeToolCounterClass(execution.name, toolArguments),
             ...(dryRun ? { dryRun: true } : {}),
           });
@@ -424,6 +498,8 @@ export function createTaskSetup(
       }
     }
     if (agent) markRoleComposition(agent, { role: task.assignee, taskId: task.id });
+    // Register after the preset mount, which can supply prompt sections for this scope.
+    if (agent) await roleContractFallbackFor(agent, task.assignee);
     // D(execute) 注入 git 凭据（repo-local http extraheader，GitLab glpat-* 用 oauth2 basic）。
     // 由插件进程（不受 D 会话沙箱限制）写入 <repo>/.git/config；PAT 经 DSH 凭据服务/env 解析；
     // 注入失败仅告警（用户自带凭据/SSH 的仓库不受影响），未配置 PAT 不注入。

@@ -54,3 +54,19 @@ export declare function agentPresetSelected(events: ReadonlyArray<unknown>): str
 /** 本轮增量（seq > fromSeq）内最后一轮 turn/end——拒答重试会产生第二轮，取 seq 最大者。
  *  无 turn/end（测试桩/宿主变体）→ null，调用方按「无轮信息」回退原判据，不改变既有行为。 */
 export declare function lastTurnEnd(events: ReadonlyArray<unknown>, fromSeq: number): TurnEndInfo | null;
+/** 单次模型调用累计的 token 用量。宿主 TokenUsage 口径（dsh-llm）：
+ *  `inputTokens` 只计**未缓存**输入，缓存命中单列 `cacheReadTokens`/`cacheWriteTokens`，
+ *  三者互斥：已报告输入量 = input + cached + cacheWrite。
+ *  样本数区分未报告、部分报告和全部报告；网关合成回复不计入模型样本。 */
+export interface TurnUsage {
+    calls: number;
+    input: number;
+    cached: number;
+    cacheWrite: number;
+    out: number;
+    cacheReadSamples: number;
+    cacheWriteSamples: number;
+}
+/** 汇总 seq > fromSeq 的 assistant/message 用量（本轮增量）。
+ *  无 usage 的宿主/测试桩返回 calls=0 且各字段 0，调用方据此判定「无采样」而不是当 0 命中。 */
+export declare function sumTurnUsage(events: ReadonlyArray<unknown>, fromSeq: number): TurnUsage;

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   LINE_RULES, INJECTION_ROLES, INJECTION_SCENARIOS, resolveCell,
-  effectiveScenario, allowedKinds, assertTemplateInvariants, KERNEL_BY_ROLE,
+  effectiveScenario, allowedKinds, assertTemplateInvariants, KERNEL_BY_ROLE, layerOf,
 } from '../../src/dispatcher/injection-template.js';
 
 describe('injection template cells', () => {
@@ -44,5 +44,35 @@ describe('injection template cells', () => {
     expect(KERNEL_BY_ROLE.w2).toBe('kanban-w');
     expect(KERNEL_BY_ROLE.w3).toBe('kanban-w');
     expect(KERNEL_BY_ROLE.w2).toBe(KERNEL_BY_ROLE.w3);
+  });
+  it('recent-rejections is a card fact for every task-bound role, on every scenario', () => {
+    const rule = LINE_RULES.find(entry => entry.kind === 'recent-rejections');
+    expect(rule).toBeDefined();
+    expect(rule!.section).toBe('basis');
+    expect(rule!.stateConditional).toBe(true);
+    expect(rule!.layer).toBe('card');
+    expect(layerOf('recent-rejections')).toBe('card');
+    expect(rule!.roles).toEqual(['p', 'pt', 'w2', 'd', 'dt', 'w3']);
+    for (const role of ['p', 'pt', 'w2', 'd', 'dt', 'w3'] as const) {
+      for (const scenario of INJECTION_SCENARIOS) {
+        // The rejection history must reach the role that was refused, on a first
+        // card, a rework and a continuation alike.
+        expect(allowedKinds(role, scenario).has('recent-rejections'), role + '/' + scenario).toBe(true);
+      }
+    }
+  });
+  it('recent-rejections is isolated from V, which holds no bound card', () => {
+    // V has no taskId, so "this card was rejected" is not a fact V can hold. The
+    // isolation lives in the template (roles list), not in an empty array at the
+    // call site, so a future V cell cannot silently start carrying it.
+    for (const scenario of INJECTION_SCENARIOS) {
+      expect(allowedKinds('v', scenario).has('recent-rejections'), 'v/' + scenario).toBe(false);
+      expect(resolveCell('v', scenario).kinds).not.toContain('recent-rejections');
+    }
+    for (const role of ['p', 'pt', 'w2', 'd', 'dt', 'w3'] as const) {
+      for (const scenario of ['initial', 'resume'] as const) {
+        expect(resolveCell(role, scenario).kinds, role + '/' + scenario).toContain('recent-rejections');
+      }
+    }
   });
 });

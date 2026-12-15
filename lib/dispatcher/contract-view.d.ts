@@ -1,5 +1,5 @@
 import type { ReviewTarget } from '../domain/execution-contract.js';
-import type { RoleContractRecovery, RoleContractView, RoleDeliveryContext } from '../domain/role-contract.js';
+import { type RoleContractRecovery, type RoleContractRole, type RoleContractView, type RoleDeliveryContext } from '../domain/role-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
 export interface ContractViewFailure {
     ok: false;
@@ -23,6 +23,7 @@ export declare function resolveReviewDeliveryContext(state: BoardState, task: Ta
  * never from the delivery itself.
  */
 export declare function resolveDeliveryContractContext(state: BoardState, task: Task): RoleDeliveryContext | null;
+export declare function roleForTask(state: BoardState, task: Task): RoleContractRole;
 export declare function resolveCurrentReviewTarget(state: BoardState, task: Task, role: 'pt' | 'dt'): {
     target: ReviewTarget;
     refs: readonly string[];

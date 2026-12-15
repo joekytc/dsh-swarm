@@ -55,7 +55,7 @@ describe('A - healthy V first card states facts, not a current gate', () => {
     expect(text).not.toContain('contract-context-unavailable');
     expect(text).not.toContain('do not create a task');
     expect(text).not.toContain('Missing required bindings fail closed');
-    expect(text).toContain('条件路由（仅命中时生效）：');
+    expect(text).toContain('条件路由（仅命中时生效');
     expect(text).toContain('当前无命中约束');
     expect(text).toContain('action=create exactly one task');
   });
@@ -65,7 +65,7 @@ describe('B - error routes are conditional, never a current assertion', () => {
   it('frames hit routes as conditional and keeps the machine fields', () => {
     const row = promptFixture().matrix.find(item => item.role === 'v' && item.scenario === 'initial')!;
     const rendered = renderRoleContract(row.view as never);
-    expect(rendered).toContain('条件路由（仅命中时生效）：');
+    expect(rendered).toContain('条件路由（仅命中时生效');
     expect(rendered).toContain('reasonCode=contract-context-unavailable');
     expect(rendered).toContain('仅当命中');
     expect(rendered).not.toContain('当前约束：');

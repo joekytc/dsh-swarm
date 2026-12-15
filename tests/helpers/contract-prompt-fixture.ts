@@ -150,6 +150,9 @@ function makeView(role: typeof roles[number], scenario: typeof scenarios[number]
       featurePushRequired: false,
       ...(role === 'pt' || role === 'dt' ? { currentTarget: currentTarget(role) } : {}),
     },
+    // Synthetic rejection history so the fixture can exercise the
+    // recent-rejections section without inventing an event stream.
+    recentRejections: [],
   };
 }
 

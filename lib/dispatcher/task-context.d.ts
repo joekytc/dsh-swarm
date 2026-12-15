@@ -11,5 +11,6 @@ import type { Task } from '../domain/types.js';
 export declare class ContractContextUnavailableError extends Error {
     constructor(message: string);
 }
+export declare function runnerContextAdditions(assignee: Task['assignee'], boundReviewTarget: boolean, ocrUnavailable: boolean): string;
 /** 组装派发上下文。仅 V2 链可执行；legacy 链为只读历史，不生成执行 prompt。 */
-export declare function buildContext(_configProvider: ConfigProvider, task: Task, state: Awaited<ReturnType<KanbanService['snapshot']>>, resume: boolean): string;
+export declare function buildContext(_configProvider: ConfigProvider, task: Task, state: Awaited<ReturnType<KanbanService['snapshot']>>, resume: boolean, delivery?: 'card' | 'delta' | 'retained-delta' | 'snapshot-action'): string;

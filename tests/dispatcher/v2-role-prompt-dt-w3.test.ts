@@ -889,10 +889,11 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         .map(event => event.payload['body']),
     })).toHaveLength(1);
     const prompt = captured[0]!;
-    expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${dt.id}; contractVersion=v2; scenario=首卡`);
+    expect(prompt).toContain(`- dt · ${dt.id} · 首卡`);
     expect(prompt).toContain("## 本轮任务");
-    expect(prompt).toContain("## 依据与边界");
-    expect(prompt).toContain("## 交付与受阻处理");
+    expect(prompt).toContain("## 规则");
+    expect(prompt).toContain("## 交付");
+    expect(prompt).toContain("## 依据与审计");
     expect(prompt).toContain("DT package assessment check");
     expect(prompt).toContain("declared package count=unknown");
     expect(prompt).toContain("verify package count from the current plan and implementation evidence");
@@ -1200,10 +1201,11 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
-    expect(prompt).toContain(`role=w3; kernel=w; phase=w3; chainId=${chainId}; taskId=${w3.id}; contractVersion=v2; scenario=首卡`);
+    expect(prompt).toContain(`- w3 · ${w3.id} · 首卡 · kernel=w`);
     expect(prompt).toContain("## 本轮任务");
-    expect(prompt).toContain("## 依据与边界");
-    expect(prompt).toContain("## 交付与受阻处理");
+    expect(prompt).toContain("## 规则");
+    expect(prompt).toContain("## 交付");
+    expect(prompt).toContain("## 依据与审计");
     expect(prompt).toContain("publicationCheckpoint=missing");
     expect(prompt).toContain("publication-blocked");
     expect(prompt).toContain(`acceptedReview=review:${dt.id}`);
@@ -1253,10 +1255,11 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
-    expect(prompt).toContain(`role=w3; kernel=w; phase=w3; chainId=${chainId}; taskId=${w3.id}; contractVersion=v2; scenario=续跑`);
+    expect(prompt).toContain(`- w3 · ${w3.id} · 续跑 · kernel=w`);
     expect(prompt).toContain("## 本轮任务");
-    expect(prompt).toContain("## 依据与边界");
-    expect(prompt).toContain("## 交付与受阻处理");
+    expect(prompt).toContain("## 规则");
+    expect(prompt).toContain("## 交付");
+    expect(prompt).toContain("## 依据与审计");
     // The pending checkpoint is bound, so the W3 does not publish blind.
     expect(prompt).toContain(`publicationCheckpoint=requested:${contentDigest}`);
     expect(prompt).toContain("Read the original page before writing again.");
@@ -1289,13 +1292,14 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
 
     expect(captured).toHaveLength(1);
     const prompt = captured[0]!;
-    expect(prompt).toContain(`role=dt; kernel=dt; phase=dt; chainId=${chainId}; taskId=${dt.id}; contractVersion=v2; scenario=续跑`);
+    expect(prompt).toContain(`- dt · ${dt.id} · 续跑`);
     expect(prompt).toContain("## 本轮任务");
     expect(prompt).toContain("ocr is installed now; continue the same review.");
     expect(prompt).toContain("recovery.blockReason=review-tool-unavailable: ocr was not installed");
     expect(prompt).toContain("recovery.unblockReason=Human approved resuming the DT review.");
     expect(prompt).toContain("nextAction=");
-    expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
+    expect(prompt).toContain("- 交付键：required=[review_evidence]");
+    expect(prompt).toContain("declared=[review_evidence, reviewMode]");
     expect(prompt).not.toContain("## Legacy execution contract");
   });
 });

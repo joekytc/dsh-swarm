@@ -192,6 +192,38 @@ describe('production role contract view resolver', () => {
     })).toContain(`1. user-requirement: ${runner}`);
   });
 
+  it('renders the approved targets and verification requirements instead of the policy body JSON', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    const pt = task('t_policy_targets_pt', chainId, 'pt', 'review-plan', [p.id]);
+    const d = task('t_policy_targets_d', chainId, 'd', 'execute');
+    const state = stateWith(index, [pt, p, d], pTaskId);
+
+    const ptView = resolveRoleContractView(state, pt);
+    expect(ptView.ok).toBe(true);
+    if (!ptView.ok) return;
+    const ptText = renderRoleContract(ptView.view, { task: { title: pt.title, body: pt.body, status: pt.status } });
+    // The ids a delivery must name, the acceptance text and the layer each
+    // target is verified at have to be in the prompt: without them the role
+    // could only guess a targetId and was refused for guessing wrong.
+    expect(ptText).toContain('approved targets:');
+    expect(ptText).toContain('- target-a=Preserve behavior (mandatory)');
+    expect(ptText).toContain('verification requirements:');
+    expect(ptText).toContain('- targetId=target-a; layer=unit');
+    expect(ptText).not.toContain('body={"policyRef"');
+    expect(ptText).not.toContain('"runnerConstraints"');
+
+    const dView = resolveRoleContractView(state, d);
+    expect(dView.ok).toBe(true);
+    if (!dView.ok) return;
+    const dText = renderRoleContract(dView.view, { task: { title: d.title, body: d.body, status: d.status } });
+    expect(dText).toContain('approved targets:');
+    expect(dText).toContain('- target-a=Preserve behavior (mandatory)');
+    expect(dText).toContain('- targetId=target-a; layer=unit');
+    expect(dText).not.toContain('body={"policyRef"');
+    expect(dText).not.toContain('"runnerConstraints"');
+  });
+
   it('derives recovery status from the latest persisted recovery event', () => {
     const { chainId, index, pTaskId } = adoptedIndex();
     const cases = [
@@ -517,7 +549,9 @@ describe('production role contract view resolver', () => {
     expect(result.view.delivery).toEqual([]);
     expect(result.view.references).not.toContain(`task:${dt.id}`);
     const rendered = buildContext({ mode: 'remote', getEffective: () => ({}) } as never, w3, state, false);
-    expect(rendered).toContain('contractVersion=v2');
+    // identity 行只留角色/任务/场景；contractVersion=v2 是默认值，偏离时才出现。
+    expect(rendered).toMatch(/^- w3 · /m);
+    expect(rendered).toContain('· 首卡');
     expect(rendered).toContain('accepted contract D/DT review');
     expect(rendered).toContain('reasonCode=publication-blocked');
     expect(rendered).toContain('### W3 publication fail-closed');
