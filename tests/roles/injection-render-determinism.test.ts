@@ -1,10 +1,35 @@
 // tests/roles/injection-render-determinism.test.ts
 import { describe, it, expect } from 'vitest';
 import { promptFixture } from '../helpers/contract-prompt-fixture.js';
-import { renderRoleContractDetailed, renderRoleContract } from '../../src/dispatcher/contract-context.js';
+import { renderCardFacts, renderRoleContract, renderRoleContractDetailed, renderRoleContractStatic, renderTurnDelta } from '../../src/dispatcher/contract-context.js';
 import { LINE_RULES } from '../../src/dispatcher/injection-template.js';
+import { DELIVERY_RULE_GLOSS, DELIVERY_RULE_IDS, describeRoleDelivery } from '../../src/domain/role-contract.js';
 
 describe('V2 injection determinism', () => {
+  it('renders exactly the applicable delivery rules with their domain glosses', () => {
+    expect(Object.keys(DELIVERY_RULE_GLOSS).sort()).toEqual([...DELIVERY_RULE_IDS].sort());
+    for (const id of DELIVERY_RULE_IDS) expect(DELIVERY_RULE_GLOSS[id]).toMatch(/\p{Script=Han}/u);
+    for (const row of promptFixture().matrix.filter(entry => entry.scenario === 'initial')) {
+      const { view } = row;
+      const { ruleIds } = describeRoleDelivery(view.role, { ...view.deliveryContext, roleBindings: view.bindings });
+      const rules = ruleIds.map(id => id + '（' + DELIVERY_RULE_GLOSS[id] + '）').join('；');
+      expect(renderRoleContract(view).split('\n').filter(line => line.startsWith('- delivery rules: ')))
+        .toEqual(['- delivery rules: ' + (rules || 'none applicable')]);
+    }
+  });
+  it('keeps each goal in the static rules section only', () => {
+    expect(renderRoleContractStatic('v')).toBe('');
+    for (const row of promptFixture().matrix) {
+      const { view } = row;
+      if (view.role === 'v') continue;
+      const text = renderRoleContractStatic(view.role);
+      const rules = text.split(/^## 规则$/m)[1]?.split(/^## /m)[0];
+      expect(rules).toContain('提交前自检：');
+      expect(text.match(/提交前自检：/g)).toHaveLength(1);
+      expect(renderCardFacts(view)).not.toContain('提交前自检：');
+      expect(renderTurnDelta(view)).not.toContain('提交前自检：');
+    }
+  });
   it('renders every one of the 21 cells with no dropped or duplicated kinds', () => {
     for (const row of promptFixture().matrix) {
       const result = renderRoleContractDetailed(row.view as never);

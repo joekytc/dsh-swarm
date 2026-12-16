@@ -1,6 +1,7 @@
 import type { Task } from '../domain/types.js';
 import type { VerificationItem } from '../domain/execution-contract.js';
 import {
+  DELIVERY_RULE_GLOSS,
   describeRoleDelivery,
   roleKernelForContractRole,
   type ContentEntry,
@@ -9,6 +10,7 @@ import {
   type RoleDeliverySchema,
   type RoleContractView,
 } from '../domain/role-contract.js';
+import { GOAL_BLOCK } from './role-goal-blocks.js';
 import { heartbeatGuidanceSection } from './heartbeat-guidance.js';
 import { allowedKinds, effectiveScenario, layerOf, type InjectionLayer, type LineKind } from './injection-template.js';
 import { projectPromptFocus, promptFocusLines } from './prompt-focus.js';
@@ -883,6 +885,10 @@ function renderContract(
     return [];
   };
 
+  if (renderView.role !== 'v' && !continuation) {
+    ruleLine('role-goal', [GOAL_BLOCK[renderView.role]]);
+  }
+
   const shapeLine = describeDeliveryShape(descriptor.examples[0] ?? {});
   const deliverySection = [
     ...emit('delivery-entries', !retainedDelta && renderView.delivery.length > 0
@@ -901,7 +907,8 @@ function renderContract(
       ? ['- PT 必须提交 review_evidence，以及 artifacts_path 或 reviewPage 其中一项。评审开始时已绑定的目标由系统提供；目标变化必须重新评审。'] : []),
     ...emit('shape-example', cardDetail ? [shapeLine] : []),
     ...emit('delivery-rules', cardDetail ? [
-      '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds.join(', ') : 'none applicable'),
+      '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds
+        .map(id => id + '（' + DELIVERY_RULE_GLOSS[id] + '）').join('；') : 'none applicable'),
     ] : []),
     ...(renderView.contractVersion === 'v2' && renderView.role !== 'v' && !continuation
       ? ['- 正式完成成功后，在当前对话自然说明结果、证据和下一步，使用中学生能理解的语言；后续问题可继续回答，完成任务卡不结束对话。'] : []),
