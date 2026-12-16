@@ -502,6 +502,21 @@ export function tierCharsFor(tierMode: TierMode): Readonly<Record<string, number
   return TIER_TARGETS[tierMode];
 }
 
+/**
+ * live 快照基线参考值（只读观察，不参与 pass/fail）。
+ *
+ * 来源：docs/2026-12-15-post-0.6.0-live-optimization-plan.md §2 live 基线表——
+ * DT 首卡 retained snapshot 14321 字符、W3 首卡 retained snapshot 6266 字符。
+ *
+ * §14 I5：dt/w3 不设硬 tier，只给 live 基线参考。所以它**不进** TIER_TARGETS
+ *（那是硬门字段），也不进任何 blocking 判定——只是下轮同链对比的参考数。
+ * 设上限会逼着删执行证据，所以这里只观察、不阻断。
+ */
+export const LIVE_SNAPSHOT_REFERENCE: Readonly<Record<string, number>> = {
+  dt: 14321,
+  w3: 6266,
+};
+
 /** 轨 1 相对不回归基线：本轮（F′ 前）语料实测 chars。 */
 export const CORPUS_BASELINE: Readonly<Record<string, number>> = {
   'v/initial': 4496, 'v/rework': 4583, 'v/resume': 4391,
@@ -778,6 +793,13 @@ export function jsonReport(report: GateReport, tierMode: TierMode) {
       advisory: report.track2Advisory,
     },
     tier: tierMode,
+    // live 快照基线参考：只读观察位。刻意放在 tierChars 之外，也不参与
+    // blocking/exitCode——§14 I5 明确它不是硬上限。
+    liveSnapshotReference: {
+      values: LIVE_SNAPSHOT_REFERENCE,
+      assertion: 'none (read-only observation)',
+      basis: 'docs/2026-12-15-post-0.6.0-live-optimization-plan.md §2 live baseline table; reference only, not a limit, not a pass/fail input',
+    },
     blocking: report.blocking,
     exitCode: report.exitCode,
   };
@@ -900,6 +922,7 @@ function emitReport(report: GateReport, tierMode: TierMode): void {
   })));
   const v = report.vOrchestration;
   console.log(`V 无卡编排（P 卡阻塞复核，buildV2VContext 全文，非 L3）：${v.initialChars} → ${v.resumeChars} (${v.resumeRatio.toFixed(2)})`);
+  console.log(`live 快照基线参考（只读观察，不参与判定）：dt ${LIVE_SNAPSHOT_REFERENCE.dt} / w3 ${LIVE_SNAPSHOT_REFERENCE.w3}（live 实测口径，与本仓 fixture 口径不可比，不做差值、不设上限）`);
   if (track2Advisory.length > 0) {
     console.log('轨 2 顾问项（不阻塞）：');
     for (const item of track2Advisory) console.log('  - ' + item);

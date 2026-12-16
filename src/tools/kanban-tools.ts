@@ -9,7 +9,10 @@ import { resolveReviewTarget } from '../domain/review-target.js';
 import { resolveApprovedRepoDir, resolveApprovedTargetBranch } from '../dispatcher/target-repo.js';
 import { buildRuntimeView } from '../dispatcher/runtime-view.js';
 import { computeRuntimeStatistics } from '../domain/runtime-statistics.js';
-import type { BoardState, TaskMode, Role, Task } from '../domain/types.js';
+import type { BoardState, TaskMode, Role, Task, Handoff } from '../domain/types.js';
+import { checkReviewReferenceIndex } from '../domain/review-completion.js';
+import { coerceTransportTypes } from '../domain/transport-coercion.js';
+import { resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
 import { runtimeTargetKey, type PhaseCardAdmission, type RuntimePhase } from '../domain/runtime-execution.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 export type { ToolCaller } from './tool-caller.js';
@@ -244,6 +247,28 @@ function buildMetadataParameter(role?: RoleContractRole): ParameterPropertySpec 
 }
 
 /** Tool definitions use the execution caller; task binding stays in the assembly closure. */
+function assertReviewReferenceIndex(
+  service: KanbanService,
+  taskId: string,
+  handoff: Handoff,
+): void {
+  const state = service.snapshotSync();
+  const task = state.tasks.get(taskId);
+  if (!task) return;
+  // Only the contract review path carries an evidence index; every other role
+  // has no reference to validate and must keep its current dryRun behaviour.
+  if (task.assignee !== 'pt' && task.assignee !== 'dt') return;
+  if (task.assignee === 'pt' ? task.mode !== 'review-plan' : task.mode !== 'review-impl') return;
+  if (state.chains.get(task.chainId)?.executionContractVersion !== 2) return;
+  const context = resolveReviewDeliveryContext(state, task, task.assignee);
+  const metadata = context ? coerceTransportTypes(handoff.metadata ?? {},
+    describeRoleDelivery(task.assignee, context).schema.properties).value as Record<string, unknown> : handoff.metadata;
+  const check = checkReviewReferenceIndex({ task, state, handoff: { ...handoff, metadata }, context });
+  // The formal path reports the same code and the same concrete paths, so the
+  // dryRun refusal is the formal refusal, not a second opinion about it.
+  if (!check.ok) throw new Error(check.code + ': ' + check.paths.join('; '));
+}
+
 export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole) {
   const metadataParameter = buildMetadataParameter(role);
   return [
@@ -408,6 +433,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
             ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
             recordRejection: false,
           });
+          if (preflight.ok) assertReviewReferenceIndex(service, args.taskId, handoff);
           return preflight as unknown as JsonValue;
         }
         const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {

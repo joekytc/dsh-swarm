@@ -367,24 +367,29 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
   if (view.recovery && (view.scenario === 'resume' || view.recovery.disposition === 'abandon')) {
     view.recovery.sourceRefs.forEach(reference => add(reference, 'recovery'));
   }
-  if (origins.size === 0) return ['引用：none'];
-  // One merged line: a reference table is an audit index, not a task fact. The
-  // per-reference origin list (`task:…title, view`) cost 143–477 characters per
-  // role to answer a question only the event stream asks. `policy:<id>@<rev>:<digest>`
-  // duplicates `activePolicy=`/`activePlan=` in 绑定 and each digest alone is 64
-  // characters, so only the bare ref id is printed here.
-  const label = (reference: string): string => {
-    const bare = /^(policy|plan):([^@]+)@/.exec(reference);
-    const id = bare ? bare[2]! : reference;
-    // A 64-hex digest inside a ref id is a locator, not a task fact: eight hex
-    // characters identify it in the prompt, and the event stream keeps the full
-    // ref. Without this the merged line crossed the 200-character line budget.
-    return id.replace(/[0-9a-f]{64}/g, digest => digest.slice(0, 8) + '…');
-  };
-  const labelled = [...new Set([...origins.keys()].map(label))];
-  // `task:t_x` and `t_x` name the same card: keep the prefixed form only.
-  const deduped = labelled.filter(value => value.startsWith('task:') || !labelled.includes('task:' + value));
-  return ['引用：' + deduped.join(', ')];
+  // Keep the full source references in the audit view. Prioritize explicit
+  // lookups over incidental entry sources and never split an ID across lines.
+  const prefix = '引用：';
+  const labels = new Set<string>();
+  const bareIds = new Set(view.issues.map(issue => issue.ref));
+  for (const entry of view.basis) {
+    if (/^(policy|plan):/.test(entry.id)) bareIds.add(entry.id.slice(entry.id.indexOf(':') + 1));
+  }
+  for (const reference of [...view.references, ...origins.keys()]) {
+    if (!origins.has(reference)) continue;
+    const label = reference.replace(/^(?:policy|plan):([^@]+)@.*$/, '$1');
+    if (!bareIds.has(label) && !/^(?:task|plan|policy|run|ref|event|spec):./.test(reference)) continue;
+    if (!/^[\w:-]+$/.test(label) || prefix.length + label.length > 200) continue;
+    labels.add(label);
+  }
+  const lines: string[] = [];
+  for (const label of labels) {
+    if (labels.has('task:' + label)) continue;
+    const last = lines.length - 1;
+    if (last < 0 || lines[last]!.length + 2 + label.length > 200) lines.push(prefix + label);
+    else lines[last] += ', ' + label;
+  }
+  return lines.length ? lines : [prefix + 'none'];
 }
 
 /**
@@ -1044,6 +1049,7 @@ export function renderCardFacts(view: RoleContractView, options: RoleContractRen
  * 溯源装饰（entry id / producer 标记）。
  */
 export function renderTurnDelta(view: RoleContractView, options: RoleContractRenderOptions = {}): string {
+  if (options.snapshotCard) return renderSnapshotAction(view, options);
   return renderContract(view, { ...options, resume: true }, 'delta').text;
 }
 

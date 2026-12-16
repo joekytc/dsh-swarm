@@ -708,13 +708,8 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       state, task.chainId, dtTarget.taskId, resolved.value.policy.ref, resolved.value.plan.ref,
     )
     : null;
-  // One run used to be one 550-character line: the process facts, the artifact
-  // digests and the "a green command is not a review" caveat shared a single
-  // bullet, so the reader could not tell which half was the record and which
-  // half was the obligation. They are three entries now — the run, the files it
-  // produced, and what DT still has to judge — each inside the line budget.
   const dtExecutionEntries: ContentEntry[] = dtTarget && dtSelectedEvidence
-    ? dtSelectedEvidence.runs.flatMap(run => {
+    ? dtSelectedEvidence.runs.map((run, index) => {
       const pending = contracts?.pendingRuns.get(run.requestId)?.request;
       const item = resolved.value.plan?.body.items.find(value => value.id === run.itemId);
       const assessment = dtSelectedEvidence.assessments.find(value => value.runId === run.id);
@@ -729,44 +724,23 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
         ...(assessment ? [`assessment:${assessment.id}`, ...assessment.evidenceRefs.map(value => value.id)] : []),
         ...(methodSourceRef ? [methodSourceRef] : []),
       ];
-      return [
-        entry(
-          `execution:${run.id}`,
-          `D verified run item=${run.itemId}; actualRunner=${runner} (${runnerBasis}); methodSourceRef=${methodSourceRef ?? 'approved plan'}`,
-          refs,
-          'system',
-        ),
-        entry(
-          `execution:${run.id}:result`,
-          `exitCode=${run.process.exitCode}; signal=${run.process.signal ?? 'none'}; timedOut=${run.process.timedOut}; `
-            + `assessment=${assessment?.category ?? 'missing'}; cases=${assessment?.caseCount ?? 'unknown'}`,
-          refs,
-          'system',
-        ),
-        entry(
-          `execution:${run.id}:argv`,
-          `argv=${JSON.stringify([...run.argv])}`,
-          refs,
-          'system',
-        ),
-        entry(
-          `execution:${run.id}:artifacts`,
-          `run artifacts: cwd=${run.cwd}; observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}`,
-          refs,
-          'system',
-        ),
-        entry(`execution:${run.id}:stdout`, `stdout=${run.stdout.path}@${run.stdout.sha256}`, refs, 'system'),
-        entry(`execution:${run.id}:stderr`, `stderr=${run.stderr.path}@${run.stderr.sha256}`, refs, 'system'),
-        ...(assessment?.category === 'command-completed'
-          ? [entry(
-            `execution:${run.id}:review`,
-            '命令跑通不等于范围与断言成立：DT 必须独立复核 expectedAssertions='
-              + `${JSON.stringify(item?.expectedAssertions ?? [])} 与 evidenceRequirements=${JSON.stringify(item?.evidenceRequirements ?? [])}`,
-            refs,
-            'system',
-          )]
-          : []),
-      ];
+      // Project methods retain exact argument boundaries for independent audit.
+      const command = methodSourceRef ? 'argv=' + JSON.stringify(run.argv)
+        : run.argv.map(arg => /^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'").join(' ');
+      const logs = item?.verificationType === 'test'
+        ? 'test 日志受限，仅核验记录，勿读文件'
+        : '仅用 kanban_get_execution_contract(runId,stream=上列之一)';
+      const review = assessment?.category === 'command-completed'
+        ? '；命令跑通不等于范围与断言成立：DT 必须独立复核 expectedAssertions='
+          + JSON.stringify(item?.expectedAssertions ?? []) + ' 与 evidenceRequirements=' + JSON.stringify(item?.evidenceRequirements ?? [])
+        : '';
+      const facts = `runId=${run.id} item=${run.itemId} exitCode=${run.process.exitCode} signal=${run.process.signal ?? 'none'} timedOut=${run.process.timedOut}`
+        + ` assessment=${assessment?.category ?? 'missing'} cases=${assessment?.caseCount ?? 'unknown'} actualRunner=${runner} (${runnerBasis})`
+        + (methodSourceRef ? ` methodSourceRef=${methodSourceRef}` : '') + ' ' + command;
+      const details = `cwd=${run.cwd} observedFiles=${JSON.stringify(assessment?.observedFiles ?? [])}`
+        + ` stdout@${run.stdout.sha256.slice(0, 12)} stderr@${run.stderr.sha256.slice(0, 12)} ${logs}${review}`;
+      const text = [facts, details].map(line => line.replaceAll('\r', '\\r').replaceAll('\n', '\\n')).join('\n');
+      return entry(`execution:${index + 1}`, text, refs, 'system');
     })
     : [];
   const context = deliveryContext(state, task, role, reviewTarget ?? undefined, proposedPlan);

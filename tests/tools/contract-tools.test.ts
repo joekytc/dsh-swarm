@@ -1,3 +1,4 @@
+import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { execFileSync } from 'node:child_process';
 import {
   mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
@@ -18,6 +19,7 @@ import { installRoleTools } from '../../src/roles/toolsets.js';
 import { buildContractTools } from '../../src/tools/contract-tools.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { reviewCompletionFixture } from '../helpers/contract-review-completion-fixture.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 import { applyContractEvent, emptyContractIndex } from '../../src/domain/contract-projection.js';
@@ -116,6 +118,84 @@ function callTool(
   }).execute(args, { agent, signal: new AbortController().signal });
 }
 
+/**
+ * Seed the approved policy, the adopted plan and one recorded run of the
+ * current task, so the read contract tool has a whole contract to return and
+ * a bound run output to read.
+ */
+async function seedContractWithRun(f: Awaited<ReturnType<typeof fixture>>) {
+  const base = contractFixture();
+  const approval = {
+    id: 'approval-contract-read', requestId: 'approval-request-contract-read',
+    candidateDigest: base.policy.ref.digest,
+    context: { kind: 'planning' as const, sessionId: 'owner', repoDir: base.policy.body.repo.repoDir },
+    decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: 1,
+  };
+  const policyWithRef = { ...base.policy, sourceRefs: [approval.id] };
+  const planRef = base.plan.ref;
+  const proposalTask = await createDownstreamFixtureTask(f.service, {
+    chainId: f.chain.id, title: 'P', assignee: 'p', mode: 'openspec',
+  }, 'v');
+  await f.service.appendContractEvent({
+    type: 'contract/policy-approved', chainId: f.chain.id, policy: policyWithRef as never, approval,
+  }, null);
+  await f.service.appendContractEvent({
+    type: 'contract/plan-proposed', chainId: f.chain.id, plan: base.plan as never,
+    producerTaskId: proposalTask.id,
+  }, proposalTask.id);
+  await f.service.appendContractEvent({
+    type: 'contract/plan-adopted', chainId: f.chain.id, planRef,
+    expectedPolicyRef: base.policy.ref, expectedPlanRef: null, basisRefs: ['pt-pass'],
+    budgetSnapshot: { 'obligation-a': 5 },
+    obligationBindings: [{
+      itemId: base.item.id, obligationIds: base.item.obligationIds,
+      basisRefs: ['approved-obligation'],
+    }],
+  }, null);
+  const store = new FileContractArtifactStore(f.dir);
+  const stdout = await store.putOutput(base.run.id, 'stdout', { text: 'bound stdout content', truncated: false });
+  const run = { ...base.run, stdout, chainId: f.chain.id, taskId: f.task.id };
+  await f.service.appendContractEvent({
+    type: 'contract/run-requested', chainId: f.chain.id,
+    request: {
+      request: {
+        requestId: run.requestId, chainId: f.chain.id, taskId: f.task.id,
+        itemId: run.itemId, origin: run.origin,
+        expectedPolicyRef: run.policyRef, expectedPlanRef: run.planRef,
+        selectedFiles: base.item.selection.values,
+      },
+      argv: run.argv, cwd: run.cwd, command: 'npm test',
+      sourceArtifacts: [], selectedFiles: base.item.selection.values,
+      environmentRef: run.stdout,
+    },
+    before: run.before, requestedAt: 1, effectiveTimeoutMs: 1000,
+  }, f.task.id);
+  const pending = f.service.snapshotSync().contracts!.pendingRuns.get(run.requestId)!;
+  await f.service.appendContractEvent({
+    type: 'contract/run-checkpoint', chainId: f.chain.id,
+    pending: { ...pending, state: 'running' },
+  }, f.task.id);
+  await f.service.appendContractEvent({
+    type: 'contract/run-recorded', chainId: f.chain.id, run,
+  }, f.task.id);
+  await base.dispose();
+  const reads: string[] = [];
+  const readRunOutput: NonNullable<import('../../src/tools/contract-tools.js').ContractToolDeps['readRunOutput']> = ({ runId, stream, ref }) => {
+    reads.push(runId + ':' + stream);
+    return store.readOutput(runId, stream, ref);
+  };
+  return { run, reads, readRunOutput };
+}
+
+function readContractTool(
+  tools: ReturnType<typeof buildContractTools>,
+): ReturnType<typeof buildContractTools>[number] {
+  const tool = tools.find(candidate =>
+    (candidate as { name?: string }).name === 'kanban_get_execution_contract');
+  if (!tool) throw new Error('kanban_get_execution_contract is not registered');
+  return tool;
+}
+
 describe('contract tools', () => {
   it('exposes the read contract and refuses to invent active plan fields', async () => {
     const f = await fixture();
@@ -139,6 +219,112 @@ describe('contract tools', () => {
         kind: 'needs-evidence',
         code: 'contract-index-unavailable',
       });
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it('reads the whole execution contract when the read tool is called with empty arguments', async () => {
+    const f = await fixture();
+    try {
+      const { run, reads, readRunOutput } = await seedContractWithRun(f);
+      const tools = buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        readRunOutput,
+      });
+      const inspect = readContractTool(tools);
+      const contract = await callTool(inspect, {}, f.agent) as Record<string, unknown>;
+      expect(contract).toMatchObject({
+        ok: true,
+        chainId: f.chain.id,
+        task: { id: f.task.id },
+      });
+      expect(contract['policy']).toBeDefined();
+      expect(contract['plan']).toBeDefined();
+      expect((contract['runs'] as Array<{ id: string }>).map(value => value.id)).toContain(run.id);
+      expect(contract['assessments']).toBeDefined();
+      // An empty argument object reads the contract; it must not read a run.
+      expect(reads).toEqual([]);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it('resolves the reviewed delivery output only for the current DT parent run', async () => {
+    const f = await reviewCompletionFixture();
+    try {
+      const store = new FileContractArtifactStore(f.eventDir);
+      const runId = 'run-review-1';
+      const text = JSON.stringify('giant stdout must remain in artifact store');
+      await store.putOutput(runId, 'stdout', { text, truncated: false });
+      const inspect = readContractTool(buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'dt', boundTaskId: f.dt.id }),
+        readRunOutput: input => store.readOutput(input.runId, input.stream, input.ref),
+      }));
+      const agent = makeAgent(f.dt.id);
+      await expect(callTool(inspect, { runId, stream: 'stdout' }, agent))
+        .resolves.toMatchObject({ ok: true, runId, content: text });
+      await f.appendRun({ id: 'next-run' });
+      await expect(callTool(inspect, { runId, stream: 'stdout' }, agent))
+        .resolves.toMatchObject({ ok: false, code: 'run-output-unavailable' });
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('reads one bound run output when runId and stream are supplied together', async () => {
+    const f = await fixture();
+    try {
+      const { run, reads, readRunOutput } = await seedContractWithRun(f);
+      const tools = buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        readRunOutput,
+      });
+      const inspect = readContractTool(tools);
+      const output = await callTool(inspect, { runId: run.id, stream: 'stdout' }, f.agent) as Record<string, unknown>;
+      expect(output).toMatchObject({
+        ok: true,
+        chainId: f.chain.id,
+        runId: run.id,
+        stream: 'stdout',
+        content: 'bound stdout content',
+      });
+      expect(reads).toEqual([run.id + ':stdout']);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it('refuses a half-supplied run request and unknown keys with the rule and the next step', async () => {
+    const f = await fixture();
+    try {
+      const { run, readRunOutput } = await seedContractWithRun(f);
+      const tools = buildContractTools({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        readRunOutput,
+      });
+      const inspect = readContractTool(tools);
+      // A run request is only complete with both keys.
+      await expect(callTool(inspect, { runId: run.id }, f.agent)).rejects.toThrow(
+        /incomplete contract run output request: stream is missing.*Rule:.*Next step:/s,
+      );
+      await expect(callTool(inspect, { stream: 'stdout' }, f.agent)).rejects.toThrow(
+        /incomplete contract run output request: runId is missing.*Rule:.*Next step:/s,
+      );
+      // An unknown key is refused, and the refusal names the legal shapes.
+      await expect(callTool(inspect, { runId: run.id, stream: 'stdout', extra: 'x' }, f.agent)).rejects.toThrow(
+        /unexpected contract tool argument \(unknown key\(s\): extra\).*Rule:.*Next step:/s,
+      );
+      // The sibling contract tools keep their strict argument sets.
+      const capture = tools.find(tool =>
+        (tool as { name?: string }).name === 'kanban_capture_tdd_red')!;
+      await expect(callTool(capture, { itemId: 'item-a' }, f.agent)).rejects.toThrow(
+        /missing required property "selectedFiles".*missing required property "failureExplanation"/,
+      );
     } finally {
       f.dispose();
     }

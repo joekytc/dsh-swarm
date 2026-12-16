@@ -3,10 +3,9 @@
 // local 模式下替换注入（planning 工具 / kb-linkage / memory-recall 复用既有逻辑，零分支扩散）。
 // 排序原则：相关性优先 7 : 新鲜度 3（0.7*scoreNorm + 0.3*mtimeNorm）。
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join, dirname, resolve, sep } from 'node:path';
+import { join, dirname, sep } from 'node:path';
 import { WikiError, type WikiSearchResult } from './wiki-vault-client.js';
-import { isInsideKbRoot } from './local-kb.js';
-import { assertLocalKbPagePath } from './page-path.js';
+import { assertLocalKbPagePath, localKbPageLocation, type LocalKbPageLocation } from './page-path.js';
 
 /** Proven ENOENT from this client's validated local page read; no HTTP status is implied. */
 export class LocalKbPageNotFoundError extends WikiError {
@@ -23,11 +22,17 @@ export class LocalWikiClient {
   readonly root: string;
   constructor(root: string) { this.root = root; }
 
+  /**
+   * 页面定位（相对路径 → 可读绝对路径），判定源见 page-path.localKbPageLocation。
+   * 发布回执用它给出模型可直接 read 的绝对路径。
+   */
+  locate(pagePath: string): LocalKbPageLocation {
+    return localKbPageLocation(this.root, pagePath);
+  }
+
   private abs(pagePath: string): string {
     assertLocalKbPagePath(pagePath); // 白名单单一来源（wiki/**、拒 .. 与绝对路径），勿内联重复
-    const t = resolve(this.root, pagePath);
-    if (!isInsideKbRoot(this.root, t)) throw new WikiError('kb-rejected', undefined, `kb-rejected: path escapes local KB root: ${pagePath}`);
-    return t;
+    return this.locate(pagePath).absolutePath;
   }
 
   async write(pagePath: string, content: string): Promise<{ path: string }> {

@@ -2,9 +2,10 @@
  * Prompt benchmark collector — read-only extraction of real chain evidence.
  *
  * Sources (all read-only, no token files touched):
- *   - ~/.dsh/sessions/**\/kbn-*\/session*.jsonl.zstd  → delivered prompts + per-call usage
- *   - ~/.dsh/storages/kanban/dispatcher.log           → [prompt-usage] per task/role/round
- *   - ~/.dsh/storages/kanban/events.jsonl             → quality events (completed/blocked/rework)
+ *   - ~/.dsh/sessions/**\/*session*.jsonl.zstd  → delivered prompts, per-call usage and
+ *     tool-layer outcomes (tool/call + tool/result), including the V orchestration session
+ *   - ~/.dsh/storages/kanban/dispatcher.log      → [prompt-usage] per task/role/round
+ *   - ~/.dsh/storages/kanban/events.jsonl        → quality events (completed/blocked/rework)
  *
  * Output a JSON artifact that prompt-benchmark-report.mts consumes. Nothing here mutates DSH state.
  *
@@ -58,6 +59,18 @@ function parseLocal(s: string | undefined): number {
   return Number.isFinite(t) ? t : 0;
 }
 
+/**
+ * 采集范围（session 与 [prompt-usage] 共用同一套范围语义）。
+ *
+ * 链范围按 task id 收口，编排会话按 chain id 收口——两者都必须进样本，
+ * 否则 V 编排的体量与 JSON 占比会整段掉出统计（§10.2-3）。
+ */
+export interface SessionScope {
+  chain?: string;
+  task?: string;
+  taskIds: string[];
+}
+
 function walkKbnSessions(): string[] {
   if (!existsSync(SESSIONS_ROOT)) return [];
   const out: string[] = [];
@@ -104,17 +117,30 @@ interface DeliveredPrompt {
   text: string;
 }
 
-interface SessionRecord {
+/** session 角色：编排会话（V）与任务会话（P/W2/D/DT/W3）。 */
+export type SessionRole = 'task' | 'orchestration';
+
+export interface SessionRecord {
   source: string;
   sessionId: string;
   cwd: string;
   createdAt: number;
   fileMtime: number;
+  role: SessionRole;
+  chainId: string;
   taskIds: string[];
   prompts: DeliveredPrompt[];
   usage: CallUsage[];
   toolNames: string[];
+  /** transcript 里的 tool/call 总数（工具调用总数口径）。 */
+  toolCalls: number;
+  /** transcript 里 isError=true 的 tool/result 数（工具错误数口径）。 */
+  toolErrors: number;
   completionCalls: number;
+  /** kanban_complete 的工具层失败次数：仅 isError=true（工具直接拒绝，schema/护栏/路径）。 */
+  completionToolFailures: number;
+  /** kanban_complete 的预检拒绝次数：isError=false 但返回体 ok=false（校验层拒绝）。 */
+  completionPreflightFailures: number;
 }
 
 function extractTaskId(text: string): string | undefined {
@@ -122,16 +148,68 @@ function extractTaskId(text: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
-function collectSession(file: string): SessionRecord | null {
-  const lines = readZstdLines(file);
+/** 目录名里的链 id：kbn-<chainId> / kbn-v-<chainId>。 */
+function chainIdFromDir(dirName: string): string {
+  const m = /kbn-(?:v-)?(ch_[a-zA-Z0-9_]+)/.exec(dirName);
+  return m ? m[1] : '';
+}
+
+function roleFromDir(dirName: string): SessionRole {
+  return /^kbn-v-/.test(dirName) ? 'orchestration' : 'task';
+}
+
+/** tool/result 的文本内容（tool 消息体是 content 数组）。 */
+function resultText(message: Record<string, unknown>): string {
+  const content = message['content'];
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map(block => (block && typeof block === 'object' ? String((block as Record<string, unknown>)['text'] ?? '') : ''))
+    .join('\n');
+}
+
+/**
+ * 完成阶段的两种失败必须分开判，不能混成一个计数：
+ *
+ * - 工具层失败（isError=true）：工具本身拒绝执行（schema 非法、护栏拒绝、路径不存在）。
+ * - 预检拒绝（isError=false 但返回体 ok=false）：工具执行了，校验层拒绝
+ *   （dryRun/preflight 的 errors 列表）。
+ *
+ * toolErrorRate 只用严格的 isError 口径；预检拒绝单列。
+ * 只读事件（task/completion-rejected）看不到这两类失败——拒绝发生在写事件之前，
+ * 所以必须从 transcript 统计，否则会得出「一次通过率 100%」的假结论。
+ */
+export function toolResultPreflightRejected(message: Record<string, unknown>): boolean {
+  if (message['isError'] === true) return false;
+  const text = resultText(message).trim();
+  if (!text.startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    return parsed['ok'] === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从 transcript 行解析一个 session 的全部证据。纯函数，便于用构造样本做反向验证。
+ */
+export function parseSessionLines(lines: string[], source: string): SessionRecord | null {
   if (lines.length === 0) return null;
-  let sessionId = basename(dirname(file));
+  const dirName = basename(dirname(source));
+  let sessionId = dirName;
   let cwd = '';
   let createdAt = 0;
   const taskIds = new Set<string>();
   const prompts: DeliveredPrompt[] = [];
   const usage: CallUsage[] = [];
   const toolNames: string[] = [];
+  const toolNameByCallId = new Map<string, string>();
+  let toolCalls = 0;
+  let toolErrors = 0;
+  let completionCalls = 0;
+  let completionToolFailures = 0;
+  let completionPreflightFailures = 0;
 
   for (const line of lines) {
     let ev: Record<string, unknown>;
@@ -148,8 +226,8 @@ function collectSession(file: string): SessionRecord | null {
     }
     if (type === 'user/message' || type === 'agent/inbox/spliced') {
       const content = type === 'user/message'
-        ? (data['content'] as unknown[] | undefined)
-        : ((data['inserted'] as Array<Record<string, unknown>> | undefined) ?? []).flatMap(i => (i['content'] as unknown[] | undefined) ?? []);
+        ? (data['content'] as Array<Record<string, unknown>> | undefined)
+        : ((data['inserted'] as Array<Record<string, unknown>> | undefined) ?? []).flatMap(i => (i['content'] as Array<Record<string, unknown>> | undefined) ?? []);
       if (!Array.isArray(content)) continue;
       const text = content.filter((b): b is Record<string, unknown> => !!b && typeof b === 'object' && b['type'] === 'text')
         .map(b => String(b['text'] ?? '')).join('\n');
@@ -163,7 +241,7 @@ function collectSession(file: string): SessionRecord | null {
       continue;
     }
     if (type === 'system/message') {
-      const content = data['content'] as unknown[] | undefined;
+      const content = data['content'] as Array<Record<string, unknown>> | undefined;
       if (!Array.isArray(content)) continue;
       const text = content.filter((b): b is Record<string, unknown> => !!b && typeof b === 'object' && b['type'] === 'text')
         .map(b => String(b['text'] ?? '')).join('\n');
@@ -187,21 +265,58 @@ function collectSession(file: string): SessionRecord | null {
     }
     if (type === 'tool/call') {
       const name = String(data['name'] ?? data['toolName'] ?? '');
+      const callId = String(data['callId'] ?? data['id'] ?? '');
       if (name) toolNames.push(name);
+      if (callId) toolNameByCallId.set(callId, name);
+      toolCalls++;
+      if (name === 'kanban_complete') completionCalls++;
+      continue;
+    }
+    if (type === 'tool/result') {
+      const message = (data['message'] ?? {}) as Record<string, unknown>;
+      const callId = String(message['toolCallId'] ?? data['toolCallId'] ?? '');
+      const name = toolNameByCallId.get(callId) ?? '';
+      const isError = message['isError'] === true || data['isError'] === true;
+      if (isError) {
+        toolErrors++;
+        if (name === 'kanban_complete') completionToolFailures++;
+      } else if (name === 'kanban_complete' && toolResultPreflightRejected(message)) {
+        completionPreflightFailures++;
+      }
+      continue;
     }
   }
 
   if (prompts.length === 0 && usage.length === 0) return null;
   let fileMtime = 0;
-  try { fileMtime = statSync(file).mtimeMs; } catch { /* ignore */ }
+  try { fileMtime = statSync(source).mtimeMs; } catch { /* ignore */ }
   return {
-    source: file, sessionId, cwd, createdAt, fileMtime,
+    source, sessionId, cwd, createdAt, fileMtime,
+    role: roleFromDir(dirName),
+    chainId: chainIdFromDir(dirName),
     taskIds: [...taskIds], prompts, usage, toolNames,
-    completionCalls: toolNames.filter(n => n === 'kanban_complete').length,
+    toolCalls, toolErrors, completionCalls, completionToolFailures, completionPreflightFailures,
   };
 }
 
-interface PromptUsageLine {
+function collectSession(file: string): SessionRecord | null {
+  return parseSessionLines(readZstdLines(file), file);
+}
+
+/**
+ * 范围匹配：目录名**精确相等**才入样本。
+ *
+ * 目录命名：任务会话 = kbn-<taskId>；编排会话 = kbn-v-<chainId>（旧链用 kbn-<chainId>）。
+ * 旧口径用 includes 匹配链 id，会把同前缀的别的链一起收进来（样本污染），
+ * 精确相等是唯一正确口径；V 编排会话仍按链 id 命中，不掉出统计（§10.2-3）。
+ */
+export function sessionMatchesScope(dirName: string, scope: SessionScope): boolean {
+  if (scope.task && dirName === 'kbn-' + scope.task) return true;
+  if (scope.chain && (dirName === 'kbn-v-' + scope.chain || dirName === 'kbn-' + scope.chain)) return true;
+  return scope.taskIds.some(id => !!id && dirName === 'kbn-' + id);
+}
+
+export interface PromptUsageLine {
   task: string;
   role: string;
   round: string;
@@ -215,17 +330,34 @@ interface PromptUsageLine {
   timestamp: string;
 }
 
-function collectPromptUsage(from: number, to: number, chain: string | undefined, task: string | undefined): PromptUsageLine[] {
-  if (!existsSync(DISPATCHER_LOG)) return [];
+export interface PromptUsageScope {
+  chain?: string;
+  task?: string;
+  taskIds: string[];
+  from: number;
+  to: number;
+}
+
+/**
+ * 从 dispatcher.log 取 [prompt-usage] 行。
+ *
+ * 范围优先于时间窗：链/任务范围命中时不再按时间窗二次过滤，
+ * 否则链内 dispatch 与窗口边界不一致时会把本该有的行整段滤空，
+ * 产出「日志里有数据却报无数据」的假告警。
+ */
+export function selectPromptUsageLines(
+  logText: string,
+  scope: PromptUsageScope,
+): { lines: PromptUsageLine[]; totalInLog: number } {
   const out: PromptUsageLine[] = [];
-  for (const line of readFileSync(DISPATCHER_LOG, 'utf8').split('\n')) {
+  let totalInLog = 0;
+  for (const line of logText.split('\n')) {
     if (!line.includes('[prompt-usage]')) continue;
+    totalInLog++;
     const tsMatch = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z)/.exec(line);
     const t = tsMatch ? Date.parse(tsMatch[1]) : 0;
-    if (from && t < from) continue;
-    if (to && t > to) continue;
     const num = (k: string): number => {
-      const m = new RegExp(`${k}=(\\d+)`).exec(line);
+      const m = new RegExp(`${k}=([0-9]+)`).exec(line);
       return m ? Number(m[1]) : 0;
     };
     const str = (k: string): string => {
@@ -233,9 +365,13 @@ function collectPromptUsage(from: number, to: number, chain: string | undefined,
       return m ? m[1] : '';
     };
     const taskId = str('task');
-    if (task && taskId !== task) continue;
-    if (chain) {
-      // chain filter applied later via events.jsonl mapping; keep all here
+    if (scope.task) {
+      if (taskId !== scope.task) continue;
+    } else if (scope.chain) {
+      if (!scope.taskIds.includes(taskId)) continue;
+    } else {
+      if (scope.from && t < scope.from) continue;
+      if (scope.to && t > scope.to) continue;
     }
     const cachedRaw = new RegExp('cached=(\\d+)').exec(line);
     out.push({
@@ -248,7 +384,16 @@ function collectPromptUsage(from: number, to: number, chain: string | undefined,
       timestamp: tsMatch ? tsMatch[1] : '',
     });
   }
-  return out;
+  return { lines: out, totalInLog };
+}
+
+function collectPromptUsage(scope: PromptUsageScope): { lines: PromptUsageLine[]; totalInLog: number } {
+  if (!existsSync(DISPATCHER_LOG)) return { lines: [], totalInLog: 0 };
+  try {
+    return selectPromptUsageLines(readFileSync(DISPATCHER_LOG, 'utf8'), scope);
+  } catch {
+    return { lines: [], totalInLog: 0 };
+  }
 }
 
 interface QualityEvent {
@@ -292,6 +437,13 @@ interface Artifact {
   warnings: string[];
 }
 
+function scopeLabel(args: Args): string {
+  if (args.task) return `task=${args.task}`;
+  if (args.chain) return `chain=${args.chain}`;
+  if (args.from || args.to) return `window=${args.from ?? '-'}..${args.to ?? '-'}`;
+  return 'baseline (all sessions)';
+}
+
 function main(): void {
   const args = parseArgs(process.argv.slice(2));
   const from = parseLocal(args.from);
@@ -302,21 +454,21 @@ function main(): void {
   const allFiles = walkKbnSessions();
   let selectedFiles = allFiles;
 
+  // 链/任务范围：先算出链内任务 id（编排会话按 chain id 命中）。
+  let chainTaskIds: string[] = [];
   if (args.chain || args.task) {
-    // Chain/task filter needs events mapping first; collect sessions whose text mentions the task id.
     const events = collectEvents(0, 0, args.chain, args.task);
-    const taskIds = new Set(events.map(e => e.taskId).filter(Boolean));
+    const taskIds = new Set<string>(events.map(e => e.taskId).filter(Boolean));
     if (args.task) taskIds.add(args.task);
-    selectedFiles = allFiles.filter(f => {
-      const dir = basename(dirname(f));
-      for (const t of taskIds) if (dir.includes(t)) return true;
-      return false;
-    });
+    chainTaskIds = [...taskIds];
+    const scope: SessionScope = { chain: args.chain, task: args.task, taskIds: chainTaskIds };
+    selectedFiles = allFiles.filter(f => sessionMatchesScope(basename(dirname(f)), scope));
     if (selectedFiles.length === 0) {
-      // fallback: scan text for task id
+      // fallback: scan text for task id or chain id
       selectedFiles = allFiles.filter(f => {
         const text = readZstdLines(f).slice(0, 30).join('\n');
-        for (const t of taskIds) if (text.includes(t)) return true;
+        for (const t of chainTaskIds) if (text.includes(t)) return true;
+        if (args.chain && text.includes(args.chain)) return true;
         return false;
       });
     }
@@ -349,22 +501,30 @@ function main(): void {
 
   // chain/task filter on collected sessions by prompt text
   if (args.chain || args.task) {
-    const ids = new Set<string>();
+    const ids = new Set<string>(chainTaskIds);
     if (args.task) ids.add(args.task);
-    if (args.chain) {
-      for (const e of collectEvents(0, 0, args.chain, undefined)) if (e.taskId) ids.add(e.taskId);
-    }
     sessions = sessions.filter(s =>
       s.taskIds.some(t => ids.has(t)) ||
-      s.prompts.some(p => [...ids].some(id => p.text.includes(id)))
+      s.prompts.some(p => [...ids].some(id => p.text.includes(id))) ||
+      (args.chain ? s.chainId === args.chain : false)
     );
   }
 
-  const promptUsage = collectPromptUsage(from, to, args.chain, args.task);
+  const promptUsageResult = collectPromptUsage({
+    chain: args.chain, task: args.task, taskIds: chainTaskIds, from, to,
+  });
+  const promptUsage = promptUsageResult.lines;
   const events = collectEvents(from, to, args.chain, args.task);
 
   if (promptUsage.length === 0) {
-    warnings.push('no [prompt-usage] lines matched: either no 0.6.0 real-chain dispatch in window, or window too narrow');
+    // 只在「本次范围真的没有」时告警，并说清是范围空还是日志空。
+    // 旧文案「no [prompt-usage] lines matched」会与 artifact 里真实存在的
+    // promptUsage 行矛盾（§10.2-4），必须换成范围化的表述。
+    if (promptUsageResult.totalInLog === 0) {
+      warnings.push(`dispatcher.log holds no [prompt-usage] lines: this DSH home recorded no real-chain dispatch yet (scope: ${scopeLabel(args)})`);
+    } else {
+      warnings.push(`dispatcher.log holds ${promptUsageResult.totalInLog} [prompt-usage] lines, none inside this scope (scope: ${scopeLabel(args)})`);
+    }
   }
 
   const artifact: Artifact = {
@@ -385,12 +545,29 @@ function main(): void {
   console.log(JSON.stringify({
     out: outPath,
     sessions: sessions.length,
+    orchestrationSessions: sessions.filter(s => s.role === 'orchestration').length,
     prompts: sessions.reduce((n, s) => n + s.prompts.length, 0),
     calls: sessions.reduce((n, s) => n + s.usage.length, 0),
+    toolCalls: sessions.reduce((n, s) => n + s.toolCalls, 0),
+    toolErrors: sessions.reduce((n, s) => n + s.toolErrors, 0),
+    completionCalls: sessions.reduce((n, s) => n + s.completionCalls, 0),
+    completionToolFailures: sessions.reduce((n, s) => n + s.completionToolFailures, 0),
+    completionPreflightFailures: sessions.reduce((n, s) => n + s.completionPreflightFailures, 0),
     promptUsageLines: promptUsage.length,
     events: events.length,
     warnings,
   }, null, 2));
 }
 
-main();
+/*
+ * 只在作为 CLI 运行时执行。vitest 会设 VITEST=true，vite-node 不设——
+ * 与 scripts/prompt-budget-check.mts 用同一套分流，避免导入即跑 CLI。
+ */
+function isDirectRun(): boolean {
+  if (process.env['VITEST'] === 'true') return false;
+  return true;
+}
+
+if (isDirectRun()) {
+  main();
+}

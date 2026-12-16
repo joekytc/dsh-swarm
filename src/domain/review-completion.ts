@@ -7,7 +7,7 @@ import type {
   RunRecord,
 } from './execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory, isPlanReviewResult } from './execution-contract.js';
-import { validateReviewReferences } from './delivery-contract.js';
+import { validateReviewReferences, type ReviewReferenceIndex } from './delivery-contract.js';
 import { validateReviewEvidence } from './review-evidence.js';
 import type { BoardState, Handoff, Task } from './types.js';
 import type { RoleDeliveryContext } from './role-contract.js';
@@ -260,6 +260,60 @@ export function availableReviewReferences(
   };
 }
 
+/**
+ * The one judgment for "is this review reference inside the current evidence index?".
+ *
+ * Both the read-only dryRun preflight and the formal completion path resolve
+ * their references through this function, so a dryRun that passes cannot be
+ * refused later for a reference outside the index (2026-12-15 plan 3.2). The
+ * membership rule itself lives in validateReviewReferences; no caller may
+ * re-implement it.
+ */
+export function validateReviewReferenceIndex(
+  review: { evidenceRefs: unknown; gaps: unknown; issues: unknown },
+  available: ReviewReferenceIndex,
+): OperationResult<ReviewReferenceIndex> {
+  const errors = validateReviewReferences(review, available);
+  if (errors.length > 0) {
+    return fail('correctable', 'invalid-review-references', errors,
+      'Reference only current recorded runs, approved gaps, and planned requirements');
+  }
+  return { ok: true, value: available };
+}
+
+/**
+ * The read-only review reference check: resolve the current evidence index for
+ * this review and decide whether every submitted reference is inside it.
+ *
+ * It performs no write: no event, no task state change, no artifact. The
+ * formal completion path uses the same judgment (see
+ * prepareContractReviewCompletion), so both paths agree on what
+ * "available" means.
+ */
+export function checkReviewReferenceIndex(input: {
+  task: Task;
+  state: BoardState;
+  handoff: Handoff;
+  context: RoleDeliveryContext | null;
+}): OperationResult<ReviewReferenceIndex> {
+  const { task, state, handoff, context } = input;
+  if (!context) {
+    return fail('needs-evidence', 'current-review-context-unavailable', ['target'],
+      'Restore the trusted active policy, adopted plan, completed D and current run binding');
+  }
+  const raw = handoff.metadata?.['review_evidence'];
+  if (!isRecord(raw)) {
+    return fail('correctable', 'invalid-review-result', ['review_evidence'],
+      'Provide the canonical ReviewResult under review_evidence');
+  }
+  const available = availableReviewReferences(state, task, context, raw['verdict']);
+  if (!available.ok) return available;
+  return validateReviewReferenceIndex(
+    { evidenceRefs: raw['evidenceRefs'], gaps: raw['gaps'], issues: raw['issues'] },
+    available.value,
+  );
+}
+
 export function validateCurrentReviewCodeState(
   run: RunRecord,
   expectedDigest: string,
@@ -385,15 +439,14 @@ export async function prepareContractReviewCompletion(
       }
     }
   }
-  const referenceErrors = validateReviewReferences({
+  // The same judgment the read-only dryRun preflight uses: one source for
+  // "is this reference inside the current evidence index?".
+  const referenceCheck = validateReviewReferenceIndex({
     evidenceRefs: review.evidenceRefs,
     gaps: review.gaps,
     issues: review.issues,
   }, references.value);
-  if (referenceErrors.length > 0) {
-    return fail('correctable', 'invalid-review-references', referenceErrors,
-      'Reference only current recorded runs, approved gaps, and planned requirements');
-  }
+  if (!referenceCheck.ok) return referenceCheck;
 
   if (review.target.kind === 'delivery'
     && !await verifyReferencedRecheckOutputs(state, task.id, review.evidenceRefs, artifacts)) {

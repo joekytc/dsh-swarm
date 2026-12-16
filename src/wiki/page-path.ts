@@ -7,8 +7,10 @@
 //   DT 评审页     projects/<repoSlug>/ch_<id>/review/<name>.md   （DT wiki_write + 写护栏强制）
 //   独立评审报告  projects/<repoSlug>/reviews/<topic>-<ymd>/     （独立 DT 模式 wiki_write，形态由 domain/ocr-review 判定）
 //   经验          projects/<repoSlug>/learnings/、projects/<repoSlug>/ch_<id>/learnings/
+import { resolve } from 'node:path';
 import { WikiError } from './wiki-vault-client.js';
 import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
+import { isInsideKbRoot } from './local-kb.js';
 
 /** 命名空间提示（报错/工具 description 文案单一来源，禁止散落硬编码）。 */
 export const KB_PAGE_NAMESPACES_HINT =
@@ -169,4 +171,30 @@ export function assertLocalKbPagePath(pagePath: string): void {
   if (!isLocalKbPagePath(pagePath)) {
     throw new WikiError('kb-rejected', undefined, `kb-rejected: local KB page path outside wiki/**: ${pagePath}`);
   }
+}
+
+/** 本地 KB 页面定位：相对库根路径 + 可直接读取的绝对路径 + 库根。 */
+export interface LocalKbPageLocation {
+  /** 相对本地 KB 库根的页面路径（记录与去重用，保持稳定）。 */
+  pagePath: string;
+  /** 页面在磁盘上的绝对路径（模型可直接 read，不需要知道库根）。 */
+  absolutePath: string;
+  /** 本地 KB 库根。 */
+  kbRoot: string;
+}
+
+/**
+ * 把本地 KB 相对页面路径解析成可读绝对路径（唯一判定源）。
+ *
+ * 相对路径对模型不可读：模型的工作目录不是 KB 库根，按相对路径 read 必然 not found。
+ * 回执必须给出绝对路径或库根，否则每次发布后都要再花一次失败读取。
+ */
+export function localKbPageLocation(kbRoot: string, pagePath: string): LocalKbPageLocation {
+  assertLocalKbPagePath(pagePath);
+  const root = resolve(kbRoot);
+  const absolutePath = resolve(root, pagePath);
+  if (!isInsideKbRoot(root, absolutePath)) {
+    throw new WikiError('kb-rejected', undefined, `kb-rejected: path escapes local KB root: ${pagePath}`);
+  }
+  return { pagePath, absolutePath, kbRoot: root };
 }
