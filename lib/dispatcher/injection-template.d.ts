@@ -16,7 +16,7 @@ export type InjectionScenario = 'initial' | 'rework' | 'resume';
  * fact may be gated to the first card.
  */
 export type InjectionLayer = 'static' | 'card' | 'delta';
-export type LineKind = 'identity' | 'focus' | 'task-entries' | 'current-target' | 'recovery' | 'basis-upstream' | 'basis-entries' | 'basis-references' | 'current-issues' | 'bindings' | 'active-revisions' | 'pending-revisions' | 'recent-rejections' | 'delivery-entries' | 'delivery-mount' | 'delivery-keys' | 'shape-example' | 'delivery-rules' | 'condition-routes' | 'dt-package-assessment' | 'stable-p' | 'stable-pt' | 'stable-d' | 'stable-w3-failclosed' | 'stable-w2-w3-publication' | 'heartbeat';
+export type LineKind = 'identity' | 'focus' | 'task-entries' | 'current-target' | 'recovery' | 'basis-upstream' | 'basis-entries' | 'basis-references' | 'current-issues' | 'bindings' | 'active-revisions' | 'pending-revisions' | 'recent-rejections' | 'delivery-entries' | 'delivery-mount' | 'delivery-keys' | 'shape-example' | 'delivery-rules' | 'condition-routes' | 'dt-package-assessment' | 'role-goal' | 'stable-p' | 'stable-pt' | 'stable-d' | 'stable-w3-failclosed' | 'stable-w2-w3-publication' | 'heartbeat';
 export interface LineRule {
     readonly kind: LineKind;
     readonly section: InjectionSection;

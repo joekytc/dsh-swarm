@@ -17,6 +17,20 @@ describe('V2 injection determinism', () => {
         .toEqual(['- delivery rules: ' + (rules || 'none applicable')]);
     }
   });
+  it('preserves the card ID list and delivers each gloss and completion instruction once', () => {
+    for (const row of promptFixture().matrix.filter(entry => entry.scenario === 'initial')) {
+      const { view } = row;
+      if (view.role === 'v') continue;
+      const { ruleIds } = describeRoleDelivery(view.role, { ...view.deliveryContext, roleBindings: view.bindings });
+      const card = renderCardFacts(view);
+      expect(card).toContain('- delivery rules: ' + ruleIds.join(', '));
+      const request = renderRoleContractStatic(view.role) + '\n' + card;
+      for (const id of DELIVERY_RULE_IDS) {
+        expect(request.split(DELIVERY_RULE_GLOSS[id]).length - 1).toBe(ruleIds.includes(id) ? 1 : 0);
+      }
+      expect(request.match(/正式完成成功后，在当前对话/g)).toHaveLength(1);
+    }
+  });
   it('keeps each goal in the static rules section only', () => {
     expect(renderRoleContractStatic('v')).toBe('');
     for (const row of promptFixture().matrix) {

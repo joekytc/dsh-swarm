@@ -35,3 +35,19 @@ export declare const LOCAL_LEARNING_BASE = "wiki/synthesis/learnings/";
 export declare function isLocalKbPagePath(pagePath: string): boolean;
 /** 本地模式工具边界硬校验：不符直接抛 kb-rejected。 */
 export declare function assertLocalKbPagePath(pagePath: string): void;
+/** 本地 KB 页面定位：相对库根路径 + 可直接读取的绝对路径 + 库根。 */
+export interface LocalKbPageLocation {
+    /** 相对本地 KB 库根的页面路径（记录与去重用，保持稳定）。 */
+    pagePath: string;
+    /** 页面在磁盘上的绝对路径（模型可直接 read，不需要知道库根）。 */
+    absolutePath: string;
+    /** 本地 KB 库根。 */
+    kbRoot: string;
+}
+/**
+ * 把本地 KB 相对页面路径解析成可读绝对路径（唯一判定源）。
+ *
+ * 相对路径对模型不可读：模型的工作目录不是 KB 库根，按相对路径 read 必然 not found。
+ * 回执必须给出绝对路径或库根，否则每次发布后都要再花一次失败读取。
+ */
+export declare function localKbPageLocation(kbRoot: string, pagePath: string): LocalKbPageLocation;

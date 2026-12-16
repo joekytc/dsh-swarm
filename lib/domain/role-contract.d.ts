@@ -249,6 +249,7 @@ export declare function ptReviewArtifactInMetadata(metadata: unknown): {
 } | null;
 export declare const DELIVERY_RULE_IDS: readonly ["plan-coverage", "review-target-current", "git-commit-real", "push-when-required", "method-evidence", "publication-receipt-matches"];
 export type DeliveryRuleId = typeof DELIVERY_RULE_IDS[number];
+export declare const DELIVERY_RULE_GLOSS: Record<DeliveryRuleId, string>;
 export interface DeliveryDescriptor {
     role: RoleContractRole;
     schema: RoleDeliverySchema;

@@ -890,6 +890,10 @@ function renderContract(
   }
 
   const shapeLine = describeDeliveryShape(descriptor.examples[0] ?? {});
+  // D always checks plan coverage. Its long, invariant gloss fits alongside
+  // the static delivery guidance. Conditional rules stay with the card.
+  const { ruleIds } = descriptor;
+  const staticCoverage = renderView.role === 'd' && ruleIds.includes('plan-coverage');
   const deliverySection = [
     ...emit('delivery-entries', !retainedDelta && renderView.delivery.length > 0
       ? asDetails(entryLines(renderView.delivery, 'delivery=unknown', continuation))
@@ -907,10 +911,15 @@ function renderContract(
       ? ['- PT 必须提交 review_evidence，以及 artifacts_path 或 reviewPage 其中一项。评审开始时已绑定的目标由系统提供；目标变化必须重新评审。'] : []),
     ...emit('shape-example', cardDetail ? [shapeLine] : []),
     ...emit('delivery-rules', cardDetail ? [
-      '- delivery rules: ' + (descriptor.ruleIds.length > 0 ? descriptor.ruleIds
-        .map(id => id + '（' + DELIVERY_RULE_GLOSS[id] + '）').join('；') : 'none applicable'),
+      '- delivery rules: ' + (ruleIds.length === 0 ? 'none applicable' : mode === 'full'
+        ? ruleIds.map(id => id + '（' + DELIVERY_RULE_GLOSS[id] + '）').join('；')
+        : ruleIds.join(', ')),
+      // Match the order of the ID list even when the first gloss is cached.
+      ...(mode === 'card' ? ruleIds.flatMap((id, index) => staticCoverage && id === 'plan-coverage'
+        ? [] : [(index + 1) + '. ' + DELIVERY_RULE_GLOSS[id]]) : []),
     ] : []),
-    ...(renderView.contractVersion === 'v2' && renderView.role !== 'v' && !continuation
+    ...(mode === 'static' && staticCoverage ? ['1. plan-coverage：' + DELIVERY_RULE_GLOSS['plan-coverage']] : []),
+    ...(mode !== 'card' && renderView.contractVersion === 'v2' && renderView.role !== 'v' && !continuation
       ? ['- 正式完成成功后，在当前对话自然说明结果、证据和下一步，使用中学生能理解的语言；后续问题可继续回答，完成任务卡不结束对话。'] : []),
     // Routes are cross-card rules ("if X is hit, report it and stop"), not
     // delivery instructions: they belong to `## 规则`. They stay on a

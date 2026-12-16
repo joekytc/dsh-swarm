@@ -12,5 +12,4 @@ export declare function deliveryKeyNames(role: RoleContractRole): {
     names: readonly string[];
     fallbackReason: string | null;
 };
-/** Tool definitions use the execution caller; task binding stays in the assembly closure. */
 export declare function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole): import("@deepseek-ai/dsh-tools").ToolDefinition[];
