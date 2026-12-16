@@ -281,11 +281,11 @@ export type DeliveryRuleId = typeof DELIVERY_RULE_IDS[number];
 
 export const DELIVERY_RULE_GLOSS: Record<DeliveryRuleId, string> = {
   'plan-coverage': '交付必须覆盖当前计划项：P 查候选覆盖与风险判定；D 查计划覆盖、git 交付契约，以及 changed_files 或无代码变更证据包；DT 侧无独立机器检查，以评审证据为准',
-  'review-target-current': '评审对象必须等于系统提供的 currentTarget（taskId、policyRef、planRef、codeDigest）',
+  'review-target-current': '评审对象为 currentTarget（taskId、policyRef、planRef）；DT 须匹配 codeDigest，PT 无 codeDigest',
   'git-commit-real': 'commit_hash、branch、worktree_dir 必须符合 git 交付契约',
   'push-when-required': '策略要求推送时，push.status 与 evidenceRefs 必须到位',
   'method-evidence': '以交付 schema 必填项与 review_evidence 必填项为准（无独立同名检查）',
-  'publication-receipt-matches': '以交付 schema 必填键为准：page_path、kb_url、publication.contentDigest、publication.resultRef（w3 另 report 五项）',
+  'publication-receipt-matches': '以交付 schema 必填键为准：page_path、kb_url、publication 的 sourceRefs、contentDigest、resultRef；W3 提供 report 时五项齐全',
 };
 
 export interface DeliveryDescriptor {

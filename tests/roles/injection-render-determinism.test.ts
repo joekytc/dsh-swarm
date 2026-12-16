@@ -17,6 +17,11 @@ describe('V2 injection determinism', () => {
         .toEqual(['- delivery rules: ' + (rules || 'none applicable')]);
     }
   });
+  it('keeps review target and publication glosses aligned with role checks', () => {
+    expect(DELIVERY_RULE_GLOSS['review-target-current']).toContain('DT 须匹配 codeDigest，PT 无 codeDigest');
+    expect(DELIVERY_RULE_GLOSS['publication-receipt-matches']).toContain('publication 的 sourceRefs、contentDigest、resultRef；W3 提供 report 时五项齐全');
+  });
+
   it('preserves the card ID list and delivers each gloss and completion instruction once', () => {
     for (const row of promptFixture().matrix.filter(entry => entry.scenario === 'initial')) {
       const { view } = row;

@@ -1,7 +1,7 @@
 import type { RoleContractRole } from '../domain/role-contract.js';
 
 const W_GOAL = `### W 的目标（让被接受的对象可被第三方复核）
-- 完成判据（本轮可判定）：交付必填键齐全（page_path、kb_url、publication.contentDigest、publication.resultRef；w3 另含 report 五项）；原版本与来源保留；写入事实与回读事实分别记录。
+- 完成判据（本轮可判定）：交付必填键齐全（page_path、kb_url、publication 的 sourceRefs、contentDigest、resultRef；W3 提供 report 时五项齐全）；原版本与来源保留；写入事实与回读事实分别记录。
 - 指令优先级：本轮合同与上游已批准的要求 > 历史对话中的旧要求；冲突时按本轮合同执行并在交付里说明取舍（缺失绑定不适用）。
 - 遇阻出口：发布能力缺失或结果不明时按本轮合同的条件路由处理并如实报告，不重做上游。
 - 提交前自检：我写的每个字段都能回到回执吗？未验证或未知的内容我写成通过了吗？`;

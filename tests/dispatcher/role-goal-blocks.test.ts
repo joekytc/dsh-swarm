@@ -14,6 +14,11 @@ describe('static role goals', () => {
     expect(GOAL_BLOCK.w2).toBe(GOAL_BLOCK.w3);
   });
 
+  it('states W publication keys and conditional W3 report accurately', () => {
+    expect(GOAL_BLOCK.w2).toContain('publication 的 sourceRefs、contentDigest、resultRef；W3 提供 report 时五项齐全');
+    expect(GOAL_BLOCK.w2).not.toContain('w3 另含 report 五项');
+  });
+
   it.each(roles)('%s has five goal elements and no card facts', role => {
     const block = GOAL_BLOCK[role];
     expect(block.length).toBeLessThanOrEqual(400);
