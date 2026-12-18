@@ -235,7 +235,7 @@ describe('new V2 runtime adoption', () => {
     const seqAfterFirstBind = service.snapshotSync().events.length;
     await service.bindRuntimeDeliveryAnchor(identity, anchor);
     expect(service.snapshotSync().events.length).toBe(seqAfterFirstBind);
-    expect(service.snapshotSync().runtime.deliveryAnchors.get(taskId)).toMatchObject({ ...anchor, taskId, chainId, identity });
+    expect(service.snapshotSync().runtime.deliveryAnchors.get(taskId)).toMatchObject([{ ...anchor, taskId, chainId, identity }]);
     await expect(service.bindRuntimeDeliveryAnchor(identity, { ...anchor, baseSha: 'a'.repeat(40) }))
       .rejects.toThrow(/already bound to different source state/i);
     await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, activationContext);
@@ -243,7 +243,7 @@ describe('new V2 runtime adoption', () => {
       .find(value => value.identity.attemptId === 'attempt-1')?.status).toBe('active');
 
     const replayed = new KanbanService(new FileEventStore(join(dir, 'events'))).snapshotSync();
-    expect(replayed.runtime.deliveryAnchors.get(taskId)).toMatchObject({ ...anchor, taskId, chainId, identity });
+    expect(replayed.runtime.deliveryAnchors.get(taskId)).toMatchObject([{ ...anchor, taskId, chainId, identity }]);
     await expect(service.bindRuntimeDeliveryAnchor({ ...identity, attemptId: 'stale-attempt' }, anchor))
       .rejects.toThrow(/current reserved V2 D attempt/i);
 
@@ -275,7 +275,7 @@ describe('new V2 runtime adoption', () => {
       .rejects.toThrow(/invalid v2 runtime session creation receipt/i);
     await service.recordSessionCreated(taskId, resumedIdentity.sessionId, 'system', resumedIdentity);
     const resumed = new KanbanService(new FileEventStore(join(dir, 'events'))).snapshotSync();
-    expect(resumed.runtime.deliveryAnchors.get(taskId)?.identity).toEqual(identity);
+    expect(resumed.runtime.deliveryAnchors.get(taskId)?.[0]?.identity).toEqual(identity);
     expect(resumed.events.find(event => event.kind === 'task/session-created')?.payload['runtimeIdentity'])
       .toEqual(resumedIdentity);
   });

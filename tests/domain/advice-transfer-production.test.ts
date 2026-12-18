@@ -15,6 +15,8 @@ import { markRoleComposition } from "../../src/dispatcher/session-identity.js";
 import { createContractProductionExecution } from "../../src/services/contract-production.js";
 import { prepareDeliveryWorktree } from "../../src/services/delivery-worktree.js";
 import { buildContractTools } from "../../src/tools/contract-tools.js";
+import { deliveryAnchorsForTask } from "../../src/domain/runtime-execution.js";
+import { resolveTargetRepoDir } from "../../src/dispatcher/target-repo.js";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -215,6 +217,7 @@ async function startV2D(
       chainId: task.chainId,
       taskId,
       repoDir: policy.body.repo.repoDir,
+      chainWorkspaceDir: policy.body.repo.repoDir,
       storageDir,
       baseSha,
       sourceTaskId: task.reworkOfTaskId,
@@ -376,4 +379,34 @@ describe("PT pass advice reaches the D delivery receiver", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("resolves a raw approved binding anchor when the normalized target repository path differs textually", async () => {
+    const fixture = await adviceChain(false);
+    const { dir, repo, anchorStorage, service, chain, p } = fixture;
+    try {
+      const d = await createDownstreamFixtureTask(service, {
+        chainId: chain.id, title: "D", assignee: "d", mode: "execute",
+        body: "TARGET_REPO=" + repo, parents: [p.id],
+      }, "v");
+      const delivery = await startV2D(service, d.id, anchorStorage);
+      if (!delivery) throw new Error("missing D delivery anchor");
+      const state = service.snapshotSync();
+      const task = state.tasks.get(d.id);
+      if (!task) throw new Error("missing D task");
+      const target = resolveTargetRepoDir(task, state);
+      if (target.kind !== "resolved") throw new Error("target repo unresolved: " + JSON.stringify(target));
+      const active = state.contracts?.active.get(chain.id);
+      const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+      if (!policy) throw new Error("missing approved policy");
+      const anchor = deliveryAnchorsForTask(state.runtime, d.id)[0];
+      expect(anchor?.repoDir).toBe(policy.body.repo.repoDir);
+      expect(anchor?.repoDir).not.toBe(target.repoDir);
+      await expect(dHandoff(fixture, d.id, delivery)).resolves.toMatchObject({
+        metadata: { branch: delivery.branch },
+      });
+    } finally {
+      rmSync(anchorStorage, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

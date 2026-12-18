@@ -7,6 +7,26 @@ const fixture = promptFixture();
 const render = renderRoleContract as unknown as (v: unknown, o?: { resume?: boolean }) => string;
 
 describe('delivery keys are derived from the descriptor, not a copied schema blob', () => {
+  it('shows ordered repository and item bindings on multi-repo cards only', () => {
+    const secondary = { repoDir: '/ws/b', targetBranch: 'feat/b', baseBranch: 'main', baselineSha: 'a'.repeat(40), commonGitDir: null };
+    for (const role of ['p', 'pt', 'd', 'dt'] as const) {
+      const { view } = fixture.matrix.find(row => row.role === role && row.scenario === 'initial')!;
+      const context = view.deliveryContext;
+      const multi = { ...view, deliveryContext: { ...context, additionalRepos: [secondary],
+        items: context.items.map(item => ({ ...item, repoIndex: 1 })),
+        currentAdditionalDeliveries: [{ repo: '/ws/b', worktree_dir: '/wt/b', branch: 'feat/b', commit_hash: 'b'.repeat(40) }],
+      } };
+      const card = render(multi);
+      expect(card).toContain('repoIndex=1');
+      if (role !== 'd') expect(card).toContain('/ws/b');
+      if (role === 'dt') {
+        expect(card).toContain('/wt/b');
+        expect(card).toContain('b'.repeat(40));
+      }
+      for (const item of context.items) expect(card).toContain('repoIndex=1 → ' + item.id);
+      expect(render(view)).not.toContain('repoIndex=1');
+    }
+  });
   it.each(fixture.matrix)('$role / $scenario renders descriptor key names without the full schema JSON', ({ view, role, scenario }) => {
     const descriptor = describeRoleDelivery(role, view.deliveryContext as never);
     const declared = Object.keys(descriptor.schema.properties ?? {});

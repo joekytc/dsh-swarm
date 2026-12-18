@@ -1,10 +1,13 @@
 import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { isPathInside } from '../dispatcher/target-repo.js';
 
 export interface WorktreeBindingInput {
   targetRepoDir: string;
   worktreeDir: unknown;
+  /** The chain workspace directory; when set, the worktree must stay inside it. */
+  workspaceDir?: string;
   signal?: AbortSignal;
 }
 
@@ -32,6 +35,8 @@ export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise
   catch { return { kind: 'alarm-skip', reason: 'worktree directory unavailable; command not executed' }; }
   if (workdir !== workdir.trim())
     return { kind: 'bounce', reason: 'invalid canonical worktree directory: leading/trailing whitespace; command not executed' };
+  if (input.workspaceDir !== undefined && !isPathInside(workdir, input.workspaceDir))
+    return { kind: 'bounce', reason: `worktree outside chain workspace: ${workdir} is not inside ${input.workspaceDir}; command not executed` };
   const [targetCommon, worktreeCommon] = await Promise.all([
     gitCommonDir(input.targetRepoDir, input.signal), gitCommonDir(workdir, input.signal),
   ]);
@@ -46,6 +51,8 @@ export async function checkWorktreeBinding(input: WorktreeBindingInput): Promise
 /** Require a registered linked worktree of the approved repository, never its root or another branch root. */
 export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   targetBranch?: string | null;
+  baseBranch?: string | null;
+  executionDir?: string;
   executionMode?: 'checkout' | 'in-repo-worktree';
   worktreeName?: string;
   signal?: AbortSignal;
@@ -56,11 +63,43 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   let targetRoot: string;
   try { targetRoot = await realpath(input.targetRepoDir); }
   catch { return { kind: 'alarm-skip', reason: 'approved target repository unavailable; bootstrap not run' }; }
+  if (input.executionDir !== undefined) {
+    let approvedDir: string;
+    try {
+      if (!isAbsolute(input.executionDir) || input.executionDir !== input.executionDir.trim()) throw new Error();
+      approvedDir = await realpath(input.executionDir);
+    } catch {
+      return { kind: 'bounce', reason: 'execution-dir-conflict: approved executionDir must be an existing absolute worktree; correct the policy path and retry' };
+    }
+    if (approvedDir !== binding.workdir) {
+      return { kind: 'bounce', reason: 'execution-dir-conflict: worktree must equal the approved executionDir; select the approved directory and retry' };
+    }
+    if (input.executionMode === 'in-repo-worktree') {
+      let modeDir: string;
+      try { modeDir = await realpath(join(targetRoot, '.worktree', input.worktreeName ?? '')); }
+      catch { return { kind: 'bounce', reason: 'execution-dir-conflict: in-repo-worktree needs its approved worktreeName directory; correct the policy and retry' }; }
+      if (!input.worktreeName || modeDir !== approvedDir) {
+        return { kind: 'bounce', reason: 'execution-dir-conflict: executionDir must match the in-repo-worktree path; correct the policy and retry' };
+      }
+    }
+  }
+  const explicitBase = input.baseBranch !== undefined && input.baseBranch !== null;
+  if (explicitBase) {
+    if (input.workspaceDir !== undefined && !isPathInside(targetRoot, input.workspaceDir)) {
+      return { kind: 'bounce', reason: 'repository root outside chain workspace; choose a worktree and repository inside the chain workspace and retry' };
+    }
+    const rootBranch = await gitBranch(targetRoot, input.signal);
+    if (!rootBranch || rootBranch !== input.baseBranch) {
+      return { kind: 'bounce', reason: `repo-root-branch-mismatch: repository root branch ${rootBranch ?? '(detached)'} must match baseBranch ${input.baseBranch}; restore the base branch and retry the worktree binding` };
+    }
+  }
   if (binding.workdir === targetRoot) {
     const branch = await gitBranch(binding.workdir, input.signal);
     if (!branch) return { kind: 'bounce', reason: 'detached repository root cannot be used for task bootstrap; bootstrap not run' };
     const targetBranch = input.targetBranch?.trim();
-    if (targetBranch && branch !== targetBranch) return { kind: 'bounce', reason: `repository root branch ${branch} does not match approved target branch ${targetBranch}; bootstrap not run` };
+    if (targetBranch && branch !== targetBranch) return explicitBase
+      ? { kind: 'bounce', reason: `execution-dir-branch-mismatch: execution worktree branch ${branch} must match targetBranch ${targetBranch}; use a separate worktree or change baseBranch to targetBranch and retry` }
+      : { kind: 'bounce', reason: `repository root branch ${branch} does not match approved target branch ${targetBranch}; bootstrap not run` };
     const status = await gitStatus(binding.workdir, input.signal);
     if (status === null) return { kind: 'alarm-skip', reason: 'Git status unavailable; bootstrap not run' };
     if (status) return { kind: 'bounce', reason: 'repository root is dirty; commit or stash changes before task bootstrap' };
@@ -80,7 +119,11 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
     : '';
   const rel = targetRoot === binding.workdir ? '' : binding.workdir.startsWith(targetRoot + '/') ? binding.workdir.slice(targetRoot.length + 1).split('/') : [];
   const inRepoPath = rel.length === 2 && rel[0] === '.worktree' && rel[1] === input.worktreeName;
-  if (targetBranchRef && entry.branch === targetBranchRef && !(input.executionMode === 'in-repo-worktree' && inRepoPath)) {
+  const approvedDelivery = explicitBase || input.executionDir !== undefined;
+  if (approvedDelivery && targetBranchRef && entry.branch !== targetBranchRef) {
+    return { kind: 'bounce', reason: `execution-dir-branch-mismatch: execution worktree branch ${entry.branch} must match targetBranch ${targetBranch}; switch the worktree branch or select the approved worktree and retry` };
+  }
+  if (!approvedDelivery && targetBranchRef && entry.branch === targetBranchRef && !(input.executionMode === 'in-repo-worktree' && inRepoPath)) {
     return { kind: 'bounce', reason: 'target branch worktree cannot be used for task bootstrap; bootstrap not run' };
   }
   return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length) };
@@ -97,8 +140,13 @@ async function gitStatus(dir: string, signal?: AbortSignal): Promise<string | nu
   return runGitProbe(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], signal);
 }
 
+// Inherited Git selectors must never replace the repository being probed.
+export function worktreeGitEnv(): NodeJS.ProcessEnv {
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_OPTIONAL_LOCKS: '0' };
+}
+
 function runGitProbe(dir: string, args: string[], signal?: AbortSignal): Promise<string | null> {
-  return new Promise(resolve => execFile('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 5000, signal }, (error, stdout) => resolve(error ? null : String(stdout).trim())));
+  return new Promise(resolve => execFile('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 5000, signal, env: worktreeGitEnv() }, (error, stdout) => resolve(error ? null : String(stdout).trim())));
 }
 
 function readWorktreeList(
@@ -110,7 +158,7 @@ function readWorktreeList(
     const run = (): void => {
       attempt++;
       const options = {
-        encoding: 'utf8' as const,
+        env: worktreeGitEnv(), encoding: 'utf8' as const,
         timeout: 5_000,
         maxBuffer: 1024 * 1024,
         killSignal: 'SIGKILL' as const,
@@ -148,7 +196,7 @@ async function gitCommonDir(dir: string, signal?: AbortSignal): Promise<string |
   try {
     const commonDir = await new Promise<string | null>((resolve) => {
       execFile('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], {
-        encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024, killSignal: 'SIGKILL', signal,
+        env: worktreeGitEnv(), encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024, killSignal: 'SIGKILL', signal,
       }, (error, stdout) => resolve(error ? null : stdout.trim() || null));
     });
     return commonDir && isAbsolute(commonDir) ? await realpath(commonDir) : null;

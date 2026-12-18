@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
+import { RuntimeUserInputEvidence } from '../../src/services/runtime-user-input.js';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolRuntime } from '@deepseek-ai/dsh-tools';
 import { createScope } from '@deepseek-ai/dsh-scope';
@@ -17,6 +19,7 @@ import { join } from 'node:path';
 import { FileContractArtifactStore } from '../../src/services/contract-artifacts.js';
 import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
 import { WikiError } from '../../src/wiki/wiki-vault-client.js';
+import { LocalWikiClient } from '../../src/wiki/local-kb-client.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { extractChecklistJson, formatChecklistBody } from '../../src/domain/planning-checklist.js';
 import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
@@ -1145,7 +1148,53 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
 
   afterEach(() => { Object.assign(OPENSPEC_FIRST_CARD, { timeoutMs: 120_000, pollIntervalMs: 1_000 }); }); // 防线D 注入短超时后恢复默认
 
-  it('uses the local KB consistently when save falls back from remote', async () => {
+  it('guides main recovery without replaying writes or treating failed reads as empty', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'main-recovery-'));
+    try {
+      const { svc, registry } = setup(dir);
+      const tool = (name: string) => registry.find(t => t.name === name)!;
+      const reopen = vi.spyOn(svc, 'reopenChain').mockRejectedValueOnce(new Error('response lost'));
+      const waive = vi.spyOn(svc, 'waiveReview');
+      const role = { agent: { session: { header: { agentPreset: 'kanban-d' } } } };
+      const args = { chainId: 'ch_1', reason: 'verified' };
+      await expect(tool('kanban_reopen_chain').execute(args, role)).rejects.toThrow(/permission denied.*主会话.*停止/);
+      expect(reopen).not.toHaveBeenCalled();
+      await expect(tool('kanban_reopen_chain').execute(args, EXEC)).rejects.toThrow(/response lost.*结果未知.*kanban_chain.*blocked.*停止/);
+      expect(reopen).toHaveBeenCalledTimes(1);
+      await expect(tool('kanban_waive_review').execute({ taskId: 't_bad', reason: 'audit' }, EXEC))
+        .rejects.toThrow(/unknown review task.*kanban_show.*最新.*failed.*gave-up.*返工/);
+      expect(waive).not.toHaveBeenCalled();
+      await expect(tool('kanban_show').execute({ taskId: 't_bad' }, EXEC)).rejects.toThrow(/unknown task.*kanban_list.*停止/);
+      await expect(tool('kanban_chain').execute({ chainId: args.chainId }, EXEC)).rejects.toThrow(/unknown chain.*chainId.*停止/);
+      vi.spyOn(svc, 'snapshot').mockRejectedValueOnce(new Error('store offline'));
+      await expect(tool('kanban_list').execute({}, EXEC)).rejects.toThrow(/store offline.*查询.*恢复.*停止/);
+      await expect(tool('kanban_list').execute({}, EXEC)).resolves.toMatchObject({ total: 0 });
+      expect(svc.snapshotSync().events).toHaveLength(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('requires current owner RPC and explains continuation failures without replay', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'continue-recovery-'));
+    try {
+      const { svc, registry } = setup(dir);
+      const tool = registry.find(t => t.name === 'kanban_continue')!;
+      const exec = { callId: 'call', agent: { session: { header: { id: 'owner', agentPreset: 'swarm' } } } };
+      await expect(tool.execute({}, exec)).rejects.toThrow(/permission denied.*用户.*\/kanban-continue.*停止/);
+      vi.spyOn(RuntimeUserInputEvidence.prototype, 'resolve').mockReturnValue({ sessionId: 'owner', rpcId: 'rpc', messageId: 'msg',
+        toolName: 'kanban_continue', callId: 'call', target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, expectedInterruptionId: 'i_1' });
+      const run = vi.spyOn(runtimeControlFor(svc), 'continueFromMainUser');
+      for (const [code, hint] of [['real-blocker', /人工.*依赖/], ['activity-unknown', /旧.*停止/], ['stale-interruption', /kanban_show.*中断/], ['terminal-target', /终态.*停止/]] as const) {
+        run.mockResolvedValueOnce({ ok: false, code, detail: 'original' });
+        await expect(tool.execute({}, exec)).resolves.toMatchObject({ ok: false, code, detail: 'original', guidance: expect.stringMatching(hint) });
+      }
+      expect(run).toHaveBeenCalledTimes(4);
+    } finally { vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { title: 'uses the local KB consistently when save falls back from remote', lostResponse: false },
+    { title: 'reconciles a lost approval response against the persisted chain before replay', lostResponse: true },
+  ])('$title', async ({ lostResponse }) => {
     const dir = mkdtempSync(join(tmpdir(), 'local-kb-start-'));
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'local-kb-repo-')));
     try {
@@ -1180,8 +1229,24 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(remotePages.size).toBe(0);
       planningBySession.clear();
       OPENSPEC_FIRST_CARD.timeoutMs = 0;
+      const approve = svc.approveSpecCard.bind(svc);
+      const writes = vi.spyOn(svc, 'approveSpecCard');
+      if (lostResponse) {
+        writes.mockImplementationOnce(async (...args) => {
+          await approve(...args);
+          throw new Error('approval response lost');
+        });
+        await expect(route.execute({ message: '开工', intent: 'openspec', restoreRef: saved.ref }, exec))
+          .rejects.toThrow(/approval response lost.*结果未知.*kanban_chain.*ch_.*停止/);
+        const [chain] = [...svc.snapshotSync().chains.values()];
+        expect(svc.snapshotSync().specCards.get(chain!.specCardId!)?.status).toBe('approved');
+        expect(writes).toHaveBeenCalledTimes(1);
+        const read = registry.find(tool => tool.name === 'kanban_chain')!;
+        await expect(read.execute({ chainId: chain!.id }, exec)).resolves.toMatchObject({ chain: { id: chain!.id } });
+      }
       const opened = await route.execute({ message: '开工', intent: 'openspec', restoreRef: saved.ref }, exec) as { approved: boolean; reason?: string; chainId: string };
       expect(opened.approved, opened.reason).toBe(true);
+      expect(writes).toHaveBeenCalledTimes(1);
       expect((await svc.snapshot()).chains.size).toBe(1);
       expect(ask).toHaveBeenCalledTimes(1);
       expect(localPages.get(saved.ref)).toContain('startApprovalRef');
@@ -1193,10 +1258,18 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     }
   });
 
-  it.each(['advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change', 'restore-url', 'restore-readback-url', 'restore-path-mismatch'] as const)(
+  it.each(['container-per-repo', 'container-partial', 'container-move', 'container', 'container-url', 'container-search', 'advanced', 'changed-during-confirmation', 'cancelled', 'approval-unavailable', 'permission-changed', 'prd-gap', 'temporary', 'open', 'runner-unavailable', 'dirty-change', 'restore-url', 'restore-readback-url', 'restore-path-mismatch'] as const)(
     'routes the semantic draft through the registered save and start tools: %s', async scenario => {
       const dir = mkdtempSync(join(tmpdir(), 'semantic-planning-'));
-      const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'semantic-repo-')));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), 'semantic-repo-')));
+      const partial = scenario === 'container-partial';
+      const moving = partial || scenario === 'container-move';
+      const localPerRepo = scenario === 'container-per-repo';
+      const container = moving || localPerRepo || scenario === 'container' || scenario === 'container-url' || scenario === 'container-search';
+      const workspaceDir = container ? join(root, 'z-primary') : root;
+      const sibling = join(root, 'a-additional');
+      const destinations = ['.worktree/z-primary-dual', '.worktree/dev_demo/a-additional'];
+      if (container) mkdirSync(workspaceDir);
       let tempRef: string | undefined;
       try {
         const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
@@ -1206,13 +1279,19 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         git('add', 'package.json');
         git('commit', '-m', 'Initial runner');
         const initialSha = git('rev-parse', 'HEAD');
+        if (container) git('clone', '--local', workspaceDir, sibling);
+        if (moving) for (const repo of partial ? [workspaceDir] : [workspaceDir, sibling]) {
+          git('-C', repo, 'worktree', 'add', '-b', 'feat/dual', join(repo, '.worktree', 'feat-dual'), initialSha);
+        }
         const advance = () => git('commit', '--allow-empty', '-m', 'Unrelated repository update');
-        const { svc, registry, ask, pages, disableKb, setReadPathTransform } = setup(dir, true, scenario !== 'approval-unavailable', scenario === 'open');
+        const disk = localPerRepo ? new LocalWikiClient(join(dir, 'local')) : undefined;
+        const { svc, registry, ask, pages, disableKb, setReadPathTransform } = setup(dir, true, scenario !== 'approval-unavailable', scenario === 'open',
+          disk as unknown as WikiVaultClient | undefined, localPerRepo);
         const route = registry.find(tool => tool.name === 'kanban_route')!;
         const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
         let presetAvailable = true;
         const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
-          id: `semantic-planning-owner-${scenario}`, cwd: workspaceDir, origin: 'user', delegationDepth: 0 } },
+          id: `semantic-planning-owner-${scenario}`, cwd: root, origin: 'user', delegationDepth: 0 } },
           ctx: { get(key: string) {
             if (key === 'agentPresets' && !presetAvailable) return { list: async () => [{ id: 'swarm' }] };
             return EXEC.agent.ctx.get(key);
@@ -1221,6 +1300,15 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         const prdUrl = 'https://docs.example.test/login';
         const designDecisions = ['超时弹窗保留输入，用户可重试。'];
         const draft = {
+          ...(container ? {
+            repoPaths: [workspaceDir, sibling], ...(localPerRepo ? {} : { targetBranch: 'feat/dual' }), ...(moving ? {} : { executionMode: 'in-repo-worktree', worktreeName: 'feat-dual' }),
+            targetRepos: [workspaceDir, sibling].map((path, index) => ({
+              path, role: index ? 'additional' : 'primary', baseBranch: 'main', baselineSha: initialSha,
+              targetBranch: 'feat/dual', mergeTarget: null, dirtyFiles: moving && !(partial && index === 1) ? ['.worktree/'] : [],
+              ...(moving ? { executionDir: destinations[index] } : {}),
+              runner: { runner: 'vitest', command: ['npm', 'test'], source: 'package.json#scripts.test' },
+            })),
+          } : {}),
           problem: '用户需要知道登录已超时。', solution: '在登录状态提示超时。', outOfScope: '认证协议变更',
           acceptance: ['超时显示可重试提示', '成功登录不显示超时提示'],
           ...(scenario === 'temporary' ? {} : { designDecisions }),
@@ -1253,7 +1341,9 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         } else {
           expect(saved.ref).toMatch(/\/登录超时提示\.md$/);
           expect(saved.source).toBe('kb');
-          const stored = extractChecklistJson(pages.get(saved.ref)!)!;
+          const stored = extractChecklistJson(localPerRepo
+            ? (await new LocalWikiClient(join(dir, 'local')).read(saved.ref)).rawMd : pages.get(saved.ref)!)!;
+          if (localPerRepo) expect(stored.targetBranch).toBeNull();
           expect(scenario === 'runner-unavailable' ? stored.policyCandidate?.repo.baselineSha : stored.policyCandidate?.repo.baselineSha ?? undefined)
             .toBe(scenario === 'runner-unavailable' ? undefined : initialSha);
           expect(stored.manifest.repo.localPath).toBe(workspaceDir);
@@ -1274,13 +1364,56 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           ({ answers: [{ id: 'planning-policy-approval', selected: ['取消并保留草稿'] }] }));
         if (scenario === 'restore-readback-url') setReadPathTransform(path => `http://mock/#/page/${encodeURI(path)}`);
         if (scenario === 'restore-path-mismatch') setReadPathTransform(path => path.replace(/[^/]+$/, 'other.md'));
-        planningBySession.clear();
+        if (container) {
+          expect(saved.ref).toBe(localPerRepo ? 'wiki/queries/checklists/z-primary/登录超时提示.md' : 'projects/z-primary/checklists/登录超时提示.md');
+          const recall = registry.find(tool => tool.name === 'planning_memory_recall')!;
+          if (localPerRepo) await expect(recall.execute({ path: saved.ref }, exec)).rejects.toThrow(/outside current-repository/);
+          else expect(await recall.execute({ path: saved.ref }, exec)).toMatchObject({ ok: true, path: saved.ref });
+        }
+        if (scenario !== 'container') planningBySession.clear();
         OPENSPEC_FIRST_CARD.timeoutMs = 0;
         const request = { message: '开工', intent: 'openspec',
-          restoreRef: scenario === 'restore-url' || scenario === 'restore-readback-url'
+          restoreRef: scenario === 'container-url' || scenario === 'restore-url' || scenario === 'restore-readback-url'
             ? `http://mock/#/page/${encodeURI(saved.ref)}` : saved.ref };
-        const first = await route.execute(request, exec) as { approved: boolean; chainId: string; specCardId: string; reason?: string };
-        if (scenario !== 'advanced' && scenario !== 'temporary' && scenario !== 'open'
+        if (disk) {
+          // Simulate a lost read after the approval was durably written, not a lost approval.
+          const read = disk.read.bind(disk);
+          const interrupted = vi.spyOn(disk, 'read').mockImplementation(async path => {
+            const page = await read(path);
+            if (extractChecklistJson(page.rawMd)?.startApprovalRef) throw new Error('transient-read-fault');
+            return page;
+          });
+          const failed = await route.execute(request, exec) as { reason: string; guidance: string };
+          interrupted.mockRestore();
+          expect(failed.reason).toBe('planning-start-readback-invalid');
+          expect(failed.guidance).toContain('restoreRef');
+          expect(failed.guidance).toContain(saved.ref);
+          expect(failed.guidance).toContain('原会话');
+          expect(failed.guidance).toContain('停止');
+          expect(failed.guidance).not.toContain('草稿仍保留');
+          expect((await svc.snapshot()).chains.size).toBe(0);
+          expect(ask).toHaveBeenCalledTimes(1);
+          planningBySession.clear();
+          const other = { agent: { ...exec.agent, session: { header: { ...exec.agent.session.header, id: 'another-session' } } } };
+          const mismatch = await route.execute(request, other) as { reason: string; guidance: string };
+          expect(mismatch.reason).toBe('start-approval-invalid');
+          expect(mismatch.guidance).toContain('session-mismatch');
+          expect(mismatch.guidance).toContain('原会话');
+          expect(ask).toHaveBeenCalledTimes(1);
+          expect((await svc.snapshot()).chains.size).toBe(0);
+          planningBySession.clear();
+        }
+        if (scenario === 'container-url' || partial) {
+          const ahead = git('-C', sibling, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'other work');
+          git('-C', sibling, 'branch', 'feat/dual', ahead);
+          expect(await route.execute(request, exec)).toMatchObject({ approved: false, reason: 'worktree-bootstrap-failed' });
+          const blocked = await svc.snapshot();
+          expect([blocked.chains.size, blocked.specCards.size, blocked.tasks.size]).toEqual([0, 0, 0]);
+          git('-C', sibling, 'branch', '-m', 'feat/dual', 'feat/previous');
+        }
+        const first = await route.execute(scenario === 'container' || scenario === 'container-search'
+          ? { message: '开工', intent: 'openspec' } : request, exec) as { approved: boolean; chainId: string; specCardId: string; reason?: string };
+        if (!container && scenario !== 'advanced' && scenario !== 'temporary' && scenario !== 'open'
           && scenario !== 'restore-url' && scenario !== 'restore-readback-url') {
           const reasons = { 'changed-during-confirmation': 'planning-start-stale', cancelled: 'declined',
             'approval-unavailable': 'confirmation-service-unavailable', 'permission-changed': 'planning-start-stale', 'prd-gap': 'checklist-invalid',
@@ -1294,6 +1427,23 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           return;
         }
         expect(first.approved, first.reason).toBe(true);
+        const board = await svc.snapshot();
+        expect(board.chains.get(first.chainId)?.workspaceDir).toBe(root);
+        if (container) {
+          expect(board.specCards.get(first.specCardId)?.attachments.filter(a => a.kind === 'file-prefetch').map(a => a.ref)).toEqual([workspaceDir, sibling]);
+          for (const repo of [workspaceDir, sibling]) {
+            const old = join(repo, '.worktree', 'feat-dual');
+            const execution = moving ? join(root, destinations[repo === workspaceDir ? 0 : 1]!) : old;
+            if (moving) {
+              if (!partial || repo === workspaceDir) expect(JSON.stringify(ask.mock.calls)).toContain(old);
+              expect(JSON.stringify(ask.mock.calls)).toContain(execution);
+              expect(git('-C', repo, 'worktree', 'list', '--porcelain')).not.toContain(old);
+              expect(git('-C', repo, 'branch', '--show-current')).toBe('main');
+            }
+            expect(git('-C', execution, 'branch', '--show-current')).toBe('feat/dual');
+            expect(git('-C', execution, 'rev-parse', 'HEAD')).toBe(initialSha);
+          }
+        }
         expect((await svc.snapshot()).specCards.get(first.specCardId)?.baselineSha).toBe(git('rev-parse', 'HEAD'));
         expect(ask.mock.calls).toHaveLength(1);
         const target = { kind: 'orchestration' as const, chainId: first.chainId, phase: 'p' as const };
@@ -1321,9 +1471,9 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
         planningBySession.clear();
         if (tempRef) rmSync(tempRef, { force: true });
         rmSync(dir, { recursive: true, force: true });
-        rmSync(workspaceDir, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
       }
-    });
+    }, 30000);
 
 
 

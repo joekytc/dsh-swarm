@@ -308,6 +308,9 @@ describe('W3 final D selection', () => {
     expect(selected.finalD.id).toBe(cycle.rework.id);
     expect(w3ParentsWithFinalD(state, f.chainId, [f.d.id, cycle.rework.id]))
       .toEqual({ ok: true, parents: [cycle.rework.id] });
+    const request = await f.service.requestChainMerge(f.chainId);
+    expect(request.kind).toBe('chain/merge-requested');
+    expect(request.payload['dTaskId']).toBe(cycle.rework.id);
   });
 
   it('fails closed with the no-review reason when no D has accepted delivery evidence', async () => {
@@ -366,6 +369,8 @@ describe('W3 final D selection', () => {
       ok: false,
       reason: 'multiple D parents have accepted delivery reviews',
     });
+    await expect(f.service.requestChainMerge(f.chainId)).rejects.toThrow(/multiple D parents/);
+    expect(f.service.snapshotSync().events.some(e => e.kind === 'chain/merge-requested')).toBe(false);
     expect(w3ParentsWithFinalD(
       state,
       f.chainId,

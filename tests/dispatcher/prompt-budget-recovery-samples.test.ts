@@ -4,6 +4,17 @@ import * as renderer from '../../src/dispatcher/contract-context.js';
 import { staticViewFixture } from '../helpers/role-contract-view-fixture.js';
 import { renderRoleContractStatic } from '../../src/dispatcher/contract-context.js';
 
+it('W2 starts from the adopted plan without inventing a page path', async () => {
+  const f = staticViewFixture('w2');
+  try {
+    const text = buildProductionCardText(f, false);
+    expect(text).not.toContain('pagePath=missing');
+    expect(text).not.toContain('缺少必要绑定');
+    expect(text).toContain('pagePath=auto');
+    expect(text).toContain('首发');
+  } finally { await f.dispose(); }
+});
+
 it('measures L3 from projected recovery facts rather than the first-card view', async () => {
   const renderDelta = vi.spyOn(renderer, 'renderTurnDelta');
   try {
@@ -55,7 +66,9 @@ it('measures D through buildContext with the persisted anchor and full file list
   try {
     const text = buildProductionCardText(fixture, false);
     expect(text).toContain('## D delivery worktree anchor');
-    const anchor = fixture.state.runtime.deliveryAnchors.get(fixture.task.id)!;
+    const anchors = fixture.state.runtime.deliveryAnchors.get(fixture.task.id)!;
+    expect(anchors).toHaveLength(1);
+    const anchor = anchors[0]!;
     expect(anchor.worktreeDir).toMatch(/\/worktrees\/t_d$/);
     // The anchor is delivery evidence, so it renders in the binding block under
     // `## 依据与审计` (one indent level), exactly once per fact.

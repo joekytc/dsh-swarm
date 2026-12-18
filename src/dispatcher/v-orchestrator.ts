@@ -11,7 +11,7 @@ import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
 import { w3ParentsWithFinalD } from '../domain/w3-parent-selection.js';
 import { missingParentDelivery, versionedPublicationPagePath } from '../domain/delivery-contract.js';
-import { buildRepoSlug } from '../domain/memory.js';
+import { chainRepoSlug } from '../domain/memory.js';
 import { toolArgs, toolName, replayModel, turnEndOf } from './session-events.js';
 import { classifyTurnError, describeConfigError } from './agent-runner.js';
 import type { AgentModelOptions } from './model-candidates.js';
@@ -236,7 +236,7 @@ function v2PublicationProjection(
   const placeholderTaskId = 't_v_context';
   const placeholderDigest = 'a'.repeat(64);
   const pagePathTemplate = workspaceDir
-    ? versionedPublicationPagePath(pagePrefix, buildRepoSlug(workspaceDir), formatterChainId, placeholderTaskId, placeholderDigest)
+    ? versionedPublicationPagePath(pagePrefix, chainRepoSlug(state, chainId, workspaceDir), formatterChainId, placeholderTaskId, placeholderDigest)
       .replace('/' + formatterChainId + '/', '/' + chainId + '/')
       .replace(placeholderTaskId + '_' + placeholderDigest, '{taskId}_{contentDigest}')
     : null;

@@ -26,7 +26,9 @@ import type { AgentModelOptions } from './model-candidates.js';
 import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import { reconcileChainPublications } from '../services/contract-publication.js';
-import type { AuditEvidence, Task } from '../domain/types.js';
+import type { AuditEvidence, BoardState, Task } from '../domain/types.js';
+import { resolveContract } from '../domain/contract-policy.js';
+import { canonicalDigest } from '../domain/execution-contract.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { Dispatcher } from './dispatcher.js';
 import { assertRoleRuntimeContextActive, assertNoPendingRoleRuntimeCleanup, ensureRoleRuntimeLifecycle, registerRoleRuntimeCleanup, retryPendingRoleRuntimeCleanup, setRoleRuntimeInstallation } from '../roles/runtime-lifecycle.js';
@@ -444,6 +446,37 @@ export function releaseRuntimeSlot(teardown: DispatcherTeardown): void {
   if (host[RUNTIME_SLOT] === teardown) delete host[RUNTIME_SLOT];
 }
 
+/** Only a durable system request backed by the active approval can start unattended recovery. */
+function startupCloseoutTask(state: BoardState, chainId: string): string | undefined {
+  const chain = state.chains.get(chainId);
+  if (chain?.status !== 'awaiting-merge-confirm' || chain.executionContractVersion !== 2) return;
+  const request = state.events.findLast(event => event.chainId === chainId && event.kind === 'chain/merge-requested');
+  const taskId = request?.payload['dTaskId'];
+  if (request?.author !== 'system' || request.taskId !== null || typeof taskId !== 'string') return;
+  const task = state.tasks.get(taskId);
+  if (task?.chainId !== chainId || task.status !== 'done' || task.assignee !== 'd' || task.mode !== 'execute') return;
+  const contract = state.contracts && resolveContract(state.contracts, chainId);
+  if (!contract?.ok || !contract.value.plan) return;
+  const warning = state.auditWarnings.get(chainId);
+  if (warning && warning.confirmedAt === null && warning.resolvedAt === null) return;
+  for (const current of state.runtime.currentByTarget.values()) {
+    if (current.target.chainId === chainId && current.interruptionId
+      && state.runtime.interruptions.get(current.interruptionId)?.code === 'user-cancelled') return;
+  }
+  for (const operation of state.runtime.finalization.values()) {
+    if (operation.target.chainId === chainId && operation.result === 'unknown') return;
+  }
+  // An audit or a receipt for another repository cannot settle an ambiguous push.
+  const uncertain = new Set<string>();
+  for (const event of state.events) {
+    if (event.chainId !== chainId || event.kind !== 'chain/closeout-stage') continue;
+    if (event.author !== 'system' || event.taskId !== taskId || event.seq <= request.seq) return;
+    if (event.payload['stage'] === 'remote-uncertain') uncertain.add(canonicalDigest(event.payload['binding']));
+    if (event.payload['stage'] === 'remote-verified') uncertain.delete(canonicalDigest(event.payload['binding']));
+  }
+  return uncertain.size === 0 ? taskId : undefined;
+}
+
 export function startDispatcher(ctx: Context, configProvider: ConfigProvider): void {
   const storageDir = resolve(configProvider.getEffective().storageDir.replace('$DSH_HOME', process.env.DSH_HOME ?? homedir()));
   const logFile = join(storageDir, 'dispatcher.log');
@@ -510,6 +543,9 @@ function startDispatcherInner(
    */
   const verifyWorktreeIdle = buildWorktreeIdleVerifier(
     ctx.get('agents') as { list?(): readonly WorktreeActivityAgent[] } | undefined);
+  // Share the audit and its receipts as well as the downstream Git operation.
+  const closeoutFlights = new Map<string, Promise<'merged' | 'failed' | 'skipped'>>();
+  let stopped = false;
   // ── 装配批（逐条保序，顺序即契约）──
   kanban.setOnChainExecutionDone(async (chainId) => {
     // 传入本链发起工作区（Chain.workspaceDir），审计仅扫描该工作区内的会话，排除其他项目主会话
@@ -535,9 +571,19 @@ function startDispatcherInner(
    * 收尾：核验审计与合入证明 → 记录审计阶段 → 合入并验证远端 → 同步与清理 → 链完成。
    * 人工入口与自动入口共用同一段逻辑，区别只在触发来源。
    */
-  async function runAutomaticCloseout(chainId: string): Promise<'merged' | 'failed' | 'skipped'> {
+  function runAutomaticCloseout(chainId: string, startup = false): Promise<'merged' | 'failed' | 'skipped'> {
+    const existing = closeoutFlights.get(chainId);
+    if (existing) return existing;
+    const flight = closeoutOnce(chainId, startup).finally(() => closeoutFlights.delete(chainId));
+    closeoutFlights.set(chainId, flight);
+    return flight;
+  }
+
+  async function closeoutOnce(chainId: string, startup: boolean): Promise<'merged' | 'failed' | 'skipped'> {
     try {
       const state = await kanban.snapshot();
+      const requestedTask = startup ? startupCloseoutTask(state, chainId) : undefined;
+      if (stopped || (startup && !requestedTask)) return 'skipped';
       const chain = state.chains.get(chainId);
       if (!chain || chain.executionContractVersion !== 2) {
         logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=chain-not-v2');
@@ -552,6 +598,7 @@ function startDispatcherInner(
         await kanban.requestChainMerge(chainId);
       }
       const proof = closeoutAuditProof(state, chainId);
+      if (proof && startup && proof.taskId !== requestedTask) return 'skipped';
       if (!proof) {
         await kanban.auditWarning(chainId, [{
           source: 'closeout-binding',
@@ -576,7 +623,9 @@ function startDispatcherInner(
         await kanban.auditWarning(chainId, evidence, 'system');
         return 'failed';
       }
-      const freshProof = closeoutAuditProof(await kanban.snapshot(), chainId);
+      const fresh = await kanban.snapshot();
+      if (stopped || (startup && startupCloseoutTask(fresh, chainId) !== requestedTask)) return 'skipped';
+      const freshProof = closeoutAuditProof(fresh, chainId);
       if (!freshProof) {
         logToFile(logFile, '[merge-gate] closeout aborted chain=' + chainId + ' reason=proof-unavailable');
         return 'failed';
@@ -586,9 +635,12 @@ function startDispatcherInner(
           + ' before=' + proof.evidenceDigest + ' after=' + freshProof.evidenceDigest);
         return 'failed';
       }
-      if (existsSync(proof.binding.worktreeDir)) {
-        await kanban.recordCloseoutStage(chainId, proof.taskId, 'audit-verified', proof.binding, proof.evidenceDigest);
+      for (const item of [proof, ...(proof.additional ?? [])]) {
+        if (existsSync(item.binding.worktreeDir)) {
+          await kanban.recordCloseoutStage(chainId, item.taskId, 'audit-verified', item.binding, item.evidenceDigest);
+        }
       }
+      if (stopped || (startup && startupCloseoutTask(await kanban.snapshot(), chainId) !== requestedTask)) return 'skipped';
       const result = await mergeDAfterReview(kanban, chainId, verifyWorktreeIdle);
       logToFile(logFile, '[merge-gate] chain=' + chainId + ' result=' + result);
       return result;
@@ -611,7 +663,7 @@ function startDispatcherInner(
   // Global guards, standalone reviewer tools, and post-execute handlers share the role runtime lifecycle.
   provider.runner = runner; // HTTP retry 复用同一执行器（failed→claim→spawn/resume）
   const teardown: DispatcherTeardown = {
-    stop: () => { dispatcher.stop(); watchdog.stop(); vOrch.dispose(); },
+    stop: () => { stopped = true; dispatcher.stop(); watchdog.stop(); vOrch.dispose(); },
   };
   (ctx as unknown as { on(name: string, fn: () => void): () => boolean }).on('dispose', () => {
     releaseRuntimeSlot(teardown);
@@ -678,17 +730,10 @@ function startDispatcherInner(
       if (awaitingMerge.length > 0) {
         logToFile(logFile, '[merge-reconcile] awaiting human confirmation: ' + awaitingMerge.join(','));
       }
-      // 收尾中断恢复：链停在 awaiting-merge-confirm 且已有收尾阶段留痕时，
-      // 说明上次收尾中途退出（进程重启/崩溃）。按已留痕的绑定重放剩余动作，不重复推送。
+      // A crash can precede the first audit receipt. Always re-audit eligible requests.
       for (const chainId of awaitingMerge) {
         try {
-          const chainState = await kanban.snapshot();
-          const chain = chainState.chains.get(chainId);
-          if (!chain || chain.executionContractVersion !== 2) continue;
-          const hasCloseoutTrail = chainState.events.some(event => event.chainId === chainId
-            && event.author === 'system' && event.kind === 'chain/closeout-stage');
-          if (!hasCloseoutTrail) continue;
-          const recovered = await runAutomaticCloseout(chainId);
+          const recovered = await runAutomaticCloseout(chainId, true);
           logToFile(logFile, '[merge-reconcile] resumed closeout chain=' + chainId + ' result=' + recovered);
         } catch (err) {
           logToFile(logFile, '[merge-reconcile] resume failed chain=' + chainId + ' ' + redactGitError(err));

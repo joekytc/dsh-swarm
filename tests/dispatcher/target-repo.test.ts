@@ -1,18 +1,35 @@
 import { describe, it, expect } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { classifyPathContainment, isPathInside, resolveTargetRepoDir } from '../../src/dispatcher/target-repo.js';
+import { dirname, join } from 'node:path';
+import { classifyPathContainment, isPathInside, resolveApprovedRepoDir, resolveApprovedRepoDirs, resolveTargetRepoDir } from '../../src/dispatcher/target-repo.js';
 import type { BoardState, SpecCard, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
+import type { PolicyBody, RepoBinding } from '../../src/domain/execution-contract.js';
 
 function task(body: string, chainId = 'ch_1'): Task {
   return { id: 't_1', chainId, title: 'd', body, assignee: 'd', status: 'ready', mode: 'execute', priority: 1, parents: [], children: [], createdBy: 'v', attempts: 0, heartbeats: [], sessionId: 'kbn-t_1', reworkOfTaskId: null, resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required' };
 }
-function stateWithCard(card: SpecCard | null, chainId = 'ch_1'): BoardState {
-  const chains = new Map([['ch_1', { id: chainId, title: 'c', status: 'executing' as const, rootTaskId: null, specCardId: card ? 'sc_1' : null, ownerSessionId: 's', workspaceDir: null, createdAt: 1 }]]);
+function binding(repoDir: string): RepoBinding {
+  return { repoDir, commonGitDir: null, baselineSha: null, baseBranch: 'main', targetBranch: 'main', mergeTarget: null, executionMode: 'checkout' };
+}
+function policyBody(...repoDirs: string[]): PolicyBody {
+  return {
+    repo: binding(repoDirs[0]!), additionalRepos: repoDirs.slice(1).map(binding),
+    targets: [{ id: 'a', text: 'Preserve behavior', mandatory: true }],
+    runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+    verificationRequirements: [{ targetId: 'a', layer: 'unit', method: 'automated', gapId: null }],
+    exactFiles: [], gaps: [], featurePushRequired: false,
+  };
+}
+function stateWithCard(card: SpecCard | null, chainId = 'ch_1', policy?: PolicyBody): BoardState {
+  const chains = new Map([['ch_1', { id: chainId, title: 'c', status: 'executing' as const, rootTaskId: null, specCardId: card ? 'sc_1' : null, ownerSessionId: 's', workspaceDir: null, createdAt: 1, executionContractVersion: policy ? 2 : undefined }]]);
   const specCards = card ? new Map([['sc_1', card]]) : new Map();
-  return { chains, tasks: new Map(), specCards, handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [] };
+  const contracts = policy ? {
+    active: new Map([[chainId, { policyRef: { id: 'p', revision: 1 }, planRef: null }]]),
+    policies: new Map([['p:1', { ref: { id: 'p', revision: 1 }, body: policy }]]),
+  } : undefined;
+  return { chains, tasks: new Map(), specCards, handoffs: new Map(), auditWarnings: new Map(), runtime: emptyRuntimeIndex(), events: [], contracts } as unknown as BoardState;
 }
 function specCard(repo: string, opts: { status?: 'draft' | 'approved'; refs?: string[] } = {}): SpecCard {
   return {
@@ -86,6 +103,34 @@ describe('resolveTargetRepoDir (D execution target authority)', () => {
       expect(result.reason).toContain('/openspec');
       expect(result.reason).not.toContain('重新批准');
     } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
+
+  it('accepts multiple approved attachments only when every marker is present in order', () => {
+    const primary = mkdtempSync(join(tmpdir(), 'primary-repo-'));
+    const secondary = mkdtempSync(join(tmpdir(), 'secondary-repo-'));
+    try {
+      const state = stateWithCard(specCard(primary, { refs: [primary, secondary] }));
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${primary}`), state))
+        .toMatchObject({ kind: 'rejected', code: 'marker-count-mismatch' });
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${primary}\nTARGET_REPO=${secondary}`), state))
+        .toEqual({ kind: 'resolved', repoDir: realpathSync(primary) });
+      expect(resolveApprovedRepoDir(state, 'ch_1'))
+        .toEqual({ kind: 'resolved', repoDir: realpathSync(primary) });
+    } finally {
+      rmSync(primary, { recursive: true, force: true });
+      rmSync(secondary, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a second TARGET_REPO marker instead of ignoring it', () => {
+    const primary = mkdtempSync(join(tmpdir(), 'primary-marker-'));
+    try {
+      const state = stateWithCard(specCard(primary));
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=${primary}\nTARGET_REPO=/elsewhere/repo`), state))
+        .toMatchObject({ kind: 'rejected', code: 'marker-count-mismatch', index: 1 });
+      expect(resolveTargetRepoDir(task(`TARGET_REPO=/elsewhere/repo\nTARGET_REPO=${primary}`), state).kind)
+        .toBe('rejected');
+    } finally { rmSync(primary, { recursive: true, force: true }); }
   });
 
   it('fails closed when a legacy SpecCard has no attachments array', () => {
@@ -182,5 +227,77 @@ describe('resolveTargetRepoDir (D execution target authority)', () => {
       symlinkSync(loop, loop, 'dir');
       expect(isPathInside(loop, root)).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+
+describe('resolveTargetRepoDir (v2 approved repo order)', () => {
+  function dirs(label: string) {
+    const root = mkdtempSync(join(tmpdir(), label));
+    return [join(root, 'repo-a'), join(root, 'repo-b'), join(root, 'repo-c')];
+  }
+  it('rejects two approved attachments with only one TARGET_REPO marker', () => {
+    const [a, b] = dirs('t4-count-');
+    try {
+      mkdirSync(a!); mkdirSync(b!);
+      const policy = policyBody(a!, b!);
+      const state = stateWithCard(specCard(a!, { refs: [a!, b!] }), 'ch_1', policy);
+      const result = resolveTargetRepoDir(task('TARGET_REPO=' + a), state);
+      expect(result).toMatchObject({ kind: 'rejected', code: 'marker-count-mismatch', reason: expect.stringContaining('index=1') });
+      expect(resolveApprovedRepoDirs(state, 'ch_1')).toMatchObject({ kind: 'resolved' });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
+  });
+  it('rejects reversed TARGET_REPO order at index 0', () => {
+    const [a, b] = dirs('t4-order-');
+    try {
+      mkdirSync(a!); mkdirSync(b!);
+      const state = stateWithCard(specCard(a!, { refs: [a!, b!] }), 'ch_1', policyBody(a!, b!));
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + b + '\nTARGET_REPO=' + a), state))
+        .toMatchObject({ kind: 'rejected', code: 'marker-mismatch', reason: expect.stringContaining('index=0') });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
+  });
+  it('rejects an unapproved repository marker at index 1', () => {
+    const [a, b, c] = dirs('t4-unapproved-');
+    try {
+      mkdirSync(a!); mkdirSync(b!); mkdirSync(c!);
+      const state = stateWithCard(specCard(a!, { refs: [a!, b!] }), 'ch_1', policyBody(a!, b!));
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + a + '\nTARGET_REPO=' + c), state))
+        .toMatchObject({ kind: 'rejected', code: 'marker-mismatch', reason: expect.stringContaining('index=1') });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
+  });
+  it('resolves every marker in approved order and exposes all approved directories', () => {
+    const [a, b] = dirs('t4-resolve-');
+    try {
+      mkdirSync(a!); mkdirSync(b!);
+      const state = stateWithCard(specCard(a!, { refs: [a!, b!] }), 'ch_1', policyBody(a!, b!));
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + a + '\nTARGET_REPO=' + b), state))
+        .toEqual({ kind: 'resolved', repoDir: realpathSync(a!) });
+      expect(resolveApprovedRepoDirs(state, 'ch_1')).toEqual({ kind: 'resolved', repoDirs: [realpathSync(a!), realpathSync(b!)] });
+      expect(resolveApprovedRepoDir(state, 'ch_1')).toEqual({ kind: 'resolved', repoDir: realpathSync(a!) });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
+  });
+  it('rejects approved attachments whose order disagrees with the policy binding list', () => {
+    const [a, b] = dirs('t4-attach-order-');
+    try {
+      mkdirSync(a!); mkdirSync(b!);
+      const state = stateWithCard(specCard(a!, { refs: [b!, a!] }), 'ch_1', policyBody(a!, b!));
+      expect(resolveApprovedRepoDirs(state, 'ch_1'))
+        .toMatchObject({ kind: 'rejected', code: 'attachment-order-mismatch', reason: expect.stringContaining('index=0') });
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + a + '\nTARGET_REPO=' + b), state))
+        .toMatchObject({ kind: 'rejected', code: 'attachment-order-mismatch' });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
+  });
+  it('rejects attachment count drift and recovers after rebuilding the approved card in order', () => {
+    const [a, b] = dirs('t4-attach-count-');
+    try {
+      mkdirSync(a!); mkdirSync(b!);
+      const policy = policyBody(a!, b!);
+      const drifted = stateWithCard(specCard(a!, { refs: [a!] }), 'ch_1', policy);
+      expect(resolveApprovedRepoDirs(drifted, 'ch_1'))
+        .toMatchObject({ kind: 'rejected', code: 'attachment-order-mismatch', reason: expect.stringContaining('index=1') });
+      const recovered = stateWithCard(specCard(a!, { refs: [a!, b!] }), 'ch_1', policy);
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + a + '\nTARGET_REPO=' + b), recovered))
+        .toEqual({ kind: 'resolved', repoDir: realpathSync(a!) });
+    } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
   });
 });

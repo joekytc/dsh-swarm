@@ -105,8 +105,8 @@ function sessionCwdOf(agent: unknown): string | undefined {
 }
 
 /** 构造 ocr_review 工具定义（defineTool 返回形态，与 kanban-tools 一致）。
- *  deps.cwd = 会话工作目录兜底注入（测试/特殊宿主）；生产不注入——目标仓库只来自
- *  repo 参数或 exec.agent.session.header.cwd，绝不隐式用插件进程 cwd（非仓库）。 */
+ *  deps.cwd = bound primary delivery worktree（DT）或测试显式目录；生产由角色装配
+ *  从父 D anchor 解析。优先级：repo 参数 → deps.cwd → 会话 header.cwd；绝不回退插件进程 cwd。 */
 export function buildOcrReviewTool(deps: {
   runOcrFn?: typeof runOcr;
   probeFn?: typeof probeOcr;
@@ -140,7 +140,7 @@ export function buildOcrReviewTool(deps: {
       + "Start with 'preview' to scope the review; prefer 'managed' for large change sets when the managed provider is configured.",
     parameters: {
       sub: { type: 'string', required: true, description: "'preview' | 'rule' | 'managed'" },
-      repo: { type: 'string', description: '目标仓库根绝对路径；缺省用当前会话工作目录（会话创建时的 cwd）。评审非当前会话目录的仓库（如临时 clone）时必须显式传' },
+      repo: { type: 'string', description: '目标仓库或其交付 worktree 的绝对路径；缺省用当前 DT 的主交付 worktree，其次用会话工作目录。评审附加仓或临时 clone 时必须显式传' },
       from: { type: 'string', description: 'base 分支/引用（range 模式）' },
       to: { type: 'string', description: '目标分支/引用（range 模式，默认 HEAD）' },
       commit: { type: 'string', description: '单次提交审查' },
@@ -155,8 +155,8 @@ export function buildOcrReviewTool(deps: {
       const caller = deps.getCaller?.(exec) ?? (exec === undefined ? { actor: 'dt' } : resolveCaller(exec));
       if (caller.actor !== 'human' && caller.actor !== 'dt') throw new Error('permission denied: ocr_review');
       const mode = await deps.ocrMode?.(caller.boundTaskId);
-      // 显式目标仓库优先；探测和执行必须使用同一仓库的本地 CLI。
-      const repo = args.repo?.trim() || sessionCwdOf(exec?.agent) || deps.cwd?.()?.trim() || '';
+      // 显式目标仓库优先；DT 主交付锚点优先于链工作区 session cwd。
+      const repo = args.repo?.trim() || deps.cwd?.()?.trim() || sessionCwdOf(exec?.agent) || '';
       const probe = await probeFn(repo ? { cwd: repo } : {});
       if (!probe.installed) return degradedResult('ocr-not-installed', INSTALL_GUIDANCE + '；' + INDEPENDENT_REVIEW, ['diff']);
       if (args.sub === 'managed' && mode === 'degraded') return degradedResult('capability-degraded', DEGRADED_TEXT);
@@ -166,8 +166,8 @@ export function buildOcrReviewTool(deps: {
       if (!SUBS.includes(args.sub)) throw new Error(`ocr_review: invalid sub '${args.sub}' (expected 'preview' | 'rule' | 'managed')`);
       if (args.sub === 'rule' && (!args.paths || args.paths.length === 0)) throw new Error("ocr_review: sub='rule' requires non-empty paths (file path list)");
       if (args.sub === 'managed' && !args.commit && !args.from) throw new Error("ocr_review: sub='managed' requires commit or from (base ref)");
-      // 目标仓库：显式 repo（跨仓库评审，如临时 clone）优先，其次当前会话工作目录
-      // （exec.agent.session.header.cwd）；两处都没有则 fail-loud——绝不隐式兜底进程 cwd。
+      // 目标仓库：显式 repo（附加仓/临时 clone）→ 主交付锚点 → 当前会话工作目录；
+      // 都没有则 fail-loud，绝不隐式兜底插件进程 cwd。
       if (!repo) throw new Error('ocr_review: 无法确定目标仓库——请显式传 repo=<仓库绝对路径>（当前会话未记录工作目录）');
 
       const key = lockKey(repo, args.from, args.to, args.sub);

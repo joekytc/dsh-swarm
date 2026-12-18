@@ -888,7 +888,7 @@ describe('kanban HTTP bridge', () => {
       const round = await svc.openRuntimeRound(target);
       const identity = await svc.reserveRuntimeAttempt(target, round.id);
       const anchor = await prepareDeliveryWorktree({
-        chainId: chain.id, taskId: task.id, repoDir: fixture.tempDir,
+        chainId: chain.id, taskId: task.id, repoDir: fixture.tempDir, chainWorkspaceDir: fixture.tempDir,
         storageDir: join(dir, 'storage'), baseSha, sourceTaskId: null,
       });
       await svc.bindRuntimeDeliveryAnchor(identity, anchor);

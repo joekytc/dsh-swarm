@@ -205,14 +205,14 @@ const KNOWN_NODE_RUNNERS = [
  * it never installs packages, writes files, or executes the proposed test command. */
 export async function preflightTddPlan(
   repoDir: string,
-  targetBranch: string | null,
+  baseBranch: string | null,
   rawPlan: unknown,
   baselineOverride?: { ref: string; sha: string } | null,
 ): Promise<TddPlanPreflightResult> {
   const checked = validateTddPlan(rawPlan);
   if (!checked.ok) return { ok: false, code: 'tdd-plan-invalid', reason: checked.errors.join('; ') };
   const plan = checked.value;
-  const baseline = baselineOverride === undefined ? await resolveBaseline(repoDir, targetBranch) : baselineOverride;
+  const baseline = baselineOverride === undefined ? await resolveBaseline(repoDir, baseBranch) : baselineOverride;
   const baselineRead = (path: string) => baseline ? showAt(repoDir, baseline.sha, path) : Promise.resolve(null);
 
   if (plan.mode === 'unavailable') {
@@ -305,10 +305,11 @@ export async function preflightTddPlan(
   };
 }
 
-async function resolveBaseline(repoDir: string, targetBranch: string | null): Promise<{ ref: string; sha: string } | null> {
+// The requested branch is the checkout baseline, not the delivery branch.
+async function resolveBaseline(repoDir: string, baseBranch: string | null): Promise<{ ref: string; sha: string } | null> {
   const dir = repoDir.trim();
   if (!dir) return null;
-  const wanted = targetBranch?.trim();
+  const wanted = baseBranch?.trim();
   const candidates = wanted ? [wanted, `origin/${wanted}`] : ['origin/HEAD', 'HEAD', 'main', 'master'];
   for (const ref of candidates) {
     try {

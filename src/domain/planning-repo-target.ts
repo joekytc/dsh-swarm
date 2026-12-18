@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { buildRepoSlug } from './memory.js';
 
 export type PlanningRepoTarget =
@@ -68,7 +69,53 @@ function probeGitRoot(directory: string): GitProbe {
   }
 }
 
-/** Bind a model-supplied repository path to the repository (or greenfield directory) captured by /plan:. */
+type ChildGitRepo = { name: string; root: string };
+
+function probeGreenfieldChildRepos(workspace: string): ChildGitRepo[] {
+  let children: Dirent[];
+  try {
+    children = readdirSync(workspace, { withFileTypes: true }).filter(entry => entry.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+  const repos: ChildGitRepo[] = [];
+  for (const child of children) {
+    const probe = probeGitRoot(join(workspace, child.name));
+    if (probe.kind === 'git') repos.push({ name: child.name, root: probe.root });
+  }
+  return repos;
+}
+
+/** Before a checklist is read, its URL may name any direct repository in the container. */
+export function planningRepoSlugs(workspaceDir: string): string[] {
+  const workspace = canonicalDirectory(workspaceDir, 'workspace');
+  if (typeof workspace !== 'string') return [];
+  const probe = probeGitRoot(workspace);
+  if (probe.kind === 'rejected') return [];
+  if (probe.kind === 'git') return [buildRepoSlug(probe.root)];
+  const children = probeGreenfieldChildRepos(workspace);
+  return children.length ? children.map(child => buildRepoSlug(child.root)) : [buildRepoSlug(workspace)];
+}
+
+function isImmediateChildRepo(workspace: string, repoRoot: string): boolean {
+  try {
+    return realpathSync(dirname(repoRoot)) === workspace;
+  } catch {
+    return false;
+  }
+}
+
+function resolvedGitTarget(targetDir: string): PlanningRepoTarget {
+  return { kind: 'resolved', targetDir, repoSlug: buildRepoSlug(targetDir), targetType: 'git' };
+}
+
+/**
+ * Bind a model-supplied repository path to one repository captured by /plan:.
+ * When the captured workspace is greenfield, an explicit path wins if it resolves
+ * to an immediate child Git repository; the alphabetically first child is only
+ * the deterministic fallback. One chain still has exactly one primary repo.
+ */
 export function resolvePlanningRepoTarget(workspaceDir: string | null, requestedPath?: string): PlanningRepoTarget {
   if (workspaceDir === null || !workspaceDir.trim()) {
     return rejected('workspace-missing', 'No captured planning workspace is available. Run the planning route to capture the target workspace first.');
@@ -79,18 +126,13 @@ export function resolvePlanningRepoTarget(workspaceDir: string | null, requested
   const workspaceProbe = probeGitRoot(workspace);
   if (workspaceProbe.kind === 'rejected') return workspaceProbe;
 
-  const targetDir = workspaceProbe.kind === 'git' ? workspaceProbe.root : workspace;
-  const targetType = workspaceProbe.kind === 'git' ? 'git' : 'greenfield';
-  if (requestedPath !== undefined) {
-    const requested = canonicalDirectory(requestedPath, 'requested-path');
-    if (typeof requested !== 'string') {
-      return rejected(requested.code, requested.reason, targetDir, requested.actualPath ?? requestedPath);
-    }
-    if (targetType === 'greenfield') {
-      if (requested !== targetDir) {
-        return rejected('workspace-mismatch', `Requested path does not match the captured greenfield workspace; retry with ${targetDir}`, targetDir, requested);
+  if (workspaceProbe.kind === 'git') {
+    const targetDir = workspaceProbe.root;
+    if (requestedPath !== undefined) {
+      const requested = canonicalDirectory(requestedPath, 'requested-path');
+      if (typeof requested !== 'string') {
+        return rejected(requested.code, requested.reason, targetDir, requested.actualPath ?? requestedPath);
       }
-    } else {
       const requestedProbe = probeGitRoot(requested);
       if (requestedProbe.kind === 'rejected') {
         return rejected(requestedProbe.code, requestedProbe.reason, targetDir, requested);
@@ -100,7 +142,38 @@ export function resolvePlanningRepoTarget(workspaceDir: string | null, requested
         return rejected('workspace-mismatch', `Requested path does not match the captured repository; retry with ${targetDir}`, targetDir, actualPath);
       }
     }
+    return resolvedGitTarget(targetDir);
   }
 
-  return { kind: 'resolved', targetDir, repoSlug: buildRepoSlug(targetDir), targetType };
+  const childRepos = () => probeGreenfieldChildRepos(workspace);
+  const fallbackDir = (children: ChildGitRepo[]) => children[0]?.root ?? workspace;
+
+  if (requestedPath !== undefined) {
+    const requested = canonicalDirectory(requestedPath, 'requested-path');
+    if (typeof requested !== 'string') {
+      const children = childRepos();
+      return rejected(requested.code, requested.reason, fallbackDir(children), requested.actualPath ?? requestedPath);
+    }
+    if (requested !== workspace) {
+      const requestedProbe = probeGitRoot(requested);
+      if (requestedProbe.kind === 'git' && isImmediateChildRepo(workspace, requestedProbe.root)) {
+        return resolvedGitTarget(requestedProbe.root);
+      }
+      const children = childRepos();
+      const expectedPath = fallbackDir(children);
+      const actualPath = requestedProbe.kind === 'git' ? requestedProbe.root : requested;
+      if (requestedProbe.kind === 'rejected') {
+        return rejected(requestedProbe.code, requestedProbe.reason, expectedPath, actualPath);
+      }
+      const available = children.map(repo => repo.name).join(', ') || '(none)';
+      return rejected('workspace-mismatch',
+        `Requested path must be an immediate child Git repository of the captured workspace; available child repositories: ${available}; fallback is ${expectedPath}`,
+        expectedPath, actualPath);
+    }
+  }
+
+  const children = childRepos();
+  const first = children[0];
+  if (first) return resolvedGitTarget(first.root);
+  return { kind: 'resolved', targetDir: workspace, repoSlug: buildRepoSlug(workspace), targetType: 'greenfield' };
 }

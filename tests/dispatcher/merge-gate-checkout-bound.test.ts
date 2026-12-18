@@ -125,6 +125,50 @@ describe('runMergeGate checkout-bound (default mode) closeout', () => {
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   });
 
+  it('merges a root checkout into a distinct approved target even without a feature push', async () => {
+    const f = await fixture({ pushRequired: false });
+    try {
+      const repo = realpathSync(f.repoDir);
+      const target = 'release/checkout';
+      realGitRun(['branch', target, 'HEAD~1'], repo);
+      realGitRun(['push', 'origin', target], repo);
+      const policy = f.state.contracts!.policies.get('policy:1')!;
+      Object.assign(policy.body.repo, { baseBranch: 'feature/checkout', mergeTarget: target });
+      Object.assign(policy.ref, { digest: canonicalDigest(policy.body) });
+      const input = { ...inputFor(repo, f.deliveryCommit), mergeTarget: target };
+      const service = fakeKanban(f.recorder);
+      const snapshot = service.snapshot.bind(service);
+      service.snapshot = async () => ({ ...f.state, ...await snapshot(), runtime: { ...f.state.runtime, attempts: new Map() } });
+      const git = captureGit(f.recorder);
+      expect(await runMergeGate(service, f.state, f.dTask, input, git, async () => true), f.recorder.comments.join(' ')).toBe('merged');
+      const tip = realGitRun(['rev-parse', 'refs/heads/' + target], f.originDir);
+      expect(realGitRun(['rev-parse', tip + '^2'], f.originDir)).toBe(f.deliveryCommit);
+      expect(realGitRun(['branch', '--show-current'], repo)).toBe(input.featureBranch);
+      expect(realGitRun(['rev-parse', 'HEAD'], repo)).toBe(f.deliveryCommit);
+      expect(f.recorder.calls.filter(call => call[0] === 'push')).toHaveLength(1);
+      expect(f.recorder.calls.some(call => call[0] === 'worktree' && call[1] === 'remove' && call[2] === repo)).toBe(false);
+      expect(f.recorder.completed).toHaveLength(1);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+
+  it('records synchronization when a distinct remote target already includes the root delivery', async () => {
+    const f = await fixture();
+    try {
+      const repo = realpathSync(f.repoDir);
+      const target = 'release/checkout';
+      realGitRun(['push', 'origin', 'HEAD:refs/heads/' + target], repo);
+      const policy = f.state.contracts!.policies.get('policy:1')!;
+      Object.assign(policy.body.repo, { baseBranch: 'feature/checkout', mergeTarget: target });
+      Object.assign(policy.ref, { digest: canonicalDigest(policy.body) });
+      const input = { ...inputFor(repo, f.deliveryCommit), mergeTarget: target };
+      const result = await runMergeGate(fakeKanban(f.recorder), f.state, f.dTask, input, captureGit(f.recorder), async () => true, false);
+      expect(result).toBe('merged');
+      expect(f.recorder.stages.map(s => s.stage)).toEqual(['intent', 'remote-verified', 'workspace-synced']);
+      expect(f.recorder.completed).toEqual([]);
+      expect(f.recorder.calls.filter(call => call[0] === 'push')).toEqual([]);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+
   it('does not push when the approved policy does not require it', async () => {
     const f = await fixture({ pushRequired: false });
     try {

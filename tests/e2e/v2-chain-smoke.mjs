@@ -18,7 +18,7 @@
  * (a stage that cannot be created, a gate that refuses a legitimate delivery, a
  * chain that never leaves `executing`) fails here.
  *
- * Run: node tests/e2e/v2-chain-smoke.mjs
+ * Run: DSH_SMOKE_MODE=single|container node tests/e2e/v2-chain-smoke.mjs (default single)
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -33,6 +33,9 @@ import { canonicalDigest } from '../../lib/domain/execution-contract.js';
 import { createV2AdmissionContext, V2_ACCEPTANCE_TTL_MS, v2AcceptanceRequestId } from '../../lib/domain/execution-contract-version.js';
 import { FileContractArtifactStore } from '../../lib/services/contract-artifacts.js';
 import { ConfigProvider } from '../../lib/services/config-provider.js';
+import { bootstrapDeliveryWorktrees } from '../../lib/services/worktree-bootstrap.js';
+import { closeoutAuditProof } from '../../lib/dispatcher/merge-proof.js';
+import { mergeDAfterReview } from '../../lib/dispatcher/merge-gate.js';
 import { prepareDeliveryWorktree } from '../../lib/services/delivery-worktree.js';
 import { KanbanProvider } from '../../lib/services/kanban-provider.js';
 import { buildContractTools } from '../../lib/tools/contract-tools.js';
@@ -69,9 +72,10 @@ function createRepo(root) {
 }
 
 /** One approved planning policy bound to the fixture repository. */
-function approvedPolicyFor(repo, baselineSha) {
+function approvedPolicyFor(repo, baselineSha, chainWorkspaceDir) {
   const policyBody = {
-    repo: { repoDir: repo, commonGitDir: null, baselineSha, targetBranch: 'main' },
+    repo: { repoDir: repo, commonGitDir: null, baselineSha, baseBranch: 'main', targetBranch, mergeTarget: null,
+      ...(isolated ? { executionDir: join(chainWorkspaceDir, '.worktree', 'repo', 'deliver-smoke') } : { executionMode: 'checkout' }) },
     targets: [{ id: 'target-a', text: 'Preserve behavior', mandatory: true }],
     runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
     verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null }],
@@ -90,7 +94,7 @@ function approvedPolicyFor(repo, baselineSha) {
   const binding = {
     sessionId: 'owner',
     repoDir: repo,
-    workspaceDir: repo,
+    workspaceDir: chainWorkspaceDir,
     checklistIdentity: { ref: 'checklists/smoke.json', digest: canonicalDigest({ repo, policyRef }) },
     requestText: 'smoke chain',
     policyRef,
@@ -203,9 +207,16 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'v2-chain-smoke-')));
 const storage = join(root, 'dsh');
 const anchorStorage = join(root, 'anchor-storage');
 let shellCalls = 0;
+// single: the chain workspace is the repository itself (historical default).
+// container: the chain workspace is a plain, non-git directory (a container
+// mount root) that merely contains the repository.
+const isolated = process.env.DSH_SMOKE_LAYOUT === 'isolated';
+const targetBranch = isolated ? 'deliver/smoke' : 'main';
+const mode = process.env.DSH_SMOKE_MODE === 'container' ? 'container' : 'single';
 try {
   const repo = createRepo(root);
   const baseline = git(repo, 'rev-parse', 'HEAD').trim();
+  const chainWorkspaceDir = mode === 'container' ? root : repo;
 
   const ctx = new Context();
   // The RED capture must fail and the D gate must pass; both go through the
@@ -233,19 +244,20 @@ try {
   provider.setContractArtifactStore(artifacts);
 
   // ---- chain creation through the trusted admission ----------------------
-  const policy = approvedPolicyFor(repo, baseline);
+  const policy = approvedPolicyFor(repo, baseline, chainWorkspaceDir);
   await service.registerV2AcceptanceRequest(policy.acceptance.requestId, policy.binding);
   await service.recordV2AcceptanceDecision(policy.acceptance.requestId, policy.receiptArtifact.receipt);
   await artifacts.putJson(policy.receiptArtifact);
   const chain = await service.createChain({
-    title: 'v2 chain smoke', ownerSessionId: 'owner', workspaceDir: repo,
+    title: 'v2 chain smoke', ownerSessionId: 'owner', workspaceDir: chainWorkspaceDir,
     v2Admission: policy.admission, approvedPolicy: policy.approvedPolicy,
+    beforeCreate: async () => { await bootstrapDeliveryWorktrees([policy.approvedPolicy.policy.body.repo], chainWorkspaceDir); },
   }, 'human');
   assert.equal(chain.executionContractVersion, 2, 'chain must be created as execution-contract v2');
 
   const card = await service.createSpecCard(chain.id, {
     problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
-  }, 'human', 'main', {
+  }, 'human', targetBranch, {
     version: 1, mode: 'tdd',
     existingRunner: {
       runner: 'npm', command: ['npm', 'test'], source: 'package.json#scripts.test',
@@ -261,7 +273,7 @@ try {
   const p = await createPhaseCard(service, chain.id, 'p', 'P');
   await service.claimTask(p.id, 'system');
   const planRef = { id: 'plan-' + p.id, revision: 1, digest: canonicalDigest(planBody) };
-  const artifactsPath = join(repo, 'openspec', 'changes', 'a');
+  const artifactsPath = join(chainWorkspaceDir, 'openspec', 'changes', 'a');
   mkdirSync(artifactsPath, { recursive: true });
   writeFileSync(join(artifactsPath, 'tasks.md'), '- [ ] Preserve behavior <!-- dsh-task:1.1 -->\n');
   await service.completeTask(p.id, {
@@ -308,10 +320,26 @@ try {
   const dRound = await service.openRuntimeRound(dTarget);
   const dIdentity = await service.reserveRuntimeAttempt(dTarget, dRound.id);
   const anchor = await prepareDeliveryWorktree({
-    chainId: chain.id, taskId: d.id, repoDir: repo, targetBranch: 'main',
-    storageDir: anchorStorage, baseSha: baseline, sourceTaskId: null,
+    chainId: chain.id, taskId: d.id, repoDir: repo, targetBranch,
+    executionDirectory: policy.approvedPolicy.policy.body.repo.executionDir,
+    chainWorkspaceDir, storageDir: anchorStorage, baseSha: baseline, sourceTaskId: null,
   });
   await service.bindRuntimeDeliveryAnchor(dIdentity, anchor);
+
+  // ---- closure: the approved policy, the spec-card attachment and the
+  // delivery anchor must all name the exact same repository, and the policy
+  // must bind a concrete baseline SHA.
+  const approvedPolicyBody = policy.approvedPolicy.policy.body;
+  const attachment = (service.snapshotSync().specCards.get(card.id)?.attachments ?? [])
+    .find(item => item.kind === 'file-prefetch');
+  assert.ok(attachment, 'spec card must carry the approved repository attachment');
+  const attachmentRepo = realpathSync(attachment.ref);
+  assert.equal(realpathSync(approvedPolicyBody.repo.repoDir), attachmentRepo,
+    'approved policy repo must match the spec-card attachment ref');
+  assert.equal(realpathSync(anchor.repoDir), attachmentRepo,
+    'delivery anchor repo must match the spec-card attachment ref');
+  assert.ok(typeof approvedPolicyBody.repo.baselineSha === 'string' && approvedPolicyBody.repo.baselineSha.length > 0,
+    'approved policy must bind a non-null baseline SHA');
   await service.activateRuntimeAttempt(dIdentity, 1, 1, 0, new AbortController().signal, {
     roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
   });
@@ -405,11 +433,21 @@ try {
     },
   }, 'w', { boundTaskId: w3.id });
 
+  const waiting = service.snapshotSync();
+  assert.equal(waiting.chains.get(chain.id).status, 'awaiting-merge-confirm');
+  const proof = closeoutAuditProof(waiting, chain.id);
+  assert.ok(proof);
+  await service.confirmMerge(chain.id, 'fixture closeout', 'human');
+  await service.recordCloseoutStage(chain.id, proof.taskId, 'audit-verified', proof.binding, proof.evidenceDigest);
+  assert.equal(await mergeDAfterReview(service, chain.id, async () => true), 'merged');
+  assert.equal(git(repo, 'rev-parse', 'HEAD').trim(), isolated ? baseline : commitHash);
+  assert.equal(git(repo, 'rev-parse', 'origin/main').trim(), baseline);
+  assert.equal(git(repo, 'rev-parse', targetBranch).trim(), commitHash);
   const finalState = service.snapshotSync();
   assert.equal(finalState.tasks.get(w3.id)?.status, 'done', 'W3 must complete with its publication receipt');
   const finalChain = finalState.chains.get(chain.id);
   assert.ok(
-    finalChain?.status === 'awaiting-merge-confirm' || finalChain?.status === 'completed',
+    finalChain?.status === 'completed',
     'a fully delivered chain must leave executing, got ' + finalChain?.status,
   );
   assert.ok(
@@ -422,7 +460,7 @@ try {
   assert.equal(replayed.tasks.get(w3.id)?.status, 'done', 'replayed log must show the same delivery');
   assert.equal(replayed.chains.get(chain.id)?.status, finalChain.status, 'replayed log must show the same chain status');
 
-  console.log('[v2-chain-smoke] D -> DT -> W3 passed; chain status: ' + finalChain.status);
+  console.log('[v2-chain-smoke] layout=' + (isolated ? 'isolated' : 'checkout') + ' mode=' + mode + ' D -> DT -> W3 passed; chain status: ' + finalChain.status);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

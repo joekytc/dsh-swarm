@@ -28,7 +28,9 @@ import { resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
 import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from '../../src/services/worktree-binding.js';
 import { runtimeControlFor } from '../../src/services/runtime-control.js';
-import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { deliveryAnchorsForTask, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
+import { availableReviewReferences } from '../../src/domain/review-completion.js';
+import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
 
 /** Bind a genuinely clean, baseline-linked worktree before a fixture's D can run. */
 async function bindFixtureWorktree(service: KanbanProvider['service'], identity: RuntimeIdentity, worktree: string): Promise<void> {
@@ -222,6 +224,263 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
+
+async function providerBranchFixture(explicitBase: boolean) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-branch-binding-')));
+  const repo = join(root, 'repo');
+  const worktree = join(repo, '.worktree', 'feature');
+  mkdirSync(repo);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+  git(repo, 'init', '-b', 'main');
+  git(repo, 'config', 'user.name', 'tester');
+  git(repo, 'config', 'user.email', 'tester@example.invalid');
+  writeFileSync(join(repo, 'README.md'), '# Project\n');
+  git(repo, 'add', 'README.md');
+  git(repo, 'commit', '-m', 'baseline');
+  const baselineSha = git(repo, 'rev-parse', 'HEAD');
+  mkdirSync(join(repo, '.worktree'));
+  git(repo, 'worktree', 'add', '-b', 'feature', worktree);
+
+  const ctx = new Context();
+  const config = contractV2ProviderConfig(join(root, 'storage'));
+  const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+  const fixture = contractFixture();
+  const body = {
+    ...fixture.policy.body,
+    repo: {
+      ...fixture.policy.body.repo, repoDir: repo, targetBranch: explicitBase ? 'feature' : 'main', baselineSha,
+      ...(explicitBase ? { baseBranch: 'main', executionMode: 'in-repo-worktree' as const, worktreeName: 'feature', executionDir: worktree } : {}),
+    },
+    exactFiles: ['README.md'],
+    verificationRequirements: [{ targetId: 'target-a', layer: 'documentation', method: 'docs-only' as const, gapId: null }],
+  };
+  const policy = { ...fixture.policy, body, ref: { ...fixture.policy.ref, digest: canonicalDigest(body) } };
+  const item = {
+    ...fixture.item, method: 'docs-only' as const, layer: 'documentation', runner: null, argv: [],
+    selection: { kind: 'files' as const, values: ['README.md'] },
+  };
+  const planBody = { ...fixture.plan.body, policyRef: policy.ref, items: [item] };
+  const plan = { ...fixture.plan, body: planBody, ref: { ...fixture.plan.ref, digest: canonicalDigest(planBody) } };
+  const task = { id: 'branch-d', chainId: 'branch-chain', assignee: 'd', mode: 'execute',
+    status: 'done', sessionId: 'kbn-branch-d', reworkOfTaskId: null, parents: [], body: 'TARGET_REPO=' + repo } as unknown as Task;
+  const state = provider.service.snapshotSync();
+  state.tasks.set(task.id, task);
+  state.chains.set(task.chainId, { id: task.chainId, executionContractVersion: 2, specCardId: 'branch-spec' } as never);
+  state.specCards.set('branch-spec', { id: 'branch-spec', chainId: task.chainId, status: 'approved',
+    attachments: [{ name: 'repository', kind: 'file-prefetch', ref: repo }] } as never);
+  state.contracts = fixture.index;
+  const contracts = state.contracts;
+  contracts.active.set(task.chainId, { policyRef: policy.ref, planRef: plan.ref });
+  contracts.policies.set('' + policy.ref.id + ':' + policy.ref.revision, policy);
+  contracts.plans.set('' + plan.ref.id + ':' + plan.ref.revision, plan);
+  state.runtime.adoptedChains.set(task.chainId, { deliveryAnchorVersion: 1 } as never);
+  state.runtime.deliveryAnchors.set(task.id, {
+    chainId: task.chainId, taskId: task.id, identity: { target: { kind: 'task', chainId: task.chainId, taskId: task.id }, sessionId: task.sessionId },
+    sourceTaskId: null, branch: 'feature', baseSha: baselineSha, repoDir: repo,
+    worktreeDir: worktree, commonGitDir: realpathSync(join(repo, '.git')),
+    initialStatusSha256: createHash('sha256').update('').digest('hex'), initialFiles: [],
+  } as never);
+  const context = { protocol: 2, taskId: task.id, taskChainId: task.chainId, sessionId: task.sessionId,
+    worktreeDir: worktree, branch: 'feature', commitHash: baselineSha, policyRef: policy.ref, planRef: plan.ref };
+  state.handoffs.set(task.id, { summary: 'delivered', completedAt: Date.now(), metadata: {
+    commit_hash: baselineSha, worktree_dir: worktree, branch: 'feature',
+  } });
+  contracts.docsVerifications.set('docs-proof', { chainId: task.chainId, taskId: task.id, sessionId: task.sessionId,
+    itemId: item.id, category: 'satisfied', commitHash: baselineSha, policyRef: policy.ref, planRef: plan.ref } as never);
+  const snapshot = vi.spyOn(provider.service, 'snapshotSync').mockReturnValue(state);
+  return { root, repo, worktree, provider, fixture, task, policy, plan, context, snapshot, baselineSha };
+}
+
+async function multiGateFixture(docs: boolean) {
+  const f = await providerBranchFixture(true);
+  const { task, provider, fixture } = f;
+  const state = provider.service.snapshotSync();
+  const index = state.contracts!;
+  const repoDir = join(f.root, 'second');
+  const worktreeDir = join(repoDir, '.worktree', 'other');
+  mkdirSync(repoDir);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+  git(repoDir, 'init', '-b', 'main');
+  git(repoDir, 'config', 'user.name', 'tester');
+  git(repoDir, 'config', 'user.email', 'tester@example.invalid');
+  writeFileSync(join(repoDir, 'guide.md'), 'baseline');
+  git(repoDir, 'add', '.');
+  git(repoDir, 'commit', '-m', 'secondary baseline');
+  const baseSha = git(repoDir, 'rev-parse', 'HEAD');
+  git(repoDir, 'worktree', 'add', '-b', 'other', worktreeDir);
+  writeFileSync(join(worktreeDir, docs ? 'guide.md' : 'other.test.ts'), 'change');
+  git(worktreeDir, 'add', '.');
+  git(worktreeDir, 'commit', '-m', 'secondary change');
+  const commit = git(worktreeDir, 'rev-parse', 'HEAD');
+  const repo = { ...f.policy.body.repo, mergeTarget: null, repoDir, baselineSha: baseSha, targetBranch: 'other', worktreeName: 'other', executionDir: worktreeDir };
+  const body = { ...f.policy.body, repo: { ...f.policy.body.repo, mergeTarget: null }, additionalRepos: [repo], ...(docs ? {} : {
+    verificationRequirements: fixture.policy.body.verificationRequirements, exactFiles: [],
+  }) };
+  const policyRef = { ...f.policy.ref, digest: canonicalDigest(body) };
+  const item = docs ? f.plan.body.items[0]! : fixture.item;
+  const second = { ...item, id: 'secondary', repoIndex: 1, selection: docs
+    ? { kind: 'files' as const, values: ['guide.md'] } : { kind: 'patterns' as const, values: ['*.test.ts'] } };
+  const plan = { ...f.plan.body, policyRef, items: docs ? [second, item] : [second] };
+  const planRef = { ...f.plan.ref, digest: canonicalDigest(plan) };
+  const approval = { ...index.approvals.get('approval-a')!, candidateDigest: policyRef.digest,
+    context: { kind: 'planning' as const, sessionId: 'owner', repoDir: f.repo } };
+  index.approvals.set(approval.id, approval);
+  index.consumedApprovals.set(approval.id, canonicalDigest(approval));
+  index.active.set(task.chainId, { policyRef, planRef });
+  index.policies.set(policyRef.id + ':1', { ...f.policy, body, ref: policyRef });
+  index.plans.set(planRef.id + ':1', { ...f.plan, body: plan, ref: planRef });
+  index.docsVerifications.clear();
+  const resolved = resolveContract(index, task.chainId);
+  if (!resolved.ok) throw new Error(JSON.stringify(resolved));
+  const anchor = deliveryAnchorsForTask(state.runtime, task.id)[0]!;
+  state.runtime.deliveryAnchors.set(task.id, [anchor, { ...anchor, repoDir, worktreeDir, branch: 'other', baseSha,
+    commonGitDir: realpathSync(join(repoDir, '.git')) }]);
+  const card = state.specCards.get('branch-spec')!;
+  state.specCards.set(card.id, { ...card, attachments: [card.attachments[0]!, { ...card.attachments[0]!, ref: repoDir }] });
+  task.body += '\nTARGET_REPO=' + repoDir;
+  task.status = 'running';
+  const additional = { repo: repoDir, worktree_dir: worktreeDir, branch: 'other', commit_hash: commit };
+  const prior = state.handoffs.get(task.id)!;
+  const handoff = { ...prior, metadata: { ...prior.metadata, additional_deliveries: [additional] } };
+  state.handoffs.delete(task.id);
+  const context = { ...f.context, protocol: 2 as const, policyRef, planRef, selectedFiles: [] };
+  const gate = () => provider.service['gateV2Hook']!(task, handoff, context);
+  const review = () => {
+    task.status = 'done';
+    state.handoffs.set(task.id, handoff);
+    const dt = { ...task, id: 'dual-dt', assignee: 'dt' as const, mode: 'review-impl' as const, parents: [task.id] };
+    state.tasks.set(dt.id, dt);
+    return dt;
+  };
+  const dispose = async () => { f.snapshot.mockRestore(); await fixture.dispose(); rmSync(f.root, { recursive: true, force: true }); };
+  return { ...f, context, state, index, repo, worktreeDir, baseSha, commit, gate, review, additional, dispose };
+}
+
+describe('per-repository delivery evidence', () => {
+  it('discovers, keys and reuses GREEN only in the submitted item checkout, keeping DT on primary', async () => {
+    const f = await multiGateFixture(false);
+    try {
+      const { task, context, index, provider, worktreeDir, commit, repo } = f;
+      const inputs = [f.fixture.run.stdout];
+      const facts = { repo, worktreeDir, branch: 'other', inputs, inputCoverage: 'complete' as const };
+      const code = { ...facts, headSha: commit, inputDigest: canonicalDigest(facts) };
+      const request = { taskId: task.id, policyRef: context.policyRef, planRef: context.planRef, itemId: 'secondary' };
+      const run = { ...f.fixture.run, ...request, chainId: task.chainId, sessionId: task.sessionId, before: code, after: code,
+        requestId: 'green-' + canonicalDigest({ ...request, commitHash: commit }) };
+      const execute = vi.fn(async () => {
+        index.runs.set(run.id, run);
+        index.assessments.set('assessment', { id: 'assessment', runId: run.id, category: 'satisfied', producer: 'system-adapter',
+          failureObligationIds: [], authorTaskId: null, authorSessionId: task.sessionId, caseCount: 1, observedFiles: [], evidenceRefs: [], explanation: 'pass' });
+        return { ok: true, value: run };
+      });
+      vi.spyOn(provider.service, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 0 });
+      const verifyCompletionSnapshot = vi.fn(async () => true);
+      const adapter = vi.spyOn(provider, 'contractExecutionForTool').mockResolvedValue({ run: execute, verifyCompletionSnapshot, dispose: async () => {} } as never);
+      f.additional.worktree_dir = f.worktree;
+      expect((await f.gate()).outcome).toMatchObject({ ok: false });
+      expect(adapter).not.toHaveBeenCalled();
+      f.additional.worktree_dir = worktreeDir;
+      expect((await f.gate()).outcome).toMatchObject({ kind: 'ready-for-dt', runRefs: [run.id] });
+      expect(adapter).toHaveBeenCalledWith(expect.objectContaining({ agentCwd: worktreeDir }));
+      expect(execute).toHaveBeenCalledWith(expect.objectContaining({ selectedFiles: ['other.test.ts'], requestId: run.requestId }));
+      expect((await f.gate()).outcome.kind).toBe('ready-for-dt');
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(verifyCompletionSnapshot).toHaveBeenCalledWith(run);
+      verifyCompletionSnapshot.mockResolvedValueOnce(false);
+      expect((await f.gate()).outcome.kind).toBe('ready-for-dt');
+      expect(execute).toHaveBeenCalledTimes(2);
+      const assessment = index.assessments.get('assessment')!;
+      index.assessments.set('assessment', { ...assessment, category: 'unknown' });
+      expect((await f.gate()).outcome.kind).toBe('ready-for-dt');
+      expect(execute).toHaveBeenCalledTimes(3);
+      index.assessments.set('assessment', { ...assessment, producer: 'agent-analysis' });
+      expect((await f.gate()).outcome.kind).toBe('ready-for-dt');
+      expect(execute).toHaveBeenCalledTimes(4);
+      index.runs.set(run.id, { ...run, obligationIds: ['different-obligation'] });
+      expect((await f.gate()).outcome.kind).toBe('ready-for-dt');
+      expect(execute).toHaveBeenCalledTimes(5);
+      const dt = f.review();
+      const view = resolveRoleContractView(f.state, dt);
+      expect(view).toMatchObject({ ok: true, view: { bindings: expect.arrayContaining([
+        { name: 'worktreeDir', status: 'bound', value: f.worktree }, { name: 'commitHash', status: 'bound', value: f.baselineSha },
+        { name: 'branch', status: 'bound', value: 'feature' },
+      ]) } });
+    } finally { await f.dispose(); }
+  });
+
+  it('checks scope, final guard, review references and tracked dirt in each docs checkout', { timeout: 30_000 }, async () => {
+    const f = await multiGateFixture(true);
+    try {
+      const { provider, index, context, task, state, worktreeDir } = f;
+      vi.spyOn(provider.service, 'archiveDeliveryLintEvidence').mockResolvedValue('artifact');
+      vi.spyOn(provider.service, 'recordDocsVerification').mockImplementation(async verification => {
+        index.docsVerifications.set(verification.id, verification);
+        state.events.push({ kind: 'contract/docs-verified', chainId: task.chainId, taskId: task.id, payload: { verification },
+          seq: state.events.length + 1, at: 1, author: 'system' });
+      });
+      const outside = join(worktreeDir, 'README.md');
+      writeFileSync(outside, 'only allowed in the primary');
+      expect((await f.gate()).outcome).toMatchObject({ code: 'docs-scope-violation', paths: ['README.md'] });
+      expect(index.docsVerifications.size).toBe(0);
+      unlinkSync(outside);
+      const { outcome } = await f.gate();
+      if (outcome.kind !== 'ready-for-dt') throw new Error(JSON.stringify(outcome));
+      const id = 'docs-verification:' + task.id + ':secondary:' + f.commit;
+      expect(index.docsVerifications.get(id)).toMatchObject({ commitHash: f.commit, baseSha: f.baseSha, changedFiles: ['guide.md'] });
+      const guard = () => outcome.completionGuard!({ ...context, chainId: task.chainId, runRefs: [] });
+      expect(await guard()).toBe(true);
+      writeFileSync(outside, 'late change');
+      expect(await guard()).toBe(false);
+      unlinkSync(outside);
+      const dt = f.review();
+      const review = resolveReviewDeliveryContext(state, dt, 'dt')!;
+      expect(availableReviewReferences(state, dt, review, 'pass')).toMatchObject({ ok: true,
+        value: { evidenceRefs: expect.arrayContaining(['docs-verification:secondary', 'docs-verification:item-a']) } });
+      expect(await provider.service.verifyReviewInputs(dt)).toBeNull();
+      writeFileSync(join(worktreeDir, 'guide.md'), 'dirty');
+      expect(await provider.service.verifyReviewInputs(dt)).toMatchObject({ code: 'review-current-input-mismatch' });
+      f.additional.commit_hash = f.baselineSha;
+      expect(availableReviewReferences(state, dt, review, 'pass')).toMatchObject({ ok: false });
+    } finally { await f.dispose(); }
+  });
+});
+
+describe('KanbanProvider approved branch binding entry points', () => {
+  it.each([
+    ['explicit base and delivery branches', true],
+    ['legacy policy without baseBranch', false],
+  ])('docs-only D gate accepts %s', async (_name, explicitBase) => {
+    const f = await providerBranchFixture(explicitBase);
+    try {
+      vi.spyOn(f.provider.service, 'archiveDeliveryLintEvidence').mockResolvedValue('fixture-evidence');
+      vi.spyOn(f.provider.service, 'recordDocsVerification').mockResolvedValue(undefined as never);
+      const gate = f.provider as unknown as {
+        evaluateDocsOnlyGate(task: Task, context: unknown, policy: unknown, plan: unknown): Promise<{ outcome: unknown }>;
+      };
+      const result = await gate.evaluateDocsOnlyGate(f.task, f.context, f.policy, f.plan);
+      expect(result.outcome).toMatchObject({ kind: 'ready-for-dt', runRefs: [] });
+    } finally {
+      f.snapshot.mockRestore();
+      await f.fixture.dispose();
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['explicit base and delivery branches', true],
+    ['legacy policy without baseBranch', false],
+  ])('DT review preflight accepts %s', async (_name, explicitBase) => {
+    const f = await providerBranchFixture(explicitBase);
+    try {
+      const reviewer = { ...f.task, id: 'branch-dt', assignee: 'dt' as const, mode: 'review-impl' as const, parents: [f.task.id] };
+      expect(await f.provider.service.verifyReviewInputs(reviewer)).toBeNull();
+    } finally {
+      f.snapshot.mockRestore();
+      await f.fixture.dispose();
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('kanban plugin', () => {
   it('has plugin name and config defaults', () => {

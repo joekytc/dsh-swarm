@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { load } from 'js-yaml';
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include';
-import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard, applyRoleToolRestriction } from '../../src/roles/toolsets.js';
+import { installRoleTools, buildReadOnlyWriteGuard, buildDTWriteGuard, buildPlanWriteGuard, isReviewNamespacePath, buildSubagentTreeGuard, registerDtTaskChain, unregisterDtTaskChain, buildKbWriteGuard, applyRoleToolRestriction, buildCompletedRoleSessionGuard } from '../../src/roles/toolsets.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE } from '../../src/domain/write-markers.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -353,6 +353,12 @@ describe('role tool surfaces (design §3 工具面隔离)', () => {
 describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级硬约束）', () => {
   const guard = buildPlanWriteGuard('/ws/main');
   const planFile = '/ws/main/openspec/changes/autoNote-tab/design.md';
+  it('keeps plan writes at the workspace root even when a child is a repository', () => {
+    const containerGuard = buildPlanWriteGuard('/ws');
+    expect(containerGuard({ name: 'write', arguments: { file_path: '/ws/openspec/changes/demo/tasks.md' } })).toBeUndefined();
+    expect(containerGuard({ name: 'write', arguments: { file_path: planFile } })).toContain('plan-guard');
+    expect(containerGuard({ name: 'bash', arguments: { command: `echo x > ${planFile}` } })).toContain('plan-guard');
+  });
   it('读任意路径放行（含跨目录 /tmp）', () => {
     expect(guard({ name: 'read', arguments: { path: '/tmp/plan.md' } } as never)).toBeUndefined();
   });
@@ -393,12 +399,13 @@ describe('buildPlanWriteGuard（P 写护栏，Q3：禁改动源码为工具级�
   it('P 允许显式 Git 查询形态，拒绝双用途子命令的写形态与未知 verb', () => {
     for (const command of [
       'git branch --show-current', 'git branch --list', 'git remote -v', 'git stash list',
-      'git worktree list', 'git tag -l', 'git config --get user.name',
+      'git worktree', 'git worktree list', 'git worktree add ../wt', 'git tag -l', 'git config --get user.name',
     ]) expect(guard({ name: 'bash', arguments: { command } } as never), command).toBeUndefined();
     for (const command of [
       'git branch feature', 'git branch -D feature', 'git tag v1', 'git tag -d v1',
       'git remote add origin url', 'git remote set-url origin url', 'git stash pop',
-      'git worktree add ../wt', 'git config user.name Alice', 'git checkout main',
+      'git worktree remove ../wt', 'git worktree prune', 'git worktree move a b', 'git worktree lock w', 'git worktree unlock w',
+      'git config user.name Alice', 'git checkout main',
       'git switch main', 'git merge main', 'git rebase main', 'git reset --hard',
       'git push origin main', 'git mystery-action',
     ]) expect(guard({ name: 'bash', arguments: { command } } as never) ?? 'allowed', command).toContain('git');
@@ -703,14 +710,14 @@ function loadComposition(presetId: string): PresetRow[] {
 const rowIds = (rows: PresetRow[]): string[] => rows.map((r) => r.id).filter((x): x is string => Boolean(x));
 
 describe('role preset trimming (D22: per-role minimal capability, no full code preset)', () => {
-  // P 禁用的基座能力（对应设计 §4 裁剪列）；角色会话一律不注入技能目录（P0-2），
-  // 故 W 与 P 同款禁 skill-filesystem/tool-skill；W 自 2026-09-09 起开放 tool-web
-  // （web_search/web_fetch 联网收集外部事实供 prefetch_external 落盘）。
+  // P 禁用的基座能力（对应设计 §4 裁剪列）；2026-12-14 起 P 开放 tool-skill
+  // （仅 office 技能激活）与 tool-office（office_render/convert/recalculate），
+  // 但 skill-filesystem 仍禁；W 不获得 office 基座，仍禁 skill-filesystem/tool-skill，
+  // 并自 2026-09-09 起开放 tool-web（web_search/web_fetch 联网收集外部事实供 prefetch_external 落盘）。
   const P_BANNED = [
     'tool-presentation', // run_code
     'tool-jobs',
     'skill-filesystem',
-    'tool-skill',
     'tool-goal',
     'planning',
     'compaction',
@@ -720,9 +727,9 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     'tool-web',
   ];
   const W_BANNED = P_BANNED.filter((id) => id !== 'tool-web');
-  it('kanban-p: keeps persona/instructions/bash/fs/fs-search; no run_code/jobs/skill/goal/plan/compaction/delegation/web/todo/ask-user', () => {
+  it('kanban-p: keeps persona/instructions/bash/fs/fs-search/skill(office)/office; no run_code/jobs/filesystem-skill/goal/plan/compaction/delegation/web/todo/ask-user', () => {
     const list = rowIds(loadComposition('kanban-p'));
-    expect(list).toEqual(expect.arrayContaining(['persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search']));
+    expect(list).toEqual(expect.arrayContaining(['persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search', 'tool-skill', 'tool-office']));
     for (const banned of P_BANNED) expect(list, 'kanban-p must not contain ' + banned).not.toContain(banned);
     // 明确断言无 delegation 子行（subagent / workflow / ralph）
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
@@ -743,18 +750,19 @@ describe('role preset trimming (D22: per-role minimal capability, no full code p
     }
     expect(list.some((id) => id.startsWith('tool-subagent') || id === 'tool-workflow' || id === 'tool-ralph')).toBe(false);
   });
-  it('kanban-d: keeps full dev set + delegation(spawn/fork/control incl. list_agents); no skill/goal/workflow/ralph/plan-mode/web', () => {
+  it('kanban-d: keeps full dev set + delegation(spawn/fork/control incl. list_agents) + skill(office)/office; no filesystem-skill/goal/workflow/ralph/plan-mode/web', () => {
     const list = rowIds(loadComposition('kanban-d'));
     expect(list).toEqual(expect.arrayContaining([
       'persona', 'agent-instructions', 'tool-bash', 'tool-fs', 'tool-fs-search',
       'tool-jobs', 'tool-todo', 'tool-ask-user', 'tool-presentation',
+      'tool-skill', 'tool-office',
       // D delegation inherits permissions and attributes artifacts to its feature branch.
       'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control',
     ]));
     // 宿主 0.2.2-rc.1 起 list_agents 由 tool-subagent-control 的 apply() 注册，独立子路径行
     // （'@deepseek-ai/dsh-tool-subagent-control/list-agents'）已无 exports，存在即整份 preset 挂载失败。
     expect(list).not.toContain('tool-subagent-list-agents');
-    for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph', 'skill-filesystem', 'tool-skill']) {
+    for (const banned of ['tool-goal', 'planning', 'tool-web', 'tool-workflow', 'tool-ralph', 'skill-filesystem']) {
       expect(list, 'kanban-d must not contain ' + banned).not.toContain(banned);
     }
   });
@@ -888,6 +896,30 @@ describe('role preset installer (D22: runtime write to $DSH_HOME/.agent-presets)
   }, 15000);
 });
 
+describe('DT completed-session delivery roots', () => {
+  it('resolves all D anchors instead of treating the chain workspace as the only protected root', () => {
+    const reviewer = { id: 't_reviewer', chainId: 'ch_multi', assignee: 'dt', mode: 'review-impl', status: 'running', parents: ['t_delivery'] };
+    const delivery = { id: 't_delivery', chainId: 'ch_multi', assignee: 'd', mode: 'execute', status: 'done' };
+    const state = {
+      tasks: new Map([[reviewer.id, reviewer], [delivery.id, delivery]]),
+      chains: new Map([[ 'ch_multi', { id: 'ch_multi', executionContractVersion: 2, workspaceDir: '/chain/workspace' } ]]),
+      handoffs: new Map(),
+      runtime: { deliveryAnchors: new Map([[delivery.id, [
+        { repoDir: '/approved/main', worktreeDir: '/bound/main', branch: 'feature/main' },
+        { repoDir: '/approved/additional', worktreeDir: '/bound/additional', branch: 'feature/additional' },
+      ]]]) },
+    };
+    const kanban = { snapshotSync: () => state } as never;
+    const guard = buildCompletedRoleSessionGuard(kanban);
+    const agent = { id: 'kbn-t_reviewer', session: { header: { id: 'kbn-t_reviewer', cwd: '/chain/workspace' } } };
+
+    expect(guard({ name: 'edit', arguments: { file_path: '/bound/additional/delivery.txt' }, agent }))
+      .toMatch(/write-to-repo-source-denied/);
+    expect(guard({ name: 'bash', arguments: { command: 'touch /bound/main/delivery.txt' }, agent }))
+      .toMatch(/write-to-repo-source-denied/);
+  });
+});
+
 describe('subagent tree guard (0.1.0 delegation: DT 子代理强制只读，D 系放行)', () => {
   const dtHeader = { cwd: '/ws/repo', parentSession: 'kbn-t_dtx', agentPreset: 'kanban-dt' };
   const dHeader = { cwd: '/ws/repo', parentSession: 'kbn-t_dx', agentPreset: 'kanban-d' };
@@ -911,6 +943,14 @@ describe('subagent tree guard (0.1.0 delegation: DT 子代理强制只读，D �
   });
   it('DT subagent: chainId unresolved → wiki_write fail-closed (deny all)', () => {
     expect(guard(exec('wiki_write', { pagePath: 'projects/ws/ch_9/review/dt_1.md' }, dtHeader))).toMatch(/wiki-write-outside-review-namespace/);
+  });
+  it('DT subagent: protects every bound delivery worktree when its session cwd is the chain workspace', () => {
+    registerDtTaskChain('t_dtx', 'ch_9', ['/bound/main', '/bound/additional']);
+    try {
+      const workspaceHeader = { ...dtHeader, cwd: '/chain/workspace' };
+      expect(guard(exec('edit', { file_path: '/bound/additional/delivery.txt' }, workspaceHeader))).toMatch(/write-to-repo-source-denied/);
+      expect(guard(exec('bash', { command: 'touch /bound/main/delivery.txt' }, workspaceHeader))).toMatch(/write-to-repo-source-denied/);
+    } finally { unregisterDtTaskChain('t_dtx'); }
   });
   it('D subagent: same writes → allowed (inherits D permission — RED LINE)', () => {
     expect(guard(exec('edit', { file_path: '/ws/repo/src/a.ts' }, dHeader))).toBeUndefined();
@@ -1193,6 +1233,33 @@ describe('buildSwarmSessionGuard (蜂群硬闸)', () => {
     }
   });
 
+  it('P7 领队建隔离工作树：workspaceDir 内 worktree add 放行，越界/组合写与 remove/prune 等仍拦', () => {
+    const g = buildSwarmSessionGuard();
+    // workspaceDir 内新目录（相对/绝对路径、-b 建分支、--orphan 旗标、附加 commit-ish）→ 放行
+    for (const cmd of [
+      'git worktree add .worktrees/dev1',
+      'git worktree add .worktrees/dev1 -b feat/x',
+      'git worktree add --orphan .worktrees/w',
+      'git worktree add /ws/repo/.worktrees/dev1 main',
+      'git worktree list',
+    ]) expect(g(swarm('bash', { command: cmd })), cmd).toBeUndefined();
+    // workspaceDir 外、workspaceDir 本身、组合其他写、含重定向、引号变量展开逃逸 → 只读基座拒绝
+    // （`"$HOME/x"`：剥引号文本 $ 消失但 token 取自原文，shell 运行时展开 → 原文含引号/$ fail-closed 拒）
+    for (const cmd of [
+      'git worktree add /tmp/w main',
+      'git worktree add ../outside',
+      'git worktree add .',
+      'git worktree add w && rm -rf src',
+      'git worktree add w > log.txt',
+      'git worktree add "$HOME/x"',
+      'X=../.. && git worktree add .worktrees/"$X"',
+    ]) expect(g(swarm('bash', { command: cmd })), cmd).toContain('write-to-repo-source-denied');
+    // remove/prune/move/lock/unlock 仍走双态反选（swarm-guard 文案）
+    for (const cmd of [
+      'git worktree remove w', 'git worktree prune', 'git worktree move a b', 'git worktree lock w', 'git worktree unlock w',
+    ]) expect(g(swarm('bash', { command: cmd })), cmd).toContain('swarm-guard: 蜂群会话禁止 git 变更操作');
+  });
+
   it('swarm 会话：扩权参数教学拦截（天花板会话带参必被宿主拒，教模型去参重试）', () => {
     const g = buildSwarmSessionGuard();
     expect(g(swarm('bash', { command: 'rtk git status', sandbox_permissions: 'danger-full-access', justification: 'Need inspect repository state.' }))).toContain('不要传 sandbox_permissions/justification 扩权参数');
@@ -1242,6 +1309,8 @@ describe('buildPlanningChildGuard (需求调查子代理)', () => {
     expect(guard(call('write', { file_path: '/ws/repo/x.ts', content: 'x' }))).toContain('write-to-repo-source-denied');
     expect(guard(call('bash', { command: 'git commit -m x' }))).toContain('swarm-guard');
     expect(guard(call('bash', { command: 'git status' }))).toBeUndefined();
+    // P7 豁免仅限领队主会话：origin=subagent 的调查子代理不豁免 worktree add（fail-closed）
+    expect(guard(call('bash', { command: 'git worktree add w' }))).toContain('swarm-guard');
     expect(guard(call('read', { file_path: '/ws/repo/x.ts' }))).toBeUndefined();
 
     parentPreset = 'kanban-d';
@@ -1582,6 +1651,7 @@ function restrictionToolsFor(
 const D_VISIBLE = [
   'read', 'write', 'edit', 'bash', 'glob', 'grep', 'todo_write', 'working_directory', 'create_worktree',
   'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
+  'skill', 'office_render', 'office_convert', 'office_recalculate',
   // 自有层工具：即使出现在继承面，也不得写入 allow
   'wiki_read', 'wiki_search', 'kanban_show', 'spec_card_view',
   'mcp__tapd__get_stories_or_tasks', 'mcp__tapd__update_story_or_task',
@@ -1601,6 +1671,7 @@ describe('applyRoleToolRestriction（P0-1 角色工具 allowlist + MCP 白名单
     expect(result.names).toEqual(expect.arrayContaining([
       'bash', 'read', 'write', 'edit', 'glob', 'grep', 'todo_write',
       'job_list', 'job_output', 'job_kill', 'subagent', 'subagent_fork', 'list_agents',
+      'skill', 'office_render', 'office_convert', 'office_recalculate',
     ]));
     // 自有层由 installRoleTools 注册，实际仍可见（allow ∪ own layer）
     const ownLayer = await registeredFor('d');

@@ -190,6 +190,16 @@ describe('ocr_review tool', () => {
     );
   });
 
+  it('configured delivery cwd wins over the chain-workspace session header', async () => {
+    const deps = baseDeps({ cwd: () => '/bound/main-worktree' });
+    const t = toolOf(deps);
+    await t.execute({ sub: 'preview', from: 'main' }, { agent: { session: { header: { agentPreset: 'kanban-dt', cwd: '/chain/workspace' } } } });
+    expect(deps.runOcrFn).toHaveBeenCalledWith(
+      ['delegate', 'preview', '--format', 'json', '--from', 'main', '--repo', '/bound/main-worktree'],
+      expect.objectContaining({ cwd: '/bound/main-worktree' }),
+    );
+  });
+
   it('显式 repo 优先于会话工作目录（跨仓库评审，如临时 clone）', async () => {
     const deps = baseDeps();
     const t = toolOf(deps);

@@ -230,7 +230,7 @@ function createRegisteredFixtureRepo(
   return { repo, worktree };
 }
 
-async function startV2D(service: KanbanService, taskId: string, storageDir: string): Promise<string> {
+async function startV2D(service: KanbanService, taskId: string, storageDir: string, executionDirectory?: string): Promise<string> {
   const state = service.snapshotSync();
   const task = state.tasks.get(taskId);
   if (!task) throw new Error(`missing D task ${taskId}`);
@@ -244,8 +244,9 @@ async function startV2D(service: KanbanService, taskId: string, storageDir: stri
   const round = await service.openRuntimeRound(target);
   const identity = await service.reserveRuntimeAttempt(target, round.id);
   const anchor = await prepareDeliveryWorktree({
-    chainId: task.chainId, taskId, repoDir: policy.body.repo.repoDir, storageDir,
-    baseSha, sourceTaskId: task.reworkOfTaskId,
+    chainId: task.chainId, taskId, repoDir: policy.body.repo.repoDir, chainWorkspaceDir: policy.body.repo.repoDir,
+    storageDir, baseSha, sourceTaskId: task.reworkOfTaskId,
+    ...(executionDirectory ? { executionDirectory } : {}),
   });
   await service.bindRuntimeDeliveryAnchor(identity, anchor);
   await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
@@ -354,6 +355,7 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
   ptNeeded?: boolean;
   withSpecCard?: boolean;
   targetBranch?: string;
+  executionDir?: string;
   withApprovedGap?: boolean;
   /** Plan items name only anchors (policy/spec/openspec), as a real adopted plan does. */
   anchorOnlySourceRefs?: boolean;
@@ -370,6 +372,7 @@ async function v2Chain(service: KanbanService, repoDir: string, opts: {
     repo: {
       repoDir, commonGitDir: null, baselineSha,
       targetBranch: opts.targetBranch ?? "feature/contracts",
+      ...(opts.executionDir ? { executionDir: opts.executionDir } : {}),
     },
     targets: [
       { id: "target-a", text: "Preserve behavior", mandatory: true },
@@ -631,6 +634,43 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         .toMatchObject({ code: "model-unavailable", category: "environment-unavailable" });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+  it("classifies a delivery anchor failure as environment-unavailable and recovers on the same card", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-anchor-interruption-"));
+    try {
+      const service = new KanbanService(new FileEventStore(dir), undefined,
+        new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance");
+      const { chain } = await v2Chain(service, dir, {});
+      const task = await seedV2TaskFact(service, {
+        chainId: chain.id, title: "D", assignee: "d", mode: "execute", status: "ready",
+      });
+      const target = { kind: "task" as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const runner = new AgentRunner({} as never, service, stubConfigProvider(), {} as never);
+      await (runner as unknown as { stopRuntimeForError(id: typeof identity, error: Error): Promise<void> })
+        .stopRuntimeForError(identity, new Error("delivery-anchor-unavailable: git worktree add failed"));
+      const state = service.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe("interrupted");
+      expect(state.events.some(event => event.taskId === task.id && event.kind === "task/blocked")).toBe(false);
+      const interrupted = state.events.find(event => event.taskId === task.id && event.kind === "runtime/interrupted");
+      expect(interrupted?.payload).toMatchObject({ code: "unknown", category: "environment-unavailable" });
+      const resumed = await runtimeControlFor(service).continueFromBoard({
+        requestId: `anchor-continue-${task.id}`, target, expectedInterruptionId: String(interrupted?.payload.id),
+      }, quiescenceHostStub());
+      expect(resumed.ok).toBe(true);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe("ready");
+      // No other category changed: a non-transient, non-anchor runner error
+      // still classifies as a runtime-assembly interruption.
+      const nextRound = await service.openRuntimeRound(target);
+      const nextIdentity = await service.reserveRuntimeAttempt(target, nextRound.id);
+      await (runner as unknown as { stopRuntimeForError(id: typeof nextIdentity, error: Error): Promise<void> })
+        .stopRuntimeForError(nextIdentity, new Error("generic runner failure without an environment signature"));
+      const next = service.snapshotSync();
+      const interruptions = next.events.filter(event => event.taskId === task.id && event.kind === "runtime/interrupted");
+      expect(interruptions).toHaveLength(2);
+      expect(interruptions.at(-1)?.payload).toMatchObject({ code: "unknown", category: "runtime-assembly" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("recovers a historically persisted DT OCR preflight blocker", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-dt-ocr-fact-"));
     const priorBin = process.env.OCR_OCR_BIN;
@@ -870,7 +910,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     const fixture = await reviewCompletionFixture({ claimDt: false, phaseReady: true, runtimePhaseReceipts: true });
     fixtures.push(fixture);
     const { chainId, dt, d, service, codeDigest, planRef, policyRef, worktreeDir } = fixture;
-    const { agents, captured } = capturingAgents();
+    const createdCwds: Array<string | undefined> = [];
+    const { agents, captured } = capturingAgents(options => { createdCwds.push(options.meta?.cwd); });
     const runner = new AgentRunner(
       fakeCtx(agents) as never,
       service,
@@ -906,6 +947,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain(policyRef.id);
     expect(prompt).toContain(codeDigest);
     expect(prompt).toContain(worktreeDir);
+    expect(createdCwds).toEqual([service.snapshotSync().chains.get(chainId)!.workspaceDir]);
     expect(prompt).toContain("delivery rules: plan-coverage, review-target-current, method-evidence");
     expect(prompt).not.toContain("## Legacy execution contract");
     expect(prompt).not.toContain("## Legacy execution duties");
@@ -961,19 +1003,25 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       writeFileSync(join(repo, "README.md"), "baseline\n");
       git(repo, "add", "README.md");
       git(repo, "commit", "--quiet", "-m", "baseline");
+      const anchorDir = join(repo, ".worktree", "d-anchor");
+      mkdirSync(join(repo, ".git", "info"), { recursive: true });
+      writeFileSync(join(repo, ".git", "info", "exclude"), ".worktree/\n");
+      git(repo, "worktree", "add", "--quiet", "-b", "feature/d-anchor", anchorDir, "HEAD");
       const service = new KanbanService(new FileEventStore(join(root, "events")), undefined,
         new FileEventStore<never>(join(root, "planning")), undefined, () => "acceptance");
-      const { chain, plan } = await v2Chain(service, repo, { targetBranch: "main" });
+      const { chain, plan } = await v2Chain(service, repo, {
+        targetBranch: "feature/d-anchor", executionDir: anchorDir,
+      });
       const task = await seedV2TaskFact(service, { chainId: chain.id, title: "D resume descendant",
         assignee: "d", mode: "execute", body: `TARGET_REPO=${repo}`, parents: [plan.id] });
       const target = { kind: "task" as const, chainId: chain.id, taskId: task.id };
       const storageDir = join(root, "storage");
       mkdirSync(storageDir, { recursive: true });
-      await startV2D(service, task.id, storageDir);
+      await startV2D(service, task.id, storageDir, anchorDir);
       const originalAnchor = service.snapshotSync().runtime.deliveryAnchors.get(task.id)!;
-      writeFileSync(join(repo, "README.md"), "implementation\n");
-      git(repo, "add", "README.md");
-      git(repo, "commit", "--quiet", "-m", "implementation");
+      writeFileSync(join(anchorDir, "README.md"), "implementation\n");
+      git(anchorDir, "add", "README.md");
+      git(anchorDir, "commit", "--quiet", "-m", "implementation");
       const interruptedIdentity = service.currentRuntimeIdentityForTask(task.id, task.sessionId)!;
       const interruptionId = randomUUID();
       await service.interruptRuntime(interruptedIdentity, {
@@ -985,7 +1033,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
         requestId: `continue-${task.id}`, target, expectedInterruptionId: interruptionId,
       }, quiescenceHostStub());
       if (!continuation.ok) throw new Error(`D continuation failed: ${continuation.code}: ${continuation.detail}`);
-      const { agents, captured } = capturingAgents();
+      const createdCwds: Array<string | undefined> = [];
+      const { agents, captured } = capturingAgents(options => { createdCwds.push(options.meta?.cwd); });
       const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider(), {} as never,
         undefined, { storageDir });
       await runner.runTask(task.id, await service.reserveRuntimeAttempt(target, continuation.roundId));
@@ -997,6 +1046,9 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       expect(interruptions[1]?.payload).toMatchObject({ code: "activity-unknown", category: "session-protocol" });
       expect(state.events.some(event => event.taskId === task.id && event.kind === "task/session-created")).toBe(true);
       expect(captured).toHaveLength(1);
+      expect(createdCwds).toEqual([repo]);
+      expect(originalAnchor[0]?.worktreeDir).toBe(realpathSync(anchorDir));
+      expect(originalAnchor[0]?.worktreeDir).not.toBe(repo);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -1019,8 +1071,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       const identity = await service.reserveRuntimeAttempt(target, round.id);
       const baseSha = git(repo, "rev-parse", "HEAD").trim();
       const anchor = await prepareDeliveryWorktree({
-        chainId: chain.id, taskId: d.id, repoDir: repo, storageDir: join(root, "storage"),
-        baseSha, sourceTaskId: null,
+        chainId: chain.id, taskId: d.id, repoDir: repo, chainWorkspaceDir: repo,
+        storageDir: join(root, "storage"), baseSha, sourceTaskId: null,
       });
       await service.bindRuntimeDeliveryAnchor(identity, anchor);
       await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
@@ -1121,8 +1173,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       const identity = await service.reserveRuntimeAttempt(target, round.id);
       const baseSha = git(repo, "rev-parse", "HEAD").trim();
       const anchor = await prepareDeliveryWorktree({
-        chainId: chain.id, taskId: d.id, repoDir: repo, storageDir: join(root, "storage"),
-        baseSha, sourceTaskId: null,
+        chainId: chain.id, taskId: d.id, repoDir: repo, chainWorkspaceDir: repo,
+        storageDir: join(root, "storage"), baseSha, sourceTaskId: null,
       });
       await service.bindRuntimeDeliveryAnchor(identity, anchor);
       await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
@@ -1190,7 +1242,8 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
       chainId, title: "W3 publish", assignee: "w", mode: "kb", parents: [d.id],
     });
     expect(w3.parents).toEqual([d.id]);
-    const { agents, captured } = capturingAgents();
+    const createdCwds: Array<string | undefined> = [];
+    const { agents, captured } = capturingAgents(options => { createdCwds.push(options.meta?.cwd); });
     const runner = new AgentRunner(
       fakeCtx(agents) as never,
       service,
@@ -1210,6 +1263,7 @@ describe("v2 role contract reaches the real model prompt (D, DT, W3)", () => {
     expect(prompt).toContain("publication-blocked");
     expect(prompt).toContain(`acceptedReview=review:${dt.id}`);
     expect(prompt).toContain("- delivery keys (handoff.metadata; derived from describeRoleDelivery):");
+    expect(createdCwds).toEqual([service.snapshotSync().chains.get(chainId)!.workspaceDir]);
     expect(prompt).not.toContain("## Legacy execution contract");
   });
 

@@ -1,13 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KanbanService } from '../../src/domain/kanban-service.js';
+import { FileEventStore } from '../../src/domain/event-store.js';
+import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js';
+import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
+import { approvedPolicyAdmission, persistFixtureAcceptanceDecision } from '../helpers/v2-admission-fixture.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
+import { closeoutBinding, resolveChainBranchSemantics } from '../../src/domain/contract-policy.js';
+import { sha256Utf8 } from '../../src/domain/tdd-plan-fingerprint.js';
 import type { BoardState, KanbanEvent, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
-import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput } from '../../src/dispatcher/merge-gate.js';
-import type { GitRun } from '../../src/dispatcher/merge-git.js';
+import { isAlreadyMerged, mergeDAfterReview, reconcilePendingMerges, resolveMergeInput, runMergeGate } from '../../src/dispatcher/merge-gate.js';
+import { realGitRun, type GitRun } from '../../src/dispatcher/merge-git.js';
 import { emptyContractIndex } from '../../src/domain/contract-projection.js';
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 
@@ -71,7 +78,7 @@ describe('resolveMergeInput', () => {
       const state = withApprovedPolicy(stateWith(d, { branch: 'feat/abc', worktree_dir: '/work/feature' }, [], repo), repo, 'main');
       state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
       expect(resolveMergeInput(d, state)).toEqual({
-        repoDir: realpathSync(repo), targetBranch: 'main', featureBranch: 'feat/abc', greenfield: false, worktreeDir: '/work/feature',
+        repoDir: realpathSync(repo), targetBranch: 'main', mergeTarget: 'main', featureBranch: 'feat/abc', greenfield: false, worktreeDir: '/work/feature',
       });
     } finally { rmSync(repo, { recursive: true, force: true }); }
   });
@@ -184,6 +191,136 @@ describe('resolveMergeInput', () => {
       // 已批准仓库与 D 卡正文指向的仓库不一致时，合入输入不可解析。
       expect(resolveMergeInput(d, state)).toBeNull();
     } finally { rmSync(approved, { recursive: true, force: true }); rmSync(foreign, { recursive: true, force: true }); }
+  });
+});
+
+describe('real merge-target workspace synchronization', () => {
+  it.each([
+    { semantics: 'explicit' as const, incorrect: null, label: 'approved branch vs null' },
+    { semantics: 'explicit' as const, incorrect: 'release/other', label: 'approved branch vs other branch' },
+    { semantics: 'legacy' as const, incorrect: null, label: 'legacy default vs null' },
+  ])('rejects $label then syncs the corrected delivery into the approved base branch', async ({ semantics, incorrect }) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'merge-target-sync-')));
+    const repo = join(root, 'repo');
+    const remote = join(root, 'origin.git');
+    const worktree = join(root, 'feature');
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    try {
+      git(root, 'init', '-q', '-b', 'release/stable', repo);
+      git(repo, 'config', 'user.name', 'Fixture');
+      git(repo, 'config', 'user.email', 'fixture@example.invalid');
+      writeFileSync(join(repo, 'file.txt'), 'base\n');
+      git(repo, 'add', 'file.txt');
+      git(repo, 'commit', '-q', '-m', 'base');
+      const baseSha = git(repo, 'rev-parse', 'HEAD');
+      git(root, 'init', '-q', '--bare', remote);
+      git(repo, 'remote', 'add', 'origin', remote);
+      git(repo, 'push', '-q', '-u', 'origin', 'release/stable');
+      git(repo, 'worktree', 'add', '-q', '-b', 'feat/delivery', worktree, baseSha);
+      writeFileSync(join(worktree, 'file.txt'), 'delivered\n');
+      git(worktree, 'add', 'file.txt');
+      git(worktree, 'commit', '-q', '-m', 'delivery');
+      const commit = git(worktree, 'rev-parse', 'HEAD');
+      const d = dTask('TARGET_REPO=' + repo + (semantics === 'explicit' ? '\nTARGET_BRANCH=feat/delivery\nBASE_BRANCH=release/stable\nMERGE_TARGET=release/stable' : '\nTARGET_BRANCH=release/stable'));
+      const state = stateWith(d, { branch: 'feat/delivery', worktree_dir: worktree, commit_hash: commit }, [], repo);
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
+      const body = { repo: { repoDir: repo, commonGitDir: null, baselineSha: baseSha, ...(semantics === 'explicit' ? { baseBranch: 'release/stable', targetBranch: 'feat/delivery', mergeTarget: 'release/stable' } : { targetBranch: 'release/stable' }) }, featurePushRequired: true };
+      const ref = { id: 'p', revision: 1, digest: canonicalDigest(body) };
+      state.contracts = { ...emptyContractIndex(), active: new Map([['ch_1', { policyRef: ref, planRef: null }]]), policies: new Map([['p:1', { ref, body } as never]]) };
+      const comments: string[] = [];
+      const kanban = { snapshot: async () => state, comment: async (_id: string, text: string) => { comments.push(text); }, recordCloseoutStage: async () => {}, completeChainMerge: async () => {} } as unknown as KanbanService;
+      const input = resolveMergeInput(d, state);
+      expect(input).not.toBeNull();
+      const calls: string[][] = [];
+      const observedGit: GitRun = (args, cwd) => { calls.push([...args]); return realGitRun(args, cwd); };
+      expect(await runMergeGate(kanban, state, d, { ...input!, mergeTarget: incorrect }, observedGit, async () => true)).toBe('failed');
+      expect(comments.join(' ')).toMatch(/merge-target-drift.*approved.*restore.*retry/i);
+      expect(calls).toEqual([]);
+      expect(await runMergeGate(kanban, state, d, input!, observedGit, async () => true)).toBe('merged');
+      if (semantics === 'legacy') {
+        expect(calls).toContainEqual(['rev-parse', 'origin/release/stable']);
+        expect(calls).toContainEqual(['merge', '--ff-only', '--no-overwrite-ignore', git(repo, 'rev-parse', 'origin/release/stable')]);
+      }
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(git(repo, 'rev-parse', 'origin/release/stable'));
+      expect(git(repo, 'rev-parse', 'HEAD')).not.toBe(baseSha);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('persisted deliver-only closeout recovery', () => {
+  it('replays actual audit and closeout events after interruption without remote Git', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'deliver-persist-')));
+    const repo = join(root, 'repo');
+    const worktree = join(repo, '.worktree', 'task');
+    const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    try {
+      git(root, 'init', '-q', '-b', 'master', repo);
+      git(repo, 'config', 'user.name', 'Fixture');
+      git(repo, 'config', 'user.email', 'fixture@example.invalid');
+      writeFileSync(join(repo, 'file.txt'), 'base\n');
+      git(repo, 'add', 'file.txt');
+      git(repo, 'commit', '-q', '-m', 'base');
+      const baseSha = git(repo, 'rev-parse', 'HEAD');
+      mkdirSync(join(repo, '.worktree'));
+      git(repo, 'worktree', 'add', '-q', '-b', 'feat/delivery', worktree, baseSha);
+      const policyBody: PolicyBody = { repo: { repoDir: repo, commonGitDir: null, baselineSha: baseSha, baseBranch: 'master', targetBranch: 'feat/delivery', mergeTarget: null, executionMode: 'in-repo-worktree', worktreeName: 'task' },
+        targets: [{ id: 't', text: 'Delivery', mandatory: true }], runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+        verificationRequirements: [{ targetId: 't', layer: 'unit', method: 'automated', gapId: null }], exactFiles: [], gaps: [], featurePushRequired: false };
+      const policyRef = { id: 'policy', revision: 1, digest: canonicalDigest(policyBody) };
+      const approval = { id: 'approval', requestId: 'request', candidateDigest: policyRef.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: repo }, decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: Date.now() };
+      const admitted = approvedPolicyAdmission({ ref: policyRef, body: policyBody, previous: null, sourceRefs: [approval.id] }, approval);
+      const storeDir = join(root, 'events');
+      const journalDir = join(root, 'journal');
+      const store = new FileEventStore(storeDir);
+      const artifacts = new MemoryExecutionArtifacts();
+      const service = new KanbanService(store, undefined, new PlanningScanJournal(journalDir), undefined, () => 'acceptance');
+      service.setContractArtifactStore(artifacts);
+      await persistFixtureAcceptanceDecision(service, admitted.v2Admission, artifacts);
+      const chain = await service.createChain({ title: 'delivery', ownerSessionId: 'owner', workspaceDir: repo, v2Admission: admitted.v2Admission, approvedPolicy: admitted.approvedPolicy }, 'human');
+      const card = await service.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+      await service.addSpecCardAttachment(card.id, { name: 'repository', kind: 'file-prefetch', ref: repo }, 'v');
+      await service.approveSpecCard(card.id, 'human');
+      const task = { ...dTask('TARGET_REPO=' + repo + '\nTARGET_BRANCH=feat/delivery\nBASE_BRANCH=master\nMERGE_TARGET=none'), id: 'persisted-d', chainId: chain.id, status: 'todo' as const, sessionId: 'kbn-persisted-d' };
+      await store.append({ chainId: chain.id, taskId: task.id, kind: 'task/created', author: 'v', at: Date.now(), payload: { ...task } });
+      await service.snapshot();
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      const anchor = await prepareDeliveryWorktree({ chainId: chain.id, taskId: task.id, repoDir: repo, chainWorkspaceDir: repo, storageDir: join(root, 'storage'), baseSha, sourceTaskId: null, targetBranch: 'feat/delivery', executionMode: 'in-repo-worktree', executionDirectory: worktree });
+      await service.bindRuntimeDeliveryAnchor(identity, anchor);
+      writeFileSync(join(worktree, 'file.txt'), 'delivered\n');
+      git(worktree, 'add', 'file.txt');
+      git(worktree, 'commit', '-q', '-m', 'delivery');
+      const commit = git(worktree, 'rev-parse', 'HEAD');
+      await store.append({ chainId: chain.id, taskId: task.id, kind: 'task/claimed', author: 'system', at: Date.now(), payload: {} });
+      await store.append({ chainId: chain.id, taskId: task.id, kind: 'task/completed', author: 'd', at: Date.now(), payload: { summary: 'delivered', completedAt: Date.now(), metadata: { branch: 'feat/delivery', worktree_dir: worktree, commit_hash: commit } } });
+      await service.snapshot();
+      await service.requestChainMerge(chain.id);
+      let state = await service.snapshot();
+      const branches = resolveChainBranchSemantics({ chainVersion: 2, contracts: state.contracts, chainId: chain.id, specCardTargetBranch: null })!;
+      const binding = closeoutBinding(repo, worktree, commit, sha256Utf8('dsh-swarm:deliver-only'), branches, 'feat/delivery');
+      await service.recordCloseoutStage(chain.id, task.id, 'audit-verified', binding, 'a'.repeat(64));
+      state = await service.snapshot();
+      const input = resolveMergeInput(state.tasks.get(task.id)!, state)!;
+      const calls: string[][] = [];
+      const observedGit: GitRun = (args, cwd) => { calls.push([...args]); return realGitRun(args, cwd); };
+      vi.spyOn(service, 'completeChainMerge').mockRejectedValueOnce(new Error('simulated interruption'));
+      expect(await runMergeGate(service, state, state.tasks.get(task.id)!, input, observedGit, async () => true)).toBe('failed');
+      const replay = new KanbanService(new FileEventStore(storeDir), undefined, new PlanningScanJournal(journalDir), undefined, () => 'acceptance');
+      replay.setContractArtifactStore(artifacts);
+      const restored = await replay.snapshot();
+      expect(restored.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
+      expect(restored.events.filter(e => e.kind === 'chain/closeout-stage').map(e => e.payload['stage'])).toEqual(['audit-verified', 'intent', 'workspace-synced']);
+      expect(await runMergeGate(replay, restored, restored.tasks.get(task.id)!, resolveMergeInput(restored.tasks.get(task.id)!, restored)!, observedGit, async () => true)).toBe('merged');
+      const final = await replay.snapshot();
+      expect(final.chains.get(chain.id)?.status).toBe('completed');
+      expect(final.events.filter(e => e.kind === 'chain/closeout-stage').map(e => e.payload['stage'])).toEqual(['audit-verified', 'intent', 'workspace-synced']);
+      expect(calls.filter(args => ['remote', 'ls-remote', 'push', 'merge'].includes(args[0]!)
+        || (args[0] === 'rev-parse' && args.some(arg => arg.includes('origin/'))))).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 

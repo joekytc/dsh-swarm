@@ -81,6 +81,7 @@ describe('main-session planning route (v2)', () => {
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
       const open = await route.execute({ message: '/openspec: 确认' }, mainExecution(workspaceDir)) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
+      expect(open, JSON.stringify(open)).toMatchObject({ approved: true });
       expect(runtime.questions.count).toBe(1);
       state = await svc.snapshot();
       expect(state.chains.size).toBe(1);
@@ -287,6 +288,7 @@ describe('swarm mode 端到端（intent 全程，无前缀）', () => {
       OPENSPEC_FIRST_CARD.timeoutMs = 20; OPENSPEC_FIRST_CARD.pollIntervalMs = 1;
       const open = await route.execute({ message: '确认开干', intent: 'openspec' }, EXEC) as { kind: string; chainId?: string };
       expect(open.kind).toBe('openspec');
+      expect(open, JSON.stringify(open)).toMatchObject({ approved: true });
       expect(runtime.questions.count).toBe(1);
       const state = await svc.snapshot();
       expect(state.chains.size).toBe(1);

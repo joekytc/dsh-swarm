@@ -204,10 +204,16 @@ describe('D delivery field source facts', () => {
       state.contracts = contracts;
       state.chains.set(chain.id, { ...state.chains.get(chain.id)!, executionContractVersion: 2 });
       (state.runtime.adoptedChains as Map<string, unknown>).set(chain.id, { deliveryAnchorVersion: 1 });
-      state.runtime.deliveryAnchors.set(d.id, {
-        repoDir: '/approved/repo', worktreeDir: '/bound/worktree', branch: 'feature/test', baseSha: 'base-sha',
-        initialStatusSha256: 'status-sha', initialFiles: [],
-      } as never);
+      state.runtime.deliveryAnchors.set(d.id, [
+        {
+          repoDir: '/approved/repo', worktreeDir: '/bound/worktree', branch: 'feature/test', baseSha: 'base-sha',
+          initialStatusSha256: 'status-sha', initialFiles: [],
+        },
+        {
+          repoDir: '/approved/additional', worktreeDir: '/bound/additional', branch: 'feature/additional', baseSha: 'add-sha',
+          initialStatusSha256: 'status-add', initialFiles: [],
+        },
+      ] as never);
 
       const context = buildContext(configProvider(), d, state, false);
       const details = context.split('## D delivery worktree anchor')[1];
@@ -217,6 +223,14 @@ describe('D delivery field source facts', () => {
       expect(context.match(/baseSha=base-sha/g)).toHaveLength(1);
       expect(details).toContain('initial status sha256: status-sha');
       expect(details).toContain('initial files: none');
+      expect(details).toContain('repoDir=/approved/additional');
+      expect(details).toContain('worktreeDir=/bound/additional');
+      expect(details).toContain('branch=feature/additional');
+      expect(details).toContain('baseSha=add-sha');
+      expect(context.split('worktreeDir=/bound/additional')).toHaveLength(2);
+      const delta = buildContext(configProvider(), d, state, true, 'retained-delta');
+      expect(delta).not.toContain('initial status sha256:');
+      expect(delta).not.toContain('/bound/additional');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import type { RuntimeDeliveryAnchor, RuntimeIdentity } from '../domain/runtime-execution.js';
-import { checkWorktreeBinding } from './worktree-binding.js';
+import { isPathInside } from '../dispatcher/target-repo.js';
+import { checkWorktreeBinding, worktreeGitEnv } from './worktree-binding.js';
 
 export type DeliveryWorktreeFields = Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>;
 
@@ -54,6 +55,13 @@ export interface PrepareDeliveryWorktreeInput {
   targetBranch?: string;
   executionMode?: 'checkout' | 'in-repo-worktree';
   storageDir: string;
+  /**
+   * The chain workspace directory (the main agent workspace the chain was
+   * started from). Every delivery execution directory — the approved checkout,
+   * a linked worktree, or a rework's source delivery directory — must stay
+   * inside it.
+   */
+  chainWorkspaceDir: string;
   baseSha: string;
   sourceTaskId: string | null;
   /**
@@ -115,6 +123,7 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   if (!input.chainId.trim() || !input.taskId.trim()) throw new Error('delivery worktree identity is incomplete');
   if (!isAbsolute(input.repoDir) || input.repoDir !== input.repoDir.trim()) throw new Error('approved delivery repository path is invalid');
   if (!isAbsolute(input.storageDir) || input.storageDir !== input.storageDir.trim()) throw new Error('delivery worktree storage path is invalid');
+  if (!isAbsolute(input.chainWorkspaceDir) || input.chainWorkspaceDir !== input.chainWorkspaceDir.trim()) throw new Error('delivery chain workspace path is invalid');
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(input.baseSha)) throw new Error('approved delivery base SHA is invalid');
   if (input.sourceTaskId !== null && !input.sourceTaskId.trim()) throw new Error('delivery worktree source task is invalid');
   if (input.executionDirectory !== undefined
@@ -125,39 +134,18 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
 
   const repoDir = input.repoDir;
   const canonicalRepoDir = await realpath(input.repoDir);
-  const repoRoot = await realpath((await git(canonicalRepoDir, ['rev-parse', '--show-toplevel'], input.signal)).trim());
   const commonGitDir = await realpath((await git(canonicalRepoDir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], input.signal)).trim());
-  if (executionMode === 'in-repo-worktree' && input.executionDirectory !== undefined) {
-    // Check the declared path before resolving it: a path outside
-    // <repo>/.worktree/<name> must be refused with that reason, not with an
-    // opaque filesystem error about a directory that may not exist yet.
-    const declared = relative(repoRoot, input.executionDirectory).split(sep);
-    if (declared.length !== 2 || declared[0] !== '.worktree'
-      || !declared[1] || declared[1] === '.' || declared[1] === '..') {
-      throw new Error('in-repo worktree execution directory must be exactly <repo>/.worktree/<name>');
-    }
-  }
   // The execution directory is the checkout that must hold the base commit.
   // For an initial delivery that is the approved checkout; for a rework it is
   // the source delivery directory, where the completed source D commit lives.
   const executionDir = input.executionDirectory === undefined
     ? canonicalRepoDir
     : await realpath(input.executionDirectory);
-  if (executionMode === 'in-repo-worktree') {
-    const rel = relative(repoRoot, executionDir);
-    const parts = rel.split(sep);
-    if (parts.length !== 2 || parts[0] !== '.worktree' || !parts[1] || parts[1] === '.' || parts[1] === '..') {
-      throw new Error('in-repo worktree execution directory must be exactly <repo>/.worktree/<name>');
-    }
-  } else if (executionDir !== repoRoot) {
-    // An initial delivery starts at the approved checkout, so its execution
-    // directory is the repository root. A rework continues on the source D
-    // delivery worktree, which is a registered linked worktree of the same
-    // repository. Nothing else may serve as the execution directory.
-    if (input.sourceTaskId === null
-      || !await isRegisteredLinkedWorktree(canonicalRepoDir, executionDir, input.signal)) {
-      throw new Error('checkout execution directory must equal the approved repository root');
-    }
+  // Any mode may bind any checkout of the same repository, but the execution
+  // directory must stay inside the chain workspace: a delivery can never
+  // anchor a directory outside the workspace the chain was granted.
+  if (!isPathInside(executionDir, input.chainWorkspaceDir)) {
+    throw new Error('delivery execution directory must be inside the chain workspace directory');
   }
   const executionCommonGitDir = await realpath((await git(executionDir, ['rev-parse', '--path-format=absolute', '--git-common-dir'], input.signal)).trim());
   if (executionCommonGitDir !== commonGitDir) {
@@ -177,7 +165,7 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   const status = await git(executionDir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], input.signal);
   if (Buffer.byteLength(status, 'utf8') !== 0) throw new Error('approved delivery checkout is dirty; commit or stash changes before D starts');
   if (input.existingAnchor) {
-    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, repoRoot, commonGitDir, branch, executionDir });
+    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, commonGitDir, branch, executionDir });
   }
   const statusBytes = Buffer.from('', 'utf8');
   return {
@@ -196,7 +184,7 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
 async function verifyPersistedAnchor(
   input: PrepareDeliveryWorktreeInput,
   anchor: RuntimeDeliveryAnchor,
-  expected: { repoDir: string; repoRoot: string; commonGitDir: string; branch: string; executionDir: string },
+  expected: { repoDir: string; commonGitDir: string; branch: string; executionDir: string },
 ): Promise<DeliveryWorktreeFields> {
   const identity = anchor.identity as RuntimeIdentity;
   const executionDirectoryKey: keyof RuntimeDeliveryAnchor = 'worktreeDir';
@@ -213,7 +201,7 @@ async function verifyPersistedAnchor(
   try { worktreeDir = await realpath(anchor[executionDirectoryKey]); }
   catch { throw new Error('persisted delivery worktree is unavailable'); }
   if (worktreeDir !== expected.executionDir) throw new Error('persisted delivery execution directory is not the approved execution directory');
-  const gitBinding = await checkWorktreeBinding({ targetRepoDir: expected.repoDir, worktreeDir });
+  const gitBinding = await checkWorktreeBinding({ targetRepoDir: expected.repoDir, worktreeDir, workspaceDir: input.chainWorkspaceDir });
   if (gitBinding.kind !== 'bound' || gitBinding.commonDir !== expected.commonGitDir) {
     throw new Error('persisted delivery worktree Git identity changed');
   }
@@ -239,37 +227,15 @@ async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<s
   return result.stdout;
 }
 
-/**
- * A linked worktree registered by the approved repository.
- *
- * A rework delivery continues on the source D delivery worktree. That
- * directory is only acceptable when Git itself lists it as a worktree of the
- * approved repository, so an arbitrary directory that merely shares the
- * repository identity can never serve as the execution directory.
- */
-async function isRegisteredLinkedWorktree(repoDir: string, worktreeDir: string, signal?: AbortSignal): Promise<boolean> {
-  const listing = await git(repoDir, ['worktree', 'list', '--porcelain'], signal);
-  for (const block of listing.split(/\n\s*\n/)) {
-    const path = block.split('\n').find(line => line.startsWith('worktree '))?.slice('worktree '.length);
-    if (!path) continue;
-    try {
-      if (await realpath(path) === worktreeDir) return true;
-    } catch { /* stale worktree entries are ignored */ }
-  }
-  return false;
-}
-
 async function gitExitCode(cwd: string, args: string[], signal?: AbortSignal): Promise<number> {
   return (await runGit(cwd, args, signal)).exitCode;
 }
 
 function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   assertNotCancelled(signal);
-  if (process.platform === 'win32') {
-    return Promise.reject(new Error('delivery worktree preparation requires supported process-group cancellation'));
-  }
   return new Promise((resolveResult, reject) => {
     const child = spawn('git', ['-C', cwd, ...args], {
+      env: worktreeGitEnv(),
       detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     const stdout: Buffer[] = [];
@@ -281,7 +247,19 @@ function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<{ ex
     const stop = (reason: string) => {
       if (stopped) return;
       stopped = reason;
-      if (child.pid) {
+      if (!child.pid) return;
+      if (process.platform === 'win32') {
+        // Windows has no Unix process groups: negative-PID signals are
+        // unsupported, so the spawned Git tree is stopped through taskkill.
+        const taskkill = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore', windowsHide: true,
+        });
+        const fallback = () => {
+          try { child.kill('SIGKILL'); } catch { /* the Git process already exited */ }
+        };
+        taskkill.once('error', fallback);
+        taskkill.once('close', code => { if (code !== 0) fallback(); });
+      } else {
         try { process.kill(-child.pid, 'SIGKILL'); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {

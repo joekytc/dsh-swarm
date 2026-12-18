@@ -60,6 +60,34 @@ describe('TaskDrawer', () => {
     expect(await screen.findByText('已提交继续请求，等待系统派发。')).toBeTruthy();
   });
 
+  it('keeps failed comments and sends edited continuation notes with a new request id', async () => {
+    const onComment = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(undefined);
+    const onAction = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ok: true });
+    renderDetail({ task: { ...task, status: 'interrupted' }, onComment, onAction,
+      continueAction: { target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'int' } });
+    fireEvent.click(screen.getByRole('tab', { name: '评论' }));
+    const comment = screen.getByLabelText('添加评论') as HTMLTextAreaElement;
+    fireEvent.change(comment, { target: { value: '补充事实' } });
+    fireEvent.keyDown(comment, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(comment, { key: 'Enter', shiftKey: true });
+    expect(onComment).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('发送评论'));
+    expect(await screen.findByText(/评论发送失败/)).toBeTruthy();
+    expect(comment.value).toBe('补充事实');
+    fireEvent.click(screen.getByText('发送评论'));
+    expect(await screen.findByText(/评论已发送/)).toBeTruthy();
+    expect(comment.value).toBe('');
+    expect(onAction).not.toHaveBeenCalled();
+    const note = screen.getByLabelText('续跑说明');
+    for (const value of ['先核对', '先核对两仓']) {
+      fireEvent.change(note, { target: { value } });
+      fireEvent.click(screen.getByText('继续'));
+      expect(onAction.mock.calls.at(-1)![0].continuationNote).toBe(value);
+      await screen.findByText(value === '先核对' ? /继续失败/ : /已提交继续请求/);
+    }
+    expect(onAction.mock.calls[0]![0].requestId).not.toBe(onAction.mock.calls[1]![0].requestId);
+  });
+
   it('reuses the request id after a continuation error', async () => {
     const onAction = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ ok: true });
     renderDetail({

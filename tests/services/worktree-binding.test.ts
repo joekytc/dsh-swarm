@@ -96,6 +96,17 @@ describe('checkWorktreeBinding', () => {
     });
   });
 
+  it('does not let inherited Git environment override the identity of an unrelated directory', async () => {
+    const other = join(root, 'other'); mkdirSync(other); git(other, 'init');
+    const previous = process.env.GIT_DIR;
+    try {
+      process.env.GIT_DIR = join(repo, '.git');
+      expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: other })).toMatchObject({ kind: 'bounce' });
+    } finally {
+      if (previous === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = previous;
+    }
+  });
+
   it('rejects a different repository', async () => {
     const other = join(root, 'other');
     mkdirSync(other);
@@ -103,6 +114,17 @@ describe('checkWorktreeBinding', () => {
     expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: other })).toMatchObject({
       kind: 'bounce', reason: expect.stringContaining('repository mismatch'),
     });
+  });
+
+  it('bounces a worktree outside the declared chain workspace', async () => {
+    const inside = join(repo, 'inside-wt');
+    git(repo, 'worktree', 'add', '-b', 'inside', inside);
+    expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: inside, workspaceDir: repo }))
+      .toMatchObject({ kind: 'bound', workdir: realpathSync(inside) });
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    expect(await checkWorktreeBinding({ targetRepoDir: repo, worktreeDir: outside, workspaceDir: repo }))
+      .toMatchObject({ kind: 'bounce', reason: expect.stringContaining('outside chain workspace') });
   });
 
   it('reports unresolved target without falling back to the worktree', async () => {

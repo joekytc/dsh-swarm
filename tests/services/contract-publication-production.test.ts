@@ -276,8 +276,8 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
     root, wiki, publication, artifacts, agent,
     completionSchema: tools.get('kanban_complete')!.parameters.properties.metadata!,
     completionDescriptor: () => tools.get('kanban_completion_descriptor')!.execute({}, { agent }),
-    publish: async (content: string) => await tools.get('local_w_write')!.execute({
-      pagePath: 'model-supplied.md', content,
+    publish: async (content: string, pagePath = 'model-supplied.md') => await tools.get('local_w_write')!.execute({
+      pagePath, content,
     }, { agent }) as PublishedToolReceipt,
     complete: (metadata: unknown) => tools.get('kanban_complete')!.execute({
       taskId: fixture.task.id, summary: 'published from the trusted tool receipt', metadata,
@@ -405,9 +405,18 @@ describe('trusted v2 publication coordinator', () => {
   it.each(['w2', 'w3'] as const)('completes %s from the durable receipt without a model echo', async phase => {
     const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
     const tools = await localPublicationTools(fixture);
+    const before = await fixture.service.preflightCompletion(fixture.task.id, {
+      summary: 'waiting for publication', metadata: {}, completedAt: Date.now(),
+    }, 'w', { boundTaskId: fixture.task.id });
+    expect(before.errors).toEqual(expect.arrayContaining([expect.objectContaining({
+      path: 'contract.publication', fix: expect.stringContaining('publicationAction'),
+    })]));
+    expect(before.errors.some(error => error.fix.includes('Add metadata.publication'))).toBe(false);
     const receipt = await tools.publish('# published without a complete echo\n');
     const descriptor = await tools.completionDescriptor() as { role: string; properties: Record<string, unknown>; required: string[] };
     expect(descriptor.role).toBe(phase);
+    expect(descriptor).toMatchObject({ readyToComplete: true });
+    expect((descriptor as Record<string, unknown>).skeleton).toEqual({});
     expect(tools.completionSchema.additionalProperties).toBe(false);
     expect(Object.keys(tools.completionSchema.properties ?? {}).sort()).toEqual(Object.keys(descriptor.properties).sort());
     expect(descriptor.required).toEqual([]);
@@ -420,6 +429,24 @@ describe('trusted v2 publication coordinator', () => {
       page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication,
     });
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
+  });
+
+  it('recovers W2 on the same card when no page path exists before first publication', async () => {
+    const fixture = await w2Fixture();
+    const tools = await localPublicationTools(fixture);
+    await expect(tools.completionDescriptor()).resolves.toMatchObject({
+      systemFacts: { publication: null, publicationAction: expect.stringContaining('pagePath=auto') },
+    });
+    await expect(tools.complete({})).rejects.toThrow(/recovery:completion-preflight-failed[\s\S]*pagePath=auto/);
+    const receipt = await tools.publish('# adopted plan', 'auto');
+    expect(receipt.page_path).toMatch(/^wiki[/]sources[/]/);
+    await expect(tools.completionDescriptor()).resolves.toMatchObject({
+      systemFacts: { publicationAction: expect.stringContaining('不重发'), publication: { pagePath: receipt.page_path } },
+    });
+    await tools.complete({});
+    const state = fixture.service.snapshotSync();
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('done');
+    expect(state.contracts!.publications.size).toBe(1);
   });
 
   it('rejects W completion without a publication or with a false echoed receipt', async () => {

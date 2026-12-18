@@ -21,8 +21,8 @@ async function fixture() {
   git(repoDir, 'add', 'README.md');
   git(repoDir, 'commit', '--quiet', '-m', 'baseline');
   const baseSha = git(repoDir, 'rev-parse', 'HEAD');
-  const input = { chainId: 'ch_resume', taskId: 't_resume', repoDir, targetBranch: 'main',
-    storageDir: join(root, 'storage'), baseSha, sourceTaskId: null };
+  const input = { chainId: 'ch_resume', taskId: 't_resume', repoDir, chainWorkspaceDir: repoDir,
+    targetBranch: 'main', storageDir: join(root, 'storage'), baseSha, sourceTaskId: null };
   const identity: RuntimeIdentity = { target: { kind: 'task', chainId: input.chainId, taskId: input.taskId },
     roundId: 'round-1', attemptId: 'attempt-1', sessionId: 'kbn-t_resume' };
   const anchor: RuntimeDeliveryAnchor = { ...await prepareDeliveryWorktree(input), identity,

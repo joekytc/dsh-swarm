@@ -4,9 +4,10 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { KanbanService } from '../domain/kanban-service.js';
 import { can } from '../domain/permissions.js';
-import type { SpecCardSections } from '../domain/types.js';
+import type { BoardState, SpecCardSections } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 import { preflightTddPlan, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
+import { resolveApprovedRepoBindings } from '../domain/contract-policy.js';
 
 function guard(action: Parameters<typeof can>[0], caller: ToolCaller) {
   if (!can(action, caller.actor, null)) throw new Error('permission denied: ' + action);
@@ -32,6 +33,56 @@ function validateSections(sections: unknown): string[] {
     else if (s[key]!.some((v) => typeof v !== 'string')) errors.push(`sections.${key} must be string[]`);
   }
   return errors;
+}
+
+/**
+ * TDD preflight scans the approved primary repository (the active policy's
+ * RepoBinding); a chain without an active policy falls back to the spec card
+ * workspace.
+ */
+function primaryRepoDir(state: BoardState, chainId: string, fallback: string): string {
+  const active = state.contracts?.active.get(chainId);
+  const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+  return policy?.body.repo.repoDir ?? fallback;
+}
+
+function resolveBaselineBranch(state: BoardState, chainId: string, card: { baselineRef?: string | null; targetBranch: string | null }): string | null {
+  const active = state.contracts?.active.get(chainId);
+  const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+  return policy?.body.repo.baseBranch ?? card.baselineRef ?? card.targetBranch ?? null;
+}
+
+type SpecCardPreflightTarget = { repoDir: string; baseBranch: string | null; baseline?: { ref: string; sha: string } };
+
+function approvedPreflightTargets(state: BoardState, chainId: string, card: { baselineRef?: string | null; baselineSha?: string | null; targetBranch: string | null }, fallback: string): SpecCardPreflightTarget[] {
+  const bindings = resolveApprovedRepoBindings(state, chainId);
+  if (bindings.length <= 1) return [{ repoDir: primaryRepoDir(state, chainId, fallback), baseBranch: resolveBaselineBranch(state, chainId, card), baseline: card.baselineSha && card.baselineRef ? { ref: card.baselineRef, sha: card.baselineSha } : undefined }];
+  return bindings.map((binding, index) => ({
+    repoDir: binding.repoDir,
+    baseBranch: binding.baseBranch?.trim() ?? binding.targetBranch.trim(),
+    baseline: index === 0 && card.baselineSha && card.baselineRef
+      ? { ref: card.baselineRef, sha: card.baselineSha }
+      : binding.baselineSha ? { ref: binding.baseBranch?.trim() ?? binding.targetBranch.trim(), sha: binding.baselineSha } : undefined,
+  }));
+}
+
+async function runSpecCardPreflights(
+  state: BoardState, chainId: string, card: { baselineRef?: string | null; baselineSha?: string | null; targetBranch: string | null }, fallback: string,
+  tddPlan: unknown, run: typeof preflightTddPlan,
+): Promise<Array<{ repoDir: string; result: TddPlanPreflightResult }>> {
+  const results: Array<{ repoDir: string; result: TddPlanPreflightResult }> = [];
+  for (const target of approvedPreflightTargets(state, chainId, card, fallback)) {
+    const result = await run(target.repoDir, target.baseBranch, tddPlan, target.baseline);
+    if (!result.ok) {
+      const unavailableAllowed = (tddPlan as { mode?: string } | null)?.mode === 'unavailable' && result.code === 'tdd-runner-undetermined' && result.scan?.complete === true;
+      if (!unavailableAllowed) {
+        if (result.code === 'tdd-scan-incomplete') throw new Error(`[tdd-scan-incomplete] ${target.repoDir}: ${result.reason}. Scan: ${JSON.stringify(result.scan)}. Resolve read/enumeration failures and retry; this result cannot be confirmed.`);
+        throw new Error(`[tdd-plan-preflight] ${target.repoDir}: ${result.code ?? 'failed'} — ${result.reason}. Provide a runnable plan for every approved repository and retry; this card was not amended.`);
+      }
+    }
+    results.push({ repoDir: target.repoDir, result });
+  }
+  return results;
 }
 
 /** 规格卡工具工厂：主会话（human）专属——编辑/批准仅 human；查看任意角色可读。 */
@@ -105,11 +156,12 @@ export function buildSpecCardTools(
         if (!card) throw new Error('unknown spec card: ' + args.cardId);
         const chain = state.chains.get(card.chainId);
         if (!chain?.workspaceDir) throw new Error('TDD preflight requires the spec card target workspace');
-        const baseline = card.baselineSha && card.baselineRef
-          ? { ref: card.baselineRef, sha: card.baselineSha }
-          : undefined;
-        const result = await runTddPreflight(chain.workspaceDir, card.targetBranch ?? null, args.tddPlan, baseline);
-        return { ...result, cardId: card.id, currentRevision: card.tddPlanRevision ?? 0 } as unknown as JsonValue;
+        const perRepo = await runSpecCardPreflights(state, card.chainId, card, chain.workspaceDir, args.tddPlan, runTddPreflight);
+        const result = perRepo[0]!.result;
+        return { ...result, cardId: card.id, currentRevision: card.tddPlanRevision ?? 0,
+          perRepo: perRepo.map(entry => ({ repoDir: entry.repoDir, ok: entry.result.ok,
+            code: entry.result.ok ? null : entry.result.code ?? null,
+            reason: entry.result.ok ? null : entry.result.reason ?? null })) } as unknown as JsonValue;
       },
     }),
     defineTool({
@@ -137,10 +189,9 @@ export function buildSpecCardTools(
         if (card.status !== 'approved' || (card.tddPlanRevision ?? 0) !== args.expectedRevision || chain.specCardId !== card.id || chain.status !== 'executing') throw new Error('stale or unapproved TDD card context');
         const checked = validateTddPlan(args.tddPlan);
         if (!checked.ok) throw new Error('invalid tdd plan: ' + checked.errors.join('; '));
-        const preflight: TddPlanPreflightResult = await runTddPreflight(chain.workspaceDir, card.targetBranch ?? null, args.tddPlan, baseline);
+        const perRepoPreflight = await runSpecCardPreflights(state, card.chainId, card, chain.workspaceDir, args.tddPlan, runTddPreflight);
+        const preflight: TddPlanPreflightResult = perRepoPreflight[0]!.result;
         if (checked.value.mode === 'unavailable' && preflight.ok) throw new Error('unavailable requires a complete unresolved scan before UI approval');
-        if (!preflight.ok && preflight.code === 'tdd-scan-incomplete') throw new Error(`[tdd-scan-incomplete] ${preflight.reason}. Scan: ${JSON.stringify(preflight.scan)}. Resolve read/enumeration failures and retry; this result cannot be confirmed.`);
-        if (!preflight.ok && !(checked.value.mode === 'unavailable' && preflight.code === 'tdd-runner-undetermined' && preflight.scan?.complete === true)) throw new Error(`TDD plan amendment rejected by preflight [${preflight.code}]: ${preflight.reason}`);
         if (!args.reason.trim()) throw new Error('TDD plan amendment reason required');
         const approval = await requestTddPlanConfirmation(userQuestions, { plan: checked.value, context: {
           kind: 'spec-card', chainId: chain.id, specCardId: card.id, revision: args.expectedRevision,
@@ -157,8 +208,8 @@ export function buildSpecCardTools(
           exec?.signal?.throwIfAborted();
         };
         await assertApprovedContext();
-        const recheck = await runTddPreflight(chain.workspaceDir, card.targetBranch ?? null, args.tddPlan, baseline);
-        if (JSON.stringify(recheck) !== JSON.stringify(preflight)) throw new Error('TDD preflight changed after approval; rerun confirmation');
+        const perRepoRecheck = await runSpecCardPreflights(state, card.chainId, card, chain.workspaceDir, args.tddPlan, runTddPreflight);
+        if (perRepoRecheck.length !== perRepoPreflight.length || perRepoRecheck.some((entry, index) => entry.repoDir !== perRepoPreflight[index]!.repoDir || JSON.stringify(entry.result) !== JSON.stringify(perRepoPreflight[index]!.result))) throw new Error('TDD preflight changed after approval; rerun confirmation');
         await assertApprovedContext();
         const amended = await service.amendSpecCardTddPlan(
           card.id, args.expectedRevision, args.tddPlan, args.reason.trim(), caller.actor,

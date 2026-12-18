@@ -1,8 +1,9 @@
+import { planningDirtyFiles } from '../services/planning-dirty-files.js';
 import { PlanningPolicyApprovalContinuationStore, type UserQuestionsLike as TddUserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { WaiverAgents } from '../services/review-waiver.js';
 import { resolveCaller, type ToolExecContext } from './tool-caller.js';
 import type { Context } from '@deepseek-ai/cordis';
-import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
+import { defineTool, ToolArgsError, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { scopeOf, scopeParentOf } from '@deepseek-ai/dsh-scope';
 import { clearToolCallSession, guardToolDefinition } from './tool-call-guard.js';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
@@ -10,7 +11,10 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { approvedRepoBindings } from '../domain/contract-policy.js';
+import { checkRegisteredWorktree } from '../services/worktree-binding.js';
+import { approvedWorktreePath } from '../services/worktree-bootstrap.js';
 import type { PrefixRoutes } from '../config.js';
 import { KanbanProvider } from '../services/kanban-provider.js';
 import { preflightTddPlan } from '../services/tdd-plan-preflight.js';
@@ -24,11 +28,11 @@ import { recallMemoryIndex, searchChecklists } from '../wiki/memory-recall.js';
 import { buildPlanningGuidance } from '../routes/planning-driver.js';
 import { detectDefaultBranch } from '../dispatcher/git-default-branch.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from '../dispatcher/workspace-attach.js';
-import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
+import { planningRepoSlugs, resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
 import { activeSessionPresetOf, sessionPresetOf } from '../dispatcher/session-preset.js';
-import { checklistIdentityOf, checklistMatchesRequest, parseChecklistJson, formatChecklistBody, unresolvedPrdErrors, type ChecklistIdentity, type PlanningChecklist } from '../domain/planning-checklist.js';
-import { requestPlanningStart, verifyPlanningStart, planningDraftSnapshot } from '../services/planning-start-confirmation.js';
+import { checklistIdentityOf, checklistMatchesRequest, parseChecklistJson, formatChecklistBody, resolveChecklistBaseBranch, unresolvedPrdErrors, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { requestPlanningStart, inspectPlanningStart, planningDraftSnapshot } from '../services/planning-start-confirmation.js';
 import { replaceTemporaryChecklist, withPlanningChecklistWrite } from '../services/planning-checklist-io.js';
 import { buildPlanningPolicyCandidate } from '../domain/planning-policy-candidate.js';
 import { lstat, readFile } from 'node:fs/promises';
@@ -89,6 +93,9 @@ export const KANBAN_HANDOFF_RULE = (routes: PrefixRoutes, opts?: { swarm?: boole
 - 你是计划者：只做需求澄清（grill-me）与最终收尾汇报；绝不执行任务本身。
 - 最高护栏：只读仓库——禁止 git 操作、禁止 write/edit 任何仓库源码；只允许写 KB（planning_checklist_save）与临时目录兜底。
 ${confirmLine}
+- 多子仓工作区：把规划调研确认的目标仓绝对路径按交付顺序写入 planning_checklist_save 的 draft.repoPaths；第一项是主仓，其余是附加交付；不要依赖字母序探测。
+- 工作树：按用户指定的目录逐仓填写 draft.targetRepos[].executionDir（工作区内绝对路径或相对工作区的路径），自定义路径时省略 executionMode 和 worktreeName。未指定位置且交付分支不同于基线分支时，默认使用工作区下 .worktree/仓库名/分支名（斜杠替换为短横线）。由系统审批后创建、绑定、复用或迁移；不要自行执行 Git 写操作。
+- 分支语义：baseBranch 是检出基准，targetBranch 是交付分支，mergeTarget 是合入目标；mergeTarget: null 表示不合入，此时 featurePushRequired 必须为 false。仓库 HEAD 仅是 baseBranch 候选，须按用户确认填写，不作为交付分支或合入目标。
 - 测试方向：记录用户验收要求及现有测试方法。系统只读核对仓库基线与 runner 来源。没有可核实的方法时记录原因和证据，待补齐再发起开工确认。文件级验证方案由 P 制定，D 执行并留证。
 - 运行中测试方法调整：D 按项目已有规范在原卡选择受控方法并留证；命令或 runner 变化不单独要求重新批准。环境问题多次尝试仍无法推进时按运行时中继处理。
 - 运行中真实目标、验收、权限或依赖偏离：仅当看到原 D 卡的持久修订候选时，调用 kanban_approve_tdd_revision；工具会在本会话通过 Ask Me 展示差异和证据，取得用户明确确认后尝试同卡续跑。不得替用户作决定、重开需求链或另建 D 卡；确认和实际恢复分别以工具回执为准。
@@ -170,21 +177,40 @@ const ambiguousRecovery = (routes: PrefixRoutes, candidates: string[]): JsonValu
   guidance: RECOVERY_AMBIGUOUS_GUIDANCE(routes, candidates),
 } as unknown as JsonValue);
 
-function planningDirtyFiles(repoDir: string): string[] | null {
-  try {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-    env.GIT_OPTIONAL_LOCKS = '0';
-    const status = execFileSync('git', ['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--no-renames'], {
-      cwd: repoDir, env, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    return [...new Set(status.split('\0').filter(Boolean).map(line => line.slice(3)))].sort();
-  } catch {
-    return null;
-  }
-}
+
 
 function dirtyFileDigest(files: readonly string[]): string {
   return canonicalDigest([...files].sort());
+}
+
+async function verifyPlanningDirtyState(checklist: PlanningChecklist, repoDir: string, expected: readonly string[], signal?: AbortSignal, movedFrom?: string): Promise<void> {
+  const dirty = planningDirtyFiles(repoDir);
+  if (!dirty && repoDir === checklist.manifest.repo.localPath && !checklist.policyCandidate?.repo.baselineSha) return; // A greenfield primary has no Git status.
+  if (dirty && dirtyFileDigest(dirty) === dirtyFileDigest(expected)) return;
+  // A failed later binding can leave an approved linked worktree under this checkout.
+  // Exclude only that subtree on resume. Git otherwise collapses all siblings to .worktree/.
+  const policy = checklist.startApprovalRef && checklist.executionContract?.policy.body;
+  const binding = policy && approvedRepoBindings(policy).find(repo => repo.repoDir === repoDir);
+  const execution = binding && approvedWorktreePath(binding);
+  if (dirty && binding && execution) {
+    const path = relative(repoDir, execution);
+    const nested = path && path !== '..' && !path.startsWith('..' + sep);
+    const registration = await checkRegisteredWorktree({
+      targetRepoDir: repoDir, worktreeDir: execution, targetBranch: binding.targetBranch,
+      baseBranch: binding.baseBranch, executionMode: binding.executionMode,
+      executionDir: execution, worktreeName: binding.worktreeName, signal,
+    });
+    if (registration.kind === 'registered' && registration.workdir === execution && registration.branch === binding.targetBranch) {
+      const remaining = nested ? planningDirtyFiles(repoDir, path) : dirty;
+      if (remaining && dirtyFileDigest(remaining) === dirtyFileDigest(expected)) return;
+      // Moving the last linked checkout out of the repo removes its untracked directory entry.
+      if (remaining && movedFrom && relative(repoDir, movedFrom).startsWith('.worktree' + sep)) {
+        const absent = await lstat(movedFrom).then(() => false, error => error.code === 'ENOENT');
+        if (absent && dirtyFileDigest(remaining) === dirtyFileDigest(expected.filter(file => file !== '.worktree/'))) return;
+      }
+    }
+  }
+  throw new Error('planning-dirty-state-changed');
 }
 
 const confirmationConflictRecovery = (routes: PrefixRoutes, candidates: string[]): JsonValue => ({
@@ -239,9 +265,49 @@ function resolveRemoteChecklistRef(
   return { pagePath, canonicalPath: `projects/${pagePath.slice(pagePrefix.length)}` };
 }
 
+/** Planning tools retired in 0.5.4: the old prefetch subagent was replaced by the official parent->child->parent research tools (planning_research_code / planning_research_doc / planning_research_web). */
+const RETIRED_PLANNING_TOOLS = ['planning_prefetch', 'planning_prd_collect'] as const;
+
+export const RETIRED_PLANNING_TOOL_RECOVERY =
+  'planning_prefetch and planning_prd_collect were retired in 0.5.4. Recovery: upgrade dsh-swarm to >=0.5.4 and clean the residual persona registration (stale installed lib or leftover persona asset). Official research flow: parent agent -> planning_research_code / planning_research_doc / planning_research_web official subagents -> parent planning_checklist_save.';
+
+/** Fail-closed assembly self-check: refuse a main-session tool surface that still exposes retired planning tools. */
+export function assertNoRetiredPlanningTools(names: readonly string[]): void {
+  const hits = RETIRED_PLANNING_TOOLS.filter((name) => names.includes(name));
+  if (hits.length > 0) {
+    throw new Error(`fail-closed: retired planning tool(s) still visible at main-session tool assembly: ${hits.join(', ')}. ${RETIRED_PLANNING_TOOL_RECOVERY}`);
+  }
+}
+
+const CONTINUE_AUTH = '请由链所属原主会话用户核对当前中断，亲自发送 /kanban-continue <chainId> task <taskId> interruption <interruptionId>（阶段用 phase <phase> 替代 task <taskId>）。缺少当前 RPC 或匹配调用时停止，禁止代发或重放。';
+const CONTINUE_RECOVERY = {
+  'permission-denied': CONTINUE_AUTH,
+  'historical-target': '历史链只读，停止续跑。',
+  'terminal-target': '目标已是终态，停止续跑。',
+  'real-blocker': '交由人工在看板核对依赖并正式处置阻塞；停止续跑，不用 continue 代替解锁。',
+  'activity-unknown': '请宿主管理员核实旧会话、终端、作业和子代理是否已停止；活动不明时停止续跑。',
+  'stale-interruption': '旧中断已失效，停止重放。',
+  'ambiguous-target': '目标不唯一，停止并请用户确认任务或阶段。',
+  unavailable: '目标或运行证据不可用，停止并请管理员核对宿主与看板。',
+};
+
+// Decorate only main-session definitions, inside schema validation and call budgets.
+function withMainRecovery(tool: ToolDefinition): ToolDefinition {
+  return { ...tool, async execute(args, exec) {
+    try { return await tool.execute(args, exec); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof ToolArgsError || exec?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
+      const hint = message.startsWith('permission denied') ? CONTINUE_AUTH
+        : '续跑结果未知，先查 kanban_chain 和 kanban_show 的运行状态并核对旧会话；停止重放。';
+      throw new Error(message + '；' + hint, { cause: error });
+    }
+  } };
+}
+
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
- *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
+ *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + 装配期退役自检双保险）。 */
 export function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider, deps: MainSessionToolsDeps = {}): void {
   const globalRegistry = ctx.get('tools') as { register(def: unknown): () => void } | undefined;
   if (!globalRegistry) return; // 测试裸 Context 无 tools 服务，跳过注册
@@ -300,7 +366,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       policyApprovalContinuations.clear();
     });
   }
-  registry.register(defineTool({
+  registry.register(withMainRecovery(defineTool({
     name: 'kanban_continue',
     description: 'Continue one interrupted V2 target only after the user sends the exact command `/kanban-continue <chainId> task <taskId> interruption <interruptionId>` or `/kanban-continue <chainId> phase <p|pt|w2|d|dt|w3> interruption <interruptionId>`. An optional second line may be `NOTE: <continuation note>`. Never call this in response to a question about why work stopped. The tool accepts no target or actor arguments; it verifies the current raw user RPC and matching host tool call.',
     parameters: {},
@@ -328,9 +394,14 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         jobs: ctx.get('jobs') as RuntimeQuiescenceHost['jobs'],
         subagents: ctx.get('subagents') as RuntimeQuiescenceHost['subagents'],
       };
-      return await runtimeControlFor(service).continueFromMainUser(proof, continueHost) as unknown as JsonValue;
+      const result = await runtimeControlFor(service).continueFromMainUser(proof, continueHost);
+      if (result.ok) return result as unknown as JsonValue;
+      const guidance = result.code === 'permission-denied' ? CONTINUE_AUTH
+        : '从看板、kanban_chain 或任务 kanban_show 核对当前中断。' + CONTINUE_RECOVERY[result.code]
+          + (['historical-target', 'terminal-target', 'real-blocker'].includes(result.code) ? '' : '仅确认仍可继续且旧活动已停止后，由原主会话用户针对当前中断重新发令。');
+      return { ...result, guidance } as unknown as JsonValue;
     },
-  }));
+  })));
   // 链级人工验收入口（Task 8A）。看板与对话共用同一提交服务：讨论草稿只留痕，
   // 显式提交一批问题才建一组返工 D 与 DT 复审，全部必验项通过才记录接受。
   // 模型自称"用户已通过"不是凭据：工具只接受顶层人工会话，且服务层再校验一次。
@@ -769,11 +840,12 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     kbMode: configProvider.mode, // 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/）
     prefixRoutes: configProvider.getEffective().prefixRoutes,
     memoryEnabled: configProvider.getEffective().memory?.enabled ?? true,
+    resolvePrimaryRepoDir: () => planningBySession.get('session_main')?.checklist?.manifest.repo.localPath,
     resolveWorkspaceDir(exec) {
       const captured = planningBySession.get('session_main')?.workspaceDir ?? null;
       const current = (exec?.agent?.session?.header as { cwd?: string } | undefined)?.cwd;
-      if (captured && current && resolvePlanningRepoTarget(current, captured).kind !== 'resolved') {
-        throw new Error('[workspace-mismatch] Capture the repository from the current session before saving');
+      if (captured && current && captured !== current && resolvePlanningRepoTarget(current, captured).kind !== 'resolved') {
+        throw new Error('[workspace-mismatch] Capture the repository from the current session before saving. Recovery: keep the original /plan workspace and pass draft.repoPaths from planning research (first = primary), or rerun /plan from that repository.');
       }
       return captured;
     },
@@ -800,7 +872,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       restoreRef: { type: 'string', description: 'Exact saved KB pagePath, same-origin #/page link to a current-repository checklist, or temporary checklist reference; openspec only' } },
     output: { schema: { type: 'json' }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }] },
     async execute(args: { message: string; intent?: string; restoreRef?: string }, exec?: { agent?: { session?: SessionLike }; signal?: AbortSignal }) {
-      if (caller(exec).actor !== 'human') throw new Error('permission denied: kanban_route');
+      if (caller(exec).actor !== 'human') throw new Error('permission denied: kanban_route；仅顶层主会话用户可发起，当前角色停止。');
       // intent 路径（蜂群模式）：handler 内部会重 parsePrefix(message)，无前缀 message
       // 会判成 none —— 因此 intent 命中时合成「前缀 + rest」消息再进 handler；handler 零改动、
       // 前缀路径零感知。intent 优先于 message 前缀；非法 intent 回退 parsePrefix（none 兜底）。
@@ -889,7 +961,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         }
         // 闸2：清单落库的仓库与当前工作区不一致 → 硬拦不建链（KB 页路径带 repoSlug 维度的前提是链与工作区同源）
         const localPath = pctx.checklist.manifest.repo.localPath;
-        let targetWorkspaceDir = pctx.workspaceDir;
+        const targetWorkspaceDir = pctx.workspaceDir;
         if (targetWorkspaceDir) {
           const target = resolvePlanningRepoTarget(targetWorkspaceDir, localPath);
           if (target.kind === 'rejected') {
@@ -900,10 +972,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
               error: `[workspace-mismatch] ${target.reason}.${expected}${actual} 请在目标仓库工作区内重新执行 ${configProvider.getEffective().prefixRoutes.plan} 重新澄清落库后再 ${configProvider.getEffective().prefixRoutes.openspec}（不可跳过）。`,
             } as unknown as JsonValue;
           }
-          targetWorkspaceDir = target.targetDir;
         }
         const temporary = isTemporaryChecklistRef(pctx.checklistRef, `${tmpdir()}/dsh-swarm-checklists`);
-        const readbackRepoSlug = buildRepoSlug(targetWorkspaceDir ?? localPath);
+        const readbackRepoSlug = buildRepoSlug(localPath);
         const readbackConfig = {
           baseUrl: wiki.baseUrl, repoSlug: readbackRepoSlug,
           pagePrefix: configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/',
@@ -927,7 +998,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           }
           const parsed = parseChecklistJson(text).checklist;
           if (!parsed) throw new Error('saved-checklist-invalid');
-          if (resolvePlanningRepoTarget(targetWorkspaceDir, parsed.manifest.repo.localPath).kind !== 'resolved') throw new Error('workspace-mismatch');
+          if (parsed.manifest.repo.localPath !== localPath || resolvePlanningRepoTarget(targetWorkspaceDir, localPath).kind !== 'resolved') throw new Error('workspace-mismatch');
           return { parsed, text };
         };
         let selected = pctx.checklist;
@@ -935,16 +1006,17 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           try { selected = (await readCurrent()).parsed; }
           catch (error) {
             return { kind: 'openspec', approved: false, reason: error instanceof Error ? error.message : 'checklist-read-failed',
-              guidance: '无法重新读取选定清单。请核对恢复引用与当前仓库。' };
+              guidance: '核对原清单引用、当前仓库与存储权限；恢复原件后在原会话重试一次，仍失败就停止并报告，不要覆盖清单。' };
           }
           if (canonicalDigest(planningDraftSnapshot(selected)) !== canonicalDigest(planningDraftSnapshot(pctx.checklist)) && selected.status !== 'draft') {
-            return { kind: 'openspec', approved: false, reason: 'saved-checklist-changed' };
+            return { kind: 'openspec', approved: false, reason: 'saved-checklist-changed',
+              guidance: '原清单已变更，停止重放旧审批；请用户核对原引用和最新内容，重新确认后再启动。' };
           }
         }
         const input: OpenspecPlanningInput = { workspaceDir: targetWorkspaceDir, checklist: selected, checklistRef: pctx.checklistRef, requirementName: pctx.requirementName };
         const owner = planningSessionPrincipal(exec);
         const admissionMode = configProvider.getEffective().contracts?.v2Admission ?? 'closed';
-        const executionFacts = async (checklist: PlanningChecklist) => {
+        const executionFacts = async (checklist: PlanningChecklist, moves: Readonly<Record<string, string>> = {}) => {
           if (caller(exec).actor !== 'human' || planningSessionPrincipal(exec) !== owner) throw new Error('permission-denied');
           const currentMode = configProvider.getEffective().contracts?.v2Admission ?? 'closed';
           if (currentMode !== admissionMode) throw new Error('planning-start-stale');
@@ -953,16 +1025,23 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             || (checklist.hardMcpDependencies ?? []).some(id => !live.mcpServers.includes(id))) throw new Error('capability-required');
           const headerWorkspace = exec?.agent?.session?.header?.cwd ?? targetWorkspaceDir;
           if (resolvePlanningRepoTarget(headerWorkspace, checklist.manifest.repo.localPath).kind !== 'resolved') throw new Error('workspace-mismatch');
-          const dirtyFiles = planningDirtyFiles(checklist.manifest.repo.localPath);
-          if (dirtyFiles && dirtyFileDigest(dirtyFiles)
-            !== dirtyFileDigest(checklist.manifest.repo.dirtyFiles ?? [])) throw new Error('planning-dirty-state-changed');
+          await verifyPlanningDirtyState(checklist, checklist.manifest.repo.localPath, checklist.manifest.repo.dirtyFiles ?? [], exec?.signal, moves[checklist.manifest.repo.localPath]);
           const evidence = await verifyPlanningEvidence(checklist.manifest.repo.localPath, checklist.manifest);
           if (evidence.issues.length) throw new Error('planning-evidence-changed');
-          return { live, preflight: await preflightTddPlan(checklist.manifest.repo.localPath, checklist.targetBranch ?? null, checklist.tddPlan) };
+          const additional = [];
+          for (const repo of checklist.targetRepos?.slice(1) ?? []) {
+            const target = resolvePlanningRepoTarget(headerWorkspace, repo.path);
+            if (target.kind !== 'resolved' || target.targetDir !== repo.path) throw new Error('workspace-mismatch');
+            await verifyPlanningDirtyState(checklist, repo.path, repo.dirtyFiles ?? [], exec?.signal, moves[repo.path]);
+            const check = await preflightTddPlan(repo.path, repo.baseBranch, checklist.tddPlan);
+            if (!check.ok || !check.baseline || check.baseline.sha !== repo.baselineSha) throw new Error('planning-baseline-review-required');
+            additional.push(check);
+          }
+          return { live, additional, preflight: await preflightTddPlan(checklist.manifest.repo.localPath, resolveChecklistBaseBranch(checklist), checklist.tddPlan) };
         };
         const restoreStart = async (current: OpenspecPlanningInput) => {
           if (!deps.contractArtifactStore || !current.checklist.startApprovalRef) return null;
-          return verifyPlanningStart({ store: deps.contractArtifactStore, startRef: current.checklist.startApprovalRef,
+          return inspectPlanningStart({ store: deps.contractArtifactStore, startRef: current.checklist.startApprovalRef,
             checklist: current.checklist, checklistRef: current.checklistRef, sessionId: owner });
         };
         const confirmDraft = async (current: OpenspecPlanningInput, renew = false) => {
@@ -972,7 +1051,8 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             const { parsed: saved, text: sourceText } = await readCurrent();
             if (saved.startApprovalRef && !renew) {
               const proof = await restoreStart({ ...current, checklist: saved });
-              if (proof && canonicalDigest(planningDraftSnapshot(saved)) === canonicalDigest(planningDraftSnapshot(current.checklist))) {
+              if (!proof || 'failure' in proof) return { ok: false as const, reason: 'start-approval-invalid', failure: proof?.failure ?? 'artifact-unavailable' };
+              if (canonicalDigest(planningDraftSnapshot(saved)) === canonicalDigest(planningDraftSnapshot(current.checklist))) {
                 return { ok: true as const, checklist: saved, proof };
               }
             }
@@ -1006,7 +1086,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             const candidate = { ...proposed, repo: { ...proposed.repo, baselineSha } };
             refreshed.policyCandidate = candidate;
             const approved = await requestPlanningStart({ checklist: refreshed, checklistRef: current.checklistRef, sessionId: owner,
-              policyCandidate: candidate, store: deps.contractArtifactStore, userQuestions,
+              policyCandidate: candidate, workspaceDir: current.workspaceDir ?? undefined, store: deps.contractArtifactStore, userQuestions,
               execution: { agent: exec?.agent, signal: exec?.signal },
               impact: { tddPlan: saved.tddPlan ?? null, tddPreflight: before, runnerScanArtifact: null,
                 capabilities: saved.capabilities, capabilityActions: [], targetBranch: saved.targetBranch ?? null } });
@@ -1019,16 +1099,21 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             }
             const checkpoint = { ...approved.checklist, startApprovalRef: approved.startRef };
             const body = formatChecklistBody(checkpoint);
+            let stage: 'readback-unavailable' | 'write-uncertain' = 'readback-unavailable';
             const readback = await withPlanningChecklistWrite(current.checklistRef, async () => {
               if (exec?.signal?.aborted || (await readCurrent()).text !== sourceText) return null;
+              stage = 'write-uncertain';
               if (temporary) await replaceTemporaryChecklist(current.checklistRef, body, exec?.signal);
               else await wikiForRef(current.checklistRef).write(current.checklistRef, body, exec?.signal);
+              stage = 'readback-unavailable';
               return (await readCurrent()).parsed;
-            });
+            }).catch(() => ({ failure: stage }));
+            if (exec?.signal?.aborted) return { ok: false as const, reason: 'cancelled' };
+            if (readback && 'failure' in readback) return { ok: false as const, reason: 'planning-start-readback-invalid', failure: readback.failure };
             if (!readback) return { ok: false as const, reason: 'planning-start-stale' };
-            if (!readback.startApprovalRef || canonicalDigest(readback.startApprovalRef) !== canonicalDigest(approved.startRef)) return { ok: false as const, reason: 'planning-start-readback-invalid' };
+            if (!readback.startApprovalRef || canonicalDigest(readback.startApprovalRef) !== canonicalDigest(approved.startRef)) return { ok: false as const, reason: 'planning-start-readback-invalid', failure: 'checkpoint-mismatch' };
             const proof = await restoreStart({ ...current, checklist: readback });
-            if (!proof) return { ok: false as const, reason: 'planning-start-readback-invalid' };
+            if (!proof || 'failure' in proof) return { ok: false as const, reason: 'planning-start-readback-invalid', failure: proof?.failure ?? 'artifact-unavailable' };
             planningBySession.set('session_main', { ...pctx, checklist: readback });
             return { ok: true as const, checklist: readback, proof };
           } catch (error) {
@@ -1037,10 +1122,10 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         };
         const r = await handleOpenspecRoute(routeMessage, service, configProvider.getEffective().prefixRoutes, input, owner, {
           confirmDraft, restoreStart,
-          validateStart: async current => {
+          validateStart: async (current, proof) => {
             try {
               const authoritative = (await readCurrent()).parsed;
-              const facts = await executionFacts(current.checklist);
+              const facts = await executionFacts(current.checklist, proof.worktreeMoves);
               return !exec?.signal?.aborted && facts.preflight.ok
                 && (facts.preflight.baseline?.sha ?? null) === current.checklist.executionContract?.policy.body.repo.baselineSha
                 && canonicalDigest(authoritative) === canonicalDigest(current.checklist);
@@ -1072,6 +1157,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         const running = openingChecklists.get(key);
         if (running) return running.owner === owner ? running.operation : Promise.resolve({
           kind: 'openspec', approved: false, reason: 'checklist-confirmation-in-progress',
+          guidance: '另一会话正在确认同一清单，停止重复开工；等待原会话结果并核对看板，确认未建链后再由原会话处理。',
         });
         const operation = performOpenChainFromContext(pctx).finally(() => openingChecklists.delete(key));
         openingChecklists.set(key, { owner, operation });
@@ -1101,13 +1187,17 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         let ref = args.restoreRef;
         const workspace = exec?.agent?.session?.header?.cwd ?? stored?.workspaceDir ?? null;
         const pagePrefix = configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/';
-        const referenceRepoSlug = workspace ? buildRepoSlug(workspace) : null;
         const temporary = isTemporaryChecklistRef(ref, `${tmpdir()}/dsh-swarm-checklists`);
         const localChecklist = ref.startsWith(LOCAL_CHECKLIST_PREFIX);
-        const referenceConfig = referenceRepoSlug ? { baseUrl: wiki.baseUrl, repoSlug: referenceRepoSlug, pagePrefix } : null;
-        let requestedRemoteRef = !temporary && !localChecklist && referenceConfig
-          ? resolveRemoteChecklistRef(ref, referenceConfig)
-          : null;
+        let requestedRemoteRef: ResolvedRemoteChecklistRef | null = null;
+        let referenceConfig;
+        if (workspace && !temporary && !localChecklist) {
+          for (const repoSlug of planningRepoSlugs(workspace)) {
+            referenceConfig = { baseUrl: wiki.baseUrl, repoSlug, pagePrefix };
+            requestedRemoteRef = resolveRemoteChecklistRef(ref, referenceConfig);
+            if (requestedRemoteRef) break;
+          }
+        }
         if (isReferenceUrl(ref)) {
           if (!requestedRemoteRef) return { kind: 'openspec', approved: false, reason: 'restore-ref-invalid',
             guidance: 'restoreRef 链接必须来自当前配置的 Wiki，并指向当前仓库的 checklists 页面；也可传 planning_checklist_save 返回的 pagePath。' } as unknown as JsonValue;
@@ -1137,7 +1227,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           }
         } catch (error) {
           return { kind: 'openspec', approved: false, reason: error instanceof Error ? error.message : 'checklist-read-failed',
-            guidance: '无法读取 restoreRef。请重新 planning_checklist_save，并使用返回的新 ref。' };
+            guidance: '保留原清单和审批，核对 restoreRef 与原存储读取权限。本地清单不走远端查询；恢复后在原会话用原引用重试一次，仍失败就停止并报告，不要覆盖清单。' };
         }
         const checklist = parseChecklistJson(page.rawMd).checklist;
         if (!checklist) return { kind: 'openspec', approved: false, reason: 'checklist-invalid',
@@ -1161,7 +1251,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           return { kind: 'openspec', approved: false, reason: 'legacy-ref-unsupported',
             guidance: '该旧 ref 不属于当前清单仓库。请用 planning_checklist_save 原地更新旧 ref，并使用返回的新 ref。' };
         }
-        return await openChainFromContext({ sessionId: 'session_main', workspaceDir: target.targetDir,
+        return await openChainFromContext({ sessionId: 'session_main', workspaceDir: workspace ?? target.targetDir,
           mode: intent ? 'swarm' : 'prefix', checklist, checklistRef: ref, checklistSource: temporary ? 'temp' : ref.startsWith(LOCAL_CHECKLIST_PREFIX) ? 'local-kb' : 'kb',
           requirementName: checklist.requirementName ?? null });
       }
@@ -1188,22 +1278,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       }
       const identities = parsedCandidates.map(candidate => ({ ...candidate, identity: checklistIdentityOf(candidate.path, candidate.checklist) }));
       const captured = stored?.workspaceDir;
-      const currentRepoSlug = captured ? checklistIdentityOf(
-        `${kbMode === 'local' ? LOCAL_CHECKLIST_PREFIX : (configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/')}`, {
-          spec: { problem: '', solution: '', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' },
-          manifest: { repo: { localPath: captured, dirtyFiles: [] }, files: [] },
-          clarifications: [], doubts: [], sources: [], prdCollection: [],
-        },
-      )?.repoSlug ?? null : null;
-      const byRepo = new Map<string, Array<{ path: string; checklist: PlanningChecklist; identity: ChecklistIdentity | null }>>();
-      for (const candidate of identities) {
-        const slug = candidate.identity?.repoSlug;
-        if (!slug) continue;
-        byRepo.set(slug, [...(byRepo.get(slug) ?? []), candidate]);
-      }
-      const repoScoped = currentRepoSlug && byRepo.has(currentRepoSlug)
-        ? byRepo.get(currentRepoSlug)! : [];
-      const phaseOne = currentRepoSlug ? repoScoped : identities;
+      const slugs = captured ? new Set(planningRepoSlugs(captured)) : null;
+      const phaseOne = slugs ? identities.filter(({ identity, checklist }) =>
+        identity && slugs.has(identity.repoSlug) && identity.repoSlug === buildRepoSlug(checklist.manifest.repo.localPath)) : identities;
       const matchResults = requirementHint.trim()
         ? phaseOne.map(candidate => ({ ...candidate, result: checklistMatchesRequest(candidate.checklist, requirementHint) }))
         : phaseOne.map(candidate => ({ ...candidate, result: { kind: 'match' as const } }));
@@ -1283,6 +1360,24 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       } as unknown as JsonValue;
     },
   }));
+  // Retirement guard (fail-closed): a non-official build or residual persona
+  // registration can still expose retired planning tools. Enumerating the shared
+  // registry is best-effort; hosts without schemas() still get the authoritative
+  // mainTools check above. Scope registration never runs on a contaminated surface.
+  const visibleNames = new Set<string>(mainTools.map((tool) => tool.name));
+  const globalSchemas = (globalRegistry as { schemas?: () => unknown }).schemas;
+  if (typeof globalSchemas === 'function') {
+    try {
+      const schemas = globalSchemas.call(globalRegistry);
+      if (Array.isArray(schemas)) {
+        for (const schema of schemas) {
+          const name = (schema as { name?: unknown } | null)?.name;
+          if (typeof name === 'string') visibleNames.add(name);
+        }
+      }
+    } catch { /* shared registry enumeration is best-effort; mainTools check stays authoritative */ }
+  }
+  assertNoRetiredPlanningTools([...visibleNames]);
   registerPlanningChildToolScope(ctx);
   registerMainToolScopes(ctx, globalRegistry, mainTools);
   console.info('[dsh-swarm] main-session tools registered (v2: kanban_route + planning + spec/TDD preflight-amend + read-only kanban + explicit runtime continue)');

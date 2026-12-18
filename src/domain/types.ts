@@ -149,7 +149,7 @@ export interface SpecCard {
   status: SpecCardStatus;
   sections: SpecCardSections;
   attachments: SpecCardAttachment[];
-  /** diff 反证基准与合入目标分支；null=未声明（闸门回落 body 的 TARGET_BRANCH 解析）。 */
+  /** 交付分支；null=未声明（旧链闸门回落 body 的 TARGET_BRANCH 解析）。 */
   targetBranch: string | null;
   /** 绿地声明（目标目录无 .git 的全新项目）。来自规划期清单，批准后不可变；
    *  true 时 D 卡由系统注入 GREENFIELD=1，merge-gate 据此建立首合入基线。

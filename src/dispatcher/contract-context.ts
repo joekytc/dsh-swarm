@@ -1,3 +1,4 @@
+import { reviewDeliveryTarget } from '../domain/current-review-evidence.js';
 import type { Task } from '../domain/types.js';
 import type { VerificationItem } from '../domain/execution-contract.js';
 import {
@@ -161,6 +162,23 @@ export function effectiveRequiredKeys(schema: RoleDeliverySchema): string[] {
   if (branches.length === 0) return [];
   const [first, ...rest] = branches;
   return (first?.required ?? []).filter(key => rest.every(branch => (branch.required ?? []).includes(key)));
+}
+
+function multiRepoLines(view: RoleContractView): string[] {
+  const { additionalRepos, currentAdditionalDeliveries, items } = view.deliveryContext;
+  if (!additionalRepos?.length || !['p', 'pt', 'd', 'dt'].includes(view.role)) return [];
+  const lines = ['- repoIndex=0 主仓（默认）；附仓按批准顺序，验证项 cwd 相对各自工作树。'];
+  // D already receives an authoritative appendix for each of its own anchors.
+  if (view.role !== 'd') additionalRepos.forEach((repo, index) => {
+    lines.push('- repoIndex=' + (index + 1) + ' ' + repo.repoDir + ' @ ' + repo.targetBranch);
+    if (view.role !== 'dt') return;
+    const target = reviewDeliveryTarget({ additional_deliveries: currentAdditionalDeliveries }, index + 1);
+    lines.push(target ? '  ' + target.worktree + ' @ ' + target.commit : '  缺少交付绑定，先核对 D 回执。');
+  });
+  for (const item of items) {
+    if (item.repoIndex) lines.push('- repoIndex=' + item.repoIndex + ' → ' + item.id);
+  }
+  return lines;
 }
 
 function deliveryKeysLine(schema: RoleDeliverySchema, continuation = false, compact = false): string[] {
@@ -405,7 +423,11 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
  * directly-constructed view can bypass the upstream fail-closed resolver.
  */
 const PLAN_EXPECTED_ABSENT_AT_INITIAL = new Set<RoleContractView['role']>(['p', 'pt']);
-function isExpectedAbsentPlan(view: RoleContractView, binding: { name: string; status: string }): boolean {
+function isExpectedAbsentBinding(view: RoleContractView, binding: { name: string; status: string }): boolean {
+  if (binding.name === 'publicationCheckpoint' && view.role === 'w3') {
+    return view.bindings.some(item => item.name === 'acceptedReview' && item.status === 'bound')
+      && view.bindings.some(item => item.name === 'publicationAction' && item.status === 'bound');
+  }
   return binding.name === 'activePlan'
     && binding.status === 'missing'
     && ((view.scenario === 'initial' && PLAN_EXPECTED_ABSENT_AT_INITIAL.has(view.role))
@@ -438,7 +460,7 @@ function bindingLines(
       return `- ${binding.name}=${binding.value}`;
     }
     if (binding.status === 'missing') {
-      return isExpectedAbsentPlan(view, binding)
+      return isExpectedAbsentBinding(view, binding)
         ? `- ${binding.name}=missing (expected at this phase; not a missing-binding fault)`
         : `- ${binding.name}=missing`;
     }
@@ -546,6 +568,7 @@ function currentTargetLines(view: RoleContractView, compact = false): string[] {
 const P_OPENSPEC_DELTA_GUIDANCE = [
   '### OpenSpec 变更规格（补充计划产物）',
   '- 读取当前链规格卡的 spec_card_view，按 planningChecklist 中的已批准范围、验收、设计决定、来源与现有测试事实制定文件级方案。',
+  '- 在当前会话工作目录（即链工作区）下的 openspec/changes/变更名 目录创建 OpenSpec 变更包：artifacts_path 使用该目录绝对路径；checklist_contract.artifactsPath 使用相同路径，tasksPath 使用该目录下 tasks.md 的绝对路径。',
   '- 有行为层面的新增/修改时，在 `proposal.md` 的 `## Capabilities` 列清楚 New Capabilities / Modified Capabilities；每个 capability 对应一个变更目录内的 `{artifacts_path}/specs/{capability-path}/spec.md`。',
   '- 新 capability 使用稳定、聚焦的 kebab-case 路径；`spec.md` 采用 `# Spec Delta`、`## Purpose`、`## ADDED Requirements` 结构。Purpose 写清能力用途；按 OpenSpec strict 校验口径保持 1–2 句且不少于 50 字符。',
   '- 修改已有 capability 时复用 `openspec/specs/` 中的准确路径，在 `## MODIFIED Requirements` 放入完整更新后的 Requirement 块；计划阶段只写当前 `openspec/changes/{change_name}/`；全局 `openspec/specs/` 的同步在归档采纳阶段由项目流程完成。',
@@ -573,6 +596,7 @@ const D_PACKAGE_DELEGATION_RULE = [
   '### 包拆分与委派门槛',
   '- 按当前计划里每个验证项的实际边界拆分实现包：一个包对应一组独立可部署/可验证的实现，不要按任务条数猜包数。',
   '- 声明 `package_count` 时同时给出计数依据（basis）；DT 按当前计划与实现证据核对，声明与事实不符会被打回。',
+  '- 在执行 worktree 的计划副本中勾选已完成的 tasks.md 条目并随实现提交；若该文件是新增文件，在 changed_files 中列出其仓库相对路径。',
   '- 需要委派时按交付 schema 的 `delegation` 结构给出包、归属与尝试记录；委派不改变本卡权限；需要额外权限的步骤由本卡自己执行，子代理按本卡权限运行。',
   '- 本节是稳定角色规则：续跑增量不再重复；本轮任务正文里独有的事实仍需在交付中体现。',
 ].join('\n');
@@ -584,7 +608,7 @@ const D_PACKAGE_DELEGATION_RULE = [
  * 移到静态层后模型照样在系统提示里拿到这条禁令，而 L2 只留本卡事实
  * （repoDir / worktreeDir / branch / baseSha 仍在锚点里）。
  */
-export const D_WORKTREE_SCOPE_RULE = '- 编辑、测试、Git 操作仅限绑定工作树；不得创建、选择或报告其他工作树。';
+export const D_WORKTREE_SCOPE_RULE = '- 编辑、测试、Git 操作仅限绑定工作树；不得创建、选择或报告其他工作树。逐仓使用对应 worktreeDir，命令指定 workdir 或 git -C，验证 cwd 相对该仓。';
 
 /**
  * The identity line names the three values that actually vary per card:
@@ -736,7 +760,7 @@ function renderContract(
   const focusScenario = renderView.contractVersion === 'v2' ? effective : renderView.scenario;
   const scenario = focusScenario === 'initial' ? '首卡' : focusScenario === 'rework' ? '返工' : '续跑';
   const refs = effectiveReferenceLines(renderView);
-  const missingBindings = renderView.bindings.some(binding => binding.status === 'missing' && !isExpectedAbsentPlan(renderView, binding))
+  const missingBindings = renderView.bindings.some(binding => binding.status === 'missing' && !isExpectedAbsentBinding(renderView, binding))
     || (renderView.role !== 'v' && renderView.taskId === null);
 
   const task = options.task && renderView.contractVersion === 'v2' && (renderView.role === 'p' || renderView.role === 'pt')
@@ -909,6 +933,7 @@ function renderContract(
       replayCardFacts || mode === 'delta' || (mode === 'card' && (renderView.role === 'd' || renderView.role === 'pt')))),
     ...(renderView.contractVersion === 'v2' && renderView.role === 'pt' && cardDetail
       ? ['- PT 必须提交 review_evidence，以及 artifacts_path 或 reviewPage 其中一项。评审开始时已绑定的目标由系统提供；目标变化必须重新评审。'] : []),
+    ...emit('delivery-entries', cardDetail && !retainedDelta ? multiRepoLines(renderView) : []),
     ...emit('shape-example', cardDetail ? [shapeLine] : []),
     ...emit('delivery-rules', cardDetail ? [
       '- delivery rules: ' + (ruleIds.length === 0 ? 'none applicable' : mode === 'full'

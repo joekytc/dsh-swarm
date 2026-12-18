@@ -9,10 +9,28 @@ export type ArtifactRef = Readonly<{
 export type EvidenceRef = Readonly<{ id: string; artifact: ArtifactRef }>;
 export type RepoBinding = Readonly<{
   repoDir: string; commonGitDir: string | null;
-  baselineSha: string | null; targetBranch: string;
+  baselineSha: string | null;
+  /** Approved delivery branch; base and merge defaults apply only when omitted. */
+  targetBranch: string;
+  baseBranch?: string;
+  mergeTarget?: string | null;
+  executionDir?: string;
   executionMode?: 'checkout' | 'in-repo-worktree';
   worktreeName?: string;
 }>;
+export type BranchSemanticsInput = Readonly<{ targetBranch: string; baseBranch?: string; mergeTarget?: string | null }>;
+
+/** Interpret absent legacy values without mutating a persisted binding. */
+export function validateBranchSemantics(branches: BranchSemanticsInput): { code: string; nextAction: string } | null {
+  if (branches.baseBranch !== undefined && branches.baseBranch !== branches.targetBranch && branches.mergeTarget === undefined) {
+    return { code: 'branch-semantics-incomplete', nextAction: 'When baseBranch differs from targetBranch, explicitly provide mergeTarget or null and retry.' };
+  }
+  if (branches.mergeTarget === 'main' || branches.mergeTarget === 'master') {
+    return { code: 'protected-merge-target', nextAction: 'Protected main/master mergeTarget requires manual review; select another mergeTarget or null and retry.' };
+  }
+  return null;
+}
+
 export type AcceptanceTarget = Readonly<{
   id: string; text: string; mandatory: boolean;
 }>;
@@ -26,7 +44,10 @@ export type ApprovedGap = Readonly<{
   environment: readonly string[];
 }>;
 export type PolicyBody = Readonly<{
-  repo: RepoBinding; targets: readonly AcceptanceTarget[];
+  repo: RepoBinding;
+  /** Additional approved repositories delivered by the same D card; `repo` stays the primary binding. */
+  additionalRepos?: readonly RepoBinding[];
+  targets: readonly AcceptanceTarget[];
   /** Strict approved TDD auditing rejects automated items without a persisted expected-RED run. */
   strictRedAudit?: boolean;
   runnerConstraints: readonly string[];
@@ -51,6 +72,8 @@ export type VerificationItem = Readonly<{
   method: 'automated' | 'docs-only' | 'approved-gap'; layer: string;
   verificationType?: 'test' | 'command';
   runner: string | null; argv: readonly string[]; cwd: string;
+  /** Approved repository index: 0/omitted = primary policy.repo, 1+ = additionalRepos[index-1]. */
+  repoIndex?: number;
   sourceRefs: readonly string[];
   selection: { kind: 'files' | 'patterns' | 'discovery'; values: readonly string[] };
   expectedAssertions: readonly string[];

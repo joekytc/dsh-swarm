@@ -144,6 +144,95 @@ it('updates a legacy checklist ref without an .md suffix in place', async () => 
   expect(pages.get(legacyRef)).toContain('u2');
 });
 
+it('semantic draft uses research-derived target repositories instead of alphabetical fallback', async () => {
+  const { wiki } = makeMemoryWiki();
+  const base = mkdtempSync(join(tmpdir(), 'planning-multi-repo-'));
+  try {
+    const workspace = join(base, 'workspace');
+    const firstRepo = join(workspace, 'a-repo');
+    const intendedRepo = join(workspace, 'wecom-sidebar');
+    const unrelated = join(base, 'unrelated');
+    mkdirSync(firstRepo, { recursive: true });
+    mkdirSync(intendedRepo, { recursive: true });
+    mkdirSync(unrelated, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: firstRepo, stdio: 'ignore' });
+    execFileSync('git', ['init', '--quiet'], { cwd: intendedRepo, stdio: 'ignore' });
+    const git = (args: string[]) => execFileSync('git', args, {
+      cwd: intendedRepo, stdio: 'ignore',
+      env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+    });
+    writeFileSync(join(intendedRepo, 'README.md'), 'fixture', 'utf8');
+    git(['add', 'README.md']);
+    git(['commit', '--quiet', '-m', 'init']);
+    git(['checkout', '--quiet', '-b', 'feature/test']);
+
+    const save = buildPlanningTools(deps({
+      wiki,
+      resolveWorkspaceDir: () => workspace,
+      v2AdmissionMode: () => 'acceptance',
+      tddPlanPreflight: async () => ({ ...successfulPreflight(), baseline: { ref: 'refs/heads/feature/test', sha: 'test-baseline' } }),
+    })).find(tool => tool.name === 'planning_checklist_save')! as unknown as { execute(args: unknown, exec?: unknown): Promise<Record<string, unknown>> };
+    const draft = {
+      problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't',
+      docsOnly: true, sources: [{ type: '其他', url: '', note: 'No source' }], prdCollection: [],
+      clarifications: [{ q: 'Primary repo?', a: 'wecom-sidebar' }], targetBranch: 'feature/test',
+      repoPaths: [intendedRepo, firstRepo],
+    };
+    const result = await save.execute({ requirementName: 'Multi repo planning', draft }, planningExec);
+    expect(result).toMatchObject({ ok: true, repoPath: realpathSync(intendedRepo) });
+    const body = String((wiki.write as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] ?? '');
+    const frozen = extractChecklistJson(body)!;
+    expect(frozen.manifest.repo.localPath).toBe(realpathSync(intendedRepo));
+    expect(frozen.targetRepoPaths).toEqual([realpathSync(intendedRepo), realpathSync(firstRepo)]);
+    expect(body).toContain('目标仓库:');
+
+    await expect(save.execute({ requirementName: 'Bad repo planning', draft: { ...draft, repoPaths: [unrelated] } }, planningExec))
+      .rejects.toThrow(/child Git repository/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+it.each(['draft', 'checklist'] as const)('persists approved workspace execution paths from %s', async entry => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-execution-paths-')));
+  const repo = join(workspace, 'wecom-sidebar');
+  mkdirSync(repo);
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'master']);
+  writeFileSync(join(repo, 'fixture.txt'), 'baseline');
+  execFileSync('git', ['-C', repo, 'add', 'fixture.txt']);
+  execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '-m', 'baseline']);
+  const sha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const { wiki, pages } = makeMemoryWiki();
+  const save = buildPlanningTools(deps({ wiki, resolveWorkspaceDir: () => workspace, v2AdmissionMode: () => 'acceptance',
+    tddPlanPreflight: async () => ({ ...successfulPreflight(), baseline: { ref: 'refs/heads/master', sha } }),
+  })).find(tool => tool.name === 'planning_checklist_save')!;
+  const target = { path: repo, role: 'primary', baseBranch: 'master', targetBranch: 'feature/login', baselineSha: null, mergeTarget: null };
+  let sequence = 0;
+  const saveWith = async (override: Record<string, unknown>, mode?: 'checkout' | 'in-repo-worktree', worktreeName?: string) => {
+    const targetRepos = [{ ...target, ...override }];
+    const common = { targetRepos, ...(mode ? { executionMode: mode } : {}), ...(worktreeName ? { worktreeName } : {}) };
+    const input = entry === 'draft'
+      ? { requirementName: `Path test ${++sequence}`, draft: { problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't', docsOnly: true, sources: [{ type: '其他', url: '', note: 'No source' }], prdCollection: [], clarifications: [{ q: 'Path?', a: 'Confirmed' }], ...common } }
+      : { checklist: { ...baseChecklist, manifest: { ...baseChecklist.manifest, repo: { localPath: repo, dirtyFiles: [] } }, targetRepoPaths: [repo], tddPlan: { version: 1, mode: 'tdd', docsOnly: true }, ...common } };
+    const result = await (save.execute as Function)(input, planningExec) as { ref: string };
+    return extractChecklistJson(pages.get(result.ref)!)!;
+  };
+  const relative = await saveWith({ executionDir: '.worktree/dev_123/wecom-sidebar' });
+  expect(relative.targetRepos?.[0]?.executionDir).toBe(join(workspace, '.worktree/dev_123/wecom-sidebar'));
+  expect(relative.policyCandidate?.repo.executionDir).toBe(join(workspace, '.worktree/dev_123/wecom-sidebar'));
+  const absolute = await saveWith({ executionDir: join(workspace, '.worktree/wecom-sidebar-xyz') });
+  expect(absolute.policyCandidate?.repo.executionDir).toBe(join(workspace, '.worktree/wecom-sidebar-xyz'));
+  const automatic = await saveWith({});
+  expect(automatic.policyCandidate?.repo.executionDir).toBe(join(workspace, '.worktree/wecom-sidebar/feature-login'));
+  expect(automatic.executionMode).toBeUndefined();
+  const checkout = await saveWith({}, 'checkout');
+  expect(checkout.policyCandidate?.repo.executionDir).toBeUndefined();
+  const inRepo = await saveWith({}, 'in-repo-worktree', 'isolated');
+  expect(inRepo.policyCandidate?.repo.executionDir).toBeUndefined();
+  await expect(saveWith({ executionDir: '../outside' })).rejects.toThrow(/executionDir.*workspace/i);
+  await expect(saveWith({ executionDir: join(workspace, '.worktree/custom') }, 'checkout')).rejects.toThrow(/executionDir.*checkout/i);
+});
+
 it.each(['local', 'remote-fallback'] as const)('updates an exact local checklist ref in %s mode without weakening boundaries', async mode => {
   const local = new LocalWikiClient(mkdtempSync(join(tmpdir(), 'planning-local-restore-')));
   const remote = {
@@ -1069,6 +1158,90 @@ describe('planning tools', () => {
     expect(tddPlanPreflight).toHaveBeenCalledWith(TEST_REPO, null, baseChecklist.tddPlan);
     expect(probe).not.toHaveBeenCalled();
     expect(d.wiki.write).not.toHaveBeenCalled();
+  });
+
+  it('captures omitted dirty paths per approved repo and preserves explicit baselines', async () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-multirepo-')));
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    for (const dir of [repoA, repoB]) {
+      mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['-C', dir, 'init', '-q', '-b', 'master']);
+      execFileSync('git', ['-C', dir, 'config', 'user.name', 'fixture']);
+      execFileSync('git', ['-C', dir, 'config', 'user.email', 'fixture@example.invalid']);
+      writeFileSync(join(dir, 'file.txt'), 'baseline\n');
+      execFileSync('git', ['-C', dir, 'add', 'file.txt']);
+      execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'baseline']);
+    }
+    const shaA = execFileSync('git', ['-C', repoA, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const shaB = execFileSync('git', ['-C', repoB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const tddPlanPreflight = vi.fn(async (repoDir: string) => ({
+      ...successfulPreflight(), baseline: { ref: 'refs/heads/master', sha: repoDir === repoA ? shaA : shaB },
+    }));
+    const { wiki, pages } = makeMemoryWiki();
+    const d = deps({ wiki, tddPlanPreflight, resolveWorkspaceDir: () => workspace });
+    const save = buildPlanningTools(d).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
+    const checklist = {
+      ...baseChecklist,
+      manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: repoA } },
+      targetBranch: 'feature/a',
+      targetRepos: [
+        { path: repoA, role: 'primary', baselineSha: null, runner: { runner: 'vitest', source: 'package.json#scripts.test', command: ['npx', 'vitest', 'run', '{testFile}'] }, dirtyFiles: [], baseBranch: 'master', targetBranch: 'feature/a', mergeTarget: null },
+        { path: repoB, role: 'additional', baselineSha: null, runner: { runner: 'vitest', source: 'package.json#scripts.test', command: ['npx', 'vitest', 'run', '{testFile}'] }, dirtyFiles: [], baseBranch: 'master', targetBranch: 'feature/b', mergeTarget: null },
+      ],
+      targetRepoPaths: [repoA, repoB],
+    };
+
+    writeFileSync(join(repoB, 'local note.txt'), 'untracked');
+    writeFileSync(join(repoB, 'file.txt'), 'edited');
+    const targets = checklist.targetRepos.map(({ dirtyFiles, ...target }) => target);
+    const saved = await save.execute({ checklist: { ...checklist, targetRepos: targets } });
+    const frozen = extractChecklistJson(pages.get(String(saved.ref))!)!;
+    expect(frozen.targetRepos?.map(r => r.dirtyFiles)).toEqual([[], ['file.txt', 'local note.txt']]);
+    const explicit = await save.execute({ checklist });
+    expect(extractChecklistJson(pages.get(String(explicit.ref))!)!.targetRepos?.[1]?.dirtyFiles).toEqual([]);
+  });
+
+  it('runs preflight for every approved repository and exposes only non-persistent perRepo facts', async () => {
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'planning-multirepo-')));
+    const repoA = join(workspace, 'repo-a');
+    const repoB = join(workspace, 'repo-b');
+    for (const dir of [repoA, repoB]) {
+      mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['-C', dir, 'init', '-q', '-b', 'master']);
+      execFileSync('git', ['-C', dir, 'config', 'user.name', 'fixture']);
+      execFileSync('git', ['-C', dir, 'config', 'user.email', 'fixture@example.invalid']);
+      writeFileSync(join(dir, 'file.txt'), 'baseline\n');
+      execFileSync('git', ['-C', dir, 'add', 'file.txt']);
+      execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'baseline']);
+    }
+    const shaA = execFileSync('git', ['-C', repoA, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const shaB = execFileSync('git', ['-C', repoB, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const tddPlanPreflight = vi.fn(async (repoDir: string) => ({
+      ...successfulPreflight(), baseline: { ref: 'refs/heads/master', sha: repoDir === repoA ? shaA : shaB },
+    }));
+    const d = deps({ tddPlanPreflight, resolveWorkspaceDir: () => workspace });
+    const save = buildPlanningTools(d).find(x => x.name === 'planning_checklist_save')! as unknown as { execute(args: unknown): Promise<Record<string, unknown>> };
+    const checklist = {
+      ...baseChecklist,
+      manifest: { ...baseChecklist.manifest, repo: { ...baseChecklist.manifest.repo, localPath: repoA } },
+      targetBranch: 'feature/a',
+      targetRepos: [
+        { path: repoA, role: 'primary', baselineSha: null, runner: { runner: 'vitest', source: 'package.json#scripts.test', command: ['npx', 'vitest', 'run', '{testFile}'] }, dirtyFiles: [], baseBranch: 'master', targetBranch: 'feature/a', mergeTarget: null },
+        { path: repoB, role: 'additional', baselineSha: null, runner: { runner: 'vitest', source: 'package.json#scripts.test', command: ['npx', 'vitest', 'run', '{testFile}'] }, dirtyFiles: [], baseBranch: 'master', targetBranch: 'feature/b', mergeTarget: null },
+      ],
+      targetRepoPaths: [repoA, repoB],
+    };
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'unrelated-repo-')));
+    const foreign = { ...checklist, targetRepos: [checklist.targetRepos[0], { ...checklist.targetRepos[1], path: outside }], targetRepoPaths: [repoA, outside] };
+    await expect(save.execute({ checklist: foreign })).rejects.toThrow(/workspace-mismatch/);
+    expect(tddPlanPreflight).not.toHaveBeenCalled();
+    const result = await save.execute({ checklist });
+    expect(tddPlanPreflight.mock.calls.map(call => call[0])).toEqual([repoA, repoB]);
+    expect(result.perRepo).toMatchObject([
+      { repoDir: repoA, baseBranch: 'master', targetBranch: 'feature/a', baselineSha: shaA },
+      { repoDir: repoB, baseBranch: 'master', targetBranch: 'feature/b', baselineSha: shaB },
+    ]);
   });
 
   it('describes V2 admission without claiming it is universally blocked', () => {

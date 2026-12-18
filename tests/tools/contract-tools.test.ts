@@ -65,14 +65,15 @@ async function startV2D(service: KanbanService, taskId: string, storageDir: stri
     chainId: task.chainId,
     taskId,
     repoDir: policy.body.repo.repoDir,
+    chainWorkspaceDir: policy.body.repo.repoDir,
     storageDir,
     baseSha: policy.body.repo.baselineSha,
     sourceTaskId: task.reworkOfTaskId,
   });
   await service.bindRuntimeDeliveryAnchor(identity, fields);
-  expect(service.snapshotSync().runtime.deliveryAnchors.get(taskId)).toMatchObject({
+  expect(service.snapshotSync().runtime.deliveryAnchors.get(taskId)).toMatchObject([{
     identity, chainId: task.chainId, taskId, ...fields,
-  });
+  }]);
   await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
     roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
   });

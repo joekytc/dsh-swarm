@@ -713,6 +713,33 @@ describe('KanbanService runtime lifecycle', () => {
       .toMatchObject({ kind: 'host-agent', evidence: { agentPresence: 'absent', stoppedJobIds: [] } });
   });
 
+  it('continues a settled failed attempt when its absent Agent still has the terminal service', async () => {
+    const { service, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.settleRuntimeAttempt(identity, 'failure', [], {
+      code: 'runtime-unavailable', category: 'environment-unavailable', detail: 'spawn bash ENOENT',
+    });
+    const interruptionId = 'interruption-settled-missing-terminal-agent';
+    await service.interruptRuntime(identity, {
+      id: interruptionId, identity, target, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'The settled Agent is absent.', evidenceRefs: [],
+    });
+    const { host } = fakeQuiescenceHost(identity.sessionId, false);
+    host.terminals = { list: () => [], kill: async () => true, hasOwnerActivity: () => false };
+
+    const result = await runtimeControlFor(service).continueFromBoard({
+      requestId: 'board-continue-settled-missing-agent', target, expectedInterruptionId: interruptionId,
+    }, host);
+
+    expect(result).toMatchObject({ ok: true });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+  });
+
   it('keeps a card interrupted when a missing Agent still has an unsettled owned job', async () => {
     const { service, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

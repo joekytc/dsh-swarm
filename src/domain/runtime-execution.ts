@@ -1,4 +1,6 @@
-import type { Role, TaskMode } from './types.js';
+import type { BoardState, Role, TaskMode } from './types.js';
+import type { RepoBinding } from './execution-contract.js';
+import { reviewDeliveryTarget } from './current-review-evidence.js';
 import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
 import { validateDeliveryReviewTargetShape, validatePlanReviewTargetShape } from './review-target.js';
 
@@ -493,7 +495,8 @@ export interface RuntimeIndex {
   interruptions: Map<string, RuntimeInterruption>;
   continueReceipts: Map<string, RuntimeContinueReceipt>;
   phaseCards: Map<string, RuntimePhaseCardReceipt>;
-  deliveryAnchors: Map<string, RuntimeDeliveryAnchor>;
+  /** Anchors for one D task, ordered by the approved repository binding order. */
+  deliveryAnchors: Map<string, readonly RuntimeDeliveryAnchor[]>;
   toolUses: Map<string, BoundRuntimeToolUse>;
   toolResults: Map<string, BoundRuntimeToolResult>;
   launches: Map<string, RuntimeLaunch>;
@@ -505,9 +508,122 @@ export interface RuntimeIndex {
   finalization: Map<string, RuntimeFinalization>;
 }
 
-export type RuntimeIndexWire = {
-  [Key in keyof RuntimeIndex]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
+type RuntimeIndexWireMap = {
+  [Key in Exclude<keyof RuntimeIndex, 'deliveryAnchors'>]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
 };
+
+export type RuntimeIndexWire = RuntimeIndexWireMap & {
+  /**
+   * Current wire protocol: one per-task anchor array. Legacy snapshots may still
+   * carry a single anchor object for a task; runtimeIndexFromWire normalizes it.
+   */
+  deliveryAnchors: Array<[string, readonly RuntimeDeliveryAnchor[] | RuntimeDeliveryAnchor]>;
+};
+
+export function deliveryAnchorsForTask(
+  runtime: Pick<RuntimeIndex, 'deliveryAnchors'>,
+  taskId: string,
+): readonly RuntimeDeliveryAnchor[] {
+  const stored: unknown = runtime.deliveryAnchors.get(taskId);
+  if (stored === undefined) return [];
+  return Array.isArray(stored) ? stored as readonly RuntimeDeliveryAnchor[] : [stored as RuntimeDeliveryAnchor];
+}
+
+export function deliveryAnchorForRepo(
+  runtime: Pick<RuntimeIndex, 'deliveryAnchors'>,
+  taskId: string,
+  repoDir: string,
+  sameRepo: (left: string, right: string) => boolean = (left, right) => left === right,
+): RuntimeDeliveryAnchor | undefined {
+  const anchors = deliveryAnchorsForTask(runtime, taskId);
+  const exact = anchors.find(anchor => typeof anchor.repoDir === 'string' && typeof repoDir === 'string' && sameRepo(anchor.repoDir, repoDir));
+  if (exact) return exact;
+  // Legacy single-anchor snapshots and pre-per-repo fixtures may omit repoDir.
+  return anchors.length === 1 && !anchors[0]!.repoDir ? anchors[0] : undefined;
+}
+
+export function missingApprovedDeliveryAnchorRepoDirs(
+  anchors: readonly RuntimeDeliveryAnchor[],
+  approvedRepoDirs: readonly string[],
+): string[] {
+  return approvedRepoDirs.filter(repoDir => !anchors.some(anchor => anchor.repoDir === repoDir));
+}
+
+export type DeliveryAnchorSetIssue =
+  | { code: 'anchor-missing-for-repo'; missingRepoDirs: string[]; message: string }
+  | { code: 'anchor-set-binding-mismatch'; missingRepoDirs: []; message: string };
+
+/** Validate the persisted anchor set against the task binding and every approved repository. */
+export function deliveryAnchorSetIssue(input: {
+  anchors: readonly RuntimeDeliveryAnchor[];
+  chainId: string;
+  taskId: string;
+  approvedRepoDirs: readonly string[];
+  target?: RuntimeTarget;
+  sessionId?: string;
+}): DeliveryAnchorSetIssue | null {
+  const mismatch = input.anchors.length === 0 || input.anchors.some(anchor =>
+    anchor.chainId !== input.chainId || anchor.taskId !== input.taskId
+    || anchor.identity.target.kind !== 'task' || anchor.identity.target.chainId !== input.chainId
+    || anchor.identity.target.taskId !== input.taskId
+    || (input.target !== undefined && runtimeTargetKey(anchor.identity.target) !== runtimeTargetKey(input.target))
+    || (input.sessionId !== undefined && anchor.identity.sessionId !== input.sessionId));
+  if (mismatch) {
+    return {
+      code: 'anchor-set-binding-mismatch', missingRepoDirs: [],
+      message: 'the persisted delivery worktree anchor set does not bind this exact task attempt',
+    };
+  }
+  const missingRepoDirs = missingApprovedDeliveryAnchorRepoDirs(input.anchors, input.approvedRepoDirs);
+  if (missingRepoDirs.length > 0) {
+    return {
+      code: 'anchor-missing-for-repo', missingRepoDirs,
+      message: `[anchor-missing-for-repo]: every approved repository requires a persisted delivery worktree anchor before the D attempt can proceed (missing: ${missingRepoDirs.join(', ')}). Bind a delivery worktree anchor for each approved repository, then retry.`,
+    };
+  }
+  return null;
+}
+
+/** Resolve all multi-repository sources before binding any rework anchor. Replay uses the same evidence as dispatch. */
+export function resolveReworkSources(
+  state: Pick<BoardState, 'tasks' | 'runtime' | 'handoffs'>, chainId: string, sourceTaskId: string,
+  bindings: readonly RepoBinding[], candidate?: RuntimeDeliveryAnchor,
+): ReadonlyMap<string, { anchor: RuntimeDeliveryAnchor; commit: string }> {
+  const invalid = (reason: string) => new Error('[rework-source] ' + reason + '; restore the completed D handoff and anchors in approved repository order, then retry');
+  const task = state.tasks.get(sourceTaskId);
+  if (!task || task.id !== sourceTaskId || task.chainId !== chainId || task.assignee !== 'd' || task.mode !== 'execute' || task.status !== 'done') {
+    throw invalid('expected a completed source D task in the same chain');
+  }
+  const metadata = state.handoffs.get(sourceTaskId)?.metadata;
+  const extras = metadata?.['additional_deliveries'];
+  if (!Array.isArray(extras) || extras.length !== bindings.length - 1) throw invalid('additional_deliveries must cover each additional repository exactly once');
+  const anchors = deliveryAnchorsForTask(state.runtime, sourceTaskId);
+  const issue = deliveryAnchorSetIssue({ anchors, chainId, taskId: sourceTaskId, approvedRepoDirs: bindings.map(binding => binding.repoDir) });
+  if (issue || anchors.length !== bindings.length) throw invalid(issue?.message ?? 'source anchor count differs from the approved repository count');
+  const sources = new Map<string, { anchor: RuntimeDeliveryAnchor; commit: string }>();
+  for (const [index, binding] of bindings.entries()) {
+    const anchor = anchors[index]!;
+    const delivery = reviewDeliveryTarget(metadata, index);
+    const extra: unknown = extras[index - 1];
+    if (!delivery || anchor.repoDir !== binding.repoDir || sources.has(binding.repoDir)
+      || (index > 0 && (!isPlainRecord(extra) || extra['repo'] !== binding.repoDir))
+      || anchor.branch !== binding.targetBranch || delivery.branch !== anchor.branch
+      || delivery.worktree !== anchor.worktreeDir
+      || (binding.executionDir !== undefined && binding.executionDir !== anchor.worktreeDir)) {
+      throw invalid('source delivery or anchor mismatch at repository ' + index + ': ' + binding.repoDir);
+    }
+    sources.set(binding.repoDir, { anchor, commit: delivery.commit });
+  }
+  if (candidate) {
+    const source = sources.get(candidate.repoDir);
+    if (!source || candidate.sourceTaskId !== sourceTaskId || candidate.baseSha !== source.commit
+      || candidate.worktreeDir !== source.anchor.worktreeDir || candidate.branch !== source.anchor.branch
+      || candidate.commonGitDir !== source.anchor.commonGitDir) {
+      throw invalid('rework anchor must inherit the source commit, branch and checkout for ' + candidate.repoDir);
+    }
+  }
+  return sources;
+}
 
 export function emptyRuntimeIndex(): RuntimeIndex {
   return {
@@ -542,7 +658,9 @@ export function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire {
     interruptions: [...index.interruptions],
     continueReceipts: [...index.continueReceipts],
     phaseCards: [...index.phaseCards],
-    deliveryAnchors: [...index.deliveryAnchors],
+    // The wire shape carries per-task arrays; legacy single-object entries are upgraded.
+    deliveryAnchors: [...index.deliveryAnchors.keys()].map(taskId =>
+      [taskId, deliveryAnchorsForTask(index, taskId)] as [string, readonly RuntimeDeliveryAnchor[]]),
     toolUses: [...index.toolUses],
     toolResults: [...index.toolResults],
     launches: [...index.launches],
@@ -556,6 +674,13 @@ export function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire {
 }
 
 export function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex {
+  const deliveryAnchors = new Map<string, readonly RuntimeDeliveryAnchor[]>();
+  for (const [taskId, value] of wire.deliveryAnchors ?? []) {
+    const anchors: readonly RuntimeDeliveryAnchor[] = Array.isArray(value)
+      ? value as readonly RuntimeDeliveryAnchor[]
+      : [value as RuntimeDeliveryAnchor];
+    deliveryAnchors.set(taskId, anchors);
+  }
   return {
     adoptedChains: new Map(wire.adoptedChains),
     rounds: new Map(wire.rounds),
@@ -565,7 +690,7 @@ export function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex {
     interruptions: new Map(wire.interruptions),
     continueReceipts: new Map(wire.continueReceipts),
     phaseCards: new Map(wire.phaseCards),
-    deliveryAnchors: new Map(wire.deliveryAnchors ?? []),
+    deliveryAnchors,
     toolUses: new Map(wire.toolUses),
     toolResults: new Map(wire.toolResults),
     launches: new Map(wire.launches),

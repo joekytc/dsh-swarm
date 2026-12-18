@@ -66,6 +66,7 @@ async function startV2D(service: KanbanService, taskId: string, storageDir: stri
       chainId: task.chainId,
       taskId,
       repoDir: policy.body.repo.repoDir,
+      chainWorkspaceDir: policy.body.repo.repoDir,
       storageDir,
       baseSha,
       sourceTaskId: task.reworkOfTaskId,
@@ -108,6 +109,12 @@ describe('production DT recheck', () => {
     } as KanbanConfig);
     const configProvider = new ConfigProvider(ctx, config, data);
     let shellStarts = 0;
+    // Interleave cancellation/restart with a real host execution, not a wall-clock guess.
+    let notifyStarted!: () => void;
+    const started = new Promise<void>(resolve => { notifyStarted = resolve; });
+    let release!: () => void;
+    const interleaved = ['late', 'restart-pending', 'canceled', 'changed-during-run'].includes(outcome);
+    const releaseResult = new Promise<void>(resolve => { release = resolve; if (!interleaved) resolve(); });
     let hostAbortSeen = false;
     ctx.provide('shell' as never, {
       resolve: (request: Record<string, unknown>) => request,
@@ -131,7 +138,7 @@ describe('production DT recheck', () => {
             });
           });
         });
-        return { kill: () => child.kill(), result: () => result };
+        return { kill: () => child.kill(), result: async () => { await releaseResult; return result; } };
       },
     } as never);
     const provider = new KanbanProvider(ctx, config, configProvider);
@@ -267,7 +274,7 @@ describe('production DT recheck', () => {
       expect(budgetBefore).toEqual({ count: 0, limit: 5, reservedCount: 0 });
       if (outcome === 'unapproved-pattern' || outcome === 'unbounded-discovery') {
         const rejected = await execute(args, { agent, signal: new AbortController().signal });
-        expect(rejected).toMatchObject({ ok: false, code: 'selected-files-unverified' });
+        expect(rejected).toMatchObject({ ok: false, code: 'selected-files-unverified', nextAction: expect.stringMatching(/selectedFiles.*kanban_get_execution_contract.*Retry only.*Stop/i) });
         expect(shellStarts).toBe(0);
         expect(service.snapshotSync().contracts?.pendingRuns.has('dt-recheck-production-request')).toBe(false);
         expect([...service.snapshotSync().contracts!.runs.values()]
@@ -284,11 +291,14 @@ describe('production DT recheck', () => {
         writeFileSync(join(worktree, 'openspec', 'changes', 'a', 'tasks.md'), '- [ ] verified\n');
       }
       const controller = new AbortController();
+      const unsubscribe = service.subscribe(() => {
+        if (service.snapshotSync().contracts?.pendingRuns.get('dt-recheck-production-request')?.state === 'running') notifyStarted();
+      });
       const executionPromise = execute(args, { agent, signal: controller.signal });
-      if (outcome === 'late' || outcome === 'restart-pending' || outcome === 'canceled' || outcome === 'changed-during-run') {
-        const deadline = Date.now() + 3000;
-        while (service.snapshotSync().contracts?.pendingRuns.get('dt-recheck-production-request')?.state !== 'running'
-          && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      if (interleaved) {
+        await Promise.race([started, executionPromise.then(result => {
+          throw new Error('DT recheck ended before its running checkpoint: ' + JSON.stringify(result));
+        })]).finally(unsubscribe);
         expect(service.snapshotSync().contracts?.pendingRuns.get('dt-recheck-production-request')?.state).toBe('running');
         const identity = service.currentDtRecheckRuntimeIdentityForTask(dt.id, dt.sessionId)!;
         expect(identity).toBeTruthy();
@@ -325,8 +335,9 @@ describe('production DT recheck', () => {
             createRequestId: () => 'dt-recheck-production-request',
           }).find(value => (value as { name?: string }).name === 'kanban_dt_recheck')!;
           const resume = (resumedTool as unknown as { execute: (args: unknown, exec: unknown) => Promise<unknown> }).execute;
-          expect(await resume(args, { agent, signal: new AbortController().signal })).toMatchObject({ ok: false, code: 'run-interrupted' });
+          expect(await resume(args, { agent, signal: new AbortController().signal })).toMatchObject({ ok: false, code: 'run-interrupted', nextAction: expect.stringMatching(/reconcile.*Retry only.*Stop/i) });
           expect(reopened.snapshotSync().contracts?.pendingRuns.get('dt-recheck-production-request')?.state).toBe('interrupted');
+          release();
           const interruptedResult = await executionPromise;
           expect(interruptedResult).toMatchObject({ ok: false, code: 'run-record-cas-failed' });
           await reopened.snapshot();
@@ -336,6 +347,8 @@ describe('production DT recheck', () => {
           return;
         }
       }
+      if (!interleaved) unsubscribe();
+      release();
       const result = await executionPromise;
       if (outcome === 'changed-during-run') {
         expect(result).toMatchObject({ ok: false, code: 'post-run-binding-unverified' });
@@ -407,7 +420,7 @@ describe('production DT recheck', () => {
         const reviewerAgent = { session: { header: { id: reviewer.sessionId, cwd: repoDir, agentPreset: 'kanban-dt' } } };
         const reject = (rejectedTool as unknown as { execute: (args: unknown, exec: unknown) => Promise<unknown> }).execute;
         expect(await reject(args, { agent: reviewerAgent, signal: new AbortController().signal }))
-          .toMatchObject({ ok: false, code: 'review-delivery-unavailable' });
+          .toMatchObject({ ok: false, code: 'review-delivery-unavailable', nextAction: expect.stringMatching(/same-chain D.*kanban_chain.*Retry only.*Stop/i) });
         expect(service.snapshotSync().runtime.dtRecheckRunBindings.has(`dt-rejected-${label}`)).toBe(false);
       }
       if (outcome === 'passing' || outcome === 'approved-pattern') {
@@ -455,6 +468,7 @@ describe('production DT recheck', () => {
       expect(shellStarts).toBe(outcome === 'passing' || outcome === 'approved-pattern' ? 2 : 1);
       expect(service.currentGreenFailureBudget(chain.id, 'obligation-red')).toEqual(budgetBefore);
     } finally {
+      release();
       // The test's temporary directory is owned by the isolated TMPDIR.
       rmSync(anchorStorage, { recursive: true, force: true });
     }

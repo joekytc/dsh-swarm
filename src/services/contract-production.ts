@@ -15,13 +15,13 @@ import type {
   VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
-import { canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
-import { runtimeAttemptKey } from '../domain/runtime-execution.js';
+import { deliveryAnchorForRepo, runtimeAttemptKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
-import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { resolveApprovedRepoDirs, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import {
   codeStateInputDigest,
   createContractExecution,
@@ -32,6 +32,7 @@ import {
 import { shellExecFrom } from './shell-runner.js';
 import { checkRegisteredWorktree } from './worktree-binding.js';
 import { matchesTddTestPattern } from '../domain/tdd-plan.js';
+import { samePath } from '../dispatcher/merge-git.js';
 
 export interface ContractProductionInput {
   taskId: string;
@@ -236,15 +237,10 @@ export async function createContractProductionExecution(deps: ContractProduction
       async dispose() {},
     } as ContractProductionExecution;
   }
-  let worktreeDir: string | null = null;
-  let repoBinding: RepoBinding | null = null;
-  let plan: PlanBody | null = null;
-  let branch: string | null = null;
-  let commonGitDir: string | null = null;
 
-  const matchesDeliveryAnchor = async (state: BoardState, deliveryTask: Task, workdir: string, actualBranch: string): Promise<boolean> => {
+  const matchesDeliveryAnchor = async (state: BoardState, deliveryTask: Task, repoDir: string, workdir: string, actualBranch: string): Promise<boolean> => {
     if (state.runtime.adoptedChains.get(deliveryTask.chainId)?.deliveryAnchorVersion !== 1) return true;
-    const anchor = state.runtime.deliveryAnchors.get(deliveryTask.id);
+    const anchor = deliveryAnchorForRepo(state.runtime, deliveryTask.id, repoDir, samePath);
     if (!anchor || anchor.chainId !== deliveryTask.chainId || anchor.taskId !== deliveryTask.id
       || anchor.identity.target.kind !== 'task' || anchor.identity.target.chainId !== deliveryTask.chainId
       || anchor.identity.target.taskId !== deliveryTask.id || anchor.identity.sessionId !== deliveryTask.sessionId
@@ -261,7 +257,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     }
   };
 
-  const resolveCurrent = async (signal?: AbortSignal): Promise<
+  const resolveCurrent = async (signal?: AbortSignal, item?: VerificationItem): Promise<
     | { ok: true; worktreeDir: string; repo: RepoBinding; plan: PlanBody; branch: string }
     | { ok: false; result: ReturnType<typeof fail> }
   > => {
@@ -284,34 +280,52 @@ export async function createContractProductionExecution(deps: ContractProduction
     if (!index || !resolved?.ok || !resolved.value.plan) {
       return { ok: false, result: fail('needs-evidence', 'active-contract-unavailable', ['policyRef', 'planRef'], 'Restore the approved active policy and adopted plan') };
     }
-    plan = resolved.value.plan.body;
-    repoBinding = resolved.value.policy.body.repo;
-    const target = resolveTargetRepoDir(deliveryTask, current);
-    if (target.kind === 'rejected') {
-      return { ok: false, result: fail('needs-evidence', 'target-repo-unavailable', ['taskId'], target.reason) };
+    const currentPlan = resolved.value.plan.body;
+    const repoIndex = item?.repoIndex ?? 0;
+    const approvedBindings = approvedRepoBindings(resolved.value.policy.body);
+    const selectedBinding = approvedBindings[repoIndex];
+    if (!selectedBinding) {
+      return { ok: false, result: fail('correctable', 'verification-repo-index-invalid', ['repoIndex'], 'Select an approved repository index for this verification item') };
     }
+    const approvedDirs = resolveApprovedRepoDirs(current, deliveryTask.chainId);
+    if (approvedDirs.kind === 'rejected' || approvedDirs.repoDirs.length !== approvedBindings.length) {
+      return { ok: false, result: fail('needs-evidence', 'target-repo-unavailable', ['taskId'], approvedDirs.kind === 'rejected' ? approvedDirs.reason : 'Approved repository attachments do not match the active policy') };
+    }
+    const targetRepoDir = approvedDirs.repoDirs[repoIndex]!;
+    const target = { kind: 'resolved' as const, repoDir: targetRepoDir };
     const deliveryMetadata = current.handoffs.get(deliveryTask.id)?.metadata;
-    const handoffWorktree = deliveryMetadata?.['worktree_dir'];
-    const candidateDir = typeof handoffWorktree === 'string' && handoffWorktree.trim()
-      ? handoffWorktree.trim() : input.action === 'dt-recheck' ? null : input.agentCwd;
+    const primaryHandoffWorktree = deliveryMetadata?.['worktree_dir'];
+    const additionalDeliveries = Array.isArray(deliveryMetadata?.['additional_deliveries'])
+      ? deliveryMetadata!['additional_deliveries'] as readonly Record<string, unknown>[] : [];
+    const selectedHandoffWorktree = repoIndex === 0 ? primaryHandoffWorktree : additionalDeliveries[repoIndex - 1]?.['worktree_dir'];
+    const anchor = deliveryAnchorForRepo(current.runtime, deliveryTask.id, targetRepoDir, samePath);
+    const legacyAgentCwd = repoIndex === 0 && input.action !== 'dt-recheck'
+      && input.agentCwd && input.agentCwd !== currentChain.workspaceDir ? input.agentCwd : null;
+    const candidateDir = typeof selectedHandoffWorktree === 'string' && selectedHandoffWorktree.trim()
+      ? selectedHandoffWorktree.trim()
+      : legacyAgentCwd ?? anchor?.worktreeDir ?? null;
     if (!candidateDir || !isAbsolute(candidateDir)) {
       return { ok: false, result: fail('needs-evidence', 'worktree-unavailable', ['worktreeDir'], 'Create and register the task feature worktree before running the contract') };
     }
     const checked = await checkRegisteredWorktree({
       targetRepoDir: target.repoDir,
       worktreeDir: candidateDir,
-      targetBranch: resolved.value.policy.body.repo.targetBranch,
+      targetBranch: selectedBinding.targetBranch,
+      ...(selectedBinding.baseBranch !== undefined ? { baseBranch: selectedBinding.baseBranch } : {}),
+      ...(selectedBinding.executionMode !== undefined ? { executionMode: selectedBinding.executionMode } : {}),
+      ...(selectedBinding.worktreeName !== undefined ? { worktreeName: selectedBinding.worktreeName } : {}),
+      ...(selectedBinding.executionDir !== undefined ? { executionDir: selectedBinding.executionDir } : {}),
       ...(signal ? { signal } : {}),
     });
     if (checked.kind !== 'registered') {
       return { ok: false, result: fail('needs-evidence', 'worktree-binding-unverified', ['worktreeDir'], checked.reason) };
     }
-    if (!await matchesDeliveryAnchor(current, deliveryTask, checked.workdir, checked.branch)) {
+    if (!await matchesDeliveryAnchor(current, deliveryTask, target.repoDir, checked.workdir, checked.branch)) {
       return { ok: false, result: fail('needs-evidence', 'delivery-anchor-mismatch', ['worktreeDir'], 'Restore the persisted D delivery worktree and branch') };
     }
     if (input.action === 'dt-recheck') {
-      const deliveredBranch = deliveryMetadata?.['branch'];
-      const deliveredCommit = deliveryMetadata?.['commit_hash'];
+      const deliveredBranch = repoIndex === 0 ? deliveryMetadata?.['branch'] : additionalDeliveries[repoIndex - 1]?.['branch'];
+      const deliveredCommit = repoIndex === 0 ? deliveryMetadata?.['commit_hash'] : additionalDeliveries[repoIndex - 1]?.['commit_hash'];
       const [head, status] = await Promise.all([
         runGit(checked.workdir, ['rev-parse', 'HEAD'], signal),
         // The delivery commit defines the reviewed code, so only tracked changes
@@ -329,31 +343,28 @@ export async function createContractProductionExecution(deps: ContractProduction
     if (common.code !== 0 || !isAbsolute(common.stdout.trim())) {
       return { ok: false, result: fail('needs-evidence', 'repository-identity-unavailable', ['repo'], 'Restore a readable target repository identity') };
     }
-    worktreeDir = checked.workdir;
-    branch = checked.branch;
-    commonGitDir = resolve(common.stdout.trim());
-    repoBinding = { ...resolved.value.policy.body.repo, commonGitDir };
-    return { ok: true, worktreeDir, repo: repoBinding, plan: resolved.value.plan.body, branch };
+    const repo = selectedBinding;
+    return { ok: true, worktreeDir: checked.workdir, repo, plan: currentPlan, branch: checked.branch };
   };
 
   const resolveCurrentItemSources = async (
-    currentPlan: PlanBody, refs: readonly string[],
+    currentPlan: PlanBody, refs: readonly string[], item?: VerificationItem,
   ): Promise<ReadonlyMap<string, ArtifactRef>> => {
-    if (!worktreeDir) {
-      const current = await resolveCurrent();
-      if (!current.ok) return new Map();
-    }
-    const allowed = new Set(canonicalExecutionSourceRefs(currentPlan.items.flatMap(item => item.sourceRefs)));
+    const current = await resolveCurrent(undefined, item);
+    if (!current.ok) return new Map();
+    const repoIndex = item?.repoIndex ?? 0;
+    const allowed = new Set(canonicalExecutionSourceRefs(currentPlan.items
+      .filter(candidate => (candidate.repoIndex ?? 0) === repoIndex)
+      .flatMap(candidate => candidate.sourceRefs), current.repo.repoDir));
     const result = new Map<string, ArtifactRef>();
+    // Callers already resolved the qualifier. A second prefix can be a real directory.
     for (const ref of refs) {
-      const normalized = canonicalExecutionSourceRefs([ref])[0];
-      if (!normalized || !allowed.has(normalized)) return new Map();
-      const root = worktreeDir;
-      if (!root) return new Map();
-      const target = sourcePath(normalized, root);
+      if (!allowed.has(ref)) return new Map();
+      const root = current.worktreeDir;
+      const target = sourcePath(ref, root);
       if (!target) return new Map();
       try {
-        result.set(normalized, await sourceArtifactFor(target, normalized, artifacts, root));
+        result.set(ref, await sourceArtifactFor(target, ref, artifacts, root));
       } catch {
         return new Map();
       }
@@ -369,12 +380,22 @@ export async function createContractProductionExecution(deps: ContractProduction
     selectedFiles: readonly string[];
     sourceArtifacts: readonly ArtifactRef[];
     worktreeDir: string;
+    repo: RepoBinding;
+    branch: string;
   }): Promise<CodeState> => {
     const head = await runGit(input.worktreeDir, ['rev-parse', 'HEAD']);
     if (head.code !== 0 || !head.stdout.trim()) throw new Error('HEAD unavailable');
     const files = new Set<string>(input.selectedFiles);
-    for (const item of input.plan.items) for (const ref of canonicalExecutionSourceRefs(item.sourceRefs)) files.add(ref);
-    for (const ref of input.policy.exactFiles) files.add(ref);
+    const repoIndex = input.item.repoIndex ?? 0;
+    for (const item of input.plan.items) {
+      if ((item.repoIndex ?? 0) === repoIndex) {
+        for (const ref of canonicalExecutionSourceRefs(item.sourceRefs, input.repo.repoDir)) files.add(ref);
+      }
+    }
+    // exactFiles is the primary-repository approval list. Additional repositories
+    // carry their own item/source selection and must not be marked partial merely
+    // because a primary-only path is absent from their checkout.
+    if (repoIndex === 0) for (const ref of input.policy.exactFiles) files.add(ref);
     if (input.request.methodSourceRef) files.add(input.request.methodSourceRef.split('#', 1)[0]!);
     const inputsByDigest = new Map<string, ArtifactRef>();
     for (const artifact of input.sourceArtifacts) inputsByDigest.set(artifact.sha256, artifact);
@@ -400,9 +421,9 @@ export async function createContractProductionExecution(deps: ContractProduction
     const inputs = [...inputsByDigest.values()];
     if (inputs.length === 0) throw new Error('no input artifacts were collected');
     const core = {
-      repo: input.policy.repo,
+      repo: input.repo,
       worktreeDir: input.worktreeDir,
-      branch: branch!,
+      branch: input.branch,
       headSha: head.stdout.trim(),
       inputs,
       inputCoverage: partial || input.sourceArtifacts.some(artifact => !artifact.complete)
@@ -463,21 +484,26 @@ export async function createContractProductionExecution(deps: ContractProduction
         },
       };
     },
-    resolveWorktree: async () => {
-      const resolved = await resolveCurrent();
-      return resolved.ok ? resolved.worktreeDir : null;
+    resolveWorktree: async (_request, item) => {
+      const resolved = await resolveCurrent(undefined, item);
+      return resolved.ok ? { worktreeDir: resolved.worktreeDir, repo: resolved.repo, branch: resolved.branch } : null;
     },
-    verifyWorktree: async ({ repo, worktreeDir: candidate }) => {
+    verifyWorktree: async ({ request, item, repo, worktreeDir: candidate }) => {
       try {
         const checked = await checkRegisteredWorktree({
           targetRepoDir: repo.repoDir,
           worktreeDir: candidate,
           targetBranch: repo.targetBranch,
+          ...(repo.baseBranch !== undefined ? { baseBranch: repo.baseBranch } : {}),
+          ...(repo.executionMode !== undefined ? { executionMode: repo.executionMode } : {}),
+          ...(repo.worktreeName !== undefined ? { worktreeName: repo.worktreeName } : {}),
+          ...(repo.executionDir !== undefined ? { executionDir: repo.executionDir } : {}),
         });
         if (checked.kind !== 'registered') return false;
         if (input.action === 'dt-recheck') {
-          const current = await resolveCurrent();
-          if (!current.ok || current.worktreeDir !== checked.workdir || current.branch !== checked.branch) return false;
+          const current = await resolveCurrent(undefined, item);
+          if (!current.ok || current.worktreeDir !== checked.workdir || current.branch !== checked.branch
+            || canonicalDigest(current.repo) !== canonicalDigest(repo)) return false;
         }
         const common = await runGit(checked.workdir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
         if (common.code !== 0 || !isAbsolute(common.stdout.trim())) return false;
@@ -488,12 +514,10 @@ export async function createContractProductionExecution(deps: ContractProduction
       } catch { return false; }
     },
     resolveSelection: async (item, requested) => {
-      if (!worktreeDir) {
-        const current = await resolveCurrent();
-        if (!current.ok) return [];
-      }
-      const root = worktreeDir;
-      if (!root || !Array.isArray(requested)) return [];
+      const current = await resolveCurrent(undefined, item);
+      if (!current.ok) return [];
+      const root = current.worktreeDir;
+      if (!Array.isArray(requested)) return [];
       const selected = item.selection.kind === 'files'
         ? item.selection.values
         : requested;
@@ -510,9 +534,12 @@ export async function createContractProductionExecution(deps: ContractProduction
       }
       return [...selected];
     },
-    resolveSources: async refs => {
-      const currentPlan = plan;
-      return currentPlan ? resolveCurrentItemSources(currentPlan, refs) : new Map();
+    resolveSources: async (refs, item) => {
+      const current = deps.service.snapshotSync();
+      const task = current.tasks.get(input.taskId);
+      const contract = task ? current.contracts?.active.get(task.chainId) : undefined;
+      const planRecord = contract && current.contracts?.plans.get(`${contract.planRef!.id}:${contract.planRef!.revision}`);
+      return planRecord ? resolveCurrentItemSources(planRecord.body, refs, item) : new Map();
     },
     snapshot: snapshotCurrentInputs,
     exec: shellExecFrom(deps.ctx),
@@ -529,7 +556,14 @@ export async function createContractProductionExecution(deps: ContractProduction
 
   return {
     run: async (request, signal) => {
-      const resolved = await resolveCurrent(signal);
+      const item = await (async () => {
+        const current = deps.service.snapshotSync();
+        const task = current.tasks.get(request.taskId);
+        const active = task ? current.contracts?.active.get(task.chainId) : undefined;
+        const plan = active ? current.contracts?.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`) : undefined;
+        return plan?.body.items.find(value => value.id === request.itemId);
+      })();
+      const resolved = await resolveCurrent(signal, item);
       if (!resolved.ok) return resolved.result;
       return execution.run(request, signal);
     },
@@ -556,8 +590,11 @@ export async function createContractProductionExecution(deps: ContractProduction
         || run.taskId !== currentTask.id || run.chainId !== currentTask.chainId
         || run.after.inputCoverage !== 'complete' || run.after.inputs.length === 0
         || run.after.inputDigest !== codeStateInputDigest(run.after)) return false;
-      const resolved = await resolveCurrent();
-      if (!resolved.ok || resolved.worktreeDir !== run.after.worktreeDir || resolved.branch !== run.after.branch) return false;
+      const revisionPlan = current.contracts?.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`);
+      const revisionItem = revisionPlan?.body.items.find(value => value.id === run.itemId);
+      const resolved = await resolveCurrent(undefined, revisionItem);
+      if (!resolved.ok || resolved.worktreeDir !== run.after.worktreeDir || resolved.branch !== run.after.branch
+        || canonicalDigest(resolved.repo) !== canonicalDigest(run.after.repo)) return false;
       const head = await runGit(resolved.worktreeDir, ['rev-parse', 'HEAD']);
       if (head.code !== 0 || !run.after.headSha || head.stdout.trim() !== run.after.headSha) return false;
       const seen = new Set<string>();
@@ -606,29 +643,49 @@ export async function createContractProductionExecution(deps: ContractProduction
         || pending.itemId !== run.itemId) return false;
       const item = currentPlan.body.items.find(value => value.id === run.itemId);
       if (!item) return false;
-      const sourceTask = currentTask;
-      const currentChain = current.chains.get(sourceTask.chainId)!;
-      const target = resolveTargetRepoDir(sourceTask, current);
-      if (target.kind === 'rejected') return false;
-      const handoffWorktree = current.handoffs.get(sourceTask.id)?.metadata?.['worktree_dir'];
+      const sourceTask = input.action === 'dt-recheck' ? resolveDtDeliveryTask(current, currentTask) : currentTask;
+      const currentChain = current.chains.get(currentTask.chainId)!;
+      if (!sourceTask) return false;
+      const repoIndex = item.repoIndex ?? 0;
+      const selectedBinding = approvedRepoBindings(currentPolicy.body)[repoIndex];
+      const approvedDirs = resolveApprovedRepoDirs(current, currentTask.chainId);
+      if (!selectedBinding || approvedDirs.kind === 'rejected' || approvedDirs.repoDirs.length !== approvedRepoBindings(currentPolicy.body).length) return false;
+      const targetRepoDir = approvedDirs.repoDirs[repoIndex]!;
+      const handoff = current.handoffs.get(sourceTask.id)?.metadata;
+      const handoffWorktree = handoff?.['worktree_dir'];
+      const additional = Array.isArray(handoff?.['additional_deliveries'])
+        ? handoff!['additional_deliveries'] as readonly Record<string, unknown>[] : [];
+      const selectedHandoff = repoIndex === 0 ? handoffWorktree : additional[repoIndex - 1]?.['worktree_dir'];
+      const anchor = deliveryAnchorForRepo(current.runtime, sourceTask.id, targetRepoDir, samePath);
+      const legacyAgentCwd = repoIndex === 0 && input.action !== 'dt-recheck'
+        && input.agentCwd && input.agentCwd !== currentChain.workspaceDir ? input.agentCwd : null;
       const candidateDir = mode === 'completion-snapshot'
         ? run.before.worktreeDir
-        : typeof handoffWorktree === 'string' && handoffWorktree.trim()
-          ? handoffWorktree.trim() : input.agentCwd;
+        : typeof selectedHandoff === 'string' && selectedHandoff.trim()
+          ? selectedHandoff.trim() : legacyAgentCwd ?? anchor?.worktreeDir ?? null;
       if (!candidateDir || !isAbsolute(candidateDir) || currentChain.executionContractVersion !== 2) return false;
       const checked = await checkRegisteredWorktree({
-        targetRepoDir: target.repoDir,
+        targetRepoDir,
         worktreeDir: candidateDir,
-        targetBranch: currentPolicy.body.repo.targetBranch,
+        targetBranch: selectedBinding.targetBranch,
+        ...(selectedBinding.baseBranch !== undefined ? { baseBranch: selectedBinding.baseBranch } : {}),
+        ...(selectedBinding.executionMode !== undefined ? { executionMode: selectedBinding.executionMode } : {}),
+        ...(selectedBinding.worktreeName !== undefined ? { worktreeName: selectedBinding.worktreeName } : {}),
+        ...(selectedBinding.executionDir !== undefined ? { executionDir: selectedBinding.executionDir } : {}),
       });
       if (checked.kind !== 'registered'
         || checked.workdir !== run.before.worktreeDir
         || checked.branch !== run.before.branch
-        || !await matchesDeliveryAnchor(current, sourceTask, checked.workdir, checked.branch)) return false;
+        || !await matchesDeliveryAnchor(current, sourceTask, targetRepoDir, checked.workdir, checked.branch)) return false;
+      const common = await runGit(checked.workdir, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.code !== 0 || !isAbsolute(common.stdout.trim())) return false;
+      const repo = selectedBinding;
       const expectedPaths = new Set([
         ...requested.selectedFiles,
-        ...canonicalExecutionSourceRefs(currentPlan.body.items.flatMap(planItem => planItem.sourceRefs)),
-        ...currentPolicy.body.exactFiles,
+        ...canonicalExecutionSourceRefs(currentPlan.body.items
+          .filter(planItem => (planItem.repoIndex ?? 0) === repoIndex)
+          .flatMap(planItem => planItem.sourceRefs), selectedBinding.repoDir),
+        ...(repoIndex === 0 ? currentPolicy.body.exactFiles : []),
         ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
       ]);
       // The delivered commit defines the reviewed code, so a tracked input must
@@ -668,8 +725,8 @@ export async function createContractProductionExecution(deps: ContractProduction
         committedSourceRefs.add(source.relativePath);
       }
       if ([...expectedPaths].some(ref => !committedSourceRefs.has(ref))) return false;
-      const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs);
-      const sources = await resolveCurrentItemSources(currentPlan.body, executionSourceRefs);
+      const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs, repo.repoDir);
+      const sources = await resolveCurrentItemSources(currentPlan.body, executionSourceRefs, item);
       const sourceArtifacts = executionSourceRefs.map(ref => sources.get(ref));
       if (sourceArtifacts.some(artifact => !artifact?.complete)) return false;
       let currentState: CodeState;
@@ -685,6 +742,7 @@ export async function createContractProductionExecution(deps: ContractProduction
           ],
           sourceArtifacts: sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact),
           worktreeDir: checked.workdir,
+          repo, branch: checked.branch,
         });
       } catch {
         return false;

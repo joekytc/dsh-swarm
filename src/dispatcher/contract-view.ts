@@ -1,8 +1,12 @@
-import { resolveContract } from '../domain/contract-policy.js';
+import { publicationAction } from '../domain/kanban-recovery.js';
+import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
+import { canonicalizeAuthorizationPath } from './target-repo.js';
+import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   currentReviewDeliveryCommit,
+  reviewDeliveryTarget,
   selectCurrentReviewEvidence,
 } from '../domain/current-review-evidence.js';
 import type {
@@ -77,6 +81,44 @@ function persistedContractIndex(state: BoardState): ContractIndex {
   };
 }
 
+function multiRepoContextFields(policy: PolicyBody, state: BoardState, task: Task): Pick<
+  RoleDeliveryContext, 'additionalRepos' | 'canonicalizeRepoDir' | 'deliveryWorktrees'
+> {
+  const additionalRepos = approvedRepoBindings(policy).slice(1).map(binding => ({
+    ...binding,
+    repoDir: canonicalizeAuthorizationPath(binding.repoDir),
+    ...(binding.executionDir ? { executionDir: canonicalizeAuthorizationPath(binding.executionDir) } : {}),
+  }));
+  if (!additionalRepos.length) return {};
+  const fields = { additionalRepos, canonicalizeRepoDir: canonicalizeAuthorizationPath };
+  if (task.assignee !== 'd') return fields;
+  const worktreeFor = (repoDir: string): string | null => {
+    if (!state.runtime?.deliveryAnchors) return null;
+    const anchor = deliveryAnchorForRepo(state.runtime, task.id, repoDir,
+      (left, right) => canonicalizeAuthorizationPath(left) === right);
+    if (!anchor?.repoDir || anchor.taskId !== task.id || anchor.chainId !== task.chainId || !anchor.worktreeDir) return null;
+    return canonicalizeAuthorizationPath(anchor.worktreeDir);
+  };
+  return {
+    ...fields,
+    deliveryWorktrees: {
+      primary: worktreeFor(canonicalizeAuthorizationPath(policy.repo.repoDir)),
+      additional: additionalRepos.map(repo => worktreeFor(repo.repoDir)),
+    },
+  };
+}
+
+function currentDeliveryFields(state: BoardState, target: ReviewTarget, policy: PolicyBody): Pick<RoleDeliveryContext, 'currentAdditionalDeliveries'> {
+  if (target.kind !== 'delivery' || !policy.additionalRepos?.length) return {};
+  const entries = state.handoffs.get(target.taskId)?.metadata?.['additional_deliveries'];
+  if (!Array.isArray(entries)) return {};
+  return {
+    currentAdditionalDeliveries: entries.map(entry => isRecord(entry) ? {
+      repo: entry['repo'], commit_hash: entry['commit_hash'], branch: entry['branch'], worktree_dir: entry['worktree_dir'],
+    } : null),
+  };
+}
+
 /** Read a trusted review context without mutating projected task state. */
 export function resolveReviewDeliveryContext(
   state: BoardState,
@@ -99,6 +141,8 @@ export function resolveReviewDeliveryContext(
     phase: role,
     items: plan.body.items,
     featurePushRequired: policy.body.featurePushRequired,
+    ...multiRepoContextFields(policy.body, state, task),
+    ...currentDeliveryFields(state, current.target, policy.body),
     currentTarget: {
       taskId: current.target.taskId,
       policyRef: current.target.policyRef,
@@ -129,6 +173,7 @@ export function resolveDeliveryContractContext(
     items: resolved.value.plan?.body.items ?? [],
     featurePushRequired: resolved.value.policy.body.featurePushRequired,
     ...(fallbackRequired ? { fallbackEvidenceRequired: true as const } : {}),
+    ...multiRepoContextFields(resolved.value.policy.body, state, task),
   };
 }
 
@@ -389,6 +434,7 @@ function deliveryContext(
     items: resolved.value.plan?.body.items ?? [],
     featurePushRequired: resolved.value.policy.body.featurePushRequired,
     ...(fallbackRequired ? { fallbackEvidenceRequired: true as const } : {}),
+    ...multiRepoContextFields(resolved.value.policy.body, state, task),
   };
   if (role === 'pt' || role === 'dt') {
     const current = reviewTargetOverride ?? resolveCurrentReviewTarget(state, task, role);
@@ -404,6 +450,7 @@ function deliveryContext(
     }
     const deliveryContext: RoleDeliveryContext = {
       ...base,
+      ...currentDeliveryFields(state, current.target, resolved.value.policy.body),
       ...(role === 'pt' && proposedPlan ? { items: proposedPlan.plan.body.items } : {}),
       currentTarget: {
         taskId: current.target.taskId,
@@ -463,7 +510,16 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
     .filter(receipt => receipt.target.kind === 'task'
       && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id)
     .at(-1) ?? null;
-  const continuationNote = continuation?.continuationNote?.trim() ? continuation.continuationNote : null;
+  // Freeze human comments at the request boundary, including after replay.
+  const stop = continuation && state.events.find(event => event.kind === 'runtime/interrupted'
+    && event.taskId === task.id && event.payload['id'] === continuation.expectedInterruptionId);
+  const resume = continuation && state.events.find(event => event.kind === 'runtime/continue-requested'
+    && event.taskId === task.id && event.payload['requestId'] === continuation.requestId);
+  const notes = stop && resume ? state.events.filter(event => event.taskId === task.id
+    && event.chainId === task.chainId && event.kind === 'task/commented' && event.author === 'human'
+    && event.seq > stop.seq && event.seq < resume.seq).map(event => text(event.payload['body'])).filter(Boolean) : [];
+  if (continuation?.continuationNote?.trim()) notes.push(continuation.continuationNote);
+  const continuationNote = notes.join('\n') || null;
   const interrupted = continuation
     ? state.runtime.interruptions.get(continuation.expectedInterruptionId)
     : undefined;
@@ -854,16 +910,15 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
     });
   }
   if (role === 'dt') {
-    // The DT has to review the exact code state the current review target
-    // names. The code digest and the checkout identity come from the same
-    // current run evidence, so the prompt and the receiver stay on one source.
-    const code = dtSelectedEvidence?.runs[0]?.after;
+    // The review target was verified against the complete handoff. Its primary
+    // checkout need not own the first (or any) automated item.
+    const code = dtTarget && reviewDeliveryTarget(state.handoffs.get(dtTarget.taskId)?.metadata, 0);
     bindings.push(
       { name: 'repoDir', status: 'bound', value: resolved.value.policy.body.repo.repoDir },
       { name: 'targetBranch', status: 'bound', value: resolved.value.policy.body.repo.targetBranch },
-      { name: 'worktreeDir', status: code ? 'bound' : 'missing', ...(code ? { value: code.worktreeDir } : {}) },
+      { name: 'worktreeDir', status: code ? 'bound' : 'missing', ...(code ? { value: code.worktree } : {}) },
       { name: 'branch', status: code ? 'bound' : 'missing', ...(code ? { value: code.branch } : {}) },
-      { name: 'commitHash', status: code?.headSha ? 'bound' : 'missing', ...(code?.headSha ? { value: code.headSha } : {}) },
+      { name: 'commitHash', status: code?.commit ? 'bound' : 'missing', ...(code?.commit ? { value: code.commit } : {}) },
     );
   }
   if (role === 'd' || role === 'dt') {
@@ -898,10 +953,11 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       .find(value => value.taskId === task.id)
     : undefined;
   if (role === 'w2' || role === 'w3') {
-    const page = state.contracts?.publications.get(task.id)?.pagePath
-      ?? pendingPublication?.pagePath
-      ?? state.handoffs.get(task.parents[0] ?? '')?.metadata['page_path'];
-    bindings.push(pathBinding(page));
+    // A parent's page never identifies this publication. Its path is an output of the bound writer.
+    const receipt = state.contracts?.publications.get(task.id);
+    if (receipt || pendingPublication) bindings.push(pathBinding(receipt?.pagePath ?? pendingPublication?.pagePath));
+    bindings.push({ name: 'publicationAction', status: 'bound', value: role === 'w3' && !acceptedDelivery
+      ? '等待有效 DT 评审，不发布' : publicationAction(state, task) });
   }
   if (role === 'w3') {
     // The W3 fail-closed rule needs both facts to be visible as bindings:

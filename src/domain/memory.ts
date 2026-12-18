@@ -1,5 +1,6 @@
 // src/domain/memory.ts
 // 记忆层领域纯函数（无 @deepseek-ai/* import）：learnings 数据模型 + 索引块 + 加权排序 + repoSlug。
+import { resolveApprovedRepoBindings } from './contract-policy.js';
 import type { BoardState } from './types.js';
 import { buildChecklistSlug } from '../wiki/page-path.js';
 
@@ -87,6 +88,10 @@ export function weightedRank<T>(items: T[], scoreOf: (t: T) => number, timeOf: (
 export function buildRepoSlug(workspaceDir: string): string {
   const base = workspaceDir.replace(/\/+$/, '').split('/').pop() ?? '';
   return buildChecklistSlug(base);
+}
+
+export function chainRepoSlug(state: BoardState, chainId: string, workspaceDir: string): string {
+  return buildRepoSlug(resolveApprovedRepoBindings(state, chainId)[0]?.repoDir ?? workspaceDir);
 }
 
 // buildLearningBrief / resolveLearningChainId（引用 BoardState）

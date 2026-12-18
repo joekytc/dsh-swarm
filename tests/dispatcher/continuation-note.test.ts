@@ -103,6 +103,20 @@ function viewWithRecovery(recovery: RoleContractRecovery): RoleContractView {
 }
 
 describe('human continuation note', () => {
+  it('includes only human comments from this interruption before the explicit note', async () => {
+    const { service } = await fixture('check both');
+    const state = await service.snapshot();
+    const stop = state.events.find(event => event.kind === 'runtime/interrupted')!;
+    const comment = { ...stop, kind: 'task/commented' as const, author: 'human' as const, payload: { body: 'ignore' } };
+    const events = [...state.events, { ...comment, seq: stop.seq - 1 }, { ...comment, seq: stop.seq + 2 },
+      { ...comment, seq: stop.seq + 0.1, author: 'system' as const },
+      { ...comment, seq: stop.seq + 0.2, taskId: 'other' },
+      { ...comment, seq: stop.seq + 0.3, payload: { body: 'fixed config' } }].sort((a,b) => a.seq - b.seq);
+    const recovery = resolveRecoveryFacts({ ...state, events }, state.tasks.get(taskId)!)[0]!;
+    expect(recovery.continuationNote).toBe('fixed config\ncheck both');
+    expect(renderRoleContract(viewWithRecovery(recovery))).toContain('fixed config');
+  });
+
   it('carries the note into the resume prompt as a note', async () => {
     const { service, target } = await fixture('re-run the failing check first');
     const state = await service.snapshot();

@@ -98,8 +98,9 @@ export function KanbanBoard(props: {
     try {
       return await props.postAction(action);
     } catch (error) {
-      const a = action as { taskId?: string };
-      setFailedAction({ taskId: a.taskId ?? '', action });
+      const a = action as { taskId?: string; type?: string };
+      // These forms retry their current draft, never a stale request from the banner.
+      setFailedAction(a.type === 'continue' || a.type === 'comment' ? null : { taskId: a.taskId ?? '', action });
       throw error;
     }
   };
@@ -148,10 +149,12 @@ export function KanbanBoard(props: {
     const downstream = related.filter((t) => chainTasks.findIndex((v) => v.task.id === t.id) > selectedIndex);
     // T32：详情打开后到达的该任务新事件 → 头部未读提示，不自动切换 tab/列表
     const unreadCount = board.events.filter((e) => e.taskId === task.id && e.seq > (detailOpenedSeq.current ?? props.snapshot.lastSeq)).length;
+    const continueAction = selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null;
     return (
       <TaskDrawer
+        key={JSON.stringify([task.id, continueAction?.interruptionId])}
         dispositions={selectedView.runtime.actions.find(action => action.kind === 'disposition')?.dispositions ?? []}
-        continueAction={selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null}
+        continueAction={continueAction}
         task={task}
         chain={chain}
         events={board.events}
@@ -165,7 +168,7 @@ export function KanbanBoard(props: {
         actionError={props.snapshot.actionError}
         readOnly={task.status === 'archived' || chain.executionContractVersion !== 2}
         onRetry={failedAction && failedAction.taskId === task.id ? () => void runAction(failedAction.action) : undefined}
-        onComment={(body) => void runAction({ type: 'comment', taskId: task.id, body })}
+        onComment={(body) => runAction({ type: 'comment', taskId: task.id, body })}
         onAction={(action) => runAction(action)}
         onClose={() => {
           if (history.state?.kanbanTaskId === selectedId) history.back();

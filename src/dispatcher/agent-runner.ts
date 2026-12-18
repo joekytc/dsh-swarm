@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import type { ConfigProvider } from '../services/config-provider.js';
@@ -23,9 +23,14 @@ import type { AgentLike } from './session-identity.js';
 import { resumeOrReuse } from './session-identity.js';
 import { acquireCreationAdmission, type CreationAdmission } from './session-admission.js';
 import type { RuntimeActivationContext, RuntimeFailureCategory, RuntimeIdentity, RuntimeInterruption } from '../domain/runtime-execution.js';
-import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { deliveryAnchorForRepo, resolveReworkSources, runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
+import { resolveDtReviewRepoRoots } from '../domain/dt-recheck.js';
+import { approvedRepoBindings } from '../domain/contract-policy.js';
 import { registerRetainedCardContext } from './retained-card-context.js';
 import { prepareDeliveryWorktree, resolveReworkDeliverySource } from '../services/delivery-worktree.js';
+import { checkRegisteredWorktree } from '../services/worktree-binding.js';
+import { approvedWorktreePath } from '../services/worktree-bootstrap.js';
+import { seedDeliveryChecklists } from '../services/checklist-seed.js';
 import { bindRuntimeIdentity, hasRuntimeIdentityBinding, runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
 
 /** 目标仓库在会话工作空间外、已 claim+block 等待用户授权且尚未建会话的任务集合（key=taskId）。
@@ -109,7 +114,9 @@ export class AgentRunner {
 
     // 0.1.0 delegation：DT 任务运行期注册 chainId（全局子代理 guard 的
     // wiki review namespace 同步解析源）；runTask 结束注销。
-    if (task.assignee === 'dt') registerDtTaskChain(task.id, task.chainId);
+    if (task.assignee === 'dt') {
+      registerDtTaskChain(task.id, task.chainId, resolveDtReviewRepoRoots(state, task, taskChain?.workspaceDir ?? '/'));
+    }
     try {
 
       // 归组：角色会话 cwd 恒为主 agent 工作空间（Chain.workspaceDir）。
@@ -253,19 +260,26 @@ export class AgentRunner {
             ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)
             : undefined;
           if (!policy) throw new Error('delivery anchor requires the active approved policy');
+          const bindings = approvedRepoBindings(policy.body);
+          const additionalBindings = bindings.slice(1);
           const approvedRepoDir = policy.body.repo.repoDir;
+          const reworkSources = sourceTaskId && additionalBindings.length
+            ? resolveReworkSources(state, task.chainId, sourceTaskId, bindings) : undefined;
           const canonicalRepoDir = await realpath(approvedRepoDir);
           if (canonicalRepoDir !== dRepo) throw new Error('delivery anchor repository differs from the approved policy');
           let baseSha: string | null = null;
-          let executionDirectory: string | undefined;
           let executionBranch: string | undefined;
           const executionMode = policy.body.repo.executionMode ?? 'checkout';
-          if (executionMode === 'in-repo-worktree') {
-            const worktreeName = policy.body.repo.worktreeName;
-            if (!worktreeName) throw new Error('in-repo-worktree policy is missing worktreeName');
-            executionDirectory = join(canonicalRepoDir, '.worktree', worktreeName);
+          if (executionMode === 'in-repo-worktree' && !policy.body.repo.worktreeName) {
+            throw new Error('in-repo-worktree policy is missing worktreeName');
           }
-          if (sourceTaskId) {
+          let executionDirectory = approvedWorktreePath(policy.body.repo);
+          if (reworkSources) {
+            const primary = reworkSources.get(approvedRepoDir)!;
+            baseSha = primary.commit;
+            executionDirectory = primary.anchor.worktreeDir;
+            executionBranch = primary.anchor.branch;
+          } else if (sourceTaskId) {
             const sourceTask = state.tasks.get(sourceTaskId);
             const commit = state.handoffs.get(sourceTaskId)?.metadata?.['commit_hash'];
             if (!sourceTask || sourceTask.chainId !== task.chainId || sourceTask.assignee !== 'd'
@@ -279,25 +293,39 @@ export class AgentRunner {
             // checkout's HEAD, so the source delivery directory is the only
             // checkout that can be at the approved base commit. The source
             // anchor is the system's own record of that directory.
-            const sourceAnchor = state.runtime.deliveryAnchors.get(sourceTaskId);
+            const sourceAnchor = deliveryAnchorForRepo(state.runtime, sourceTaskId, approvedRepoDir);
             const source = resolveReworkDeliverySource({
               anchor: sourceAnchor,
               handoffMetadata: state.handoffs.get(sourceTaskId)?.metadata,
             });
             executionDirectory = source.directory;
-            // The rework continues on the source delivery branch, which is not
-            // the approved target branch: the approved branch is the merge
-            // target, while the source branch carries the delivered code.
-            executionBranch = source.branch;
+            // Historical policies named the merge branch rather than the delivery branch.
+            // Explicit baseBranch policies use targetBranch for the delivery branch.
+            if (policy.body.repo.baseBranch === undefined) executionBranch = source.branch;
           } else {
             if (!policy.body.repo.baselineSha) throw new Error('initial delivery anchor requires the approved repository baseline SHA');
             baseSha = policy.body.repo.baselineSha;
           }
-          const existingAnchor = state.runtime.deliveryAnchors.get(task.id);
+          const existingAnchor = deliveryAnchorForRepo(state.runtime, task.id, approvedRepoDir);
+          if (policy.body.repo.baseBranch !== undefined || policy.body.repo.executionDir !== undefined) {
+            const checked = await checkRegisteredWorktree({
+              targetRepoDir: approvedRepoDir,
+              worktreeDir: executionDirectory ?? canonicalRepoDir,
+              workspaceDir: chain?.workspaceDir ?? sessionCwd,
+              targetBranch: policy.body.repo.targetBranch,
+              ...(policy.body.repo.baseBranch !== undefined ? { baseBranch: policy.body.repo.baseBranch } : {}),
+              ...(policy.body.repo.executionMode !== undefined ? { executionMode: policy.body.repo.executionMode } : {}),
+              ...(policy.body.repo.worktreeName !== undefined ? { worktreeName: policy.body.repo.worktreeName } : {}),
+              ...(policy.body.repo.executionDir !== undefined ? { executionDir: policy.body.repo.executionDir } : {}),
+              signal: anchorAbort.signal,
+            });
+            if (checked.kind !== 'registered') throw new Error(checked.reason);
+          }
           const anchorFields = await prepareDeliveryWorktree({
             chainId: task.chainId,
             taskId: task.id,
             repoDir: approvedRepoDir,
+            chainWorkspaceDir: chain?.workspaceDir ?? sessionCwd,
             ...(executionBranch ? { targetBranch: executionBranch } : { targetBranch: policy.body.repo.targetBranch }),
             executionMode,
             storageDir: this.storageDir,
@@ -309,11 +337,61 @@ export class AgentRunner {
           });
           await this.kanban.bindRuntimeDeliveryAnchor(runtimeIdentity, anchorFields, anchorAbort.signal);
           state = await this.kanban.snapshot();
-          const boundAnchor = state.runtime.deliveryAnchors.get(task.id);
+          const boundAnchor = deliveryAnchorForRepo(state.runtime, task.id, approvedRepoDir);
           if (!boundAnchor || boundAnchor.worktreeDir !== anchorFields.worktreeDir) {
             throw new Error('delivery worktree anchor was not durably projected after binding');
           }
-          sessionCwd = boundAnchor.worktreeDir;
+          const worktreeDirs = [boundAnchor.worktreeDir];
+          for (const binding of additionalBindings) {
+            const source = reworkSources?.get(binding.repoDir);
+            const additionalBaseSha = source?.commit ?? binding.baselineSha;
+            if (!additionalBaseSha) throw new Error('[anchor-missing-for-repo] ' + binding.repoDir + ' has no approved baseline SHA; restore the approved policy and retry');
+            const additionalMode = binding.executionMode ?? 'checkout';
+            if (additionalMode === 'in-repo-worktree' && !binding.worktreeName) {
+              throw new Error('[anchor-missing-for-repo] ' + binding.repoDir + ' in-repo-worktree policy is missing worktreeName; restore the approved policy and retry');
+            }
+            const additionalExecutionDirectory = source?.anchor.worktreeDir ?? approvedWorktreePath(binding);
+            if (binding.baseBranch !== undefined || binding.executionDir !== undefined) {
+              const checkedAdditional = await checkRegisteredWorktree({
+                targetRepoDir: binding.repoDir,
+                worktreeDir: additionalExecutionDirectory ?? await realpath(binding.repoDir),
+                workspaceDir: chain?.workspaceDir ?? sessionCwd,
+                targetBranch: binding.targetBranch,
+                ...(binding.baseBranch !== undefined ? { baseBranch: binding.baseBranch } : {}),
+                ...(binding.executionMode !== undefined ? { executionMode: binding.executionMode } : {}),
+                ...(binding.worktreeName !== undefined ? { worktreeName: binding.worktreeName } : {}),
+                ...(binding.executionDir !== undefined ? { executionDir: binding.executionDir } : {}),
+                signal: anchorAbort.signal,
+              });
+              if (checkedAdditional.kind !== 'registered') throw new Error(checkedAdditional.reason);
+            }
+            const existingAdditionalAnchor = deliveryAnchorForRepo(state.runtime, task.id, binding.repoDir);
+            const additionalAnchorFields = await prepareDeliveryWorktree({
+              chainId: task.chainId,
+              taskId: task.id,
+              repoDir: binding.repoDir,
+              chainWorkspaceDir: chain?.workspaceDir ?? sessionCwd,
+              targetBranch: source?.anchor.branch ?? binding.targetBranch,
+              executionMode: additionalMode,
+              storageDir: this.storageDir,
+              baseSha: additionalBaseSha,
+              sourceTaskId,
+              ...(additionalExecutionDirectory ? { executionDirectory: additionalExecutionDirectory } : {}),
+              ...(existingAdditionalAnchor ? { existingAnchor: existingAdditionalAnchor } : {}),
+              signal: anchorAbort.signal,
+            });
+            await this.kanban.bindRuntimeDeliveryAnchor(runtimeIdentity, additionalAnchorFields, anchorAbort.signal);
+            state = await this.kanban.snapshot();
+            const boundAdditional = deliveryAnchorForRepo(state.runtime, task.id, binding.repoDir);
+            if (!boundAdditional || boundAdditional.worktreeDir !== additionalAnchorFields.worktreeDir) {
+              throw new Error('[anchor-missing-for-repo] ' + binding.repoDir + ' delivery worktree anchor was not durably projected after binding; retry the task');
+            }
+            worktreeDirs.push(boundAdditional.worktreeDir);
+          }
+          await seedDeliveryChecklists({ state, chainId: task.chainId, worktreeDirs, signal: anchorAbort.signal });
+          // Role sessions live at the chain workspace so the Host workspace
+          // attachment and identity check have one stable cwd. Each bound
+          // worktree remains an execution fact exposed in the prompt/tools.
           dRepo = canonicalRepoDir;
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
@@ -983,12 +1061,18 @@ export class AgentRunner {
       return;
     }
     const infrastructure = classifyTurnError(null, detail) === 'transient';
+    // A delivery anchor failure is a host storage/filesystem condition (worktree
+    // preparation, admission, durable binding), not a runtime assembly defect.
+    // It must reach the environment-unavailable recovery classification so the
+    // interrupted card continues through the recovery path instead of waiting
+    // on an assembly diagnosis.
+    const environmentUnavailable = infrastructure || detail.startsWith('delivery-anchor-');
     const interruption: RuntimeInterruption = {
       id: randomUUID(),
       identity,
       target: identity.target,
       code: infrastructure ? 'runtime-unavailable' : 'unknown',
-      category: infrastructure ? 'environment-unavailable' : 'runtime-assembly',
+      category: environmentUnavailable ? 'environment-unavailable' : 'runtime-assembly',
       source: 'host',
       confidence: 'verified',
       detail: detail.slice(0, 2000),

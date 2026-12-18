@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { project } from '../../src/domain/projection.js';
-import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 import {
   runtimeBlockedDispositionActionDigest, runtimeBlockedDispositionQuiescenceDigest,
   type RuntimeHostQuiescenceEvidence,
@@ -693,5 +693,81 @@ describe('runtime projection', () => {
     expect(state.runtime.toolUses.size).toBe(0);
     expect(state.runtime.toolResults.size).toBe(0);
     expect(state.events).toHaveLength(base.length);
+  });
+
+  const anchorPrimaryRepo = { repoDir: '/repo-primary', commonGitDir: null, baselineSha: 'a'.repeat(40), targetBranch: 'main' };
+  const anchorAdditionalRepo = { repoDir: '/repo-additional', commonGitDir: null, baselineSha: 'b'.repeat(40), targetBranch: 'main' };
+
+  function anchorPolicyBody(): PolicyBody {
+    return {
+      repo: anchorPrimaryRepo,
+      additionalRepos: [anchorAdditionalRepo],
+      targets: [{ id: 'target-0', text: 'Behavior 0', mandatory: true }],
+      runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+      verificationRequirements: [{ targetId: 'target-0', layer: 'unit', method: 'automated', gapId: null }],
+      exactFiles: ['src/a.ts'], gaps: [], featurePushRequired: false,
+    };
+  }
+
+  function policyApprovedEvent(seq: number, body: PolicyBody, approvalId: string): KanbanEvent {
+    const ref = { id: 'policy-anchor', revision: 1, digest: canonicalDigest(body) };
+    return event(seq, 'ch_v2', 'contract/policy-approved', {
+      chainId: 'ch_v2',
+      policy: { ref, body, previous: null, sourceRefs: [approvalId] },
+      approval: {
+        id: approvalId, requestId: `request-${approvalId}`, candidateDigest: ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: body.repo.repoDir },
+        decision: 'approved', source: 'userQuestions', answeredAt: 1,
+      },
+    });
+  }
+
+  function deliveryAnchorAdopted(seq: number): KanbanEvent {
+    return event(seq, 'ch_v2', 'runtime/adopted', { version: 1, policySnapshot: { ...policySnapshot, deliveryAnchorVersion: 1 } });
+  }
+
+  function anchorBound(seq: number, repoDir: string, baseSha: string): KanbanEvent {
+    return event(seq, 'ch_v2', 'runtime/delivery-anchor-bound', {
+      identity: firstIdentity, chainId: 'ch_v2', taskId: 'task_v2',
+      repoDir, commonGitDir: `${repoDir}/.git`, worktreeDir: `${repoDir}/.dsh-worktrees/task_v2`,
+      branch: 'main', baseSha, sourceTaskId: null,
+      initialStatusSha256: 'c'.repeat(64), initialFiles: [],
+    }, 'task_v2');
+  }
+
+  function anchorEvents(body: PolicyBody, repoDir: string, baseSha: string): KanbanEvent[] {
+    return [
+      chain('ch_v2', true),
+      policyApprovedEvent(1, body, 'approval-anchor'),
+      deliveryAnchorAdopted(2),
+      taskCreated(3, 'ready'),
+      roundOpened(4, { policySnapshot: { ...policySnapshot, deliveryAnchorVersion: 1 } }),
+      attemptReserved(5),
+      anchorBound(6, repoDir, baseSha),
+    ];
+  }
+
+  it('binds an initial delivery anchor on the primary approved repository', () => {
+    const state = project(anchorEvents(anchorPolicyBody(), anchorPrimaryRepo.repoDir, anchorPrimaryRepo.baselineSha));
+    expect(state.runtime.deliveryAnchors.get('task_v2')).toMatchObject([{
+      repoDir: anchorPrimaryRepo.repoDir, baseSha: anchorPrimaryRepo.baselineSha,
+    }]);
+  });
+
+  it('binds an initial delivery anchor on an approved additional repository', () => {
+    const state = project(anchorEvents(anchorPolicyBody(), anchorAdditionalRepo.repoDir, anchorAdditionalRepo.baselineSha));
+    expect(state.runtime.deliveryAnchors.get('task_v2')).toMatchObject([{
+      repoDir: anchorAdditionalRepo.repoDir, baseSha: anchorAdditionalRepo.baselineSha,
+    }]);
+  });
+
+  it('rejects an initial anchor whose additional-repo baseline changed', () => {
+    expect(() => project(anchorEvents(anchorPolicyBody(), anchorAdditionalRepo.repoDir, 'c'.repeat(40))))
+      .toThrow(/approved repository baseline/);
+  });
+
+  it('rejects an initial anchor on a repository outside the approved bindings', () => {
+    expect(() => project(anchorEvents(anchorPolicyBody(), '/repo-unbound', anchorAdditionalRepo.baselineSha)))
+      .toThrow(/approved repository baseline/);
   });
 });

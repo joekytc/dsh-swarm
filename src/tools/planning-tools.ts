@@ -1,3 +1,4 @@
+import { planningDirtyFiles } from '../services/planning-dirty-files.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
 import type { RuntimeUserInputEvidence, RuntimeUserMessageProof } from '../services/runtime-user-input.js';
 import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
@@ -10,13 +11,15 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { readFile, lstat } from 'node:fs/promises';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { canonicalizeAuthorizationPath, isPathInside } from '../dispatcher/target-repo.js';
 import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journal.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { LocalKbPageNotFoundError } from '../wiki/local-kb-client.js';
 import type { WikiVaultClient, WikiError } from '../wiki/wiki-vault-client.js';
-import { collectPlanningSourceRefs, parseChecklistJson, unresolvedPrdErrors, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { collectPlanningSourceRefs, parseChecklistJson, resolveChecklistBaseBranch, resolveChecklistDeliveryBranch, unresolvedPrdErrors, validatePlanningChecklist, validatePolicyCandidateForChecklist, formatChecklistBody, REQUIREMENT_CONFIRMATION_CONTRACT, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { buildChecklistSlug, KB_PAGE_NAMESPACES_HINT, LOCAL_CHECKLIST_PREFIX, LOCAL_LEARNING_BASE, assertLocalKbPagePath, isAllowedRepoEvidencePagePath, isRepoChecklistRef } from '../wiki/page-path.js';
-import { validateLearning, formatLearningBody, buildRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
+import { validateLearning, formatLearningBody, buildRepoSlug, chainRepoSlug, countLearningSignals, type LearningEntry } from '../domain/memory.js';
 import { resolveCapabilities, capabilityGaps, MCP_SERVERS, type CapabilityAction, type CapabilityGateResult, type CapabilityInstaller, type CapabilityProbe } from '../domain/capability.js';
 import { createCapabilityProbe, readRuntimeCapabilityFacts, type RuntimeCapabilityFacts } from '../services/capability-probe.js';
 import { createCapabilityInstaller } from '../services/capability-installer.js';
@@ -43,11 +46,11 @@ function remoteChecklistRefToLocal(ref: string): string | null {
   return match ? `${LOCAL_CHECKLIST_PREFIX}${match[1]}/${match[2]}` : null;
 }
 
-function captureDraftRepo(workspace: string | null): { repo: PlanningChecklist['manifest']['repo']; targetBranch: string | undefined; greenfield: boolean } {
-  const target = resolvePlanningRepoTarget(workspace, workspace ?? undefined);
-  if (target.kind === 'rejected') throw new Error(`[${target.code}] Capture the repository with /plan before saving: ${target.reason}`);
+function captureDraftRepo(workspace: string | null, requestedRepoPath?: string): { repo: PlanningChecklist['manifest']['repo']; candidateBranch?: string; greenfield: boolean } {
+  const target = resolvePlanningRepoTarget(workspace, requestedRepoPath ?? workspace ?? undefined);
+  if (target.kind === 'rejected') throw new Error(`[${target.code}] ${target.reason} Recovery: keep the original /plan workspace and pass draft.repoPaths (first entry = primary) with the repositories discovered by planning research, or rerun /plan from that repository.`);
   const repo: PlanningChecklist['manifest']['repo'] = { localPath: target.targetDir, dirtyFiles: [] };
-  if (target.targetType === 'greenfield') return { repo, targetBranch: undefined, greenfield: true };
+  if (target.targetType === 'greenfield') return { repo, greenfield: true };
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   env.GIT_OPTIONAL_LOCKS = '0';
   const git = (args: string[]) => execFileSync('git', args, {
@@ -58,9 +61,8 @@ function captureDraftRepo(workspace: string | null): { repo: PlanningChecklist['
     catch { return ''; }
   };
   const branch = symbolicRef('HEAD');
-  const targetBranch = isSafeBranchName(branch) ? branch : undefined;
   if (branch) repo.branch = branch;
-  repo.dirtyFiles = git(['-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z', '--no-renames']).split('\0').filter(Boolean).map(line => line.slice(3));
+  repo.dirtyFiles = captureDirtyFiles(target.targetDir);
   try {
     const remoteUrl = git(['remote', 'get-url', 'origin']).trim();
     const parsed = new URL(remoteUrl);
@@ -68,7 +70,53 @@ function captureDraftRepo(workspace: string | null): { repo: PlanningChecklist['
   } catch {
     // SSH-style or absent remotes are common; a URL is diagnostic metadata, not an authorization source.
   }
-  return { repo, targetBranch, greenfield: false };
+  return { repo, ...(isSafeBranchName(branch) ? { candidateBranch: branch } : {}), greenfield: false };
+}
+
+function captureDirtyFiles(repoDir: string): string[] {
+  const files = planningDirtyFiles(repoDir);
+  if (!files) throw new ToolArgsError(['Cannot inspect Git status for ' + repoDir + '. Verify the repository path and permissions, then save again.']);
+  return files;
+}
+
+function normalizeExecutionPaths(input: unknown, workspaceDir: string | null): unknown {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input;
+  const checklist = input as PlanningChecklist;
+  if (!Array.isArray(checklist.targetRepos) || !workspaceDir) return input;
+  const workspace = canonicalizeAuthorizationPath(workspaceDir);
+  const occupied = new Set<string>();
+  const targetRepos = checklist.targetRepos.map((repo, index) => {
+    if (!repo || typeof repo !== 'object') return repo;
+    const raw = repo.executionDir;
+    if (raw !== undefined && (typeof raw !== 'string' || !raw.trim() || raw !== raw.trim() || raw.includes('\0'))) {
+      throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must be a non-empty workspace path; correct it and retry`]);
+    }
+    let executionDir: string | undefined;
+    try {
+      if (raw !== undefined) executionDir = resolve(workspace, raw);
+      else if (!checklist.executionContract && !checklist.executionMode && typeof repo.path === 'string'
+        && typeof repo.baseBranch === 'string' && typeof repo.targetBranch === 'string'
+        && isSafeBranchName(repo.targetBranch.trim()) && repo.targetBranch.trim() !== repo.baseBranch.trim()) {
+        const branchSlug = repo.targetBranch.trim().replace(/\/+|\.{2,}/g, '-');
+        executionDir = join(workspace, '.worktree', basename(repo.path), branchSlug);
+      }
+    } catch {
+      throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must resolve within the workspace; correct it and retry`]);
+    }
+    if (executionDir) {
+      if (canonicalizeAuthorizationPath(executionDir) !== executionDir || !isPathInside(executionDir, workspace)) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must be inside the workspace; correct it and retry`]);
+      if (checklist.executionMode === 'checkout' && executionDir !== repo.path) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must match the repository in checkout mode; correct it and retry`]);
+      if (checklist.executionMode === 'in-repo-worktree' && checklist.worktreeName
+        && executionDir !== canonicalizeAuthorizationPath(join(repo.path, '.worktree', checklist.worktreeName))) {
+        throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir must match the in-repo-worktree directory; correct it and retry`]);
+      }
+      if (occupied.has(executionDir)) throw new ToolArgsError([`checklist.targetRepos[${index}].executionDir duplicates another repository execution path; select distinct paths and retry`]);
+      occupied.add(executionDir);
+      return { ...repo, executionDir };
+    }
+    return repo;
+  });
+  return { ...checklist, targetRepos };
 }
 
 interface SemanticDraft {
@@ -81,6 +129,8 @@ interface SemanticDraft {
   existingRunner?: NonNullable<PlanningChecklist['tddPlan']>['existingRunner'];
   runnerUnavailable?: NonNullable<PlanningChecklist['tddPlan']>['unavailable'];
   docsOnly?: boolean;
+  repoPath?: string;
+  repoPaths?: string[];
   sources: PlanningChecklist['sources'];
   prdCollection: PlanningChecklist['prdCollection'];
   clarifications: PlanningChecklist['clarifications'];
@@ -91,6 +141,9 @@ interface SemanticDraft {
   fileBaselinePaths?: string[];
   hardMcpDependencies?: PlanningChecklist['hardMcpDependencies'];
   targetBranch?: string;
+  targetRepos?: PlanningChecklist['targetRepos'];
+  executionMode?: PlanningChecklist['executionMode'];
+  worktreeName?: string;
 }
 
 function canonicalizeDraft(name: string | undefined, input: unknown, workspace: string | null): PlanningChecklist {
@@ -108,16 +161,48 @@ function canonicalizeDraft(name: string | undefined, input: unknown, workspace: 
   if ([draft.docsOnly === true, draft.existingRunner !== undefined, draft.runnerUnavailable !== undefined].filter(Boolean).length !== 1) {
     throw new ToolArgsError(['supply one of draft.existingRunner, draft.docsOnly=true, or draft.runnerUnavailable with evidence']);
   }
-  const { repo, targetBranch, greenfield } = captureDraftRepo(workspace);
-  const proposedBranch = draft.targetBranch ?? targetBranch;
-  if (typeof proposedBranch !== 'string' || !isSafeBranchName(proposedBranch.trim())) {
-    throw new ToolArgsError(['draft.targetBranch is required when the target branch cannot be detected']);
+  if (draft.targetRepos !== undefined && (!Array.isArray(draft.targetRepos) || draft.targetRepos.some(item => !item || typeof item.path !== 'string' || typeof item.targetBranch !== 'string'))) {
+    throw new ToolArgsError(['draft.targetRepos must contain repository entries with path and targetBranch; correct the entries and retry']);
+  }
+  const requestedRepoPath = draft.repoPaths?.[0] ?? draft.repoPath ?? draft.targetRepos?.[0]?.path;
+  const { repo, candidateBranch, greenfield } = captureDraftRepo(workspace, requestedRepoPath);
+  const resolvedRepoPaths = draft.repoPaths?.length
+    ? draft.repoPaths.map((path, index) => {
+        const target = resolvePlanningRepoTarget(workspace, path);
+        if (target.kind === 'rejected') throw new ToolArgsError([`draft.repoPaths[${index}] ${target.code}: ${target.reason}`]);
+        return target.targetDir;
+      })
+    : [repo.localPath];
+  resolvedRepoPaths[0] = repo.localPath;
+  const resolvedTargetRepos = draft.targetRepos?.map((repo, index) => {
+    const target = resolvePlanningRepoTarget(workspace, repo.path);
+    if (target.kind === 'rejected') throw new ToolArgsError([`draft.targetRepos[${index}].path ${target.code}: ${target.reason}`]);
+    return { ...repo, path: target.targetDir };
+  });
+  if (resolvedTargetRepos?.length && resolvedTargetRepos[0]!.path !== repo.localPath) {
+    throw new ToolArgsError(['draft.targetRepos[0].path must resolve to the captured primary repository; correct the path and retry']);
+  }
+  if (resolvedTargetRepos && draft.repoPaths && (resolvedTargetRepos.length !== resolvedRepoPaths.length
+    || resolvedTargetRepos.some((repo, index) => repo.path !== resolvedRepoPaths[index]))) {
+    throw new ToolArgsError(['draft.repoPaths must match draft.targetRepos in order; correct the repository list and retry']);
+  }
+  const declaredBranch = resolveChecklistDeliveryBranch({ targetRepos: resolvedTargetRepos ?? draft.targetRepos, targetBranch: draft.targetBranch } as PlanningChecklist);
+  if (draft.targetRepos?.length && !draft.targetRepos[0]?.targetBranch?.trim()) {
+    throw new ToolArgsError(['branch-semantics-incomplete: targetRepos[0].targetBranch is required with explicit branch semantics; provide the delivery branch and retry']);
+  }
+  const proposedBranch = declaredBranch || (!draft.targetRepos?.length ? candidateBranch : undefined);
+  if (!proposedBranch || !isSafeBranchName(proposedBranch)) {
+    throw new ToolArgsError(['draft.targetBranch or targetRepos[0].targetBranch must specify the delivery branch; provide the confirmed branch and retry']);
   }
   return {
-    requirementName: name.trim(), targetBranch: proposedBranch.trim(), greenfield,
+    requirementName: name.trim(), ...(draft.targetBranch ? { targetBranch: draft.targetBranch.trim() } : !draft.targetRepos?.length ? { targetBranch: proposedBranch } : {}), greenfield,
+    ...(resolvedTargetRepos !== undefined ? { targetRepos: resolvedTargetRepos } : {}),
+    ...(draft.executionMode ? { executionMode: draft.executionMode } : {}),
+    ...(draft.worktreeName ? { worktreeName: draft.worktreeName } : {}),
     spec: { problem: draft.problem, solution: draft.solution, out_of_scope: draft.outOfScope, user_stories: draft.acceptance,
       impl_decisions: draft.designDecisions ?? [], testing: draft.testing },
     manifest: { repo, files: (draft.fileBaselinePaths ?? []).map(path => ({ path, expected: 'exists' })), findings: draft.findings },
+    targetRepoPaths: resolvedTargetRepos?.length ? resolvedTargetRepos.map(repo => repo.path) : resolvedRepoPaths,
     sources: draft.sources, prdCollection: draft.prdCollection, clarifications: draft.clarifications, doubts: draft.doubts ?? [],
     risks: draft.risks, placeholders: draft.placeholders, hardMcpDependencies: draft.hardMcpDependencies,
     tddPlan: draft.docsOnly === true ? { version: 1, mode: 'tdd', docsOnly: true }
@@ -165,13 +250,14 @@ export interface PlanningToolDeps {
   memoryEnabled?: boolean;
   /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
   resolveWorkspaceDir?: (exec?: PlanningExecContext) => string | null;
+  resolvePrimaryRepoDir?: () => string | undefined;
   /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
   userQuestions?: UserQuestionsLike;
   /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */
   runtimeUserInput?: Pick<RuntimeUserInputEvidence, 'resolveMessage'>;
   /** Session-scoped timeout continuation state; cleared when its main session is disposed. */
   policyApprovalContinuations?: PlanningPolicyApprovalContinuationStore;
-  tddPlanPreflight?: (repoDir: string, targetBranch: string | null, plan: unknown) => Promise<{
+  tddPlanPreflight?: (repoDir: string, baseBranch: string | null, plan: unknown) => Promise<{
     ok: boolean; code?: string; reason?: string; recommendation?: Extract<TddPlanPreflightResult, { ok: false }>['recommendation']; scan?: Extract<TddPlanPreflightResult, { ok: false }>['scan']; evidence?: string[]; customScriptFacts?: CustomScriptFact[];
     baseline?: { ref: string; sha: string } | null;
   }>;
@@ -439,7 +525,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   return [
     withChecklistDiagnostics(defineTool({
       name: 'planning_checklist_save',
-      description: 'Save one unapproved requirement draft. Use requirementName and draft; give actual acceptance criteria, source links and PRD coverage, decisions, and existing project test facts. The service captures the repo and generates runtime fields. A temporary ref means KB publication was not verified. After saving a complete draft, invoke kanban_route with intent=openspec and the exact restoreRef for one human confirmation. Do not request start while relevant PRD gaps remain. V2 admission still requires configured acceptance or open readiness. Saving creates no tasks. For legacy compatibility only:\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
+      description: 'Save one unapproved requirement draft. Use requirementName and draft; give actual acceptance criteria, source links and PRD coverage, decisions, and existing project test facts. In a multi-repo workspace pass draft.repoPaths with repositories discovered by planning research (first = primary); the service captures the repo and generates runtime fields. A temporary ref means KB publication was not verified. After saving a complete draft, invoke kanban_route with intent=openspec and the exact restoreRef for one human confirmation. Do not request start while relevant PRD gaps remain. V2 admission still requires configured acceptance or open readiness. Saving creates no tasks. For legacy compatibility only:\nMINIMAL_EXAMPLE: ' + JSON.stringify(MINIMAL_CHECKLIST_EXAMPLE) + '\n',
       // 参数用官方类型化 schema（dsh-tools DSL：显式 object 必须声明 additionalProperties）在运行时
       // 强制形状（ToolArgsError/INVALID_ARGS 带"路径+期望+enum"violation）；{type:'json'} 仅注解不
       // 约束，曾致 spec 数组/双重编码/expected 词表错三连发（2026-09-21 销服一体清单案例，7 轮失败）。
@@ -456,6 +542,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           existingRunner: { type: 'json', description: 'Existing method only: {runner,command:string[],source:"package.json#scripts.test",testPattern:string[],evidence:string[]}' },
           runnerUnavailable: { type: 'json', description: 'Unresolved method, {reason,evidence:string[]}. Saves a draft only, cannot be approved to start.' },
           docsOnly: { type: 'boolean', description: 'Only when the work is documentation-only' },
+          repoPath: { type: 'string', description: 'Legacy alias for a single primary repository path; draft.repoPaths[0] takes precedence when both are present.' },
+          repoPaths: { type: 'array', items: { type: 'string' }, description: 'Target repositories discovered by planning research. Each must resolve to an immediate child Git repository of the captured workspace; first entry is the primary repository and the remainder are additional deliveries. Omit only when research found no target child repository.' },
           sources: { type: 'array', required: true, items: { type: 'json' }, description: 'Source records {type:"TAPD"|"Jira"|"其他",url,note}' },
           prdCollection: { type: 'array', required: true, items: { type: 'json' }, description: 'All supplied PRD links, with {url,status:"collected"|"blocked",summary,blockedReason?}' },
           clarifications: { type: 'array', required: true, items: { type: 'json' }, description: 'Agreed decisions {q,a,evidence?:[{path,lines?}]}' },
@@ -465,7 +553,10 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           findings: { type: 'array', items: { type: 'json' }, description: 'Verified research {question,conclusion,evidence:[{path,lines,excerpt}]}' },
           fileBaselinePaths: { type: 'array', items: { type: 'string' } },
           hardMcpDependencies: { type: 'array', items: { type: 'string', enum: [...MCP_SERVERS] } },
-          targetBranch: { type: 'string', description: 'Provide only if specified by the user or if no branch can be detected' },
+          targetBranch: { type: 'string', description: 'Legacy confirmed delivery branch; if targetRepos is present it must agree with its first entry.' },
+          targetRepos: { type: 'array', items: { type: 'json' }, description: 'Confirmed repositories with path, role, baseBranch, baselineSha, targetBranch, mergeTarget and optional executionDir. Use the user-specified absolute or workspace-relative path without executionMode. If branches differ and mode is omitted, default to .worktree/<repo>/<branch-slug> inside the workspace.' },
+          executionMode: { type: 'string', enum: ['checkout', 'in-repo-worktree'] },
+          worktreeName: { type: 'string' },
         } }] },
         checklist: {
           oneOf: [{ type: 'string', description: 'A single JSON encoding of the checklist; decoded once, then checked by the same domain rules.' }, {
@@ -700,7 +791,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               },
             },
             greenfield: { type: 'boolean', description: 'Optional; true=greenfield (target dir has no .git), D-phase pre-req to git init; false/absent=existing repo' },
-            targetBranch: { type: 'string', description: 'Optional; target branch = source of truth for the diff gate base and the merge target (upstream owns downstream). Whitelist [A-Za-z0-9._/-], no leading dash; empty/absent = not declared (gates fall back to the D-card body TARGET_BRANCH text).' },
+            targetBranch: { type: 'string', description: 'Legacy delivery branch input; must agree with targetRepos[0].targetBranch when both are present. It is not the baseline or merge target.' },
             executionMode: { type: 'string', enum: ['checkout', 'in-repo-worktree'], description: 'Optional. Defaults to checkout. Choose in-repo-worktree only when the user explicitly requests isolation under <repo>/.worktree/<name>.' },
             worktreeName: { type: 'string', description: 'Required with in-repo-worktree. Single directory name under <repo>/.worktree.' },
           },
@@ -717,6 +808,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                 commonGitDir: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
                 baselineSha: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
                 targetBranch: { type: 'string', required: true },
+                baseBranch: { type: 'string' },
+                mergeTarget: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+                executionDir: { type: 'string' },
                 executionMode: { type: 'string', enum: ['checkout', 'in-repo-worktree'], description: 'Optional. Must match the explicitly confirmed checklist execution mode.' },
                 worktreeName: { type: 'string', description: 'Required with in-repo-worktree. Single directory name under <repo>/.worktree.' },
               },
@@ -801,7 +895,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         }
         if (!semanticDraft && args.requirementName !== undefined) throw new ToolArgsError(['draft is required with requirementName']);
         const wsDir = deps.resolveWorkspaceDir?.(exec) ?? null;
-        const submittedInput = semanticDraft ? canonicalizeDraft(args.requirementName, args.draft, wsDir) : args.checklist;
+        const submittedInput = normalizeExecutionPaths(semanticDraft ? canonicalizeDraft(args.requirementName, args.draft, wsDir) : args.checklist, wsDir);
         const shapeErrors = [...validatePlanningChecklist(submittedInput), ...(semanticDraft ? [] : unresolvedPrdErrors(submittedInput)), ...examplePlaceholders(submittedInput)];
         const sessionId = (exec?.agent?.session as { header?: { id?: unknown } } | undefined)?.header?.id;
         const key = typeof sessionId === "string" && sessionId ? sessionId : undefined;
@@ -829,6 +923,14 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             ? `Retry ${deps.prefixRoutes.plan} in that workspace and save the checklist there.`
             : `Run ${deps.prefixRoutes.plan} to capture the target workspace, then save again.`;
           throw new Error(`[${target.code}] planning_checklist_save: ${target.reason}.${expected} ${guidance}`);
+        }
+        if (!semanticDraft) {
+          for (const [index, repo] of (submitted.targetRepos ?? []).entries()) {
+            const resolved = index === 0 ? target : resolvePlanningRepoTarget(wsDir, repo.path);
+            if (resolved.kind === 'rejected' || resolved.targetDir !== repo.path) {
+              failChecklist([`[workspace-mismatch] checklist.targetRepos[${index}].path must be a canonical repository root in the captured workspace; correct the path and retry`]);
+            }
+          }
         }
         const verification = await verifyPlanningEvidence(target.targetDir, submitted.manifest);
         const verifiedErrors = [...validatePlanningChecklist(submittedInput, { verifiedPaths: verification.verifiedPaths, newSave: true }), ...examplePlaceholders(submittedInput)];
@@ -858,6 +960,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         }
         const checklist: PlanningChecklist = {
           ...submitted,
+          ...(submitted.targetRepos && !submitted.executionContract ? { targetRepoPaths: submitted.targetRepos.map(repo => repo.path) } : {}),
           hardMcpDependencies: submitted.hardMcpDependencies ?? [],
           manifest: { ...verification.manifest, repo: { ...verification.manifest.repo, localPath: target.targetDir } },
         };
@@ -936,7 +1039,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
               if (oldScanRef) {
                 const storedScan = await readRunnerScanArtifact(deps.contractArtifactStore, oldScanRef, {
                   repoDir: target.targetDir,
-                  targetBranch: restoredBaselineChecklist.targetBranch?.trim() || oldContract.policy.body.repo.targetBranch,
+                  targetBranch: resolveChecklistDeliveryBranch(restoredBaselineChecklist) || oldContract.policy.body.repo.targetBranch,
                   baselineSha: oldContract.policy.body.repo.baselineSha,
                 });
                 if (!storedScan.ok) throw new Error(`[policy-baseline-runner-scan-${storedScan.reason}] Saved RunnerScan receipt could not be verified; nothing was saved.`);
@@ -950,7 +1053,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                 sessionId: key ?? planningSessionPrincipal(exec), repoDir: target.targetDir,
               }, new Set(oldSourceRefs), oldScan ? {
                 ref: oldScan.ref,
-                context: { repoDir: target.targetDir, targetBranch: restoredBaselineChecklist.targetBranch?.trim() || oldContract.policy.body.repo.targetBranch, baselineSha: oldContract.policy.body.repo.baselineSha },
+                context: { repoDir: target.targetDir, targetBranch: resolveChecklistDeliveryBranch(restoredBaselineChecklist) || oldContract.policy.body.repo.targetBranch, baselineSha: oldContract.policy.body.repo.baselineSha },
               } : undefined, 0, restoredBaselineChecklist.startApprovalRef ? planningDraftSnapshot(restoredBaselineChecklist) : restoredBaselineChecklist);
               if (!oldVerified.ok || canonicalDigest(oldVerified.policy) !== canonicalDigest(oldContract.policy)) {
                 throw new Error(`[policy-baseline-${oldVerified.ok ? 'policy-mismatch' : oldVerified.reason}] Saved policy receipt could not be verified against its original checklist; nothing was saved.`);
@@ -975,7 +1078,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                   sourceRefs: oldContract.policy.sourceRefs.filter(source => source !== oldVerified.receipt.id).sort(),
                   ...(oldScan ? { runnerScan: {
                     ref: structuredClone(oldScan.ref),
-                    targetBranch: restoredBaselineChecklist.targetBranch?.trim() || oldContract.policy.body.repo.targetBranch,
+                    targetBranch: resolveChecklistDeliveryBranch(restoredBaselineChecklist) || oldContract.policy.body.repo.targetBranch,
                     baselineSha: oldContract.policy.body.repo.baselineSha,
                     sourceRefs: [...oldScan.record.sourceRefs].sort(),
                   } } : {}),
@@ -1003,21 +1106,41 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         }
         let tddPreflight: unknown;
         let preflightResult: Awaited<ReturnType<NonNullable<PlanningToolDeps['tddPlanPreflight']>>> | undefined;
+        type PlanningPreflight = Awaited<ReturnType<NonNullable<PlanningToolDeps['tddPlanPreflight']>>>;
+        const perRepoPreflights: Array<{ repoDir: string; baseBranch: string | null; targetBranch: string | null; baselineSha: string | null; result: PlanningPreflight }> = [];
+        let additionalBaselines: Array<string | null> = [];
         if (checklist.tddPlan?.mode === 'unavailable' && !deps.tddPlanPreflight) {
           throw new Error('[service-unavailable] TDD repository preflight is unavailable; restore the service and retry. This checklist was not saved.');
         }
         if (deps.tddPlanPreflight) {
-          const preflight = await deps.tddPlanPreflight(target.targetDir, checklist.targetBranch ?? null, checklist.tddPlan);
-          throwIfAborted(exec?.signal);
+          const approvedRepoTargets = checklist.targetRepos?.length
+            ? checklist.targetRepos.map(repo => ({ repoDir: repo.path, baseBranch: repo.baseBranch, targetBranch: repo.targetBranch }))
+            : [{ repoDir: target.targetDir, baseBranch: resolveChecklistBaseBranch(checklist), targetBranch: resolveChecklistDeliveryBranch(checklist) }];
+          for (const [repoIndex, repoTarget] of approvedRepoTargets.entries()) {
+            const preflight = await deps.tddPlanPreflight(repoTarget.repoDir, repoTarget.baseBranch, checklist.tddPlan);
+            throwIfAborted(exec?.signal);
+            const baseline = preflight.baseline ?? null;
+            if (semanticDraft && target.targetType === 'git' && !baseline) {
+              throw new Error(`[planning-baseline-unresolved] ${repoTarget.repoDir} base branch has no verifiable commit; provide a valid base branch for that repository and retry`);
+            }
+            if (!preflight.ok && !(checklist.tddPlan?.mode === 'unavailable' && preflight.code === 'tdd-runner-undetermined' && preflight.scan?.complete === true)) {
+              if (repoIndex > 0) throw new Error(`[${preflight.code ?? 'tdd-plan-preflight'}] ${repoTarget.repoDir}: ${preflight.reason ?? 'TDD plan preflight failed'}. Provide a runnable plan for every approved repository and retry; this checklist was not saved.`);
+            }
+            perRepoPreflights.push({ repoDir: repoTarget.repoDir, baseBranch: repoTarget.baseBranch, targetBranch: repoTarget.targetBranch, baselineSha: baseline?.sha ?? null, result: preflight });
+          }
+          additionalBaselines = perRepoPreflights.slice(1).map(entry => entry.baselineSha);
+          if (checklist.targetRepos && !checklist.executionContract) {
+            checklist.targetRepos = checklist.targetRepos.map((repo, index) => ({ ...repo,
+              dirtyFiles: repo.dirtyFiles ?? (index === 0 ? checklist.manifest.repo.dirtyFiles : captureDirtyFiles(repo.path)),
+              baselineSha: repo.baselineSha ?? perRepoPreflights[index]!.baselineSha }));
+          }
+          const preflight = perRepoPreflights[0]!.result;
           preflightResult = preflight;
           tddPreflight = preflight;
           const baseline = preflight.baseline ?? null;
-          if (semanticDraft && target.targetType === 'git' && !baseline) {
-            throw new Error('[planning-baseline-unresolved] The target branch has no verifiable commit in the captured repository');
-          }
           const scanContext = {
             repoDir: target.targetDir,
-            targetBranch: checklist.targetBranch?.trim() || null,
+            targetBranch: resolveChecklistDeliveryBranch(checklist),
             baselineSha: baseline?.sha ?? null,
           };
           if (preflight.scan || runnerScanRef || checklist.executionContract || restoreRef || (deps.contractArtifactStore && exec?.agent)) {
@@ -1057,7 +1180,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           if (preflight.scan) {
             const record = createRunnerScanArtifactRecord({
               repoDir: target.targetDir,
-              targetBranch: checklist.targetBranch?.trim() || null,
+              targetBranch: resolveChecklistDeliveryBranch(checklist),
               baseline,
               scan: preflight.scan,
               evidence: preflight.evidence ?? [],
@@ -1066,7 +1189,9 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             });
             if (!record) throw new Error(`[${preflight.code ?? 'tdd-scan'}] [runner-scan-record-invalid] Current scan facts cannot be normalized to a source-bound record. Scan: ${JSON.stringify(preflight.scan)}. This checklist was not saved.`);
             if (runnerScanRef) {
-              const prior = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, scanContext);
+              const prior = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, {
+                repoDir: scanContext.repoDir, targetBranch: scanContext.targetBranch,
+              });
               if (!prior.ok) throw new Error(`[runner-scan-${prior.reason}] Prior RunnerScan cannot be verified for this repository, branch, and baseline; this checklist was not saved.`);
               if (canonicalDigest(prior.record) !== canonicalDigest(record)) {
                 throw new Error(`[${preflight.code ?? 'tdd-scan'}] [runner-scan-observation-changed] Current observations differ from the retained artifact. Preserve prior runnerScanRef=${JSON.stringify(prior.ref)} and review the new scan before retrying; this checklist was not saved.`);
@@ -1104,9 +1229,21 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             throw new Error(`[${preflight.code ?? 'tdd-plan-preflight'}] ${preflight.reason ?? 'TDD plan preflight failed'}.${candidate}${runnerScanRef ? ` runnerScanRef=${JSON.stringify(runnerScanRef)}; copy this exact ref into the next candidate call.` : ''} Show the repository evidence and the smallest safe correction to the user; ask for light confirmation before resubmitting. This checklist was not saved.`);
           }
         }
+        for (const entry of perRepoPreflights.slice(1)) {
+          if (!entry.result.scan || !deps.contractArtifactStore) continue;
+          const record = createRunnerScanArtifactRecord({
+            repoDir: entry.repoDir, targetBranch: entry.targetBranch, baseline: entry.baselineSha === null ? null : { ref: entry.baseBranch ?? 'master', sha: entry.baselineSha },
+            scan: entry.result.scan, evidence: entry.result.evidence ?? [], customScriptFacts: entry.result.customScriptFacts ?? [], recommendation: entry.result.recommendation,
+          });
+          if (!record) throw new Error(`[runner-scan-record-invalid] ${entry.repoDir} scan facts cannot be normalized to a source-bound record; this checklist was not saved.`);
+          const stored = await persistRunnerScanArtifact(deps.contractArtifactStore, record);
+          if (!stored.ok) throw new Error(`[runner-scan-${stored.reason}] ${entry.repoDir} scan facts could not be read-back verified; this checklist was not saved.`);
+          const verified = await readRunnerScanArtifact(deps.contractArtifactStore, stored.ref, { repoDir: entry.repoDir, targetBranch: entry.targetBranch });
+          if (!verified.ok || canonicalDigest(verified.record) !== canonicalDigest(record)) throw new Error(`[runner-scan-readback] ${entry.repoDir} scan artifact changed after persistence; this checklist was not saved.`);
+        }
         if (runnerScanRef && !runnerScanArtifact) {
           const stored = await readRunnerScanArtifact(deps.contractArtifactStore, runnerScanRef, {
-            repoDir: target.targetDir, targetBranch: checklist.targetBranch?.trim() || null,
+            repoDir: target.targetDir, targetBranch: resolveChecklistDeliveryBranch(checklist),
           });
           if (!stored.ok) throw new Error(`[runner-scan-${stored.reason}] Saved RunnerScan cannot be verified for this repository and branch; this checklist was not saved.`);
           runnerScanRef = stored.ref;
@@ -1139,7 +1276,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         if (verifiedBaseline) {
           executionContract = verifiedBaseline.executionContract;
         } else if (executionContract) {
-          const consistencyErrors = validatePolicyCandidateForChecklist(executionContract.policy.body, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
+          const consistencyErrors = validatePolicyCandidateForChecklist(executionContract.policy.body, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null, additionalBaselines);
           if (consistencyErrors.length > 0) throw new Error('[policy-approval-invalid] ' + consistencyErrors.join('; ') + '. This checklist was not saved.');
           const verification = await verifyPlanningPolicyApproval(deps.contractArtifactStore, executionContract, {
             sessionId: principal ?? planningSessionPrincipal(exec), repoDir: target.targetDir,
@@ -1147,7 +1284,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             ref: runnerScanArtifact.ref,
             context: {
               repoDir: target.targetDir,
-              targetBranch: checklist.targetBranch?.trim() || null,
+              targetBranch: resolveChecklistDeliveryBranch(checklist),
               baselineSha: preflightResult?.baseline?.sha ?? executionContract.policy.body.repo.baselineSha,
             },
           } : undefined, 0, checklist.startApprovalRef ? planningDraftSnapshot(checklist) : approvalChecklist);
@@ -1162,7 +1299,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           ?? verifiedBaseline?.executionContract.policy.body;
         let draftPolicy: PolicyBody | undefined;
         if (candidatePolicyInput !== undefined) {
-          const candidateErrors = validatePolicyCandidateForChecklist(candidatePolicyInput, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null);
+          const candidateErrors = validatePolicyCandidateForChecklist(candidatePolicyInput, checklist, target.targetDir, preflightResult?.baseline?.sha ?? null, additionalBaselines);
           if (candidateErrors.length) throw new Error('[policy-candidate-invalid] ' + candidateErrors.join('; ') + '. This checklist was not saved.');
           draftPolicy = structuredClone(candidatePolicyInput as PolicyBody);
           if (!executionContract || canonicalDigest(draftPolicy) !== executionContract.policy.ref.digest
@@ -1178,8 +1315,10 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         };
         if (executionContract) delete frozen.status;
         else delete frozen.executionContract;
-        if (!executionContract && frozen.targetBranch && !unresolvedMethod) {
-          frozen.policyCandidate = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null);
+        // Research paths alone may be saved for clarification, never as a single-repo proposal.
+        const missingDecisions = !frozen.targetRepos && (frozen.targetRepoPaths?.length ?? 0) > 1;
+        if (!executionContract && resolveChecklistDeliveryBranch(frozen) && !unresolvedMethod && !missingDecisions) {
+          frozen.policyCandidate = draftPolicy ?? buildPlanningPolicyCandidate(frozen, preflightResult?.baseline?.sha ?? null, additionalBaselines);
           delete frozen.startApprovalRef;
         }
         if (frozen.executionContract) {
@@ -1187,7 +1326,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             sessionId: principal ?? planningSessionPrincipal(exec), repoDir: target.targetDir,
           }, new Set(approvalSourceRefs), runnerScanArtifact ? {
             ref: runnerScanArtifact.ref,
-            context: { repoDir: target.targetDir, targetBranch: frozen.targetBranch?.trim() || null,
+            context: { repoDir: target.targetDir, targetBranch: resolveChecklistDeliveryBranch(frozen),
               baselineSha: preflightResult?.baseline?.sha ?? frozen.executionContract.policy.body.repo.baselineSha },
           } : undefined, 0, frozen.startApprovalRef ? planningDraftSnapshot(frozen) : frozen);
           if (!verifiedFrozen.ok) throw new Error(`[policy-${verifiedFrozen.reason}] The approval receipt does not match the checklist to be saved; nothing was saved.`);
@@ -1215,6 +1354,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         };
         const capabilityResult = { snapshot: capability.snapshot, actions: capability.actions };
         const runnerScanResult = { ...(runnerScanArtifact ? { runnerScanArtifact } : {}),
+          ...(perRepoPreflights.length ? { perRepo: perRepoPreflights.map(entry => ({ repoDir: entry.repoDir, baseBranch: entry.baseBranch, targetBranch: entry.targetBranch, baselineSha: entry.baselineSha, result: entry.result })) } : {}),
           ...(!frozen.executionContract ? { status: 'draft' as const } : {}) };
         const capabilityNotice = (capability.actions.length > 0 || capabilityGaps(capability.snapshot).length > 0)
           ? '能力快照已冻结进清单。安装/降级动作只用于本次澄清：向用户逐项展示并取得显式同意（安装需 confirm），确认后才进入开干；/openspec 之后不再探测、不安装、不提问。'
@@ -1478,7 +1618,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
     }),
     defineTool({
       name: 'planning_learning_save',
-      description: 'Save a distilled learning (experience) to the knowledge base. Remote KB: scope=chain → projects/<repoSlug>/<chainId>/learnings/ (requirement-level); scope=project → projects/<repoSlug>/learnings/ (repo-level). repoSlug is derived from the chain workspaceDir; both scopes require chain.workspaceDir. Local KB: both scopes → wiki/synthesis/learnings/<chainId|repoSlug>/. Returns ref. Soft-fails {ok:false,reason:"kb-unreachable"} when KB is unreachable (no temp fallback).',
+      description: 'Save a distilled learning (experience) to the knowledge base. Remote KB: scope=chain → projects/<repoSlug>/<chainId>/learnings/ (requirement-level); scope=project → projects/<repoSlug>/learnings/ (repo-level). repoSlug is derived from the approved primary repository; both scopes require chain.workspaceDir. Local KB: both scopes → wiki/synthesis/learnings/<chainId|repoSlug>/. Returns ref. Soft-fails {ok:false,reason:"kb-unreachable"} when KB is unreachable (no temp fallback).',
       parameters: {
         learning: { type: 'json', required: true, description: 'LearningEntry: { title (≤80 chars), lesson, evidence (mechanical chain/task id — required), tags: string[] — must include one of mistake/reusable/env-trap/collab-contract/efficiency (category criteria enforced) }' },
         scope: { type: 'string', enum: ['chain', 'project'], required: true, description: '"chain" (requirement-level) | "project" (repo-level)' },
@@ -1508,12 +1648,12 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             prefix = `${LOCAL_LEARNING_BASE}${args.chainId}/`;
           } else {
             if (!chain.workspaceDir) throw new Error('scope=project requires chain.workspaceDir (target repo) — chain has none');
-            prefix = `${LOCAL_LEARNING_BASE}${buildRepoSlug(chain.workspaceDir)}/`;
+            prefix = `${LOCAL_LEARNING_BASE}${chainRepoSlug(state, args.chainId, chain.workspaceDir)}/`;
           }
         } else {
           // remote：两 scope 均要求 chain.workspaceDir，统一挂 projects/<repoSlug>/
           if (!chain.workspaceDir) throw new Error('learning save requires chain.workspaceDir (target repo) — chain has none');
-          const wsRoot = `${pagePrefix}${buildRepoSlug(chain.workspaceDir)}/`;
+          const wsRoot = `${pagePrefix}${chainRepoSlug(state, args.chainId, chain.workspaceDir)}/`;
           prefix = args.scope === 'chain' ? `${wsRoot}${args.chainId}/learnings/` : `${wsRoot}learnings/`;
         }
         const pagePath = `${prefix}${buildChecklistSlug(entry.title)}-${Date.now().toString(36)}.md`;
@@ -1543,7 +1683,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const hasPath = typeof args.path === 'string' && args.path.trim().length > 0;
         const hasQuery = typeof args.query === 'string' && args.query.trim().length > 0;
         if (hasPath === hasQuery) throw new Error('provide exactly one of path|query');
-        const repoTarget = local ? null : resolvePlanningRepoTarget(deps.resolveWorkspaceDir?.() ?? null);
+        const repoTarget = local ? null : resolvePlanningRepoTarget(deps.resolveWorkspaceDir?.(exec) ?? null, deps.resolvePrimaryRepoDir?.());
         if (!local && repoTarget?.kind !== 'resolved') {
           return { ok: false, reason: repoTarget?.kind === 'rejected' ? repoTarget.code : 'workspace-missing' } as unknown as JsonValue;
         }

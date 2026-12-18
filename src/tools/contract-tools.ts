@@ -34,13 +34,53 @@ export interface ContractToolDeps {
   }) => Promise<string>;
 }
 
+type ContractFailure = Extract<OperationResult<never>, { ok: false }>;
+
+function recoveryCondition({ code, kind }: ContractFailure): string {
+  switch (code) {
+    case 'selected-files-unverified':
+      return 'selectedFiles did not resolve inside the approved selection. Check kanban_get_execution_contract {} for exact files or bounded patterns. Retry only with matching concrete regular files in the item worktree';
+    case 'verification-item-not-executable':
+    case 'active-contract-changed':
+      return 'The request no longer matches an active automated item. Read kanban_get_execution_contract {}. Retry only with the adopted itemId and selection';
+    case 'review-delivery-unavailable':
+      return 'Check kanban_chain for exactly one completed same-chain D parent. Retry only after the coordinator confirms the delivery binding';
+    case 'delivery-anchor-mismatch':
+    case 'review-delivery-changed':
+    case 'worktree-unavailable':
+    case 'worktree-binding-unverified':
+    case 'target-repo-unavailable':
+    case 'repository-identity-unavailable':
+      return 'Check kanban_chain against the recorded repository, worktree, branch and commit; report drift to the owner without modifying the checkout. Retry only after the binding is verified';
+    case 'existing-run-requires-new-request':
+      return 'Read kanban_get_execution_contract {} for prior runs. Retry only after stale inputs are corrected and the host issues a fresh request';
+    case 'run-output-unavailable':
+      if (kind !== 'technical-fault') return 'Check the bound run and stream in kanban_get_execution_contract {}. Retry only the read after the ID and artifact are verified';
+      break;
+    case 'contract-index-unavailable':
+    case 'active-contract-unavailable':
+    case 'execution-capability-unavailable':
+    case 'artifact-store-unavailable':
+      return 'Report the missing prerequisite to the host owner. Retry only after restoration on the same authorized task';
+  }
+  if (kind === 'needs-approval') return 'Escalate to the owner. Retry only after explicit approval is recorded';
+  if (code.startsWith('project-method-')) return 'Check methodSourceRef against the approved project script in kanban_get_execution_contract {}. Retry only with an approved matching method';
+  return 'Have the host owner reconcile the task binding and any pending execution with persisted evidence. Retry only after the cause is corrected and no unresolved or reusable run remains';
+}
+
+function withRecovery(failure: ContractFailure): ContractFailure {
+  if (typeof failure.nextAction !== 'string') return failure;
+  return { ...failure, nextAction: failure.nextAction + '. ' + recoveryCondition(failure)
+    + '. Stop if unchanged, uncertain or no longer authorized.' };
+}
+
 function typedFailure<T>(
   kind: Extract<OperationResult<T>, { ok: false }>['kind'],
   code: string,
   paths: readonly string[],
   nextAction: string,
 ): OperationResult<T> {
-  return { ok: false, kind, code, paths, evidenceRefs: [], nextAction };
+  return withRecovery({ ok: false, kind, code, paths, evidenceRefs: [], nextAction });
 }
 
 function exactArgs(value: unknown, names: readonly string[]): Record<string, unknown> {
@@ -426,7 +466,7 @@ function captureRedTool(deps: ContractToolDeps) {
       const result = await execution.run(request, exec?.signal);
       return json(result.ok
         ? { ...result, failureExplanation: exact['failureExplanation'] }
-        : result);
+        : withRecovery(result));
     },
   });
 }
@@ -528,7 +568,7 @@ function dtRecheckTool(deps: ContractToolDeps) {
       const result = await execution.run(request, exec?.signal);
       return json(result.ok
         ? { ...result, doubt: exact['doubt'] }
-        : result);
+        : withRecovery(result));
     },
   });
 }

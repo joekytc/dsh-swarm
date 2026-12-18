@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { diffPlanningPolicies, requestTddPlanConfirmation, type UserQuestionsLike } from '../../src/services/tdd-plan-confirmation.js';
+import { diffPlanningPolicies, formatPlanningPolicyApprovalCard, requestTddPlanConfirmation, type UserQuestionsLike } from '../../src/services/tdd-plan-confirmation.js';
 import type { PolicyBody } from '../../src/domain/execution-contract.js';
 import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
@@ -17,6 +17,80 @@ const planningImpact = {
   },
   capabilityActions: [], targetBranch: 'feature/contracts',
 };
+describe('multi-repository planning policy display', () => {
+  const policy: PolicyBody = {
+    repo: { repoDir: '/ws/a', commonGitDir: null, baselineSha: 'a'.repeat(40), baseBranch: 'master', targetBranch: 'feat/a', mergeTarget: null, executionMode: 'checkout' },
+    additionalRepos: [{ repoDir: '/ws/b', commonGitDir: null, baselineSha: 'b'.repeat(40), baseBranch: 'release', targetBranch: 'feat/b', mergeTarget: 'stable', executionMode: 'in-repo-worktree', worktreeName: 'wt-b' }],
+    targets: [{ id: 't1', text: 'Preserve behavior', mandatory: true }],
+    runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+    verificationRequirements: [{ targetId: 't1', layer: 'unit', method: 'automated', gapId: null }],
+    exactFiles: [], gaps: [], featurePushRequired: false,
+  };
+  const checklist = {
+    spec: { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' },
+    manifest: { repo: { localPath: '/ws/a', dirtyFiles: [] }, files: [] },
+    clarifications: [], doubts: [], sources: [], prdCollection: [],
+    targetRepos: [
+      { path: '/ws/a', role: 'primary', baseBranch: 'master', baselineSha: 'a'.repeat(40), targetBranch: 'feat/a', mergeTarget: null, runner: { runner: 'vitest', source: 'package.json#vitest', command: ['vitest'] }, dirtyFiles: ['a.ts'] },
+      { path: '/ws/b', role: 'additional', baseBranch: 'release', baselineSha: 'b'.repeat(40), targetBranch: 'feat/b', mergeTarget: 'stable', runner: { runner: 'jest', source: 'package.json#jest', command: ['jest'] }, dirtyFiles: ['b.ts'] },
+    ],
+  } as never;
+  function request(candidateChecklist?: unknown) {
+    return { policyCandidate: policy, context: { sessionId: 's', repoDir: '/ws/a' }, sourceRefs: ['requirements.md'], impact: planningImpact, candidateChecklist } as never;
+  }
+  it('renders every approved repository with path, three branch semantics, baseline, runner and dirty files', () => {
+    const detail = formatPlanningPolicyApprovalCard(policy, request(checklist), canonicalDigest(policy), planningImpact as never);
+    expect(detail).toContain('逐仓仓库与三段分支');
+    expect(detail).toContain('第 1 仓 仓库路径：\\/ws\\/a');
+    expect(detail).toContain('第 1 仓 交付分支：feat\\/a');
+    expect(detail).toContain('第 1 仓 合入目标：不合入');
+    expect(detail).toContain('第 1 仓 测试工具：vitest');
+    expect(detail).toContain('第 1 仓 已有改动文件：a\\.ts');
+    expect(detail).toContain('第 2 仓 仓库路径：\\/ws\\/b');
+    expect(detail).toContain('第 2 仓 基线分支：release');
+    expect(detail).toContain('第 2 仓 交付分支：feat\\/b');
+    expect(detail).toContain('第 2 仓 合入目标：stable');
+    expect(detail).toContain('第 2 仓 基线提交：' + 'b'.repeat(40));
+    expect(detail).toContain('第 2 仓 测试工具：jest');
+    expect(detail).toContain('第 2 仓 已有改动文件：b\\.ts');
+  });
+  it('does not render an extra repository block for a legacy single-repository policy', () => {
+    const single = { ...policy };
+    delete (single as { additionalRepos?: unknown }).additionalRepos;
+    const detail = formatPlanningPolicyApprovalCard(single, request(checklist), canonicalDigest(single), planningImpact as never);
+    expect(detail).not.toContain('逐仓仓库与三段分支');
+  });
+  it('shows the primary branch triple without a multi-repo block and distinguishes omission from null', () => {
+    for (const mergeTarget of [undefined, null, 'release']) {
+      const repo = { ...policy.repo, baseBranch: 'stable', targetBranch: 'stable', mergeTarget };
+      const detail = formatPlanningPolicyApprovalCard({ ...policy, repo, additionalRepos: [] }, request(), '', planningImpact as never);
+      expect(detail).toContain('基线分支：stable');
+      expect(detail).toContain('交付分支：stable');
+      expect(detail).toContain('合入目标：' + (mergeTarget === undefined ? 'stable' : mergeTarget ?? '不合入'));
+      expect(detail).not.toContain('逐仓仓库与三段分支');
+    }
+  });
+  it('reports a changed primary base and distinguishes default merge from deliver-only in supplements', () => {
+    const base = { ...policy, additionalRepos: [{ ...policy.additionalRepos![0]!, baseBranch: 'stable', targetBranch: 'stable', mergeTarget: null }] };
+    const { mergeTarget, ...implicit } = base.additionalRepos[0]!;
+    const candidate = { ...base, repo: { ...policy.repo, baseBranch: 'release', mergeTarget: 'stable' }, additionalRepos: [implicit] };
+    expect(diffPlanningPolicies(base, candidate)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ item: '基线分支', before: 'master', after: 'release' }),
+      expect.objectContaining({ item: '合入目标', before: '不合入', after: 'stable' }),
+      expect.objectContaining({ item: '第 2 仓 合入目标', before: '不合入', after: 'stable' }),
+    ]));
+  });
+  it('does not display runner and dirty file facts from a different repository', () => {
+    const changed = { ...policy, additionalRepos: [{ ...policy.additionalRepos![0]!, repoDir: '/ws/c' }] };
+    expect(() => formatPlanningPolicyApprovalCard(changed, request(checklist), '', planningImpact as never))
+      .toThrow(/planning-repo-display-incomplete/);
+  });
+  it('fails closed when the displayed checklist has fewer repositories than the approved policy', () => {
+    expect(() => formatPlanningPolicyApprovalCard(policy, request(undefined), canonicalDigest(policy), planningImpact as never))
+      .toThrow(/planning-repo-display-incomplete/);
+  });
+});
+
 describe('policy delta completeness', () => {
   it('shows removal of an independently granted version of the same dependency', () => {
     const base: PolicyBody = {

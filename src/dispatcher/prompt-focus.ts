@@ -30,7 +30,7 @@ export interface PromptFocusContext {
 }
 
 const FOCUS_BINDINGS = new Set([
-  'targetBranch', 'branch', 'worktreeDir', 'environment', 'pagePath', 'kbUrl',
+  'targetBranch', 'branch', 'worktreeDir', 'environment', 'pagePath', 'kbUrl', 'publicationAction',
   'currentPhase', 'nextAssignee', 'nextMode', 'reviewMode',
 ]);
 

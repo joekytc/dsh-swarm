@@ -30,7 +30,7 @@ import {
   seedControlledV2Chain,
   seedV2TaskStateForDownstreamTest,
 } from '../helpers/v2-admission-fixture.js';
-import { decideV2Admission, V2_ACCEPTANCE_TTL_MS, type V2AdmissionContext, type V2AcceptanceRequestBinding } from '../../src/domain/execution-contract-version.js';
+import { decideV2Admission, v2AcceptanceRequestId, V2_ACCEPTANCE_TTL_MS, type V2AdmissionContext, type V2AcceptanceRequestBinding } from '../../src/domain/execution-contract-version.js';
 import type { PlanningJournalEvent } from '../../src/domain/planning-journal.js';
 import type { ApprovedPolicy } from '../../src/domain/kanban-service.js';
 
@@ -314,13 +314,13 @@ async function realV2DGateFixture(
   const runtimeRound = await svc.openRuntimeRound(runtimeTarget);
   const runtimeIdentity = await svc.reserveRuntimeAttempt(runtimeTarget, runtimeRound.id);
   const anchor = await prepareDeliveryWorktree({
-    chainId: chain.id, taskId: task.id, repoDir: repo, storageDir: join(root, 'delivery'),
-    baseSha: baselineSha, sourceTaskId: null,
+    chainId: chain.id, taskId: task.id, repoDir: repo, chainWorkspaceDir: repo,
+    storageDir: join(root, 'delivery'), baseSha: baselineSha, sourceTaskId: null,
   });
   await svc.bindRuntimeDeliveryAnchor(runtimeIdentity, anchor);
-  expect(svc.snapshotSync().runtime.deliveryAnchors.get(task.id)).toMatchObject({
+  expect(svc.snapshotSync().runtime.deliveryAnchors.get(task.id)).toMatchObject([{
     ...anchor, chainId: chain.id, taskId: task.id, identity: runtimeIdentity,
-  });
+  }]);
   const { worktreeDir: worktree, branch } = anchor;
   if (withChecklist) {
     mkdirSync(join(worktree, 'openspec'), { recursive: true });
@@ -912,6 +912,102 @@ describe('completeTask concurrency', () => {
       const replayed = await closed.snapshot();
       expect(replayed.chains.get(accepted.id)?.executionContractVersion).toBe(2);
       expect(replayed.chains.get(ready.id)?.executionContractVersion).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await f.dispose();
+    }
+  });
+
+  it('admits a v2 chain whose repo is a child of the captured workspace', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kanban-v2-child-workspace-'));
+    const f = contractFixture();
+    const policy = f.policy;
+    const approval = {
+      ...f.index.approvals.get('approval-a')!,
+      context: { kind: 'planning' as const, sessionId: 'owner', repoDir: f.tempDir },
+    };
+    const childRepo = join(f.tempDir, 'child-repo');
+    const childBody: PolicyBody = { ...policy.body, repo: { ...policy.body.repo, repoDir: childRepo } };
+    const childPolicy = { ...policy, body: childBody, ref: { ...policy.ref, digest: canonicalDigest(childBody) } };
+    const childApproval = {
+      ...approval,
+      candidateDigest: childPolicy.ref.digest,
+      context: { ...approval.context, repoDir: childRepo },
+    };
+    const equal = approvedPolicyAdmission(childPolicy, childApproval);
+    // Rebind the acceptance request to the parent workspace; the request id and the
+    // receipt digest are recomputed from the final binding so the journal succession
+    // and verifyPersistedV2Acceptance stay internally consistent.
+    const source = equal.v2Admission.acceptance!;
+    const requestBinding: V2AcceptanceRequestBinding = {
+      sessionId: source.sessionId,
+      repoDir: source.repoDir,
+      workspaceDir: f.tempDir,
+      checklistIdentity: source.checklistIdentity,
+      requestText: source.requestText,
+      policyRef: source.policyRef,
+      policyDigest: source.policyDigest,
+      approvalDigest: source.approvalDigest,
+      artifactIdentity: source.artifactIdentity,
+    };
+    const requestId = v2AcceptanceRequestId(requestBinding);
+    const receipt = {
+      version: 1 as const,
+      kind: 'v2-chain-acceptance' as const,
+      requestId,
+      binding: requestBinding,
+      decision: 'approved' as const,
+      source: 'userQuestions' as const,
+      answeredAt: source.expiresAt - V2_ACCEPTANCE_TTL_MS,
+    };
+    const receiptArtifact = { version: 1 as const, kind: 'v2-chain-acceptance' as const, receipt };
+    const receiptDigest = canonicalDigest(receiptArtifact);
+    const acceptance = {
+      ...requestBinding,
+      requestId,
+      receiptDigest,
+      receiptRef: { path: `objects/${receiptDigest}.json`, sha256: receiptDigest, mediaType: 'application/json', complete: true },
+      expiresAt: source.expiresAt,
+    };
+    const v2Admission = createV2AdmissionContext({
+      mode: 'acceptance',
+      ownerSessionId: 'owner',
+      acceptance,
+      readiness: null,
+      expectedRepoDir: childRepo,
+      expectedPolicyDigest: childPolicy.ref.digest,
+      expectedPolicyRefDigest: canonicalDigest(childPolicy.ref),
+      expectedApprovalDigest: source.approvalDigest,
+      expectedArtifactIdentity: source.artifactIdentity,
+      expectedChecklistIdentityDigest: canonicalDigest(requestBinding.checklistIdentity),
+      expectedAcceptanceRequestId: requestId,
+    });
+    const service = new KanbanService(
+      new FileEventStore(dir),
+      undefined,
+      new FileEventStore<PlanningJournalEvent>(join(dir, 'planning')),
+      undefined,
+      () => 'acceptance',
+    );
+    try {
+      await expect(service.createChain({
+        title: 'unrelated workspace',
+        ownerSessionId: 'owner',
+        workspaceDir: '/elsewhere',
+        v2Admission,
+        approvedPolicy: equal.approvedPolicy,
+      }, 'human')).rejects.toThrow(/policy approval does not match the trusted admission context/);
+
+      await persistAcceptance(service, v2Admission);
+      const chain = await service.createChain({
+        title: 'child workspace',
+        ownerSessionId: 'owner',
+        workspaceDir: f.tempDir,
+        v2Admission,
+        approvedPolicy: equal.approvedPolicy,
+      }, 'human');
+      expect(chain.executionContractVersion).toBe(2);
+      expect(chain.workspaceDir).toBe(f.tempDir);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       await f.dispose();

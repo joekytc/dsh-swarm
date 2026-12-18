@@ -2,25 +2,29 @@
 // 收尾证明：把一次链的交付绑定（W3 发布、DT 评审、交付提交、远端身份）固定成可复算的摘要，
 // 并在重启恢复时重新读取评审产物与发布页面，确认事实未变。
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { canonicalDigest, type ArtifactRef, type ContractReviewRecord } from '../domain/execution-contract.js';
-import { resolveContract } from '../domain/contract-policy.js';
+import { closeoutBinding, closeoutMode, resolveContract, resolveApprovedRepoBranchSemantics, type ApprovedBranchSemantics } from '../domain/contract-policy.js';
+import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
+import { resolveReviewDeliveryContext } from './contract-view.js';
+import { validateAdditionalRepoReviews } from '../domain/role-contract.js';
 import { publicationBodyDigests } from '../domain/publication-body.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
-import { realGitRun, safeRun } from './merge-git.js';
-import { resolveMergeInput } from './merge-gate.js';
+import { realGitRun, safeRun, samePath } from './merge-git.js';
+import { resolveCloseoutInputs } from './merge-gate.js';
 import type { BoardState } from '../domain/types.js';
 
-export interface CloseoutAuditProof {
+interface RepoProof {
   chainId: string;
   taskId: string;
   publicationTaskId: string;
   evidenceDigest: string;
-  binding: {
-    repoDir: string; targetBranch: string; featureBranch: string; worktreeDir: string; deliveryCommit: string; originDigest: string;
-  };
+  binding: ReturnType<typeof closeoutBinding>;
+}
+
+export interface CloseoutAuditProof extends RepoProof {
+  additional?: readonly RepoProof[];
 }
 
 export function closeoutAuditProof(state: BoardState, chainId: string): CloseoutAuditProof | null {
@@ -31,27 +35,48 @@ export function closeoutAuditProof(state: BoardState, chainId: string): Closeout
   const selected = selectFinalDParent(state, chainId, w3.parents);
   if (!selected.ok) return null;
   const task = selected.finalD;
-  const input = resolveMergeInput(task, state);
-  const anchor = state.runtime.deliveryAnchors.get(task.id);
+  const resolved = resolveCloseoutInputs(task, state);
+  if (resolved.kind === 'rejected') return null;
   const active = state.contracts?.active.get(chainId);
   const publication = state.contracts?.publications.get(w3.id);
-  if (!input?.deliveryCommit || !input.worktreeDir || !anchor || !active || !publication
-    || anchor.repoDir !== input.repoDir || anchor.worktreeDir !== input.worktreeDir || anchor.branch !== input.featureBranch) return null;
+  if (!active || !publication) return null;
   const reviews = [...(state.contracts?.reviews.values() ?? [])].filter(review =>
     review.reasonKind === 'accepted' && review.target.kind === 'delivery' && review.target.taskId === task.id);
   if (reviews.length !== 1) return null;
   try {
-    const origin = safeRun(realGitRun, ['remote', 'get-url', 'origin'], input.repoDir);
-    if (!origin || safeRun(realGitRun, ['remote', 'get-url', '--push', 'origin'], input.repoDir) !== origin) return null;
-    const binding = {
-      repoDir: input.repoDir, targetBranch: input.targetBranch, featureBranch: input.featureBranch,
-      worktreeDir: input.worktreeDir, deliveryCommit: input.deliveryCommit, originDigest: sha256Utf8(origin),
-    };
-    return {
-      chainId, taskId: task.id, publicationTaskId: w3.id, binding,
-      evidenceDigest: canonicalDigest({ chainId, taskId: task.id, publicationTaskId: w3.id, binding,
-        active, review: reviews[0], publication, handoff: state.handoffs.get(task.id) }),
-    };
+    const ordered = resolveApprovedRepoBranchSemantics(state, chainId);
+    if (resolved.inputs.length !== ordered.length) return null;
+    const dt = state.tasks.get(reviews[0]!.reviewTaskId);
+    const reviewed = dt && state.handoffs.get(dt.id)?.metadata;
+    if (ordered.length > 1) {
+      const context = dt && resolveReviewDeliveryContext(state, dt, 'dt');
+      if (!context || !reviewed || context.currentTarget?.taskId !== task.id
+        || validateAdditionalRepoReviews(reviewed, context).length) return null;
+    }
+    const bindings: RepoProof['binding'][] = [];
+    for (const [index, input] of resolved.inputs.entries()) {
+      const branches = ordered[index];
+      const anchor = deliveryAnchorForRepo(state.runtime, task.id, input.repoDir, samePath);
+      if (!branches || !input.deliveryCommit || !input.worktreeDir || !anchor
+        || !samePath(branches.repoDir, input.repoDir) || !samePath(anchor.repoDir, input.repoDir)
+        || !samePath(anchor.worktreeDir, input.worktreeDir) || anchor.branch !== input.featureBranch) return null;
+      let originDigest = sha256Utf8('dsh-swarm:deliver-only');
+      if (branches.mergeTarget !== null) {
+        const origin = safeRun(realGitRun, ['remote', 'get-url', 'origin'], input.repoDir);
+        if (!origin || safeRun(realGitRun, ['remote', 'get-url', '--push', 'origin'], input.repoDir) !== origin) return null;
+        originDigest = sha256Utf8(origin);
+      }
+      bindings.push(closeoutBinding(anchor.repoDir, input.worktreeDir, input.deliveryCommit, originDigest, branches, input.featureBranch));
+    }
+    const identity = { chainId, taskId: task.id, publicationTaskId: w3.id };
+    const scope = bindings.length > 1 ? { bindings, reviews: reviewed?.['additional_repo_reviews'] } : {};
+    const proofs = bindings.map(binding => ({ ...identity, binding,
+      evidenceDigest: canonicalDigest({ ...identity, binding, active, review: reviews[0], publication,
+        handoff: state.handoffs.get(task.id), ...scope }),
+    }));
+    const [primary, ...additional] = proofs;
+    if (!primary) return null;
+    return additional.length ? { ...primary, additional } : primary;
   } catch { return null; }
 }
 
@@ -63,23 +88,9 @@ export async function verifyCloseoutAuditRecovery(
   const task = state.tasks.get(taskId);
   if (!task) return false;
   const proof = closeoutAuditProof(state, task.chainId);
-  const separateWorktree = proof
-    ? proof.binding.worktreeDir !== proof.binding.repoDir
-      && resolve(proof.binding.worktreeDir) !== resolve(proof.binding.repoDir)
-    : false;
   if (!proof || proof.publicationTaskId !== taskId) return false;
-  if (separateWorktree && existsSync(proof.binding.worktreeDir)) return false;
   const contract = state.contracts ? resolveContract(state.contracts, task.chainId) : null;
   if (!contract?.ok) return false;
-  const localOnly = !separateWorktree && !contract.value.policy.body.featurePushRequired;
-  const binding = JSON.stringify(proof.binding);
-  const audit = [...state.events].reverse().find(event => event.chainId === task.chainId && event.taskId === proof.taskId
-    && event.author === 'system' && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'audit-verified'
-    && event.payload['evidenceDigest'] === proof.evidenceDigest && JSON.stringify(event.payload['binding']) === binding);
-  if (!audit || !state.events.some(event => event.seq > audit.seq && event.chainId === task.chainId
-    && event.taskId === proof.taskId && event.author === 'system' && event.kind === 'chain/closeout-stage'
-    && event.payload['stage'] === (localOnly ? 'workspace-synced' : 'remote-verified')
-    && JSON.stringify(event.payload['binding']) === binding)) return false;
   try {
     const reviews = [...(state.contracts?.reviews.values() ?? [])].filter(review =>
       review.reasonKind === 'accepted' && review.target.kind === 'delivery' && review.target.taskId === proof.taskId);
@@ -89,17 +100,61 @@ export async function verifyCloseoutAuditRecovery(
     const page = await readPage(publication.pagePath);
     if (page.path !== publication.pagePath) return false;
     if (!publicationBodyDigests(page.rawMd).includes(publication.contentDigest)) return false;
+    const ordered = resolveApprovedRepoBranchSemantics(state, task.chainId);
+    return [proof, ...(proof.additional ?? [])].every((item, index) => {
+      const branches = ordered[index];
+      return !!branches && verifyRepoRecovery(state, item, branches, contract.value.policy.body.featurePushRequired);
+    });
+  } catch { return false; }
+}
+
+function verifyRepoRecovery(state: BoardState, proof: RepoProof,
+  branches: ApprovedBranchSemantics, pushRequired: boolean): boolean {
+  const separateWorktree = !samePath(proof.binding.worktreeDir, proof.binding.repoDir);
+  const mode = closeoutMode(branches, separateWorktree);
+  const deliverOnly = mode === 'deliver-only';
+  const merging = mode === 'merge';
+  const pending = state.chains.get(proof.chainId)?.status === 'awaiting-merge-confirm'
+    && resolveApprovedRepoBranchSemantics(state, proof.chainId).length > 1;
+  const localOnly = deliverOnly || (!merging && !pushRequired);
+  const binding = JSON.stringify(proof.binding);
+  const audit = state.events.find(event => event.chainId === proof.chainId && event.taskId === proof.taskId
+    && event.author === 'system' && event.kind === 'chain/closeout-stage' && event.payload['stage'] === 'audit-verified'
+    && event.payload['evidenceDigest'] === proof.evidenceDigest && JSON.stringify(event.payload['binding']) === binding);
+  if (!audit) return false;
+  const recorded = state.events.some(event => event.seq > audit.seq && event.chainId === proof.chainId
+    && event.taskId === proof.taskId && event.author === 'system' && event.kind === 'chain/closeout-stage'
+    && event.payload['stage'] === (localOnly ? 'workspace-synced' : 'remote-verified')
+    && JSON.stringify(event.payload['binding']) === binding);
+  // W3 may need the original audit after one checkout was removed. Pending
+  // siblings must still prove the exact live delivery; this is not a receipt.
+  const live = pending && existsSync(proof.binding.worktreeDir);
+  if (!recorded && !live) return false;
+  const retained = merging && separateWorktree && existsSync(proof.binding.worktreeDir);
+  if (retained && !pending && !state.events.some(event => event.seq > audit.seq && event.chainId === proof.chainId
+    && event.taskId === proof.taskId && event.author === 'system' && event.kind === 'chain/closeout-stage'
+    && event.payload['stage'] === 'workspace-synced' && JSON.stringify(event.payload['binding']) === binding)) return false;
+  try {
+    if (deliverOnly || live || retained) {
+      const head = safeRun(realGitRun, ['rev-parse', '--verify', 'HEAD^{commit}'], proof.binding.worktreeDir);
+      const branch = safeRun(realGitRun, ['branch', '--show-current'], proof.binding.worktreeDir);
+      const dirty = safeRun(realGitRun, ['status', '--porcelain=v1', '--untracked-files=no'], proof.binding.worktreeDir);
+      if (head !== proof.binding.deliveryCommit || branch !== proof.binding.featureBranch || dirty) return false;
+      if (deliverOnly || !recorded) return true;
+    }
     const origin = safeRun(realGitRun, ['remote', 'get-url', 'origin'], proof.binding.repoDir);
     if (sha256Utf8(origin) !== proof.binding.originDigest) return false;
     if (localOnly) {
       safeRun(realGitRun, ['merge-base', '--is-ancestor', proof.binding.deliveryCommit,
-        `refs/heads/${proof.binding.targetBranch}`], proof.binding.repoDir);
+        `refs/heads/${branches.mergeTarget}`], proof.binding.repoDir);
       return true;
     }
-    const remote = safeRun(realGitRun, ['ls-remote', '--heads', origin, `refs/heads/${proof.binding.targetBranch}`], proof.binding.repoDir);
+    const mergeTarget = branches.mergeTarget;
+    if (!mergeTarget) return false;
+    const remote = safeRun(realGitRun, ['ls-remote', '--heads', origin, `refs/heads/${mergeTarget}`], proof.binding.repoDir);
     const [remoteSha, remoteRef] = remote.split(/\s+/);
     if (!remoteSha || !/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(remoteSha)
-      || remoteRef !== `refs/heads/${proof.binding.targetBranch}`) return false;
+      || remoteRef !== `refs/heads/${mergeTarget}`) return false;
     safeRun(realGitRun, ['merge-base', '--is-ancestor', proof.binding.deliveryCommit, remoteSha], proof.binding.repoDir);
     return true;
   } catch { return false; }

@@ -553,6 +553,8 @@ describe('production role contract view resolver', () => {
     expect(rendered).toMatch(/^- w3 · /m);
     expect(rendered).toContain('· 首卡');
     expect(rendered).toContain('accepted contract D/DT review');
+    expect(rendered).not.toContain('pagePath=auto');
+    expect(rendered).toContain('等待有效 DT 评审');
     expect(rendered).toContain('reasonCode=publication-blocked');
     expect(rendered).toContain('### W3 publication fail-closed');
     expect(rendered).not.toContain('kanban_block(');

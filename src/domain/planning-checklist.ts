@@ -6,7 +6,7 @@ import { isSafeBranchName } from './branch-name.js';
 import { activeTddCommand, formatTddPlanFull, validateTddPlan, type TddPlanV1 } from './tdd-plan.js';
 import { formatCapabilitySnapshot, MCP_SERVERS, validateCapabilitySnapshot, type CapabilitySnapshot, type McpServer } from './capability.js';
 import { validatePolicy } from './contract-policy.js';
-import { canonicalDigest, type ArtifactRef, type PolicyBody, type Versioned } from './execution-contract.js';
+import { canonicalDigest, validateBranchSemantics, type ArtifactRef, type PolicyBody, type Versioned } from './execution-contract.js';
 import { buildRepoSlug } from './memory.js';
 
 export interface SourceEntry { type: 'TAPD' | 'Jira' | '其他'; url: string; note: string }
@@ -48,6 +48,18 @@ export interface PlanningClarification {
   requirementConfirmation?: RequirementConfirmation;
 }
 
+export interface PlanningTargetRepo {
+  path: string;
+  role: 'primary' | 'additional';
+  baseBranch: string;
+  baselineSha: string | null;
+  targetBranch: string;
+  mergeTarget?: string | null;
+  executionDir?: string;
+  runner?: { runner: string; source: string; command: readonly string[] };
+  dirtyFiles?: readonly string[];
+}
+
 export interface PlanningChecklist {
   /** Unapproved persisted planning data; never executable without explicit confirmation. */
   status?: 'draft';
@@ -58,6 +70,10 @@ export interface PlanningChecklist {
   requirementName?: string | null; // 可选：机读恢复使用 null；/plan: rest 首句与任务卡 title 同源
   spec: SpecCardSections;
   manifest: PrefetchManifest; // 复用 PrefetchManifest schema（repo.files 为预取基线，findings 为源码证据）
+  /** Planning-research target repositories. First entry is the primary repo; remainders are additional deliveries. */
+  targetRepoPaths?: readonly string[];
+  /** Explicit per-repository branch decisions; legacy checklists may omit it. */
+  targetRepos?: readonly PlanningTargetRepo[];
   clarifications: PlanningClarification[];
   doubts: Array<{ q: string; resolved: boolean; answer?: string }>;
   risks?: Array<{ description: string; source: string; mitigation: string }>; // guidance 第4条风险登记的落库位；description=风险描述，source=来源决定，mitigation=缓解思路
@@ -65,8 +81,7 @@ export interface PlanningChecklist {
   prdCollection: PrdCollectionEntry[]; // 闸3：用户提供的每条 PRD 链接登记 + 采集状态
   placeholders?: PlaceholderEntry[]; // 后端未就绪项占位策略集中声明；无则省略或 []
   greenfield?: boolean; // 绿地：目标目录无 .git（全新项目，无仓库源码）；D 阶段 git init 建仓前置。纯声明触发，目录状态不参与判定
-  /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
-   *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
+  /** 旧格式交付分支；与 targetRepos[0].targetBranch 同时存在时必须一致。 */
   targetBranch?: string;
   /** User-approved execution isolation. Defaults to checkout when omitted. */
   executionMode?: 'checkout' | 'in-repo-worktree';
@@ -183,6 +198,23 @@ export function checklistMatchesRequest(checklist: PlanningChecklist, requestTex
   return confirmed.length > 0 ? { kind: 'match' } : { kind: 'no-match' };
 }
 
+/** Diagnose disagreement between the historical field and the primary repository. */
+function branchSemanticsConflict(legacy: unknown, primary: unknown): string | null {
+  if (typeof legacy === 'string' && legacy.trim() && typeof primary === 'string' && legacy.trim() !== primary.trim())
+    return '[branch-semantics-conflict] checklist.targetBranch must match targetRepos[0].targetBranch; correct the delivery branch and retry';
+  return null;
+}
+
+/** Resolve the delivery branch without writing a legacy mirror into the checklist. */
+export function resolveChecklistDeliveryBranch(checklist: PlanningChecklist): string | null {
+  return checklist.targetRepos?.[0]?.targetBranch?.trim() || checklist.targetBranch?.trim() || null;
+}
+
+/** Resolve the approved baseline branch, falling back only for legacy checklists. */
+export function resolveChecklistBaseBranch(checklist: PlanningChecklist): string | null {
+  return checklist.targetRepos?.[0]?.baseBranch?.trim() || resolveChecklistDeliveryBranch(checklist);
+}
+
 /** Canonical object shape is shared by save, page serialization and identity digesting. */
 export function canonicalChecklistSnapshot(checklist: PlanningChecklist): PlanningChecklist {
   const targetBranch = checklist.targetBranch?.trim() || null;
@@ -193,6 +225,8 @@ export function canonicalChecklistSnapshot(checklist: PlanningChecklist): Planni
     ...(checklist.startApprovalRef ? { startApprovalRef: checklist.startApprovalRef } : {}),
     spec: checklist.spec,
     manifest: checklist.manifest,
+    ...(checklist.targetRepoPaths?.length ? { targetRepoPaths: checklist.targetRepoPaths } : {}),
+    ...(checklist.targetRepos !== undefined ? { targetRepos: checklist.targetRepos.map(repo => ({ ...repo })) } : {}),
     clarifications: checklist.clarifications,
     doubts: checklist.doubts,
     risks: checklist.risks ?? [],
@@ -285,7 +319,7 @@ export function parseChecklistIdentityAttachment(attachments: readonly SpecCardA
 
 /** Fail before any chain or card write when branch assembly changes the checklist decision. */
 export function validateChecklistBranchAssembly(checklist: PlanningChecklist, assembled: string | null | undefined): string[] {
-  const declared = checklist.targetBranch?.trim() || null;
+  const declared = resolveChecklistDeliveryBranch(checklist);
   const value = assembled?.trim() || null;
   if (declared && !value) {
     return [`targetBranch assembly lost: checklist declares ${JSON.stringify(declared)} but spec-card assembly produced null`];
@@ -327,6 +361,7 @@ export function validatePolicyCandidateForChecklist(
   checklist: PlanningChecklist,
   repoDir: string,
   baselineSha?: string | null,
+  additionalBaselines: readonly (string | null)[] = [],
 ): string[] {
   const errors: string[] = [];
   const checked = validatePolicy(raw);
@@ -334,8 +369,56 @@ export function validatePolicyCandidateForChecklist(
   const policy = checked.value;
   if (policy.repo.repoDir !== repoDir) errors.push('policyCandidate.repo.repoDir must match the captured planning repository');
   if (policy.repo.commonGitDir !== null) errors.push('policyCandidate.repo.commonGitDir must remain null until a source-backed Git common directory is available');
-  if (!checklist.targetBranch?.trim()) errors.push('checklist.targetBranch must be explicitly confirmed before approving a policy candidate');
-  else if (policy.repo.targetBranch !== checklist.targetBranch.trim()) errors.push('policyCandidate.repo.targetBranch must match the explicitly confirmed checklist.targetBranch');
+  const paths = checklist.targetRepoPaths;
+  if (paths && (paths.length !== (checklist.targetRepos?.length ?? 1)
+    || paths.some((path, index) => path !== (checklist.targetRepos?.[index]?.path ?? repoDir)))) {
+    errors.push('[target-repos-order] checklist.targetRepoPaths must match the approved repositories; supply targetRepos for every repository in order and retry');
+  }
+  const primary = checklist.targetRepos?.[0];
+  const declaredBranch = resolveChecklistDeliveryBranch(checklist);
+  if (!declaredBranch) errors.push('checklist.targetBranch must be explicitly confirmed before approving a policy candidate');
+  else if (policy.repo.targetBranch !== declaredBranch) errors.push('policyCandidate.repo.targetBranch must match the explicitly confirmed checklist delivery branch');
+  if (primary) {
+    const conflict = branchSemanticsConflict(checklist.targetBranch, primary.targetBranch);
+    if (conflict) errors.push(conflict);
+    if (primary.path !== repoDir) errors.push('policyCandidate.repo.repoDir must match targetRepos[0].path; correct the repository and retry');
+    if (policy.repo.baseBranch !== primary.baseBranch.trim()) errors.push('policyCandidate.repo.baseBranch must match targetRepos[0].baseBranch; correct it and retry');
+    if (policy.repo.mergeTarget !== primary.mergeTarget) errors.push('policyCandidate.repo.mergeTarget must match targetRepos[0].mergeTarget; correct it and retry');
+    if (policy.repo.executionDir !== primary.executionDir) errors.push('policyCandidate.repo.executionDir must match targetRepos[0].executionDir; correct it and retry');
+    if (primary.baselineSha !== null && primary.baselineSha !== policy.repo.baselineSha) errors.push('checklist.targetRepos[0].baselineSha must match the read-only TDD preflight baseline; refresh the baseline and retry');
+  } else if (policy.repo.baseBranch !== undefined || policy.repo.mergeTarget !== undefined || policy.repo.executionDir !== undefined) {
+    errors.push('policyCandidate.repo branch and execution directory fields require an explicit checklist.targetRepos entry; supply it and retry');
+  }
+  const declaredAdditional = checklist.targetRepos?.slice(1) ?? [];
+  const policyAdditional = policy.additionalRepos ?? [];
+  const mismatch = (index: number, field: string, expected: unknown, actual: unknown) =>
+    `[policy-additional-mismatch] policy.additionalRepos[${index}].${field} must match the approved checklist value ${JSON.stringify(expected)} (got ${JSON.stringify(actual)}); correct the policy and retry`;
+  if (policyAdditional.length !== declaredAdditional.length) {
+    errors.push(`[policy-additional-mismatch] policy.additionalRepos must contain exactly ${declaredAdditional.length} approved additional repos in order (got ${policyAdditional.length}); correct the policy and retry`);
+  } else {
+    policyAdditional.forEach((binding, index) => {
+      const approved = declaredAdditional[index]!;
+      const observed = additionalBaselines[index];
+      if (observed !== undefined && approved.baselineSha !== null && observed !== approved.baselineSha) {
+        errors.push(`checklist.targetRepos[${index + 1}].baselineSha must match the read-only TDD preflight baseline; refresh the baseline and retry`);
+      }
+      const expectedBaseline = observed === undefined ? approved.baselineSha : observed;
+      if (binding.repoDir !== approved.path) errors.push(mismatch(index, 'repoDir', approved.path, binding.repoDir));
+      if (binding.commonGitDir !== null) errors.push(mismatch(index, 'commonGitDir', null, binding.commonGitDir));
+      if ((binding.executionMode ?? 'checkout') !== (checklist.executionMode ?? 'checkout')) {
+        errors.push(mismatch(index, 'executionMode', checklist.executionMode ?? 'checkout', binding.executionMode));
+      }
+      const worktreeName = checklist.worktreeName?.trim() || undefined;
+      if (binding.worktreeName !== worktreeName) errors.push(mismatch(index, 'worktreeName', worktreeName, binding.worktreeName));
+      if (binding.targetBranch !== approved.targetBranch.trim()) errors.push(mismatch(index, 'targetBranch', approved.targetBranch, binding.targetBranch));
+      if (binding.baseBranch !== approved.baseBranch.trim()) errors.push(mismatch(index, 'baseBranch', approved.baseBranch, binding.baseBranch));
+      if (binding.mergeTarget !== approved.mergeTarget) errors.push(mismatch(index, 'mergeTarget', approved.mergeTarget, binding.mergeTarget));
+      if ((binding.executionDir ?? undefined) !== (approved.executionDir ?? undefined)) errors.push(mismatch(index, 'executionDir', approved.executionDir, binding.executionDir));
+      if (binding.baselineSha !== expectedBaseline) {
+        errors.push(mismatch(index, 'baselineSha', expectedBaseline, binding.baselineSha));
+      }
+    });
+  }
   const policyExecutionMode = policy.repo.executionMode ?? 'checkout';
   const checklistExecutionMode = checklist.executionMode ?? 'checkout';
   if (policyExecutionMode !== checklistExecutionMode) errors.push('policyCandidate.repo.executionMode must match the explicitly confirmed checklist.executionMode');
@@ -460,6 +543,62 @@ export function validatePlanningChecklist(raw: unknown, opts: { verifiedPaths?: 
   }
   // manifest 复用 PrefetchManifest schema
   errors.push(...validatePrefetchManifest(c['manifest']).map((e) => 'checklist.' + e));
+  if (c['targetRepoPaths'] !== undefined) {
+    const paths = c['targetRepoPaths'];
+    if (!Array.isArray(paths) || paths.some((p) => typeof p !== 'string' || !p.trim())) {
+      errors.push('checklist.targetRepoPaths must be an array of non-empty strings');
+    }
+  }
+  if (c['targetRepos'] !== undefined) {
+    if (!Array.isArray(c['targetRepos'])) errors.push('checklist.targetRepos must be an array; supply repository entries and retry');
+    else c['targetRepos'].forEach((value: unknown, index: number) => {
+      const path = `checklist.targetRepos[${index}]`;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) { errors.push(`${path} must be a repository object; provide its declared fields and retry`); return; }
+      const repo = value as Record<string, unknown>;
+      const keys = ['path', 'role', 'baseBranch', 'baselineSha', 'targetBranch', 'mergeTarget', 'executionDir', 'runner', 'dirtyFiles'];
+      const extra = Object.keys(repo).find(key => !keys.includes(key));
+      if (extra) errors.push(`${path}.${extra} is unknown; remove the field and retry`);
+      if (typeof repo.path !== 'string' || !repo.path.startsWith('/') || repo.path.includes('\0')) errors.push(`${path}.path must be absolute; provide the captured repository path and retry`);
+      if (repo.role !== 'primary' && repo.role !== 'additional') errors.push(`${path}.role must be primary or additional; correct it and retry`);
+      for (const key of ['baseBranch', 'targetBranch'] as const) {
+        if (typeof repo[key] !== 'string' || !isSafeBranchName((repo[key] as string).trim())) errors.push(`${path}.${key} must be a valid non-empty branch; provide one and retry`);
+      }
+      if (!Object.hasOwn(repo, 'baselineSha') || (repo.baselineSha !== null && (typeof repo.baselineSha !== 'string' || !repo.baselineSha.trim()))) errors.push(`${path}.baselineSha must be a non-empty SHA or null; correct it and retry`);
+      if (repo.mergeTarget !== undefined && repo.mergeTarget !== null && (typeof repo.mergeTarget !== 'string' || !isSafeBranchName(repo.mergeTarget.trim()))) errors.push(`${path}.mergeTarget must be a valid branch or null; correct it and retry`);
+      if (repo.executionDir !== undefined && (typeof repo.executionDir !== 'string' || !repo.executionDir.startsWith('/') || repo.executionDir.includes('\0'))) errors.push(`${path}.executionDir must be absolute; provide an absolute path and retry`);
+      if (repo.dirtyFiles !== undefined && (!Array.isArray(repo.dirtyFiles) || repo.dirtyFiles.some(value => typeof value !== 'string' || !value.trim()))) errors.push(`${path}.dirtyFiles must contain non-empty strings; correct it and retry`);
+      if (repo.runner !== undefined) {
+        const runner = repo.runner as Record<string, unknown> | null;
+        if (!runner || typeof runner !== 'object' || Array.isArray(runner) || Object.keys(runner).sort().join(',') !== 'command,runner,source'
+          || typeof runner.runner !== 'string' || !runner.runner.trim() || typeof runner.source !== 'string' || !runner.source.trim()
+          || !Array.isArray(runner.command) || runner.command.some(value => typeof value !== 'string' || !value.trim())) errors.push(`${path}.runner must contain runner, source and command; correct it and retry`);
+      }
+      if (typeof repo.baseBranch === 'string' && typeof repo.targetBranch === 'string' && (repo.mergeTarget === undefined || repo.mergeTarget === null || typeof repo.mergeTarget === 'string')) {
+        const issue = validateBranchSemantics({ baseBranch: repo.baseBranch.trim(), targetBranch: repo.targetBranch.trim(), ...(repo.mergeTarget === undefined ? {} : { mergeTarget: repo.mergeTarget === null ? null : repo.mergeTarget.trim() }) });
+        if (issue) errors.push(`[${issue.code}] ${path}: ${issue.nextAction}`);
+      }
+    });
+    const entries = Array.isArray(c['targetRepos']) ? c['targetRepos'] : [];
+    if (entries.length === 0) {
+      errors.push('[target-repos-missing] checklist.targetRepos must contain at least one approved repository; provide the primary entry and retry');
+    } else {
+      const roles = entries.map(entry => entry?.role);
+      if (roles[0] !== 'primary' || roles.filter(role => role === 'primary').length !== 1) {
+        errors.push('[target-repos-primary-first] checklist.targetRepos[0].role must be primary and no other entry may be primary; correct the roles and retry');
+      }
+      const paths = entries.map(entry => entry?.path);
+      if (new Set(paths).size !== paths.length) {
+        errors.push('[target-repos-duplicate] checklist.targetRepos paths must be unique; remove the duplicate repository and retry');
+      }
+      if (Array.isArray(c['targetRepoPaths']) && (c['targetRepoPaths'].length !== paths.length
+        || c['targetRepoPaths'].some((value: unknown, index: number) => value !== paths[index]))) {
+        errors.push('[target-repos-order] checklist.targetRepoPaths must match checklist.targetRepos paths in exact order; correct both lists and retry');
+      }
+    }
+    const first = entries[0];
+    const conflict = branchSemanticsConflict(c['targetBranch'], first?.targetBranch);
+    if (conflict) errors.push(conflict);
+  }
   // 三态：undefined = 仅形状校验（已持久化清单消费者，无 verifier 上下文）；
   // 显式集合（含空集）= 唯一权威。绝不用 ?? new Set() 或 manifest 成员关系补全。
   const verifiedPaths = opts.verifiedPaths;
@@ -759,6 +898,7 @@ export function formatChecklistBody(c: PlanningChecklist): string {
   lines.push('## Repo 事实 (manifest)', '');
   const { repo, files } = manifest;
   lines.push('- 本地路径: ' + repo.localPath);
+  if (c.targetRepoPaths?.length) lines.push('- 目标仓库: ' + c.targetRepoPaths.map((p) => `\`${p}\``).join(' → '));
   if (repo.remoteUrl) lines.push('- 远端仓库: ' + repo.remoteUrl);
   if (repo.branch) lines.push('- 当前分支: ' + repo.branch);
   lines.push('- 未提交改动: ' + (repo.dirtyFiles.length ? repo.dirtyFiles.map((f) => `\`${f}\``).join(', ') : '无'));

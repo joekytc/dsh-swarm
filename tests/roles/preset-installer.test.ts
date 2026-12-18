@@ -107,15 +107,30 @@ describe('角色 preset 提示词变量', () => {
   });
 });
 
-describe('角色会话关闭技能目录（P0-2：无 available_skills 注入）', () => {
+describe('角色会话关闭技能目录（P0-2：无 available_skills 注入；P1：office 角色挂 tool-skill/tool-office）', () => {
   const ROLE_PRESETS = ['kanban-v', 'kanban-p', 'kanban-w', 'kanban-d', 'kanban-pt', 'kanban-dt'];
+  // P1 office 蜂群：d/p/pt/dt 挂 tool-skill（激活 office 技能）+ tool-office（office_render/convert/recalculate）；v/w 保持不挂。
+  const OFFICE_ROLES = ['kanban-d', 'kanban-p', 'kanban-pt', 'kanban-dt'];
+  const NO_SKILL_ROLES = ['kanban-v', 'kanban-w'];
 
-  it('角色 preset 不挂技能目录：无 skill-filesystem / tool-skill / available_skills', () => {
+  it('角色 preset 不挂技能目录：无 skill-filesystem / available_skills（全部角色）', () => {
     for (const id of ROLE_PRESETS) {
       const raw = readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8');
       expect(raw, id + ' must not mount the skill provider').not.toContain('dsh-skill-filesystem');
-      expect(raw, id + ' must not mount the skill loader').not.toContain('dsh-tool-skill');
       expect(raw, id + ' must not render a skill catalog').not.toContain('<available_skills>');
+    }
+  });
+
+  it('tool-skill/tool-office 按角色分化：v/w 不挂；d/p/pt/dt 挂 tool-skill + tool-office', () => {
+    for (const id of NO_SKILL_ROLES) {
+      const raw = readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8');
+      expect(raw, id + ' must not mount the skill loader').not.toContain('dsh-tool-skill');
+      expect(raw, id + ' must not mount office tools').not.toContain('dsh-tool-office');
+    }
+    for (const id of OFFICE_ROLES) {
+      const raw = readFileSync(join(packagePresetsDir(), id, 'agent.cordis.yml'), 'utf8');
+      expect(raw, id + ' must mount the skill loader').toContain('dsh-tool-skill');
+      expect(raw, id + ' must mount office tools').toContain('dsh-tool-office');
     }
   });
 

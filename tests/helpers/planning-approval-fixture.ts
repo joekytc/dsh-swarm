@@ -37,6 +37,7 @@ export async function approvePlanningChecklist(
     sessionId?: string;
     repoDir?: string;
     baselineSha?: string | null;
+    additionalBaselines?: readonly (string | null)[];
     artifactStore?: ReturnType<typeof memoryPlanningArtifactStore>;
     capabilities?: PlanningChecklist['capabilities'];
   } = {},
@@ -44,13 +45,13 @@ export async function approvePlanningChecklist(
   const artifactStore = opts.artifactStore ?? memoryPlanningArtifactStore();
   const sessionId = opts.sessionId ?? 'session_main';
   const repoDir = opts.repoDir ?? checklist.manifest.repo.localPath;
-  const policyCandidate = buildPlanningPolicyCandidate(checklist, opts.baselineSha ?? null);
+  const policyCandidate = buildPlanningPolicyCandidate(checklist, opts.baselineSha ?? null, opts.additionalBaselines ?? []);
   const approval = await requestPlanningPolicyApproval({
     userQuestions: { ask: async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['批准该执行策略'] }] }) },
     artifactStore,
     policyCandidate,
     context: { sessionId, repoDir },
-    sourceRefs: collectPlanningSourceRefs(checklist),
+    sourceRefs: collectPlanningSourceRefs(checklist), candidateChecklist: checklist,
     impact: {
       tddPlan: checklist.tddPlan ?? null,
       tddPreflight: null,

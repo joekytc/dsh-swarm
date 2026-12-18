@@ -15,6 +15,7 @@ import { validateContractReview } from './review-result-validation.js';
 import {
   currentReviewDeliveryCommit,
   normalizedReviewCodeDigest,
+  reviewDeliveryCommit,
   selectCurrentReviewEvidence,
 } from './current-review-evidence.js';
 import { codeStateInputDigest } from '../services/contract-execution.js';
@@ -147,27 +148,25 @@ export function availableReviewReferences(
   );
   const docsOnly = !!plan.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
   if (docsOnly && typeof target.codeDigest === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(target.codeDigest)) {
-    const sourceHandoff = state.handoffs.get(target.taskId);
-    if (sourceHandoff?.metadata?.['commit_hash'] !== target.codeDigest) {
+    const metadata = state.handoffs.get(target.taskId)?.metadata;
+    if (currentReviewDeliveryCommit(state, task.chainId, target.taskId, target.policyRef, target.planRef) !== target.codeDigest) {
       return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
         'Restore the recorded docs-only commit digest before completing the review');
     }
     const evidenceRefs = new Set<string>();
+    const commits = new Map(plan.body.items.map(item => [item.id, reviewDeliveryCommit(metadata, item.repoIndex ?? 0)]));
     for (const value of state.events) {
-      if (value.chainId === task.chainId && value.kind === 'contract/docs-verified') {
-        const verification = (value.payload as { verification?: { taskId?: unknown; itemId?: unknown; category?: unknown; commitHash?: unknown } } | undefined)?.verification;
-        if (verification?.taskId === target.taskId && verification.category === 'satisfied'
-          && verification.commitHash === target.codeDigest && typeof verification.itemId === 'string') {
-          evidenceRefs.add(`docs-verification:${verification.itemId}`);
-        }
+      if (value.chainId !== task.chainId || value.kind !== 'contract/docs-verified') continue;
+      const verification = value.payload['verification'];
+      if (!isRecord(verification) || verification['taskId'] !== target.taskId || verification['category'] !== 'satisfied') continue;
+      const itemId = verification['itemId'];
+      if (typeof itemId === 'string' && commits.has(itemId) && verification['commitHash'] === commits.get(itemId)) {
+        evidenceRefs.add('docs-verification:' + itemId);
       }
     }
-    const activeItemIds = new Set((plan?.body.items ?? []).map(item => item.id));
-    for (const itemId of activeItemIds) {
-      if (!evidenceRefs.has(`docs-verification:${itemId}`)) {
-        return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
-          'Restore the current docs verification evidence before completing the review');
-      }
+    if (evidenceRefs.size !== commits.size) {
+      return fail('needs-evidence', 'current-review-evidence-unavailable', ['evidenceRefs'],
+        'Restore the current docs verification evidence before completing the review');
     }
     return {
       ok: true,
@@ -190,14 +189,15 @@ export function availableReviewReferences(
   for (const assessment of selected.assessments) {
     evidenceRefs.add(assessment.id);
   }
-  const deliveryCommit = state.handoffs.get(target.taskId)?.metadata?.['commit_hash'];
   if (verdict !== 'fail') {
     const latestRechecks = new Map<string, RunRecord>();
     for (const run of contracts.runs.values()) {
       const item = plan.body.items.find(value => value.id === run.itemId && value.method === 'automated');
+      const deliveryCommit = item ? reviewDeliveryCommit(state.handoffs.get(target.taskId)?.metadata as Record<string, unknown> | undefined,
+        item.repoIndex ?? 0) : null;
       if (run.origin === 'dt-recheck' && run.taskId === task.id && run.sessionId === task.sessionId
         && run.chainId === task.chainId && canonicalDigest(run.policyRef) === canonicalDigest(target.policyRef)
-        && canonicalDigest(run.planRef) === canonicalDigest(target.planRef) && item
+        && canonicalDigest(run.planRef) === canonicalDigest(target.planRef) && item && deliveryCommit
         && canonicalDigest(run.obligationIds) === canonicalDigest(item.obligationIds)
         && run.before.headSha === deliveryCommit && run.after.headSha === deliveryCommit
         && selected.runs.some(baseline => baseline.itemId === run.itemId
@@ -222,12 +222,14 @@ export function availableReviewReferences(
   for (const run of contracts.runs.values()) {
     const item = plan.body.items.find(value => value.id === run.itemId);
     const baselines = selected.runs.filter(value => value.itemId === run.itemId);
+    const deliveryCommit = item ? reviewDeliveryCommit(state.handoffs.get(target.taskId)?.metadata as Record<string, unknown> | undefined,
+      item.repoIndex ?? 0) : null;
     if (run.origin !== 'dt-recheck' || run.taskId !== task.id || run.sessionId !== task.sessionId
       || run.chainId !== task.chainId || canonicalDigest(run.policyRef) !== canonicalDigest(target.policyRef)
       || canonicalDigest(run.planRef) !== canonicalDigest(target.planRef)
       || !item || item.method !== 'automated'
       || canonicalDigest(run.obligationIds) !== canonicalDigest(item.obligationIds)
-      || typeof deliveryCommit !== 'string' || run.before.headSha !== deliveryCommit
+      || !deliveryCommit || run.before.headSha !== deliveryCommit
       || run.after.headSha !== deliveryCommit
       || !baselines.some(baseline => validateCurrentReviewCodeState(run, normalizedReviewCodeDigest(baseline.after)).length === 0)) continue;
     const assessments = [...contracts.assessments.values()].filter(value =>
@@ -281,6 +283,18 @@ export function validateReviewReferenceIndex(
   return { ok: true, value: available };
 }
 
+function reviewCommands(state: BoardState, planRef: { id: string; revision: number }, runs: readonly RunRecord[],
+  verdict: unknown, refs: unknown): OperationResult<RunRecord[]> {
+  const plan = state.contracts?.plans.get(planRef.id + ':' + planRef.revision);
+  const commands = runs.filter(run => plan?.body.items.find(item => item.id === run.itemId)?.verificationType === 'command');
+  const missing = commands.map(run => 'run:' + run.id).filter(ref => !Array.isArray(refs) || !refs.includes(ref));
+  if (verdict === 'pass' && missing.length) {
+    return fail('needs-evidence', 'command-review-evidence-missing', ['evidenceRefs'],
+      'Review the output, scope and expected assertions before citing each missing command run: ' + missing.join(', '));
+  }
+  return { ok: true, value: commands };
+}
+
 /**
  * The read-only review reference check: resolve the current evidence index for
  * this review and decide whether every submitted reference is inside it.
@@ -308,6 +322,12 @@ export function checkReviewReferenceIndex(input: {
   }
   const available = availableReviewReferences(state, task, context, raw['verdict']);
   if (!available.ok) return available;
+  const target = context.currentTarget;
+  if (task.assignee === 'dt' && target && raw['verdict'] === 'pass') {
+    const selected = selectCurrentReviewEvidence(state, task.chainId, target.taskId, target.policyRef, target.planRef);
+    const commands = reviewCommands(state, target.planRef, selected?.runs ?? [], raw['verdict'], raw['evidenceRefs']);
+    if (!commands.ok) return commands;
+  }
   return validateReviewReferenceIndex(
     { evidenceRefs: raw['evidenceRefs'], gaps: raw['gaps'], issues: raw['issues'] },
     available.value,
@@ -410,12 +430,9 @@ export async function prepareContractReviewCompletion(
     const targetPlan = state.contracts?.plans.get(`${review.target.planRef.id}:${review.target.planRef.revision}`);
     const docsOnlyTarget = !!targetPlan?.body.items.length
       && targetPlan.body.items.every(item => item.method === 'docs-only');
-    const commandRuns = (selectedForCodeState?.runs ?? []).filter(run =>
-      targetPlan?.body.items.find(item => item.id === run.itemId)?.verificationType === 'command');
-    if (review.verdict === 'pass' && commandRuns.some(run => !review.evidenceRefs.includes(`run:${run.id}`))) {
-      return fail('needs-evidence', 'command-review-evidence-missing', ['evidenceRefs'],
-        'Review and reference each current command run, its output, scope and expected assertions before accepting the delivery');
-    }
+    const commands = reviewCommands(state, review.target.planRef, selectedForCodeState?.runs ?? [], review.verdict, review.evidenceRefs);
+    if (!commands.ok) return commands;
+    const commandRuns = commands.value;
     if (commandRuns.length > 0) {
       if (!artifacts?.verifyOutput) {
         return fail('needs-evidence', 'command-output-unavailable', ['evidenceRefs'], 'Restore the bound command output reader before completing DT');

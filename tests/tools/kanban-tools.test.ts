@@ -1,6 +1,6 @@
 import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
 import { describe, it, expect, vi } from 'vitest';
-import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
+import { ToolArgsError, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools';
 import { buildKanbanTools } from '../../src/tools/kanban-tools.js';
 import { buildSpecCardTools } from '../../src/tools/spec-card-tools.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
@@ -12,7 +12,7 @@ import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.
 import { v2FixtureService } from '../helpers/v2-chain-fixture.js';
 import type { Actor } from '../../src/domain/permissions.js';
 import type { KanbanEvent, Task } from '../../src/domain/types.js';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,6 +40,16 @@ describe('kanban tools', () => {
     expect(tool.output.render(args, { id: 'task-2', status: 'done' })[0]!.text)
       .not.toContain('任务已完成');
   });
+  it('retains SDK violations without looking up state for invalid arguments', async () => {
+    const service = svc();
+    const snapshot = vi.spyOn(service, 'snapshotSync');
+    const tool = buildKanbanTools(service, () => ({ actor: 'p', boundTaskId: 't' }), undefined, 'p')
+      .find(def => def.name === 'kanban_complete')!;
+    await expect(tool.execute({ taskId: 't', summary: 'bad', metadata: 'not an object' } as never, undefined as never))
+      .rejects.toBeInstanceOf(ToolArgsError);
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
   it('defines kanban_show with parameters', () => {
     const tools = buildKanbanTools(svc(), () => ({ actor: 'human' }));
     const show = tools.find((t) => (t as { name?: string }).name === 'kanban_show');
@@ -280,6 +290,20 @@ describe('kanban tools', () => {
     expect(metaOf(undefined).additionalProperties).toBe(true);
   });
 
+  it.each([['d', 'additional_deliveries'], ['dt', 'additional_repo_reviews']] as const)(
+    'binds the %s completion tool to its approved repository count', (role, key) => {
+      const extras: PolicyBody['additionalRepos'] = [{ repoDir: '/ws/secondary', commonGitDir: null,
+        baselineSha: 'b'.repeat(40), baseBranch: 'main', targetBranch: 'dev/second', mergeTarget: null }];
+      const check = (multi: boolean) => {
+        const tools = buildKanbanTools(svc(), () => ({ actor: role }), undefined, role, multi ? extras : []);
+        const tool = tools.find(tool => tool.name === 'kanban_complete')!;
+        return validateJsonSchemaValue(tool.parameters, { taskId: 't', summary: 's', metadata: { [key]: [] } }, '');
+      };
+      expect(check(false).join('; ')).toContain(key);
+      expect(check(true)).toEqual([]);
+    },
+  );
+
   it('kanban_complete: 封闭 metadata 拒绝未声明键，descriptor 声明的键全部放行', () => {
     const toolOf = (role: 'p' | 'd') => buildKanbanTools(svc(), () => ({ actor: role as Actor }), undefined, role)
       .find((x) => (x as { name?: string }).name === 'kanban_complete')! as unknown as {
@@ -375,9 +399,10 @@ describe('kanban tools', () => {
 });
 
 describe('kanban_create assembles the D target bindings from the approved chain', () => {
-  async function v2Chain(service: KanbanService, repo: string) {
+  async function v2Chain(service: KanbanService, repo: string, additionalRepos: string[] = []) {
     const policyBody: PolicyBody = {
       repo: { repoDir: repo, commonGitDir: null, baselineSha: null, targetBranch: 'main' },
+      additionalRepos: additionalRepos.map(repoDir => ({ repoDir, commonGitDir: null, baselineSha: null, targetBranch: 'main' })),
       targets: [{ id: 'target-a', text: 'Preserve behavior', mandatory: true }],
       runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
       verificationRequirements: [{ targetId: 'target-a', layer: 'unit', method: 'automated', gapId: null }],
@@ -611,6 +636,39 @@ describe('kanban_create assembles the D target bindings from the approved chain'
     expect(body).toContain('TARGET_BRANCH=main');
     expect(body).toContain('implement the plan');
     expect(new KanbanService(new FileEventStore(dir)).snapshotSync().tasks.get(created.id)?.body).toBe(body);
+  });
+
+  it('injects one TARGET_REPO per approved repository in approved order into one D card', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-tool-multi-target-'));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, 'planning')),
+      undefined, () => 'acceptance',
+    );
+    const primary = mkdtempSync(join(tmpdir(), 'kb-tool-primary-'));
+    const secondary = mkdtempSync(join(tmpdir(), 'kb-tool-secondary-'));
+    mkdirSync(primary, { recursive: true }); mkdirSync(secondary, { recursive: true });
+    const chain = await v2Chain(service, primary, [secondary]);
+    const card = await service.createSpecCard(chain.id, {
+      problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+    }, 'human');
+    await service.addSpecCardAttachment(card.id, { name: 'repo-a', kind: 'file-prefetch', ref: primary }, 'human');
+    await service.addSpecCardAttachment(card.id, { name: 'repo-b', kind: 'file-prefetch', ref: secondary }, 'human');
+    await service.approveSpecCard(card.id, 'human');
+    const create = buildKanbanTools(service, () => ({ actor: 'v' as Actor }))
+      .find(tool => (tool as { name?: string }).name === 'kanban_create')! as unknown as {
+        execute(args: unknown, exec?: { callId?: string }): Promise<{ id: string }>;
+      };
+    const identity = await openPhaseRound(service, chain.id, 'd');
+    const created = await create.execute({
+      chainId: chain.id, title: 'D execute', assignee: 'd', mode: 'execute', body: 'implement both',
+    }, hostExec(identity, 'call-d-multi'));
+    const state = await service.snapshot();
+    const body = state.tasks.get(created.id)!.body;
+    const markers = [...body.matchAll(/^TARGET_REPO=(.*)$/gm)].map(match => match[1]);
+    expect(markers).toEqual([canonicalizeAuthorizationPath(primary), canonicalizeAuthorizationPath(secondary)]);
+    expect(body.match(/^TARGET_BRANCH=/gm)).toHaveLength(1);
+    expect([...state.tasks.values()].filter(task => task.assignee === 'd' && task.mode === 'execute')).toHaveLength(1);
   });
 
   it('leaves an existing TARGET_REPO marker to the binding validation', async () => {

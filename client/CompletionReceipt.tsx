@@ -30,7 +30,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
     return (
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务中断">
         <strong>本轮执行已停止</strong>
-        <p>继续执行请打开看板，在本卡点击「继续」。</p>
+        <p>可以直接提问，任务保持中断。要恢复执行，请在看板补充说明并点击「继续」。</p>
       </section>
     );
   }

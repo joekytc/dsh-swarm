@@ -13,6 +13,7 @@ import {
   hasDeliveryEvidence,
   noCodeChangeEvidence, sourceLikeChangedFiles, verifiedNoCodeChangeEvidence,
 } from './delivery-evidence.js';
+import { CompletionRejected, completionAction } from './kanban-recovery.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { deliveryFieldName, missingDeliveryKeys, missingChecklistContractKeys, publicationKbUrl } from './delivery-contract.js';
@@ -28,14 +29,15 @@ import { coerceTransportTypes, type TransportCoercion } from './transport-coerci
 import { extractPtPassSuggestions, formatIssues, nextContractAction } from '../dispatcher/phase-model.js';
 import { isSafeBranchName } from './branch-name.js';
 import { validateTddPlan, tddPlanSha256, type TddPlanV1 } from './tdd-plan.js';
-import { canonicalDigest, certifiesAssessmentCategory, isDeliveryReviewResult, isPlanReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
+import { canonicalDigest, certifiesAssessmentCategory, isDeliveryReviewResult, type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewRecord, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type ReviewTarget, type RunAssessment, type RunRecord, type Versioned } from './execution-contract.js';
 import {
   availableReviewReferences,
+  checkReviewReferenceIndex,
   prepareContractReviewCompletion,
   type PreparedReviewCompletion,
 } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
-import { evaluatePtRisk, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
+import { approvedRepoBindings, closeoutBinding, closeoutMode, evaluatePtRisk, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
 import {
   decideV2Admission,
   isHistoricalChain,
@@ -49,6 +51,7 @@ import {
 } from './execution-contract-version.js';
 import { planningScopeKey, projectPlanningJournal, projectPlanningFactsJournal, projectV2AcceptanceJournal, type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningJournalInput, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
 import { readPlanningFactsArtifact, type PlanningPrefetchFacts } from './planning-facts.js';
+import { isPathInside } from '../dispatcher/target-repo.js';
 import type { V2AcceptanceRequestBinding, V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import { countToolUses, countUnchangedFailures, DEFAULT_RUNTIME_POLICY, isRuntimeAttemptAllowed, runtimeToolCounterClass } from './runtime-budget.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
@@ -57,6 +60,10 @@ import { matchesPersistedEnvironmentCondition } from './runtime-environment-cond
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import {
   copyRuntimePolicy,
+  deliveryAnchorsForTask,
+  deliveryAnchorForRepo,
+  deliveryAnchorSetIssue,
+  resolveReworkSources,
   isPlainRecord,
   runtimeAttemptKey,
   runtimeBlockedDispositionActionDigest,
@@ -115,7 +122,7 @@ import {
   type RoleDeliverySchema,
 } from './role-contract.js';
 export type { RecentRejection } from './role-contract.js';
-import { latestRecordedCodeDigest } from './current-review-evidence.js';
+import { latestRecordedCodeDigest, reviewDeliveryTarget } from './current-review-evidence.js';
 
 export type KanbanListener = (event: KanbanEvent) => void;
 
@@ -505,6 +512,21 @@ export interface CompletionPreflightIssue {
   owner: string;
 }
 
+const reviewCitationPath = 'metadata.review_evidence.issues[].refs';
+const reviewCitationFailure = /^checklist-review-refs-(?:invalid|out-of-scope):/;
+const reviewRefGuide = 'Use checklist or planned requirement IDs in issues[].refs. Put current evidence IDs in evidenceRefs. See kanban_completion_descriptor.systemFacts.reviewReferenceIndex.';
+
+function pendingReviewIssue(role: Role, review: unknown): CompletionPreflightIssue | null {
+  if (!isPlainRecord(review) || (role !== 'dt' && role !== 'pt')) return null;
+  const field = role === 'pt' ? 'verdict' : 'acceptance';
+  if (review[field] !== 'needs-evidence') return null;
+  return {
+    layer: 'descriptor', path: 'metadata.review_evidence.' + field, owner: role,
+    actual: 'needs-evidence', expected: 'a review decision supported by current evidence',
+    fix: 'needs-evidence keeps this review open. Inspect the missing evidence and re-evaluate. If external input is required, use kanban_block with the exact gap. Never change a verdict just to complete the task.',
+  };
+}
+
 export interface CompletionPreflightResult {
   taskId: string;
   role: Role;
@@ -536,7 +558,7 @@ export function completionPreflightRequiresAuthoritativeGate(result: CompletionP
   if (result.ok) return false;
   return result.errors.some(error =>
     (error.layer === 'descriptor' && result.role === 'd')
-    || (error.layer === 'checklist-lifecycle' && result.role !== 'p'));
+    || (error.layer === 'checklist-lifecycle' && result.role !== 'p' && error.path !== reviewCitationPath));
 }
 
 function valueAtMetadataPath(metadata: Readonly<Record<string, unknown>>, path: string): unknown {
@@ -1142,9 +1164,7 @@ export class KanbanService {
     const names = [...new Set(fields.map(deliveryFieldName))];
     const priorRejections = this.state.events.filter(event =>
       event.taskId === task.id && event.kind === 'task/completion-rejected').length;
-    const resolvedNextAction = nextAction ?? (names.length > 0
-      ? 'Correct metadata.' + names.join(', metadata.') + ' and call kanban_complete again on this same task.'
-      : 'Correct the listed fields and call kanban_complete again on this same task.');
+    const resolvedNextAction = nextAction ?? completionAction(code, names);
     const fact = { ...completionFailureFact(reason, code, names), nextAction: resolvedNextAction };
     await this.emit({
       chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
@@ -1156,7 +1176,7 @@ export class KanbanService {
       },
       author: 'system', at: Date.now(),
     });
-    throw new Error(reason);
+    throw new CompletionRejected(reason, fact);
   }
 
   /**
@@ -1189,26 +1209,17 @@ export class KanbanService {
       || canonicalDigest(plan.ref) !== canonicalDigest(active.planRef)
       || canonicalDigest(policy.ref) !== canonicalDigest(active.policyRef)
       || canonicalDigest(plan.body.policyRef) !== canonicalDigest(active.policyRef)) return false;
-    const baselineSha = policy.body.repo.baselineSha;
-    if (!baselineSha) return false;
-    try {
-      execFileSync('git', ['-C', worktreeDir, 'merge-base', '--is-ancestor', baselineSha, bundle.commitHash], {
-        encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const committed = execFileSync('git', ['-C', worktreeDir, 'diff', '--name-only', '--diff-filter=ACMRTD', '-z', `${baselineSha}..${bundle.commitHash}`, '--'], {
-        encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      }).split('\0').filter(Boolean);
-      if (sourceLikeChangedFiles(committed).length > 0) return false;
-      const status = execFileSync('git', ['-C', worktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
-        encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const entries = status.split('\0').filter(Boolean);
-      if (entries.some(entry => entry.length < 4 || entry[2] !== ' '
-        || entry.slice(0, 2).includes('U') || entry.slice(0, 2) === 'AA' || entry.slice(0, 2) === 'DD')) return false;
-      const dirtyCodeFiles = entries.map(entry => entry.slice(3));
-      if (sourceLikeChangedFiles(dirtyCodeFiles).length > 0) return false;
-    } catch {
-      return false;
+    const bindings = approvedRepoBindings(policy.body);
+    const deliveries = bindings.map((_, index) => reviewDeliveryTarget(handoff.metadata, index));
+    for (const [index, binding] of bindings.entries()) {
+      const delivery = deliveries[index];
+      if (!delivery || !binding.baselineSha || !isAbsolute(delivery.worktree)) return false;
+      if (bindings.length > 1) {
+        const anchor = deliveryAnchorForRepo(state.runtime, task.id, binding.repoDir);
+        if (!anchor || anchor.chainId !== task.chainId || anchor.taskId !== task.id
+          || anchor.worktreeDir !== delivery.worktree || anchor.branch !== delivery.branch) return false;
+      }
+      if (!this.unchangedSourceTree(delivery.worktree, binding.baselineSha, delivery.commit)) return false;
     }
     const approvedScenarioRefs = policy.body.targets.map(target => target.id);
     const allowedRuns = new Set(gateRunRefs);
@@ -1221,14 +1232,15 @@ export class KanbanService {
         && value.producer === 'system-adapter' && value.authorTaskId === null
         && value.authorSessionId === run?.sessionId
         && certifiesAssessmentCategory(item?.verificationType, value.category));
-      if (!run || !item || !assessment || !allowedRuns.has(ref)
+      const target = deliveries[item?.repoIndex ?? 0];
+      if (!target || !run || !item || !assessment || !allowedRuns.has(ref)
         || run.chainId !== task.chainId || run.taskId !== task.id || run.sessionId !== task.sessionId
         || run.origin !== 'd-gate' || canonicalDigest(run.policyRef) !== canonicalDigest(active.policyRef)
         || canonicalDigest(run.planRef) !== canonicalDigest(active.planRef)
         || canonicalDigest(run.obligationIds) !== canonicalDigest(item.obligationIds)
-        || run.before.worktreeDir !== worktreeDir || run.after.worktreeDir !== worktreeDir
-        || run.before.branch !== branch || run.after.branch !== branch
-        || run.before.headSha !== bundle.commitHash || run.after.headSha !== bundle.commitHash
+        || run.before.worktreeDir !== target.worktree || run.after.worktreeDir !== target.worktree
+        || run.before.branch !== target.branch || run.after.branch !== target.branch
+        || run.before.headSha !== target.commit || run.after.headSha !== target.commit
         || run.before.inputCoverage !== 'complete' || run.after.inputCoverage !== 'complete'
         || canonicalDigest(run.before) !== canonicalDigest(run.after)
         || run.process.exitCode !== 0 || run.process.signal !== null || run.process.timedOut
@@ -1242,22 +1254,36 @@ export class KanbanService {
       for (const targetId of item.targetIds) coveredScenarios.add(targetId);
     }
     return bundle.scenarioRefs.every(ref => coveredScenarios.has(ref)) && verifiedNoCodeChangeEvidence(handoff, {
-      headSha: this.currentHeadShaOf(worktreeDir),
+      headSha: deliveries[0]!.commit,
       approvedScenarioRefs,
       verificationRunIds,
     }) !== null;
   }
 
-  /** The current head commit of a worktree, or null when it cannot be read. */
-  private currentHeadShaOf(worktreeDir: string): string | null {
+  private unchangedSourceTree(worktreeDir: string, baselineSha: string, commit: string): boolean {
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+    env.GIT_OPTIONAL_LOCKS = '0';
     try {
-      const head = execFileSync('git', ['-C', worktreeDir, 'rev-parse', 'HEAD'], {
-        encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+      execFileSync('git', ['-C', worktreeDir, 'merge-base', '--is-ancestor', baselineSha, commit], {
+        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
       });
-      const sha = head.trim();
-      return /^[0-9a-f]{7,64}$/i.test(sha) ? sha : null;
+      const committed = execFileSync('git', ['-C', worktreeDir, 'diff', '--name-only', '--diff-filter=ACMRTD', '-z', `${baselineSha}..${commit}`, '--'], {
+        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+      }).split('\0').filter(Boolean);
+      if (sourceLikeChangedFiles(committed).length > 0) return false;
+      const status = execFileSync('git', ['-C', worktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
+        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const entries = status.split('\0').filter(Boolean);
+      if (entries.some(entry => entry.length < 4 || entry[2] !== ' '
+        || entry.slice(0, 2).includes('U') || entry.slice(0, 2) === 'AA' || entry.slice(0, 2) === 'DD')) return false;
+      const dirtyCodeFiles = entries.map(entry => entry.slice(3));
+      if (sourceLikeChangedFiles(dirtyCodeFiles).length > 0) return false;
+      return execFileSync('git', ['-C', worktreeDir, 'rev-parse', 'HEAD'], {
+        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() === commit;
     } catch {
-      return null;
+      return false;
     }
   }
 
@@ -3435,6 +3461,7 @@ export class KanbanService {
     approvedPolicy?: ApprovedPolicy;
     runtimePolicySnapshot?: RuntimePolicySnapshot;
     signal?: AbortSignal;
+    beforeCreate?: () => Promise<void>;
   }, actor: Actor): Promise<Chain> {
     if (!can('create-chain', actor, null)) throw new Error('permission denied');
     if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
@@ -3449,7 +3476,7 @@ export class KanbanService {
     }
     const { policy, approval, approvalRef, artifactIdentity } = input.approvedPolicy;
     const expectedIdentity = canonicalDigest({ approvalRef, policyRef: policy.ref });
-    if (!input.workspaceDir || input.workspaceDir !== input.v2Admission.expectedRepoDir
+    if (!input.workspaceDir || !isPathInside(input.v2Admission.expectedRepoDir, input.workspaceDir)
       || !validatePolicy(policy.body).ok
       || canonicalDigest(policy.body) !== policy.ref.digest
       || policy.ref.digest !== input.v2Admission.expectedPolicyDigest
@@ -3471,7 +3498,7 @@ export class KanbanService {
     if (acceptance) {
       if (!isV2AcceptanceBinding(acceptance)
         || acceptance.sessionId !== input.ownerSessionId
-        || acceptance.repoDir !== input.workspaceDir || acceptance.workspaceDir !== input.workspaceDir
+        || !isPathInside(acceptance.repoDir, input.workspaceDir) || acceptance.workspaceDir !== input.workspaceDir
         || acceptance.policyDigest !== policy.ref.digest
         || canonicalDigest(acceptance.policyRef) !== canonicalDigest(policy.ref)
         || acceptance.approvalDigest !== canonicalDigest(approval)
@@ -3533,24 +3560,18 @@ export class KanbanService {
         if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
         if (chain.v2Acceptance) await this.verifyPersistedV2Acceptance(chain.v2Acceptance);
         if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
-      }, (state) => {
-        if (chain.v2Acceptance) {
-          const prior = [...state.chains.values()].find(existing => existing.v2Acceptance?.requestId === chain.v2Acceptance!.requestId);
-          if (prior) {
-            if (canonicalDigest(prior.v2Acceptance) !== canonicalDigest(chain.v2Acceptance)) {
-              throw new Error('execution-contract-v2 acceptance request was already consumed with a different binding');
-            }
-            result = prior;
-            return null;
-          }
+        const prior = chain.v2Acceptance
+          ? this.findV2AcceptanceChain(chain.v2Acceptance)
+          : this.findPlanningApprovalChain(approval);
+        if (prior) {
+          result = prior;
+          return;
         }
-        if (admissionMode === 'open') {
-          const prior = this.findPlanningApprovalChain(approval, state);
-          if (prior) {
-            result = prior;
-            return null;
-          }
-        }
+        // Serialize preparation with approval deduplication, before the first durable event.
+        await input.beforeCreate?.();
+        if (input.signal?.aborted) throw new Error('execution-contract-v2 acceptance request was cancelled');
+      }, () => {
+        if (result !== chain) return null;
         const policyApprovalEvent: ContractEvent = approval.source === 'userMessage'
           ? { type: 'contract/policy-delta-approved', chainId: chain.id, policy, approval, approvalRef: input.approvedPolicy!.approvalRef, deltaDigest: input.approvedPolicy!.deltaDigest! }
           : { type: 'contract/policy-approved', chainId: chain.id, policy, approval };
@@ -3598,7 +3619,7 @@ export class KanbanService {
       && item.payload['approval'] && canonicalDigest(item.payload['approval']) === digest);
     const chain = event?.chainId ? state.chains.get(event.chainId) : undefined;
     if (!chain || chain.executionContractVersion !== 2 || chain.ownerSessionId !== approval.context.sessionId
-      || chain.workspaceDir !== approval.context.repoDir) return null;
+      || !chain.workspaceDir || !isPathInside(approval.context.repoDir, chain.workspaceDir)) return null;
     return structuredClone(chain);
   }
 
@@ -4522,30 +4543,31 @@ export class KanbanService {
         || adopted?.deliveryAnchorVersion !== 1) {
         throw new Error('delivery worktree anchor requires the current reserved V2 D attempt');
       }
-      const existing = state.runtime.deliveryAnchors.get(task.id);
+      const existing = deliveryAnchorForRepo(state.runtime, task.id, anchor.repoDir);
       if (existing) {
         const comparable = { ...anchor, identity: existing.identity };
         if (canonicalDigest(existing) !== canonicalDigest(comparable)) {
-          throw new Error('delivery worktree anchor is already bound to different source state');
+          throw new Error(`delivery worktree anchor is already bound to different source state [anchor-duplicate-for-repo]: only one delivery worktree anchor per repository per D task is allowed (duplicate: ${anchor.repoDir}). The persisted anchor is authoritative: reuse the existing anchor unchanged for a same-source rebind, or report the divergent source state so the D task can be rebuilt with the correct repository binding, then retry.`);
         }
         return null;
       }
       if (task.reworkOfTaskId !== anchor.sourceTaskId) {
         throw new Error('delivery worktree anchor source delivery does not match the rework task');
       }
-      if (anchor.sourceTaskId) {
+      const active = state.contracts?.active.get(task.chainId);
+      const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
+      const approvedBindings = policy ? approvedRepoBindings(policy.body) : [];
+      if (anchor.sourceTaskId && approvedBindings.length > 1) {
+        resolveReworkSources(state, task.chainId, anchor.sourceTaskId, approvedBindings, anchor);
+      } else if (anchor.sourceTaskId) {
         const source = state.tasks.get(anchor.sourceTaskId);
         const metadata = source ? state.handoffs.get(source.id)?.metadata : undefined;
         if (!source || source.chainId !== task.chainId || source.assignee !== 'd' || source.mode !== 'execute'
           || source.status !== 'done' || metadata?.['commit_hash'] !== anchor.baseSha) {
           throw new Error('rework delivery worktree anchor must start from the completed source D commit');
         }
-      } else {
-        const active = state.contracts?.active.get(task.chainId);
-        const policy = active ? state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`) : undefined;
-        if (!policy || policy.body.repo.repoDir !== anchor.repoDir || policy.body.repo.baselineSha !== anchor.baseSha) {
-          throw new Error('initial delivery worktree anchor must use the approved repository baseline');
-        }
+      } else if (!matchesApprovedRepoBaseline(policy?.body, anchor.repoDir, anchor.baseSha)) {
+        throw new Error('initial delivery worktree anchor must use the approved repository baseline; bind repoDir and baseSha from the same approved policy binding, then retry');
       }
       return [{
         chainId: task.chainId,
@@ -5265,15 +5287,19 @@ export class KanbanService {
         const attempt = state.runtime.attempts.get(runtimeAttemptKey(runtimeIdentity));
         const adopted = state.runtime.adoptedChains.get(task.chainId);
         const anchorRequired = adopted?.deliveryAnchorVersion === 1 && task.assignee === 'd' && task.mode === 'execute';
-        const anchor = anchorRequired ? state.runtime.deliveryAnchors.get(taskId) : undefined;
+        const anchorIssue = anchorRequired ? deliveryAnchorSetIssue({
+          anchors: deliveryAnchorsForTask(state.runtime, taskId),
+          chainId: task.chainId, taskId,
+          approvedRepoDirs: resolveApprovedRepoBindings(state, task.chainId).map(binding => binding.repoDir),
+          target, sessionId: runtimeIdentity.sessionId,
+        }) : null;
         if (target.kind !== 'task' || target.chainId !== task.chainId || target.taskId !== taskId
           || runtimeIdentity.sessionId !== sessionId || current?.roundId !== runtimeIdentity.roundId
           || current.attemptId !== runtimeIdentity.attemptId || attempt?.status !== 'reserved'
           || task.status !== 'ready'
-          || (anchorRequired && (!anchor || anchor.identity.target.kind !== 'task'
-            || runtimeTargetKey(anchor.identity.target) !== runtimeTargetKey(target)
-            || anchor.identity.sessionId !== runtimeIdentity.sessionId))) {
-          throw new Error('invalid v2 runtime session creation receipt');
+          || (anchorRequired && anchorIssue !== null)) {
+          throw new Error('invalid v2 runtime session creation receipt'
+            + (anchorIssue?.code === 'anchor-missing-for-repo' ? `: ${anchorIssue.message}` : ''));
         }
       } else if (task.status !== 'running') {
         throw new Error('invalid v2 session creation receipt');
@@ -5350,6 +5376,8 @@ export class KanbanService {
     for (const entry of missing) {
       // entry 可能带括号说明；字段名与说明必须分开，否则会拼出不存在的字段路径。
       const key = deliveryFieldName(entry);
+      if (task.assignee === 'w' && task.mode === 'kb' && chain.executionContractVersion === 2
+        && ['publication', 'page_path', 'kb_url'].includes(key) && !this.state.contracts?.publications.has(task.id)) continue;
       const detail = entry === key ? undefined : entry.slice(key.length).trim();
       const actual = metadata[key];
       errors.push({
@@ -5398,14 +5426,22 @@ export class KanbanService {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
       if (verdict && !verdict.ok) {
-        errors.push({
-          layer: 'checklist-lifecycle', path: 'checklist.tasks',
-          expected: 'a valid tasks.md whose dsh-task items cover the declared targets',
-          actual: verdict.reason,
-          fix: /target-coverage-missing/.test(verdict.reason)
+        const systemFault = verdict.reason.startsWith('checklist lifecycle hook error:');
+        const reviewRef = reviewCitationFailure.test(verdict.reason);
+        const correction = systemFault ? 'Report the checklist reader failure and wait for the service to recover.'
+          : reviewRef ? reviewRefGuide
+          : task.assignee === 'd' && verdict.reason.startsWith('checklist-incomplete:')
+            ? completionAction('checklist-incomplete', verdict.reason.slice('checklist-incomplete:'.length).split(','))
+          : task.assignee !== 'p' ? 'Report the checklist mismatch to its owner; do not change the reviewed source.'
+          : /target-coverage-missing/.test(verdict.reason)
             ? 'Name every execution_plan target in a tasks.md section heading or in a dsh-task item body, then retry.'
-            : 'Correct the checklist file or contract named in actual, then retry.',
-          owner: task.assignee,
+            : 'Correct the checklist file or contract named in actual, then retry.';
+        errors.push({
+          layer: 'checklist-lifecycle', path: reviewRef ? reviewCitationPath : 'checklist.tasks',
+          expected: reviewRef ? 'a logical ID from the approved checklist' : 'a valid tasks.md whose dsh-task items cover the declared targets',
+          actual: verdict.reason,
+          fix: correction,
+          owner: systemFault ? 'system' : task.assignee,
         });
       }
     }
@@ -5530,14 +5566,36 @@ export class KanbanService {
               actual: 'unavailable', fix: 'Repair the current review target before completing this review.', owner: 'system',
             });
           } else {
+            const pending = pendingReviewIssue(task.assignee, metadata['review_evidence']);
+            if (pending) errors.push(pending);
             errors.push(...validateV2RoleDelivery(task.assignee, metadata, context)
               .map(raw => descriptorIssue(task.assignee, metadata, raw)));
+            if (isPlainRecord(metadata['review_evidence'])) {
+              const refs = checkReviewReferenceIndex({ task, state: this.state, handoff: effectiveHandoff, context });
+              if (!refs.ok) {
+                for (const detail of refs.paths) {
+                  const field = detail.match(/^review[.](evidenceRefs|issues|gaps)/)?.[1];
+                  errors.push({
+                    layer: 'descriptor', path: 'metadata.review_evidence' + (field ? '.' + field : ''),
+                    expected: 'references in the current review index', actual: refs.code + ': ' + detail,
+                    fix: refs.code === 'invalid-review-references' ? reviewRefGuide : refs.nextAction,
+                    owner: refs.kind === 'correctable' || refs.code === 'command-review-evidence-missing' ? task.assignee : 'system',
+                  });
+                }
+              }
+            }
           }
         } else if (task.assignee === 'w' && task.mode === 'kb') {
           const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
           const publication = this.state.contracts?.publications.get(task.id) ?? null;
-          errors.push(...validatePublicationDeliveryAgainstDescriptor(phase, metadata, publication, task.id)
-            .map(raw => descriptorIssue('w', metadata, raw)));
+          if (!publication) {
+            errors.push({ layer: 'descriptor', path: 'contract.publication', expected: 'a recorded ' + phase + ' receipt',
+              actual: 'missing', owner: 'w',
+              fix: 'Follow kanban_completion_descriptor.systemFacts.publicationAction first. After publication, submit metadata {} without copying the receipt.' });
+          } else {
+            errors.push(...validatePublicationDeliveryAgainstDescriptor(phase, metadata, publication, task.id)
+              .map(raw => descriptorIssue('w', metadata, raw)));
+          }
         }
       } catch (error) {
         errors.push({
@@ -5576,12 +5634,15 @@ export class KanbanService {
       taskId: task.id, role: task.assignee, mode: task.mode, ok: deduped.length === 0, errors: bounded,
       ...(restored.coerced.length > 0 ? { coerced: restored.coerced } : {}),
     };
-    if (bounded.length > 0 && opts.recordRejection && !completionPreflightRequiresAuthoritativeGate(result)) {
+    if (bounded.length > 0 && task.status === 'running' && opts.recordRejection && !completionPreflightRequiresAuthoritativeGate(result)) {
       const fields = [...new Set(bounded.map(error => error.path))];
       const reason = formatCompletionPreflightReason(result);
       const priorRejections = this.state.events.filter(event =>
         event.taskId === task.id && event.kind === 'task/completion-rejected').length;
-      const nextAction = 'Call kanban_completion_descriptor, correct every listed path, then run kanban_complete with dryRun before submitting.';
+      const nextAction = bounded.find(issue => issue.owner === 'system')?.fix
+        ?? bounded.find(issue => issue.layer === 'checklist-lifecycle')?.fix
+        ?? bounded.find(issue => issue.path.startsWith('metadata.review_evidence.'))?.fix
+        ?? 'Call kanban_completion_descriptor, correct every listed path, then run kanban_complete with dryRun before submitting.';
       const fact = { ...completionFailureFact(reason, 'completion-preflight-failed', fields), nextAction };
       await this.emit({
         chainId: task.chainId, taskId: task.id, kind: 'task/completion-rejected',
@@ -5734,6 +5795,7 @@ export class KanbanService {
         roundId: current?.roundId ?? null,
         attemptId: current?.attemptId ?? null,
         checklistContract: checklist.kind === 'v1' ? checklist.contract : null,
+        ...(task.assignee === 'w' ? { publicationAction: view.bindings.find(b => b.name === 'publicationAction')?.value ?? null } : {}),
         publication: publication ? {
           pagePath: publication.pagePath, contentDigest: publication.contentDigest,
           sourceRefs: publication.sourceRefs, result: publication.result,
@@ -5742,6 +5804,7 @@ export class KanbanService {
         // requirement it rejected; the run, assessment and artifact ids are
         // system facts. Without this index the model can only guess a format
         // and cannot correct itself after a rejection.
+        ...(task.assignee === 'dt' || task.assignee === 'pt' ? { reviewGuidance: reviewRefGuide + ' needs-evidence is provisional and cannot complete a review. Never infer acceptance from the skeleton.' } : {}),
         reviewReferenceIndex: reviewReferences.ok ? {
           evidenceRefs: [...reviewReferences.value.evidenceRefs],
           requirementRefs: [...reviewReferences.value.requirementRefs],
@@ -5895,12 +5958,8 @@ export class KanbanService {
           throw new Error(prepared.code + ': ' + prepared.paths.join('; '));
         }
         const preparedResult = prepared.value.review;
-        const needsEvidence = isPlanReviewResult(preparedResult)
-          ? preparedResult.verdict === 'needs-evidence'
-          : preparedResult.acceptance === 'needs-evidence';
-        if (needsEvidence) {
-          throw new Error('contract-v2 needs-evidence: collect the requested evidence and re-submit the review without completing the task');
-        }
+        const pending = pendingReviewIssue(t.assignee, preparedResult);
+        if (pending) throw new Error('contract-v2 needs-evidence: ' + pending.path + ' — ' + pending.fix);
         if (isDeliveryReviewResult(preparedResult)
           && preparedResult.acceptance === 'method-revision-required') {
           const reason = 'contract-v2 method-revision-required: preserve the accepted result and request a formal method revision through the controlled D path';
@@ -6001,7 +6060,7 @@ export class KanbanService {
         if ('ok' in result.outcome) {
           const reason = `contract-v2 ${result.outcome.kind}: ${result.outcome.code} — ${result.outcome.nextAction}`;
           if (result.outcome.kind === 'correctable') {
-            await this.rejectCompletion(t, `contract-v2-${result.outcome.kind}`, result.outcome.paths, reason, result.outcome.evidenceRefs);
+            await this.rejectCompletion(t, `contract-v2-${result.outcome.kind}`, result.outcome.paths, reason, result.outcome.evidenceRefs, result.outcome.nextAction);
           }
           if (result.outcome.kind === 'needs-approval'
             && result.outcome.code === 'green-failure-budget-exhausted'
@@ -6253,6 +6312,9 @@ export class KanbanService {
           }
           // A reviewer naming a ref absent from the approved checklist is a
           // correctable citation error: return it to the same running card.
+          if (verdict.reason.startsWith('checklist-review-refs-invalid:')) {
+            await this.rejectCompletion(t, 'checklist-review-refs-out-of-scope', [reviewCitationPath], verdict.reason + ' — ' + reviewRefGuide);
+          }
           if (/^checklist-review-refs-out-of-scope:/.test(verdict.reason)) {
             await this.rejectCompletion(t, 'checklist-review-refs-out-of-scope',
               verdict.reason.slice('checklist-review-refs-out-of-scope:'.length).split(',').map(value => value.trim()),
@@ -6494,19 +6556,18 @@ export class KanbanService {
     // D feature branch）后链才 completed。
     // 收紧判据：中间阶段（如 P done 后 W2 尚未创建）无未终态任务也不得误收链。
     // D(execute) 无产物证据 → 不进入合入请求或完成态（human 强制 complete 的 D 卡同样被拦截，防漂移被掩盖）。
-    // 'align' 为旧链路兼容（只读对齐/校验语义已废弃，新卡一律 'execute'）。
     const terminal: Task['status'][] = ['done', 'archived'];
     const chain = this.state.chains.get(t.chainId);
     const chainTasks = [...this.state.tasks.values()].filter((x) => x.chainId === t.chainId);
     const openTasks = chainTasks.filter((x) => !terminal.includes(x.status));
-    const dTask = chainTasks.find((x) => (x.mode === 'execute' || x.mode === 'align') && x.status === 'done');
+    const dTask = openTasks.length === 0 && t.assignee === 'w' && t.mode === 'kb'
+      ? this.closeoutDelivery(t.chainId, chainTasks) : undefined;
     const dDone = !!dTask;
     const dHandoff = dTask ? this.state.handoffs.get(dTask.id) : undefined;
-    const dEvidenceOk = dTask ? (dTask.mode === 'align'
-      || (chain?.executionContractVersion === 2 && requiresNoCodeVerification(dHandoff)
+    const dEvidenceOk = dTask ? (chain?.executionContractVersion === 2 && requiresNoCodeVerification(dHandoff)
         ? !!dHandoff && this.verifiedNoCodeChangeDelivery(dHandoff, dTask,
           noCodeChangeEvidence(dHandoff)?.verificationRefs ?? [])
-        : hasDeliveryEvidence(dHandoff))) : false;
+        : hasDeliveryEvidence(dHandoff)) : false;
     const completedEvents = this.state.events.filter((e) => e.chainId === t.chainId && e.kind === 'task/completed' && e.taskId);
     const lastTask = completedEvents.length ? this.state.tasks.get(completedEvents[completedEvents.length - 1].taskId as string) : undefined;
     const w3Done = !!lastTask && lastTask.assignee === 'w' && lastTask.mode === 'kb' && dDone && dEvidenceOk;
@@ -6522,7 +6583,19 @@ export class KanbanService {
     return this.state.tasks.get(taskId)!;
   }
 
-  /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
+  /** A rework leaves more than one terminal delivery. Use the same accepted lineage as W3. */
+  private closeoutDelivery(chainId: string, tasks: readonly Task[]): Task | undefined {
+    const deliveries = tasks.filter(task => task.assignee === 'd' && task.mode === 'execute' && task.status === 'done');
+    if (deliveries.length <= 1) return deliveries[0];
+    const published = tasks.filter(task => task.status === 'done' && task.assignee === 'w' && task.mode === 'kb'
+      && this.state.contracts?.publications.get(task.id)?.phase === 'w3');
+    if (published.length > 1) throw new Error('Ambiguous W3 publications; reconcile the final delivery before retrying closeout.');
+    const selected = selectFinalDParent(this.state, chainId, published[0]?.parents ?? deliveries.map(task => task.id));
+    if (!selected.ok) throw new Error('Closeout requires a unique reviewed delivery: ' + selected.reason + '; restore review evidence and retry.');
+    return selected.finalD;
+  }
+
+  /** Request closeout for the reviewed delivery, never an earlier superseded commit. */
   async requestChainMerge(chainId: string): Promise<KanbanEvent> {
     const chain = await this.chainOf(chainId);
     if (chain.status !== 'executing') throw new Error('requestChainMerge requires executing chain, got: ' + chain.status);
@@ -6530,8 +6603,11 @@ export class KanbanService {
     if (tasks.some((task) => !['done', 'archived'].includes(task.status))) {
       throw new Error('requestChainMerge requires all chain tasks terminal');
     }
-    const dTask = tasks.find((task) => task.assignee === 'd' && (task.mode === 'execute' || task.mode === 'align') && task.status === 'done');
+    const dTask = this.closeoutDelivery(chainId, tasks);
     const featureBranch = dTask ? String(this.state.handoffs.get(dTask.id)?.metadata['branch'] ?? '').trim() : '';
+    if ((!dTask || !featureBranch) && resolveApprovedRepoBindings(this.state, chainId).length > 1) {
+      throw new Error('Multi-repository closeout requires the completed D delivery branch; restore the approved handoff and retry.');
+    }
     if (!dTask || !featureBranch) {
       if (dTask) await this.comment(dTask.id, '[merge-skip] no D feature branch is available; chain completed without merge', 'system');
       return this.emit({ chainId, taskId: null, kind: 'chain/completed', payload: { mergeSkipped: true }, author: 'system', at: Date.now() });
@@ -6553,19 +6629,42 @@ export class KanbanService {
   async completeChainMerge(chainId: string): Promise<KanbanEvent> {
     const chain = await this.chainOf(chainId);
     if (chain.status !== 'awaiting-merge-confirm') throw new Error('completeChainMerge requires awaiting-merge-confirm chain, got: ' + chain.status);
+    const repos = resolveApprovedRepoBranchSemantics(this.state, chainId);
+    const approved = resolveApprovedRepoBindings(this.state, chainId);
+    if (approved.length > 1) {
+      const request = [...this.state.events].reverse().find(e => e.chainId === chainId && e.kind === 'chain/merge-requested');
+      const taskId = request?.payload['dTaskId'];
+      const finalD = this.closeoutDelivery(chainId, [...this.state.tasks.values()].filter(task => task.chainId === chainId));
+      if (!finalD || taskId !== finalD.id) throw new Error('Incomplete closeout: re-audit the final reviewed D delivery before retrying.');
+      const active = this.state.contracts?.active.get(chainId);
+      const policy = active && this.state.contracts?.policies.get(active.policyRef.id + ':' + active.policyRef.revision);
+      for (const [index, repo] of approved.entries()) {
+        const branches = repos[index];
+        const anchor = typeof taskId === 'string' ? deliveryAnchorForRepo(this.state.runtime, taskId, repo.repoDir) : undefined;
+        const mode = branches && anchor && closeoutMode(branches, anchor.worktreeDir !== anchor.repoDir);
+        const stages = this.state.events.filter(e => e.chainId === chainId && e.taskId === taskId && e.author === 'system'
+          && e.kind === 'chain/closeout-stage' && (e.payload['binding'] as {repoDir?: string})?.repoDir === repo.repoDir);
+        const terminal = mode === 'publish' && policy?.body.featurePushRequired ? 'remote-verified' : 'workspace-synced';
+        const last = [...stages].reverse().find(e => e.payload['stage'] === terminal);
+        const prior = (stage: string) => stages.some(e => last && e.seq < last.seq && e.payload['stage'] === stage
+          && canonicalDigest(e.payload['binding']) === canonicalDigest(last.payload['binding']));
+        if (!policy || !mode || !branches || branches.repoDir !== repo.repoDir || !last || !prior('intent')
+          || !prior('audit-verified') || (mode === 'merge' && !prior('remote-verified'))) {
+          throw new Error('Incomplete closeout for ' + repo.repoDir + '; verify the delivery and retry repository closeout.');
+        }
+      }
+    }
     return this.emit({ chainId, taskId: null, kind: 'chain/completed', payload: { mergeCompleted: true }, author: 'system', at: Date.now() });
   }
 
-  async recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: {
-    repoDir: string; targetBranch: string; featureBranch: string; worktreeDir: string; deliveryCommit: string; originDigest: string;
-  }, evidenceDigest?: string): Promise<KanbanEvent> {
+  async recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: ReturnType<typeof closeoutBinding>, evidenceDigest?: string): Promise<KanbanEvent> {
     const chain = await this.chainOf(chainId);
     const task = this.state.tasks.get(taskId);
     if (chain.status !== 'awaiting-merge-confirm' || chain.executionContractVersion !== 2
       || !task || task.chainId !== chainId || task.assignee !== 'd' || task.status !== 'done') {
       throw new Error('closeout stage requires a completed D on an awaiting V2 chain');
     }
-    if (!binding.repoDir || !binding.targetBranch || !binding.featureBranch || !binding.worktreeDir
+    if (!binding.repoDir || !binding.targetBranch || !binding.worktreeDir
       || !/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(binding.deliveryCommit)
       || !/^[a-f0-9]{64}$/i.test(binding.originDigest)) {
       throw new Error('invalid closeout binding');
@@ -6573,17 +6672,34 @@ export class KanbanService {
     if (stage === 'audit-verified' && !/^[a-f0-9]{64}$/i.test(evidenceDigest ?? '')) {
       throw new Error('closeout audit requires an evidence digest');
     }
-    const anchor = this.state.runtime.deliveryAnchors.get(taskId);
-    const metadata = this.state.handoffs.get(taskId)?.metadata;
-    const targetBranch = resolveChainTargetBranch({
-      chainVersion: chain.executionContractVersion, contracts: this.state.contracts,
-      chainId, specCardTargetBranch: null,
-    });
+    const anchor = deliveryAnchorForRepo(this.state.runtime, taskId, binding.repoDir);
+    const ordered = resolveApprovedRepoBranchSemantics(this.state, chainId);
+    const index = ordered.findIndex(repo => repo.repoDir === binding.repoDir);
+    const branches = ordered[index];
+    const handoff = this.state.handoffs.get(taskId)?.metadata;
+    const extra = handoff?.['additional_deliveries'];
+    const entry = index === 0 ? handoff : Array.isArray(extra) ? extra[index - 1] : undefined;
+    const metadata = entry && typeof entry === 'object' && !Array.isArray(entry)
+      ? entry as Record<string, unknown> : undefined;
+    if (ordered.length !== resolveApprovedRepoBindings(this.state, chainId).length || index < 0
+      || (index > 0 && (metadata?.['repo'] !== binding.repoDir || !Array.isArray(extra) || extra.length !== ordered.length - 1))) {
+      throw new Error('Closeout requires an approved repository in delivery order; restore the approved D handoff and retry.');
+    }
+    const branch = String(metadata?.['branch'] ?? '');
+    const expected = branches ? closeoutBinding(binding.repoDir, binding.worktreeDir, binding.deliveryCommit, binding.originDigest, branches, branch) : null;
     if (!anchor || anchor.chainId !== chainId || anchor.repoDir !== binding.repoDir
-      || anchor.worktreeDir !== binding.worktreeDir || anchor.branch !== binding.featureBranch
-      || metadata?.['branch'] !== binding.featureBranch || metadata?.['worktree_dir'] !== binding.worktreeDir
-      || metadata?.['commit_hash'] !== binding.deliveryCommit || targetBranch !== binding.targetBranch) {
+      || anchor.worktreeDir !== binding.worktreeDir || anchor.branch !== branch
+      || metadata?.['worktree_dir'] !== binding.worktreeDir || metadata?.['commit_hash'] !== binding.deliveryCommit
+      || !expected || canonicalDigest(expected) !== canonicalDigest(binding)
+      || (branches?.explicit && branch !== branches.targetBranch)) {
       throw new Error('closeout stage binding does not match the approved delivery');
+    }
+    if (stage === 'audit-verified' && ordered.length > 1) {
+      const warning = this.state.auditWarnings.get(chainId);
+      const previous = this.state.events.find(e => e.chainId === chainId && e.taskId === taskId
+        && e.author === 'system' && e.kind === 'chain/closeout-stage' && e.payload['stage'] === stage
+        && e.payload['evidenceDigest'] === evidenceDigest && canonicalDigest(e.payload['binding']) === canonicalDigest(binding));
+      if (previous && (!warning || warning.resolvedAt !== null || warning.warnedSeq < previous.seq)) return previous;
     }
     return this.emit({ chainId, taskId, kind: 'chain/closeout-stage', payload: { stage, binding, ...(evidenceDigest ? { evidenceDigest } : {}) }, author: 'system', at: Date.now() });
   }

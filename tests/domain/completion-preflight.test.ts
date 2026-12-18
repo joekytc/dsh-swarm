@@ -384,6 +384,34 @@ describe('shared completion preflight', () => {
     expect(state.events.some(event => event.taskId === f.task.id && event.kind === 'task/completed')).toBe(false);
   });
 
+  it('delivers actionable recovery on both completion paths, without writing on dry run', async () => {
+    const { service, task, chain } = await pFixture();
+    const tools = buildKanbanTools(service, () => ({ actor: 'p', boundTaskId: task.id }), undefined, 'p');
+    const call = (name: string, args: object) => (tools.find(t => t.name === name)! as unknown as {
+      execute(args: object): Promise<unknown>;
+    }).execute(args);
+    const args = { taskId: task.id, summary: 'plan', metadata: {} };
+    const before = service.snapshotSync().events.length;
+    await expect(call('kanban_complete', { ...args, dryRun: true })).resolves.toMatchObject({
+      ok: false, recovery: { state: 'running', owner: 'p', nextAction: expect.stringContaining('kanban_completion_descriptor'),
+        retryWhen: expect.stringContaining('dryRun'), doNot: expect.any(String) },
+    });
+    expect(service.snapshotSync().events).toHaveLength(before);
+    await expect(call('kanban_complete', args)).rejects.toThrow(/recovery:completion-preflight-failed[\s\S]*running[\s\S]*dryRun/);
+    expect(service.snapshotSync().events.filter(e => e.kind === 'task/completion-rejected')).toHaveLength(1);
+    await expect(call('kanban_show', { taskId: task.id })).resolves.toMatchObject({ recovery: { code: 'completion-preflight-failed' } });
+    await service.blockTask(task.id, 'external prerequisite unavailable', 'human');
+    await expect(call('kanban_chain', { chainId: chain.id })).resolves.toMatchObject({ tasks: expect.arrayContaining([
+      expect.objectContaining({ id: task.id, recovery: expect.objectContaining({ code: 'task-blocked', owner: 'human' }) }),
+    ]) });
+    await expect(call('kanban_complete', { ...args, dryRun: true })).resolves.toMatchObject({
+      ok: false, recovery: { code: 'task-blocked', state: 'blocked', owner: 'human' },
+    });
+    const blockedCount = service.snapshotSync().events.length;
+    await expect(call('kanban_complete', args)).rejects.toThrow(/recovery:task-blocked/);
+    expect(service.snapshotSync().events).toHaveLength(blockedCount);
+  });
+
   it('routes preflight failures that own a block gate back to the formal receiver', async () => {
     const base = {
       taskId: 't', role: 'd' as const, mode: 'execute' as const, ok: false,

@@ -120,6 +120,7 @@ interface ToolCalls {
    */
   budgetCount: number;
   lastError?: string;
+  recoveryAttempt?: { digest?: string };
   schemaFingerprint?: string;
   schemaStreak?: number;
   schemaRejected?: number;
@@ -220,6 +221,26 @@ function resultErrorText(result: unknown): string | undefined {
 function recordOutcome(toolCalls: ToolCalls, signatureCalls: SignatureCalls, error?: string): void {
   toolCalls.lastError = error;
   signatureCalls.lastError = error;
+}
+
+const REPEAT_HINT = '同一失败事实再次出现，停止重复尝试。按恢复指引核对当前状态，修正所列问题或满足重试条件后再继续。';
+
+// Compare only completed observations. A newer attempt supersedes any pending one.
+function observeRecovery(calls: ToolCalls, scope: unknown, options: ToolCallGuardOptions) {
+  const previous = calls.recoveryAttempt?.digest;
+  const attempt: { digest?: string } = {};
+  calls.recoveryAttempt = attempt;
+  return async (fact: unknown) => {
+    let epoch: number | undefined;
+    if (options.runtimeManaged && options.getTaskUnblockSeq) {
+      try { epoch = await options.getTaskUnblockSeq(); }
+      catch { return false; }
+      if (!Number.isSafeInteger(epoch)) return false;
+    }
+    if (calls.recoveryAttempt !== attempt) return false;
+    attempt.digest = signatureOf([scope, epoch, fact]);
+    return attempt.digest === previous;
+  };
 }
 
 async function handleLimit(
@@ -385,6 +406,10 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
       }
 
       if (exec?.signal?.aborted) throw new Error('Tool call aborted before execution');
+      const target = (args as { taskId?: unknown } | null)?.taskId;
+      const observe = sessionId && toolName.startsWith('kanban_') && (options.taskId || target)
+        ? observeRecovery(toolCalls ?? callsFor(sessionCallsFor(sessionId), toolName), [options.taskId, target], options)
+        : undefined;
       try {
         const result = await originalExecute.call(definition, args, exec);
         if (toolCalls && signatureCalls) {
@@ -392,6 +417,17 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
           if (toolName === 'planning_checklist_save') {
             signatureCalls.count = resultErrorText(result) ? signatureCalls.count + 1 : 0;
             toolCalls.schemaFingerprint = undefined; toolCalls.schemaStreak = 0;
+          }
+        }
+        if (observe && !exec?.signal?.aborted && result && typeof result === 'object' && !Array.isArray(result)
+          && 'ok' in result && result.ok === false && 'errors' in result && Array.isArray(result.errors)
+          && result.errors.length && 'recovery' in result) {
+          const recovery = result.recovery;
+          if (recovery && typeof recovery === 'object' && !Array.isArray(recovery)
+            && 'code' in recovery && typeof recovery.code === 'string'
+            && 'nextAction' in recovery && typeof recovery.nextAction === 'string'
+            && await observe(result)) {
+            return { ...result, recovery: { ...recovery, nextAction: recovery.nextAction + ' ' + REPEAT_HINT } };
           }
         }
         return result;
@@ -411,6 +447,12 @@ export function guardToolDefinition(definition: ToolDefinition, options: ToolCal
             ...error.violations,
             '本次调用未执行。请按上述字段路径修正对应参数后重新调用；不要原样重复相同参数。',
           ]);
+        }
+        if (observe && !exec?.signal?.aborted && error instanceof Error) {
+          const marker = /\[recovery:[A-Za-z][\w-]*\]/;
+          if (marker.test(error.message) && error.message.replace(marker, '').trim() && await observe(error.message)) {
+            throw new Error(error.message + '\n' + REPEAT_HINT, { cause: error });
+          }
         }
         throw error;
       }

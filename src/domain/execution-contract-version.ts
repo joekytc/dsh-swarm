@@ -1,4 +1,5 @@
 import { canonicalDigest } from './execution-contract.js';
+import { isPathInside } from './path-containment.js';
 
 /** Every writable chain runs the V2 execution contract; there is no second mode. */
 
@@ -165,7 +166,7 @@ export function isV2AcceptanceBinding(value: unknown): value is V2AcceptanceBind
     || !plainRecord(binding.receiptRef) || !exactKeys(binding.receiptRef, ['path', 'sha256', 'mediaType', 'complete'])) return false;
   return typeof binding.sessionId === 'string' && binding.sessionId.trim().length > 0
     && typeof binding.repoDir === 'string' && binding.repoDir.startsWith('/')
-    && binding.workspaceDir === binding.repoDir
+    && isPathInside(binding.repoDir, binding.workspaceDir)
     && typeof binding.checklistIdentity.ref === 'string' && binding.checklistIdentity.ref.trim().length > 0
     && digest(binding.checklistIdentity.digest)
     && typeof binding.requestText === 'string'
@@ -185,7 +186,7 @@ function validAcceptance(value: unknown, context: V2AdmissionContext, now: numbe
   const acceptance = value as unknown as V2AcceptanceBinding;
   return acceptance.sessionId === context.ownerSessionId
     && acceptance.repoDir === context.expectedRepoDir
-    && acceptance.workspaceDir === context.expectedRepoDir
+    && isPathInside(context.expectedRepoDir, acceptance.workspaceDir)
     && acceptance.policyDigest === context.expectedPolicyDigest
     && acceptance.approvalDigest === context.expectedApprovalDigest
     && acceptance.artifactIdentity === context.expectedArtifactIdentity

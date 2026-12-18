@@ -46,6 +46,28 @@ describe('execution-contract-v2 new-chain admission', () => {
     }
   });
 
+  it('accepts a repo inside the bound workspace and rejects an unrelated one', () => {
+    const child = admissionContext({
+      mode: 'acceptance',
+      acceptance: acceptanceAdmission({ repoDir: '/ws/repo', workspaceDir: '/ws' }),
+      expectedRepoDir: '/ws/repo',
+      expectedPolicyDigest: 'a'.repeat(64),
+      expectedApprovalDigest: 'b'.repeat(64),
+      expectedArtifactIdentity: 'c'.repeat(64),
+    });
+    expect(decideV2Admission(child)).toEqual({ ok: true, mode: 'acceptance' });
+
+    const unrelated = admissionContext({
+      mode: 'acceptance',
+      acceptance: acceptanceAdmission({ repoDir: '/ws/repo', workspaceDir: '/elsewhere' }),
+      expectedRepoDir: '/ws/repo',
+      expectedPolicyDigest: 'a'.repeat(64),
+      expectedApprovalDigest: 'b'.repeat(64),
+      expectedArtifactIdentity: 'c'.repeat(64),
+    });
+    expect(decideV2Admission(unrelated)).toMatchObject({ ok: false, kind: 'technical-fault' });
+  });
+
   it('open admits only matching current artifact readiness with no missing capability', () => {
     const context = admissionContext({
       mode: 'open',

@@ -349,7 +349,8 @@ const verificationItemSchema = object({
   // plan 校验器（contract-policy.ts 的 relative）要求相对路径；descriptor 必须
   // 说同一件事，否则模型照 descriptor 写绝对路径必然被拒（2026-11-26 P 卡：
   // 报错只剩 `execution_plan.$ is invalid`，模型无从定位）。
-  cwd: { type: 'string', minLength: 1, pattern: '^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*\\\\)[^\\0]+$' },
+  cwd: { type: 'string', minLength: 1, description: 'Directory relative to the selected repository delivery worktree; use "." for its root. Never use a chain-workspace-relative path such as .worktree/<repo>/<branch>.', pattern: '^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*\\\\)[^\\0]+$' },
+  repoIndex: { type: 'integer', description: 'Approved repository index: omitted or 0 = primary repo; 1+ = additionalRepos[index-1]. Each automated item runs in that repository bound delivery worktree.' },
   sourceRefs: strings(),
   selection: object({ kind: enumeration('files', 'patterns', 'discovery'), values: strings() }),
   expectedAssertions: strings(),
@@ -552,6 +553,16 @@ function dSchema(context: DeliveryContext): RoleDeliverySchema {
     commit_hash: text(1),
     branch: text(1),
     worktree_dir: { ...text(1), pattern: '^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)' },
+    // One D card may deliver units across several approved repositories: the
+    // primary repo stays in commit_hash/branch/worktree_dir, additional repos
+    // are declared here instead of opening one D card per repo.
+    ...(context.additionalRepos?.length ? {
+      additional_deliveries: array(object({
+        repo: text(1), commit_hash: text(1), branch: text(1),
+        worktree_dir: { ...text(1), pattern: '^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)' },
+        push: pushSchema,
+      }), { minItems: context.additionalRepos.length, maxItems: context.additionalRepos.length }),
+    } : {}),
     tdd: object({ items: array(itemSchema, { minItems: context.items.length, maxItems: context.items.length }) }),
     push: pushSchema,
     delegation: delegationSchema,
@@ -570,8 +581,17 @@ function dSchema(context: DeliveryContext): RoleDeliverySchema {
   // scenarios it covers and the verification that was actually executed.
   const required = ['commit_hash', 'branch', 'worktree_dir', 'tdd'];
   if (context.featurePushRequired) required.push('push');
+  if (context.additionalRepos?.length) required.push('additional_deliveries');
   return object(properties, required);
 }
+
+const additionalRepoReviewsSchema = array(object({
+  repo: text(1),
+  commit_hash: text(1),
+  branch: text(1),
+  worktree_dir: { ...text(1), pattern: '^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)' },
+  verified: { type: 'boolean' },
+}), { minItems: 1 });
 
 function schemaFor(role: RoleContractRole, context: DeliveryContext): RoleDeliverySchema {
   switch (role) {
@@ -599,31 +619,39 @@ function schemaFor(role: RoleContractRole, context: DeliveryContext): RoleDelive
     }
     case 'd':
       return dSchema(context);
-    case 'dt':
+    case 'dt': {
+      const reviews: Record<string, RoleDeliverySchema> = context.additionalRepos?.length
+        ? { additional_repo_reviews: additionalRepoReviewsSchema } : {};
+      const extra = Object.keys(reviews);
       return context.fallbackEvidenceRequired
         ? object({
             review_evidence: { anyOf: [deliveryReviewSchema, deliveryReviewNeedsEvidenceSchema] },
             reviewMode: reviewModeSchema,
-          })
+            ...reviews,
+          }, ['review_evidence', 'reviewMode', ...extra])
         : {
             // Conclusive results use the canonical branch; only needs-evidence may omit reviewMode.
             type: 'object',
             properties: {
               review_evidence: { anyOf: [deliveryReviewSchema, deliveryReviewNeedsEvidenceSchema] },
               reviewMode: { anyOf: [text(1), reviewModeSchema] },
+              ...reviews,
             },
             additionalProperties: false,
             anyOf: [
               object({
                 review_evidence: deliveryReviewSchema,
                 reviewMode: { anyOf: [text(1), reviewModeSchema] },
-              }),
+                ...reviews,
+              }, ['review_evidence', 'reviewMode', ...extra]),
               object({
                 review_evidence: deliveryReviewNeedsEvidenceSchema,
                 reviewMode: { anyOf: [text(1), reviewModeSchema] },
-              }, ['review_evidence']),
+                ...reviews,
+              }, ['review_evidence', ...extra]),
             ],
           };
+    }
     case 'w2':
     case 'w3':
       return object({
@@ -720,8 +748,16 @@ function exampleFor(role: RoleContractRole, context: RoleDeliveryContext): Reado
           ? ['tdd.items[].redRunRef (only when a persisted expected-RED run exists; never invent a reference)']
           : []),
         ...(context.featurePushRequired ? ['push receipt (when required)'] : []),
+        ...(context.additionalRepos?.length ? ['additional_deliveries (one per approved additional repository, in policy order)'] : []),
       ]);
     case 'dt': {
+      if (context.additionalRepos?.length) {
+        return nonCopyableExample(context, [
+          'review_evidence.target (current delivery binding)',
+          'reviewMode',
+          'additional_repo_reviews (one per approved additional repository, in policy order)',
+        ]);
+      }
       const target = context.currentTarget;
       const reviewMode = roleBinding(context, 'reviewMode');
       if (!target || typeof target.codeDigest !== 'string' || !reviewMode) {
@@ -1206,6 +1242,135 @@ export function validatePublicationDeliveryAgainstDescriptor(
   return [...new Set(errors)];
 }
 
+function canonicalRepoString(value: unknown, context: DeliveryContext): unknown {
+  return typeof value === 'string' ? (context.canonicalizeRepoDir?.(value) ?? value) : value;
+}
+
+function approvedAdditionalRepoDirs(context: DeliveryContext): string[] {
+  return (context.additionalRepos ?? []).map(repo => context.canonicalizeRepoDir?.(repo.repoDir) ?? repo.repoDir);
+}
+
+function validateAdditionalDeliveries(payload: Record<string, unknown>, context: DeliveryContext): string[] {
+  const expected = context.additionalRepos ?? [];
+  const raw = payload['additional_deliveries'];
+  if (expected.length === 0) {
+    return Array.isArray(raw) && raw.length > 0
+      ? ['[contract-v2] additional_deliveries[0].repo is not an approved repository; remove it and deliver only the approved primary repository']
+      : [];
+  }
+  if (!Array.isArray(raw)) {
+    return ['[contract-v2] additional_deliveries is required for every approved additional repository; add one entry per approved repository in policy order'];
+  }
+  const errors: string[] = [];
+  const expectedDirs = approvedAdditionalRepoDirs(context);
+  const worktrees = context.deliveryWorktrees;
+  if (!worktrees?.primary || canonicalRepoString(payload['worktree_dir'], context) !== worktrees.primary) {
+    errors.push('[contract-v2] worktree_dir must match the current D primary anchor; restore the anchor and submit its worktree');
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    const entry = raw[index];
+    if (!isRecord(entry)) {
+      errors.push(`[contract-v2] additional_deliveries[${index}] must be an object for the approved repository ${expectedDirs[index]}`);
+      continue;
+    }
+    if (canonicalRepoString(entry['repo'], context) !== expectedDirs[index]) {
+      errors.push(`[contract-v2] additional_deliveries[${index}].repo must be the approved repository ${expectedDirs[index]}; use only approved repositories in policy order`);
+    }
+    if (typeof entry['branch'] !== 'string' || entry['branch'] !== expected[index]!.targetBranch) {
+      errors.push(`[contract-v2] additional_deliveries[${index}].branch must equal the approved delivery branch ${expected[index]!.targetBranch}`);
+    }
+    const worktree = entry['worktree_dir'];
+    const expectedWorktree = expected[index]!.executionDir;
+    if (expectedWorktree !== undefined && canonicalRepoString(worktree, context) !== (context.canonicalizeRepoDir?.(expectedWorktree) ?? expectedWorktree)) {
+      errors.push(`[contract-v2] additional_deliveries[${index}].worktree_dir must match the approved worktree for ${expectedDirs[index]}`);
+    }
+    const anchored = worktrees?.additional[index];
+    if (!anchored || canonicalRepoString(worktree, context) !== anchored) {
+      errors.push(`[contract-v2] additional_deliveries[${index}].worktree_dir must match the current D anchor; restore the repository anchor and submit its worktree`);
+    }
+    const push = isRecord(entry['push']) ? entry['push'] : {};
+    const git = validateGitDelivery({
+      commitHash: entry['commit_hash'],
+      branch: entry['branch'],
+      worktreeDir: worktree,
+      push: {
+        required: context.featurePushRequired,
+        status: push['status'] ?? 'not-required',
+        evidenceRefs: push['evidenceRefs'] ?? [],
+      },
+    }, context.featurePushRequired);
+    if (!git.ok) {
+      const fields: Record<string, string> = { commitHash: 'commit_hash', branch: 'branch', worktreeDir: 'worktree_dir', $: '$' };
+      errors.push(...git.paths.map(path => `[contract-v2] additional_deliveries[${index}].${fields[path] ?? path} must match the Git delivery contract; provide a commit-bound delivery and push result matching the active policy`));
+    }
+  }
+  if (raw.length > expected.length) {
+    errors.push(`[contract-v2] additional_deliveries[${expected.length}].repo is not an approved repository; remove it and use only the approved repositories in policy order`);
+  }
+  return errors;
+}
+
+export function validateAdditionalRepoReviews(payload: Record<string, unknown>, context: DeliveryContext): string[] {
+  const expected = context.additionalRepos ?? [];
+  const raw = payload['additional_repo_reviews'];
+  if (expected.length === 0) {
+    return Array.isArray(raw) && raw.length > 0
+      ? ['[contract-v2] additional_repo_reviews[0].repo is not an approved repository; remove it and review only the approved primary repository']
+      : [];
+  }
+  if (!Array.isArray(raw)) {
+    return ['[contract-v2] additional_repo_reviews is required for every approved additional repository; add one verified review per approved repository in policy order'];
+  }
+  const errors: string[] = [];
+  const expectedDirs = approvedAdditionalRepoDirs(context);
+  const deliveries = context.currentAdditionalDeliveries;
+  if (deliveries?.length !== expected.length) {
+    errors.push('[contract-v2] additional_repo_reviews requires one current D additional_deliveries entry per approved repository; restore the complete D handoff before reviewing');
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    const entry = raw[index];
+    if (!isRecord(entry)) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}] must be an object for the approved repository ${expectedDirs[index]}`);
+      continue;
+    }
+    if (canonicalRepoString(entry['repo'], context) !== expectedDirs[index]) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}].repo must be the approved repository ${expectedDirs[index]}; use only approved repositories in policy order`);
+    }
+    if (typeof entry['commit_hash'] !== 'string' || entry['commit_hash'].trim().length === 0) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}].commit_hash must be a nonblank commit digest`);
+    }
+    if (typeof entry['branch'] !== 'string' || entry['branch'] !== expected[index]!.targetBranch) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}].branch must equal the approved delivery branch ${expected[index]!.targetBranch}`);
+    }
+    const worktree = entry['worktree_dir'];
+    const expectedWorktree = expected[index]!.executionDir;
+    if (expectedWorktree !== undefined && canonicalRepoString(worktree, context) !== (context.canonicalizeRepoDir?.(expectedWorktree) ?? expectedWorktree)) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}].worktree_dir must match the approved worktree for ${expectedDirs[index]}`);
+    }
+    const delivered = deliveries?.[index];
+    if (!isRecord(delivered)) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}] requires current D additional_deliveries[${index}]; restore the D handoff before reviewing`);
+    } else {
+      for (const field of ['repo', 'commit_hash', 'branch', 'worktree_dir']) {
+        const path = field === 'repo' || field === 'worktree_dir';
+        const matches = path
+          ? canonicalRepoString(entry[field], context) === canonicalRepoString(delivered[field], context)
+          : entry[field] === delivered[field];
+        if (!matches) {
+          errors.push(`[contract-v2] additional_repo_reviews[${index}].${field} must match current D additional_deliveries[${index}].${field}; recheck the current delivery and retry`);
+        }
+      }
+    }
+    if (entry['verified'] !== true) {
+      errors.push(`[contract-v2] additional_repo_reviews[${index}].verified must be true after checking the real repository`);
+    }
+  }
+  if (raw.length > expected.length) {
+    errors.push(`[contract-v2] additional_repo_reviews[${expected.length}].repo is not an approved repository; remove it and use only the approved repositories in policy order`);
+  }
+  return errors;
+}
+
 /** Receives descriptor-bound P/D/PT/DT deliveries and applies the shared role rules. */
 export function validateV2RoleDelivery(
   role: V2ReceivingRole,
@@ -1257,6 +1422,7 @@ function validateDescriptorDelivery(
     const changedOk = Array.isArray(changedFiles)
       ? changedFiles.length > 0
       : typeof changedFiles === 'string' && changedFiles.trim().length > 0;
+    errors.push(...validateAdditionalDeliveries(payload, context));
     if (!changedOk && !noCodeChangeEvidence({ summary: '', metadata: payload as Record<string, unknown>, completedAt: 0 })) {
       errors.push('[contract-v2] delivery requires changed_files or a no_code_change evidence bundle');
     }
@@ -1307,6 +1473,7 @@ function validateDescriptorDelivery(
       const review = payload['review_evidence'];
       errors.push(...validateReviewModeEvidence(payload['reviewMode'], review));
     }
+    errors.push(...validateAdditionalRepoReviews(payload, context));
   }
   return [...new Set(errors)];
 }
@@ -1404,6 +1571,15 @@ export function buildDeliverySkeleton(
   if (role === 'd') {
     return {
       changed_files: ['<repo-relative path>'],
+      ...(context.additionalRepos?.length ? {
+        additional_deliveries: context.additionalRepos.map((repo, index) => ({
+          repo: repo.repoDir, branch: repo.targetBranch, commit_hash: '<commit sha>',
+          worktree_dir: context.deliveryWorktrees?.additional[index] ?? '<bound worktree path>',
+          push: context.featurePushRequired
+            ? { status: '<push status>', evidenceRefs: ['<push receipt>'] }
+            : { status: 'not-required', evidenceRefs: [] },
+        })),
+      } : {}),
       commit_hash: roleBinding(context, 'commitHash') ?? '<commit sha>',
       branch: roleBinding(context, 'branch') ?? '<branch>',
       worktree_dir: roleBinding(context, 'worktreeDir') ?? '<absolute worktree path>',
@@ -1420,26 +1596,22 @@ export function buildDeliverySkeleton(
         : {}),
     };
   }
-  if (role === 'w2' || role === 'w3') {
-    return {
-      page_path: roleBinding(context, 'pagePath') ?? '<publication page path>',
-      kb_url: roleBinding(context, 'kbUrl') ?? '<publication kb url>',
-      publication: {
-        sourceRefs: [{ id: '<source id>', revision: 1, digest: '<sha256>' }],
-        contentDigest: '<content digest from the publication tool>',
-        resultRef: { path: '<path>', sha256: '<sha256>', mediaType: 'text/markdown', complete: true },
-      },
-      ...(role === 'w3' ? {
-        report: {
-          requirement: '<requirement>', status: '<status>', branch: '<branch>',
-          acceptance: '<acceptance>', verification: '<verification>',
-        },
-      } : {}),
-    };
-  }
+  // Publication receipts are server-bound. Optional W3 report fields remain in the schema.
+  if (role === 'w2' || role === 'w3') return {};
   const example = descriptor.examples[0];
   if (example && example['_copyable'] !== false) return structuredClone(example);
   const fallback = schemaSkeleton(descriptor.schema) as Record<string, unknown>;
+  if (role === 'dt' && context.additionalRepos?.length) {
+    fallback['additional_repo_reviews'] = context.additionalRepos.map((repo, index) => {
+      const delivery = context.currentAdditionalDeliveries?.[index];
+      const bound = isRecord(delivery) && delivery['repo'] === repo.repoDir ? delivery : undefined;
+      return {
+        repo: repo.repoDir, branch: repo.targetBranch, verified: false,
+        commit_hash: bound?.['commit_hash'] ?? '<delivered commit>',
+        worktree_dir: bound?.['worktree_dir'] ?? '<delivered worktree>',
+      };
+    });
+  }
   if (role === 'dt' && context.currentTarget && isRecord(fallback['review_evidence'])
     && isRecord(fallback['review_evidence']['target'])) {
     const target = context.currentTarget;
@@ -1483,7 +1655,7 @@ function boundedText(value: unknown, fallback: string): string {
 }
 
 /**
- * The last few completion rejections of one task, newest first.
+ * Unresolved completion rejections of one task, newest first.
  *
  * A rejection only existed as an event, so the rejected role had to re-derive
  * why it was refused from its own transcript. The projection pairs the rule
@@ -1497,8 +1669,18 @@ export function recentRejections(
   limit: number = RECENT_REJECTION_LIMIT,
 ): RecentRejection[] {
   if (limit <= 0) return [];
-  return events
-    .filter(event => event.taskId === taskId && event.kind === 'task/completion-rejected')
+  // Completion clears feedback, but attempt numbers span the card's lifetime.
+  const pending: KanbanEvent[] = [];
+  let attempts = 0;
+  for (const event of events) {
+    if (event.taskId !== taskId) continue;
+    if (event.kind === 'task/completed') pending.length = 0;
+    if (event.kind === 'task/completion-rejected') {
+      attempts++;
+      pending.push(event);
+    }
+  }
+  return pending
     .slice(-limit)
     .reverse()
     .map((event, index) => {
@@ -1508,13 +1690,15 @@ export function recentRejections(
         : [];
       const attempt = typeof payload['attempt'] === 'number' && Number.isFinite(payload['attempt'])
         ? payload['attempt']
-        : events.filter(candidate => candidate.taskId === taskId && candidate.kind === 'task/completion-rejected').length - index;
+        : attempts - index;
+      const fact = payload['failureFact'];
+      const action = boundedText(payload['nextAction'], '') || (isRecord(fact) ? fact['nextAction'] : undefined);
       return {
         code: boundedText(payload['code'], 'completion-rejected'),
         fields,
         rule: boundedText(payload['reason'], 'completion rejected by the delivery gate'),
         nextAction: boundedText(
-          payload['nextAction'],
+          action,
           fields.length > 0
             ? 'Correct ' + fields.join(', ') + ' and call kanban_complete again on this same task.'
             : 'Correct the listed fields and call kanban_complete again on this same task.',

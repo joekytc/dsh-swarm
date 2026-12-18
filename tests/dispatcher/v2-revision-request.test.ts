@@ -1053,6 +1053,74 @@ describe("v2 D method revision request (T08 D-1)", () => {
     }
   });
 
+  it.each([true, false])("bounds absent-D-Agent revision quiescence by settled failure (%s)", async settledFailure => {
+    const dir = mkdtempSync(join(tmpdir(), "v2-revision-absent-agent-"));
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new FileEventStore<never>(join(dir, "planning")), undefined, () => "acceptance",
+    );
+    try {
+      const { chain, d, artifacts, policyRef, planRef, planBody } = await v2Chain(service, dir, undefined, false, false);
+      const codeState = await persistDRun(service, dir, d.id, planBody, "request-absent-agent", "run-absent-agent", "a".repeat(64));
+      const target = { kind: "task" as const, chainId: chain.id, taskId: d.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      if (settledFailure) {
+        await service.settleRuntimeAttempt(identity, "failure", [], {
+          code: "runtime-unavailable", category: "environment-unavailable", detail: "the D Agent exited",
+        });
+      }
+      const candidateId = settledFailure ? "rev-absent-settled" : "rev-absent-unsettled";
+      const candidate: RevisionCandidateRecord = {
+        id: candidateId,
+        ref: { id: candidateId, revision: 1, digest: canonicalDigest(candidateId) },
+        artifact: await artifacts.putJson({ candidate: candidateId }),
+        requestingTaskId: d.id, policyRef, planRef, codeDigest: codeState.inputDigest,
+      };
+      await service.requestRevision({ taskId: d.id, candidate, reason: "target change" }, "d");
+      const approval = {
+        id: "approval-" + candidateId, requestId: "revision:" + candidateId,
+        candidateDigest: candidate.ref.digest,
+        context: { kind: "amendment" as const, chainId: chain.id, taskId: d.id, policyRef, planRef, codeDigest: candidate.codeDigest },
+        decision: "approved" as const, source: "userQuestions" as const, answeredAt: 10,
+      };
+      const host: RuntimeQuiescenceHost = {
+        agents: { get: () => undefined, list: () => [], isOwnedBy: () => false },
+        terminals: { list: () => [], kill: async () => true, hasOwnerActivity: () => false },
+        jobs: {
+          list: () => [], kill: () => "already-finished",
+          wait: async (id, _timeout, owner) => ({ id, owner, status: "completed" }),
+        },
+        subagents: { listDescendants: async () => [] },
+      };
+
+      const prepared = await runtimeControlFor(service).prepareRevisionApproval(candidateId, approval, host);
+
+      if (settledFailure) {
+        expect(prepared).toMatchObject({
+          ok: true,
+          control: { quiescence: { kind: "host-agent", evidence: { agentPresence: "absent" } } },
+        });
+      } else {
+        expect(prepared).toMatchObject({
+          ok: false, code: "activity-unknown",
+          detail: expect.stringContaining("terminal owner cannot be verified without its Agent"),
+        });
+        const getErrorHost: RuntimeQuiescenceHost = {
+          ...host,
+          agents: {
+            get: () => { throw new Error("Agent inventory failed"); },
+            list: () => [], isOwnedBy: () => false,
+          },
+        };
+        expect(await runtimeControlFor(service).prepareRevisionApproval(candidateId, approval, getErrorHost))
+          .toMatchObject({ ok: false, code: "activity-unknown", detail: "Agent inventory failed" });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an Ask Me approval when the latest recorded code changed after the request", async () => {
     const dir = mkdtempSync(join(tmpdir(), "v2-revision-stale-current-run-"));
     const service = new KanbanService(

@@ -248,6 +248,21 @@ describe('prefix router', () => {
     });
     expect(acceptanceService.snapshotSync().events).toHaveLength(0);
 
+    // A repo directory inside the captured workspace passes the containment gate;
+    // the route then fails later on the missing user-questions dependency.
+    const childWorkspace = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, {
+      workspaceDir: '/ws',
+      checklist,
+      checklistRef: 'projects/ws/checklists/s.md',
+    }, 'session_main', {
+      contractArtifactStore: artifactStore,
+      v2Admission: { mode: 'acceptance' },
+    });
+    expect(childWorkspace).toMatchObject({
+      kind: 'openspec', approved: false, reason: 'v2-acceptance-service-unavailable',
+    });
+    expect(acceptanceService.snapshotSync().events).toHaveLength(0);
+
     const nullBranch = await handleOpenspecRoute('/openspec: 确认', acceptanceService, cfg, acceptanceInput, 'session_main', {
       contractArtifactStore: artifactStore,
       v2Admission: { mode: 'acceptance' },

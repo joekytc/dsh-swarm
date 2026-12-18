@@ -8,7 +8,7 @@ import { tddPlanSha256 } from './tdd-plan-fingerprint.js';
 import { isV2AcceptanceBinding, isV2ExecutionContract } from './execution-contract-version.js';
 import { applyRuntimeEvent } from './runtime-projection.js';
 import {
-  emptyRuntimeIndex, isRuntimeEventKind, runtimeAttemptKey, runtimeBlockedDispositionActionDigest,
+  deliveryAnchorsForTask, deliveryAnchorSetIssue, emptyRuntimeIndex, isRuntimeEventKind, runtimeAttemptKey, runtimeBlockedDispositionActionDigest,
   runtimeBlockedDispositionQuiescenceDigest, runtimeTargetKey, validateRuntimeIdentity,
   type RuntimeBlockedDispositionReceipt, type RuntimeBlockedDispositionQuiescence,
 } from './runtime-execution.js';
@@ -17,6 +17,7 @@ import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
+import { resolveApprovedRepoBindings } from './contract-policy.js';
 
 function empty(): BoardState {
   return {
@@ -685,15 +686,19 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
         const attempt = state.runtime.attempts.get(runtimeAttemptKey(identity));
         const anchorRequired = state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1
           && task.assignee === 'd' && task.mode === 'execute';
-        const anchor = anchorRequired ? state.runtime.deliveryAnchors.get(task.id) : undefined;
+        const anchorIssue = anchorRequired ? deliveryAnchorSetIssue({
+          anchors: deliveryAnchorsForTask(state.runtime, task.id),
+          chainId: task.chainId, taskId: task.id,
+          approvedRepoDirs: resolveApprovedRepoBindings(state, task.chainId).map(binding => binding.repoDir),
+          target, sessionId: identity.sessionId,
+        }) : null;
         if (target.kind !== 'task' || target.chainId !== task.chainId || target.taskId !== task.id
           || identity.sessionId !== payload['sessionId'] || task.status !== 'ready'
           || current?.roundId !== identity.roundId || current.attemptId !== identity.attemptId
           || attempt?.status !== 'reserved'
-          || (anchorRequired && (!anchor || anchor.identity.target.kind !== 'task'
-            || runtimeTargetKey(anchor.identity.target) !== runtimeTargetKey(target)
-            || anchor.identity.sessionId !== identity.sessionId))) {
-          throw new Error('projection: V2 runtime session creation receipt is not bound to the reserved attempt');
+          || (anchorRequired && anchorIssue !== null)) {
+          throw new Error('projection: V2 runtime session creation receipt is not bound to the reserved attempt'
+            + (anchorIssue?.code === 'anchor-missing-for-repo' ? `: ${anchorIssue.message}` : ''));
         }
       }
       break;

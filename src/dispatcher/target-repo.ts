@@ -1,6 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { resolveChainTargetBranch } from '../domain/contract-policy.js';
+import { resolveApprovedRepoBindings, resolveChainBranchSemantics } from '../domain/contract-policy.js';
 import type { BoardState, Task } from '../domain/types.js';
 
 export type TargetRepoRejectionCode =
@@ -12,11 +12,17 @@ export type TargetRepoRejectionCode =
   | 'marker-missing'
   | 'marker-ambiguous'
   | 'marker-path-invalid'
-  | 'marker-mismatch';
+  | 'marker-mismatch'
+  | 'marker-count-mismatch'
+  | 'attachment-order-mismatch';
 
 export type TargetRepoResolution =
   | { kind: 'resolved'; repoDir: string }
-  | { kind: 'rejected'; code: TargetRepoRejectionCode; reason: string };
+  | { kind: 'rejected'; code: TargetRepoRejectionCode; reason: string; index?: number };
+
+export type ApprovedRepoDirsResolution =
+  | { kind: 'resolved'; repoDirs: readonly string[] }
+  | { kind: 'rejected'; code: TargetRepoRejectionCode; reason: string; index?: number };
 
 export type PathContainment =
   | { kind: 'inside' | 'outside'; targetPath: string; workspacePath: string }
@@ -69,38 +75,78 @@ export function isPathInside(child: string, parent: string): boolean {
 }
 
 /**
- * The approved repository for a chain, read only from the binding: the single
- * file-prefetch attachment of the approved SpecCard. This is the same source
- * `resolveTargetRepoDir` validates the D card marker against, without the
- * marker requirement, so a task body can be assembled from the binding instead
- * of asking the model to copy the path.
+ * The approved repository for a chain, read only from the binding: the
+ * file-prefetch attachments of the approved SpecCard, primary = first. This is
+ * the same source `resolveTargetRepoDir` validates the D card marker against,
+ * without the marker requirement, so a task body can be assembled from the
+ * binding instead of asking the model to copy the path.
  */
-export function resolveApprovedRepoDir(state: BoardState, chainId: string): TargetRepoResolution {
+type CanonicalRepoPath =
+  | { ok: true; path: string }
+  | { ok: false; rejection: { kind: 'rejected'; code: TargetRepoRejectionCode; reason: string; index: number } };
+
+function canonicalRepoPath(input: unknown, label: string, index: number, code: TargetRepoRejectionCode): CanonicalRepoPath {
+  if (typeof input !== 'string' || !input.trim() || !isAbsolute(input)) {
+    return { ok: false, rejection: { kind: 'rejected', code, index, reason: `${label} index=${index} 必须是可解析的绝对路径；请用 /openspec 新建合规链并在批准前配置有效目标。` } };
+  }
+  try { return { ok: true, path: canonicalizeAuthorizationPath(input) }; }
+  catch {
+    return { ok: false, rejection: { kind: 'rejected', code, index, reason: `无法安全解析 ${label} index=${index}（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建合规链并配置有效目标。` } };
+  }
+}
+
+/**
+ * The ordered repository directories approved for a chain. In V2 the only
+ * authority is the active policy binding list; the file-prefetch attachments
+ * must match it index by index. V1 keeps the legacy attachment-only rule.
+ */
+export function resolveApprovedRepoDirs(state: BoardState, chainId: string): ApprovedRepoDirsResolution {
   const chain = state.chains.get(chainId);
   const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   if (!chain || !card || card.chainId !== chainId) {
-    return { kind: 'rejected', code: 'chain-unavailable', reason: '当前链没有可用的 SpecCard 仓库授权；请用 /openspec 新建链，并在批准前配置唯一有效的 file-prefetch 仓库路径。' };
+    return { kind: 'rejected', code: 'chain-unavailable', reason: '当前链没有可用的 SpecCard 仓库授权；请用 /openspec 新建链，并在批准前配置有效的 file-prefetch 仓库路径（主仓库为第一个附件）。' };
   }
   if (card.status !== 'approved') {
-    return { kind: 'rejected', code: 'spec-card-not-approved', reason: 'SpecCard 尚未批准；请先确认唯一有效的 file-prefetch 仓库路径，再完成审批。' };
+    return { kind: 'rejected', code: 'spec-card-not-approved', reason: 'SpecCard 尚未批准；请先确认有效的 file-prefetch 仓库路径（主仓库为第一个附件），再完成审批。' };
   }
   const attachments = Array.isArray(card.attachments)
     ? card.attachments.filter((attachment) => attachment && typeof attachment === 'object' && attachment.kind === 'file-prefetch')
     : [];
   if (attachments.length === 0) {
-    return { kind: 'rejected', code: 'attachment-missing', reason: '已批准 SpecCard 缺少 file-prefetch 仓库附件，不能原地补附件；请用 /openspec 新建链，并在批准前加入唯一有效的仓库路径。' };
+    return { kind: 'rejected', code: 'attachment-missing', reason: '已批准 SpecCard 缺少 file-prefetch 仓库附件，不能原地补附件；请用 /openspec 新建链，并在批准前加入有效的仓库路径（主仓库为第一个附件）。' };
   }
-  if (attachments.length !== 1) {
-    return { kind: 'rejected', code: 'attachment-ambiguous', reason: '已批准 SpecCard 的 file-prefetch 仓库附件有歧义，不能原地修改；请用 /openspec 新建链，并在批准前只配置一个有效仓库路径。' };
+  const bindings = chain.executionContractVersion === 2 ? resolveApprovedRepoBindings(state, chainId) : [];
+  const attachmentDirs: string[] = [];
+  for (const [index, attachment] of attachments.entries()) {
+    const canonical = canonicalRepoPath(attachment.ref, '已批准 SpecCard 的仓库附件', index, 'attachment-path-invalid');
+    if (!canonical.ok) return canonical.rejection;
+    attachmentDirs.push(canonical.path);
   }
-  const attachmentRef: unknown = attachments[0]!.ref;
-  if (typeof attachmentRef !== 'string' || !attachmentRef.trim() || !isAbsolute(attachmentRef)) {
-    return { kind: 'rejected', code: 'attachment-path-invalid', reason: '已批准 SpecCard 的仓库附件必须是可解析的绝对路径；请用 /openspec 新建链并在批准前配置有效目标。' };
+  if (bindings.length === 0) return { kind: 'resolved', repoDirs: attachmentDirs };
+  const approvedDirs: string[] = [];
+  for (const [index, binding] of bindings.entries()) {
+    const canonical = canonicalRepoPath(binding.repoDir, '已批准 policy 的仓库绑定', index, 'attachment-path-invalid');
+    if (!canonical.ok) return canonical.rejection;
+    approvedDirs.push(canonical.path);
   }
-  let approvedRepo: string;
-  try { approvedRepo = canonicalizeAuthorizationPath(attachmentRef); }
-  catch { return { kind: 'rejected', code: 'attachment-path-invalid', reason: '无法安全解析已批准的仓库附件路径（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建链并配置有效目标。' }; }
-  return { kind: 'resolved', repoDir: approvedRepo };
+  const count = Math.min(approvedDirs.length, attachmentDirs.length);
+  for (let index = 0; index < count; index += 1) {
+    if (approvedDirs[index] !== attachmentDirs[index]) {
+      return { kind: 'rejected', code: 'attachment-order-mismatch', index, reason: `已批准 SpecCard 的仓库附件顺序与 policy 不一致（index=${index}）；SpecCard 批准后不能补附件或改顺序，请用 /openspec 新建链并按批准顺序挂载全部仓库。` };
+    }
+  }
+  if (approvedDirs.length !== attachmentDirs.length) {
+    const index = count;
+    return { kind: 'rejected', code: 'attachment-order-mismatch', index, reason: `已批准 SpecCard 的仓库附件数量与 policy 不一致（index=${index}）；SpecCard 批准后不能补附件，请用 /openspec 新建链并按批准顺序挂载全部仓库。` };
+  }
+  return { kind: 'resolved', repoDirs: approvedDirs };
+}
+
+/** Legacy single-repository wrapper; the ordered helper owns the resolution. */
+export function resolveApprovedRepoDir(state: BoardState, chainId: string): TargetRepoResolution {
+  const resolved = resolveApprovedRepoDirs(state, chainId);
+  if (resolved.kind === 'rejected') return resolved;
+  return { kind: 'resolved', repoDir: resolved.repoDirs[0]! };
 }
 
 /**
@@ -111,16 +157,18 @@ export function resolveApprovedRepoDir(state: BoardState, chainId: string): Targ
  * a planning-era value and the D body text is model-authored, so neither may
  * become a second source. A v1 chain keeps the spec card field.
  */
-export function resolveApprovedTargetBranch(state: BoardState, chainId: string): string | null {
+export function resolveApprovedBranchSemantics(state: BoardState, chainId: string) {
   const chain = state.chains.get(chainId);
-  if (!chain) return null;
+  if (!chain) return undefined;
   const card = chain.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  return resolveChainTargetBranch({
-    chainVersion: chain.executionContractVersion,
-    contracts: state.contracts,
-    chainId,
+  return resolveChainBranchSemantics({
+    chainVersion: chain.executionContractVersion, contracts: state.contracts, chainId,
     specCardTargetBranch: card?.targetBranch ?? null,
   });
+}
+
+export function resolveApprovedTargetBranch(state: BoardState, chainId: string): string | null {
+  return resolveApprovedBranchSemantics(state, chainId)?.targetBranch ?? null;
 }
 
 function isErrno(error: unknown, code: string): boolean {
@@ -128,47 +176,36 @@ function isErrno(error: unknown, code: string): boolean {
 }
 
 /**
- * D(execute) 的目标唯一来自已批准 SpecCard 中唯一的 file-prefetch 附件。
- * 正文必须有一个绝对 TARGET_REPO 标记，且规范化后与附件相同；任何缺失或歧义均拒绝，
- * 不从正文、会话 cwd、存储目录或其他候选路径中选择替代目标。Git 身份由后续 binding 校验。
+ * D(execute) 的目标来自已批准 SpecCard 的 file-prefetch 附件，主仓库为第一个附件。
+ * 正文必须包含至少一个绝对 TARGET_REPO 标记，且第一个标记规范化后与主仓库一致；
+ * 缺失或与主仓库不一致均拒绝，不从正文、会话 cwd、存储目录或其他候选路径中选择替代目标。
+ * Git 身份由后续 binding 校验。
  */
 export function resolveTargetRepoDir(task: Task, state: BoardState): TargetRepoResolution {
-  const chain = state.chains.get(task.chainId);
-  const card = chain?.specCardId ? state.specCards.get(chain.specCardId) : undefined;
-  if (!chain || !card || card.chainId !== task.chainId)
-    return { kind: 'rejected', code: 'chain-unavailable', reason: '当前链没有可用的 SpecCard 仓库授权；请用 /openspec 新建链，并在批准前配置唯一有效的 file-prefetch 仓库路径。' };
-  if (card.status !== 'approved')
-    return { kind: 'rejected', code: 'spec-card-not-approved', reason: 'SpecCard 尚未批准；请先确认唯一有效的 file-prefetch 仓库路径，再完成审批。' };
-
-  const attachments = Array.isArray(card.attachments)
-    ? card.attachments.filter((attachment) => attachment && typeof attachment === 'object' && attachment.kind === 'file-prefetch')
-    : [];
-  if (attachments.length === 0)
-    return { kind: 'rejected', code: 'attachment-missing', reason: '已批准 SpecCard 缺少 file-prefetch 仓库附件，不能原地补附件；请用 /openspec 新建链，并在批准前加入唯一有效的仓库路径。' };
-  if (attachments.length !== 1)
-    return { kind: 'rejected', code: 'attachment-ambiguous', reason: '已批准 SpecCard 的 file-prefetch 仓库附件有歧义，不能原地修改；请用 /openspec 新建链，并在批准前只配置一个有效仓库路径。' };
-
-  const attachmentRef: unknown = attachments[0]!.ref;
-  if (typeof attachmentRef !== 'string' || !attachmentRef.trim() || !isAbsolute(attachmentRef))
-    return { kind: 'rejected', code: 'attachment-path-invalid', reason: '已批准 SpecCard 的仓库附件必须是可解析的绝对路径；请用 /openspec 新建链并在批准前配置有效目标。' };
-  let approvedRepo: string;
-  try { approvedRepo = canonicalizeAuthorizationPath(attachmentRef); }
-  catch { return { kind: 'rejected', code: 'attachment-path-invalid', reason: '无法安全解析已批准的仓库附件路径（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建链并配置有效目标。' }; }
-
+  const approved = resolveApprovedRepoDirs(state, task.chainId);
+  if (approved.kind === 'rejected') return approved;
+  const repoDirs = approved.repoDirs;
   const markers = [...(task.body ?? '').matchAll(/^[\t ]*TARGET_REPO[\t ]*=[\t ]*([^\r\n]*)[\t ]*$/gm)];
-  if (markers.length === 0)
-    return { kind: 'rejected', code: 'marker-missing', reason: 'D 卡必须包含唯一 TARGET_REPO 绝对路径并匹配已批准仓库；修复 D 卡后重交。' };
-  if (markers.length !== 1)
-    return { kind: 'rejected', code: 'marker-ambiguous', reason: 'D 卡必须只包含一个 TARGET_REPO 标记；修复 D 卡后重交。' };
-
-  const markerPath = markers[0]![1]!.trim();
-  if (!markerPath || !isAbsolute(markerPath))
-    return { kind: 'rejected', code: 'marker-path-invalid', reason: 'D 卡 TARGET_REPO 必须是绝对路径；修复 D 卡后重交。' };
-  let canonicalMarker: string;
-  try { canonicalMarker = canonicalizeAuthorizationPath(markerPath); }
-  catch { return { kind: 'rejected', code: 'marker-path-invalid', reason: '无法安全解析 D 卡 TARGET_REPO（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建链并配置有效目标。' }; }
-  if (canonicalMarker !== approvedRepo)
-    return { kind: 'rejected', code: 'marker-mismatch', reason: 'D 卡 TARGET_REPO 与已批准仓库路径不一致；请用 /openspec 新建链，并确保唯一 TARGET_REPO 与唯一已批准路径一致。' };
-
-  return { kind: 'resolved', repoDir: approvedRepo };
+  if (markers.length === 0) {
+    return { kind: 'rejected', code: 'marker-missing', reason: `D 卡必须包含 ${repoDirs.length} 个 TARGET_REPO 绝对路径（每个已批准仓一行），且顺序与已批准顺序一致；修复 D 卡后重交。` };
+  }
+  if (markers.length !== repoDirs.length) {
+    const index = markers.length < repoDirs.length ? markers.length : repoDirs.length;
+    return { kind: 'rejected', code: 'marker-count-mismatch', index, reason: `D 卡 TARGET_REPO 数量与已批准仓数量不一致（expected=${repoDirs.length}, received=${markers.length}, index=${index}）；请用 /openspec 新建合规链或按批准顺序修正 D 卡后重交。` };
+  }
+  for (const [index, marker] of markers.entries()) {
+    const markerPath = marker[1]!.trim();
+    if (!markerPath || !isAbsolute(markerPath)) {
+      return { kind: 'rejected', code: 'marker-path-invalid', index, reason: `D 卡 TARGET_REPO index=${index} 必须是绝对路径；修复 D 卡后重交。` };
+    }
+    let canonicalMarker: string;
+    try { canonicalMarker = canonicalizeAuthorizationPath(markerPath); }
+    catch {
+      return { kind: 'rejected', code: 'marker-path-invalid', index, reason: `无法安全解析 D 卡 TARGET_REPO index=${index}（可能包含悬空或不可解析的符号链接）；请用 /openspec 新建合规链并配置有效目标。` };
+    }
+    if (canonicalMarker !== repoDirs[index]) {
+      return { kind: 'rejected', code: 'marker-mismatch', index, reason: `D 卡 TARGET_REPO index=${index} 与已批准仓库顺序/路径不一致；D 卡不能指向未批准仓，请用 /openspec 新建合规链或按批准顺序修正 D 卡后重交。` };
+    }
+  }
+  return { kind: 'resolved', repoDir: repoDirs[0]! };
 }

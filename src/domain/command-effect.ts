@@ -1,0 +1,366 @@
+/**
+ * Capability-based shell effect evaluation for guard builders.
+ *
+ * One pure function reads a parsed shell program and a protection policy and answers allow / deny.
+ * No regular-expression classification of raw command text remains on the guard path: quotes,
+ * escapes, subshells and redirections are read structurally by shell-ir.ts, and git semantics
+ * come from the single table in git-spec.ts.
+ */
+
+import { CODE_FILE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from './write-markers.js';
+import { classifyGitInvocation } from './git-spec.js';
+import { expandWord, parseShellProgram, type ShellWord } from './shell-ir.js';
+
+export type ShellWriteScope = 'strict' | 'repo-code';
+
+export interface ShellGuardPolicy {
+  /** The session working directory (may change with cd inside the command). */
+  cwd: string;
+  repoRoot: string;
+  /** Additional protected delivery roots, independent of the effective cwd. */
+  repoRoots?: readonly string[];
+  writeScope: ShellWriteScope;
+  /** 'all' disables git arbitration (caller handles it separately). */
+  git: 'read-only' | 'all';
+  /** P7: allow `git worktree add <path inside repoRoot>` in the swarm main session. */
+  allowWorktreeAdd?: boolean;
+  /** Restrict attached reviewers and planners to queries. */
+  reviewOnly?: boolean;
+  /** Planning sessions retain their existing worktree preparation operation. */
+  planWorktreeAdd?: boolean;
+  /** P permits appending diagnostic stderr to a local log basename. */
+  allowStderrLogAppend?: boolean;
+  /** The role layer may supply a canonical filesystem check for every target. */
+  canWriteTarget?: (target: string, cwd: string) => boolean;
+  /** Legacy strict read-only guard: any interpreter -e/-c invocation counts as write intent. */
+  interpreterInlineIsWrite?: boolean;
+}
+
+export interface ShellGuardVerdict { ok: boolean; kind?: 'git' | 'git-output' | 'write' | 'write-unknown' | 'opaque'; detail?: string; }
+
+const ALLOW: ShellGuardVerdict = { ok: true };
+const deny = (kind: NonNullable<ShellGuardVerdict['kind']>, detail: string): ShellGuardVerdict => ({ ok: false, kind, detail });
+
+const WRITE_VERBS = new Set(['touch', 'mkdir', 'rm', 'rmdir', 'mv', 'cp', 'tee', 'truncate', 'install', 'ln', 'dd', 'chmod', 'chown', 'make', 'cmake']);
+const PACKAGE_MUTATION = /^(?:pnpm|npm|yarn|bun)$/;
+const PACKAGE_MUTATION_SUBCOMMANDS = new Set(['add', 'install', 'i', 'remove', 'uninstall', 'update', 'link']);
+function baseName(value: string): string { return value.slice(value.lastIndexOf('/') + 1); }
+
+function normalizeAbsolute(path: string): string {
+  const absolute = path.startsWith('/');
+  const out: string[] = [];
+  for (const part of path.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { if (out.length && out[out.length - 1] !== '..') out.pop(); else if (!absolute) out.push('..'); }
+    else out.push(part);
+  }
+  return (absolute ? '/' : '') + out.join('/');
+}
+
+function resolvePath(cwd: string, target: string): string {
+  if (target.startsWith('/')) return normalizeAbsolute(target);
+  return normalizeAbsolute(cwd.replace(/\/+$/, '') + '/' + target);
+}
+
+function checkWriteTarget(target: string, policy: ShellGuardPolicy, cwd: string = policy.cwd): ShellGuardVerdict | null {
+  if (!target.trim() || /[$`]|^~|[<>]\(/.test(target) || (!target.startsWith('/') && !cwd)) {
+    return deny('write-unknown', 'unresolved write target');
+  }
+  if (policy.canWriteTarget) return policy.canWriteTarget(target, cwd) ? null : deny('write', target);
+  const resolved = resolvePath(cwd, target);
+  const roots = [policy.repoRoot, ...(policy.repoRoots ?? [])].filter(Boolean).map(normalizeAbsolute);
+  const protectedPath = !roots.length || roots.some(root => root === '/' || resolved === root || resolved.startsWith(root + '/'));
+  return policy.writeScope === 'strict' || protectedPath || CODE_FILE_RE.test(resolved) ? deny('write', target) : null;
+}
+
+function worktreeAddAllowed(argv: string[], ctx: CheckContext): boolean {
+  const { policy } = ctx;
+  if (!ctx.cwd || !policy.repoRoot || policy.repoRoot === '/' || argv[1] !== 'worktree' || argv[2] !== 'add') return false;
+  const rest = argv.slice(3);
+  const valueOpts = new Set(['-b', '-B', '--reason']);
+  const flagOpts = new Set(['-f', '--force', '--detach', '--checkout', '--no-checkout', '--lock', '--quiet', '--orphan', '--guess-remote', '--no-guess-remote', '--track', '--no-track', '--verbose']);
+  const positions: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i]!;
+    if (token.startsWith('-') && token !== '-') {
+      if (valueOpts.has(token)) { i += 1; continue; }
+      if (flagOpts.has(token)) continue;
+      if (token.startsWith('--reason=')) continue;
+      return false;
+    }
+    positions.push(token);
+  }
+  if (!positions.length) return false;
+  const root = normalizeAbsolute(policy.repoRoot).replace(/\/+$/, '');
+  return positions.every(p => !/^[~$]/.test(p) && resolvePath(ctx.cwd, p).startsWith(root + '/'));
+}
+
+interface CheckContext { policy: ShellGuardPolicy; cwd: string; vars: Map<string, string>; depth: number; }
+
+function checkProgram(command: string, ctx: CheckContext): ShellGuardVerdict {
+  if (ctx.depth > 8) return deny('opaque', 'recursion limit');
+  const program = parseShellProgram(command);
+  for (const step of program.steps) {
+    for (const sub of step.substitutions) {
+      const v = checkProgram(sub, { ...ctx, vars: new Map(ctx.vars), depth: ctx.depth + 1 });
+      if (!v.ok) return v;
+    }
+    const redirect = checkRedirects(step, ctx);
+    if (redirect) return redirect;
+    const rawWords = step.argv.map(w => expandWord(w, ctx.vars));
+    const words = rawWords.map(w => w.value);
+    if (!words.length) {
+      for (const assignment of step.assignments) ctx.vars.set(assignment.name, expandWord(assignment, ctx.vars).value);
+      continue;
+    }
+    const head = baseName(words[0]!);
+    if (head === 'cd') {
+      const target = words[1] === '--' ? words[2] : words[1];
+      ctx.cwd = !target || /^[-~]|[$`]/.test(target) || (!ctx.cwd && !target.startsWith('/')) ? '' : resolvePath(ctx.cwd, target);
+      continue;
+    }
+    if (head === 'for' && words[1] && words[2] === 'in') {
+      // Decimal loop indices do not change directory boundaries or extensions.
+      if (words.length > 3 && words.slice(3).every(v => /^\d+$/.test(v))) ctx.vars.set(words[1], '0');
+      else ctx.vars.delete(words[1]);
+      continue;
+    }
+    const v = checkWords(rawWords, ctx, step.heredocs);
+    if (v && !v.ok) return v;
+  }
+  return ALLOW;
+}
+
+function checkRedirects(step: { redirects: { fd: number | null; op: string; target: string; dynamic: boolean }[] }, ctx: CheckContext): ShellGuardVerdict | null {
+  for (const r of step.redirects) {
+    if (!['>', '>>', '>|', '&>', '&>>', '<>', '>&'].includes(r.op)) continue;
+    const target = expandWord({ value: r.target, dynamic: r.dynamic }, ctx.vars).value;
+    if (r.op === '>&' && /^(?:[0-9]+|-)$/.test(target)) continue;
+    if (r.fd === 2 && (target === '/dev/null' || (ctx.policy.allowStderrLogAppend && r.op === '>>' && /^[\w.-]+\.log$/.test(target)))) continue;
+    const verdict = checkWriteTarget(target, ctx.policy, ctx.cwd);
+    if (verdict) return verdict;
+  }
+  return null;
+}
+
+function checkWords(rawWords: ShellWord[], ctx: CheckContext, heredocs: string[]): ShellGuardVerdict | null {
+  const words = rawWords.map((w) => w.value);
+  let i = 0;
+  const base = (v: string) => baseName(v);
+  // unwrap common command wrappers
+  while (i < words.length) {
+    const b = base(words[i]!);
+    if (b === 'rtk') { i++; if (words[i] === 'proxy') i++; continue; }
+    if (['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'exec'].includes(b)) { i++; continue; }
+    if (b === 'command' || b === 'builtin' || b === 'nohup' || b === 'nice') { i++; continue; }
+    if (b === 'env') {
+      i++;
+      while (i < words.length) {
+        const arg = words[i]!;
+        if (arg === '-C' || arg === '--chdir' || arg.startsWith('--chdir=')) {
+          const dir = arg.startsWith('--chdir=') ? arg.slice(8) : words[++i];
+          ctx = { ...ctx, cwd: dir && !/[$~]/.test(dir) ? resolvePath(ctx.cwd, dir) : '' };
+        } else if (arg === '-u' || arg === '--unset') i++;
+        else if (!arg.startsWith('-') && !arg.includes('=')) break;
+        i++;
+      }
+      continue;
+    }
+    if (b === 'timeout') { i++; while (i < words.length && (words[i]!.startsWith('-') || /^\d+[smhd]?$/.test(words[i]!))) i++; continue; }
+    if (b === 'sudo') { i++; while (i < words.length && words[i]!.startsWith('-')) i++; continue; }
+    break;
+  }
+  const argv = words.slice(i);
+  if (!argv.length) return null;
+  const head = base(argv[0]!);
+  const rawHead = rawWords[i]!;
+  if (rawHead.dynamic && (head.includes('$') || head.includes('`'))) return deny('opaque', 'dynamic command head');
+  if (head === 'eval') {
+    const rest = argv.slice(1).join(' ');
+    return rest ? checkProgram(rest, { ...ctx, depth: ctx.depth + 1 }) : null;
+  }
+  if (head === 'bash' || head === 'sh' || head === 'zsh' || head === 'dash') {
+    const cIndex = argv.findIndex((a) => a === '-c' || a === '-lc' || a === '-ec' || /^-[a-z]*c[a-z]*$/.test(a));
+    if (cIndex >= 0 && argv[cIndex + 1]) {
+      if (ctx.policy.interpreterInlineIsWrite) return deny('write', 'interpreter inline invocation');
+      return checkProgram(argv[cIndex + 1]!, { ...ctx, depth: ctx.depth + 1 });
+    }
+    if (heredocs.length) return checkProgram(heredocs[0]!, { ...ctx, depth: ctx.depth + 1 });
+    return null;
+  }
+  if (head === 'perl' && argv.some((a) => /^-[A-Za-z]*i[A-Za-z]*$/.test(a))) return checkInPlaceEditor(head, argv, ctx);
+  if (head === 'node' || head === 'python' || head === 'python3' || head === 'perl' || head === 'ruby' || head === 'php') {
+    const codeIndex = argv.findIndex((a) => a === '-e' || a === '-c' || a === '-pe' || a === '-ne' || a === '--eval' || (head === 'node' && (a === '-p' || a === '--print')));
+    const code = codeIndex >= 0 ? argv[codeIndex + 1] ?? '' : (heredocs[0] ?? '');
+    if (code) {
+      const effect = checkInlineCode(code, ctx);
+      if (effect) return effect;
+      if (ctx.policy.interpreterInlineIsWrite) return deny('write', 'interpreter inline invocation');
+      return null;
+    }
+  }
+  if (head === 'git' || /\/git$/.test(argv[0]!)) {
+    if (ctx.policy.git === 'all') return null;
+    return checkGit(argv, ctx, rawWords.slice(i).map((w) => w.dynamic));
+  }
+  if (head === 'xargs') {
+    let j = 1;
+    while (j < argv.length && argv[j]!.startsWith('-')) j += /^-(?:n|P|I|L|s|d)$/.test(argv[j]!) ? 2 : 1;
+    return j < argv.length ? checkWords([{ value: argv[j]!, dynamic: false }, ...argv.slice(j + 1).map((value) => ({ value, dynamic: false }))], ctx, []) : null;
+  }
+  if (head === 'find') {
+    if (argv.includes('-delete') || argv.some(arg => /^-f(?:print0?|printf|ls)$/.test(arg))) return deny('write-unknown', 'find mutation');
+    for (let j = 0; j < argv.length; j++) if (argv[j] === '-exec' || argv[j] === '-execdir') {
+      const sub = argv.slice(j + 1).filter((a) => a !== ';' && a !== '+');
+      if (sub.length) return checkWords(sub.map((value) => ({ value, dynamic: false })), ctx, []);
+    }
+    return null;
+  }
+  if (PACKAGE_MUTATION.test(head) && argv.slice(1).some((a) => PACKAGE_MUTATION_SUBCOMMANDS.has(a))) {
+    return deny('write-unknown', 'package manager mutation');
+  }
+  if (WRITE_VERBS.has(head)) return checkWriteVerb(head, argv, ctx);
+  if (head === 'sed' || head === 'perl' || head === 'awk') return checkInPlaceEditor(head, argv, ctx);
+  return null;
+}
+
+/** Keep string contents out of API matching. Restore only literal arguments to executable calls. */
+function checkInlineCode(code: string, ctx: CheckContext): ShellGuardVerdict | null {
+  const literals = new Map<string, string>();
+  const masked = code.replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, (text, _q, offset) => {
+    const key = '@' + offset;
+    literals.set(key, text.slice(1, -1));
+    return key;
+  });
+  const nested = { ...ctx, vars: new Map(ctx.vars), depth: ctx.depth + 1 };
+  for (const call of masked.matchAll(/\btools\.(\w+)\s*\(\s*([^)]*)/g)) {
+    const name = call[1]!;
+    if (!DIRECT_WRITE_TOOLS.has(name) && name !== 'bash') continue;
+    const args = call[2]!;
+    const field = (key: string) => literals.get(args.match(new RegExp('\\b' + key + '\\s*:\\s*(@\\d+)\\s*(?=[,}])'))?.[1] ?? '');
+    if (name === 'bash') {
+      const command = field('command');
+      const dir = field('workdir');
+      if (!command || (!dir && /\bworkdir\b/.test(args))) return deny('opaque', 'unknown nested command');
+      const verdict = checkProgram(command, { ...nested, cwd: dir ? resolvePath(ctx.cwd, dir) : ctx.cwd });
+      if (!verdict.ok) return verdict;
+    } else {
+      const target = field('file_path');
+      if (!target || (name !== 'write' && name !== 'edit')) return deny('write-unknown', 'unknown nested target');
+      const verdict = checkWriteTarget(target, ctx.policy, ctx.cwd);
+      if (verdict) return verdict;
+    }
+  }
+  for (const call of masked.matchAll(/\b(execSync|exec|system|popen|execFileSync|execFile|spawnSync|spawn|run|call|check_call|check_output|Popen)\s*\(\s*(\[?)([^\])]*)(?:\]|\))/g)) {
+    const argv = call[3]!.replace('[', '').split(',').map(token => literals.get(token.trim()));
+    const first = argv[0];
+    if (!first) {
+      if (/^(execSync|execFileSync|execFile|spawnSync|spawn|system|popen|check_output|check_call|Popen)$/.test(call[1]!)) {
+        // A constant concatenated executable in an otherwise literal argv is still classifiable.
+        const name = call[3]!.split(',')[0]!.trim();
+        const assignment = masked.matchAll(/\b([a-zA-Z_]\w*)\s*=\s*(@\d+(?:\s*\+\s*@\d+)*)\s*;/g);
+        const matches = [...assignment].filter(m => m[1] === name);
+        if (matches.length !== 1) return deny('opaque', 'unknown inline executable');
+        argv[0] = matches[0]![2]!.split(/\s*\+\s*/).map(key => literals.get(key)).join('');
+      } else continue;
+    }
+    const executable = argv[0]!;
+    if (!call[2] && (/^(execSync|exec|system|popen)$/.test(call[1]!) || /\bshell\s*=\s*True/.test(call[3]!))) {
+      const verdict = checkProgram(executable, nested);
+      if (!verdict.ok) return verdict;
+    } else if (baseName(executable) === 'git') {
+      if (argv.includes(undefined)) return deny('git', 'unknown inline git argument');
+      const verdict = checkGit(argv as string[], ctx);
+      if (verdict) return verdict;
+    } else if (['sh', 'bash', 'zsh', 'dash'].includes(baseName(executable)) || WRITE_VERBS.has(baseName(executable))) {
+      const verdict = checkWords(argv.map(value => ({ value: value ?? '$unknown', dynamic: value === undefined })), nested, []);
+      if (verdict && !verdict.ok) return verdict;
+    }
+  }
+  // Only simple literal assignments can establish a path. A later reassignment invalidates it.
+  const paths = new Map(literals);
+  for (const m of masked.matchAll(/\b([a-zA-Z_]\w*)\s*=(?!=)\s*([^;\n]+)/g)) {
+    const literal = literals.get(m[2]!.trim());
+    if (literal && !paths.has(m[1]!)) paths.set(m[1]!, literal);
+    else paths.set(m[1]!, '');
+  }
+  for (const m of masked.matchAll(/\b([\w.]+)\s*\((?=\s*([^,()\n]*)(?:,\s*(?:mode\s*=\s*)?([^,()\n]*))?)/g)) {
+    const api = m[1]!.split('.').at(-1)!;
+    if (m[1]!.startsWith('tools.')) continue;
+    if (api === 'open' || api === 'openSync') {
+      if (!m[3]) continue;
+      const mode = literals.get(m[3].trim());
+      if (mode && /^r[bt]?$/.test(mode)) continue;
+    } else if (!CODE_WRITE_RE.test('.' + m[1] + '(') && !/^(?:copyFile|copyFileSync|rename|cp|rmdir|rmdirSync|truncate|truncateSync|chmod|chmodSync|touch)$/.test(api)) continue;
+    if (!/^(?:open|openSync|writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|unlinkSync|unlink|rmSync|rm|mkdirSync|mkdir|rmdir|rmdirSync|truncate|truncateSync|chmod|chmodSync|remove)$/.test(api)) {
+      return deny('write-unknown', 'inline write target unknown');
+    }
+    const target = paths.get(m[2]!.trim());
+    if (!target || target.includes('\\')) return deny('write-unknown', 'inline write target unknown');
+    const verdict = checkWriteTarget(target, ctx.policy, ctx.cwd);
+    if (verdict) return verdict;
+  }
+  return null;
+}
+
+function checkGit(argv: string[], ctx: CheckContext, dynamicFlags: boolean[] = []): ShellGuardVerdict | null {
+  const { policy } = ctx;
+  const verdict = classifyGitInvocation(argv, {
+    allowWorktreeAdd: policy.allowWorktreeAdd || policy.planWorktreeAdd,
+    reviewOnly: policy.reviewOnly,
+  });
+  if (verdict.writeOutput) return deny('git-output', 'git output option');
+  if (verdict.cls !== 'read') return deny('git', 'git ' + (verdict.verb ?? '?') + ' is not read-only');
+  if (verdict.verb === 'worktree' && argv.includes('add')) {
+    if (dynamicFlags.some(Boolean) || !(policy.planWorktreeAdd || worktreeAddAllowed(argv, ctx))) {
+      return deny('write', 'worktree add outside workspace');
+    }
+  }
+  return null;
+}
+
+function checkWriteVerb(head: string, argv: string[], ctx: CheckContext): ShellGuardVerdict | null {
+  const targets: string[] = [];
+  if (head === 'dd') {
+    for (const a of argv.slice(1)) if (a.startsWith('of=')) targets.push(a.slice(3));
+  } else if (head === 'make' || head === 'cmake') {
+    return deny('write-unknown', 'build output unknown');
+  } else {
+    let options = true;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (options && a === '--') { options = false; continue; }
+      if (options && a.startsWith('-')) {
+        if ((head === 'truncate' && a === '-s') || (head === 'mkdir' && a === '-m') || (head === 'touch' && a === '-t')) i++;
+        if (a.startsWith('--target-directory=')) targets.push(a.slice(a.indexOf('=') + 1));
+        if (a.startsWith('-t') && a.length > 2 && ['cp', 'mv', 'ln', 'install'].includes(head)) targets.push(a.slice(2));
+        continue;
+      }
+      targets.push(a);
+    }
+  }
+  if (!targets.length) return deny('write-unknown', 'write target unknown');
+  for (const t of targets) { const v = checkWriteTarget(t, ctx.policy, ctx.cwd); if (v) return v; }
+  return null;
+}
+
+function checkInPlaceEditor(head: string, argv: string[], ctx: CheckContext): ShellGuardVerdict | null {
+  if (!argv.slice(1).some(a => /^--in-place(?:=|$)/.test(a) || /^-[a-zA-Z]*i/.test(a))) return null;
+  const operands = argv.slice(1).filter(a => !a.startsWith('-'));
+  if (head === 'awk' && operands[0] === 'inplace') operands.shift();
+  if (head === 'sed' && operands[0] === '') operands.shift();
+  const targets = operands.slice(1);
+  if (!targets.length) return deny('write-unknown', 'in-place target unknown');
+  for (const target of targets) {
+    const verdict = checkWriteTarget(target, ctx.policy, ctx.cwd);
+    if (verdict) return verdict;
+  }
+  return null;
+}
+
+export function evaluateShellCommand(command: string, policy: ShellGuardPolicy): ShellGuardVerdict {
+  return checkProgram(command, { policy, cwd: policy.cwd, vars: new Map(), depth: 0 });
+}
+export function evaluateInlineScript(code: string, policy: ShellGuardPolicy): ShellGuardVerdict {
+  return checkInlineCode(code, { policy, cwd: policy.cwd, vars: new Map(), depth: 0 }) ?? ALLOW;
+}

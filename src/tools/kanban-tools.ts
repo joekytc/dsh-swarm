@@ -1,18 +1,18 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
-import { defineTool, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
+import { CompletionRejected, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
+import { recentRejections } from '../domain/role-contract.js';
+import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
-import { completionPreflightRequiresAuthoritativeGate, KanbanService } from '../domain/kanban-service.js';
-import { describeRoleDelivery, type RoleContractRole } from '../domain/role-contract.js';
+import { completionPreflightRequiresAuthoritativeGate, KanbanService, type CompletionPreflightResult } from '../domain/kanban-service.js';
+import { describeRoleDelivery, type RoleContractRole, type RoleDeliveryContext } from '../domain/role-contract.js';
 import type { VerificationItem } from '../domain/execution-contract.js';
 import { can } from '../domain/permissions.js';
 import { resolveReviewTarget } from '../domain/review-target.js';
-import { resolveApprovedRepoDir, resolveApprovedTargetBranch } from '../dispatcher/target-repo.js';
+import { resolveApprovedRepoDirs, resolveApprovedTargetBranch } from '../dispatcher/target-repo.js';
 import { buildRuntimeView } from '../dispatcher/runtime-view.js';
 import { computeRuntimeStatistics } from '../domain/runtime-statistics.js';
-import type { BoardState, TaskMode, Role, Task, Handoff } from '../domain/types.js';
-import { checkReviewReferenceIndex } from '../domain/review-completion.js';
-import { coerceTransportTypes } from '../domain/transport-coercion.js';
-import { resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
+import type { BoardState, TaskMode, Role, Task } from '../domain/types.js';
+import { resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { runtimeTargetKey, type PhaseCardAdmission, type RuntimePhase } from '../domain/runtime-execution.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
 export type { ToolCaller } from './tool-caller.js';
@@ -129,7 +129,9 @@ async function assembleTargetBindings(
   const body = (args.body ?? '').trim();
   // 单一权威：v2 执行合同的 RepoBinding。规格卡字段是规划期值，不参与裁决。
   const targetBranch = resolveApprovedTargetBranch(state, args.chainId);
-  if (!targetBranch) {
+  const { resolveApprovedBranchSemantics } = await import('../dispatcher/target-repo.js');
+  const branches = resolveApprovedBranchSemantics(state, args.chainId);
+  if (!targetBranch || !branches) {
     // v2 D 卡必须绑定到已批准 policy 的分支；权威不可得时不得建卡，
     // 更不能让正文携带模型自报的分支声明。
     throw new Error('D card target branch is unavailable: the approved policy target branch cannot be resolved');
@@ -150,14 +152,26 @@ async function assembleTargetBindings(
   if (bodyBranch && bodyBranch !== targetBranch) {
     throw new Error(`D card target branch ${bodyBranch} conflicts with the approved target branch ${targetBranch}`);
   }
-  const approved = resolveApprovedRepoDir(state, args.chainId);
+  const declaredMarkers: Record<string, string> = {};
+  for (const [name, expected] of [['BASE_BRANCH', branches.baseBranch], ['MERGE_TARGET', branches.mergeTarget ?? 'none']] as const) {
+    const declarations = [...(args.body ?? '').matchAll(new RegExp(`^[\\t ]*${name}[\\t ]*=[\\t ]*([^\\r\\n]*)$`, 'gm'))];
+    if (declarations.length > 1 || (declarations.length === 1 && declarations[0]![1]!.trim() !== expected)) {
+      throw new Error(`D card ${name} conflicts with the approved policy; correct the marker and retry`);
+    }
+    if (declarations.length) declaredMarkers[name] = expected;
+  }
+  const approved = resolveApprovedRepoDirs(state, args.chainId);
   if (approved.kind !== 'resolved') return {};
   const card = chain.specCardId ? state.specCards.get(chain.specCardId) : undefined;
   const lines: string[] = [];
   // 正文已有 TARGET_REPO 时不重复注入（保留既有 marker，由绑定校验裁定是否匹配）；
   // 其余批准事实仍要送达：分支与 greenfield 不能因为模型自己写了路径就丢失。
-  if (!/^[\t ]*TARGET_REPO[\t ]*=/m.test(args.body ?? '')) lines.push(`TARGET_REPO=${approved.repoDir}`);
+  if (!/^[\t ]*TARGET_REPO[\t ]*=/m.test(args.body ?? '')) {
+    for (const repoDir of approved.repoDirs) lines.push(`TARGET_REPO=${repoDir}`);
+  }
+  if (branches.explicit && !declaredMarkers['BASE_BRANCH']) lines.push(`BASE_BRANCH=${branches.baseBranch}`);
   if (targetBranch && !bodyBranch) lines.push(`TARGET_BRANCH=${targetBranch}`);
+  if (branches.explicit && !declaredMarkers['MERGE_TARGET']) lines.push(`MERGE_TARGET=${branches.mergeTarget ?? 'none'}`);
   // greenfield 是已批准规格卡上的仓库事实；merge-gate 靠该标记建立首合入基线。
   if (card?.greenfield === true) lines.push('GREENFIELD=1');
   if (lines.length === 0) return {};
@@ -183,9 +197,10 @@ const KEY_DERIVATION_ITEM: VerificationItem = {
  * from the descriptor itself, so the tool schema and the receiving gate cannot
  * drift into two different lists.
  */
-export function deliveryKeyNames(role: RoleContractRole): { names: readonly string[]; fallbackReason: string | null } {
+type ApprovedExtras = RoleDeliveryContext['additionalRepos'];
+export function deliveryKeyNames(role: RoleContractRole, additionalRepos?: ApprovedExtras): { names: readonly string[]; fallbackReason: string | null } {
   try {
-    const descriptor = describeRoleDelivery(role, { phase: role, items: [KEY_DERIVATION_ITEM], featurePushRequired: false });
+    const descriptor = describeRoleDelivery(role, { phase: role, items: [KEY_DERIVATION_ITEM], featurePushRequired: false, additionalRepos });
     return { names: Object.keys(descriptor.schema.properties ?? {}), fallbackReason: null };
   } catch (error) {
     return { names: [], fallbackReason: error instanceof Error ? error.message : String(error) };
@@ -226,7 +241,7 @@ const DELEGATION_L1_SCHEMA: ParameterPropertySpec = {
  * W toolset reaches this path, and W completion derives page_path/kb_url/
  * publication from the durable publication record.
  */
-function buildMetadataParameter(role?: RoleContractRole): ParameterPropertySpec {
+function buildMetadataParameter(role?: RoleContractRole, additionalRepos?: ApprovedExtras): ParameterPropertySpec {
   if (role === undefined) {
     return {
       type: 'object', additionalProperties: true,
@@ -234,7 +249,7 @@ function buildMetadataParameter(role?: RoleContractRole): ParameterPropertySpec 
     };
   }
   const properties: ParameterSchemaSpec = {};
-  for (const name of deliveryKeyNames(role).names) {
+  for (const name of deliveryKeyNames(role, additionalRepos).names) {
     if (name === 'delegation') continue;
     properties[name] = { type: 'json' };
   }
@@ -246,31 +261,61 @@ function buildMetadataParameter(role?: RoleContractRole): ParameterPropertySpec 
   };
 }
 
-/** Tool definitions use the execution caller; task binding stays in the assembly closure. */
-function assertReviewReferenceIndex(
-  service: KanbanService,
-  taskId: string,
-  handoff: Handoff,
-): void {
-  const state = service.snapshotSync();
-  const task = state.tasks.get(taskId);
-  if (!task) return;
-  // Only the contract review path carries an evidence index; every other role
-  // has no reference to validate and must keep its current dryRun behaviour.
-  if (task.assignee !== 'pt' && task.assignee !== 'dt') return;
-  if (task.assignee === 'pt' ? task.mode !== 'review-plan' : task.mode !== 'review-impl') return;
-  if (state.chains.get(task.chainId)?.executionContractVersion !== 2) return;
-  const context = resolveReviewDeliveryContext(state, task, task.assignee);
-  const metadata = context ? coerceTransportTypes(handoff.metadata ?? {},
-    describeRoleDelivery(task.assignee, context).schema.properties).value as Record<string, unknown> : handoff.metadata;
-  const check = checkReviewReferenceIndex({ task, state, handoff: { ...handoff, metadata }, context });
-  // The formal path reports the same code and the same concrete paths, so the
-  // dryRun refusal is the formal refusal, not a second opinion about it.
-  if (!check.ok) throw new Error(check.code + ': ' + check.paths.join('; '));
+
+class PreflightRejected extends Error {
+  readonly result: CompletionPreflightResult;
+  constructor(message: string, result: CompletionPreflightResult) { super(message); this.result = result; }
 }
 
-export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole) {
-  const metadataParameter = buildMetadataParameter(role);
+function completionRecovery(state: BoardState, task: Task | undefined, reason: string, fact?: { code: string; nextAction: string }, preflight?: CompletionPreflightResult) {
+  const recovery = recoveryFor('kanban_complete', task, reason, fact);
+  if (task?.status === 'running' && preflight) {
+    const external = preflight.errors.find(issue => issue.owner === 'system');
+    if (external) return { ...recovery, owner: 'system', nextAction: external.fix, retryWhen: '系统绑定或依赖恢复后重新预检' };
+    const pending = preflight.errors.find(issue => issue.actual === 'needs-evidence');
+    if (pending) return { ...recovery, code: 'evidence-missing', nextAction: pending.fix, retryWhen: 'Recheck after collecting the missing evidence.' };
+    const checklist = preflight.errors.find(issue => issue.layer === 'checklist-lifecycle');
+    if (checklist) return { ...recovery, nextAction: checklist.fix + ' 核对 kanban_completion_descriptor 的其余要求。' };
+  }
+  if (task?.assignee !== 'w' || task.status !== 'running' || recovery.code !== 'completion-preflight-failed') return recovery;
+  const view = resolveRoleContractView(state, task);
+  const action = view.ok && view.view.bindings.find(binding => binding.name === 'publicationAction')?.value;
+  return { ...recovery, nextAction: (action || '等待发布来源及合同恢复')
+    + '。核对 kanban_completion_descriptor 的 systemFacts.publication，回执有效后 metadata 可传 {}。' };
+}
+
+function taskRecovery(state: BoardState, task: Task) {
+  if (task.status === 'blocked' || task.status === 'interrupted' || task.status === 'failed') {
+    return { recovery: recoveryFor('kanban_complete', task) };
+  }
+  if (task.status !== 'running') return {};
+  const last = recentRejections(state.events, task.id, 1)[0];
+  return last ? { recovery: completionRecovery(state, task, last.rule, last) } : {};
+}
+
+/** Keep SDK error semantics. Never infer authorization from a failed call or read another task's rejection. */
+function withRecovery(def: ToolDefinition, service: KanbanService): ToolDefinition {
+  return { ...def, async execute(args, exec) {
+    try { return await def.execute(args, exec); }
+    catch (error) {
+      if (error instanceof ToolArgsError || !(error instanceof Error) || exec?.signal?.aborted || error.name === 'AbortError') throw error;
+      const id = (args as { taskId?: unknown })?.taskId;
+      let state: BoardState | undefined;
+      if (typeof id === 'string' && !/^permission denied/i.test(error.message)) {
+        try { state = service.snapshotSync(); } catch { /* Preserve the original failure. */ }
+      }
+      const task = typeof id === 'string' ? state?.tasks.get(id) : undefined;
+      const fact = error instanceof CompletionRejected ? error.fact : undefined;
+      const recovery = def.name === 'kanban_complete' && state
+        ? completionRecovery(state, task, error.message, fact, error instanceof PreflightRejected ? error.result : undefined)
+        : recoveryFor(def.name, task, error.message, fact);
+      throw new Error(error.message + '；' + recoveryText(recovery), { cause: error });
+    }
+  } };
+}
+
+export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras) {
+  const metadataParameter = buildMetadataParameter(role, additionalRepos);
   return [
     defineTool({
       name: 'kanban_show',
@@ -289,7 +334,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         const comments = state.events.filter((e) => e.taskId === args.taskId && e.kind === 'task/commented').map((e) => e.payload['body']);
         // The shared runtime view: the conversation and the board read the same
         // lifecycle, stop reason and available actions.
-        return { task, handoff, comments, runtime: buildRuntimeView(state, task) } as unknown as JsonValue;
+        return { task, handoff, comments, runtime: buildRuntimeView(state, task), ...taskRecovery(state, task) } as unknown as JsonValue;
       },
     }),
     defineTool({
@@ -326,6 +371,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
               .map((e) => e.payload['body']),
             handoff: state.handoffs.get(t.id) ?? null,
             runtime: buildRuntimeView(state, t),
+            ...taskRecovery(state, t),
           }));
         const auditWarning = state.auditWarnings.get(args.chainId) ?? null;
         // The chain summary carries the same recovery statistics the board
@@ -397,9 +443,12 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
       async execute(_args: Record<string, never>, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         if (!caller.boundTaskId) throw new Error('kanban_completion_descriptor requires a bound task');
-        return (await service.completionDescriptor(caller.boundTaskId, caller.actor, {
+        const descriptor = await service.completionDescriptor(caller.boundTaskId, caller.actor, {
           boundTaskId: caller.boundTaskId,
-        })) as unknown as JsonValue;
+        });
+        if (descriptor.contractError) return { ...descriptor, recovery: recoveryFor('kanban_completion_descriptor',
+          service.snapshotSync().tasks.get(caller.boundTaskId)) } as unknown as JsonValue;
+        return descriptor as unknown as JsonValue;
       },
     }),
     defineTool({
@@ -433,7 +482,16 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
             ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
             recordRejection: false,
           });
-          if (preflight.ok) assertReviewReferenceIndex(service, args.taskId, handoff);
+          if (!preflight.ok) {
+            // Preserve the SDK rejection for out-of-index citations, with all related fixes.
+            if (preflight.errors.some(issue => issue.actual.startsWith('invalid-review-references:'))) {
+              throw new PreflightRejected(preflight.errors.map(issue => issue.actual + ' — ' + issue.fix).join(' | ').slice(0, 6000), preflight);
+            }
+            const state = service.snapshotSync();
+            const task = state.tasks.get(args.taskId);
+            const recovery = completionRecovery(state, task, 'completion preflight failed', undefined, preflight);
+            return { ...preflight, recovery } as unknown as JsonValue;
+          }
           return preflight as unknown as JsonValue;
         }
         const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
@@ -453,8 +511,8 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
             `[${error.layer}] ${error.path}: expected ${error.expected}; received ${error.actual}; ${error.fix}`).join(' | ');
           // A payload with many bad fields must stay readable: keep the structured
           // prefix intact and bound the aggregate so one call cannot flood the model.
-          throw new Error('completion preflight failed: ' + detail.slice(0, 6000)
-            + (detail.length > 6000 ? ` | … ${preflight.errors.length} errors total; read kanban_completion_descriptor` : ''));
+          throw new PreflightRejected('completion preflight failed: ' + detail.slice(0, 6000)
+            + (detail.length > 6000 ? ' | … ' + preflight.errors.length + ' errors total; read kanban_completion_descriptor' : ''), preflight);
         }
         const done = await service.completeTask(args.taskId, { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() }, caller.actor, { boundTaskId: caller.boundTaskId });
         return done as unknown as JsonValue;
@@ -587,5 +645,5 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         return ev as unknown as JsonValue;
       },
     }),
-  ];
+  ].map(def => withRecovery(def, service));
 }

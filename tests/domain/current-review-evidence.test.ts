@@ -275,4 +275,55 @@ describe('T09 current review assessment provenance', () => {
       void f.dispose();
     }
   });
+
+  it('validates every selected run against its own approved repository and delivery commit', () => {
+    const f = contractFixture();
+    try {
+      const repoB = { ...f.policy.body.repo, repoDir: '/repo-b', targetBranch: 'feature/b' };
+      const policy = { ...f.policy, body: { ...f.policy.body, additionalRepos: [repoB] } };
+      const itemB = { ...f.item, id: 'item-b', obligationIds: ['obligation-b'], repoIndex: 1 };
+      const plan = { ...f.plan, body: { ...f.plan.body, items: [f.item, itemB] } };
+      const commitA = 'a'.repeat(40);
+      const commitB = 'b'.repeat(40);
+      const makeCode = (repo: typeof f.code.repo, worktreeDir: string, branch: string, headSha: string) => {
+        const code = { ...f.code, repo, worktreeDir, branch, headSha,
+          inputs: [f.run.stdout], inputCoverage: 'complete' as const };
+        return { ...code, inputDigest: codeStateInputDigest(code) };
+      };
+      const codeA = makeCode(f.policy.body.repo, '/repo-a-wt', 'feature/a', commitA);
+      const codeB = makeCode(repoB, '/repo-b-wt', 'feature/b', commitB);
+      const runA = { ...f.run, id: 'run-a', itemId: f.item.id, before: codeA, after: codeA };
+      const runB = { ...f.run, id: 'run-b', requestId: 'request-b', itemId: itemB.id,
+        obligationIds: itemB.obligationIds, before: codeB, after: codeB };
+      const contracts = emptyContractIndex();
+      contracts.active.set(f.chainId, { policyRef: f.policy.ref, planRef: plan.ref });
+      contracts.policies.set(`${f.policy.ref.id}:${f.policy.ref.revision}`, policy);
+      contracts.plans.set(`${plan.ref.id}:${plan.ref.revision}`, plan);
+      contracts.runs.set(runA.id, runA);
+      contracts.runs.set(runB.id, runB);
+      for (const run of [runA, runB]) {
+        contracts.assessments.set(`assessment-${run.id}`, {
+          id: `assessment-${run.id}`, runId: run.id, category: 'satisfied', producer: 'system-adapter',
+          failureObligationIds: [], authorTaskId: null, authorSessionId: run.sessionId,
+          caseCount: 1, observedFiles: [], evidenceRefs: [], explanation: 'verified',
+        });
+      }
+      const handoffs = new Map([[f.run.taskId, { metadata: {
+        commit_hash: commitA, worktree_dir: '/repo-a-wt', branch: 'feature/a',
+        additional_deliveries: [{ repo: repoB.repoDir, commit_hash: commitB,
+          worktree_dir: '/repo-b-wt', branch: 'feature/b' }],
+      } }]]);
+      const state = { contracts, handoffs,
+        tasks: new Map([[f.run.taskId, { id: f.run.taskId, chainId: f.chainId,
+          assignee: 'd', mode: 'execute', status: 'done', sessionId: f.run.sessionId }]]),
+      } as never;
+      expect(selectCurrentReviewEvidence(state, f.chainId, f.run.taskId, f.policy.ref, plan.ref)?.runs
+        .map(run => run.id)).toEqual(['run-a', 'run-b']);
+      expect(currentReviewDeliveryCommit(state, f.chainId, f.run.taskId, f.policy.ref, plan.ref)).toBe(commitA);
+      const metadata = handoffs.get(f.run.taskId)!.metadata as Record<string, unknown>;
+      const additional = metadata['additional_deliveries'] as Record<string, unknown>[];
+      additional[0] = { ...additional[0], commit_hash: 'c'.repeat(40) };
+      expect(currentReviewDeliveryCommit(state, f.chainId, f.run.taskId, f.policy.ref, plan.ref)).toBeNull();
+    } finally { void f.dispose(); }
+  });
 });

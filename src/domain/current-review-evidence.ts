@@ -1,5 +1,40 @@
 import { canonicalDigest, certifiesAssessmentCategory, type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
+import { approvedRepoBindings } from './contract-policy.js';
 import type { BoardState } from './types.js';
+
+export type ReviewDeliveryTarget = Readonly<{ commit: string; worktree: string; branch: string }>;
+
+function reviewDeliveryRecord(
+  metadata: Record<string, unknown> | undefined,
+  repoIndex: number,
+): Record<string, unknown> | undefined {
+  if (repoIndex === 0) return metadata;
+  const entries = metadata?.['additional_deliveries'];
+  const value = Array.isArray(entries) ? entries[repoIndex - 1] : undefined;
+  return value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+}
+
+export function reviewDeliveryCommit(
+  metadata: Record<string, unknown> | undefined,
+  repoIndex: number,
+): string | null {
+  const commit = reviewDeliveryRecord(metadata, repoIndex)?.['commit_hash'];
+  return typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit) ? commit : null;
+}
+
+/** Resolve one repository's complete delivered checkout from the canonical D handoff. */
+export function reviewDeliveryTarget(
+  metadata: Record<string, unknown> | undefined,
+  repoIndex: number,
+): ReviewDeliveryTarget | null {
+  const value = reviewDeliveryRecord(metadata, repoIndex);
+  const commit = reviewDeliveryCommit(metadata, repoIndex);
+  const worktree = value?.['worktree_dir'];
+  const branch = value?.['branch'];
+  return commit && typeof worktree === 'string' && worktree.length > 0
+    && typeof branch === 'string' && branch.length > 0
+    ? { commit, worktree, branch } : null;
+}
 
 const CURRENT_EVIDENCE_CATEGORIES = new Set<RunAssessment['category']>([
   'satisfied',
@@ -52,9 +87,8 @@ export function selectCurrentReviewEvidence(
   const plan = contracts?.plans.get(`${planRef.id}:${planRef.revision}`);
   if (!contracts || !plan) return null;
   const handoff = state.handoffs?.get(taskId);
-  const deliveredCommit = handoff?.metadata?.['commit_hash'];
-  if (handoff && (typeof deliveredCommit !== 'string'
-    || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(deliveredCommit))) return null;
+  const metadata = handoff?.metadata as Record<string, unknown> | undefined;
+  if (handoff && !reviewDeliveryCommit(metadata, 0)) return null;
   const automated = plan.body.items.filter(item => item.method === 'automated');
   if (automated.length === 0) return null;
 
@@ -73,7 +107,8 @@ export function selectCurrentReviewEvidence(
         && run.obligationIds.every((id, index) => id === item.obligationIds[index]));
     const latest = itemRuns.at(-1);
     if (!latest) return null;
-    if (handoff && (latest.before.headSha !== deliveredCommit || latest.after.headSha !== deliveredCommit)) return null;
+    const deliveryCommit = handoff ? reviewDeliveryCommit(metadata, item.repoIndex ?? 0) : null;
+    if (handoff && (!deliveryCommit || latest.before.headSha !== deliveryCommit || latest.after.headSha !== deliveryCommit)) return null;
     const assessments = [...contracts.assessments.values()].filter(assessment => assessment.runId === latest.id
       && assessment.authorSessionId === latest.sessionId
       && (assessment.producer !== 'agent-analysis' || assessment.authorTaskId === latest.taskId));
@@ -96,39 +131,44 @@ export function currentReviewDeliveryCommit(
     || task.status !== 'done' || !active?.planRef || !sameRef(active.policyRef, policyRef)
     || !sameRef(active.planRef, planRef)) return null;
   const handoff = state.handoffs.get(taskId);
-  const commit = handoff?.metadata?.['commit_hash'];
-  if (typeof commit !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit)) return null;
+  const metadata = handoff?.metadata as Record<string, unknown> | undefined;
+  const primary = reviewDeliveryTarget(metadata, 0);
+  if (!primary) return null;
   const policy = state.contracts?.policies.get(`${policyRef.id}:${policyRef.revision}`);
   if (!policy || !sameRef(policy.ref, policyRef)) return null;
-  const worktree = handoff?.metadata?.['worktree_dir'];
-  const branch = handoff?.metadata?.['branch'];
-  if (typeof worktree !== 'string' || !worktree || typeof branch !== 'string' || !branch) return null;
   const plan = state.contracts?.plans.get(`${planRef.id}:${planRef.revision}`);
   if (!plan || !sameRef(plan.ref, planRef)) return null;
+  const bindings = approvedRepoBindings(policy.body);
   if (plan.body.items.length > 0 && plan.body.items.every(item => item.method === 'docs-only')) {
     const records = [...state.contracts!.docsVerifications.values()];
-    return plan.body.items.every(item => records.some(record => record.chainId === chainId
-      && record.taskId === taskId && record.sessionId === task.sessionId && record.itemId === item.id
-      && record.category === 'satisfied' && record.commitHash === commit
-      && sameRef(record.policyRef, policyRef) && sameRef(record.planRef, planRef))) ? commit : null;
+    return plan.body.items.every(item => {
+      const delivery = reviewDeliveryTarget(metadata, item.repoIndex ?? 0);
+      return delivery && records.some(record => record.chainId === chainId
+        && record.taskId === taskId && record.sessionId === task.sessionId && record.itemId === item.id
+        && record.category === 'satisfied' && record.commitHash === delivery.commit
+        && sameRef(record.policyRef, policyRef) && sameRef(record.planRef, planRef));
+    }) ? primary.commit : null;
   }
   const selected = selectCurrentReviewEvidence(state, chainId, taskId, policyRef, planRef);
   if (!selected || selected.runs.length === 0) return null;
-  const first = selected.runs[0]!.before;
   for (const run of selected.runs) {
+    const item = plan.body.items.find(value => value.id === run.itemId);
+    const repoIndex = item?.repoIndex ?? 0;
+    const expectedRepo = bindings[repoIndex];
+    const delivery = reviewDeliveryTarget(metadata, repoIndex);
+    if (!item || !expectedRepo || !delivery) return null;
     for (const code of [run.before, run.after]) {
       const digest = canonicalDigest({ repo: code.repo, worktreeDir: code.worktreeDir,
         branch: code.branch, inputs: code.inputs, inputCoverage: code.inputCoverage });
-      if (code.headSha !== commit || code.inputCoverage !== 'complete' || code.inputs.length === 0
+      if (code.headSha !== delivery.commit || code.inputCoverage !== 'complete' || code.inputs.length === 0
         || code.inputs.some(input => !input.complete) || digest !== code.inputDigest
-        || canonicalDigest(code.repo) !== canonicalDigest(policy.body.repo)
-        || code.worktreeDir !== first.worktreeDir || code.branch !== first.branch
-        || code.worktreeDir !== worktree || code.branch !== branch) return null;
+        || canonicalDigest(code.repo) !== canonicalDigest(expectedRepo)
+        || code.worktreeDir !== delivery.worktree || code.branch !== delivery.branch) return null;
     }
     if (run.before.inputDigest !== run.after.inputDigest
       || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return null;
   }
-  return commit;
+  return primary.commit;
 }
 
 export function currentReviewEvidenceDigests(

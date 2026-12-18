@@ -95,6 +95,8 @@ export async function requestV2ChainAcceptance(input: {
   userQuestions?: V2AcceptanceUserQuestions;
   binding: V2AcceptanceRequestBinding;
   execution?: { agent?: unknown; signal?: AbortSignal };
+  /** Human-readable per-repository display for the approval card; never persisted in the binding or receipt. */
+  repositoryDetails?: readonly string[];
   /** Issued only after an actual combined checklist/start decision is read-back verified. */
   startApproval?: PlanningStartProof;
 }): Promise<V2ChainAcceptanceResult> {
@@ -158,7 +160,10 @@ export async function requestV2ChainAcceptance(input: {
             id: 'v2-chain-acceptance',
             header: '受控验收链确认',
             question: '是否批准创建下面这一条精确的 v2 验收链？此决定只适用于所列工作区、清单和执行策略。',
-            detail: JSON.stringify({ requestId, ...input.binding }, null, 2),
+            detail: JSON.stringify({
+              requestId, ...input.binding,
+              ...(input.repositoryDetails?.length ? { repositoryDetails: input.repositoryDetails } : {}),
+            }, null, 2),
             options: [{ label: '确认创建本次受控验收链' }, { label: '拒绝并保持关闭' }],
           }],
         }),

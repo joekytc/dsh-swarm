@@ -9,7 +9,7 @@ import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { codeStateInputDigest } from '../../src/services/contract-execution.js';
 import { resolveCurrentReviewTarget, resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
-import { prepareContractReviewCompletion, verifyReferencedRecheckOutputs } from '../../src/domain/review-completion.js';
+import { checkReviewReferenceIndex, prepareContractReviewCompletion, verifyReferencedRecheckOutputs } from '../../src/domain/review-completion.js';
 import { countReviewReworks, nextContractAction, type ChainOrchestration } from '../../src/dispatcher/phase-model.js';
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
@@ -142,6 +142,68 @@ describe('T09 production DT review completion', () => {
     expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: false, code: 'invalid-review-references' });
   });
 
+  it('binds DT rechecks to the additional repository delivery commit', async () => {
+    const f = await fixture();
+    const state = f.service.snapshotSync();
+    const contracts = state.contracts!;
+    const primaryPlan = contracts.plans.get(`${f.planRef.id}:${f.planRef.revision}`)!;
+    const primaryPolicy = contracts.policies.get(`${f.policyRef.id}:${f.policyRef.revision}`)!;
+    const primaryItem = primaryPlan.body.items.find(item => item.method === 'automated')!;
+    const repoB = { ...primaryPolicy.body.repo, repoDir: '/repo-b', targetBranch: 'feature/b' };
+    const policyBody = { ...primaryPolicy.body, additionalRepos: [repoB] };
+    const policyRef = { ...f.policyRef, digest: canonicalDigest(policyBody) };
+    contracts.policies.set(`${policyRef.id}:${policyRef.revision}`, { ...primaryPolicy, ref: policyRef, body: policyBody });
+    const itemB = { ...primaryItem, id: 'item-b', obligationIds: ['obligation-b'], repoIndex: 1 };
+    const planBody = { ...primaryPlan.body, policyRef, items: [...primaryPlan.body.items, itemB] };
+    const planRef = { ...f.planRef, digest: canonicalDigest(planBody) };
+    contracts.plans.set(`${planRef.id}:${planRef.revision}`, { ...primaryPlan, ref: planRef, body: planBody });
+    contracts.active.set(f.chainId, { policyRef, planRef });
+    const approval = contracts.approvals.get('approval-a')!;
+    const updatedApproval = { ...approval, candidateDigest: policyRef.digest };
+    contracts.approvals.set(approval.id, updatedApproval);
+    contracts.consumedApprovals.set(approval.id, canonicalDigest(updatedApproval));
+
+    const runA = [...contracts.runs.values()].find(run => run.origin === 'd-gate' && run.itemId === primaryItem.id)!;
+    contracts.runs.set(runA.id, { ...runA, policyRef, planRef });
+    const assessmentA = [...contracts.assessments.values()].find(value => value.runId === runA.id)!;
+    const commitA = runA.before.headSha!;
+    const commitB = 'b'.repeat(40);
+    const codeB = { ...runA.after, repo: repoB, worktreeDir: '/repo-b-wt', branch: 'feature/b', headSha: commitB };
+    codeB.inputDigest = codeStateInputDigest(codeB);
+    const runB = { ...runA, id: 'run-b', requestId: 'request-b', itemId: itemB.id,
+      obligationIds: itemB.obligationIds, policyRef, planRef, cwd: '/repo-b-wt', before: codeB, after: codeB };
+    contracts.runs.set(runB.id, runB);
+    contracts.assessments.set('assessment-b', { ...assessmentA, id: 'assessment-b', runId: runB.id });
+    const handoff = state.handoffs.get(f.d.id)!;
+    state.handoffs.set(f.d.id, { ...handoff, metadata: {
+      ...handoff.metadata,
+      additional_deliveries: [{ repo: repoB.repoDir, commit_hash: commitB, worktree_dir: '/repo-b-wt', branch: 'feature/b' }],
+    } });
+
+    const target = { kind: 'delivery' as const, taskId: f.d.id, policyRef, planRef, codeDigest: commitA };
+    expect(resolveCurrentReviewTarget(state, f.dt, 'dt')).toMatchObject({ target });
+    const recheck = { ...runB, id: 'dt-recheck-b', taskId: f.dt.id,
+      sessionId: f.dt.sessionId, origin: 'dt-recheck' as const };
+    contracts.runs.set(recheck.id, recheck);
+    contracts.assessments.set('assessment-recheck-b', { ...assessmentA, id: 'assessment-recheck-b',
+      runId: recheck.id, authorSessionId: f.dt.sessionId, producer: 'system-adapter' });
+    const payload = f.accepted({ target,
+      evidenceRefs: [`run:${runA.id}`, `run:${runB.id}`, `run:${recheck.id}`] });
+    Object.assign(payload.metadata, { additional_repo_reviews: [{
+      repo: repoB.repoDir, commit_hash: commitB, branch: 'feature/b', worktree_dir: '/repo-b-wt', verified: true,
+    }] });
+    const input = {
+      task: f.dt, state, handoff: payload, artifacts: f.artifacts,
+      resolveContext: (task: typeof f.dt, board: typeof state) => resolveReviewDeliveryContext(board, task, 'dt'),
+      resolveTarget: (board: typeof state, task: typeof f.dt) => resolveCurrentReviewTarget(board, task, 'dt'),
+    };
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({ ok: true });
+    contracts.runs.set(recheck.id, { ...recheck, after: { ...codeB, headSha: 'c'.repeat(40) } });
+    expect(await prepareContractReviewCompletion(input)).toMatchObject({
+      ok: false, code: 'invalid-review-references',
+    });
+  });
+
   it('accepts a command-completed DT recheck when the adopted item declares a command verification', async () => {
     const f = await fixture();
     const state = f.service.snapshotSync();
@@ -174,6 +236,9 @@ describe('T09 production DT review completion', () => {
       evidenceRefs: [`run:${source.id}`, `run:${id}`],
     });
     payload.metadata.reviewMode = { actual: 'direct', engineStatus: 'unavailable', evidenceRefs: [`run:${id}`] };
+    const missing = f.accepted({ target: payload.metadata.review_evidence.target, evidenceRefs: ['run:' + id] });
+    expect(checkReviewReferenceIndex({ task: f.dt, state, handoff: missing, context: resolveReviewDeliveryContext(state, f.dt, 'dt') }))
+      .toMatchObject({ ok: false, code: 'command-review-evidence-missing', nextAction: expect.stringContaining('run:' + source.id) });
     const input = {
       task: f.dt, state, handoff: payload, artifacts: f.artifacts,
       resolveContext: (task: typeof f.dt, board: typeof state) => resolveReviewDeliveryContext(board, task, 'dt'),
@@ -210,6 +275,21 @@ describe('T09 production DT review completion', () => {
     await expect(service.completeTask(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id }))
       .resolves.toMatchObject({ status: 'done' });
     expect(service.snapshotSync().contracts?.reviews.get(f.dt.id)?.target).toEqual(reviewTarget);
+  });
+
+  it('reports citation and pending decision together, then accepts a supported review on the same task', async () => {
+    const f = await fixture();
+    const opts = { boundTaskId: f.dt.id };
+    const pending = f.accepted({ acceptance: 'needs-evidence', verdict: null, evidenceRefs: ['run:unknown'] });
+    f.service.setChecklistLifecycleHook(async () => ({ ok: false, reason: 'checklist-review-refs-invalid: run:unknown' }));
+    const result = await f.service.preflightCompletion(f.dt.id, pending, 'dt', opts);
+    expect(result.errors.map(error => error.path)).toEqual(expect.arrayContaining([
+      'metadata.review_evidence.issues[].refs', 'metadata.review_evidence.evidenceRefs', 'metadata.review_evidence.acceptance',
+    ]));
+    expect(f.service.snapshotSync().tasks.get(f.dt.id)?.status).toBe('running');
+    f.service.setChecklistLifecycleHook(async () => null);
+    expect((await f.service.preflightCompletion(f.dt.id, f.accepted(), 'dt', opts)).ok).toBe(true);
+    await expect(f.service.completeTask(f.dt.id, f.accepted(), 'dt', opts)).resolves.toMatchObject({ status: 'done' });
   });
 
   it('does not bind a DT review to a different or changed target', async () => {
@@ -293,6 +373,12 @@ describe('T09 production DT review completion', () => {
     }
 
     if (acceptance === 'needs-evidence') {
+      const before = f.service.snapshotSync().events.length;
+      const check = await f.service.preflightCompletion(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
+      expect(check).toMatchObject({ ok: false, errors: expect.arrayContaining([expect.objectContaining({
+        path: 'metadata.review_evidence.acceptance', actual: 'needs-evidence', owner: 'dt',
+      })]) });
+      expect(f.service.snapshotSync().events).toHaveLength(before);
       await expect(f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id }))
         .rejects.toThrow(/needs-evidence/i);
     } else if (acceptance === 'method-revision-required') {

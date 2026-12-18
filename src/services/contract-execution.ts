@@ -6,7 +6,7 @@ import type {
   RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
-import { canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
 import { decideVerificationVerdict, parseRunnerSummary } from '../domain/verification-verdict.js';
@@ -45,19 +45,20 @@ export interface ContractExecutionDependencies {
   commit(event: ContractEvent, guard: ContractExecutionCommitGuard): Promise<boolean>;
   /** Authenticated action and actor from host invocation context; receives no request/body arguments. */
   trustedEntry(): Promise<ContractExecutionEntry | null>;
-  /** Return an already-canonical absolute path owned by this task. */
-  resolveWorktree(request: RunRequest): Promise<string | null>;
+  /** Resolve the approved repository selected by the request's plan item and its canonical task worktree. */
+  resolveWorktree(request: RunRequest, item?: VerificationItem): Promise<ResolvedWorktree | string | null>;
   /** Verify repository, branch and worktree ownership against the actual task binding. */
-  verifyWorktree(input: { request: RunRequest; repo: CodeState['repo']; worktreeDir: string }): Promise<boolean>;
+  verifyWorktree(input: { request: RunRequest; item?: VerificationItem; repo: CodeState['repo']; worktreeDir: string }): Promise<boolean>;
   /** Resolve patterns/discovery and reject paths that fail the worktree boundary checks. */
   resolveSelection(item: VerificationItem, requested: readonly string[]): Promise<readonly string[]>;
   /** Resolve every immutable plan source to the exact content-addressed artifact. */
-  resolveSources(refs: readonly string[]): Promise<ReadonlyMap<string, ArtifactRef>>;
+  resolveSources(refs: readonly string[], item?: VerificationItem): Promise<ReadonlyMap<string, ArtifactRef>>;
   /** Read-only input manifest snapshot; must include selected/new tests and declared source/config/lock inputs. */
   snapshot(input: {
     phase: 'before' | 'after'; request: RunRequest; policy: PolicyBody;
     plan: PlanBody; item: VerificationItem; selectedFiles: readonly string[];
     sourceArtifacts: readonly ArtifactRef[]; worktreeDir: string;
+    repo: CodeState['repo']; branch: string;
   }): Promise<CodeState>;
   exec: ShellRunExec | null;
   artifacts: ContractArtifactStore;
@@ -65,6 +66,12 @@ export interface ContractExecutionDependencies {
   resolveRuntimeGreenBudget?(request: RunRequest, identity: RuntimeIdentity, obligationId: string): Promise<{ count: number; limit: number; reservedCount: number } | null>;
   now(): number;
   createId(): string;
+}
+
+export interface ResolvedWorktree {
+  worktreeDir: string;
+  repo: CodeState['repo'];
+  branch: string;
 }
 
 export interface ManagedContractExecution extends ContractExecution {
@@ -579,10 +586,17 @@ class ContractExecutionService implements ManagedContractExecution {
         return fail('technical-fault', 'execution-canceled-before-start', ['requestId'], 'Create a fresh authorized request after task recovery');
       }
 
-      const worktreeDir = await this.deps.resolveWorktree(request);
+      const expectedPlan = existingIndex.plans.get(`${request.expectedPlanRef.id}:${request.expectedPlanRef.revision}`);
+      const initialItem = expectedPlan?.body.items.find(value => value.id === request.itemId);
+      if (!initialItem || initialItem.method !== 'automated') {
+        return fail('correctable', 'verification-item-not-executable', ['itemId'], 'Select an active automated verification item');
+      }
+      const worktreeTarget = await this.deps.resolveWorktree(request, initialItem);
+      const worktreeDir = typeof worktreeTarget === 'string' ? worktreeTarget : worktreeTarget?.worktreeDir;
       if (!text(worktreeDir) || !isAbsolute(worktreeDir) || resolve(worktreeDir) !== worktreeDir || worktreeDir === resolve('/')) {
         return fail('needs-evidence', 'worktree-unavailable', ['taskId'], 'Resolve the canonical task worktree before execution');
       }
+      const resolvedTarget = typeof worktreeTarget === 'object' && worktreeTarget !== null ? worktreeTarget : null;
       return await this.withWorktreeLock(worktreeDir, async () => {
         if (this.closed) return fail('technical-fault', 'execution-service-closed', [], 'Wait for owned executions to settle');
         if (this.canceledRequests.has(request.requestId)) return fail('technical-fault', 'execution-canceled-before-start', ['requestId'], 'Create a fresh authorized request after task recovery');
@@ -681,8 +695,10 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         if (!argv) return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
 
-        const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs);
-        const sources = await this.deps.resolveSources(executionSourceRefs);
+        const repo = approvedRepoBindings(policy.body)[item.repoIndex ?? 0];
+        if (!repo) return fail('correctable', 'verification-repo-index-invalid', ['repoIndex'], 'Select an approved repository index for this verification item');
+        const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs, repo.repoDir);
+        const sources = await this.deps.resolveSources(executionSourceRefs, item);
         const sourceArtifacts = executionSourceRefs.map(ref => sources.get(ref));
         if (sourceArtifacts.length !== executionSourceRefs.length
           || sourceArtifacts.some(artifact => !artifact || !validArtifact(artifact) || !artifact.complete)) {
@@ -695,16 +711,18 @@ class ContractExecutionService implements ManagedContractExecution {
         if (!validArtifact(environmentRef) || !environmentRef.complete || environmentRef.mediaType !== 'application/json') {
           return fail('technical-fault', 'environment-evidence-unavailable', ['environmentRef'], 'Persist a complete non-sensitive runner environment note');
         }
+        const verifiedRepo = repo;
+        const branch = resolvedTarget?.branch ?? '';
+        if (!await this.deps.verifyWorktree({ request, item, repo: verifiedRepo, worktreeDir })) {
+          return fail('needs-evidence', 'worktree-binding-unverified', ['worktreeDir'], 'Verify the actual repository, branch and task worktree binding');
+        }
         const before = await this.deps.snapshot({
           phase: 'before', request, policy: policy.body, plan: plan.body, item,
           selectedFiles: methodSourcePaths.length ? [...selectedFiles, ...methodSourcePaths] : selectedFiles,
-          sourceArtifacts: typedSourceArtifacts, worktreeDir,
+          sourceArtifacts: typedSourceArtifacts, worktreeDir, repo, branch,
         });
-        if (!validCodeState(before, policy.body.repo, worktreeDir)) {
+        if (!validCodeState(before, repo, worktreeDir)) {
           return fail('needs-evidence', 'input-snapshot-incomplete', ['before'], 'Produce a verified read-only manifest for the declared execution inputs');
-        }
-        if (!await this.deps.verifyWorktree({ request, repo: policy.body.repo, worktreeDir })) {
-          return fail('needs-evidence', 'worktree-binding-unverified', ['worktreeDir'], 'Verify the actual repository, branch and task worktree binding');
         }
         const timeoutMs = await this.deps.timeoutMs(item);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return fail('needs-evidence', 'execution-timeout-unavailable', ['timeoutMs'], 'Resolve the configured bounded host timeout');
@@ -807,10 +825,10 @@ class ContractExecutionService implements ManagedContractExecution {
             after = await this.deps.snapshot({
               phase: 'after', request, policy: policy.body, plan: plan.body, item,
               selectedFiles: methodSourcePaths.length ? [...selectedFiles, ...methodSourcePaths] : selectedFiles,
-              sourceArtifacts: typedSourceArtifacts, worktreeDir,
+              sourceArtifacts: typedSourceArtifacts, worktreeDir, repo, branch,
             });
-            if (!validCodeState(after, policy.body.repo, worktreeDir)
-              || !await this.deps.verifyWorktree({ request, repo: policy.body.repo, worktreeDir })) {
+            if (!validCodeState(after, repo, worktreeDir)
+              || !await this.deps.verifyWorktree({ request, item, repo, worktreeDir })) {
               await markInterrupted();
               return fail('needs-evidence', 'post-run-binding-unverified', ['after'], 'Preserve the execution as interrupted until its post-run input and worktree binding can be verified');
             }

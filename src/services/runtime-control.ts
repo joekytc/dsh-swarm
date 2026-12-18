@@ -413,6 +413,7 @@ export class RuntimeControlService {
         const evidence = await quiesceMissingRuntimeAgent(identity.sessionId, host, {
           reason: `runtime continuation ${expectedInterruptionId}`,
           identity,
+          ...(this.kanban.isSettledFailureAttempt(identity) ? { settledFailure: true } : {}),
         });
         return { ok: true, evidence: { kind: 'host-agent', evidence } };
       } catch (error) {
@@ -646,9 +647,14 @@ export class RuntimeControlService {
     let quiescence: RuntimeBlockedDispositionQuiescence;
     if (previousIdentity) {
       try {
-        const evidence = await quiesceRuntimeAgent(previousIdentity.sessionId, host, {
+        const agentLive = !!host.agents.get(previousIdentity.sessionId);
+        const settledFailure = !agentLive && this.kanban.isSettledFailureAttempt(previousIdentity);
+        const quiesce = !agentLive
+          ? quiesceMissingRuntimeAgent : quiesceRuntimeAgent;
+        const evidence = await quiesce(previousIdentity.sessionId, host, {
           reason: `approved D plan amendment ${candidateId}`,
           identity: previousIdentity,
+          ...(settledFailure ? { settledFailure: true } : {}),
         });
         quiescence = { kind: 'host-agent', evidence };
       } catch (error) {

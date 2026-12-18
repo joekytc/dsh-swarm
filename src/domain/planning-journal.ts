@@ -1,6 +1,7 @@
 import { canonicalDigest, type ArtifactRef } from './execution-contract.js';
 import { v2AcceptanceRequestId, type V2AcceptanceRequestBinding, type V2ChainAcceptanceReceipt } from './execution-contract-version.js';
 import { isAbsolute, normalize } from 'node:path';
+import { isPathInside } from './path-containment.js';
 
 export interface PlanningFactsScope {
   sessionId: string;
@@ -106,7 +107,8 @@ export function planningScopeKey(scope: PlanningScope): string {
 
 function validV2AcceptanceBinding(raw: unknown): raw is V2AcceptanceRequestBinding {
   if (!exact(raw, ['sessionId', 'repoDir', 'workspaceDir', 'checklistIdentity', 'requestText', 'policyRef', 'policyDigest', 'approvalDigest', 'artifactIdentity'])
-    || !text(raw.sessionId) || !text(raw.repoDir) || !raw.repoDir.startsWith('/') || raw.workspaceDir !== raw.repoDir
+    || !text(raw.sessionId) || !text(raw.repoDir) || !raw.repoDir.startsWith('/')
+    || !text(raw.workspaceDir) || !isPathInside(raw.repoDir, raw.workspaceDir)
     || !exact(raw.checklistIdentity, ['ref', 'digest']) || !text(raw.checklistIdentity.ref) || !hash(raw.checklistIdentity.digest)
     || typeof raw.requestText !== 'string' || !exact(raw.policyRef, ['id', 'revision', 'digest'])
     || !text(raw.policyRef.id) || typeof raw.policyRef.revision !== 'number' || !Number.isSafeInteger(raw.policyRef.revision) || raw.policyRef.revision <= 0

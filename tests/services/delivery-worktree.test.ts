@@ -46,13 +46,30 @@ describe('prepareDeliveryWorktree', () => {
       handoffMetadata: { branch: 'feature/task-1' } })).toThrow(/completed source D commit/);
   });
 
+  it('isolates checkout probes from inherited Git directory overrides', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-env-')));
+    const previous = process.env.GIT_DIR;
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      process.env.GIT_DIR = join(root, 'foreign.git');
+      await expect(prepareDeliveryWorktree({
+        chainId: 'ch_env', taskId: 't_env', repoDir, chainWorkspaceDir: repoDir,
+        storageDir: join(root, 'storage'), baseSha, sourceTaskId: null,
+      })).resolves.toMatchObject({ repoDir, worktreeDir: repoDir, branch: 'main', baseSha });
+    } finally {
+      if (previous === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('binds the current clean checkout and safely adopts a concurrent retry', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-')));
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const storageDir = join(root, 'storage');
       const input = {
-        chainId: 'ch_test', taskId: 't_test', repoDir, storageDir, baseSha, sourceTaskId: null,
+        chainId: 'ch_test', taskId: 't_test', repoDir, chainWorkspaceDir: repoDir, storageDir, baseSha, sourceTaskId: null,
       };
       const [first, concurrent] = await Promise.all([
         prepareDeliveryWorktree(input),
@@ -85,19 +102,19 @@ describe('prepareDeliveryWorktree', () => {
       };
       const fields = await prepareDeliveryWorktree({
         chainId: target.chainId, taskId: target.taskId,
-        repoDir, storageDir, baseSha, sourceTaskId: null,
+        repoDir, chainWorkspaceDir: repoDir, storageDir, baseSha, sourceTaskId: null,
       });
       const anchor = { ...fields, identity, chainId: target.chainId, taskId: target.taskId };
       // A tracked edit changes the delivered code and must block the binding.
       writeFileSync(join(fields.worktreeDir, 'README.md'), 'in progress\n');
       await expect(prepareDeliveryWorktree({ chainId: target.chainId, taskId: target.taskId,
-        repoDir, storageDir, baseSha, sourceTaskId: null })).rejects.toThrow(/dirty/);
+        repoDir, chainWorkspaceDir: repoDir, storageDir, baseSha, sourceTaskId: null })).rejects.toThrow(/dirty/);
       // Restore the checkout instead of committing: the anchor binds to the
       // approved base commit, so a new commit would move HEAD away from it.
       git(repoDir, 'checkout', '--', 'README.md');
       await expect(prepareDeliveryWorktree({
         chainId: target.chainId, taskId: target.taskId,
-        repoDir, storageDir, baseSha, sourceTaskId: null,
+        repoDir, chainWorkspaceDir: repoDir, storageDir, baseSha, sourceTaskId: null,
         existingAnchor: { ...anchor, branch: 'dsh-swarm/forged' },
       })).rejects.toThrow(/persisted delivery worktree anchor mismatch/);
     } finally {
@@ -105,21 +122,43 @@ describe('prepareDeliveryWorktree', () => {
     }
   });
 
-  it('accepts an explicitly selected worktree only under the repository .worktree directory', async () => {
+  it('accepts an explicitly selected worktree inside the chain workspace and rejects one outside', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-in-repo-')));
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
-      const worktreeDir = join(repoDir, '.worktree', 'task-1');
-      mkdirSync(join(repoDir, '.worktree'), { recursive: true });
+      // The execution worktree may live at any path inside the chain
+      // workspace; the historical <repo>/.worktree/<name> layout is no
+      // longer the only accepted shape.
+      const worktreeDir = join(repoDir, 'containers', 'task-1');
+      mkdirSync(join(repoDir, 'containers'), { recursive: true });
       git(repoDir, 'worktree', 'add', '--quiet', '-b', 'feature/task-1', worktreeDir, baseSha);
       await expect(prepareDeliveryWorktree({ chainId: 'ch_iso', taskId: 't_iso', repoDir,
-        targetBranch: 'feature/task-1', executionMode: 'in-repo-worktree', executionDirectory: worktreeDir,
-        storageDir: join(root, 'storage'), baseSha, sourceTaskId: null })).resolves.toMatchObject({
+        chainWorkspaceDir: repoDir, targetBranch: 'feature/task-1', executionMode: 'in-repo-worktree',
+        executionDirectory: worktreeDir, storageDir: join(root, 'storage'), baseSha, sourceTaskId: null }))
+        .resolves.toMatchObject({
           worktreeDir: realpathSync(worktreeDir), branch: 'feature/task-1', executionMode: 'in-repo-worktree',
         });
+      // Checkout mode may also bind a registered linked worktree inside the
+      // workspace instead of the repository root itself.
+      const nestedDir = join(repoDir, 'nested', 'delivery');
+      mkdirSync(join(repoDir, 'nested'), { recursive: true });
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'feature/nested', nestedDir, baseSha);
+      await expect(prepareDeliveryWorktree({ chainId: 'ch_nested', taskId: 't_nested', repoDir,
+        chainWorkspaceDir: repoDir, targetBranch: 'feature/nested', executionMode: 'checkout',
+        executionDirectory: nestedDir, storageDir: join(root, 'storage'), baseSha, sourceTaskId: null }))
+        .resolves.toMatchObject({ worktreeDir: realpathSync(nestedDir), branch: 'feature/nested' });
+      // A registered worktree outside the chain workspace is refused even
+      // though it belongs to the same repository, in both execution modes.
+      const outsideDir = join(root, 'outside-wt');
+      git(repoDir, 'worktree', 'add', '--quiet', '-b', 'feature/outside', outsideDir, baseSha);
       await expect(prepareDeliveryWorktree({ chainId: 'ch_iso2', taskId: 't_iso2', repoDir,
-        targetBranch: 'feature/task-1', executionMode: 'in-repo-worktree', executionDirectory: join(root, 'outside'),
-        storageDir: join(root, 'storage2'), baseSha, sourceTaskId: null })).rejects.toThrow(/\.worktree/);
+        chainWorkspaceDir: repoDir, targetBranch: 'feature/outside', executionMode: 'in-repo-worktree',
+        executionDirectory: outsideDir, storageDir: join(root, 'storage2'), baseSha, sourceTaskId: null }))
+        .rejects.toThrow(/inside the chain workspace/);
+      await expect(prepareDeliveryWorktree({ chainId: 'ch_iso3', taskId: 't_iso3', repoDir,
+        chainWorkspaceDir: repoDir, targetBranch: 'feature/outside', executionMode: 'checkout',
+        executionDirectory: outsideDir, storageDir: join(root, 'storage3'), baseSha, sourceTaskId: null }))
+        .rejects.toThrow(/inside the chain workspace/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -148,7 +187,8 @@ esac
 exec ${JSON.stringify(realGit)} "$@"
 `, { mode: 0o755 });
       process.env.PATH = binDir + ':' + (previousPath ?? '');
-      const input = { chainId: 'ch_wait', taskId: 't_wait', repoDir, storageDir: join(root, 'storage'), baseSha, sourceTaskId: null };
+      const input = { chainId: 'ch_wait', taskId: 't_wait', repoDir, chainWorkspaceDir: repoDir,
+        storageDir: join(root, 'storage'), baseSha, sourceTaskId: null };
       active = prepareDeliveryWorktree(input).then(value => value, error => error);
       await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: 5000, interval: 10 });
       const controller = new AbortController();
@@ -188,7 +228,7 @@ exec ${JSON.stringify(realGit)} "$@"
       controller.abort();
 
       await expect(prepareDeliveryWorktree({
-        chainId: 'ch_cancel', taskId: 't_cancel', repoDir, storageDir, baseSha,
+        chainId: 'ch_cancel', taskId: 't_cancel', repoDir, chainWorkspaceDir: repoDir, storageDir, baseSha,
         sourceTaskId: null, signal: controller.signal,
       })).rejects.toThrow(/delivery worktree preparation cancelled/);
       expect(existsSync(storageDir)).toBe(false);
@@ -197,14 +237,65 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   });
 
+  it('stops a cancelled Git command on win32 through taskkill instead of rejecting process-group cancellation', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-win32-')));
+    const release = join(root, 'release');
+    const binDir = join(root, 'bin');
+    const previousPath = process.env.PATH;
+    const originalPlatform = process.platform;
+    const setPlatform = (platform: NodeJS.Platform): void => {
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    };
+    let pending: Promise<unknown> | undefined;
+    try {
+      const { repoDir, baseSha } = fixtureRepo(root);
+      const entered = join(root, 'entered');
+      // Hold the Git status probe so the abort lands while the command runs.
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, 'git'), `#!/bin/sh
+case "$*" in
+  *status*)
+    printf ready > ${JSON.stringify(entered)}
+    while [ ! -f ${JSON.stringify(release)} ]; do /bin/sleep 0.05; done
+    ;;
+esac
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+      process.env.PATH = binDir + ':' + (previousPath ?? '');
+      setPlatform('win32');
+      const controller = new AbortController();
+      pending = prepareDeliveryWorktree({
+        chainId: 'ch_win32', taskId: 't_win32', repoDir, chainWorkspaceDir: repoDir,
+        storageDir: join(root, 'storage'), baseSha, sourceTaskId: null, signal: controller.signal,
+      }).then(value => value, error => error);
+      await vi.waitFor(() => expect(existsSync(entered)).toBe(true), { timeout: 5000, interval: 10 });
+      controller.abort();
+      const failure = await pending as Error;
+      expect(failure).toBeInstanceOf(Error);
+      // The win32 stop path must surface the cancellation reason, never the
+      // removed "unsupported process-group cancellation" rejection.
+      expect(failure.message).toMatch(/delivery worktree preparation cancelled/);
+      expect(failure.message).not.toMatch(/process-group/);
+    } finally {
+      setPlatform(originalPlatform);
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      writeFileSync(release, 'release');
+      await Promise.allSettled([pending].filter((promise): promise is Promise<unknown> => !!promise));
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000);
+
   it('binds a rework delivery to the source delivery directory that holds its base commit', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'delivery-worktree-rework-')));
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const storageDir = join(root, 'storage');
       // The source D delivery committed its work on a feature branch; the
-      // approved checkout stays at the policy baseline.
-      const sourceDir = join(root, 'source-delivery');
+      // approved checkout stays at the policy baseline. The source delivery
+      // worktree lives inside the chain workspace, like every delivery.
+      const sourceDir = join(repoDir, 'source-delivery');
       git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
       writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
       git(sourceDir, 'add', 'feature.ts');
@@ -214,7 +305,7 @@ exec ${JSON.stringify(realGit)} "$@"
       expect(git(repoDir, 'rev-parse', 'HEAD')).toBe(baseSha);
 
       const fields = await prepareDeliveryWorktree({
-        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, chainWorkspaceDir: repoDir, storageDir,
         baseSha: sourceCommit, sourceTaskId: 't_source',
         executionDirectory: sourceDir,
       });
@@ -234,7 +325,7 @@ exec ${JSON.stringify(realGit)} "$@"
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const storageDir = join(root, 'storage');
-      const sourceDir = join(root, 'source-delivery');
+      const sourceDir = join(repoDir, 'source-delivery');
       git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
       writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
       git(sourceDir, 'add', 'feature.ts');
@@ -242,7 +333,7 @@ exec ${JSON.stringify(realGit)} "$@"
       const sourceCommit = git(sourceDir, 'rev-parse', 'HEAD');
 
       await expect(prepareDeliveryWorktree({
-        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, chainWorkspaceDir: repoDir, storageDir,
         baseSha: sourceCommit, sourceTaskId: 't_source',
         executionDirectory: repoDir,
       })).rejects.toThrow(/not at the approved base commit/);
@@ -256,7 +347,7 @@ exec ${JSON.stringify(realGit)} "$@"
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const storageDir = join(root, 'storage');
-      const sourceDir = join(root, 'source-delivery');
+      const sourceDir = join(repoDir, 'source-delivery');
       git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
       writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
       git(sourceDir, 'add', 'feature.ts');
@@ -266,7 +357,7 @@ exec ${JSON.stringify(realGit)} "$@"
       writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = false;\n');
 
       await expect(prepareDeliveryWorktree({
-        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, chainWorkspaceDir: repoDir, storageDir,
         baseSha: sourceCommit, sourceTaskId: 't_source',
         executionDirectory: sourceDir,
       })).rejects.toThrow(/dirty/);
@@ -280,7 +371,7 @@ exec ${JSON.stringify(realGit)} "$@"
     try {
       const { repoDir, baseSha } = fixtureRepo(root);
       const storageDir = join(root, 'storage');
-      const sourceDir = join(root, 'source-delivery');
+      const sourceDir = join(repoDir, 'source-delivery');
       git(repoDir, 'worktree', 'add', '--quiet', '-b', 'dsh-swarm/source', '--', sourceDir, baseSha);
       writeFileSync(join(sourceDir, 'feature.ts'), 'export const feature = true;\n');
       git(sourceDir, 'add', 'feature.ts');
@@ -291,7 +382,7 @@ exec ${JSON.stringify(realGit)} "$@"
       writeFileSync(join(sourceDir, 'checklist.md'), 'checklist\n');
 
       const fields = await prepareDeliveryWorktree({
-        chainId: 'ch_rework', taskId: 't_rework', repoDir, storageDir,
+        chainId: 'ch_rework', taskId: 't_rework', repoDir, chainWorkspaceDir: repoDir, storageDir,
         baseSha: sourceCommit, sourceTaskId: 't_source',
         executionDirectory: sourceDir,
       });

@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { canonicalDigest, type ContractArtifactStore } from '../../src/domain/execution-contract.js';
 import { buildPlanningPolicyCandidate } from '../../src/domain/planning-policy-candidate.js';
 import type { PlanningChecklist } from '../../src/domain/planning-checklist.js';
-import { requestPlanningStart, verifyPlanningStart, matchesPlanningStart } from '../../src/services/planning-start-confirmation.js';
+import { inspectPlanningStart, requestPlanningStart, verifyPlanningStart, matchesPlanningStart } from '../../src/services/planning-start-confirmation.js';
 import { requestV2ChainAcceptance } from '../../src/services/v2-chain-acceptance.js';
 import type { V2AcceptanceJournalRecord } from '../../src/domain/planning-journal.js';
 import { handleOpenspecRoute, OPENSPEC_FIRST_CARD } from '../../src/routes/prefix-router.js';
@@ -13,7 +13,7 @@ import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js
 import { mkdtempSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { V2_ACCEPTANCE_TTL_MS } from '../../src/domain/execution-contract-version.js';
 
 function fixture() {
@@ -32,6 +32,55 @@ function fixture() {
   const checklist: PlanningChecklist = { status: 'draft', requirementName: 'Docs', targetBranch: 'feature/docs', spec: { problem: 'Explain', solution: 'Write docs', user_stories: ['Read docs'], impl_decisions: [], testing: 'Review docs', out_of_scope: 'Code' }, manifest: { repo: { localPath: repoDir, dirtyFiles: [] }, files: [] }, clarifications: [{ q: 'Scope?', a: 'Documentation only' }], doubts: [], sources: [{ type: '其他', url: '', note: 'User request' }], prdCollection: [], tddPlan: { version: 1, mode: 'tdd', docsOnly: true }, capabilities };
   return { objects, store, checklist, repoDir, checklistRef: 'projects/repo/checklists/docs.md', sessionId: 'root', policyCandidate: buildPlanningPolicyCandidate(checklist, null), impact: { tddPlan: checklist.tddPlan, tddPreflight: { ok: true, baseline: null, scope: null, source: { ok: true, path: null, anchor: null } }, runnerScanArtifact: null, capabilities, capabilityActions: [], targetBranch: checklist.targetBranch }, execution: { agent: {}, signal: new AbortController().signal } };
 }
+
+it('checks every live base before approval and accepts the corrected multi-repository draft', async () => {
+  const f = fixture();
+  const second = fixture();
+  const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
+  const run = (baseBranch: string) => {
+    const checklist: PlanningChecklist = { ...f.checklist, targetRepos: [
+      { role: 'primary', path: f.repoDir, baseBranch: 'feature/docs', targetBranch: 'feature/docs', mergeTarget: null, baselineSha: null },
+      { role: 'additional', path: second.repoDir, baseBranch, targetBranch: baseBranch, mergeTarget: null, baselineSha: null },
+    ] };
+    return requestPlanningStart({ ...f, checklist, policyCandidate: buildPlanningPolicyCandidate(checklist, null, [null]), userQuestions: { ask } });
+  };
+  expect(await run('wrong')).toEqual({ ok: false, reason: 'planning-branch-changed' });
+  expect(ask).not.toHaveBeenCalled();
+  const result = await run('feature/docs');
+  if (!result.ok) throw new Error(result.reason);
+  expect(await verifyPlanningStart({ ...f, startRef: result.startRef, checklist: result.checklist })).not.toBeNull();
+  expect(ask).toHaveBeenCalledTimes(1);
+});
+
+it('rejects a moved secondary HEAD on the same branch before approval and on receipt replay', async () => {
+  const f = fixture();
+  const other = fixture();
+  const head = (repo: string) => execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const move = () => execFileSync('git', ['-C', other.repoDir, 'commit', '-q', '--allow-empty', '-m', 'new baseline']);
+  const ask = vi.fn(async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }));
+  const run = (sha: string) => {
+    const checklist: PlanningChecklist = { ...f.checklist, targetRepos: [
+      { role: 'primary', path: f.repoDir, baseBranch: 'feature/docs', targetBranch: 'feature/docs', mergeTarget: null, baselineSha: head(f.repoDir) },
+      { role: 'additional', path: other.repoDir, baseBranch: 'feature/docs', targetBranch: 'feature/docs', mergeTarget: null, baselineSha: sha },
+    ] };
+    return requestPlanningStart({ ...f, checklist, policyCandidate: buildPlanningPolicyCandidate(checklist, head(f.repoDir), [sha]), userQuestions: { ask } });
+  };
+  try {
+    const stale = head(other.repoDir);
+    move();
+    expect(await run(stale)).toMatchObject({ ok: false, reason: 'planning-baseline-review-required' });
+    expect(ask).not.toHaveBeenCalled();
+    const accepted = await run(head(other.repoDir));
+    if (!accepted.ok) throw Error(accepted.reason);
+    const replay = () => verifyPlanningStart({ ...f, startRef: accepted.startRef, checklist: accepted.checklist });
+    expect(await replay()).not.toBeNull();
+    move();
+    expect(await replay()).toBeNull();
+    expect(await run(head(other.repoDir))).toMatchObject({ ok: true });
+  } finally {
+    for (const { repoDir } of [f, other]) rmSync(repoDir, { recursive: true, force: true });
+  }
+});
 
 it('records one actual start decision and reconstructs only matching trusted evidence', async () => {
   const f = fixture();
@@ -65,6 +114,51 @@ it('records one actual start decision and reconstructs only matching trusted evi
   expect(matchesPlanningStart({ ...proof! }, {} as never)).toBe(false);
   expect(await verifyPlanningStart({ ...f, sessionId: 'other', startRef: result.startRef, checklist: result.checklist })).toBeNull();
   expect(await verifyPlanningStart({ ...f, startRef: result.startRef, checklist: { ...result.checklist, spec: { ...result.checklist.spec, testing: 'Changed' } } })).toBeNull();
+});
+
+it('distinguishes broken approvals from session and checklist drift, then restores only the exact original', async () => {
+  const f = fixture();
+  try {
+    const result = await requestPlanningStart({ ...f, userQuestions: { ask: async () => ({
+      answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }],
+    }) } });
+    if (!result.ok) throw new Error(result.reason);
+    const input = { ...f, startRef: result.startRef, checklist: result.checklist };
+    const original = f.objects.get(result.startRef.path);
+    f.objects.delete(result.startRef.path);
+    expect(await inspectPlanningStart(input)).toEqual({ failure: 'artifact-unavailable' });
+    f.objects.set(result.startRef.path, { changed: true });
+    expect(await inspectPlanningStart(input)).toEqual({ failure: 'artifact-invalid' });
+    f.objects.set(result.startRef.path, original);
+    expect(await inspectPlanningStart({ ...input, checklistRef: 'other' })).toEqual({ failure: 'ref-mismatch' });
+    expect(await inspectPlanningStart({ ...input, sessionId: 'other' })).toEqual({ failure: 'session-mismatch' });
+    for (const targetBranch of [null, 'other']) {
+      const checklist = { ...result.checklist, targetBranch } as PlanningChecklist;
+      expect(await inspectPlanningStart({ ...input, checklist })).toEqual({ failure: 'checkpoint-mismatch' });
+    }
+    expect(await verifyPlanningStart(input)).not.toBeNull();
+  } finally { rmSync(f.repoDir, { recursive: true, force: true }); }
+});
+
+it('matches a start proof for a child repo workspace but never an unrelated one', async () => {
+  const f = fixture();
+  const result = await requestPlanningStart({ ...f, userQuestions: { ask: async () => ({ answers: [{ id: 'planning-policy-approval', selected: ['确认清单并开工'] }] }) } });
+  if (!result.ok) throw new Error(result.reason);
+  const proof = await verifyPlanningStart({ ...f, startRef: result.startRef, checklist: result.checklist });
+  if (!proof) throw new Error('missing start proof');
+  const binding = {
+    sessionId: f.sessionId,
+    repoDir: f.repoDir,
+    workspaceDir: dirname(f.repoDir),
+    checklistIdentity: { ref: f.checklistRef, digest: proof.checklistDigest },
+    requestText: 'Start',
+    policyRef: result.checklist.executionContract!.policy.ref,
+    policyDigest: proof.policyDigest,
+    approvalDigest: proof.approvalDigest,
+    artifactIdentity: proof.artifactIdentity,
+  };
+  expect(matchesPlanningStart(proof, binding)).toBe(true);
+  expect(matchesPlanningStart(proof, { ...binding, workspaceDir: '/elsewhere/workspace' })).toBe(false);
 });
 
 it('retains the input draft and creates no approval on cancellation', async () => {

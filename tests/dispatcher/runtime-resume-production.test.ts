@@ -192,7 +192,7 @@ describe('runtime pre-step activation', () => {
     expect(after.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
   });
 
-  it('explains the board continuation route when ordinary chat reaches a settled attempt', async () => {
+  it('allows interrupted chat and read tools without reopening or executing the card', async () => {
     const runtime = await runtimeSetup();
     await runtime.service.interruptRuntime(runtime.identity, {
       id: 'user-stopped', identity: runtime.identity, target: runtime.identity.target,
@@ -204,11 +204,25 @@ describe('runtime pre-step activation', () => {
       agent: runtime.agent, turn: 2, step: 1, signal: new AbortController().signal,
       messages: [{ id: 'question', role: 'user', source: { kind: 'user', rpcId: 'rpc' },
         content: [{ type: 'text', text: '为什么停止？' }] }],
-    }, async () => ({ kind: 'enter', messages: [] }))).rejects.toThrow(/terminal-attempt/);
-    expect(cancel).toHaveBeenCalledWith(
-      { kind: 'hook', reason: '本轮执行已结束；继续执行请使用本卡看板的「继续」。' },
-      { keepInbox: false },
-    );
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const exec = { agent: runtime.agent, signal: new AbortController().signal, callId: 'paused', arguments: {} };
+    const next = vi.fn(async () => ({ isError: false, value: {}, content: [] }));
+    await expect(execute({ ...exec, name: 'kanban_chain' }, next)).resolves.toMatchObject({ isError: false });
+    for (const name of ['kanban_complete', 'bash', 'write']) {
+      await expect(execute({ ...exec, name }, next)).rejects.toThrow(/中断/);
+    }
+    expect(next).toHaveBeenCalledTimes(1);
+    await expect(runtime.preStep({ agent: runtime.agent, turn: 2, step: 2, signal: new AbortController().signal,
+      messages: [] }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    await expect(runtime.preStep({ agent: runtime.agent, turn: 3, step: 1, signal: new AbortController().signal,
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '再解释一下' }] }],
+    }, async () => ({ kind: 'enter', messages: [] }))).resolves.toMatchObject({ kind: 'enter' });
+    expect(cancel).not.toHaveBeenCalled();
+    const state = runtime.service.snapshotSync();
+    expect(state.tasks.get(runtime.task.id)?.status).toBe('interrupted');
+    expect(state.runtime.continueReceipts.size).toBe(0);
+    expect(state.runtime.attempts.get(runtimeAttemptKey(runtime.identity))?.status).toBe('settled');
   });
   it('continues conversation after a completed task without reopening the attempt', async () => {
     const runtime = await runtimeSetup();

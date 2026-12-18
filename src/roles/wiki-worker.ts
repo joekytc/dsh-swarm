@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Task } from '../domain/types.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import { buildRepoSlug } from '../domain/memory.js';
+import { chainRepoSlug } from '../domain/memory.js';
 import { assertAllowedWikiPagePath } from '../wiki/page-path.js';
 import { publicationKbUrl } from '../domain/delivery-contract.js';
 import { contractW3PublicationBlockers } from '../domain/review-target.js';
@@ -132,7 +132,7 @@ export class WikiWorker {
     if (!isWorkspaceSource(workspaceOf(task.chainId, task.id), sourceRef, false)) throw new Error('syncToWiki source outside workspace: ' + sourceRef);
     const content = readFileSync(sourceRef, 'utf8'); // 原汁原味：不压缩不蒸馏
     const prefix = typeof this.cfg.pagePrefix === 'function' ? this.cfg.pagePrefix() : this.cfg.pagePrefix;
-    const pagePath = `${prefix}${buildRepoSlug(chain.workspaceDir)}/${task.chainId}/${task.id}.md`;
+    const pagePath = `${prefix}${chainRepoSlug(state, task.chainId, chain.workspaceDir)}/${task.chainId}/${task.id}.md`;
     assertAllowedWikiPagePath(pagePath, prefix);
     await this.wiki.write(pagePath, content);
     return { kb_url: publicationKbUrl('remote', this.wiki.baseUrl, pagePath), page_path: pagePath };

@@ -59,6 +59,12 @@ export function canonical(path: string): string {
   return realpathSync(path);
 }
 
+export function samePath(left: string, right: string): boolean {
+  if (left === right) return true;
+  try { return canonical(left) === canonical(right); }
+  catch { return resolve(left) === resolve(right); }
+}
+
 export function commonGitDir(path: string, git: GitRun): string {
   const common = safeRun(git, ['rev-parse', '--git-common-dir'], path);
   return canonical(resolve(path, common));

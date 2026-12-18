@@ -206,6 +206,108 @@ describe('resolvePlanningRepoTarget', () => {
     }
   });
 
+  it('binds the alphabetically first child Git repository of a greenfield workspace', () => {
+    const base = makeTempDir('planning-target-greenfield-children-');
+    const workspace = join(base, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const bRepo = join(workspace, 'b-repo');
+    const aRepo = join(workspace, 'a-repo');
+    mkdirSync(bRepo);
+    mkdirSync(aRepo);
+    mkdirSync(join(workspace, 'plain'));
+    initRepo(bRepo);
+    initRepo(aRepo);
+
+    expect(resolvePlanningRepoTarget(workspace)).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(aRepo), targetType: 'git',
+    });
+  });
+
+  it('accepts an explicitly requested child repository that is not alphabetically first', () => {
+    const base = makeTempDir('planning-target-greenfield-explicit-');
+    const workspace = join(base, 'workspace');
+    const aRepo = join(workspace, 'a-repo');
+    const bRepo = join(workspace, 'b-repo');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(aRepo);
+    mkdirSync(bRepo);
+    initRepo(aRepo);
+    initRepo(bRepo);
+
+    expect(resolvePlanningRepoTarget(workspace, bRepo)).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(bRepo), targetType: 'git',
+    });
+    expect(resolvePlanningRepoTarget(workspace, aRepo)).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(aRepo), targetType: 'git',
+    });
+  });
+
+  it('rejects an explicit path that is a nested Git repository rather than an immediate child', () => {
+    const base = makeTempDir('planning-target-greenfield-nested-');
+    const workspace = join(base, 'workspace');
+    const outerRepo = join(workspace, 'outer-repo');
+    const nestedRepo = join(outerRepo, 'nested-repo');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(nestedRepo, { recursive: true });
+    initRepo(outerRepo);
+    initRepo(nestedRepo);
+
+    const result = resolvePlanningRepoTarget(workspace, nestedRepo);
+    expect(result.kind).toBe('rejected');
+    if (result.kind === 'rejected') {
+      expect(result.code).toBe('workspace-mismatch');
+      expect(result.expectedPath).toBe(realpathSync(outerRepo));
+    }
+  });
+
+  it('treats an explicit workspace path as the deterministic fallback when child repositories exist', () => {
+    const base = makeTempDir('planning-target-greenfield-workspace-path-');
+    const workspace = join(base, 'workspace');
+    const aRepo = join(workspace, 'a-repo');
+    const bRepo = join(workspace, 'b-repo');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(aRepo);
+    mkdirSync(bRepo);
+    initRepo(bRepo);
+    initRepo(aRepo);
+
+    expect(resolvePlanningRepoTarget(workspace, workspace)).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(aRepo), targetType: 'git',
+    });
+  });
+
+  it('keeps a greenfield workspace when no immediate child directory is a Git repository', () => {
+    const base = makeTempDir('planning-target-greenfield-no-child-');
+    const workspace = join(base, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const nested = join(workspace, 'nested');
+    mkdirSync(join(nested, 'inner-repo'), { recursive: true });
+    initRepo(join(nested, 'inner-repo'));
+    mkdirSync(join(workspace, 'plain'));
+    writeFileSync(join(workspace, 'README.md'), 'no child repo', 'utf8');
+
+    expect(resolvePlanningRepoTarget(workspace)).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(workspace), targetType: 'greenfield',
+    });
+  });
+
+  it('resolves the same child Git repository on repeated runs', () => {
+    const base = makeTempDir('planning-target-greenfield-stable-');
+    const workspace = join(base, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(workspace, 'z-repo'));
+    mkdirSync(join(workspace, 'y-repo'));
+    initRepo(join(workspace, 'z-repo'));
+    initRepo(join(workspace, 'y-repo'));
+
+    const first = resolvePlanningRepoTarget(workspace);
+    const second = resolvePlanningRepoTarget(workspace);
+    expect(first).toEqual(second);
+    expect(first).toMatchObject({
+      kind: 'resolved', targetDir: realpathSync(join(workspace, 'y-repo')), targetType: 'git',
+    });
+  });
+
   it('fails closed on an unexpected Git root probe error', () => {
     const base = makeTempDir('planning-target-git-error-');
     const workspace = join(base, 'workspace');

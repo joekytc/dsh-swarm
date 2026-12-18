@@ -4,9 +4,10 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { canonicalizeAuthorizationPath, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from './worktree-binding.js';
 import { KanbanService } from '../domain/kanban-service.js';
+import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { FileEventStore } from '../domain/event-store.js';
 import { PlanningScanJournal } from './planning-scan-journal.js';
 import { resolveReviewDeliveryContext } from '../dispatcher/contract-view.js';
@@ -28,13 +29,14 @@ import {
   type RunRecord,
   type Versioned,
 } from '../domain/execution-contract.js';
-import { resolveContract } from '../domain/contract-policy.js';
-import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
+import { currentReviewDeliveryCommit, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
 import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
 import type { GetToolCaller } from '../tools/tool-caller.js';
 import { buildContractTools } from '../tools/contract-tools.js';
+import { brandScopedTool, registerScopedToolIdempotent } from '../roles/scoped-tool-registration.js';
 import {
   createContractProductionExecution,
   type ContractProductionInput,
@@ -247,47 +249,30 @@ export class KanbanProvider extends Service {
       const automated = plan?.body.items.filter(item => item.method === 'automated') ?? [];
       const docsOnly = !!plan?.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
       if (docsOnly) {
-        const verified = new Map(
-          [...(state.contracts?.docsVerifications.values() ?? [])]
-            .filter(record => record.chainId === task.chainId
-              && record.taskId === sourceD?.id
-              && record.category === 'satisfied')
-            .map(record => [record.itemId, record]),
-        );
-        const handoff = state.handoffs.get(sourceD?.id ?? '');
-        const commitHash = handoff?.metadata?.['commit_hash'];
-        const missing = plan!.body.items.filter(item =>
-          verified.get(item.id)?.commitHash !== commitHash);
-        if (sourceD?.status !== 'done' || typeof commitHash !== 'string'
-          || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commitHash) || missing.length > 0) {
+        const handoff = sourceD && state.handoffs.get(sourceD.id);
+        const policy = active && state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+        const deliveries = sourceD && policy && handoff && gateDeliveries(state, sourceD, policy.body, handoff);
+        if (sourceD?.status !== 'done' || !active?.planRef || !deliveries
+          || currentReviewDeliveryCommit(state, task.chainId, sourceD.id, active.policyRef, active.planRef) !== deliveries[0]!.commitHash) {
           return {
-            ok: false,
-            kind: 'needs-evidence',
-            code: 'delivery-target-unavailable',
-            paths: ['taskId'],
-            evidenceRefs: [],
+            ok: false, kind: 'needs-evidence', code: 'delivery-target-unavailable', paths: ['taskId'], evidenceRefs: [],
             nextAction: 'Restore one completed same-chain D and current docs verification for every active docs-only item',
           };
         }
-        const repo = resolveTargetRepoDir(sourceD, state);
-        const worktree = handoff?.metadata?.['worktree_dir'];
-        const branch = handoff?.metadata?.['branch'];
-        const policy = active && state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
-        const binding = repo.kind === 'resolved' && typeof worktree === 'string' && policy
-          ? await checkRegisteredWorktree({ targetRepoDir: repo.repoDir, worktreeDir: worktree,
-            targetBranch: policy.body.repo.targetBranch }) : null;
-        const head = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['rev-parse', 'HEAD']) : null;
-        // Tracked changes alter the delivered code; untracked files (the P
-        // checklist copy) are not part of the commit and carry their own
-        // verification.
-        const status = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=no']) : null;
-        if (!active?.planRef || currentReviewDeliveryCommit(state, task.chainId, sourceD.id, active.policyRef, active.planRef) !== commitHash
-          || binding?.kind !== 'registered' || binding.workdir !== worktree || binding.branch !== branch
-          || head?.code !== 0 || head.stdout.trim() !== commitHash || status?.code !== 0 || status.stdout.length > 0) {
-          return {
-            ok: false, kind: 'needs-evidence', code: 'review-current-input-mismatch', paths: ['worktree'],
-            evidenceRefs: [], nextAction: 'Restore the delivered commit and a clean registered worktree before reviewing',
-          };
+        const target = resolveTargetRepoDir(sourceD, state);
+        for (const { repo, worktreeDir, branch, commitHash } of deliveries) {
+          const binding = target.kind === 'resolved'
+            ? await checkRegisteredWorktree({ ...repo, targetRepoDir: repo.repoDir, worktreeDir }) : null;
+          const head = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['rev-parse', 'HEAD']) : null;
+          // Untracked files (e.g. the P checklist) are outside the reviewed commit.
+          const status = binding?.kind === 'registered' ? await probeGit(binding.workdir, ['status', '--porcelain=v1', '--untracked-files=no']) : null;
+          if (binding?.kind !== 'registered' || binding.workdir !== worktreeDir || binding.branch !== branch
+            || head?.code !== 0 || head.stdout.trim() !== commitHash || status?.code !== 0 || status.stdout.length > 0) {
+            return {
+              ok: false, kind: 'needs-evidence', code: 'review-current-input-mismatch', paths: ['worktree'],
+              evidenceRefs: [], nextAction: 'Restore the delivered commit and a clean registered worktree before reviewing',
+            };
+          }
         }
         return null;
       }
@@ -380,7 +365,7 @@ export class KanbanProvider extends Service {
         return artifacts.readOutput(runId, stream, ref);
       },
     });
-    for (const tool of contractTools) registry.register(tool);
+    for (const tool of contractTools) registerScopedToolIdempotent(agentCtx, registry, brandScopedTool(tool as object, { role, taskId }));
   }
 
   private async evaluateGateV2(
@@ -406,9 +391,16 @@ export class KanbanProvider extends Service {
         nextAction: 'Refresh the current contract and resubmit the completion request',
       } };
     }
+    const deliveries = gateDeliveries(state, task, resolved.value.policy.body, handoff, context);
+    if (!deliveries) {
+      return { run: null, outcome: {
+        ok: false, kind: 'correctable', code: 'delivery-binding-mismatch', paths: ['worktree_dir', 'additional_deliveries'], evidenceRefs: [],
+        nextAction: 'Submit each approved repository in order with its current D anchor, branch and commit',
+      } };
+    }
     const automated = resolved.value.plan.body.items.filter(item => item.method === 'automated');
     if (automated.length === 0) {
-      return this.evaluateDocsOnlyGate(task, context, resolved.value.policy, resolved.value.plan);
+      return this.evaluateDocsOnlyGate(task, context, resolved.value.policy, resolved.value.plan, deliveries);
     }
     const runRefs: string[] = [];
     const semanticUnknowns: string[] = [];
@@ -427,11 +419,12 @@ export class KanbanProvider extends Service {
       }
     }
     for (const item of automated) {
+      const delivery = deliveries[item.repoIndex ?? 0]!;
       const prior = findCurrentRun(contracts!, task, {
         policy: resolved.value.policy,
         plan: resolved.value.plan,
-      }, item.id, context, methodSourcesByItem.get(item.id) ?? null);
-      let run = prior;
+      }, item.id, delivery, methodSourcesByItem.get(item.id) ?? null);
+      let run = prior && await this.verifyCompletionContractInputs(prior) ? prior : null;
       if (!run) {
         for (const obligationId of item.obligationIds) {
           const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
@@ -460,7 +453,7 @@ export class KanbanProvider extends Service {
         }
         let requestedSelection: readonly string[] = item.selection.values;
         if (item.selection.kind === 'patterns' || item.selection.kind === 'discovery') {
-          const discovered = await discoverContractSelection(context.worktreeDir, item.selection.values);
+          const discovered = await discoverContractSelection(delivery.worktreeDir, item.selection.values);
           if (!discovered.ok) {
             return { run: null, outcome: {
               ok: false, kind: 'needs-evidence', code: discovered.code,
@@ -472,10 +465,10 @@ export class KanbanProvider extends Service {
         }
         const execution = await this.contractExecutionForTool({
           taskId: task.id, sessionId: context.sessionId,
-          agentCwd: context.worktreeDir, action: 'd-gate',
+          agentCwd: delivery.worktreeDir, action: 'd-gate',
         });
         const result = await execution.run({
-          requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, context.commitHash),
+          requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, delivery.commitHash),
           chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
           expectedPolicyRef: resolved.value.policy.ref,
           expectedPlanRef: resolved.value.plan.ref,
@@ -532,8 +525,7 @@ export class KanbanProvider extends Service {
         || canonicalDigest(currentActive.planRef) !== canonicalDigest(context.planRef)
         || !currentItem || canonicalDigest(currentItem) !== canonicalDigest(item)
         || current.tasks.get(task.id)?.status !== 'running'
-        || run.before.headSha !== context.commitHash
-        || run.after.headSha !== context.commitHash
+        || !matchesGateDelivery(run, delivery)
         || canonicalDigest(run.before) !== canonicalDigest(run.after)) {
         return { run, outcome: {
           ok: false, kind: 'needs-evidence', code: 'green-binding-stale',
@@ -571,6 +563,7 @@ export class KanbanProvider extends Service {
     context: GateV2HookContext,
     policy: Versioned<PolicyBody>,
     plan: Versioned<PlanBody>,
+    deliveries: readonly GateDelivery[] = [{ ...context, repo: policy.body.repo }],
   ): Promise<GateV2HookResult> {
     const docsOnlyItems = plan.body.items.filter(item => item.method === 'docs-only');
     // Only a plan whose every item — and every approved policy requirement — is
@@ -583,24 +576,29 @@ export class KanbanProvider extends Service {
         nextAction: 'Provide an adopted automated verification item or an approved completion path',
       } };
     }
-    const scope = await this.trustedChangedFiles(task, context);
-    if (!scope) {
-      return { run: null, outcome: {
-        ok: false, kind: 'needs-evidence', code: 'docs-scope-unavailable',
-        paths: ['plan.items'], evidenceRefs: [],
-        nextAction: 'The trusted Git difference of this round could not be determined; bind the delivery to the approved worktree and commit, then resubmit',
-      } };
+    const scopes: { changedFiles: string[]; baseSha: string }[] = [];
+    const outsideScope: string[] = [];
+    for (const [repoIndex, delivery] of deliveries.entries()) {
+      const scope = await this.trustedChangedFiles(task, { ...context, ...delivery }, repoIndex);
+      if (!scope) {
+        return { run: null, outcome: {
+          ok: false, kind: 'needs-evidence', code: 'docs-scope-unavailable',
+          paths: ['plan.items'], evidenceRefs: [],
+          nextAction: 'The trusted Git difference of this round could not be determined; bind the delivery to the approved worktree and commit, then resubmit',
+        } };
+      }
+      const changedFiles = [...scope.files].sort();
+      const approvedFiles = new Set(docsOnlyItems.flatMap(item =>
+        (item.repoIndex ?? 0) === repoIndex && item.selection.kind === 'files' ? item.selection.values : []));
+      outsideScope.push(...changedFiles.filter(file => !approvedFiles.has(file)));
+      scopes.push({ changedFiles, baseSha: scope.baseSha });
     }
-    const changedFiles = [...scope.files].sort();
-    const approvedFiles = [...new Set(docsOnlyItems.flatMap(item =>
-      item.selection.kind === 'files' ? item.selection.values : []))].sort();
-    const docsOnlyApprovedFiles = (items: readonly (typeof docsOnlyItems)[number][]): string[] =>
-      [...new Set(items.flatMap(item =>
-        item.selection.kind === 'files' ? item.selection.values : []))].sort();
-    const outsideScope = changedFiles.filter(file => !approvedFiles.includes(file));
     const evidenceRefs: string[] = [];
     const verificationIds: string[] = [];
     for (const item of docsOnlyItems) {
+      const repoIndex = item.repoIndex ?? 0;
+      const { commitHash } = deliveries[repoIndex]!;
+      const { changedFiles, baseSha } = scopes[repoIndex]!;
       const itemApproved = item.selection.kind === 'files' ? item.selection.values : [];
       const itemChanged = changedFiles.filter(file => itemApproved.includes(file));
       // Only a delivery that stays inside the approved scope earns a durable
@@ -611,7 +609,7 @@ export class KanbanProvider extends Service {
         ? `the delivery changed files outside the approved docs-only scope: ${outsideScope.join(', ')}`
         : `the trusted Git difference stayed inside the approved docs-only scope: ${itemChanged.join(', ') || 'no file change'}`;
       const record: DocsVerificationRecord = {
-        id: `docs-verification:${task.id}:${item.id}:${context.commitHash}`,
+        id: `docs-verification:${task.id}:${item.id}:${commitHash}`,
         chainId: task.chainId,
         taskId: task.id,
         sessionId: task.sessionId,
@@ -622,8 +620,8 @@ export class KanbanProvider extends Service {
         changedFiles,
         approvedFiles: itemApproved,
         expectedAssertions: item.expectedAssertions,
-        commitHash: context.commitHash,
-        baseSha: scope.baseSha,
+        commitHash,
+        baseSha,
         evidenceRefs: [],
         explanation,
       };
@@ -638,8 +636,8 @@ export class KanbanProvider extends Service {
         changedFiles,
         approvedFiles: itemApproved,
         expectedAssertions: item.expectedAssertions,
-        commitHash: context.commitHash,
-        baseSha: scope.baseSha,
+        commitHash,
+        baseSha,
         explanation,
       });
       const stored: DocsVerificationRecord = { ...record, evidenceRefs: [artifact] };
@@ -665,23 +663,21 @@ export class KanbanProvider extends Service {
         const active = current.contracts?.active.get(guard.chainId);
         if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
           || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
-        const currentScope = await this.trustedChangedFiles(task, context);
-        if (!currentScope) return false;
-        const currentChanged = [...currentScope.files].sort();
-        const currentPlan = current.contracts?.plans.get(
-          `${guard.planRef.id}:${guard.planRef.revision}`,
-        );
-        if (!currentPlan) return false;
-        const currentApproved = docsOnlyApprovedFiles(currentPlan.body.items);
-        for (const item of currentPlan.body.items.filter(value => value.method === 'docs-only')) {
-          const record = current.contracts?.docsVerifications.get(
-            `docs-verification:${task.id}:${item.id}:${guard.commitHash}`,
-          );
-          if (!record || record.category !== 'satisfied') return false;
-          if (record.commitHash !== guard.commitHash) return false;
-          if (canonicalDigest(record.changedFiles) !== canonicalDigest(currentChanged)) return false;
+        const currentPlan = current.contracts?.plans.get(`${guard.planRef.id}:${guard.planRef.revision}`);
+        if (!currentPlan || canonicalDigest(currentPlan.body) !== plan.ref.digest
+          || guard.commitHash !== deliveries[0]!.commitHash) return false;
+        for (const [index, delivery] of deliveries.entries()) {
+          const scope = await this.trustedChangedFiles(task, { ...context, ...delivery }, index);
+          if (!scope || scope.baseSha !== scopes[index]!.baseSha
+            || canonicalDigest([...scope.files].sort()) !== canonicalDigest(scopes[index]!.changedFiles)) return false;
         }
-        if (currentChanged.some(file => !currentApproved.includes(file))) return false;
+        for (const [index, item] of docsOnlyItems.entries()) {
+          const repoIndex = item.repoIndex ?? 0;
+          const record = current.contracts?.docsVerifications.get(verificationIds[index]!);
+          if (!record || record.category !== 'satisfied' || record.itemId !== item.id
+            || record.commitHash !== deliveries[repoIndex]!.commitHash || record.baseSha !== scopes[repoIndex]!.baseSha
+            || canonicalDigest(record.changedFiles) !== canonicalDigest(scopes[repoIndex]!.changedFiles)) return false;
+        }
         return true;
       },
     } };
@@ -705,12 +701,12 @@ export class KanbanProvider extends Service {
    * `null` means the difference could not be determined — the caller then
    * refuses the delivery instead of assuming a scope.
    */
-  private async trustedChangedFiles(task: Task, context: GateV2HookContext): Promise<{ files: string[]; baseSha: string } | null> {
+  private async trustedChangedFiles(task: Task, context: GateV2HookContext, repoIndex = 0): Promise<{ files: string[]; baseSha: string } | null> {
     const worktree = context.worktreeDir?.trim();
     if (!worktree) return null;
     const commit = context.commitHash?.trim();
     if (!commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit)) return null;
-    const base = await this.lintDiffBase(task, context);
+    const base = await this.lintDiffBase(task, context, repoIndex);
     if (!base) return null;
     if (this.service.snapshotSync().runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1) {
       // Both assume-unchanged and skip-worktree let Git hide real tracked edits.
@@ -753,7 +749,7 @@ export class KanbanProvider extends Service {
   }
 
   /** Verify the durable worktree binding before deriving this D task's diff base. */
-  private async lintDiffBase(task: Task, context: GateV2HookContext): Promise<string | null> {
+  private async lintDiffBase(task: Task, context: GateV2HookContext, repoIndex = 0): Promise<string | null> {
     const worktree = context.worktreeDir;
     if (!worktree || worktree !== worktree.trim()) return null;
     const state = this.service.snapshotSync();
@@ -762,10 +758,12 @@ export class KanbanProvider extends Service {
     const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
     if (!policy || canonicalDigest(policy.ref) !== canonicalDigest(active.policyRef)) return null;
     if (state.runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion !== 1) {
-      return this.approvedLintBaseline(task, context);
+      return repoIndex === 0 ? this.approvedLintBaseline(task, context) : null;
     }
+    const repo = approvedRepoBindings(policy.body)[repoIndex];
+    if (!repo) return null;
     const storedTask = state.tasks.get(task.id);
-    const anchor = state.runtime.deliveryAnchors.get(task.id);
+    const anchor = deliveryAnchorForRepo(state.runtime, task.id, repo.repoDir);
     if (!storedTask || storedTask.chainId !== task.chainId || storedTask.assignee !== 'd' || storedTask.mode !== 'execute'
       || storedTask.sessionId !== task.sessionId || context.taskId !== task.id || context.taskChainId !== task.chainId
       || context.sessionId !== storedTask.sessionId || !anchor || anchor.chainId !== task.chainId || anchor.taskId !== task.id
@@ -776,14 +774,12 @@ export class KanbanProvider extends Service {
       || anchor.initialFiles.length !== 0
       || anchor.initialStatusSha256 !== createHash('sha256').update('').digest('hex')) return null;
     try {
-      const registered = await checkRegisteredWorktree({
-        targetRepoDir: policy.body.repo.repoDir, worktreeDir: worktree, targetBranch: policy.body.repo.targetBranch,
-      });
+      const registered = await checkRegisteredWorktree({ ...repo, targetRepoDir: repo.repoDir, worktreeDir: worktree });
       if (registered.kind !== 'registered' || registered.branch !== anchor.branch) return null;
-      const binding = await checkWorktreeBinding({ targetRepoDir: policy.body.repo.repoDir, worktreeDir: worktree });
+      const binding = await checkWorktreeBinding({ targetRepoDir: repo.repoDir, worktreeDir: worktree });
       if (binding.kind !== 'bound') return null;
       const [expectedWorktree, expectedCommon, approvedRepo, anchoredRepo] = await Promise.all([
-        realpath(anchor.worktreeDir), realpath(anchor.commonGitDir), realpath(policy.body.repo.repoDir), realpath(anchor.repoDir),
+        realpath(anchor.worktreeDir), realpath(anchor.commonGitDir), realpath(repo.repoDir), realpath(anchor.repoDir),
       ]);
       if (registered.workdir !== expectedWorktree || binding.commonDir !== expectedCommon || approvedRepo !== anchoredRepo) return null;
       return anchor.baseSha;
@@ -795,35 +791,66 @@ export class KanbanProvider extends Service {
 }
 
 
+type GateDelivery = Pick<GateV2HookContext, 'worktreeDir' | 'branch' | 'commitHash'> & { repo: PolicyBody['repo'] };
+
+/** D's candidate handoff is not persisted yet. Never substitute a previous delivery for it. */
+function gateDeliveries(
+  state: BoardState, task: Task, policy: PolicyBody, handoff: Handoff | undefined, primary?: GateV2HookContext,
+): GateDelivery[] | null {
+  const repos = approvedRepoBindings(policy);
+  const entries = handoff?.metadata?.['additional_deliveries'];
+  if (repos.length > 1 && (!Array.isArray(entries) || entries.length !== repos.length - 1)) return null;
+  const deliveries: GateDelivery[] = [];
+  for (const [index, repo] of repos.entries()) {
+    const target = reviewDeliveryTarget(handoff?.metadata, index);
+    const delivery = target ? { worktreeDir: target.worktree, branch: target.branch, commitHash: target.commit }
+      : !handoff && index === 0 ? primary : null;
+    if (!delivery) return null;
+    if (repos.length > 1) {
+      const repoDir = canonicalizeAuthorizationPath(repo.repoDir);
+      const submitted = index === 0 ? repoDir : Array.isArray(entries) && entries[index - 1]?.repo;
+      const anchor = deliveryAnchorForRepo(state.runtime, task.id, repoDir, left => canonicalizeAuthorizationPath(left) === repoDir);
+      if (typeof submitted !== 'string' || canonicalizeAuthorizationPath(submitted) !== repoDir
+        || !anchor?.repoDir || anchor.taskId !== task.id || anchor.chainId !== task.chainId
+        || anchor.identity.sessionId !== task.sessionId || anchor.worktreeDir !== delivery.worktreeDir
+        || anchor.branch !== delivery.branch) return null;
+    }
+    deliveries.push({ ...delivery, repo });
+  }
+  return deliveries;
+}
+
+function matchesGateDelivery(run: RunRecord, delivery: GateDelivery): boolean {
+  return [run.before, run.after].every(code => code.headSha === delivery.commitHash
+    && code.worktreeDir === delivery.worktreeDir && code.branch === delivery.branch
+    && canonicalDigest(code.repo) === canonicalDigest(delivery.repo));
+}
+
 function findCurrentRun(
   contracts: NonNullable<BoardState['contracts']>,
   task: Task,
   resolved: { policy: Versioned<PolicyBody>; plan: Versioned<PlanBody> },
   itemId: string,
-  context: GateV2HookContext,
+  delivery: GateDelivery,
   methodSourceRef: string | null,
 ): RunRecord | null {
   const matches = [...contracts.runs.values()].filter(run =>
     run.chainId === task.chainId && run.taskId === task.id && run.origin === 'd-gate'
     && run.itemId === itemId
     && canonicalDigest(run.policyRef) === canonicalDigest(resolved.policy.ref)
-    && canonicalDigest(run.planRef) === canonicalDigest(resolved.plan.ref)
-    && run.before.worktreeDir === context.worktreeDir
-    && run.before.branch === context.branch
-    && run.before.headSha === context.commitHash
-    && (contracts.pendingRuns.get(run.requestId)?.request.request.methodSourceRef ?? null) === methodSourceRef
-    && run.before.inputDigest === run.after.inputDigest);
-  for (const run of matches.sort((left, right) => right.endedAt - left.endedAt)) {
-    const assessments = [...contracts.assessments.values()]
-      .filter(value => value.runId === run.id);
-    if (assessments.some(assessment => assessment.category === 'stale')) continue;
-    const assessment = assessments[0];
-    // Only a satisfied assessment is current GREEN evidence. An `unknown`
-    // assessment never confirmed an executed case, so it cannot be reused.
-    const item = resolved.plan.body.items.find(value => value.id === itemId);
-    if (assessment && certifiesAssessmentCategory(item?.verificationType, assessment.category)) return run;
-  }
-  return null;
+    && canonicalDigest(run.planRef) === canonicalDigest(resolved.plan.ref));
+  // Use persisted order, as DT does: a newer attempt supersedes an older pass.
+  const run = matches.at(-1);
+  if (!run || !matchesGateDelivery(run, delivery)
+    || (contracts.pendingRuns.get(run.requestId)?.request.request.methodSourceRef ?? null) !== methodSourceRef
+    || canonicalDigest(run.before) !== canonicalDigest(run.after)) return null;
+  const assessments = [...contracts.assessments.values()].filter(value => value.runId === run.id);
+  const assessment = assessments.at(-1);
+  const item = resolved.plan.body.items.find(value => value.id === itemId);
+  return item && canonicalDigest(run.obligationIds) === canonicalDigest(item.obligationIds)
+    && assessment?.producer === 'system-adapter' && assessment.authorSessionId === run.sessionId
+    && !assessments.some(value => value.category === 'stale')
+    && certifiesAssessmentCategory(item.verificationType, assessment.category) ? run : null;
 }
 
 function nextGreenRequestId(

@@ -127,7 +127,7 @@ describe('completed developer session with scripted model output', () => {
     const round = await service.openRuntimeRound(target);
     const identity = await service.reserveRuntimeAttempt(target, round.id);
     const anchor = await prepareDeliveryWorktree({ chainId: chain.id, taskId: d.id, repoDir: repo,
-      storageDir: join(root, 'delivery-storage'), baseSha: baseline, sourceTaskId: null });
+      chainWorkspaceDir: repo, storageDir: join(root, 'delivery-storage'), baseSha: baseline, sourceTaskId: null });
     await service.bindRuntimeDeliveryAnchor(identity, anchor);
     await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
       roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],

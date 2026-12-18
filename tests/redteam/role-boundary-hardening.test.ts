@@ -58,7 +58,7 @@ describe('role boundary execution', () => {
     expect(guard({ name: 'wiki_write', arguments: { pagePath: `projects/${buildRepoSlug(dirs[0]!)}/${own.chainId}/${own.id}.md` }, agent })).toBeUndefined();
   });
 
-  it('interrupted V2 W session reports stale runtime instead of a fake publication capability error', async () => {
+  it.each(['w', 'd'] as const)('interrupted V2 %s sessions stay read-only after reopening', async assignee => {
     const dir = mkdtempSync(join(tmpdir(), 'role-w2-interrupted-'));
     dirs.push(dir);
     const fixture = contractFixture();
@@ -76,7 +76,7 @@ describe('role boundary execution', () => {
     }, 'human');
     const planTask = await createDownstreamFixtureTask(service, { chainId: chain.id, title: 'P', assignee: 'p', mode: 'openspec' }, 'v');
     const wTask = await createDownstreamFixtureTask(service, {
-      chainId: chain.id, title: 'W2', assignee: 'w', mode: 'kb', parents: [planTask.id],
+      chainId: chain.id, title: assignee, assignee, mode: assignee === 'd' ? 'execute' : 'kb', parents: [planTask.id],
     }, 'v');
     const target = { kind: 'task' as const, chainId: chain.id, taskId: wTask.id };
     await store.append({
@@ -92,7 +92,13 @@ describe('role boundary execution', () => {
       confidence: 'verified', detail: 'stale W2 session', evidenceRefs: [],
     });
     const guard = buildCompletedRoleSessionGuard(service, { trustedPublication: true });
-    const agent = { id: `kbn-${wTask.id}`, session: { header: { id: `kbn-${wTask.id}`, agentPreset: 'kanban-w', cwd: '/repo' } } };
+    const agent = { id: 'kbn-' + wTask.id, session: { header: { id: 'kbn-' + wTask.id, agentPreset: 'kanban-' + assignee, cwd: '/repo' } } };
+    const restarted = new KanbanService(new FileEventStore(join(dir, 'events')));
+    const restored = await restarted.snapshot();
+    expect(restored.tasks.get(wTask.id)?.status).toBe('interrupted');
+    const restoredGuard = buildCompletedRoleSessionGuard(restarted);
+    expect(restoredGuard({ name: 'kanban_chain', agent })).toBeUndefined();
+    expect(restoredGuard({ name: 'write', agent })).toMatch(/interrupted/);
 
     // Adopted V2 task with an interrupted/current-absent runtime attempt:
     // writes must be refused, but the reason must name task-level recovery.

@@ -13,6 +13,51 @@ import { PlanningScanJournal } from '../../src/services/planning-scan-journal.js
 afterEach(() => vi.useRealTimers());
 
 describe('v2 chain acceptance request', () => {
+  it('shows per-repository details on the acceptance card without changing the binding', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-acceptance-display-'));
+    const binding: V2AcceptanceRequestBinding = {
+      sessionId: 'main-session', repoDir: '/repo', workspaceDir: '/repo',
+      checklistIdentity: { ref: 'checklists/req.json', digest: 'd'.repeat(64) },
+      requestText: 'create the controlled acceptance chain',
+      policyRef: { id: 'policy-a', revision: 1, digest: 'a'.repeat(64) },
+      policyDigest: 'a'.repeat(64), approvalDigest: 'b'.repeat(64), artifactIdentity: 'c'.repeat(64),
+    };
+    const objects = new Map<string, unknown>();
+    const artifacts = {
+      async putJson(value: unknown) {
+        const sha256 = canonicalDigest(value);
+        const path = `objects/${sha256}.json`;
+        objects.set(path, value);
+        return { path, sha256, mediaType: 'application/json', complete: true };
+      },
+      async readJson(ref: { path: string }) { return objects.get(ref.path); },
+      async putOutput() { throw new Error('unused'); },
+    };
+    let detail = '';
+    const ask = vi.fn(async ({ questions }: { questions: readonly { detail?: string }[] }) => {
+      detail = questions[0]?.detail ?? '';
+      return { answers: [{ id: 'v2-chain-acceptance', selected: ['确认创建本次受控验收链'] }] };
+    });
+    const service = new KanbanService(
+      new FileEventStore(dir), undefined,
+      new PlanningScanJournal(join(dir, 'planning-journal')),
+    );
+    try {
+      const result = await requestV2ChainAcceptance({
+        journal: service, artifactStore: artifacts, userQuestions: { ask },
+        binding, execution: { agent: {} },
+        repositoryDetails: ['逐仓仓库与三段分支', '- 第 2 仓 仓库路径：\\/repo-b'],
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      const shown = JSON.parse(detail) as Record<string, unknown>;
+      expect(shown.repositoryDetails).toEqual(['逐仓仓库与三段分支', '- 第 2 仓 仓库路径：\\/repo-b']);
+      expect(shown.policyDigest).toBe(binding.policyDigest);
+      expect(result.binding).not.toHaveProperty('repositoryDetails');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('replays renewed request identities from the persisted planning journal', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-10-27T00:00:00Z'));

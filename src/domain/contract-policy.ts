@@ -1,5 +1,5 @@
-import { canonicalDigest } from './execution-contract.js';
-import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, Ref, RiskInput, PtDecision, RiskKey } from './execution-contract.js';
+import { canonicalDigest, validateBranchSemantics } from './execution-contract.js';
+import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, Ref, RiskInput, PtDecision, RiskKey, RepoBinding } from './execution-contract.js';
 
 type Check = ((value: unknown) => boolean) & { pathOf?: (value: unknown, path: string) => string | null };
 function withPath(check: (value: unknown) => boolean, pathOf: (value: unknown, path: string) => string | null): Check {
@@ -36,14 +36,28 @@ const executionMode: Check = value => value === 'checkout' || value === 'in-repo
 const executionSourceScheme = /^[a-zA-Z][a-zA-Z0-9+._-]*:/;
 const executionSourceWhitespace = /\s/;
 
-export function canonicalExecutionSourceRefs(refs: readonly string[]): string[] {
+// A plan written from the chain workspace may qualify a source path with the
+// selected repository's directory name (e.g. `repo-a/package.json`). Execution
+// resolves every source against that repository's delivery worktree root, so the
+// qualifier is stripped when it names the selected binding. Callers pass the
+// repoDir of the item's approved repository binding.
+function repoSourcePrefix(repoDir: string | undefined): string | null {
+  if (!repoDir) return null;
+  const trimmed = repoDir.replace(/\/+$/, '');
+  const name = trimmed.slice(trimmed.lastIndexOf('/') + 1);
+  return name && name !== '.' && name !== '..' ? name + '/' : null;
+}
+
+export function canonicalExecutionSourceRefs(refs: readonly string[], repoDir?: string): string[] {
+  const prefix = repoSourcePrefix(repoDir);
   const canonical: string[] = [];
   for (const ref of refs) {
     if (typeof ref !== 'string') continue;
     const value = ref.trim();
     if (!value || executionSourceScheme.test(value) || executionSourceWhitespace.test(value)) continue;
     const withoutFragment = value.split('#', 1)[0] ?? '';
-    const path = withoutFragment.replace(/:\d+(?:-\d+)?$/, '');
+    let path = withoutFragment.replace(/:\d+(?:-\d+)?$/, '');
+    if (prefix && path.startsWith(prefix)) path = path.slice(prefix.length);
     if (file(path) && !canonical.includes(path)) canonical.push(path);
   }
   return canonical;
@@ -76,24 +90,30 @@ const repoBinding: Check = withPath(
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record);
-    return keys.every(key => ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'executionMode', 'worktreeName'].includes(key))
+    return keys.every(key => ['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'baseBranch', 'mergeTarget', 'executionDir', 'executionMode', 'worktreeName'].includes(key))
       && Object.hasOwn(record, 'repoDir') && absolute(record.repoDir)
       && Object.hasOwn(record, 'commonGitDir') && nullable(absolute)(record.commonGitDir)
       && Object.hasOwn(record, 'baselineSha') && nullable(text)(record.baselineSha)
       && Object.hasOwn(record, 'targetBranch') && text(record.targetBranch)
+      && (!Object.hasOwn(record, 'baseBranch') || text(record.baseBranch))
+      && (!Object.hasOwn(record, 'mergeTarget') || nullable(text)(record.mergeTarget))
+      && (!Object.hasOwn(record, 'executionDir') || absolute(record.executionDir))
       && (!Object.hasOwn(record, 'executionMode') || executionMode(record.executionMode))
       && (!Object.hasOwn(record, 'worktreeName') || (text(record.worktreeName) && /^[A-Za-z0-9._-]+$/.test(String(record.worktreeName))));
   },
   (value, path) => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return path || '$';
     const record = value as Record<string, unknown>;
-    const extra = Object.keys(record).find(key => !['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'executionMode', 'worktreeName'].includes(key));
+    const extra = Object.keys(record).find(key => !['repoDir', 'commonGitDir', 'baselineSha', 'targetBranch', 'baseBranch', 'mergeTarget', 'executionDir', 'executionMode', 'worktreeName'].includes(key));
     if (extra) return fieldPath(path, extra);
     if (!Object.hasOwn(record, 'repoDir')) return fieldPath(path, 'repoDir');
     if (!absolute(record.repoDir)) return fieldPath(path, 'repoDir');
     if (!Object.hasOwn(record, 'commonGitDir') || !nullable(absolute)(record.commonGitDir)) return fieldPath(path, 'commonGitDir');
     if (!Object.hasOwn(record, 'baselineSha') || !nullable(text)(record.baselineSha)) return fieldPath(path, 'baselineSha');
     if (!Object.hasOwn(record, 'targetBranch') || !text(record.targetBranch)) return fieldPath(path, 'targetBranch');
+    if (Object.hasOwn(record, 'baseBranch') && !text(record.baseBranch)) return fieldPath(path, 'baseBranch');
+    if (Object.hasOwn(record, 'mergeTarget') && !nullable(text)(record.mergeTarget)) return fieldPath(path, 'mergeTarget');
+    if (Object.hasOwn(record, 'executionDir') && !absolute(record.executionDir)) return fieldPath(path, 'executionDir');
     if (Object.hasOwn(record, 'executionMode') && !executionMode(record.executionMode)) return fieldPath(path, 'executionMode');
     if (Object.hasOwn(record, 'worktreeName') && (!text(record.worktreeName) || !/^[A-Za-z0-9._-]+$/.test(String(record.worktreeName)))) return fieldPath(path, 'worktreeName');
     return null;
@@ -116,6 +136,7 @@ function policyShapeErrorPath(value: unknown): string | null {
     ...(Object.hasOwn(record, 'runnerConstraintKinds') ? {
       runnerConstraintKinds: list(value => value === 'project-recommendation' || value === 'user-requirement'),
     } : {}),
+    ...(Object.hasOwn(record, 'additionalRepos') ? { additionalRepos: list(repoBinding) } : {}),
   };
   const check = shape(fields);
   if (check(value)) return null;
@@ -179,6 +200,22 @@ export function validatePolicy(raw: unknown): OperationResult<PolicyBody> {
   try { shapeErrorPath = policyShapeErrorPath(raw); } catch { return invalid('$', 'Policy fields could not be inspected safely at $.'); }
   if (shapeErrorPath !== null) return invalid(shapeErrorPath);
   const policy = raw as PolicyBody;
+  const allBindings = approvedRepoBindings(policy);
+  const seenRepos = new Set<string>();
+  let duplicateIndex = -1;
+  for (const [index, repo] of allBindings.entries()) {
+    if (duplicateIndex === -1 && seenRepos.has(repo.repoDir)) duplicateIndex = index;
+    seenRepos.add(repo.repoDir);
+    const path = index === 0 ? 'repo' : `additionalRepos[${index - 1}]`;
+    const issue = validateBranchSemantics(repo);
+    if (issue) return { ok: false, kind: 'correctable', code: issue.code, paths: [path], evidenceRefs: [], nextAction: issue.nextAction };
+    if (repo.mergeTarget === null && policy.featurePushRequired) {
+      return { ok: false, kind: 'correctable', code: 'merge-target-push-conflict', paths: [path], evidenceRefs: [], nextAction: 'A null mergeTarget requires no push; set mergeTarget to a branch or featurePushRequired to false, then retry.' };
+    }
+  }
+  if (duplicateIndex > 0) {
+    return { ok: false, kind: 'correctable', code: 'invalid-policy', paths: [`additionalRepos[${duplicateIndex - 1}].repoDir`], evidenceRefs: [], nextAction: 'Approved repository bindings must be unique and must not repeat the primary repository; remove the duplicate and retry.' };
+  }
   if (policy.runnerConstraintKinds && policy.runnerConstraintKinds.length !== policy.runnerConstraints.length) {
     return invalid('runnerConstraintKinds', 'Classify every runner constraint exactly once.');
   }
@@ -208,11 +245,13 @@ const itemFields = { id: text, obligationIds: strings, targetIds: strings, metho
 const itemShape: Check = withPath(
  value => {
   const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  return shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}) })(value);
+  return shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}),
+   ...(record && Object.hasOwn(record, 'repoIndex') ? { repoIndex: value => Number.isSafeInteger(value) && Number(value) >= 0 } : {}) })(value);
  },
  (value, path) => {
   const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-  const check = shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}) });
+  const check = shape({ ...itemFields, ...(record && Object.hasOwn(record, 'verificationType') ? { verificationType: value => value === 'test' || value === 'command' } : {}),
+   ...(record && Object.hasOwn(record, 'repoIndex') ? { repoIndex: value => Number.isSafeInteger(value) && Number(value) >= 0 } : {}) });
   return check.pathOf?.(value, path) ?? path;
  },
 );
@@ -244,7 +283,8 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
   if (!item.sourceRefs.length || !item.expectedAssertions.length || !item.evidenceRequirements.length) return planError('items', 'needs-evidence');
   if (item.method === 'automated' && (!item.runner || !item.argv.length)) return planError('items');
   if (item.verificationType !== undefined && item.method !== 'automated') return planError(`items[${itemIndex}].verificationType`);
-  if (item.argv.some(arg => /\{testFiles?\}/.test(arg) && arg !== '{testFile}' && arg !== '{testFiles}')) return planError('items.argv');
+  if ((item.repoIndex ?? 0) >= approvedRepoBindings(policy.body).length) return planError('items[' + itemIndex + '].repoIndex');
+   if (item.argv.some(arg => /\{testFiles?\}/.test(arg) && arg !== '{testFile}' && arg !== '{testFiles}')) return planError('items.argv');
   if (item.selection.kind === 'files' && (!item.selection.values.length || item.selection.values.some(value => !file(value)))) return planError(`items[${itemIndex}].selection`);
   if (item.selection.values.some(value => !relative(value))) return planError(`items[${itemIndex}].selection`);
   for (const [targetIndex, targetId] of item.targetIds.entries()) {
@@ -317,6 +357,37 @@ export function resolveContract(index: ContractIndex, chainId: string): Operatio
  return { ok: true, value: { chainId, policy, plan } };
 }
 
+export type BranchSemantics = { targetBranch: string; baseBranch: string; mergeTarget: string | null; explicit: boolean };
+export type ApprovedBranchSemantics = BranchSemantics & { repoDir: string };
+
+/** The ordered repository bindings approved by one policy body. */
+export function approvedRepoBindings(body: PolicyBody): readonly RepoBinding[] {
+  return [body.repo, ...(body.additionalRepos ?? [])];
+}
+
+/** The ordered repository bindings approved by the active policy of a chain. */
+export function resolveApprovedRepoBindings(state: { contracts?: ContractIndex }, chainId: string): readonly RepoBinding[] {
+  const active = state.contracts?.active.get(chainId);
+  if (!active) return [];
+  const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
+  return policy ? approvedRepoBindings(policy.body) : [];
+}
+
+/** A delivery baseline is authorized only when repoDir and baseSha hit the same approved binding. */
+export function matchesApprovedRepoBaseline(body: PolicyBody | undefined, repoDir: string, baseSha: string): boolean {
+  return body !== undefined
+    && approvedRepoBindings(body).some(binding => binding.repoDir === repoDir && binding.baselineSha === baseSha);
+}
+
+/** One branch interpretation for approval display, execution and recovery. */
+export function branchSemanticsOf(repo: RepoBinding | undefined): BranchSemantics | undefined {
+  if (!repo || typeof repo.targetBranch !== 'string' || !repo.targetBranch.trim()) return undefined;
+  const targetBranch = repo.targetBranch.trim();
+  return { targetBranch, baseBranch: repo.baseBranch?.trim() ?? targetBranch,
+    mergeTarget: repo.mergeTarget === undefined ? targetBranch : repo.mergeTarget?.trim() ?? null,
+    explicit: repo.baseBranch !== undefined || repo.mergeTarget !== undefined };
+}
+
 /**
  * The approved target branch of a chain.
  *
@@ -325,22 +396,51 @@ export function resolveContract(index: ContractIndex, chainId: string): Operatio
  * a planning-era value and the D body text is model-authored, so neither may
  * become a second source. A v1 chain keeps the spec card field.
  */
-export function resolveChainTargetBranch(input: {
+export function resolveChainBranchSemantics(input: {
   chainVersion: 1 | 2 | null | undefined;
   contracts: ContractIndex | undefined;
   chainId: string;
   specCardTargetBranch: string | null;
-}): string | null {
+}): BranchSemantics | undefined {
   if (input.chainVersion === 2) {
     const active = input.contracts?.active.get(input.chainId);
-    if (!active) return null;
-    const policy = input.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
-    const branch = policy?.body.repo.targetBranch;
-    return typeof branch === 'string' && branch.trim() ? branch.trim() : null;
+    if (!active) return undefined;
+    const repo = input.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)?.body.repo;
+    return branchSemanticsOf(repo);
   }
-  const card = input.specCardTargetBranch;
-  return typeof card === 'string' && card.trim() ? card.trim() : null;
+  const targetBranch = input.specCardTargetBranch?.trim();
+  return targetBranch ? { targetBranch, baseBranch: targetBranch, mergeTarget: targetBranch, explicit: false } : undefined;
 }
+
+/** The ordered branch semantics of every approved binding, derived from the same RepoBinding authority. */
+export function resolveApprovedRepoBranchSemantics(state: { contracts?: ContractIndex }, chainId: string): ApprovedBranchSemantics[] {
+  const resolved: ApprovedBranchSemantics[] = [];
+  for (const repo of resolveApprovedRepoBindings(state, chainId)) {
+    const semantics = branchSemanticsOf(repo);
+    if (semantics) resolved.push({ repoDir: repo.repoDir, ...semantics });
+  }
+  return resolved;
+}
+
+export function resolveChainTargetBranch(input: Parameters<typeof resolveChainBranchSemantics>[0]): string | null {
+  return resolveChainBranchSemantics(input)?.targetBranch ?? null;
+}
+/** Explicit delivery semantics are independent of the checkout location. */
+export function closeoutMode(branches: BranchSemantics, separateWorktree: boolean) {
+  if (branches.mergeTarget === null) return 'deliver-only';
+  const merge = branches.explicit ? branches.mergeTarget !== branches.targetBranch : separateWorktree;
+  return merge ? 'merge' : 'publish';
+}
+
+/** Derive the closeout binding without changing historical legacy event shape. */
+export function closeoutBinding(
+  repoDir: string, worktreeDir: string, deliveryCommit: string, originDigest: string,
+  branches: { targetBranch: string; baseBranch: string; mergeTarget: string | null; explicit: boolean },
+  legacyFeatureBranch: string,
+) {
+  return { repoDir, targetBranch: branches.targetBranch, featureBranch: branches.explicit ? branches.targetBranch : legacyFeatureBranch, worktreeDir, deliveryCommit, originDigest };
+}
+
 export function evidenceApplicability(run: RunRecord, current: ResolvedContract, code: CodeState): 'applicable' | 'stale' | 'needs-analysis' {
  if (run.chainId !== current.chainId || !current.plan || !sameRef(run.policyRef, current.policy.ref) || !sameRef(run.planRef, current.plan.ref)) return 'stale';
  const item = current.plan.body.items.find(value => value.id === run.itemId);
@@ -350,7 +450,8 @@ export function evidenceApplicability(run: RunRecord, current: ResolvedContract,
  if (!dynamic && canonicalDigest(item.argv) !== canonicalDigest(run.argv)) return 'stale';
  if (run.before.inputDigest !== run.after.inputDigest || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return 'stale';
  const identity = (state: CodeState) => canonicalDigest({ repo: state.repo, worktreeDir: state.worktreeDir, branch: state.branch });
- if (identity(run.before) !== identity(run.after) || identity(run.after) !== identity(code) || canonicalDigest(code.repo) !== canonicalDigest(current.policy.body.repo)) return 'stale';
+ const expectedRepo = approvedRepoBindings(current.policy.body)[item.repoIndex ?? 0];
+ if (!expectedRepo || identity(run.before) !== identity(run.after) || identity(run.after) !== identity(code) || canonicalDigest(code.repo) !== canonicalDigest(expectedRepo)) return 'stale';
  if ([run.before, run.after, code].some(value => value.inputCoverage !== 'complete' || value.inputs.some(input => !input.complete))) return 'needs-analysis';
  if (code.inputDigest !== run.after.inputDigest || canonicalDigest(code.inputs) !== canonicalDigest(run.after.inputs)) return 'needs-analysis';
  if (dynamic) return 'needs-analysis';

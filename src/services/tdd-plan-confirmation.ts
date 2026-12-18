@@ -1,8 +1,8 @@
 import { tddPlanSha256, validateTddPlan, type TddPlanV1 } from '../domain/tdd-plan.js';
 import { randomUUID } from 'node:crypto';
 import { canonicalDigest, type ApprovalReceipt, type ArtifactRef, type ContractArtifactStore, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../domain/execution-contract.js';
-import { validatePolicy } from '../domain/contract-policy.js';
-import { canonicalChecklistSnapshot, collectPlanningSourceRefs, validatePlanningChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
+import { approvedRepoBindings, branchSemanticsOf, validatePolicy } from '../domain/contract-policy.js';
+import { canonicalChecklistSnapshot, collectPlanningSourceRefs, resolveChecklistDeliveryBranch, validatePlanningChecklist, validatePolicyCandidateForChecklist, type PlanningChecklist } from '../domain/planning-checklist.js';
 import { buildRepoSlug } from '../domain/memory.js';
 import { validateCapabilitySnapshot, type CapabilityAction, type CapabilitySnapshot } from '../domain/capability.js';
 import { readRunnerScanArtifact, type CustomScriptFact, type RunnerScan, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from './tdd-plan-preflight.js';
@@ -390,13 +390,34 @@ function formatCapabilityActions(actions: readonly CapabilityAction[]): string[]
 }
 type PolicyFieldValue = { section: string; item: string; value: string; digest: string };
 
-function policyFieldValues(policy: PolicyBody): PolicyFieldValue[] {
+function displayBranches(repo: PolicyBody['repo']) {
+  const branches = branchSemanticsOf(repo);
+  if (!branches) throw new Error('Missing delivery branch; correct the approved repository and retry.');
+  return { base: branches.baseBranch, merge: branches.mergeTarget };
+}
+
+function policyFieldValues(policy: PolicyBody, supplement = false): PolicyFieldValue[] {
   const values: PolicyFieldValue[] = [];
   const add = (section: string, item: string, value: string, raw: unknown = value) => values.push({ section, item, value, digest: canonicalDigest(raw) });
   add('仓库与分支', '仓库路径', policy.repo.repoDir);
   add('仓库与分支', '版本控制数据目录', policy.repo.commonGitDir ?? '未单独指定', policy.repo.commonGitDir);
   add('仓库与分支', '基线提交', policy.repo.baselineSha ?? '未记录', policy.repo.baselineSha);
   add('仓库与分支', '目标分支', policy.repo.targetBranch);
+  // Preserve the initial receipt's field list; only supplement comparisons need before/after values.
+  if (supplement) {
+    const branches = displayBranches(policy.repo);
+    add('仓库与分支', '基线分支', branches.base);
+    add('仓库与分支', '合入目标', branches.merge ?? '不合入', branches.merge);
+  }
+  (policy.additionalRepos ?? []).forEach((repo, index) => {
+    const label = `第 ${index + 2} 仓`;
+    const branches = supplement ? displayBranches(repo) : { base: repo.baseBranch, merge: repo.mergeTarget };
+    add('仓库与分支', `${label} 仓库路径`, repo.repoDir);
+    add('仓库与分支', `${label} 基线分支`, branches.base ?? '未指定', branches.base);
+    add('仓库与分支', `${label} 基线提交`, repo.baselineSha ?? '未记录', repo.baselineSha);
+    add('仓库与分支', `${label} 交付分支`, repo.targetBranch);
+    add('仓库与分支', `${label} 合入目标`, branches.merge ?? '不合入', branches.merge);
+  });
   policy.targets.forEach(target => add('业务目标', target.id, `${target.text}（${target.mandatory ? '必须' : '可选'}）`, target));
   policy.runnerConstraints.forEach((value, index) => add('测试要求', `第 ${index + 1} 项`, formatClassifiedRunnerConstraint(value, policy.runnerConstraintKinds?.[index]), policy.runnerConstraintKinds ? { value, kind: policy.runnerConstraintKinds[index] } : value));
   policy.dependencyGrants.forEach((grant, index) => add('依赖授权', `${index + 1}. ${grant.name}`,
@@ -414,8 +435,8 @@ function policyFieldValues(policy: PolicyBody): PolicyFieldValue[] {
 
 export function diffPlanningPolicies(base: PolicyBody | undefined, candidate: PolicyBody): PlanningPolicyDeltaEntry[] {
   const keyOf = (field: PolicyFieldValue) => `${field.section}\0${field.item}`;
-  const before = new Map((base ? policyFieldValues(base) : []).map(field => [keyOf(field), field]));
-  const after = new Map(policyFieldValues(candidate).map(field => [keyOf(field), field]));
+  const before = new Map((base ? policyFieldValues(base, true) : []).map(field => [keyOf(field), field]));
+  const after = new Map(policyFieldValues(candidate, !!base).map(field => [keyOf(field), field]));
   const keys = [...new Set([...before.keys(), ...after.keys()])].sort();
   const changes: PlanningPolicyDeltaEntry[] = [];
   for (const key of keys) {
@@ -524,7 +545,36 @@ function formatPlanningPolicyDeltaApprovalCard(
   ].join('\n');
 }
 
-function formatPlanningPolicyApprovalCard(
+function branchLines(repo: PolicyBody['repo'], prefix = ''): string[] {
+  const { base, merge: mergeTarget } = displayBranches(repo);
+  return [
+    `- ${prefix}基线分支：${quoted(base)}`,
+    `- ${prefix}交付分支：${quoted(repo.targetBranch)}`,
+    `- ${prefix}合入目标：${mergeTarget === null ? '不合入' : quoted(mergeTarget)}`,
+  ];
+}
+
+export function formatApprovedRepoBlock(policy: PolicyBody, checklist: PlanningChecklist | undefined): string[] {
+  const bindings = approvedRepoBindings(policy);
+  if (bindings.length <= 1) return [];
+  const targets = checklist?.targetRepos ?? [];
+  if (targets.length !== bindings.length || bindings.some((repo, index) => targets[index]?.path !== repo.repoDir)) {
+    throw new Error('[planning-repo-display-incomplete] Approved repositories cannot be displayed completely; regenerate the checklist with one entry per approved repository and retry.');
+  }
+  const lines = ['', '逐仓仓库与三段分支'];
+  bindings.forEach((repo, index) => {
+    const target = targets[index]!;
+    const label = `第 ${index + 1} 仓`;
+    lines.push(`- ${label} 仓库路径：${quoted(repo.repoDir)}`);
+    lines.push(...branchLines(repo, label + ' '));
+    lines.push(`- ${label} 基线提交：${repo.baselineSha === null ? '未记录' : quoted(repo.baselineSha)}`);
+    lines.push(`- ${label} 测试工具：${target.runner ? quoted(target.runner.runner) : '沿用策略测试工具'}`);
+    lines.push(`- ${label} 已有改动文件：${target.dirtyFiles?.length ? target.dirtyFiles.map(quoted).join('、') : '未记录'}`);
+  });
+  return lines;
+}
+
+export function formatPlanningPolicyApprovalCard(
   policy: PolicyBody,
   request: PlanningPolicyApprovalRequest,
   candidateDigest: string,
@@ -542,6 +592,7 @@ function formatPlanningPolicyApprovalCard(
     gap => `${quoted(gap.id)}（目标 ${gap.targetIds.map(quoted).join('、')}）：${quoted(gap.reason)}；替代方式 ${gap.alternatives.map(quoted).join('、') || '未列出'}；剩余风险 ${quoted(gap.remainingRisk)}；环境 ${gap.environment.map(quoted).join('、') || '未列出'}`,
     '策略未列出已登记缺口；这不代表其他风险已排除');
   const sources = approvalList(request.sourceRefs, quoted, '未提供已核验来源引用');
+  const declaredBranch = request.candidateChecklist ? resolveChecklistDeliveryBranch(request.candidateChecklist) : impact.targetBranch;
   const checklistItems = request.candidateChecklist
     ? checklistFieldValues(request.candidateChecklist)
       .filter(item => item.section !== '环境信息')
@@ -553,8 +604,9 @@ function formatPlanningPolicyApprovalCard(
     `- 仓库：${quoted(policy.repo.repoDir)}`,
     `- 版本控制数据目录：${policy.repo.commonGitDir === null ? '未单独指定' : quoted(policy.repo.commonGitDir)}`,
     `- 基线提交：${policy.repo.baselineSha === null ? '未记录' : quoted(policy.repo.baselineSha)}`,
-    `- 清单指定分支：${impact.targetBranch === null ? '未指定' : quoted(impact.targetBranch)}`,
+    `- 清单指定分支：${declaredBranch === null ? '未指定' : quoted(declaredBranch)}`,
     `- 策略目标分支：${quoted(policy.repo.targetBranch)}`,
+    ...(!policy.additionalRepos?.length ? branchLines(policy.repo) : formatApprovedRepoBlock(policy, request.candidateChecklist)),
     ...(request.legacyChecklistRebind ? ['', '历史审批边界', '- 旧 v1 收据只记录策略，不记录当时批准的清单内容。下面展示的是当前读回的完整清单；本次确认会为当前清单建立新的内容绑定，不会把旧页面内容追认为已批准。'] : []),
     '', '需求清单内容', ...checklistItems,
     '', '本次要完成的目标', ...targets,
@@ -631,10 +683,15 @@ export async function requestPlanningPolicyApproval(request: PlanningPolicyAppro
   let checklistDigest: string | undefined;
   let checklistDeltaEntries: PlanningChecklistSupplementEntry[] = [];
   try {
+    if (policySnapshot.additionalRepos?.length && !request.candidateChecklist) {
+      return { ok: false, reason: 'invalid-candidate', diagnostic: { paths: ['candidateChecklist.targetRepos'], nextAction: 'Supply the approved repositories in order and retry.' } };
+    }
     if (request.candidateChecklist !== undefined) {
       checklistSnapshot = structuredClone(request.candidateChecklist);
       if (validatePlanningChecklist(checklistSnapshot).length > 0
-        || checklistSnapshot.manifest.repo.localPath !== context.repoDir) {
+        || checklistSnapshot.manifest.repo.localPath !== context.repoDir
+        || ((checklistSnapshot.targetRepos || checklistSnapshot.targetRepoPaths || policySnapshot.additionalRepos?.length)
+          && validatePolicyCandidateForChecklist(policySnapshot, checklistSnapshot, context.repoDir).length > 0)) {
         return { ok: false, reason: 'invalid-candidate', diagnostic: {
           paths: ['candidateChecklist'], nextAction: 'Use the exact current-repository checklist snapshot that was validated before presenting this approval.',
         } };
@@ -1101,6 +1158,8 @@ async function verifyPlanningPolicyDeltaArtifact(
     || approvalChecklistDigest(expectedChecklist) !== approvalChecklistDigest(candidateChecklist)
     || validatePlanningChecklist(candidateChecklist).length > 0
     || candidateChecklist.manifest.repo.localPath !== context.repoDir
+    || ((candidateChecklist.targetRepos || candidateChecklist.targetRepoPaths || policy.body.additionalRepos?.length)
+      && validatePolicyCandidateForChecklist(policy.body, candidateChecklist, context.repoDir).length > 0)
     || checklistEvidence.baseDigest !== expectedChecklistBaseDigest
     || checklistEvidence.candidateDigest !== canonicalDigest(candidateChecklist)
     || canonicalDigest(checklistEvidence.entries) !== canonicalDigest(computedChecklistDelta)

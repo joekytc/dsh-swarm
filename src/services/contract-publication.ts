@@ -4,6 +4,7 @@ import { relative } from 'node:path';
 import { contractW3PublicationBlockers } from '../domain/review-target.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
+import { verifiedNoCodeChangeEvidence, sourceLikeChangedFiles } from '../domain/delivery-evidence.js';
 import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import {
   canonicalDigest,
@@ -16,7 +17,8 @@ import {
   type RunRecord,
 } from '../domain/execution-contract.js';
 import { resolveContract } from '../domain/contract-policy.js';
-import { buildRepoSlug } from '../domain/memory.js';
+import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
+import { chainRepoSlug } from '../domain/memory.js';
 import {
   publicationKbUrl,
   validateGitDelivery,
@@ -30,8 +32,8 @@ import { resolveChecklistLinkPath, stripLinkedBlock, withChecklistBackLink } fro
 import { sha256Utf8 } from '../domain/tdd-plan-fingerprint.js';
 import { publicationBodyDigests } from '../domain/publication-body.js';
 import { isSafeBranchName } from '../domain/branch-name.js';
-import { redactGitError } from '../dispatcher/merge-git.js';
-import { resolveApprovedTargetBranch, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { redactGitError, samePath } from '../dispatcher/merge-git.js';
+import { isPathInside, resolveApprovedBranchSemantics, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree } from './worktree-binding.js';
 import type { BoardState, Task } from '../domain/types.js';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -76,7 +78,7 @@ export interface TrustedGitEvidence {
   branchMatchesHead: boolean;
   commitInHead: boolean;
   targetRepo: string;
-  targetBranch: string;
+  targetBranch: string | null;
   featureBranch: string;
   targetRepoBound: boolean;
   featureBranchVerified: boolean;
@@ -216,7 +218,7 @@ function remotePagePath(
   if (!workspaceDir) throw fail('chain workspaceDir is unavailable');
   return versionedPublicationPagePath(
     pagePrefix,
-    buildRepoSlug(workspaceDir),
+    chainRepoSlug(state, task.chainId, workspaceDir),
     task.chainId,
     task.id,
     contentDigest,
@@ -615,34 +617,36 @@ export async function readAuthoritativeGitDelivery(input: {
         : [],
     },
   };
-  const valid = validateGitDelivery(delivery, input.requiredPush);
+  const target = resolveTargetRepoDir(input.finalD, input.state);
+  if (target.kind !== 'resolved') throw fail('trusted target repository is unavailable: ' + target.reason);
+  const semantics = resolveApprovedBranchSemantics(input.state, input.chainId);
+  if (!semantics) throw fail('trusted target branch is missing or invalid');
+  const requiredPush = input.requiredPush;
+  delivery.push.required = requiredPush;
+  const valid = validateGitDelivery(delivery, requiredPush);
   if (!valid.ok) throw fail('invalid Git handoff metadata: ' + valid.paths.join(', '));
   if (!/^[0-9a-f]{4,64}$/i.test(commitHash)) throw fail('invalid Git commit hash');
 
-  const target = resolveTargetRepoDir(input.finalD, input.state);
-  if (target.kind !== 'resolved') throw fail('trusted target repository is unavailable: ' + target.reason);
   const chain = input.state.chains.get(input.chainId);
   const activePolicyRef = input.state.contracts?.active.get(input.chainId)?.policyRef;
   const activePolicy = activePolicyRef ? input.state.contracts?.policies.get(`${activePolicyRef.id}:${activePolicyRef.revision}`) : undefined;
   const configuredExecutionMode = activePolicy?.body.repo.executionMode;
   const executionMode = configuredExecutionMode ?? 'checkout';
-  // v2 链只有一个分支权威：已批准 policy 的 RepoBinding。规格卡字段是规划期值，
-  // D 卡 body 文本是模型自报，二者都不能在这里另立来源。
-  const targetBranch = resolveApprovedTargetBranch(input.state, input.chainId);
-  if (!targetBranch || !isSafeBranchName(targetBranch)) {
-    throw fail('trusted target branch is missing or invalid');
+  const targetBranch = semantics.targetBranch;
+  const mergeTarget = semantics.mergeTarget;
+  if (!isSafeBranchName(targetBranch) || (mergeTarget !== null && !isSafeBranchName(mergeTarget))) {
+    throw fail('trusted branch semantics are invalid');
   }
   if (!isSafeBranchName(branch)) throw fail('declared feature branch is invalid');
-  // In checkout mode the execution branch is the approved target branch. In
-  // isolation mode the runtime anchor records a separate execution branch,
-  // which publication must validate before the later integration stage lands
-  // the delivery commit on targetBranch.
-  const bindingBranch = executionMode === 'in-repo-worktree' ? branch : targetBranch;
+  // Older isolated deliveries used their anchor branch independently of the policy.
+  const bindingBranch = !semantics.explicit && executionMode === 'in-repo-worktree' ? branch : targetBranch;
   const binding = await checkRegisteredWorktree({
     targetRepoDir: target.repoDir,
     worktreeDir,
     targetBranch: bindingBranch,
     executionMode,
+    ...(activePolicy?.body.repo.baseBranch !== undefined ? { baseBranch: activePolicy.body.repo.baseBranch, workspaceDir: chain?.workspaceDir ?? undefined } : {}),
+    ...(activePolicy?.body.repo.executionDir ? { executionDir: activePolicy.body.repo.executionDir } : {}),
     ...(activePolicy?.body.repo.worktreeName ? { worktreeName: activePolicy.body.repo.worktreeName } : {}),
   });
   if (binding.kind !== 'registered') throw fail('worktree is not registered to the trusted repository: ' + binding.reason);
@@ -651,9 +655,11 @@ export async function readAuthoritativeGitDelivery(input: {
   const repoCanonical = realpathSync(target.repoDir);
   // Pre-V2 policies did not persist executionMode and historically used a
   // registered delivery worktree. Keep those immutable handoffs publishable.
-  // Explicit checkout mode retains the repository-root boundary.
-  if (configuredExecutionMode === 'checkout' && bindingCanonical !== repoCanonical) {
-    throw fail('checkout delivery execution directory must equal the approved repository root');
+  // Explicit checkout mode must stay inside the chain workspace.
+  const chainWorkspaceDir = chain?.workspaceDir;
+  if (configuredExecutionMode === 'checkout'
+    && (!chainWorkspaceDir || !isPathInside(bindingCanonical, chainWorkspaceDir))) {
+    throw fail('checkout delivery execution directory must be inside the chain workspace directory');
   }
   if (executionMode === 'in-repo-worktree') {
     const expectedName = activePolicy?.body.repo.worktreeName;
@@ -682,32 +688,53 @@ export async function readAuthoritativeGitDelivery(input: {
     throw fail('delivery worktree contains uncommitted changes or cannot be verified');
   }
 
-  const targetRef = `refs/heads/${targetBranch}`;
-  const targetRemote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', targetRef]);
-  if (targetRemote.classification !== 'ok') {
-    throw fail(`Git probe ${targetRemote.classification}: ${targetRemote.stderr || targetRemote.stdout}`);
+  let targetRemoteCommit: string | null = null;
+  if (mergeTarget !== null) {
+    const targetRef = `refs/heads/${mergeTarget}`;
+    const targetRemote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', targetRef]);
+    if (targetRemote.classification !== 'ok') {
+      throw fail(`Git probe ${targetRemote.classification}: ${targetRemote.stderr || targetRemote.stdout}`);
+    }
+    targetRemoteCommit = exactRemoteRef(targetRemote.stdout, targetRef);
+    if (!targetRemoteCommit) throw fail('configured remote target ref is missing or ambiguous');
   }
-  const targetRemoteCommit = exactRemoteRef(targetRemote.stdout, targetRef);
-  if (!targetRemoteCommit) throw fail('configured remote target ref is missing or ambiguous');
 
   const changedFiles = Array.isArray(metadata['changed_files'])
     ? metadata['changed_files'].filter((value): value is string => typeof value === 'string')
     : [];
-  if (changedFiles.length === 0 || changedFiles.some(path => !path || path.startsWith('/')
+  let verifiedNoCode = false;
+  if (!changedFiles.length && metadata['no_code_change']) {
+    const active = input.state.contracts?.active.get(input.chainId);
+    const accepted = input.state.handoffs.get(input.finalD.id);
+    const selected = active?.planRef && selectCurrentReviewEvidence(input.state, input.chainId,
+      input.finalD.id, active.policyRef, active.planRef);
+    verifiedNoCode = !!accepted && !!selected && !!activePolicy && input.finalD.status === 'done'
+      && canonicalDigest(accepted.metadata) === canonicalDigest(metadata)
+      && verifiedNoCodeChangeEvidence(accepted, {
+        headSha, approvedScenarioRefs: activePolicy.body.targets.map(target => target.id),
+        verificationRunIds: selected.runs.map(run => run.id),
+      }) !== null;
+  }
+  if ((!changedFiles.length && !verifiedNoCode)
+    || (metadata['changed_files'] !== undefined && (!Array.isArray(metadata['changed_files']) || metadata['changed_files'].length !== changedFiles.length))
+    || changedFiles.some(path => !path || path.startsWith('/')
     || path.split('/').includes('..'))) {
     throw fail('accepted changed_files are missing or invalid');
   }
   // A rework delivery starts at the source D commit recorded by the runtime
   // anchor. Its changed_files describe that increment, while the approved
   // target branch still contains the earlier delivery rounds.
-  const deliveryAnchor = input.state.runtime.deliveryAnchors.get(input.finalD.id);
+  const deliveryAnchor = deliveryAnchorForRepo(input.state.runtime, input.finalD.id, target.repoDir, samePath);
   const anchorBaseSha = deliveryAnchor?.taskId === input.finalD.id
     && deliveryAnchor.chainId === input.chainId
     ? deliveryAnchor.baseSha.trim()
     : '';
+  if (!targetRemoteCommit && !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(anchorBaseSha)) {
+    throw fail('delivery baseline anchor is missing; restore the delivery anchor before retrying');
+  }
   const base = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(anchorBaseSha)
     ? await probeGit(binding.workdir, ['rev-parse', '--verify', '--quiet', `${anchorBaseSha}^{commit}`])
-    : await probeGit(binding.workdir, ['merge-base', headSha, targetRemoteCommit]);
+    : await probeGit(binding.workdir, ['merge-base', headSha, targetRemoteCommit!]);
   const changed = base.classification === 'ok'
     ? await probeGit(binding.workdir, ['diff', '--name-only', '--no-renames', `${base.stdout.trim()}...${headSha}`])
     : base;
@@ -716,14 +743,14 @@ export async function readAuthoritativeGitDelivery(input: {
   }
   const observed = changed.stdout.split(/\r?\n/).map(value => value.trim()).filter(Boolean).sort();
   const expected = [...new Set(changedFiles)].sort();
-  const changeSetExact = observed.length === expected.length
-    && observed.every((path, index) => path === expected[index]);
+  const changeSetExact = verifiedNoCode ? sourceLikeChangedFiles(observed).length === 0
+    : observed.length === expected.length && observed.every((path, index) => path === expected[index]);
   if (!changeSetExact) throw fail('accepted changed_files do not match the exact feature change set');
 
   let remoteFeatureRef: string | null = null;
   let remoteCommit: string | null = null;
   let remoteFeatureExact: boolean | null = null;
-  if (input.requiredPush) {
+  if (requiredPush) {
     remoteFeatureRef = `refs/heads/${branch}`;
     const remote = await probeGit(target.repoDir, ['ls-remote', '--heads', 'origin', remoteFeatureRef]);
     if (remote.classification !== 'ok') {
@@ -740,8 +767,8 @@ export async function readAuthoritativeGitDelivery(input: {
     branchMatchesHead: currentBranch.stdout.trim() === delivery.branch,
     commitInHead: headExact,
     targetRepo: target.repoDir,
-    targetBranch,
-    featureBranch: branch,
+    targetBranch: mergeTarget,
+    featureBranch: semantics.explicit ? targetBranch : branch,
     targetRepoBound: true,
     featureBranchVerified: true,
     headExact,

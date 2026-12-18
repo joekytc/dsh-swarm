@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import type {
   ArtifactRef, ApprovalReceipt, CodeState, ContractArtifactStore, ContractEvent,
-  ContractIndex, PlanBody, PolicyBody, Ref, RunOrigin, RunRequest, Versioned,
+  ContractIndex, PlanBody, PolicyBody, Ref, RepoBinding, RunOrigin, RunRequest, VerificationItem, Versioned,
 } from '../../src/domain/execution-contract.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { emptyContractIndex, applyContractEvent } from '../../src/domain/contract-projection.js';
 import { countTrueGreenFailures } from '../../src/domain/contract-budget.js';
 import { shellExecFrom } from '../../src/services/shell-runner.js';
-import type { ContractExecutionCommitGuard } from '../../src/services/contract-execution.js';
+import type { ContractExecutionCommitGuard, ContractExecutionDependencies } from '../../src/services/contract-execution.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -79,10 +79,10 @@ export class MemoryExecutionArtifacts implements ContractArtifactStore {
   }
 }
 
-export function codeState(repo: CodeState['repo'], worktreeDir: string, input: string, coverage: CodeState['inputCoverage'] = 'complete'): CodeState {
+export function codeState(repo: CodeState['repo'], worktreeDir: string, input: string, coverage: CodeState['inputCoverage'] = 'complete', branch = 'feature/contract'): CodeState {
   const inputs = [{ path: `inputs/${input}.txt`, sha256: hash(input), mediaType: 'text/plain', complete: true }];
   const state = {
-    repo, worktreeDir, branch: 'feature/contract', headSha: null,
+    repo, worktreeDir, branch, headSha: null,
     inputs, inputCoverage: coverage,
   };
   return { ...state, inputDigest: canonicalDigest({
@@ -204,7 +204,8 @@ export function createContractExecutionFixture() {
   let runtimeGreenBudgetAtNextRequest: { count: number; limit: number; reservedCount: number } | null = null;
   const guards: ContractExecutionCommitGuard[] = [];
   let snapshotHook: ((phase: 'before' | 'after') => void) | null = null;
-  const dependencies = {
+  const snapshotInputs: Parameters<ContractExecutionDependencies['snapshot']>[0][] = [];
+  const dependencies: ContractExecutionDependencies = {
     getIndex: async () => index,
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
       guards.push(structuredClone(guard));
@@ -213,7 +214,9 @@ export function createContractExecutionFixture() {
         runtimeGreenBudgetAtNextRequest = null;
       }
       const active = index.active.get(guard.chainId);
-      if (!active || !equal(active.policyRef, guard.policyRef) || !equal(active.planRef, guard.planRef)) return false;
+      if (!active || !equal(active.policyRef, guard.policyRef) || !equal(active.planRef, guard.planRef)) {
+        return false;
+      }
       if (guard.budgetSnapshot) {
         const actual = guard.budgetSnapshot.map(({ obligationId }) => ({
           obligationId,
@@ -236,7 +239,8 @@ export function createContractExecutionFixture() {
     verifyWorktree: async () => true,
     resolveSelection: async (_item: PlanBody['items'][number], selected: readonly string[]) => selectionOverride ?? selected,
     resolveSources: async (refs: readonly string[]) => new Map((sourcesAvailable ? refs : []).map(ref => [ref, sourceArtifact] as const)),
-    snapshot: async (input: { phase: 'before' | 'after' }) => {
+    snapshot: async input => {
+      snapshotInputs.push(input);
       snapshotHook?.(input.phase);
       return snapshots.shift() ?? after;
     },
@@ -249,7 +253,7 @@ export function createContractExecutionFixture() {
   };
 
   return {
-    request, dependencies, caller, artifacts, shell, trace, events, guards,
+    request, dependencies, caller, artifacts, shell, trace, events, guards, snapshotInputs,
     get index() { return index; },
     get lastResolve() { return lastResolve; },
     waitUntilExecuted: () => executed,
@@ -263,6 +267,38 @@ export function createContractExecutionFixture() {
     setSnapshots(...values: CodeState[]) { snapshots.splice(0, snapshots.length, ...values); },
     setSelectionResult(values: readonly string[] | null) { selectionOverride = values; },
     setSourcesAvailable(value: boolean) { sourcesAvailable = value; },
+    reviseContract(input: { policyBody?: PolicyBody; item?: Partial<VerificationItem> } = {}) {
+      const active = index.active.get('chain-1')!;
+      const previousPolicy = index.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!;
+      const policyBody = input.policyBody ?? previousPolicy.body;
+      const policyRef = { ...previousPolicy.ref, digest: canonicalDigest(policyBody) };
+      const policy = { ...previousPolicy, ref: policyRef, body: policyBody };
+      index.policies.set(`${policyRef.id}:${policyRef.revision}`, policy);
+      for (const sourceRef of previousPolicy.sourceRefs) {
+        const approval = index.approvals.get(sourceRef);
+        if (!approval) continue;
+        const revised = { ...approval, candidateDigest: policyRef.digest };
+        index.approvals.set(sourceRef, revised);
+        index.consumedApprovals.set(sourceRef, canonicalDigest(revised));
+      }
+      const previousPlan = index.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`)!;
+      const planBody = {
+        ...previousPlan.body,
+        policyRef,
+        items: previousPlan.body.items.map((item, itemIndex) => itemIndex === 0 ? { ...item, ...input.item } : item),
+      };
+      const planRef = { ...previousPlan.ref, digest: canonicalDigest(planBody) };
+      index.plans.set(`${planRef.id}:${planRef.revision}`, { ...previousPlan, ref: planRef, body: planBody });
+      for (const item of planBody.items) {
+        index.obligationBindings.set(`chain-1:${planRef.id}:${planRef.revision}:${item.id}`, {
+          itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved-obligation'],
+        });
+      }
+      index.active.set('chain-1', { policyRef, planRef });
+      request.expectedPolicyRef = policyRef;
+      request.expectedPlanRef = planRef;
+      return { policy, planBody };
+    },
     setItemSourceRefs(refs: readonly string[]) {
       const active = index.active.get('chain-1')!;
       const previousPlanRef = active.planRef;

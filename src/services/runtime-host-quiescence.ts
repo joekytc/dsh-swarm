@@ -29,7 +29,8 @@ export interface RuntimeQuiescenceHost {
   agents: {
     get(id: string): RuntimeQuiescenceAgent | undefined;
     list(): RuntimeQuiescenceAgent[];
-    isOwnedBy(id: string, owner: RuntimeQuiescenceAgent): boolean;
+    /** Hosts before subagents.rootOf; optional while the current API is present. */
+    isOwnedBy?(id: string, owner: RuntimeQuiescenceAgent): boolean;
   };
   terminals?: {
     list(owner: RuntimeQuiescenceAgent): RuntimeQuiescenceTerminal[];
@@ -45,6 +46,8 @@ export interface RuntimeQuiescenceHost {
     drainChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
     drainContinuableChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
     listDescendants(rootSessionId: string): Promise<RuntimeQuiescenceDescendant[]>;
+    /** Current Host API: top-level live tree root, or UNAUTHORIZED for an inaccessible candidate. */
+    rootOf?(agent: RuntimeQuiescenceAgent): RuntimeQuiescenceAgent;
   };
 }
 
@@ -81,14 +84,44 @@ async function settleWithin<T>(promise: Promise<T>, timeoutMs: number, operation
   }
 }
 
-function findLiveDescendantAgents(host: RuntimeQuiescenceHost, root: RuntimeQuiescenceAgent): RuntimeQuiescenceAgent[] {
+function findLiveDescendantAgents(
+  host: RuntimeQuiescenceHost,
+  root: RuntimeQuiescenceAgent,
+  catalog: readonly RuntimeQuiescenceDescendant[] = [],
+): RuntimeQuiescenceAgent[] {
+  const knownDescendantIds = new Set(catalog.map(entry => entry.id));
   const liveAgents = host.agents.list();
   if (!Array.isArray(liveAgents) || !liveAgents.includes(root)) {
     throw new Error('runtime host quiescence: live Agent inventory is unavailable or stale');
   }
+  const descendants: RuntimeQuiescenceAgent[] = [];
+  if (typeof host.subagents.rootOf === 'function') {
+    // rootOf returns the tree root for every member, so compare against this
+    // task's exact root once. UNAUTHORIZED means the candidate is outside the
+    // accessible tree or vanished between list() and rootOf(); it is not ours.
+    for (const candidate of liveAgents) {
+      if (candidate === root) continue;
+      let treeRoot: RuntimeQuiescenceAgent;
+      try { treeRoot = host.subagents.rootOf(candidate); }
+      catch (error) {
+        if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'UNAUTHORIZED') {
+          // UNAUTHORIZED also covers a non-managed delegated Agent. The scoped
+          // durable catalog still proves whether that instance belongs to this
+          // root; never mistake it for an unrelated process.
+          if (knownDescendantIds.has(candidate.id)) descendants.push(candidate);
+          continue;
+        }
+        throw new Error('runtime host quiescence: Agent ownership inventory is unavailable');
+      }
+      if (treeRoot === root) descendants.push(candidate);
+    }
+    return descendants;
+  }
+  if (typeof host.agents.isOwnedBy !== 'function') {
+    throw new Error('runtime host quiescence: Agent ownership inventory is unavailable');
+  }
   const queue = [root];
   const visited = new Set([root.id]);
-  const descendants: RuntimeQuiescenceAgent[] = [];
   while (queue.length > 0) {
     const owner = queue.shift()!;
     for (const candidate of liveAgents) {
@@ -310,7 +343,7 @@ export async function quiesceRuntimeAgent(
   requireAgentIdle();
 
   const beforeDrain = await readDescendants(host, sessionId, timeoutMs);
-  const liveDescendantAgents = findLiveDescendantAgents(host, agent);
+  const liveDescendantAgents = findLiveDescendantAgents(host, agent, beforeDrain);
   const descendantsById = new Map(beforeDrain.map(descendant => [descendant.id, descendant]));
   for (const liveDescendant of liveDescendantAgents) {
     if (!descendantsById.has(liveDescendant.id)) {
@@ -370,7 +403,7 @@ export async function quiesceRuntimeAgent(
   if (progressingDescendantIds.length > 0) {
     throw new Error(`runtime host quiescence: descendant activity remains: ${progressingDescendantIds.join(', ')}`);
   }
-  const remainingDescendantAgentIds = findLiveDescendantAgents(host, agent).map(descendant => descendant.id);
+  const remainingDescendantAgentIds = findLiveDescendantAgents(host, agent, descendants).map(descendant => descendant.id);
   if (remainingDescendantAgentIds.length > 0) {
     throw new Error(`runtime host quiescence: owned descendant Agent activity is present: ${remainingDescendantAgentIds.join(', ')}`);
   }

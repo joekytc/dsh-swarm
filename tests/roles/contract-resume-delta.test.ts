@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
+import { recentRejections } from '../../src/domain/role-contract.js';
+import type { KanbanEvent } from '../../src/domain/types.js';
+import { renderTurnDelta, renderRoleContract } from '../../src/dispatcher/contract-context.js';
 import { promptFixture } from '../helpers/contract-prompt-fixture.js';
 
 const fixture = promptFixture();
@@ -24,6 +26,18 @@ function assertOrderedSubsequence(headings: readonly string[]): void {
 }
 
 describe('V2 role contract continuation delta (design: 续跑增加本次恢复)', () => {
+  it('drops the prior correction from L3 after acceptance without changing the normal delta', () => {
+    const view = viewOf('d', 'resume');
+    const events: KanbanEvent[] = [{
+      seq: 1, at: 1, taskId: view.taskId, chainId: view.chainId, author: 'system',
+      kind: 'task/completion-rejected', payload: { nextAction: 'Inspect receipt R7' },
+    }];
+    const delta = () => renderTurnDelta({ ...view, recentRejections: recentRejections(events, view.taskId!) });
+    expect(delta()).toContain('Inspect receipt R7');
+    events.push({ ...events[0]!, seq: 2, at: 2, kind: 'task/completed', payload: {} });
+    expect(delta()).toBe(renderTurnDelta(view));
+  });
+
   it.each(ROLES)('%s resume renders a delta, not a replay of the whole contract', role => {
     const initial = render(viewOf(role, 'initial'));
     const resumed = render(viewOf(role, 'resume'), { resume: true });

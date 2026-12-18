@@ -61,8 +61,8 @@ export function TaskDrawer(props: {
   dispositions?: readonly string[];
   continueAction?: { target: RuntimeTarget; interruptionId: string } | null;
   onRetry?: () => void;
-  onComment(body: string): void;
-  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string; requestId?: string; expectedBlockEpochId?: string; target?: RuntimeTarget; expectedInterruptionId?: string }): void | Promise<unknown>;
+  onComment(body: string): void | Promise<unknown>;
+  onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string; requestId?: string; expectedBlockEpochId?: string; target?: RuntimeTarget; expectedInterruptionId?: string; continuationNote?: string }): void | Promise<unknown>;
   onClose(): void;
 }) {
   const { task, events, handoff, specCard, chain } = props;
@@ -85,7 +85,11 @@ export function TaskDrawer(props: {
   const [continueBusy, setContinueBusy] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
   const [continuedInterruption, setContinuedInterruption] = useState<string | null>(null);
-  const continueRequest = useRef<{ interruptionId: string; requestId: string } | null>(null);
+  const [note, setNote] = useState('');
+  const [comment, setComment] = useState('');
+  const [sending, setSending] = useState(false);
+  const [commentStatus, setCommentStatus] = useState('');
+  const continueRequest = useRef<{ interruptionId: string; requestId: string; note: string } | null>(null);
   // D(execute) 卡并入链级事件（chain/ 前缀、taskId=null），其余卡仅本任务事件（timeline-model 纯投影）
   const timeline = timelineEventsFor(events, task);
   const comments = timeline.filter((e) => e.kind === 'task/commented');
@@ -94,11 +98,20 @@ export function TaskDrawer(props: {
     ? events.filter((e) => e.taskId === task.id && e.kind.startsWith('review/')).at(-1)?.kind ?? null
     : null;
   const canWaive = (reviewOutcome === 'review/failed' || reviewOutcome === 'review/gave-up');
-  const submitComment = (el: HTMLInputElement) => {
-    const value = el.value.trim();
-    if (!value) return;
-    props.onComment(value);
-    el.value = '';
+  const submitComment = async () => {
+    const value = comment.trim();
+    if (!value || sending || continueBusy) return;
+    setSending(true);
+    setCommentStatus('');
+    try {
+      await props.onComment(value);
+      setComment('');
+      setCommentStatus('评论已发送');
+    } catch (error) {
+      setCommentStatus('评论发送失败，请重试。' + String(error));
+    } finally {
+      setSending(false);
+    }
   };
   const arm = (kind: 'archive') => {
     setPending({ kind, value: '' });
@@ -114,8 +127,9 @@ export function TaskDrawer(props: {
   const submitContinue = async () => {
     const action = props.continueAction;
     if (!action || continueBusy || continuedInterruption === action.interruptionId) return;
-    if (continueRequest.current?.interruptionId !== action.interruptionId) {
-      continueRequest.current = { interruptionId: action.interruptionId, requestId: newActionRequestId() };
+    const continuationNote = note.trim();
+    if (continueRequest.current?.interruptionId !== action.interruptionId || continueRequest.current.note !== continuationNote) {
+      continueRequest.current = { interruptionId: action.interruptionId, requestId: newActionRequestId(), note: continuationNote };
     }
     setContinueError(null);
     setContinueBusy(true);
@@ -123,6 +137,7 @@ export function TaskDrawer(props: {
       await props.onAction({
         type: 'continue', taskId: task.id, target: action.target,
         expectedInterruptionId: action.interruptionId, requestId: continueRequest.current.requestId,
+        ...(continuationNote ? { continuationNote } : {}),
       });
       setContinuedInterruption(action.interruptionId);
     } catch (error) {
@@ -204,7 +219,7 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {task.status === 'interrupted' && props.continueAction && <button type="button" disabled={continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在继续…' : '继续'}</button>}
+          {task.status === 'interrupted' && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在继续…' : '继续'}</button>}
           {task.status === 'blocked' && props.dispositions?.length !== 0 && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {task.status === 'failed' && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
           {['done', 'failed'].includes(task.status) && (
@@ -223,6 +238,16 @@ export function TaskDrawer(props: {
           </div>
         )}
       </header>
+      {!props.readOnly && task.status === 'interrupted' && props.continueAction && continuedInterruption !== props.continueAction.interruptionId && (
+        <section aria-label="中断恢复">
+          <label>续跑说明（选填）
+            <textarea className="dsh-kb-comment-input" aria-label="续跑说明" rows={2} value={note}
+              disabled={continueBusy} onChange={event => setNote(event.target.value)}
+              placeholder="补充已处理的事项或下一步要求，再点「继续」" />
+          </label>
+          <small>{comment.trim() ? '请先发送或清空评论草稿。' : '继续时会带上本次中断期间的人工评论和续跑说明。'}</small>
+        </section>
+      )}
       {continueError && <div role="alert">{continueError}</div>}
       {props.continueAction && continuedInterruption === props.continueAction.interruptionId && <div role="status">已提交继续请求，等待系统派发。</div>}
       {props.actionError?.taskId === task.id && (
@@ -373,12 +398,21 @@ export function TaskDrawer(props: {
             </p>
           ))}
           {!props.readOnly && (
-            <input
-              className="dsh-kb-comment-input"
-              aria-label="添加评论"
-              placeholder="添加评论，回车发送"
-              onKeyDown={(e) => { if (e.key === 'Enter') submitComment(e.target as HTMLInputElement); }}
-            />
+            <div>
+              <textarea className="dsh-kb-comment-input" aria-label="添加评论" rows={2}
+                placeholder="添加评论，回车发送" value={comment} disabled={sending || continueBusy}
+                onChange={event => { setComment(event.target.value); setCommentStatus(''); }}
+                onKeyDown={event => {
+                  if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  event.preventDefault();
+                  void submitComment();
+                }} />
+              <button type="button" disabled={!comment.trim() || sending || continueBusy} onClick={() => void submitComment()}>
+                {sending ? '发送中…' : '发送评论'}
+              </button>
+              <small> Shift + Enter 换行，发送评论不会启动任务。</small>
+              {commentStatus && <div role="status">{commentStatus}</div>}
+            </div>
           )}
         </section>
       )}

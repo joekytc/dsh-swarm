@@ -682,7 +682,7 @@ describe('Fix3 authoritative bounded Git delivery', () => {
     git(fixture.worktree, ['commit', '-q', '-m', 'rework delivery']);
     const reworkCommit = git(fixture.worktree, ['rev-parse', 'HEAD']);
     fixture.metadata.commit_hash = reworkCommit;
-    fixture.state.runtime.deliveryAnchors.set(fixture.d.id, {
+    fixture.state.runtime.deliveryAnchors.set(fixture.d.id, [{
       identity: {
         target: { kind: 'task', chainId: fixture.d.chainId, taskId: fixture.d.id },
         roundId: 'rework-round', attemptId: 'rework-attempt', sessionId: fixture.d.sessionId,
@@ -698,7 +698,7 @@ describe('Fix3 authoritative bounded Git delivery', () => {
       initialStatusSha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
       initialFiles: [],
       executionMode: 'checkout',
-    });
+    }]);
 
     const evidence = await readAuthoritativeGitDelivery({
       state: fixture.state,

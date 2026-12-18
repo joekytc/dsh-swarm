@@ -68,6 +68,88 @@ describe('runtime host quiescence', () => {
     expect(runtimeIdentityForAgent(agent)).toBeNull();
   });
 
+  it('uses the current subagents.rootOf ownership API without the removed agents.isOwnedBy', async () => {
+    const root = {
+      id: 'kbn-task-root-of', status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; }, whenIdle: async () => undefined,
+    };
+    const unrelated = {
+      id: 'kbn-unrelated-root', status: 'idle' as 'running' | 'idle',
+      cancel() {}, whenIdle: async () => undefined,
+    };
+    const host = {
+      agents: {
+        get: (id: string) => [root, unrelated].find(agent => agent.id === id),
+        list: () => [root, unrelated],
+      },
+      jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }) },
+      subagents: {
+        listDescendants: async () => [],
+        rootOf: (agent: unknown) => agent === root || agent === unrelated ? agent : (() => {
+          const error = new Error('not an accessible tree member') as Error & { code: string };
+          error.code = 'UNAUTHORIZED';
+          throw error;
+        })(),
+      },
+    };
+
+    const evidence = await quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'continue after host upgrade', timeoutMs: 1000,
+    });
+
+    expect(evidence.liveDescendantAgentIds).toEqual([]);
+  });
+
+  it('uses the scoped descendant catalog for non-managed delegated Agents denied by rootOf', async () => {
+    const root = {
+      id: 'kbn-task-root-catalog', status: 'running' as 'running' | 'idle',
+      cancel() { root.status = 'idle'; }, whenIdle: async () => undefined,
+    };
+    let child: {
+      id: string; status: 'running' | 'idle'; cancel(): void; whenIdle(): Promise<void>;
+    };
+    const unrelated = {
+      id: 'kbn-unrelated-catalog', status: 'idle' as const,
+      cancel() {}, whenIdle: async () => undefined,
+    };
+    let liveAgents: unknown[];
+    child = {
+      id: 'kbn-nonmanaged-child', status: 'running',
+      cancel() { child.status = 'idle'; liveAgents = liveAgents.filter(agent => agent !== child); },
+      whenIdle: async () => undefined,
+    };
+    liveAgents = [root, child, unrelated];
+    let catalogReads = 0;
+    const host = {
+      agents: {
+        get: (id: string) => liveAgents.find(agent => (agent as { id: string }).id === id),
+        list: () => liveAgents,
+      },
+      jobs: { list: () => [], kill: () => 'already-finished' as const, wait: async (id: string) => ({ id, status: 'completed' }) },
+      subagents: {
+        listDescendants: async () => {
+          catalogReads += 1;
+          return [{
+            kind: 'child' as const, id: child.id, mode: 'one-shot' as const,
+            activity: catalogReads === 1 ? 'running' as const : 'inactive' as const,
+            hasChildren: false, parentId: root.id, depth: 1,
+          }];
+        },
+        rootOf: (agent: unknown) => {
+          if (agent === root || agent === unrelated) return agent;
+          const error = new Error('non-managed delegation') as Error & { code: string };
+          error.code = 'UNAUTHORIZED';
+          throw error;
+        },
+      },
+    };
+
+    await expect(quiesceRuntimeAgent(root.id, host as unknown as RuntimeQuiescenceHost, {
+      reason: 'continue after host upgrade', timeoutMs: 1000,
+    })).resolves.toMatchObject({ agentPresence: 'present' });
+    expect(child.status).toBe('idle');
+  });
+
   it('accepts quiescence when the same Agent has already rebound to a newer attempt', async () => {
     const oldIdentity: RuntimeIdentity = {
       target: { kind: 'task', chainId: 'chain-rebind', taskId: 'task-rebind' },

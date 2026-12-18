@@ -14,8 +14,8 @@ export function buildPlanningGuidance(routes: PrefixRoutes, opts?: { swarm?: boo
     : `9. 收尾：提醒用户以 ${routes.openspec} 确认执行结束规划阶段——${routes.openspec} 会从清单建链并自动串行执行。`;
   const branchHint = opts?.defaultBranch?.trim();
   const targetBranchRule = branchHint
-    ? `8. 目标分支：用户指定优先。系统探测到 origin 默认分支「${branchHint}」，作为开工卡中的候选；仅在用户另有指定时填写 draft.targetBranch。向用户确认只在开工卡进行，禁止猜测。`
-    : '8. 目标分支：系统取仓库当前分支作为候选。仅在用户已指定或无法探测时补充 draft.targetBranch，最终在同一张开工卡确认，禁止猜测。';
+    ? `8. 分支：baseBranch 为检出基准，targetBranch 为交付分支，mergeTarget 为合入目标，null 表示不合入。探测到的 origin 默认分支「${branchHint}」仅为 baseBranch 候选，用户指定优先，向用户确认后填写三段；禁止猜测，HEAD 不作为交付分支或合入目标。`
+    : '8. 分支：baseBranch 为检出基准，targetBranch 为交付分支，mergeTarget 为合入目标，null 表示不合入。仓库当前分支仅是 baseBranch 候选；用户指定优先，向用户确认后填写三段；禁止猜测，不从 HEAD 推断交付分支或合入目标。';
   const policyApprovalRule = '7.5 执行边界：系统从已核验的仓库和测试事实生成待审执行策略，Agent 不填写 policyCandidate、executionContract、RunnerScan 引用或回执。/openspec 的 V2 准入继续受配置约束：closed 保留草稿，acceptance 消费同次启动批准，open 还要求有效 readiness。后续需要新增依赖或副作用时，只呈报新增授权范围。';
   return `
 # 阶段 0 规划对话（v5：grill-me frontier 分轮 + 需求澄清十规则）

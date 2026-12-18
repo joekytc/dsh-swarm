@@ -644,6 +644,24 @@ describe('guardToolDefinition', () => {
     vi.useRealTimers();
   });
 
+  it('resets repeated failure feedback on unblock and still enforces the execution limit', async () => {
+    let epoch = 0;
+    const message = 'missing parent t_2 [recovery:PARENT]';
+    const execute = vi.fn(async (): Promise<never> => { throw new Error(message); });
+    const tool = guardToolDefinition(defineTool({
+      name: 'kanban_create', description: 'Create', parameters: {},
+      output: { schema: { type: 'json' }, render: () => [] }, execute,
+    }), { taskId: 'bound', getTaskUnblockSeq: async () => epoch });
+    const exec = { agent: { session: { header: { id: 'feedback-epoch' } } } } as never;
+    await expect(tool.execute({}, exec)).rejects.toThrow(new Error(message));
+    await expect(tool.execute({}, exec)).rejects.toThrow('停止重复尝试');
+    epoch++;
+    await expect(tool.execute({}, exec)).rejects.toThrow(new Error(message));
+    for (let i = 1; i < 50; i++) await expect(tool.execute({}, exec)).rejects.toThrow('停止重复尝试');
+    await expect(tool.execute({}, exec)).rejects.toThrow('上限');
+    expect(execute).toHaveBeenCalledTimes(52);
+  });
+
   it('defers runtime-identified V2 calls to the persisted per-round execution guard', async () => {
     let executions = 0;
     let legacyLimitCalls = 0;

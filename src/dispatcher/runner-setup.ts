@@ -19,6 +19,7 @@ import { injectGitCredentials, resolveGitPatFromCtx } from './git-credentials.js
 import { assertCompletionToolVisible, markRoleComposition, setupAgentSessionId, type SetupAgent } from './session-identity.js';
 import { resolveCaller, type ToolExecContext } from '../tools/tool-caller.js';
 import { runtimeAttemptKey, runtimeTargetKey, type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
+import { resolveDtReviewRepoRoots } from '../domain/dt-recheck.js';
 import {
   bindRuntimeIdentity, bindRuntimeToolCall, clearRuntimeToolCall,
   runtimeIdentityForAgent, runtimeIdentityForToolCall,
@@ -153,6 +154,7 @@ export function createTaskSetup(
     if (scope.runtimeIdentity) {
       const setupAgent = agent as object;
       let activatedContext: { attemptKey: string; digest: string } | null = null;
+      let pausedChat: { turn: number; interruptionId: string; attemptKey: string } | undefined;
       const runtimeCallIds = new Set<string>();
       const runtimeCallOutcomes = new Map<string, { signatureDigest: string; result: Promise<ToolExecutionResult> }>();
       const resolveRuntimeIdentity = (candidate?: object): RuntimeIdentity => {
@@ -188,16 +190,20 @@ export function createTaskSetup(
           const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
           const interruptionId = current?.interruptionId ?? null;
           const userMessage = [...payload.messages].reverse().find(message => {
-            if (!userMessageText(message) || !message || typeof message !== 'object') return false;
-            const row = message as { id?: unknown; source?: { rpcId?: unknown } };
-            return typeof row.id === 'string' && typeof row.source?.rpcId === 'string' && !!row.source.rpcId;
+            if (!message || typeof message !== 'object') return false;
+            const row = message as { source?: { kind?: unknown } };
+            return row.source?.kind === 'user';
           });
           const latestUser = userMessage ? userMessageText(userMessage) : null;
           const command = latestUser ? parseRoleRuntimeContinueCommand(latestUser) : null;
           const natural = latestUser ? parseRoleRuntimeNaturalContinue(latestUser) : null;
           const roleContinue = command ?? natural;
-          const taskStatus = state.tasks.get(task.id)?.status;
-          if (roleContinue && interruptionId && taskStatus === 'interrupted') {
+          const taskStatus = boundTask?.status;
+          const stop = interruptionId ? state.runtime.interruptions.get(interruptionId) : undefined;
+          const matchingStop = stop?.identity && runtimeAttemptKey(stop.identity) === runtimeAttemptKey(identity)
+            && boundTask?.chainId === task.chainId && taskStatus === 'interrupted';
+          const freshInput = matchingStop && !!userMessage && (attempt?.turn == null || payload.turn > attempt.turn);
+          if (freshInput && roleContinue && interruptionId) {
             const source = userMessage as { id?: unknown; source?: { kind?: unknown; rpcId?: unknown } } | undefined;
             const messageId = typeof source?.id === 'string' ? source.id : '';
             const rpcId = typeof source?.source?.rpcId === 'string' ? source.source.rpcId : '';
@@ -230,6 +236,12 @@ export function createTaskSetup(
             });
             return { kind: 'reject' };
           }
+          // A user conversation can span multiple model steps, but never opens an execution attempt.
+          if (matchingStop && interruptionId && (freshInput || (pausedChat?.turn === payload.turn
+            && pausedChat.interruptionId === interruptionId && pausedChat.attemptKey === runtimeAttemptKey(identity)))) {
+            pausedChat = { turn: payload.turn, interruptionId, attemptKey: runtimeAttemptKey(identity) };
+            return next();
+          }
           (payload.agent as { cancel?: (cause: { kind: 'hook'; reason: string }, options?: { keepInbox?: boolean }) => void }).cancel?.({
             kind: 'hook', reason: taskStatus === 'done' || taskStatus === 'archived'
               ? '本卡已完成，请查看完成回执或看板。'
@@ -239,6 +251,7 @@ export function createTaskSetup(
           }, { keepInbox: false });
           throw new Error('[runtime:terminal-attempt] runtime attempt is terminal; continue in this role card to open a new attempt');
         }
+        pausedChat = undefined;
         const decision = await next();
         if (decision.kind !== 'enter') return decision;
         const attemptKey = runtimeAttemptKey(identity);
@@ -275,8 +288,13 @@ export function createTaskSetup(
         if (executionSessionId !== identity.sessionId) throw new Error('runtime tool execution identity mismatch');
         const completedState = deps.kanban.snapshotSync();
         const completedTask = completedState.tasks.get(taskId);
-        if (completedTask?.chainId === task.chainId && (completedTask.status === 'done' || completedTask.status === 'archived')) {
-          if (!isCompletedRoleReadTool(execution.name)) throw new Error('任务已完成，当前角色会话不能修改任务或执行写操作。');
+        const chatting = completedTask?.status === 'interrupted' && pausedChat
+          && pausedChat.attemptKey === runtimeAttemptKey(identity)
+          && pausedChat.interruptionId === completedState.runtime.currentByTarget.get(runtimeTargetKey(identity.target))?.interruptionId;
+        if (completedTask?.chainId === task.chainId && (chatting || completedTask.status === 'done' || completedTask.status === 'archived')) {
+          if (!isCompletedRoleReadTool(execution.name)) throw new Error(chatting
+            ? '任务已中断，当前仅可查询和对话。请在看板点击「继续」恢复执行。'
+            : '任务已完成，当前角色会话不能修改任务或执行写操作。');
           const denial = buildCompletedRoleSessionGuard(deps.kanban)({ name: execution.name, arguments: execution.arguments, agent: executionAgent });
           if (denial) throw new Error(denial);
           return next();
@@ -452,7 +470,9 @@ export function createTaskSetup(
     // 只读评审角色（PT/DT）注册 ToolGuard：拦截 tracked source 写入 / git mutation / 含写标记 bash。
     // 以 dsh-tools 类型为准：tools.guard(execution => reason|undefined)，execution.name/arguments 为实际字段。
     if (task.assignee === 'pt' || task.assignee === 'dt') {
-      const repoRoot = dRepo ?? sessionCwd; // DT 评审目标仓库；PT 以会话工作区为只读边界
+      const repoRoot = task.assignee === 'dt'
+        ? resolveDtReviewRepoRoots(deps.kanban.snapshotSync(), task, dRepo ?? sessionCwd)
+        : dRepo ?? sessionCwd; // PT 以会话工作区为只读边界；DT 保护父 D 的全部仓锚点
       const toolsSvc = (agentCtx as { tools?: { guard?: (g: (e: unknown) => string | undefined) => unknown; restrict?: (filter: { deny: string[] }) => unknown; get?: (name: string) => unknown } }).tools;
       if (!toolsSvc || typeof toolsSvc.guard !== 'function' || typeof toolsSvc.restrict !== 'function' || typeof toolsSvc.get !== 'function') {
         throw new Error('required reviewer ToolGuard/ToolRestriction unavailable: ' + task.assignee);
@@ -469,7 +489,7 @@ export function createTaskSetup(
       const kbMode = deps.configProvider.mode;
       const guardFn = task.assignee === 'dt'
         ? (kbMode === 'local'
-          ? buildKbWriteGuard(ensureLocalKbRoot(), { writeScope: 'repo-code' })
+          ? buildKbWriteGuard(ensureLocalKbRoot(), { writeScope: 'repo-code', protectedRoots: typeof repoRoot === 'string' ? [repoRoot] : repoRoot })
           : buildDTWriteGuard(repoRoot, task.chainId, () => deps.configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/'))
         : buildReadOnlyWriteGuard(repoRoot);
       if (typeof toolsSvc.guard((e: unknown) => guardFn(e as { name?: string; arguments?: unknown })) !== 'function') {

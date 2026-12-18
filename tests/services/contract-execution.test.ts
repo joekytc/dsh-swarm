@@ -36,6 +36,42 @@ function setCommandVerification(fixture: ReturnType<typeof createContractExecuti
 }
 
 describe('ContractExecution', () => {
+  it('runs a verification item in the selected additional repository without re-rooting its cwd', async () => {
+    const fixture = createContractExecutionFixture();
+    const active = fixture.index.active.get('chain-1')!;
+    const policy = fixture.index.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`)!.body;
+    const additional = {
+      ...policy.repo, repoDir: '/repo-b', commonGitDir: '/repo-b/.git', targetBranch: 'feature/contract-b',
+    };
+    fixture.reviseContract({
+      policyBody: { ...policy, additionalRepos: [additional] },
+      item: { repoIndex: 1, cwd: 'packages/app' },
+    });
+    const worktreeDir = '/repo-b/.worktrees/feature-b';
+    fixture.dependencies.resolveWorktree = async () => ({ worktreeDir, repo: additional, branch: 'feature/contract-b' });
+    const verified: unknown[] = [];
+    fixture.dependencies.verifyWorktree = async input => { verified.push(input); return true; };
+    fixture.setSnapshots(
+      codeState(additional, worktreeDir, 'additional-before', 'complete', 'feature/contract-b'),
+      codeState(additional, worktreeDir, 'additional-before', 'complete', 'feature/contract-b'),
+    );
+    fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+    const execution = await createExecution(fixture);
+
+    const run = runValue(await execution.run(fixture.request));
+
+    expect(run.cwd).toBe(`${worktreeDir}/packages/app`);
+    expect(run.before.repo).toMatchObject({ repoDir: '/repo-b' });
+    expect(fixture.snapshotInputs).toHaveLength(2);
+    for (const input of fixture.snapshotInputs) {
+      expect(input.worktreeDir).toBe(worktreeDir);
+      expect(input.repo).toMatchObject({ repoDir: '/repo-b' });
+      expect(input.branch).toBe('feature/contract-b');
+    }
+    expect(verified).toHaveLength(2);
+    expect(verified.every(input => (input as { repo: { repoDir: string } }).repo.repoDir === '/repo-b')).toBe(true);
+  });
+
   it('records an explicitly declared command as execution facts, not test or semantic success', async () => {
     const fixture = createContractExecutionFixture();
     setCommandVerification(fixture);
@@ -126,6 +162,16 @@ describe('ContractExecution', () => {
       'package.json#scripts.test',
       'src/utils/index.js:1',
     ])).toEqual(['src/utils/index.js', 'package.json']);
+    // A plan authored from the chain workspace may qualify a source path with
+    // the selected repository directory name; execution resolves it against
+    // that repository's worktree root, so the matching qualifier is stripped.
+    expect(canonicalExecutionSourceRefs([
+      'wecom-sidebar/package.json:10',
+      'wecom-sidebar/vite.config.js:73-79',
+      'vueadmin/package.json:11',
+      'spec:sc_1#testing',
+    ], '/Users/jc/Documents/work/workspace/wecom-sidebar')).toEqual(['package.json', 'vite.config.js', 'vueadmin/package.json']);
+    expect(canonicalExecutionSourceRefs(['package.json'], undefined)).toEqual(['package.json']);
 
     const fixture = createContractExecutionFixture();
     const execution = await createExecution(fixture);
@@ -858,7 +904,7 @@ describe('ContractExecution', () => {
   it('缺失计划源 artifact 时不创建 run-requested', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setSourcesAvailable(false);
-    fixture.setItemSourceRefs(['analysis/source.md']);
+    fixture.setItemSourceRefs(['repo/analysis/source.md:10']);
     const execution = await createExecution(fixture);
 
     const result = await execution.run(fixture.request);
@@ -866,6 +912,10 @@ describe('ContractExecution', () => {
     expect(result).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'plan-source-unavailable' });
     expect(fixture.events).toHaveLength(0);
     expect(fixture.trace).not.toContain('execute');
+
+    fixture.setSourcesAvailable(true);
+    runValue(await execution.run({ ...fixture.request, requestId: 'source-restored' }));
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
   });
 
   it('工作区选择解析越界或与冻结选择不一致时拒绝命令', async () => {
