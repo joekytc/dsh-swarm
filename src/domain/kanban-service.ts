@@ -37,7 +37,8 @@ import {
   type PreparedReviewCompletion,
 } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
-import { approvedRepoBindings, closeoutBinding, closeoutMode, evaluatePtRisk, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
+import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
+import { evaluatePPlanProposal } from './plan-proposal.js';
 import {
   decideV2Admission,
   isHistoricalChain,
@@ -2738,74 +2739,38 @@ export class KanbanService {
         'contract-v2 P delivery descriptor is invalid: ' + descriptorErrors.join('; '),
       );
     }
-    const rawPlan = metadata['execution_plan'];
-    const candidate = rawPlan && typeof rawPlan === 'object' && !Array.isArray(rawPlan)
-      ? rawPlan as Record<string, unknown> : null;
-    if (candidate?.['policyRef'] !== undefined
-      && canonicalDigest(candidate['policyRef']) !== canonicalDigest(active.policyRef)) {
-      throw new Error('contract-v2 P delivery policy reference does not match the active policy');
-    }
-    const validated = validatePlan(candidate ? { ...candidate, policyRef: active.policyRef } : rawPlan, policy);
-    if (!validated.ok) {
-      throw new Error('contract-v2 P delivery plan is invalid: ' + validated.paths.join('; '));
-    }
-    const body = validated.value;
     const activePlan = active.planRef
       ? contracts.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
       : null;
-    if (activePlan) {
-      const proposal = contracts.planProposals.get(`${active.planRef!.id}:${active.planRef!.revision}`);
-      if (proposal?.producerTaskId === task.id
-        && canonicalDigest(body) === canonicalDigest(activePlan.body)) return [];
-      throw new Error('contract-v2 P delivery cannot replace the effective plan; a revised plan must be adopted through the controlled amendment path');
-    }
-    const planRef: Ref = {
-      id: 'plan-' + task.id,
-      revision: 1,
-      digest: canonicalDigest(body),
-    };
-    const rawRisk = metadata['pt_risk'];
-    if (!rawRisk || typeof rawRisk !== 'object' || Array.isArray(rawRisk)) {
-      throw new Error('contract-v2 P delivery requires a pt_risk declaration');
-    }
-    const riskRecord = rawRisk as Record<string, unknown>;
-    for (const [key, expected] of [['policyRef', active.policyRef], ['planRef', planRef]] as const) {
-      if (riskRecord[key] !== undefined && canonicalDigest(riskRecord[key]) !== canonicalDigest(expected)) {
-        throw new Error(`contract-v2 P risk ${key} does not match the trusted reference`);
-      }
-    }
-    const risk = evaluatePtRisk({
-      ...riskRecord,
+    const proposal = active.planRef
+      ? contracts.planProposals.get(`${active.planRef.id}:${active.planRef.revision}`)
+      : null;
+    const priorProposalRequiresPt = [...contracts.planProposals.values()].some(value =>
+      value.chainId === task.chainId && value.producerTaskId !== task.id);
+    const hasPtCard = [...state.tasks.values()].some(candidate =>
+      candidate.chainId === task.chainId && candidate.assignee === 'pt' && candidate.mode === 'review-plan');
+    const decision = evaluatePPlanProposal({
+      taskId: task.id,
+      policy,
       policyRef: active.policyRef,
-      planRef,
-    } as never);
-    if (!risk.ok) {
-      throw new Error('contract-v2 P delivery risk declaration is invalid: ' + risk.paths.join('; '));
+      facts: {
+        policyRef: active.policyRef,
+        activePlanRef: active.planRef ?? null,
+        activePlanBody: activePlan?.body ?? null,
+        activePlanProducerTaskId: proposal?.producerTaskId ?? null,
+        priorProposalRequiresPt,
+        reworkRequiresPt: Boolean(task.reworkReviewTaskId),
+        hasPtCard,
+      },
+      metadata,
+    });
+    if (!decision.ok) {
+      throw new Error('contract-v2 P delivery plan is invalid: ' + decision.paths.join('; ') + '. ' + decision.nextAction);
     }
-    const declared = metadata['pt_decision'] as { needed?: unknown; reason?: unknown } | undefined;
-    if (!declared || typeof declared.needed !== 'boolean'
-      || typeof declared.reason !== 'string' || !declared.reason.trim()) {
-      throw new Error('contract-v2 P delivery requires a valid pt_decision');
-    }
-    if (declared.needed !== risk.value.needed) {
-      throw new Error('contract-v2 P delivery pt_decision contradicts the declared risk assessment');
-    }
-    const sourceRefs = Array.from(new Set([
-      ...body.items.flatMap(item => item.sourceRefs),
-      ...body.constraintEvidence.flatMap(entry => entry.sourceRefs),
-    ]));
-    if (sourceRefs.length === 0) {
-      throw new Error('contract-v2 P delivery plan requires source references');
-    }
+    if (decision.value.unchangedAdoption) return [];
+    const { body, planRef, sourceRefs, ptNeeded } = decision.value;
     const plan = { ref: planRef, body, previous: null, sourceRefs };
-    const priorProposalRequiresPt = [...(contracts.planProposals.values())].some(proposal =>
-      proposal.chainId === task.chainId && proposal.producerTaskId !== task.id);
-    if (!risk.value.needed && (priorProposalRequiresPt || task.reworkReviewTaskId
-      || [...state.tasks.values()].some(candidate => candidate.chainId === task.chainId
-        && candidate.assignee === 'pt' && candidate.mode === 'review-plan'))) {
-      throw new Error('contract-v2 P rework requires the existing PT re-review');
-    }
-    if (!risk.value.needed) {
+    if (!ptNeeded) {
       // T06 Step 3: with no PT required, the compliant completed P adopts its own
       // plan. Master plan v1.1 §4.10 requires the proposal and its adoption to
       // form one self-consistent batch: two independent appends would leave an
@@ -5483,79 +5448,35 @@ export class KanbanService {
               },
             });
             errors.push(...descriptorErrors.map(raw => descriptorIssue('p', metadata, raw)));
-            const rawPlan = metadata['execution_plan'];
-            if (isPlainRecord(rawPlan) && rawPlan['policyRef'] !== undefined
-              && canonicalDigest(rawPlan['policyRef']) !== canonicalDigest(active.policyRef)) {
-              errors.push(descriptorIssue('p', metadata,
-                'execution_plan.policyRef does not match the active policy'));
-            }
-            const planCandidate = isPlainRecord(rawPlan)
-              ? { ...rawPlan, policyRef: active.policyRef }
-              : rawPlan;
-            const planValidation = validatePlan(planCandidate, policy);
-            if (!planValidation.ok) {
-              errors.push(descriptorIssue('p', metadata,
-                `execution_plan.${planValidation.paths[0] ?? '$'} is invalid (${planValidation.code}). ${planValidation.nextAction}`));
-            } else {
-              const planRef: Ref = {
-                id: 'plan-' + task.id,
-                revision: 1,
-                digest: canonicalDigest(planValidation.value),
-              };
-              const activePlan = active.planRef
-                ? this.state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
-                : null;
-              if (active.planRef) {
-                const proposal = this.state.contracts?.planProposals.get(
-                  `${active.planRef.id}:${active.planRef.revision}`,
-                );
-                if (!activePlan
-                  || proposal?.producerTaskId !== task.id
-                  || canonicalDigest(planValidation.value) !== canonicalDigest(activePlan.body)) {
-                  errors.push(descriptorIssue('p', metadata,
-                    'execution_plan cannot replace the effective plan; a revised plan must use the controlled amendment path'));
-                }
-              }
-              const sourceRefs = Array.from(new Set([
-                ...planValidation.value.items.flatMap(item => item.sourceRefs),
-                ...planValidation.value.constraintEvidence.flatMap(entry => entry.sourceRefs),
-              ]));
-              if (sourceRefs.length === 0) {
-                errors.push(descriptorIssue('p', metadata,
-                  'execution_plan.sourceRefs is required (plan items or constraint evidence must cite a source)'));
-              }
-              const rawRisk = metadata['pt_risk'];
-              if (isPlainRecord(rawRisk)) {
-                for (const [key, expected] of [['policyRef', active.policyRef], ['planRef', planRef]] as const) {
-                  if (rawRisk[key] !== undefined
-                    && canonicalDigest(rawRisk[key]) !== canonicalDigest(expected)) {
-                    errors.push(descriptorIssue('p', metadata,
-                      `pt_risk.${key} does not match the trusted reference`));
-                  }
-                }
-                const risk = evaluatePtRisk({ ...rawRisk, policyRef: active.policyRef, planRef } as never);
-                if (!risk.ok) {
-                  errors.push(descriptorIssue('p', metadata,
-                    `pt_risk.${risk.paths[0] ?? '$'} is invalid (${risk.code})`));
-                } else {
-                  const decision = metadata['pt_decision'];
-                  if (isPlainRecord(decision) && typeof decision['needed'] === 'boolean'
-                    && decision['needed'] !== risk.value.needed) {
-                    errors.push(descriptorIssue('p', metadata,
-                      'pt_decision.needed is inconsistent with the declared risk assessment'));
-                  }
-                  if (!risk.value.needed) {
-                    const priorProposalRequiresPt = [...(this.state.contracts?.planProposals.values() ?? [])]
-                      .some(proposal => proposal.chainId === task.chainId && proposal.producerTaskId !== task.id);
-                    const hasPtCard = [...this.state.tasks.values()].some(candidate =>
-                      candidate.chainId === task.chainId
-                      && candidate.assignee === 'pt' && candidate.mode === 'review-plan');
-                    if (priorProposalRequiresPt || task.reworkReviewTaskId || hasPtCard) {
-                      errors.push(descriptorIssue('p', metadata,
-                        'pt_risk.needed is false but this P rework requires the existing PT re-review'));
-                    }
-                  }
-                }
+            const activePlan = active.planRef
+              ? this.state.contracts?.plans.get(`${active.planRef.id}:${active.planRef.revision}`)
+              : null;
+            const proposal = active.planRef
+              ? this.state.contracts?.planProposals.get(`${active.planRef.id}:${active.planRef.revision}`)
+              : null;
+            const priorProposalRequiresPt = [...(this.state.contracts?.planProposals.values() ?? [])]
+              .some(value => value.chainId === task.chainId && value.producerTaskId !== task.id);
+            const hasPtCard = [...this.state.tasks.values()].some(candidate =>
+              candidate.chainId === task.chainId
+              && candidate.assignee === 'pt' && candidate.mode === 'review-plan');
+            const proposalDecision = evaluatePPlanProposal({
+              taskId: task.id,
+              policy,
+              policyRef: active.policyRef,
+              facts: {
+                policyRef: active.policyRef,
+                activePlanRef: active.planRef ?? null,
+                activePlanBody: activePlan?.body ?? null,
+                activePlanProducerTaskId: proposal?.producerTaskId ?? null,
+                priorProposalRequiresPt,
+                reworkRequiresPt: Boolean(task.reworkReviewTaskId),
+                hasPtCard,
+              },
+              metadata,
+            });
+            if (!proposalDecision.ok) {
+              for (const issue of proposalDecision.issues) {
+                errors.push(descriptorIssue('p', metadata, issue.message));
               }
             }
           }
@@ -5982,7 +5903,7 @@ export class KanbanService {
             : { ok: false, paths: t.assignee === 'pt' ? ['planRef', 'taskId'] : ['taskId'] },
         });
         if (!prepared.ok) {
-          throw new Error(prepared.code + ': ' + prepared.paths.join('; '));
+          throw new Error(prepared.code + ': ' + prepared.paths.join('; ') + ' — ' + prepared.nextAction);
         }
         const preparedResult = prepared.value.review;
         const pending = pendingReviewIssue(t.assignee, preparedResult);

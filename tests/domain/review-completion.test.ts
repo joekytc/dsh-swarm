@@ -558,6 +558,45 @@ describe('T09 production DT review completion', () => {
     expect(ambiguous.service.snapshotSync().events.some(event => event.taskId === ambiguous.dt.id && event.kind === 'task/completed')).toBe(false);
   });
 
+  it('points PT missing targets at the current P plan proposal, never at a future D', async () => {
+    const base = contractFixture();
+    const dir = join(base.tempDir, 'pt-missing-target');
+    const store = new FileEventStore(dir);
+    const p = reviewTask({
+      id: 'p-missing-target', chainId: base.chainId, assignee: 'p', mode: 'openspec', status: 'done',
+    });
+    const pt = reviewTask({
+      id: 'pt-missing-target', chainId: base.chainId, assignee: 'pt', mode: 'review-plan',
+      parents: [p.id], status: 'running',
+    });
+    await store.append({
+      chainId: base.chainId, taskId: null, kind: 'chain/created', author: 'human', at: 1,
+      payload: {
+        id: base.chainId, title: 'PT missing target', status: 'executing', rootTaskId: p.id,
+        specCardId: null, ownerSessionId: 'owner', workspaceDir: base.tempDir,
+        checklistContractVersion: null, executionContractVersion: 2, capabilities: null, createdAt: 1,
+      },
+    });
+    await store.append(taskCreatedEvent(p, 2));
+    await store.append(taskCreatedEvent(pt, 3));
+    const service = new KanbanService(store, undefined, undefined,
+      (task, state) => resolveReviewDeliveryContext(state, task, 'pt'));
+    service.setContractArtifactStore(new MemoryReviewArtifacts());
+    const result = await prepareContractReviewCompletion({
+      task: pt, state: service.snapshotSync(),
+      handoff: { summary: 'no target', completedAt: 4, metadata: {} },
+      artifacts: new MemoryReviewArtifacts(),
+      resolveContext: () => null,
+      resolveTarget: () => ({ ok: false, paths: ['planRef', 'taskId'] }),
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe('current-review-target-unavailable');
+      expect(result.nextAction).not.toMatch(/\bD\b/);
+      expect(result.nextAction).toContain('P plan proposal');
+    }
+  });
+
   it('ignores a stale historical run after a later satisfied replacement', async () => {
     const f = await fixture();
     await f.appendRun({
