@@ -177,6 +177,53 @@ describe('V2 phase card admission and atomic creation', () => {
     expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
   });
 
+  it('returns the W completion receipt without waiting for a slow linkage hook', async () => {
+    const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-slow-hook', callId: 'call-w2-slow-hook' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 slow hook', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let hookCompleted = false;
+    service.setOnTaskCompleted(async () => {
+      await held;
+      hookCompleted = true;
+    });
+    const pagePath = 'projects/repo/chain/w2-slow.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-slow', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    const artifact = { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest, result: artifact,
+    } }, w2.id);
+    const done = await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: { page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: artifact } },
+    }, 'w', { boundTaskId: w2.id });
+    expect(done.status).toBe('done');
+    expect(hookCompleted).toBe(false);
+    expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(hookCompleted).toBe(true);
+  });
+
   it('issues PT only when P persisted a needed decision and an approved proposal exists', async () => {
     const { service, chainId, pTask } = await adoptedChainFixture(true, true, false, true);
     await liveOrchestrationAttempt(service, chainId, 'pt');
