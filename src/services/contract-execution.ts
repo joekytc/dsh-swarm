@@ -15,6 +15,9 @@ import type { ShellRunExec } from './shell-runner.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { validateRuntimeIdentity } from '../domain/runtime-execution.js';
 import { parseProjectMethodSourceRef, readProjectMethodArgv, validProjectMethodSourceRef } from '../domain/project-method.js';
+import { codeStateInputDigest } from '../domain/code-state.js';
+
+export { codeStateInputDigest };
 
 export interface ContractExecutionCaller {
   taskId: string;
@@ -237,13 +240,6 @@ function validArtifact(value: unknown): value is ArtifactRef {
       && text((value as ArtifactRef).mediaType)
       && typeof (value as ArtifactRef).complete === 'boolean';
   } catch { return false; }
-}
-
-export function codeStateInputDigest(state: Omit<CodeState, 'inputDigest'>): string {
-  return canonicalDigest({
-    repo: state.repo, worktreeDir: state.worktreeDir, branch: state.branch,
-    inputs: state.inputs, inputCoverage: state.inputCoverage,
-  });
 }
 
 function validCodeState(value: unknown, repo: CodeState['repo'], worktreeDir: string): value is CodeState {

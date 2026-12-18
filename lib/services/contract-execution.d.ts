@@ -1,6 +1,8 @@
 import type { ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution, ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, RunRecord, RunRequest, VerificationItem } from '../domain/execution-contract.js';
 import type { ShellRunExec } from './shell-runner.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
+import { codeStateInputDigest } from '../domain/code-state.js';
+export { codeStateInputDigest };
 export interface ContractExecutionCaller {
     taskId: string;
     sessionId: string;
@@ -98,7 +100,6 @@ export interface ManagedContractExecution extends ContractExecution {
         };
     }): Promise<OperationResult<RunRecord>>;
 }
-export declare function codeStateInputDigest(state: Omit<CodeState, 'inputDigest'>): string;
 export { executionArgv } from '../domain/contract-policy.js';
 /** Serialize argv to the host's documented bash command string without exposing shell metacharacters. */
 export declare function quoteShellArgv(argv: readonly string[]): string;

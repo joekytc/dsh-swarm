@@ -60,6 +60,7 @@ function invalid(
   nextAction = 'Correct the P plan declaration against the active policy and the listed fields, then submit again.',
 ): PPlanProposalResult {
   const rework = issues.some(issue => issue.message.includes('existing PT re-review'));
+  const replace = issues.some(issue => issue.message.includes('cannot replace the effective plan'));
   return {
     ok: false,
     kind: 'correctable',
@@ -68,7 +69,9 @@ function invalid(
     issues,
     nextAction: rework
       ? 'Declare pt_risk.needed=true so the existing PT re-review is preserved, then submit again.'
-      : nextAction,
+      : replace
+        ? 'A revised plan must use the controlled amendment path; submit a new plan proposal through that path.'
+        : nextAction,
   };
 }
 

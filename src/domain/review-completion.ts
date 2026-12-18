@@ -18,7 +18,7 @@ import {
   reviewDeliveryCommit,
   selectCurrentReviewEvidence,
 } from './current-review-evidence.js';
-import { codeStateInputDigest } from '../services/contract-execution.js';
+import { codeStateInputDigest } from './code-state.js';
 
 export interface ReviewCompletionInput {
   task: Task;
