@@ -3,8 +3,10 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import type { Task } from '../../src/domain/types.js';
+import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 
 /** An adopted V2 chain with approved specification and contract-backed P facts. */
 async function adoptedChainFixture(adopted = true, completeMatrix = adopted, includeW2 = true, ptDecisionNeeded = false) {
@@ -136,6 +138,43 @@ describe('V2 phase card admission and atomic creation', () => {
       admission, chainId, title: 'W2', createRequestId: request.createRequestId, callId: request.callId,
     }, 'v');
     expect(task).toMatchObject({ assignee: 'w', mode: 'kb', parents: [p.id] });
+  });
+
+  it('registers the linkage obligation when a real W2 card completes', async () => {
+    const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-obligation', callId: 'call-w2-obligation' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 obligation', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const pagePath = 'projects/repo/chain/w2.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-obligation', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest,
+      result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true },
+    } }, w2.id);
+    await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: {
+        page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } },
+      },
+    }, 'w', { boundTaskId: w2.id });
+    expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
   });
 
   it('issues PT only when P persisted a needed decision and an approved proposal exists', async () => {

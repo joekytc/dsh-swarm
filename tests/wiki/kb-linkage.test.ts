@@ -112,7 +112,26 @@ describe('syncKbLinks (Q3&5 三份文档机械互链)', () => {
     } as unknown as WikiVaultClient;
 
     const state = await svc.snapshot();
-    await expect(syncKbLinks(wiki, state, w2.id)).resolves.toBeUndefined();
+    await expect(syncKbLinks(wiki, state, w2.id)).resolves.toMatchObject({
+      result: 'unknown', written: 0, skipped: 2,
+    });
+  });
+
+  it('reports a write failure instead of pretending linkage succeeded', async () => {
+    const { svc } = makeState('x');
+    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's' }, 'human');
+    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
+    await svc.addSpecCardAttachment(card.id, { name: '清单', kind: 'kb', ref: 'projects/ws/checklists/req.md' }, 'v');
+    const w2 = await svc.createTask({ chainId: chain.id, title: 'w2', assignee: 'w', mode: 'kb', parents: [] }, 'v');
+    await svc.claimTask(w2.id, 'system');
+    await completeHistoricalTask(svc, w2.id, { summary: 's', metadata: { kb_url: 'http://x/#/page/projects/ws/ch_x/t_1.md', page_path: 'projects/ws/ch_x/t_1.md' }, completedAt: Date.now() });
+    const wiki = {
+      baseUrl: 'http://x',
+      read: vi.fn(async (p: string) => ({ path: p, rawMd: '# page\n' })),
+      write: vi.fn(async () => { throw new Error('write denied'); }),
+    } as unknown as WikiVaultClient;
+    const result = await syncKbLinks(wiki, await svc.snapshot(), w2.id);
+    expect(result).toMatchObject({ result: 'failed', written: 0, error: 'write denied' });
   });
 
   it('非 w:kb 任务 / 无规格卡 kb 附件 → 直接跳过', async () => {

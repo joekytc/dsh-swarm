@@ -189,22 +189,47 @@ function hasCompletedDExecutionBefore(state: BoardState, chainId: string, eventI
 }
 
 /** Identifies v2 W3 from parent edges, publication state, or persisted task phase order. */
-export function isV2W3Task(state: BoardState, task: Task): boolean {
-  if (task.assignee !== 'w' || task.mode !== 'kb'
-    || state.chains.get(task.chainId)?.executionContractVersion !== 2) return false;
-  const parentTasks = task.parents.map(parentId => state.tasks.get(parentId));
-  if (parentTasks.some(parent => parent?.assignee === 'd' || parent?.assignee === 'dt')) return true;
-  if (state.contracts?.publications?.get(task.id)?.phase === 'w3') return true;
-  // W2 is created before D completes; W3 is created after it. Use the durable event boundary so
-  // later children and completions cannot erase W3 identity or make an old W2 look like W3.
+export type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
+
+/**
+ * The single W publication phase decision. It uses the persisted task mode and
+ * the authoritative parent identities bound when the card was created. History
+ * (later D completions or later children) cannot change an existing card's phase.
+ */
+export function wPublicationPhase(state: BoardState, task: Task): WPublicationPhase {
+  if (task.assignee !== 'w') return 'unknown';
+  if (task.mode === 'file') return 'w1';
+  if (task.mode !== 'kb') return 'unknown';
+  if (state.chains.get(task.chainId)?.executionContractVersion !== 2) return 'unknown';
+  const publicationPhase = state.contracts?.publications?.get(task.id)?.phase;
+  if (publicationPhase === 'w2' || publicationPhase === 'w3') return publicationPhase;
+  const parents = task.parents.map(parentId => state.tasks.get(parentId));
   const createdIndex = state.events.findIndex(event => event.chainId === task.chainId
     && event.kind === 'task/created' && event.taskId === task.id);
-  if (createdIndex >= 0) return hasCompletedDExecutionBefore(state, task.chainId, createdIndex);
+  const historyW3 = createdIndex >= 0 && hasCompletedDExecutionBefore(state, task.chainId, createdIndex);
+  if (task.parents.length > 0) {
+    if (parents.some(parent => !parent)) return historyW3 ? 'w3' : 'unknown';
+    const planParents = parents.filter(parent => parent?.assignee === 'p' && parent.mode === 'openspec');
+    const deliveryParents = parents.filter(parent => parent?.assignee === 'd' && parent.mode === 'execute');
+    const dtParents = parents.filter(parent => parent?.assignee === 'dt' && parent.mode === 'review-impl');
+    if (planParents.length === 1 && deliveryParents.length === 0 && dtParents.length === 0 && parents.length === 1) {
+      return historyW3 ? 'w3' : 'w2';
+    }
+    if (deliveryParents.length === 1 && dtParents.length <= 1 && parents.length === 1 + dtParents.length) return 'w3';
+    if (deliveryParents.length > 1 || (deliveryParents.length === 1 && dtParents.length > 1)) return 'w3';
+    if (dtParents.length > 0 && planParents.length === 0) return 'w3';
+    return historyW3 ? 'w3' : 'unknown';
+  }
+  // Incomplete projections without parent edges fall back to the creation-order boundary.
+  if (createdIndex >= 0) return historyW3 ? 'w3' : 'w2';
   const completedIndex = state.events.findIndex(event => event.chainId === task.chainId
     && event.kind === 'task/completed' && event.taskId === task.id);
-  // In incomplete projections without the creation record, the task's own completion order is
-  // the only remaining durable phase evidence. With neither event, W2/W3 cannot be distinguished.
-  return completedIndex >= 0 && hasCompletedDExecutionBefore(state, task.chainId, completedIndex);
+  if (completedIndex >= 0) return hasCompletedDExecutionBefore(state, task.chainId, completedIndex) ? 'w3' : 'w2';
+  return 'unknown';
+}
+
+export function isV2W3Task(state: BoardState, task: Task): boolean {
+  return wPublicationPhase(state, task) === 'w3';
 }
 
 /**

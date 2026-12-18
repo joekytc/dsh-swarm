@@ -43,21 +43,27 @@ export function resolveChecklistLinkPath(
   return checklistRef;
 }
 
+export type KbLinkageResult =
+  | { result: 'success'; written: number; existing: number; skipped: number }
+  | { result: 'failed'; written: number; existing: number; skipped: number; error: string }
+  | { result: 'unknown'; written: number; existing: number; skipped: number; error: string };
+
 /** 读取现有内容；页不存在或 KB 不可达 → 返回 null（调用方跳过，不阻塞）。 */
-async function tryRead(wiki: KbWikiClient, pagePath: string): Promise<string | null> {
+async function tryRead(wiki: KbWikiClient, pagePath: string): Promise<{ content: string | null; error: string | null }> {
   try {
     const d = await wiki.read(pagePath);
-    return d.rawMd;
-  } catch {
-    return null;
+    return { content: d.rawMd, error: null };
+  } catch (error) {
+    return { content: null, error: String(error instanceof Error ? error.message : error) };
   }
 }
 
-async function tryWrite(wiki: KbWikiClient, pagePath: string, content: string): Promise<void> {
+async function tryWrite(wiki: KbWikiClient, pagePath: string, content: string): Promise<string | null> {
   try {
     await wiki.write(pagePath, content);
-  } catch {
-    // 登记失败不阻塞完成（completeTask 钩子外再捕获）
+    return null;
+  } catch (error) {
+    return String(error instanceof Error ? error.message : error);
   }
 }
 
@@ -100,10 +106,18 @@ export async function syncKbLinks(
   state: BoardState,
   taskId: string,
   pagePrefix: string | (() => string) = 'projects/',
-): Promise<void> {
+): Promise<KbLinkageResult> {
+  const counts = { written: 0, existing: 0, skipped: 0 };
+  const finish = (result: 'success' | 'failed' | 'unknown', error?: string): KbLinkageResult => {
+    if (result === 'success') return { result, ...counts };
+    return { result, ...counts, error: error ?? 'kb linkage failed' };
+  };
   const prefix = typeof pagePrefix === 'function' ? pagePrefix() : pagePrefix;
   const task = state.tasks.get(taskId);
-  if (!task || task.assignee !== 'w' || task.mode !== 'kb') return;
+  if (!task || task.assignee !== 'w' || task.mode !== 'kb') {
+    counts.skipped += 1;
+    return finish('success');
+  }
   const checklistPath = resolveChecklistLinkPath(state, task, prefix);
 
   // 链上已 done 的 W2/W3 页（含当前任务所属页）
@@ -118,14 +132,24 @@ export async function syncKbLinks(
     }))
     .filter((p): p is { taskId: string; title: string; pagePath: string } =>
       p.pagePath !== null && isLinkablePagePath(p.pagePath, prefix));
-  if (pages.length === 0) return;
+  if (pages.length === 0) {
+    counts.skipped += 1;
+    return finish('success');
+  }
+  let failure: string | null = null;
+  let readFailure: string | null = null;
 
   // 1) 清单页：登记全部 W2/W3 页链接
   if (checklistPath) {
     const cur = await tryRead(wiki, checklistPath);
-    if (cur !== null) {
+    if (cur.content !== null) {
       const lines = pages.map((p) => linkLine(p.title, p.pagePath));
-      await tryWrite(wiki, checklistPath, upsertLinkedBlock(cur, '需求完整链路', lines));
+      const error = await tryWrite(wiki, checklistPath, upsertLinkedBlock(cur.content, '需求完整链路', lines));
+      if (error) failure = error;
+      else counts.written += 1;
+    } else {
+      readFailure = cur.error;
+      counts.skipped += 1;
     }
   }
 
@@ -133,13 +157,28 @@ export async function syncKbLinks(
   if (checklistPath) {
     for (const p of pages) {
       const cur = await tryRead(wiki, p.pagePath);
-      if (cur === null) continue;
+      if (cur.content === null) {
+        readFailure = cur.error;
+        counts.skipped += 1;
+        continue;
+      }
       const line = linkLine('需求清单', checklistPath);
-      if (containsLine(cur, line)) continue;
+      if (containsLine(cur.content, line)) {
+        counts.existing += 1;
+        continue;
+      }
       // 已盖章的发布页不可改写：回执摘要必须与落盘正文逐字一致。
       // 清单页链接由发布路径在写入前随正文一起落盘，这里不再追加。
-      if (state.contracts?.publications.has(p.taskId)) continue;
-      await tryWrite(wiki, p.pagePath, upsertLinkedBlock(cur, '需求清单', [line]));
+      if (state.contracts?.publications.has(p.taskId)) {
+        counts.existing += 1;
+        continue;
+      }
+      const error = await tryWrite(wiki, p.pagePath, upsertLinkedBlock(cur.content, '需求清单', [line]));
+      if (error) failure = error;
+      else counts.written += 1;
     }
   }
+  if (failure) return finish('failed', failure);
+  if (readFailure) return finish('unknown', readFailure);
+  return finish('success');
 }

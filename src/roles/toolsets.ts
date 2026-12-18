@@ -17,6 +17,7 @@ import { isStandaloneReviewNamespacePath } from '../domain/ocr-review.js';
 import { getSessionComposition, isRoleComposed } from '../dispatcher/session-identity.js';
 import { headerPresetOf } from '../dispatcher/session-preset.js';
 import { roleForTask } from '../dispatcher/contract-view.js';
+import { wPublicationPhase } from '../domain/review-target.js';
 import { ESCALATION_PARAM_KEYS } from './clean-fs-tools.js';
 import { CODE_FILE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
 import { runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
@@ -421,7 +422,7 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
       if (!t) throw new Error('unknown task: ' + taskId);
       return t;
     };
-    if (!currentTask || !taskState || wPublicationPhase(currentTask, taskState) !== 'w3') {
+    if (!currentTask || !taskState || wPublicationPhase(taskState, currentTask) !== 'w3') {
       for (const tool of buildPrefetchTools(worker, getTask, caller)) registry.register(tool);
     }
   } else if (role === 'd') {
@@ -490,20 +491,6 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
 
 const ROLE_READ_TOOLS = new Set(['read', 'glob', 'grep', 'ls', 'find', 'wiki_read', 'wiki_search', 'kanban_show', 'kanban_chain', 'kanban_list', 'kanban_completion_descriptor', 'spec_card_view']);
 export function isCompletedRoleReadTool(name: string): boolean { return ROLE_READ_TOOLS.has(name); }
-
-type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
-
-/** Resolve W's phase only from the persisted task mode and parent role identities. */
-function wPublicationPhase(task: Task, state: BoardState): WPublicationPhase {
-  if (task.mode === 'file') return 'w1';
-  if (task.mode !== 'kb') return 'unknown';
-  const parentIds = Array.isArray(task.parents) ? task.parents : [];
-  const parents = parentIds.map((parentId) => state.tasks.get(parentId)).filter((parent): parent is Task => parent !== undefined);
-  const hasPlanParent = parents.some((parent) => parent.assignee === 'p' && parent.mode === 'openspec');
-  const hasDeliveryParent = parents.some((parent) => parent.assignee === 'd' && parent.mode === 'execute');
-  if (hasPlanParent === hasDeliveryParent) return 'unknown';
-  return hasPlanParent ? 'w2' : 'w3';
-}
 
 // ── 角色工具 allowlist（P0-1，设计 §5.1）────────────────────────────────────
 // 期望集按角色固定；自有层（kanban_*/wiki_*/prefetch_*/spec_card_view/ocr_review）
@@ -663,7 +650,7 @@ export function buildCompletedRoleSessionGuard(
       const args = execution.arguments as { taskId?: unknown } | undefined;
       if (args?.taskId !== task.id) return 'permission denied: role session may operate only on its bound task';
     }
-    const publicationPhase = task.assignee === 'w' ? wPublicationPhase(task, taskState) : undefined;
+    const publicationPhase = task.assignee === 'w' ? wPublicationPhase(taskState, task) : undefined;
     if (chain?.executionContractVersion === 2 && task.status === 'interrupted'
       && !ROLE_READ_TOOLS.has(name) && name !== 'kanban_comment') {
       return `当前任务 ${task.id} 已处于 runtime interrupted；写与执行工具已冻结，请走任务级恢复或重新派发后继续。`;

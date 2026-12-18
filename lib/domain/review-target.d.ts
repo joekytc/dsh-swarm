@@ -23,6 +23,13 @@ export declare function resolveReviewTarget(state: BoardState, reviewTask: Task,
     root: Task;
 } | null;
 /** Identifies v2 W3 from parent edges, publication state, or persisted task phase order. */
+export type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
+/**
+ * The single W publication phase decision. It uses the persisted task mode and
+ * the authoritative parent identities bound when the card was created. History
+ * (later D completions or later children) cannot change an existing card's phase.
+ */
+export declare function wPublicationPhase(state: BoardState, task: Task): WPublicationPhase;
 export declare function isV2W3Task(state: BoardState, task: Task): boolean;
 /**
  * The accepted ReviewResult artifact could not be independently read.

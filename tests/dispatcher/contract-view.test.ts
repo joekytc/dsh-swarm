@@ -560,6 +560,24 @@ describe('production role contract view resolver', () => {
     expect(rendered).not.toContain('kanban_block(');
   });
 
+  it('keeps a P-parented W card at w2 even when the chain already contains a historical completed D', () => {
+    const { index, pTaskId, fixture: f } = adoptedIndex();
+    const p = task(pTaskId, f.chainId, 'p', 'openspec');
+    p.status = 'done';
+    const d = task('t_d_history', f.chainId, 'd', 'execute');
+    d.status = 'done';
+    const w = task('t_w2_history', f.chainId, 'w', 'kb', [p.id]);
+    const state = stateWith(index, [w, p, d], pTaskId);
+    state.events = [
+      { seq: 1, chainId: f.chainId, taskId: w.id, kind: 'task/created', payload: {}, author: 'v', at: 1 },
+      { seq: 2, chainId: f.chainId, taskId: d.id, kind: 'task/created', payload: {}, author: 'v', at: 2 },
+      { seq: 3, chainId: f.chainId, taskId: d.id, kind: 'task/completed', payload: {}, author: 'd', at: 3 },
+    ];
+    const result = resolveRoleContractView(state, w);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.view.role).toBe('w2');
+  });
+
   it('rejects a history-identified W3 that has no final D parent', () => {
     const f = contractFixture();
     const { chainId, index, pTaskId } = adoptedIndex();

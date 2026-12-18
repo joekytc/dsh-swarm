@@ -655,7 +655,14 @@ function startDispatcherInner(
   kanban.setOnTaskCompleted(async (taskId) => {
     try {
       const snap = await kanban.snapshot();
-      await syncKbLinks(wiki, snap, taskId, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/');
+      const linkage = await syncKbLinks(wiki, snap, taskId, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/');
+      await kanban.settleFinalization({
+        operationKey: `linkage:${taskId}`,
+        result: linkage.result,
+        evidenceRefs: linkage.result === 'success'
+          ? [`task:${taskId}`, `kb-linkage:written=${linkage.written}`, `kb-linkage:existing=${linkage.existing}`]
+          : [`task:${taskId}`, `kb-linkage:${linkage.result}`],
+      }).catch(() => undefined);
     } catch (err) {
       console.error('[dsh-swarm][debug] kb linkage failed task=' + taskId + ': ' + String(err));
     }
@@ -684,8 +691,13 @@ function startDispatcherInner(
     const taskId = obligation.target.taskId;
     try {
       const snap = await kanban.snapshot();
-      await syncKbLinks(wiki, snap, taskId, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/');
-      return { result: 'success' as const, evidenceRefs: [`task:${taskId}`] };
+      const linkage = await syncKbLinks(wiki, snap, taskId, () => configProvider.getEffective().wikiVault?.pagePrefix ?? 'projects/');
+      return {
+        result: linkage.result,
+        evidenceRefs: linkage.result === 'success'
+          ? [`task:${taskId}`, `kb-linkage:written=${linkage.written}`, `kb-linkage:existing=${linkage.existing}`]
+          : [`task:${taskId}`, `kb-linkage:${linkage.result}`],
+      };
     } catch (err) {
       console.error('[dsh-swarm] pending kb linkage could not be settled task=' + taskId + ': ' + String(err));
       return { result: 'failed' as const, evidenceRefs: [`task:${taskId}`] };

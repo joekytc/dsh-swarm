@@ -39,6 +39,7 @@ import {
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
 import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
 import { evaluatePPlanProposal } from './plan-proposal.js';
+import { wPublicationPhase } from './review-target.js';
 import {
   decideV2Admission,
   isHistoricalChain,
@@ -2076,7 +2077,7 @@ export class KanbanService {
       || this.state.chains.get(task.chainId)?.executionContractVersion !== 2) return handoff;
     if (handoff.metadata !== undefined && !isPlainRecord(handoff.metadata)) return handoff;
     const record = this.state.contracts?.publications.get(task.id);
-    const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+    const phase = wPublicationPhase(this.state, task) === 'w3' ? 'w3' : 'w2';
     if (!record || record.taskId !== task.id || record.phase !== phase) return handoff;
     const baseUrl = this.getKbUrlBase?.() ?? '';
     const derived = {
@@ -5523,7 +5524,7 @@ export class KanbanService {
             }
           }
         } else if (task.assignee === 'w' && task.mode === 'kb') {
-          const phase = task.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+          const phase = wPublicationPhase(this.state, task) === 'w3' ? 'w3' : 'w2';
           const publication = this.state.contracts?.publications.get(task.id) ?? null;
           if (!publication) {
             errors.push({ layer: 'descriptor', path: 'contract.publication', expected: 'a recorded ' + phase + ' receipt',
@@ -5940,7 +5941,7 @@ export class KanbanService {
     }
     if (t.assignee === 'w' && t.mode === 'kb') {
       const publication = this.state.contracts?.publications.get(taskId) ?? null;
-      const phase = t.parents.some(parentId => this.state.tasks.get(parentId)?.assignee === 'd') ? 'w3' : 'w2';
+      const phase = wPublicationPhase(this.state, t) === 'w3' ? 'w3' : 'w2';
       const errors = validatePublicationDeliveryAgainstDescriptor(phase, handoff.metadata ?? {}, publication, taskId);
       if (errors.length > 0) {
         const reason = 'publication receipt invalid: ' + errors.join('; ');
@@ -6483,18 +6484,23 @@ export class KanbanService {
           { chainId: t.chainId, taskId, kind: 'task/completed' as const, payload: { ...handoff }, author: actor, at: Date.now() }];
       });
     } else {
-      await this.emit({ chainId: t.chainId, taskId, kind: 'task/completed', payload: { ...handoff }, author: actor, at: Date.now() });
+      const closeoutContentRef = this.contractArtifacts
+        ? await this.archiveCompletionIntent({
+          summary: handoff.summary, metadata: handoff.metadata ?? {},
+        })
+        : null;
+      await this.emitBatch(state => {
+        const current = state.tasks.get(taskId);
+        if (!current || current.status !== 'running') throw new Error('contract-v2 task changed before completed');
+        return [...this.runtimeCompletionCloseoutEvents(state, current, actor, closeoutContentRef),
+          { chainId: t.chainId, taskId, kind: 'task/completed' as const, payload: { ...handoff }, author: actor, at: Date.now() }];
+      });
     }
     // W2/W3 完成 → 调度层互链登记（拿 page_path 机械写三方互链）。
     // 仅 w:kb 触发（P/D/PT/DT 不涉 KB 页互链）；钩子内异常不阻断 completeTask（登记失败仅记 warning）。
     if (t.assignee === 'w' && t.mode === 'kb' && this.onTaskCompletedHook) {
       try {
         await this.onTaskCompletedHook(taskId);
-        await this.settleFinalization({
-          operationKey: `linkage:${taskId}`,
-          result: 'success',
-          evidenceRefs: [`task:${taskId}`],
-        }).catch(() => undefined);
       } catch (error) {
         console.error('[dsh-swarm] task completion linkage hook failed: ' + String(error));
       }
