@@ -327,7 +327,18 @@ export async function installRoleTools(agentCtx: Context, role: Role, deps: { ka
     : roleDescriptorKey(role);
   const additionalRepos = taskState && taskChain && (role === 'd' || role === 'dt')
     ? resolveApprovedRepoBindings(taskState, taskChain.id).slice(1) : undefined;
-  for (const tool of buildKanbanTools(deps.kanban, caller, undefined, descriptorRole, additionalRepos)) {
+  const publish = role === 'w' && currentTask?.mode === 'kb' && publicationService
+    ? (taskId: string, content: string) => publicationService.publishForTask(taskId, content, {
+        requireExactRequest: true,
+        baseUrl: kbMode === 'local' ? '' : deps.wiki.baseUrl,
+        write: async (path, body) => ({ path: (await deps.wiki.write(path, body)).path }),
+        read: async path => {
+          const page = await deps.wiki.read(path);
+          return { path: page.path, rawMd: page.rawMd };
+        },
+      }) : undefined;
+  for (const tool of buildKanbanTools(deps.kanban, caller, undefined, descriptorRole, additionalRepos, publish,
+    publish && publicationService ? taskId => publicationService.verifyForCompletion(taskId, path => deps.wiki.read(path)) : undefined)) {
     const name = (tool as { name?: string }).name;
     if (name && want.has(name)) registry.register(tool);
   }

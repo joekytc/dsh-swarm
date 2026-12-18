@@ -237,8 +237,8 @@ type PublishedToolReceipt = {
   };
 };
 
-async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixture>> | Awaited<ReturnType<typeof acceptedW3Fixture>>) {
-  fixture.service = new KanbanService(new FileEventStore(fixture.dir), () => '', undefined,
+async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixture>> | Awaited<ReturnType<typeof acceptedW3Fixture>>, remote?: ReturnType<typeof memoryWriter>) {
+  fixture.service = new KanbanService(new FileEventStore(fixture.dir), () => remote?.writer.baseUrl ?? '', undefined,
     (task, state) => resolveReviewDeliveryContext(state, task, 'dt'));
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'publication-tool-disk-')));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -249,7 +249,7 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   fixture.service.setContractArtifactStore(artifacts);
   const wiki = new LocalWikiClient(join(root, 'kb'));
   const publication = new ContractPublicationService({
-    kanban: fixture.service, artifacts, mode: 'local',
+    kanban: fixture.service, artifacts, mode: remote ? 'remote' : 'local',
     ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
   });
   type RegisteredTool = {
@@ -266,7 +266,7 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
     get: (name: string) => name === 'kanban' ? { contractPublicationService: () => publication } : undefined,
   };
   await installRoleTools(ctx as never, 'w', {
-    kanban: fixture.service, wiki: wiki as never, taskId: fixture.task.id, kbMode: 'local',
+    kanban: fixture.service, wiki: (remote?.writer ?? wiki) as never, taskId: fixture.task.id, kbMode: remote ? 'remote' : 'local',
   });
   const agent = { session: { header: {
     id: `kbn-${fixture.task.id}`, cwd: fixture.dir, agentPreset: 'kanban-w',
@@ -274,6 +274,8 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
   return {
     root, wiki, publication, artifacts, agent,
+    combined: (content: string, metadata: unknown = {}, dryRun = false, taskId = fixture.task.id) =>
+      tools.get('kanban_complete')!.execute({ taskId, summary: 'combined', content, metadata, dryRun }, { agent }),
     completionSchema: tools.get('kanban_complete')!.parameters.properties.metadata!,
     completionDescriptor: () => tools.get('kanban_completion_descriptor')!.execute({}, { agent }),
     publish: async (content: string) => await tools.get('local_w_write')!.execute({
@@ -310,4 +312,111 @@ for (const phase of ['w2','w3']) for (const limit of [1,2,3]) it('paired-recover
   expect(state.tasks.get(fixture.task.id)?.status).toBe('done');
   expect(state.contracts!.publications.size).toBe(1);
   console.log('REPLAY',JSON.stringify({phase,limit,trace}));
+});
+
+for (const phase of ['w2','w3']) for (const limit of [1,2,3]) it('combined ' + phase + ' attempts=' + limit, async () => {
+  const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
+  const tools = await localPublicationTools(fixture);
+  const write = vi.spyOn(tools.wiki, 'write');
+  const read = vi.spyOn(tools.wiki, 'read');
+  const result = await tools.combined('# paired publication');
+  expect(result).toMatchObject({ status: 'done' });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalled();
+  const state = fixture.service.snapshotSync();
+  expect(state.contracts!.publications.size).toBe(1);
+  expect(state.events.filter(e => e.taskId === fixture.task.id && e.kind === 'task/completed')).toHaveLength(1);
+  console.log('COMBINED', phase, limit, write.mock.calls.length, read.mock.calls.length);
+});
+
+it('previews and rejects malformed publication without writes, then reconciles concurrent requests', async () => {
+  const fixture = await acceptedW3Fixture();
+  const tools = await localPublicationTools(fixture);
+  const write = vi.spyOn(tools.wiki, 'write');
+  const before = fixture.service.snapshotSync().events.length;
+  await expect(tools.combined('# ok', {}, true)).resolves.toMatchObject({readiness:'requires-execution'});
+  await expect(tools.combined('   ')).rejects.toThrow();
+  await expect(tools.combined('# ok', {report:{status:'done'}})).rejects.toThrow();
+  await expect(tools.combined('# ok', {publication:{}})).rejects.toThrow();
+  await expect(tools.combined('# ok', {}, false, 'other')).rejects.toThrow();
+  expect(write).not.toHaveBeenCalled();
+  expect(fixture.service.snapshotSync().events).toHaveLength(before);
+  const replies = await Promise.allSettled([tools.combined('# ok'), tools.combined('# ok')]);
+  expect(replies.some(r => r.status === 'fulfilled')).toBe(true);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
+});
+
+for (const phase of ['w2','w3']) it('reconciles remote ' + phase + ' after completion failed', async () => {
+  const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
+  const remote = memoryWriter();
+  const tools = await localPublicationTools(fixture, remote);
+  vi.spyOn(fixture.service, 'completeTask').mockRejectedValueOnce(new Error('lost completion'));
+  await expect(tools.combined('# submitted')).rejects.toThrow(/已发布/);
+  expect(remote.calls.write).toBe(1);
+  expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('running');
+  await expect(tools.combined('# changed')).rejects.toThrow();
+  const [path, body] = [...remote.pages][0]!;
+  remote.pages.set(path, '# tampered');
+  await expect(tools.complete({})).rejects.toThrow(/readback/);
+  await expect(tools.combined('# submitted')).rejects.toThrow();
+  remote.pages.set(path, body);
+  await tools.complete({});
+  expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
+  expect(remote.calls.write).toBe(1);
+});
+
+it('serializes independent coordinators sharing one board across role installations', async () => {
+  const fixture = await w2Fixture();
+  const sink = memoryWriter();
+  const make = () => new ContractPublicationService({kanban: fixture.service, artifacts: fixture.artifacts, mode: 'remote'});
+  const original = sink.writer.write.bind(sink.writer);
+  const write = vi.fn(async (path: string, body: string) => {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    return original(path, body);
+  });
+  const writer = { ...sink.writer, write, requireExactRequest: true };
+  const results = await Promise.all([make(),make()].map(service => service.publishForTask(fixture.task.id, '# one', writer)));
+  expect(results[0]?.publication).toEqual(results[1]?.publication);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+for (const phase of ['w2','w3']) it('restarts ' + phase + ' after a lost write reply and reconciles only the original body', async () => {
+  const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
+  const sink = memoryWriter();
+  const original = sink.writer.write.bind(sink.writer);
+  vi.spyOn(sink.writer, 'write').mockImplementationOnce(async (path, body) => {
+    await original(path, body);
+    throw new Error('lost write reply');
+  });
+  const first = await localPublicationTools(fixture, sink);
+  await expect(first.combined('# one')).rejects.toThrow(/lost write reply/);
+  const second = await localPublicationTools(fixture, sink);
+  vi.spyOn(sink.writer, 'read').mockRejectedValueOnce(new Error('no network'));
+  await expect(second.combined('# one')).rejects.toThrow(/uncertain/);
+  await expect(second.combined('# different')).rejects.toThrow();
+  expect(sink.calls.write).toBe(1);
+  await expect(second.combined('# one')).resolves.toMatchObject({status:'done'});
+  await expect(second.combined('# one')).rejects.toThrow(/task-terminal/);
+  expect(sink.calls.write).toBe(1);
+  expect(fixture.service.snapshotSync().events.filter(e => e.taskId === fixture.task.id && e.kind === 'task/completed')).toHaveLength(1);
+});
+
+it('rechecks the page after a verified checkpoint survives a lost publication record', async () => {
+  const fixture = await acceptedW3Fixture();
+  const sink = memoryWriter();
+  const first = await localPublicationTools(fixture, sink);
+  const append = fixture.service.appendContractEvent.bind(fixture.service);
+  vi.spyOn(fixture.service, 'appendContractEvent').mockImplementation(async (...args) => {
+    if (args[0].type === 'contract/publication-recorded') throw new Error('lost record');
+    return append(...args);
+  });
+  await expect(first.combined('# first')).rejects.toThrow(/lost record/);
+  const [path, body] = [...sink.pages][0]!;
+  sink.pages.set(path, '# tampered');
+  const second = await localPublicationTools(fixture, sink);
+  await expect(second.combined('# first')).rejects.toThrow(/readback/);
+  sink.pages.set(path, body);
+  await expect(second.combined('# first')).resolves.toMatchObject({status:'done'});
+  expect(sink.calls.write).toBe(1);
 });

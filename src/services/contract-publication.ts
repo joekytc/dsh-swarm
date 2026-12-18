@@ -66,6 +66,7 @@ function writtenPublicationOf(state: BoardState, taskId: string, requestId: stri
 }
 
 export interface PublicationWriter {
+  readonly requireExactRequest?: boolean;
   readonly baseUrl?: string;
   write(pagePath: string, content: string): Promise<{ path: string }>;
   read(pagePath: string): Promise<{ path: string; rawMd: string }>;
@@ -148,7 +149,7 @@ function requireRunningW(k: Task, state: BoardState): void {
     throw fail('trusted publication requires execution-contract-v2');
   }
   if (k.assignee !== 'w' || k.mode !== 'kb') throw fail('trusted publication requires a W/kb task');
-  if (k.status !== 'running') throw fail('publication requires the bound W task to be running');
+  if (k.status !== 'running') throw fail('publication requires a running task bound to W. Check the current task status before retrying.');
 }
 
 function publicationPhase(state: BoardState, task: Task): PublicationPhase {
@@ -781,12 +782,42 @@ export async function readAuthoritativeGitDelivery(input: {
   };
 }
 
+// Each role installation gets a coordinator. Serialize writers by board and task,
+// while allowing independent boards to reuse task IDs without sharing state.
+const publicationQueues = new WeakMap<ContractPublicationDependencies['kanban'], Map<string, Promise<unknown>>>();
+
 export class ContractPublicationService {
-  private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly queues: Map<string, Promise<unknown>>;
   private readonly deps: ContractPublicationDependencies;
 
   constructor(deps: ContractPublicationDependencies) {
     this.deps = deps;
+    this.queues = publicationQueues.get(deps.kanban) ?? new Map<string, Promise<unknown>>();
+    publicationQueues.set(deps.kanban, this.queues);
+  }
+
+  async verifyForCompletion(taskId: string, read: PublicationWriter['read']): Promise<void> {
+    const state = await this.deps.kanban.snapshot();
+    const task = state.tasks.get(taskId);
+    const record = state.contracts?.publications.get(taskId);
+    if (!task || !record || record.taskId !== taskId || !record.result.complete
+      || record.result.path !== record.pagePath || record.result.sha256 !== record.contentDigest) throw fail('publication receipt unavailable');
+    requireRunningW(task, state);
+    const page = await read(record.pagePath);
+    if (page.path !== record.pagePath || !publicationBodyDigests(page.rawMd).includes(record.contentDigest)) {
+      throw fail('publication readback is unknown or mismatched');
+    }
+    await this.verifyReadbackSources(taskId, page.rawMd, record);
+  }
+
+  // Reading the page can outlive the approval or the accepted delivery.
+  private async verifyReadbackSources(taskId: string, content: string, record: Pick<PublicationRecord, 'phase' | 'sourceRefs'>): Promise<void> {
+    const context = await resolveTrustedPublicationContext({
+      state: await this.deps.kanban.snapshot(), taskId, content, mode: this.deps.mode,
+      artifacts: this.deps.artifacts, pagePrefix: this.deps.pagePrefix,
+      readGitEvidence: this.deps.readGitEvidence, verifyRunInputs: this.deps.verifyRunInputs,
+    });
+    if (context.phase !== record.phase || !sameRefs(record.sourceRefs, context.sourceRefs)) throw fail('publication sources changed');
   }
 
   publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult> {
@@ -842,6 +873,7 @@ export class ContractPublicationService {
       const otherPending = [...(state.contracts?.pendingPublications.values() ?? [])].find(pending =>
         pending.taskId === taskId && pending.phase === context.phase && pending.requestId !== expectedRequest);
       if (otherPending) {
+        if (writer.requireExactRequest) throw fail('a different publication is pending; reconcile the original request');
         // 同一阶段的在途发布若来源不同，就是一次真正的冲突发布，必须停下让用户核对；
         // 来源相同则说明是同一次发布的重试，可以按已落库的检查点恢复。
         if (!sameRefs(otherPending.sourceRefs, context.sourceRefs)) {
@@ -874,6 +906,7 @@ export class ContractPublicationService {
           && sha256Utf8(page.rawMd.slice(0, -1)) === durableResult?.sha256;
         const pageMatchesWrittenDigest = exactDigestMatch || oneTrailingNewlineDigestMatch;
         if (pageMatchesWrittenDigest && durableResult && writtenPublication) {
+          await this.verifyReadbackSources(taskId, content, otherPending);
           const verified: PendingPublicationRecord = { ...otherPending, step: 'verified', result: durableResult };
           await this.deps.kanban.appendContractEvent({
             type: 'contract/publication-checkpoint',
@@ -911,6 +944,10 @@ export class ContractPublicationService {
         || !sameRefs(existing.sourceRefs, context.sourceRefs)) {
         throw fail('a different publication is already recorded for this task');
       }
+      if (writer.requireExactRequest) {
+        await this.requireMatchingPage(writer, existing.pagePath, existing.contentDigest);
+        await this.verifyReadbackSources(taskId, content, existing);
+      }
       return {
         pagePath: existing.pagePath,
         kbUrl: publicationKbUrl(this.deps.mode, writer.baseUrl ?? '', existing.pagePath),
@@ -947,6 +984,8 @@ export class ContractPublicationService {
       pending = requested;
     } else {
       if (pending.step === 'verified') {
+        await this.requireMatchingPage(writer, pending.pagePath, pending.contentDigest);
+        await this.verifyReadbackSources(taskId, content, pending);
         const publication: PublicationRecord = {
           taskId,
           phase: context.phase,
@@ -979,6 +1018,7 @@ export class ContractPublicationService {
             || (observed.rawMd.endsWith('\n')
               && sha256Utf8(observed.rawMd.slice(0, -1)) === writtenPublication.contentDigest));
         if (pageMatchesWritten && writtenPublication) {
+          await this.verifyReadbackSources(taskId, content, pending);
           const verified: PendingPublicationRecord = { ...pending, step: 'verified', result: writtenPublication.result };
           await this.deps.kanban.appendContractEvent({
             type: 'contract/publication-checkpoint',
@@ -1120,13 +1160,14 @@ export class ContractPublicationService {
     }
 
     const readback = await this.observeOriginal(writer, context.pagePath);
-    if (readback.kind !== 'matching') {
+    if (readback.kind !== 'matching' || !publicationBodyDigests(readback.rawMd).includes(context.contentDigest)) {
       await this.markUncertain(context.task.chainId, taskId, pending,
         'publication readback did not match',
-        readback.kind === 'mismatch' ? readback.rawMd : readback.kind === 'read-failed' ? readback.detail : null);
+        readback.kind === 'mismatch' || readback.kind === 'matching' ? readback.rawMd : readback.kind === 'read-failed' ? readback.detail : null);
       throw fail('publication readback is unknown or mismatched');
     }
 
+    await this.verifyReadbackSources(taskId, readback.rawMd, pending);
     const verified: PendingPublicationRecord = { ...pending, step: 'verified' };
     await this.deps.kanban.appendContractEvent({
       type: 'contract/publication-checkpoint',
@@ -1181,6 +1222,13 @@ export class ContractPublicationService {
         result: diagnosticArtifact(pending.pagePath, pending.contentDigest, detail, observed),
       },
     }, taskId);
+  }
+
+  private async requireMatchingPage(writer: PublicationWriter, path: string, digest: string): Promise<void> {
+    const observed = await this.observeOriginal(writer, path);
+    if (observed.kind !== 'matching' || !publicationBodyDigests(observed.rawMd).includes(digest)) {
+      throw fail('publication readback is unknown or mismatched');
+    }
   }
 
   private async observeOriginal(writer: PublicationWriter, pagePath: string): Promise<

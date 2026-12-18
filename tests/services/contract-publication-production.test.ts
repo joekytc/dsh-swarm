@@ -274,6 +274,9 @@ async function localPublicationTools(fixture: Awaited<ReturnType<typeof w2Fixtur
   markRoleComposition(agent, { role: 'w', taskId: fixture.task.id });
   return {
     root, wiki, publication, artifacts, agent,
+    combined: (content: string) => tools.get('kanban_complete')!.execute({
+      taskId: fixture.task.id, summary: 'published from the trusted tool receipt', metadata: {}, content,
+    }, { agent }),
     completionSchema: tools.get('kanban_complete')!.parameters.properties.metadata!,
     completionDescriptor: () => tools.get('kanban_completion_descriptor')!.execute({}, { agent }),
     publish: async (content: string, pagePath = 'model-supplied.md') => await tools.get('local_w_write')!.execute({
@@ -429,6 +432,75 @@ describe('trusted v2 publication coordinator', () => {
       page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication,
     });
     expect(state.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
+  });
+
+  it.each(['w2', 'w3'] as const)('revalidates %s approval after readback on both completion paths and recovers without rewriting', async phase => {
+    for (const combined of [false, true]) {
+      const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture();
+      const tools = await localPublicationTools(fixture);
+      const content = '# approved publication\n';
+      const write = vi.spyOn(tools.wiki, 'write');
+      const receipt = await tools.publish(content);
+      const submit = () => combined ? tools.combined(content) : tools.complete({});
+      const id = fixture.task.id;
+      const state = () => fixture.service.snapshotSync();
+      const before = state().events;
+      expect(await fixture.service.preflightCompletion(id, {
+        summary: 'published from the trusted tool receipt', metadata: {}, completedAt: Date.now(),
+      }, 'w', { boundTaskId: id })).toMatchObject({ ok: true });
+      expect(state().events).toEqual(before);
+      const original = fixture.service.snapshot.bind(fixture.service);
+      const read = tools.wiki.read.bind(tools.wiki);
+      let invalid = false;
+      const spy = vi.spyOn(fixture.service, 'snapshot').mockImplementation(async () => {
+        const copy = await original();
+        if (invalid) {
+          for (const [key, approval] of copy.contracts!.approvals) {
+            copy.contracts!.approvals.set(key, { ...approval, candidateDigest: '0'.repeat(64) });
+          }
+          copy.contracts!.policyApprovals.clear();
+        }
+        return copy;
+      });
+      vi.spyOn(tools.wiki, 'read').mockImplementationOnce(async path => {
+        const page = await read(path);
+        invalid = true;
+        return page;
+      });
+      await expect(submit()).rejects.toThrow(/active adopted plan is unavailable/);
+      expect(invalid).toBe(true);
+      expect(state().tasks.get(id)?.status).toBe('running');
+      expect(state().handoffs.has(id)).toBe(false);
+      spy.mockRestore();
+      await submit();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(state().tasks.get(id)?.status).toBe('done');
+      expect(state().handoffs.get(id)?.metadata).toMatchObject({ publication: receipt.publication });
+      expect(state().events.filter(event => event.taskId === id && event.kind === 'task/completed')).toHaveLength(1);
+    }
+  });
+
+  it.each(['headExact', 'changeSetExact'] as const)('recovers W3 when %s changes during the first readback', async field => {
+    const fixture = await acceptedW3Fixture();
+    const tools = await localPublicationTools(fixture);
+    const id = fixture.task.id;
+    const write = vi.spyOn(tools.wiki, 'write');
+    const read = tools.wiki.read.bind(tools.wiki);
+    const submit = () => tools.combined('# accepted delivery');
+    vi.spyOn(tools.wiki, 'read').mockImplementationOnce(async path => {
+      const page = await read(path);
+      Object.assign(fixture.git, { [field]: false });
+      return page;
+    });
+    await expect(submit()).rejects.toThrow(/accepted HEAD/);
+    const state = fixture.service.snapshotSync();
+    expect(state.tasks.get(id)?.status).toBe('running');
+    expect(state.contracts!.publications.has(id)).toBe(false);
+    expect([...state.contracts!.pendingPublications.values()].find(p => p.taskId === id)?.step).toBe('written');
+    Object.assign(fixture.git, { [field]: true });
+    await submit();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(fixture.service.snapshotSync().tasks.get(id)?.status).toBe('done');
   });
 
   it('recovers W2 on the same card when no page path exists before first publication', async () => {
@@ -663,9 +735,11 @@ describe('trusted v2 publication coordinator', () => {
     expect(rejectedState.events.filter(event => event.taskId === fixture.task.id && event.kind === 'task/blocked')).toEqual([]);
     const rejection = rejectedState.events.findLast(event => event.taskId === fixture.task.id && event.kind === 'task/completion-rejected');
     expect(rejection?.payload['failureFact']).toMatchObject({ disposition: 'correctable', category: 'correctable-input' });
+    expect(sink.calls).toEqual({ write: 1, read: 1 });
+    // The formal receiver independently reads the page after the publication call.
     await tools.get('kanban_complete')!.execute({ taskId: fixture.task.id, summary: 'published', metadata }, { agent });
     expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
-    expect(sink.calls).toEqual({ write: 1, read: 1 });
+    expect(sink.calls).toEqual({ write: 1, read: 2 });
   });
 
   it('writes, checkpoints, reads back, and records a W2 publication once', async () => {
