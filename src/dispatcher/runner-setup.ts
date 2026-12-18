@@ -1,3 +1,5 @@
+import { stableFailureCode } from '../domain/kanban-recovery.js';
+import { observeToolResult } from '../tools/tool-failure-context.js';
 /** setup 家族（agent-runner.ts 三拆之第二拆）：runTask 内 setup 闭包整体外迁为 createTaskSetup
  *  工厂——effort waterfall / approval+sandbox 种子 / preset mountOrRecompose / installRoleTools /
  *  installCleanFsTools / markRoleComposition / PT-DT 护栏 / P-W 护栏 / git 凭据注入，顺序即契约。
@@ -9,7 +11,10 @@ import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { Task } from '../domain/types.js';
+import type { BoardState, Task } from '../domain/types.js';
+import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
+import { evaluateChecklistLifecycle } from '../services/checklist-lifecycle.js';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { applyRoleToolRestriction, buildCompletedRoleSessionGuard, buildDTWriteGuard, buildKbWriteGuard, buildPlanWriteGuard, buildReadOnlyWriteGuard, installRoleTools, isCompletedRoleReadTool } from '../roles/toolsets.js';
 import { ensureLocalKbRoot } from '../wiki/local-kb.js';
@@ -100,6 +105,36 @@ export async function roleContractFallbackFor(agent: object, role: RoleContractR
   return text;
 }
 
+export async function completionContextDigest(
+  digest: string, state: BoardState, task: Task, boundDir: string | undefined,
+  args: Readonly<Record<string, unknown>> | undefined,
+): Promise<string> {
+  const chain = state.chains.get(task.chainId);
+  const metadata = args?.['metadata'];
+  if (!boundDir || task.assignee !== 'd' || task.mode !== 'execute' || task.status !== 'running'
+    || chain?.executionContractVersion !== 2 || chain.checklistContractVersion !== 1
+    || args?.['taskId'] !== task.id || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)
+    || !('worktree_dir' in metadata) || metadata.worktree_dir !== boundDir) return digest;
+  // Only a verified transition earns a distinct key. Edits within either
+  // state retain its budget, and the receiver still runs every formal gate.
+  try {
+    const verdict = await evaluateChecklistLifecycle(task, {
+      summary: String(args['summary'] ?? ''), metadata, completedAt: Date.now(),
+    }, state, {
+      resolveExecutionDir: () => boundDir,
+      readText: async path => {
+        if (await realpath(path) !== path || !(await stat(path)).isFile()) return null;
+        return readFile(path, 'utf8');
+      },
+      readCommitDiff: () => null,
+    });
+    return verdict?.ok ? toolArgsDigest({ digest, checklistComplete: true }) : digest;
+  } catch {
+    // Missing or unreadable evidence cannot refresh the retry context.
+    return digest;
+  }
+}
+
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
  *  guard 注册顺序 = 契约：PT/DT 或 P/W 护栏成功后才标记角色组合，git 凭据最后。 */
@@ -163,9 +198,6 @@ export function createTaskSetup(
         if (!identity) throw new Error('runtime attempt identity binding is unavailable or quiesced');
         return identity;
       };
-      const stableCode = (result: Readonly<ToolExecutionResult>): string | null => result.isError
-        ? result.error.info?.code ?? null
-        : null;
       const interruptToolProtocol = async (identity: RuntimeIdentity, callId: string, detail: string): Promise<void> => {
         await deps.kanban.interruptRuntime(identity, {
           id: randomUUID(), identity, target: identity.target,
@@ -322,11 +354,16 @@ export function createTaskSetup(
           if (activatedContext?.attemptKey !== runtimeAttemptKey(identity)) throw new Error('runtime tool context digest is unavailable');
           const toolArguments = execution.arguments as Readonly<Record<string, unknown>> | undefined;
           const dryRun = execution.name === 'kanban_complete' && toolArguments?.['dryRun'] === true;
+          const contextDigest = execution.name === 'kanban_complete' && !dryRun && isDExecute && dRepo && completedTask
+            ? await completionContextDigest(activatedContext.digest, completedState, completedTask,
+              deliveryAnchorForRepo(completedState.runtime, taskId, dRepo)?.worktreeDir, toolArguments)
+            : activatedContext.digest;
+          execution.signal.throwIfAborted();
           const admission = await deps.kanban.recordRuntimeToolUse(identity, {
             callId,
             tool: execution.name,
             signatureDigest,
-            contextDigest: activatedContext.digest,
+            contextDigest,
             counterClass: runtimeToolCounterClass(execution.name, toolArguments),
             ...(dryRun ? { dryRun: true } : {}),
           });
@@ -347,13 +384,13 @@ export function createTaskSetup(
           bindRuntimeToolCall(executionAgent, callId, identity);
           runtimeCallIds.add(callId);
           try {
-            const result = await next();
+            const { result, code } = await observeToolResult(execution.name, callId, next);
             await deps.kanban.recordRuntimeToolResult(identity, callId, 'dispatch',
-              result.isError ? 'failure' : 'success', stableCode(result), [`session:${identity.sessionId}:call:${callId}:dispatch`]);
+              result.isError ? 'failure' : 'success', code, [`session:${identity.sessionId}:call:${callId}:dispatch`]);
             return result;
           } catch (error) {
             await deps.kanban.recordRuntimeToolResult(identity, callId, 'dispatch', 'failure',
-              typeof (error as { code?: unknown } | null)?.code === 'string' ? (error as { code: string }).code : null,
+              stableFailureCode(error),
               [`session:${identity.sessionId}:call:${callId}:dispatch`]);
             throw error;
           }
@@ -374,7 +411,7 @@ export function createTaskSetup(
           return;
         }
         const failed = row.data.message.isError === true || row.data.error !== undefined;
-        const stable = failed && typeof row.data.error?.code === 'string' ? row.data.error.code : null;
+        const stable = failed ? stableFailureCode(row.data.error) : null;
         try {
           await deps.kanban.recordRuntimeToolResult(identity, callId, 'final',
             failed ? 'failure' : 'success', stable,

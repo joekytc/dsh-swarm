@@ -378,6 +378,155 @@ describe('runtime pre-step activation', () => {
     expect(settled?.identity).toEqual(runtime.identity);
   });
 
+  it('admits identical arguments after trusted facts change and retains the earlier failures', async () => {
+    const r = await runtimeSetup();
+    const signal = new AbortController().signal;
+    const step = (n: number) => r.preStep({ agent: r.agent, turn: 1, step: n, signal, messages: [] },
+      async () => ({ kind: 'enter', messages: [] }));
+    const execute = r.handlers.get('tools/execute') as (req: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const event = r.handlers.get('session/event') as (s: { id: string }, e: unknown) => Promise<void>;
+    const body = vi.fn(async () => ({ isError: true, content: [], error: { message: 'missing', info: { code: 'evidence-missing' } } }));
+    const submit = async (callId: string) => {
+      await execute({ agent: r.agent, signal, name: 'kanban_complete', callId, rootCallId: callId,
+        arguments: { taskId: r.task.id, summary: 'unchanged' } }, body);
+      await event({ id: r.identity.sessionId }, { type: 'tool/result', data: { message: { toolCallId: callId, isError: true } } });
+    };
+    await step(1);
+    for (let i = 0; i < 3; i++) await submit('prior-' + i);
+    const rebind = (digest: string) => bindRuntimeActivation(r.agent, r.identity, () => ({
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: digest.repeat(64), contractRefs: [],
+    }));
+    rebind('d');
+    await step(2);
+    await submit('refreshed');
+    const uses = [...r.service.snapshotSync().runtime.toolUses.values()].map(row => row.use);
+    expect(uses.map(u => u.contextDigest)).toEqual(['b', 'b', 'b', 'd'].map(x => x.repeat(64)));
+    expect(new Set(uses.map(u => u.signatureDigest)).size).toBe(1);
+    rebind('b');
+    await step(3);
+    await expect(submit('restored')).rejects.toThrow('unchanged-failure-limit');
+    expect(body).toHaveBeenCalledTimes(4);
+    expect(r.service.snapshotSync().runtime.toolUses.size).toBe(4);
+  });
+
+  it('retains recovery through native SDK projection without leaking it to a concurrent call', async () => {
+    const { Context } = await import('@deepseek-ai/cordis');
+    const { ToolRuntime } = await import('@deepseek-ai/dsh-tools');
+    const { createScope } = await import('@deepseek-ai/dsh-scope');
+    const { buildKanbanTools } = await import('../../src/tools/kanban-tools.js');
+    const runtime = await runtimeSetup();
+    const signal = new AbortController().signal;
+    await runtime.preStep({ agent: runtime.agent, turn: 1, step: 1, signal, messages: [] },
+      async () => ({ kind: 'enter', messages: [] }));
+    const root = new Context();
+    root.provide('systemPrompt', { tools: () => () => {} } as never);
+    new ToolRuntime(root);
+    const scope = createScope(root, runtime.agent);
+    Object.assign(runtime.agent, { ctx: scope.ctx });
+    const tool = buildKanbanTools(runtime.service, () => ({ actor: 'v', boundTaskId: runtime.task.id }))
+      .find(t => t.name === 'kanban_comment')!;
+    const dispose = root.tools.register(tool);
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const event = runtime.handlers.get('session/event') as (s: { id: string }, e: unknown) => Promise<void>;
+    const call = (callId: string, taskId: string) => {
+      const request = { agent: runtime.agent, callId, rootCallId: callId, name: 'kanban_comment', signal,
+        arguments: { taskId, body: callId } };
+      return execute(request, () => root.tools.execute(request as never));
+    };
+    try {
+      const [missing, valid] = await Promise.all([call('absent', 'absent-card'), call('present', runtime.task.id)]);
+      expect(missing).toMatchObject({ isError: true, error: { message: expect.stringContaining('[recovery:unknown-binding]') } });
+      expect(valid).toMatchObject({ isError: false });
+      for (const callId of ['present', 'absent']) {
+        await event({ id: runtime.identity.sessionId }, { type: 'tool/result', data: {
+          message: { toolCallId: callId, isError: callId === 'absent' },
+          ...(callId === 'absent' ? { error: { code: ' ' } } : {}),
+        } });
+      }
+      const rows = [...runtime.service.snapshotSync().runtime.toolResults.values()].map(row => row.result);
+      expect(rows).toHaveLength(4);
+      for (const stage of ['dispatch', 'final']) {
+        expect(rows).toContainEqual(expect.objectContaining({ callId: 'absent', stage, outcome: 'failure', stableCode: 'unknown-binding' }));
+        expect(rows).toContainEqual(expect.objectContaining({ callId: 'present', stage, outcome: 'success', stableCode: null }));
+      }
+      const complete = buildKanbanTools(runtime.service, () => ({ actor: 'v', boundTaskId: runtime.task.id }))
+        .find(t => t.name === 'kanban_complete')!;
+      const unregister = root.tools.register(complete);
+      try {
+        const request = { agent: runtime.agent, callId: 'probe', rootCallId: 'probe', name: 'kanban_complete', signal,
+          arguments: { taskId: runtime.task.id, summary: ' ', metadata: {}, dryRun: true } };
+        const preview = await execute(request, () => root.tools.execute(request as never)) as {
+          isError: boolean; value: { recovery: { code: string } };
+        };
+        expect(preview).toMatchObject({ isError: false, value: { ok: false, recovery: { code: expect.stringMatching(/.+/) } } });
+        await event({ id: runtime.identity.sessionId }, { type: 'tool/result', data: {
+          message: { toolCallId: 'probe', isError: false },
+        } });
+        const stages = [...runtime.service.snapshotSync().runtime.toolResults.values()]
+          .filter(row => row.result.callId === 'probe').map(row => [row.result.stage, row.result.outcome, row.result.stableCode]);
+        expect(stages).toEqual([['dispatch', 'success', preview.value.recovery.code], ['final', 'success', null]]);
+      } finally { unregister(); }
+      const comment = vi.spyOn(runtime.service, 'comment');
+      try {
+        for (const [id, reason, code] of [
+          ['ordinary', 'storage offline', 'comment-unconfirmed'],
+          ['denied', 'permission denied: comment', 'permission-denied'],
+        ] as const) {
+          comment.mockRejectedValueOnce(new Error(reason));
+          const result = await call(id, runtime.task.id);
+          expect(result).toMatchObject({ isError: true, error: { message: expect.stringContaining('[recovery:' + code + ']') } });
+          await event({ id: runtime.identity.sessionId }, { type: 'tool/result', data: {
+            message: { toolCallId: id, isError: true }, error: { code: ' ' },
+          } });
+          const observed = [...runtime.service.snapshotSync().runtime.toolResults.values()]
+            .filter(row => row.result.callId === id).map(row => [row.result.stage, row.result.stableCode]);
+          expect(observed).toEqual([['dispatch', code], ['final', code]]);
+        }
+      } finally { comment.mockRestore(); }
+    } finally { dispose(); await scope.dispose(); }
+  });
+
+  it('prefers host codes and ignores replaced, unrelated and user-authored diagnostics', async () => {
+    const { observeToolResult, noteToolFailure } = await import('../../src/tools/tool-failure-context.js');
+    const name = 'kanban_complete';
+    const message = 'original [recovery:untrusted]';
+    const fail = (code: string, text = message) => ({ isError: true as const, content: [],
+      error: { message: text, info: { name: 'HostError', code } } });
+    for (const [id, tool, actual, host, expected] of [
+      ['call', name, message, 'HOST_POLICY', 'HOST_POLICY'],
+      ['call', name, 'post-execute rejection', '', null],
+      ['other', name, message, ' ', null],
+      ['call', 'kanban_comment', message, '', null],
+    ] as const) {
+      const seen = await observeToolResult(name, 'call', async () => {
+        noteToolFailure(tool, id, message, 'task-blocked');
+        return fail(host, actual);
+      });
+      expect(seen.code).toBe(expected);
+    }
+    expect((await observeToolResult(name, 'call', async () => fail(''))).code).toBeNull();
+    const abort = new DOMException('cancelled', 'AbortError');
+    await expect(observeToolResult(name, 'call', async () => { throw abort; })).rejects.toBe(abort);
+    const value = { ok: false, code: 'untrusted' };
+    for (const tool of ['read', 'kanban_external_plugin']) {
+      expect((await observeToolResult(tool, 'call', async () => ({ isError: false, value, content: [] }))).code).toBeNull();
+    }
+    expect((await observeToolResult('kanban_dt_recheck', 'call', async () => ({ isError: false,
+      value: { ok: false, code: 'plan-source-unavailable' }, content: [] }))).code).toBe('plan-source-unavailable');
+  });
+
+  it('records a structured business failure without turning an SDK success into a failure', async () => {
+    const runtime = await runtimeSetup();
+    const signal = new AbortController().signal;
+    await runtime.preStep({ agent: runtime.agent, turn: 1, step: 1, signal, messages: [] }, async () => ({ kind: 'enter', messages: [] }));
+    const execute = runtime.handlers.get('tools/execute') as (exec: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+    const result = { isError: false, value: { ok: false, recovery: { code: 'evidence-missing' } }, content: [] };
+    await expect(execute({ agent: runtime.agent, name: 'kanban_complete', callId: 'preview', rootCallId: 'preview',
+      arguments: { taskId: runtime.task.id, dryRun: true }, signal }, async () => result)).resolves.toBe(result);
+    const rows = [...runtime.service.snapshotSync().runtime.toolResults.values()];
+    expect(rows[0]?.result).toMatchObject({ stage: 'dispatch', outcome: 'success', stableCode: 'evidence-missing' });
+  });
+
   it('accounts the scoped execute and committed session tool result by host callId', async () => {
     const runtime = await runtimeSetup();
     const signal = new AbortController().signal;

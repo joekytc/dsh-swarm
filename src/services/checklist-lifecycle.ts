@@ -3,6 +3,7 @@
  *  本模块零 IO：读文件与读提交 diff 全部依赖注入；任务状态唯一事实源 = tasks.md 复选框 + 绑定提交 diff。
  *  fail-closed：任何不可验证 → ok:false。 */
 import { isAbsolute, join, relative } from 'node:path';
+import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   checklistProgress,
   flippedChecklistRefs,
@@ -248,7 +249,10 @@ export async function evaluateChecklistLifecycle(
   const items = snapshot.value;
   if (items.length === 0) return fail('checklist tasks file invalid: no dsh-task markers found');
   const progress = checklistProgress(items);
-  if (progress.unfinished.length > 0) return fail('checklist-incomplete: ' + progress.unfinished.join(', '));
+  if (progress.unfinished.length > 0) return {
+    ok: false, reason: 'checklist-incomplete: ' + progress.unfinished.join(', '),
+    ...(chain.executionContractVersion === 2 ? { contentDigest: canonicalDigest(markdown) } : {}),
+  };
 
   if (stage === 'd') {
     if (chain.executionContractVersion === 2) {

@@ -1,9 +1,14 @@
 import { describe, it, expect } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { completionContextDigest } from '../../src/dispatcher/runner-setup.js';
 import { evaluateChecklistLifecycle, commitDiffProvesTransition, checklistStageOf, type ChecklistLifecycleDeps } from '../../src/services/checklist-lifecycle.js';
 import type { BoardState, Chain, Handoff, KanbanEvent, Task } from '../../src/domain/types.js';
 import type { OpenSpecChecklistContractV1 } from '../../src/domain/openspec-checklist.js';
 import type { TddPlanV1 } from '../../src/domain/tdd-plan.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
 
 const contract: OpenSpecChecklistContractV1 = {
   checklistContractVersion: 1,
@@ -230,6 +235,38 @@ describe('evaluateChecklistLifecycle', () => {
     expect((verdict as { reason: string }).reason).not.toContain('story-1,');
   });
 
+  it('refreshes retry context only for a completed, bound V2 checklist and restores the old key on rollback', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'retry-checklist-')));
+    try {
+      const dir = join(root, 'delivery');
+      for (const base of [root, dir]) mkdirSync(join(base, 'openspec/changes/add-tab'), { recursive: true });
+      const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
+      const state = v1State([d], { p1: { ...pHandoff, metadata: { checklist_contract: {
+        ...contract, artifactsPath: join(root, 'openspec/changes/add-tab'), tasksPath: join(root, TASKS_REL),
+      } } } });
+      state.chains.set(d.chainId, { ...state.chains.get(d.chainId)!, executionContractVersion: 2, workspaceDir: root });
+      writeFileSync(join(root, TASKS_REL), pending);
+      const file = join(dir, TASKS_REL);
+      const initial = 'b'.repeat(64);
+      const args = { taskId: d.id, ...dHandoff({ worktree_dir: dir }) };
+      const probe = (bound = dir) => completionContextDigest(initial, state, d, bound, args);
+      expect(await probe()).toBe(initial);
+      for (const content of [pending, partiallyChecked, checkedAll.replace('model', 'other'), 'invalid']) {
+        writeFileSync(file, content);
+        expect(await probe()).toBe(initial);
+      }
+      writeFileSync(file, checkedAll);
+      expect(await probe(root)).toBe(initial);
+      const ready = await probe();
+      expect(ready).toMatch(/^[a-f0-9]{64}$/);
+      expect(ready).not.toBe(initial);
+      writeFileSync(file, checkedAll + '\n');
+      expect(await probe()).toBe(ready);
+      writeFileSync(file, partiallyChecked);
+      expect(await probe()).toBe(initial);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it('v2 checklist preserves completion checks without requiring a new commit or checklist delta', async () => {
     const d = makeTask({ id: 'd1', assignee: 'd', mode: 'execute' });
     const state = v1State([d]);
@@ -242,7 +279,7 @@ describe('evaluateChecklistLifecycle', () => {
     }))).toEqual({ ok: true, validator: 'local' });
     expect(await evaluateChecklistLifecycle(d, handoff, state, baseDeps({
       [contract.tasksPath]: checkedAll, [worktreeTasks]: partiallyChecked,
-    }))).toEqual({ ok: false, reason: 'checklist-incomplete: 1.2' });
+    }))).toEqual({ ok: false, reason: 'checklist-incomplete: 1.2', contentDigest: canonicalDigest(partiallyChecked) });
   });
 
   it('accepts V2 docs-only checklist evidence without a legacy skipped declaration', async () => {
