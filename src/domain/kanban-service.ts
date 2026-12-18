@@ -5754,14 +5754,14 @@ export class KanbanService {
     this.assertWritableChain(t.chainId);
     if (!contractChain || contractChain.id !== t.chainId) throw new Error('unknown chain: ' + t.chainId);
     if (!can('complete', actor, t, opts)) throw new Error('permission denied');
-    if (((t.assignee === 'd' && t.mode === 'execute') || (t.assignee === 'p' && t.mode === 'openspec')) && t.status === 'done') {
+    // 正式完成走与预检同一条传输还原：否则 dryRun 通过而正式提交仍报同样的类型错
+    // （2026-11-26 P 卡：预检报 11 条字符串化错误，正式路径会再报一遍）。
+    handoff = this.restoreTransportTypes(t, handoff).handoff;
+    if (t.status === 'done') {
       const stored = this.state.handoffs.get(taskId);
       if (stored && sameV2CompletionRequest(handoff, stored, t.assignee !== 'p')) return t;
       throw new Error('task already completed with a different delivery request: ' + taskId);
     }
-    // 正式完成走与预检同一条传输还原：否则 dryRun 通过而正式提交仍报同样的类型错
-    // （2026-11-26 P 卡：预检报 11 条字符串化错误，正式路径会再报一遍）。
-    handoff = this.restoreTransportTypes(t, handoff).handoff;
     const reviewTargetError = this.reviewAttemptTargetError(t, handoff);
     if (reviewTargetError) throw new Error('contract-v2 review target: ' + reviewTargetError);
     transitionTask(t.status, 'task/completed');

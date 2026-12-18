@@ -740,6 +740,14 @@ describe('trusted v2 publication coordinator', () => {
     await tools.get('kanban_complete')!.execute({ taskId: fixture.task.id, summary: 'published', metadata }, { agent });
     expect(fixture.service.snapshotSync().tasks.get(fixture.task.id)?.status).toBe('done');
     expect(sink.calls).toEqual({ write: 1, read: 2 });
+    await expect(fixture.service.completeTask(fixture.task.id, {
+      summary: 'published', metadata, completedAt: Date.now(),
+    }, 'w', { boundTaskId: fixture.task.id })).resolves.toMatchObject({ status: 'done' });
+    await expect(fixture.service.completeTask(fixture.task.id, {
+      summary: 'different summary', metadata, completedAt: Date.now(),
+    }, 'w', { boundTaskId: fixture.task.id })).rejects.toThrow(/already completed with a different delivery request/);
+    expect(fixture.service.snapshotSync().events.filter(event =>
+      event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(1);
   });
 
   it('writes, checkpoints, reads back, and records a W2 publication once', async () => {

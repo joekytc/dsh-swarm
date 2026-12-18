@@ -1141,6 +1141,10 @@ describe('production role contract view resolver', () => {
 
       const completed = await svc.completeTask(pt.id, review(p.id), 'pt', { boundTaskId: pt.id });
       expect(completed.status).toBe('done');
+      await expect(svc.completeTask(pt.id, review(p.id), 'pt', { boundTaskId: pt.id }))
+        .resolves.toMatchObject({ status: 'done' });
+      await expect(svc.completeTask(pt.id, { ...review(p.id), summary: 'changed' }, 'pt', { boundTaskId: pt.id }))
+        .rejects.toThrow(/already completed with a different delivery request/);
       state = await svc.snapshot();
       expect(resolverCalls).toBeGreaterThanOrEqual(4);
       expect(resolverCalls).toBeLessThanOrEqual(6);

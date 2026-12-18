@@ -773,13 +773,15 @@ describe('T09 production DT review completion', () => {
       .not.toContain(giant);
   });
 
-  it('idempotently rejects duplicate completion without a second review record', async () => {
+  it('replays an identical DT completion receipt without a second review record', async () => {
     const f = await fixture();
     const payload = f.accepted();
     await f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
     const once = await f.service.snapshot();
     await expect(f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id }))
-      .rejects.toThrow();
+      .resolves.toMatchObject({ status: 'done' });
+    await expect(f.service.completeTask(f.dt.id, { ...payload, summary: 'different decision' }, 'dt', { boundTaskId: f.dt.id }))
+      .rejects.toThrow(/already completed with a different delivery request/);
     const twice = await f.service.snapshot();
     expect(twice.contracts!.reviews.get(f.dt.id)).toEqual(once.contracts!.reviews.get(f.dt.id));
     expect(twice.events.filter(event => event.taskId === f.dt.id && event.kind === 'contract/review-recorded')).toHaveLength(1);
