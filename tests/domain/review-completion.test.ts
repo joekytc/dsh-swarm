@@ -418,6 +418,23 @@ describe('T09 production DT review completion', () => {
     }
   });
 
+  it('keeps conflicting requirements with the decision owner instead of issuing a verdict', async () => {
+    const f = await fixture();
+    const opts = { boundTaskId: f.dt.id };
+    const gap = 'Owner must resolve target-a: retain records versus erase records before DT can decide.';
+    const { review_evidence } = f.accepted({ verdict: null, acceptance: 'needs-evidence', evidenceRefs: [] }).metadata;
+    const pending = { summary: 'Evidence pending', completedAt: 11, metadata: { review_evidence } };
+    const check = await f.service.preflightCompletion(f.dt.id, pending, 'dt', opts);
+    expect(check.errors).toContainEqual(expect.objectContaining({ owner: 'dt', fix: expect.stringContaining('kanban_block') }));
+    await expect(f.service.blockTask(f.dt.id, gap, 'dt', opts)).resolves.toMatchObject({ status: 'blocked' });
+    const state = await f.service.snapshot();
+    expect(state.events.filter(e => e.taskId === f.dt.id && e.kind === 'task/blocked').map(e => e.payload))
+      .toEqual([expect.objectContaining({ reason: gap })]);
+    expect(state.contracts!.reviews.has(f.dt.id)).toBe(false);
+    expect(countReviewReworks(state.events, f.chainId, 'dt')).toBe(0);
+    expect(state.tasks.get(f.d.id)?.status).toBe('done');
+  });
+
   it('creates one persisted D and DT rework cycle from a rejected DT ReviewResult', async () => {
     const f = await fixture();
     try {
@@ -434,8 +451,16 @@ describe('T09 production DT review completion', () => {
           refs: ['target-a'],
         }],
       });
+      const { review_evidence } = f.accepted({ verdict: null, acceptance: 'needs-evidence', evidenceRefs: [] }).metadata;
+      const pending = { summary: 'Evidence pending', completedAt: 11, metadata: { review_evidence } };
+      await expect(f.service.completeTask(f.dt.id, pending, 'dt', { boundTaskId: f.dt.id }))
+        .rejects.toThrow(/needs-evidence/i);
+      expect(f.service.snapshotSync().contracts!.reviews.has(f.dt.id)).toBe(false);
+      expect(payload.metadata.review_evidence.target).toEqual(pending.metadata.review_evidence.target);
       await f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
       const failedState = await f.service.snapshot();
+      const recorded = failedState.contracts!.reviews.get(f.dt.id)!;
+      expect(await f.artifacts.readJson(recorded.result)).toEqual(payload.metadata.review_evidence);
       const outcome = await handleReviewCompletion({
         kanban: f.service,
         configProvider: { getEffective: () => ({ dispatcher: { maxReworksPerRole: { pt: 3, dt: 3 } } }) } as never,

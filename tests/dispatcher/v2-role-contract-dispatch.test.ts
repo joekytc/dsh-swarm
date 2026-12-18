@@ -827,6 +827,24 @@ describe('v2 role contract reaches the real model prompt', () => {
         chainId: chain.id, title: 'PT plan review', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
       }, 'v');
       await service.claimTask(pt.id, 'system');
+      const target = { kind: 'plan', taskId: plan.id, policyRef, planRef };
+      const pending = {
+        summary: 'Need the target coverage analysis.', completedAt: 6,
+        metadata: {
+          reviewPage: 'reviews/pt-p-rework.md',
+          review_evidence: { target, verdict: 'needs-evidence', evidenceRefs: [], gaps: [], issues: [] },
+        },
+      };
+      const opts = { boundTaskId: pt.id };
+      const before = service.snapshotSync().events.length;
+      const check = await service.preflightCompletion(pt.id, pending, 'pt', opts);
+      expect(check.errors).toContainEqual(expect.objectContaining({
+        path: 'metadata.review_evidence.verdict', owner: 'pt', actual: 'needs-evidence',
+      }));
+      expect(service.snapshotSync().events).toHaveLength(before);
+      await expect(service.completeTask(pt.id, pending, 'pt', opts)).rejects.toThrow(/needs-evidence/i);
+      expect(service.snapshotSync().tasks.get(pt.id)?.status).toBe('running');
+      expect(service.snapshotSync().contracts!.reviews.has(pt.id)).toBe(false);
       await service.completeTask(pt.id, {
         summary: 'Plan review found an uncovered verification obligation.',
         completedAt: 7,
@@ -851,6 +869,8 @@ describe('v2 role contract reaches the real model prompt', () => {
       }, 'pt', { boundTaskId: pt.id });
 
       const reviewedState = await service.snapshot();
+      expect(reviewedState.contracts!.reviews.get(pt.id)?.target).toEqual(target);
+      expect(reviewedState.events.filter(e => e.taskId === pt.id && e.kind === 'task/completed')).toHaveLength(1);
       const ptTask = reviewedState.tasks.get(pt.id)!;
       const outcome = await handleReviewCompletion({
         kanban: service,
