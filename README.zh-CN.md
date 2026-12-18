@@ -382,6 +382,10 @@ KB 片段由父代理注入 child prompt，不授权 child 读全局 wiki。PRD 
 优先采集、登录态 CDP 兜底，读取需求相关和用户指定内容并按缺口补读。缺口未补齐时可继续讨论已读内容，
 但不能保存最终清单或建链；来源、覆盖范围、必要摘要和缺口处理记录写入清单 KB 页的
 `prdCollection.summary`，不新建全文归档。代理判断资料是否齐全，不声称系统已证明外部文档完整。
+`planning_prefetch` / `planning_prd_collect` 已于 0.5.4 退役：调查统一走父代理 → 官方
+`planning_research_code` / `planning_research_doc` / `planning_research_web` 子代理 →
+父代理回填的 parent→child→parent 流程；工具装配自检对残留注册 fail-closed
+（升级到 >=0.5.4 并清理残留 persona 注册）。
 清单携带结构化 manifest（仓库事实 + 文件基线，见 `prefetch-manifest.ts`）；
 保存边界由服务端读取仓库核验路径、行号、逐字摘录与 SHA-256，非法 manifest 阻塞保存，
 建链时把清单以 `file-prefetch` + `kb` 附件挂到规格卡（见 `prefix-router.ts`）。

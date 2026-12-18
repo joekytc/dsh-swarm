@@ -1,5 +1,5 @@
 # personas/swarm/agent.cordis.yml —— 蜂群模式主会话 preset（2026-09-07 蜂群模式设计）。
-# 组合 = persona + agent-instructions + 只读 shell（bash，无 fs/fs-search；kanban-v 同构、
+# 组合 = persona + agent-instructions + 只读 shell（bash/pwsh，无 fs/fs-search；kanban-v 同构、
 # 无服务行，不涉及 preset 服务行 isolate realm 约束）。工具面 = 插件全局注册的主会话工具
 # （kanban_route/planning_*/kanban_show 等，scope 链向上解析可见——已实测验证）+ 宿主 bash。
 # bash 仅用于 git 查询（status/log/show/diff/branch --show-current/remote -v 等）与 clone/fetch；
@@ -54,12 +54,21 @@
   name: '@deepseek-ai/dsh-tool-bash'
   disabled: !!js process.platform === 'win32'
 
+# win32 shell 对应行（bash 在 win32 下 disabled，由 pwsh 承担同一只读查询面）
+- id: tool-pwsh
+  name: '@deepseek-ai/dsh-tool-pwsh'
+  disabled: !!js process.platform !== 'win32'
+
 # ── skills ──
 - id: skill-filesystem
   name: '@deepseek-ai/dsh-skill-filesystem'
 
 - id: tool-skill
   name: '@deepseek-ai/dsh-tool-skill'
+
+# ── office（P1：先 skill{name:'office'} 激活；kit 缺失由工具内引导部署，无 soffice/npx 回退）──
+- id: tool-office
+  name: '@deepseek-ai/dsh-tool-office'
 
 # ── web ──
 - id: tool-web

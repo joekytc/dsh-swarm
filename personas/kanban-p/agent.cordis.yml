@@ -2,8 +2,8 @@
 #
 # 组合方式：官方 agent-presets 无 include/patch 语义（cordis/code 均为 standard 的
 # 整目录副本），故本文件为手写最小组合（取舍已记入 git 提交历史）。
-# 仅保留规划所需基座：persona/instructions + bash + fs + fs-search。
-# 裁剪（最小能力面）：无 run_code(tool-presentation)、jobs、skill、goal、plan-mode(planning)、
+# 仅保留规划所需基座：persona/instructions + bash + fs + fs-search + skill/office。
+# 裁剪（最小能力面）：无 run_code(tool-presentation)、jobs、goal、plan-mode(planning)、
 # compaction、delegation(subagent/fork/workflow/ralph)、ask-user、todo、web。
 # 局限：dsh-tool-bash 无 readonly 模式，P 的"只读命令（cat/git show）"纪律由
 # runner 设置的 danger-full-access sandbox + 工具级硬护栏（buildPlanWriteGuard：写仅允许
@@ -36,3 +36,10 @@
   name: '@deepseek-ai/dsh-tool-fs-search'
   config:
     sampleOverCapGlobResults: false
+
+# ── skills / office（P1：office 三工具须先 skill{name:'office'} 激活；pdf 仅 office_render）──
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+- id: tool-office
+  name: '@deepseek-ai/dsh-tool-office'

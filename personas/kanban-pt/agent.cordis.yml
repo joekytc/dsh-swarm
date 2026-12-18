@@ -1,7 +1,7 @@
 # kanban-pt — PT(plan review) 裁剪 agent preset（交付质量链）。
 #
 # PT = 只读计划评审角色：kanban 任务工具 + spec_card_view（无 create/wiki/执行）。
-# 组合：persona + instructions + bash + fs + fs-search（与 P/W 同类基座，读/找用）。
+# 组合：persona + instructions + bash + fs + fs-search + skill/office（与 P 同类基座，读/找用）。
 # 写护栏在 agent-runner 装配（buildReadOnlyWriteGuard：tracked source 写入/git mutation/
 # 含写标记 bash 拒绝），本文件不含执行/派单能力。
 # 注意：PT 会话无 boundTaskId 之外无额外执行工具；kanban_create/wiki_write 不在工具面。
@@ -28,3 +28,10 @@
   name: '@deepseek-ai/dsh-tool-fs-search'
   config:
     sampleOverCapGlobResults: false
+
+# ── skills / office（P1：office 三工具须先 skill{name:'office'} 激活；只读纪律由 ToolGuard 约束）──
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+- id: tool-office
+  name: '@deepseek-ai/dsh-tool-office'

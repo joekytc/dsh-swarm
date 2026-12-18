@@ -1,13 +1,18 @@
 # kanban-d — D(fullstack-dev) 裁剪 agent preset（2026-08-15）。
 #
 # 官方 agent-presets 无 include/patch 语义，本文件为手写最小组合（取舍见 git 提交历史）。
-# 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + jobs
+# 保留完整开发能力：persona/instructions + bash/pwsh + fs + fs-search + skill/office + jobs
 # + compaction + ask-user + todo（无 run_code：宿主 0.2.1 起呈现模式仅 native|ptc）。
 # 0.1.0 调整（2026-08-21）：开放 delegation（spawn/fork + control（含 list-agents），one-shot；
 # 子代理继承 D 权限与沙箱，产物归属 D 的 feature 分支 git 证据）。
-# 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web、skill
-# （角色会话不注入 available_skills：技能目录 ~24.5K 字符且规则不依赖 skill）。
+# 仍裁剪：workflow/ralph（编排循环归链路编排职责）、plan-mode(planning)、web。
+# 2026-12-14 调整：补 tool-skill + tool-office——office 三工具（office_render/convert/recalculate）
+# 须先 skill{name:'office'} 激活；pdf 仅 office_render；kit 缺失由工具内 fail-closed 引导部署
+# （无 soffice/npx 回退）。
 # MCP（2026-09-09）：文件尾留 dsh-mcp-client 模板行（默认注释，接入 server 时填参启用）。
+# 多仓交付（2026-12-16）：同一 D 卡可交付多个已批准仓；主仓用 commit_hash/branch/worktree_dir，
+# 附加仓逐条放 additional_deliveries（repo、commit_hash、branch、worktree_dir、push）。
+# 只按已批准 policy 的仓库与顺序填写；单仓交付保持原字段，不复制 schema 作为第二真值。
 
 - id: persona
   name: '@deepseek-ai/dsh-persona'
@@ -36,6 +41,13 @@
   name: '@deepseek-ai/dsh-tool-fs-search'
   config:
     sampleOverCapGlobResults: false
+
+# ── skills / office（P1：office 三工具须先 skill{name:'office'} 激活；pdf 仅 office_render）──
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+- id: tool-office
+  name: '@deepseek-ai/dsh-tool-office'
 
 # ── background jobs ─────────────────────────────────────────────────────────
 - id: tool-jobs

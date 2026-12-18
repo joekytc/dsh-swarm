@@ -1,12 +1,15 @@
 # kanban-dt — DT(impl verify+review) 裁剪 agent preset（交付质量链）。
 #
 # DT = 只读实现校验+评审角色：kanban 任务工具 + spec_card_view + wiki 只读（评审区写由 ToolGuard 收窄）。
-# 组合：persona + instructions + bash + fs + fs-search（验证命令用，ToolGuard 拦源码写）。
+# 组合：persona + instructions + bash + fs + fs-search + skill/office（验证命令用，ToolGuard 拦源码写）。
 # 写护栏在 agent-runner 装配（buildDTWriteGuard：源码/git/写标记 bash 拒绝 + wiki review namespace）。
 # 0.1.0 调整（2026-08-21）：开放 delegation（仅 spawn，one-shot）供并行只读评审；
 # 子代理由插件全局 guard 强制只读（agentPreset=kanban-dt 系应用 buildDTWriteGuard，
 # 见 toolsets.ts buildSubagentTreeGuard）。
 # 不注入 git 凭据（sandbox=workspace-write；push/私有拉取机械失效，符合只读审查者定位）。
+# 多仓评审（2026-12-16）：DT 除主仓 review_evidence 外，逐仓核验并提交 additional_repo_reviews
+# （repo、commit_hash、branch、worktree_dir、verified）；缺任一已批准附加仓不得通过。
+# 只按已批准 policy 的仓库与顺序填写；单仓评审保持原字段，不复制 schema 作为第二真值。
 
 - id: persona
   name: '@deepseek-ai/dsh-persona'
@@ -30,6 +33,13 @@
   name: '@deepseek-ai/dsh-tool-fs-search'
   config:
     sampleOverCapGlobResults: false
+
+# ── skills / office（P1：office 三工具须先 skill{name:'office'} 激活；源码写仍由 ToolGuard 拦截）──
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+- id: tool-office
+  name: '@deepseek-ai/dsh-tool-office'
 
 # ── presentation ────────────────────────────────────────────────────────────
 # 宿主 0.2.1 起本包 mode 只认 native|ptc（both 已移除），且二者互斥：ptc 只留 run_code 可

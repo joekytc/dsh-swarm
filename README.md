@@ -380,8 +380,12 @@ Reviewer-reported issues (DT cards only — PT issues are never evidence-checked
 
 #### Phase-0 planning checklist
 
-Planning runs a read-only planning session (`grill-me` → `planning_prefetch` →
-`planning_checklist_save`, `planning-driver.ts`). The checklist carries a structured
+Planning runs a read-only planning session (`grill-me` → official parent→child→parent
+research subagents (`planning_research_code` / `planning_research_doc` /
+`planning_research_web`) → `planning_checklist_save`, `planning-driver.ts`).
+`planning_prefetch` (and `planning_prd_collect`) is retired since 0.5.4: the assembly
+self-check fails closed on any residual registration — upgrade to >=0.5.4 and clean the
+residual persona registration. The checklist carries a structured
 manifest (repo facts + file baseline, `prefetch-manifest.ts`); an invalid manifest
 blocks the save, and chain creation mounts the checklist as the `file-prefetch` +
 `kb` attachments on the spec card (`prefix-router.ts`).
