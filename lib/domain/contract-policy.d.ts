@@ -61,5 +61,7 @@ export declare function closeoutBinding(repoDir: string, worktreeDir: string, de
 /** The argv actually executed: the declared runner followed by its arguments. */
 export declare function executionArgv(runner: string | null, argv: readonly string[]): string[];
 export declare function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded?: readonly string[]): string[];
+/** The approved argv forms of one plan item: the declared tokens and the executed form. */
+export declare function approvedArgvForms(item: PlanBody['items'][number], policy: PolicyBody): string[][];
 export declare function evidenceApplicability(run: RunRecord, current: ResolvedContract, code: CodeState): 'applicable' | 'stale' | 'needs-analysis';
 export declare function evaluatePtRisk(input: RiskInput): OperationResult<PtDecision>;
