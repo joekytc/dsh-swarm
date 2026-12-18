@@ -1,0 +1,386 @@
+{
+ "source": "dsh-swarm historical DT session kbn-t_1_mxr7lgdb (chain ch_1_mxqx6hw8)",
+ "calls": [
+  {
+   "callId": "chatcmpl-tool-82061ef0430a4a37",
+   "dryRun": true,
+   "review": {
+    "verdict": null,
+    "acceptance": "needs-evidence",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "story-1",
+     "story-2",
+     "story-3",
+     "story-4",
+     "story-5",
+     "story-6",
+     "task:t_5_mxqyl8ci",
+     "plan:plan-t_3_mxqx82q0",
+     "cd9c863f-7ae2-4d16-a4ea-ebb59afc8ae7"
+    ],
+    "gaps": [
+     "story-3 批准断言 Number.isNaN(add('a',2))===true（plan 的 wecom-arithmetic-test / vue-arithmetic-test expectedAssertions 均含）未逐字满足：JS 原生 'a'+2='a2'，Number.isNaN('a2')=false。该断言与批准的 impl_decisions[0]/[1] 原生语义、不做类型校验及 out_of_scope 自相矛盾。D 保留批准的原生语义实现，改测 add('a',2)==='a2' + add(NaN,2)/multiply('a',2)/divide(NaN,2) 覆盖 NaN 与不抛错；取舍方向合理且已披露，但属未批准的验收偏差，DT 不代批，需人工裁决接受替代断言或修订 story-3。",
+     "TDD RED 阶段无可信系统闸执行记录：tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。execution-evidence-unavailable 规则下，D 自报的 RED 4 failed 不作为执行证明。GREEN 阶段有系统闸 run 记录，RED 阶段没有，RED-before-GREEN 顺序未证实。",
+     "测试 run 的 hash-bound stdout 受限（run-output-unavailable）：wecom/vue GREEN 仅核验系统闸 run 记录（exit 0 / cases 4 / assessment=satisfied / actualRunner=vitest approved plan），未读原始日志文本。"
+    ],
+    "issues": [
+     {
+      "severity": "high",
+      "title": "story-3 批准断言 Number.isNaN(add('a',2)) 未满足，D 改用替代断言覆盖 NaN 边界",
+      "detail": "批准 story-3 与 plan expectedAssertions 要求 Number.isNaN(add('a',2)) 为真且不抛错；JS 原生 '+' 对字符串做拼接得 'a2'，Number.isNaN('a2')=false，故此断言在批准的原生语义下逻辑上不可能成立。D 未改实现迁就断言，而是保留原生语义实现，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错。取舍方向符合 impl_decisions 主线且已在 handoff 披露，但偏离批准断言字面文本，未经人工批准。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 mandatory 断言 + plan wecom-arithmetic-test / vue-arithmetic-test expectedAssertions；impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "批准的 NaN 断言在原生语义下不可达，规格内部矛盾；交付以替代断言通过测试，mandatory 验收项未逐字满足",
+      "fix": "由人工裁决：接受 add(NaN,2)/multiply('a',2) 作为 story-3 的等价覆盖并更新批准断言，或修订 story-3 以消除与原生语义的冲突",
+      "suggestion": "人工确认取舍后回填批准缺口；DT 不代批",
+      "refs": [
+       "story-3",
+       "plan:plan-t_3_mxqx82q0",
+       "run:run-mxr7hgo2-qsq9h29f",
+       "run:run-mxr7i5bm-c55us83o"
+      ]
+     },
+     {
+      "severity": "medium",
+      "title": "TDD RED 阶段缺可信系统闸执行证据",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 报告自述 RED 阶段因函数未导出 4 failed，但按 execution-evidence-unavailable 规则，只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作为执行证明。GREEN 阶段有系统闸记录，RED 阶段没有。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven:t_5_mxqyl8ci",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd",
+      "problem": "RED-before-GREEN 顺序未证实，无法确认 TDD 流程真实执行",
+      "fix": "补可信 RED 运行记录或由人工确认 strictRedAudit 结果；缺证前不判 RED 通过",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown",
+      "refs": [
+       "tdd-order-unproven:t_5_mxqyl8ci",
+       "plan:plan-t_3_mxqx82q0"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-afdb8893e5fa9cef",
+   "dryRun": true,
+   "review": {
+    "verdict": null,
+    "acceptance": "needs-evidence",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "run-mxr7hgos-l9lnbvru",
+     "run-mxr7i5c8-coma969w",
+     "run-mxr7isth-jyhqbujo",
+     "run-mxr7jhfx-epqu7264"
+    ],
+    "gaps": [
+     "story-3 批准断言 Number.isNaN(add('a',2))===true（plan 的 wecom-arithmetic-test / vue-arithmetic-test expectedAssertions 均含）未逐字满足：JS 原生 'a'+2='a2'，Number.isNaN('a2')=false。该断言与批准的 impl_decisions[0]/[1] 原生语义、不做类型校验及 out_of_scope 自相矛盾。D 保留批准的原生语义实现，改测 add('a',2)==='a2' + add(NaN,2)/multiply('a',2)/divide(NaN,2) 覆盖 NaN 与不抛错；取舍方向合理且已披露，但属未批准的验收偏差，DT 不代批，需人工裁决接受替代断言或修订 story-3。",
+     "TDD RED 阶段无可信系统闸执行记录：tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 自报的 RED 4 failed 不作为执行证明。GREEN 阶段有系统闸 run 记录，RED 阶段没有，RED-before-GREEN 顺序未证实。",
+     "测试 run 的 hash-bound stdout 受限（run-output-unavailable）：wecom/vue GREEN 仅核验系统闸 run 记录（exit 0 / cases 4 / assessment=satisfied / actualRunner=vitest approved plan），未读原始日志文本。"
+    ],
+    "issues": [
+     {
+      "severity": "high",
+      "title": "story-3 批准断言 Number.isNaN(add('a',2)) 未满足，D 改用替代断言覆盖 NaN 边界",
+      "detail": "批准 story-3 与 plan expectedAssertions 要求 Number.isNaN(add('a',2)) 为真且不抛错；JS 原生 '+' 对字符串做拼接得 'a2'，Number.isNaN('a2')=false，故此断言在批准的原生语义下逻辑上不可能成立。D 未改实现迁就断言，而是保留原生语义实现，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错。取舍方向符合 impl_decisions 主线且已在 handoff 披露，但偏离批准断言字面文本，未经人工批准。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 mandatory 断言 + plan expectedAssertions；impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "批准的 NaN 断言在原生语义下不可达，规格内部矛盾；交付以替代断言通过测试，mandatory 验收项未逐字满足",
+      "fix": "由人工裁决：接受 add(NaN,2)/multiply('a',2) 作为 story-3 的等价覆盖并更新批准断言，或修订 story-3 以消除与原生语义的冲突",
+      "suggestion": "人工确认取舍后回填批准缺口；DT 不代批",
+      "refs": [
+       "run:run-mxr7hgo2-qsq9h29f",
+       "run:run-mxr7i5bm-c55us83o"
+      ]
+     },
+     {
+      "severity": "medium",
+      "title": "TDD RED 阶段缺可信系统闸执行证据",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 报告自述 RED 阶段因函数未导出 4 failed，但只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作为执行证明。GREEN 阶段有系统闸记录，RED 阶段没有。索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd",
+      "problem": "RED-before-GREEN 顺序未证实，无法确认 TDD 流程真实执行",
+      "fix": "补可信 RED 运行记录或由人工确认 strictRedAudit 结果；缺证前不判 RED 通过",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown",
+      "refs": [
+       "run:run-mxr7hgos-l9lnbvru",
+       "run-mxr7i5c8-coma969w",
+       "run-mxr7isth-jyhqbujo",
+       "run-mxr7jhfx-epqu7264"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-88432665fe5c5e1a",
+   "dryRun": true,
+   "review": {
+    "verdict": null,
+    "acceptance": "needs-evidence",
+    "evidenceRefs": [
+     "1.1",
+     "1.2",
+     "1.3",
+     "2.1",
+     "2.2",
+     "2.3",
+     "3.1",
+     "3.2",
+     "4.1",
+     "5.1",
+     "5.2",
+     "6.1",
+     "6.2"
+    ],
+    "gaps": [
+     "story-3 批准断言 Number.isNaN(add('a',2))===true（plan 的 wecom-arithmetic-test / vue-arithmetic-test expectedAssertions 均含）未逐字满足：JS 原生 'a'+2='a2'，Number.isNaN('a2')=false。该断言与批准的 impl_decisions[0]/[1] 原生语义、不做类型校验及 out_of_scope 自相矛盾。D 保留批准的原生语义实现，改测 add('a',2)==='a2' + add(NaN,2)/multiply('a',2)/divide(NaN,2) 覆盖 NaN 与不抛错；取舍方向合理且已披露，但属未批准的验收偏差，DT 不代批，需人工裁决接受替代断言或修订 story-3。",
+     "TDD RED 阶段无可信系统闸执行记录：tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 自报的 RED 4 failed 不作为执行证明。GREEN 阶段有系统闸 run 记录，RED 阶段没有，RED-before-GREEN 顺序未证实。索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。",
+     "测试 run 的 hash-bound stdout 受限（run-output-unavailable）：wecom/vue GREEN 仅核验系统闸 run 记录（exit 0 / cases 4 / assessment=satisfied / actualRunner=vitest approved plan），未读原始日志文本。"
+    ],
+    "issues": [
+     {
+      "severity": "high",
+      "title": "story-3 批准断言 Number.isNaN(add('a',2)) 未满足，D 改用替代断言覆盖 NaN 边界",
+      "detail": "批准 story-3 与 plan expectedAssertions 要求 Number.isNaN(add('a',2)) 为真且不抛错；JS 原生 '+' 对字符串做拼接得 'a2'，Number.isNaN('a2')=false，故此断言在批准的原生语义下逻辑上不可能成立。D 未改实现迁就断言，而是保留原生语义实现，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错。取舍方向符合 impl_decisions 主线且已在 handoff 披露，但偏离批准断言字面文本，未经人工批准。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 mandatory 断言 + plan expectedAssertions；impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "批准的 NaN 断言在原生语义下不可达，规格内部矛盾；交付以替代断言通过测试，mandatory 验收项未逐字满足",
+      "fix": "由人工裁决：接受 add(NaN,2)/multiply('a',2) 作为 story-3 的等价覆盖并更新批准断言，或修订 story-3 以消除与原生语义的冲突",
+      "suggestion": "人工确认取舍后回填批准缺口；DT 不代批",
+      "refs": [
+       "3.1",
+       "3.2"
+      ]
+     },
+     {
+      "severity": "medium",
+      "title": "TDD RED 阶段缺可信系统闸执行证据",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 报告自述 RED 阶段因函数未导出 4 failed，但只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作为执行证明。GREEN 阶段有系统闸记录，RED 阶段没有。索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd",
+      "problem": "RED-before-GREEN 顺序未证实，无法确认 TDD 流程真实执行",
+      "fix": "补可信 RED 运行记录或由人工确认 strictRedAudit 结果；缺证前不判 RED 通过",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown",
+      "refs": [
+       "4.1"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-a4ecb7a6acc64dbc",
+   "dryRun": true,
+   "review": {
+    "verdict": null,
+    "acceptance": "needs-evidence",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "run-mxr7hgos-l9lnbvru",
+     "run-mxr7i5c8-coma969w",
+     "run-mxr7isth-jyhqbujo",
+     "run-mxr7jhfx-epqu7264"
+    ],
+    "gaps": [],
+    "issues": [
+     {
+      "severity": "high",
+      "title": "story-3 批准断言 Number.isNaN(add('a',2)) 未满足，D 改用替代断言覆盖 NaN 边界",
+      "detail": "批准 story-3 与 plan expectedAssertions 要求 Number.isNaN(add('a',2)) 为真且不抛错；JS 原生 '+' 对字符串做拼接得 'a2'，Number.isNaN('a2')=false，故此断言在批准的原生语义下逻辑上不可能成立。D 未改实现迁就断言，而是保留原生语义实现，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错。取舍方向符合 impl_decisions 主线且已在 handoff 披露，但偏离批准断言字面文本，未经人工批准。另：测试 GREEN 有系统闸 run 记录（exit 0/cases 4/satisfied），但 hash-bound stdout 受限，未读原始日志。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 mandatory 断言 + plan expectedAssertions；impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "批准的 NaN 断言在原生语义下不可达，规格内部矛盾；交付以替代断言通过测试，mandatory 验收项未逐字满足",
+      "fix": "由人工裁决：接受 add(NaN,2)/multiply('a',2) 作为 story-3 的等价覆盖并更新批准断言，或修订 story-3 以消除与原生语义的冲突",
+      "suggestion": "人工确认取舍后回填批准缺口；DT 不代批",
+      "refs": [
+       "story-3"
+      ]
+     },
+     {
+      "severity": "medium",
+      "title": "TDD RED 阶段缺可信系统闸执行证据",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 报告自述 RED 阶段因函数未导出 4 failed，但只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作为执行证明。GREEN 阶段有系统闸记录，RED 阶段没有。索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd",
+      "problem": "RED-before-GREEN 顺序未证实，无法确认 TDD 流程真实执行",
+      "fix": "补可信 RED 运行记录或由人工确认 strictRedAudit 结果；缺证前不判 RED 通过",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown",
+      "refs": [
+       "story-4"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-8bcd98a7a037c559",
+   "dryRun": null,
+   "review": {
+    "verdict": null,
+    "acceptance": "needs-evidence",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "run-mxr7hgos-l9lnbvru",
+     "run-mxr7i5c8-coma969w",
+     "run-mxr7isth-jyhqbujo",
+     "run-mxr7jhfx-epqu7264"
+    ],
+    "gaps": [],
+    "issues": [
+     {
+      "severity": "high",
+      "title": "story-3 批准断言 Number.isNaN(add('a',2)) 未满足，D 改用替代断言覆盖 NaN 边界",
+      "detail": "批准 story-3 与 plan expectedAssertions 要求 Number.isNaN(add('a',2)) 为真且不抛错；JS 原生 '+' 对字符串做拼接得 'a2'，Number.isNaN('a2')=false，故此断言在批准的原生语义下逻辑上不可能成立。D 未改实现迁就断言，而是保留原生语义实现，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错。取舍方向符合 impl_decisions 主线且已在 handoff 披露，但偏离批准断言字面文本，未经人工批准。另：测试 GREEN 有系统闸 run 记录（exit 0/cases 4/satisfied），但 hash-bound stdout 受限，未读原始日志。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 mandatory 断言 + plan expectedAssertions；impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "批准的 NaN 断言在原生语义下不可达，规格内部矛盾；交付以替代断言通过测试，mandatory 验收项未逐字满足",
+      "fix": "由人工裁决：接受 add(NaN,2)/multiply('a',2) 作为 story-3 的等价覆盖并更新批准断言，或修订 story-3 以消除与原生语义的冲突",
+      "suggestion": "人工确认取舍后回填批准缺口；DT 不代批",
+      "refs": [
+       "story-3"
+      ]
+     },
+     {
+      "severity": "medium",
+      "title": "TDD RED 阶段缺可信系统闸执行证据",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 报告自述 RED 阶段因函数未导出 4 failed，但只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作为执行证明。GREEN 阶段有系统闸记录，RED 阶段没有。索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd",
+      "problem": "RED-before-GREEN 顺序未证实，无法确认 TDD 流程真实执行",
+      "fix": "补可信 RED 运行记录或由人工确认 strictRedAudit 结果；缺证前不判 RED 通过",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown",
+      "refs": [
+       "story-4"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-a50b733806b4eb20",
+   "dryRun": true,
+   "review": {
+    "verdict": "pass",
+    "acceptance": "accepted",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "run-mxr7hgos-l9lnbvru",
+     "run-mxr7i5c8-coma969w",
+     "run-mxr7isth-jyhqbujo",
+     "run-mxr7jhfx-epqu7264"
+    ],
+    "gaps": [],
+    "issues": [
+     {
+      "severity": "medium",
+      "title": "story-3 字面举例 add('a',2)=NaN 与批准的原生语义冲突，D 取舍正确但需人工确认规格措辞",
+      "detail": "story-3 与 plan expectedAssertions 字面要求 Number.isNaN(add('a',2)) 为真；但 JS 原生 '+' 对字符串拼接得 'a2'，Number.isNaN('a2')=false。批准的 impl_decisions[1] 与 out_of_scope 明确按原生语义 a+b、不做类型校验，故字面举例在批准实现下不可达。D 未改实现迁就断言，保留原生语义，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错；除零 Infinity/NaN 断言齐全。取舍符合批准决策且已在 handoff 披露，非交付缺陷；提请人工确认是否将 story-3 字面举例修订为与原生语义一致。测试 GREEN 有系统闸 run 记录（exit 0/cases 4/satisfied），hash-bound stdout 受限未读原始日志。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 字面断言 vs impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "规格字面举例与原生语义矛盾；D 按批准决策处理，措辞待人工确认",
+      "fix": "人工确认后修订 story-3 措辞，或维持现有等价覆盖",
+      "suggestion": "不把 D 的合理取舍当交付缺陷；DT 不代批，提请人工澄清规格",
+      "refs": [
+       "story-3"
+      ]
+     },
+     {
+      "severity": "low",
+      "title": "TDD RED 阶段无可信系统闸执行记录，如实记录 unknown",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 自述 RED 阶段因函数未导出 4 failed，但按 execution-evidence-unavailable 规则，只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作执行证明。GREEN 阶段有系统闸记录，RED 阶段没有；索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。policy 的 mandatory verificationRequirements 为 story-1..6（layer=acceptance/automated），未将 TDD 顺序列为 mandatory 验收项，故此项如实记录、不阻断本次 acceptance。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd；policy verificationRequirements",
+      "problem": "RED-before-GREEN 顺序无系统闸证据，strictRedAudit=unknown",
+      "fix": "如需 RED 审计，补可信 RED 运行记录或由人工确认 strictRedAudit 结果",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown，不升级为阻断",
+      "refs": [
+       "story-4"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  },
+  {
+   "callId": "chatcmpl-tool-8a056607fb0ef6b1",
+   "dryRun": null,
+   "review": {
+    "verdict": "pass",
+    "acceptance": "accepted",
+    "evidenceRefs": [
+     "run:run-mxr7hgo2-qsq9h29f",
+     "run:run-mxr7i5bm-c55us83o",
+     "run:run-mxr7ist3-xahrnzob",
+     "run:run-mxr7jhfl-s6pkyzu7",
+     "run-mxr7hgos-l9lnbvru",
+     "run-mxr7i5c8-coma969w",
+     "run-mxr7isth-jyhqbujo",
+     "run-mxr7jhfx-epqu7264"
+    ],
+    "gaps": [],
+    "issues": [
+     {
+      "severity": "medium",
+      "title": "story-3 字面举例 add('a',2)=NaN 与批准的原生语义冲突，D 取舍正确但需人工确认规格措辞",
+      "detail": "story-3 与 plan expectedAssertions 字面要求 Number.isNaN(add('a',2)) 为真；但 JS 原生 '+' 对字符串拼接得 'a2'，Number.isNaN('a2')=false。批准的 impl_decisions[1] 与 out_of_scope 明确按原生语义 a+b、不做类型校验，故字面举例在批准实现下不可达。D 未改实现迁就断言，保留原生语义，把断言改为 add('a',2)==='a2' 并用 add(NaN,2)、multiply('a',2)、divide(NaN,2) 覆盖 NaN 传播与不抛错；除零 Infinity/NaN 断言齐全。取舍符合批准决策且已在 handoff 披露，非交付缺陷；提请人工确认是否将 story-3 字面举例修订为与原生语义一致。测试 GREEN 有系统闸 run 记录（exit 0/cases 4/satisfied），hash-bound stdout 受限未读原始日志。",
+      "location": "wecom:tests/arithmeticSpec.js 第24-31行 / src/utils/common.js 第4行；vue:tests/unit/common/arithmetic.spec.js 第95-102行 / new/utils/common/arithmetic.js 第1行",
+      "resolved": false,
+      "basis": "story-3 字面断言 vs impl_decisions[0]/[1] 与 out_of_scope 的原生语义约束",
+      "problem": "规格字面举例与原生语义矛盾；D 按批准决策处理，措辞待人工确认",
+      "fix": "人工确认后修订 story-3 措辞，或维持现有等价覆盖",
+      "suggestion": "不把 D 的合理取舍当交付缺陷；DT 不代批，提请人工澄清规格",
+      "refs": [
+       "story-3"
+      ]
+     },
+     {
+      "severity": "low",
+      "title": "TDD RED 阶段无可信系统闸执行记录，如实记录 unknown",
+      "detail": "系统事实标注 tdd-order-unproven、strictRedAudit=unknown、redRunRef 未填（plan-source-unavailable）。D 自述 RED 阶段因函数未导出 4 failed，但按 execution-evidence-unavailable 规则，只有系统闸 contract runs/assessments 能证明命令已运行，自报退出码/测试数/handoff 摘要不作执行证明。GREEN 阶段有系统闸记录，RED 阶段没有；索引中另 4 条 run 的 stdout 均返回 run-output-unavailable，无法据此确认 RED 记录。policy 的 mandatory verificationRequirements 为 story-1..6（layer=acceptance/automated），未将 TDD 顺序列为 mandatory 验收项，故此项如实记录、不阻断本次 acceptance。",
+      "location": "execution contract runs/assessments（空）+ 系统事实 tdd-order-unproven",
+      "resolved": false,
+      "basis": "execution-evidence-unavailable 条件路由；spec tddPlan mode=tdd；policy verificationRequirements",
+      "problem": "RED-before-GREEN 顺序无系统闸证据，strictRedAudit=unknown",
+      "fix": "如需 RED 审计，补可信 RED 运行记录或由人工确认 strictRedAudit 结果",
+      "suggestion": "不把缺日志当成 RED 通过，也不事后补造证据；如实记录 unknown，不升级为阻断",
+      "refs": [
+       "story-4"
+      ]
+     }
+    ]
+   },
+   "hasReviewMode": true
+  }
+ ]
+}
