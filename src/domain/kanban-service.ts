@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import type { TddPlanAmendmentApproval } from './tdd-plan.js';
 // src/domain/kanban-service.ts
 import { isAbsolute } from 'node:path';
@@ -11,8 +10,9 @@ import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Hando
 import type { CapabilitySnapshot } from './capability.js';
 import {
   hasDeliveryEvidence,
-  noCodeChangeEvidence, sourceLikeChangedFiles, verifiedNoCodeChangeEvidence,
+  noCodeChangeEvidence, verifiedNoCodeChangeEvidence,
 } from './delivery-evidence.js';
+import { unchangedSourceTree } from '../services/source-tree.js';
 import { CompletionRejected, completionAction, failureFingerprint } from './kanban-recovery.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
@@ -1197,7 +1197,7 @@ export class KanbanService {
    * of this chain and the named verifications have to be persisted runs of
    * this chain.
    */
-  private verifiedNoCodeChangeDelivery(handoff: Handoff, task: Task, gateRunRefs: readonly string[], state: BoardState = this.state): boolean {
+  private async verifiedNoCodeChangeDelivery(handoff: Handoff, task: Task, gateRunRefs: readonly string[], state: BoardState = this.state): Promise<boolean> {
     const bundle = noCodeChangeEvidence(handoff);
     if (!bundle) return false;
     const worktreeDir = handoff.metadata?.['worktree_dir'];
@@ -1228,7 +1228,11 @@ export class KanbanService {
         if (!anchor || anchor.chainId !== task.chainId || anchor.taskId !== task.id
           || anchor.worktreeDir !== delivery.worktree || anchor.branch !== delivery.branch) return false;
       }
-      if (!this.unchangedSourceTree(delivery.worktree, binding.baselineSha, delivery.commit)) return false;
+      if (!await unchangedSourceTree({
+        worktreeDir: delivery.worktree,
+        baselineSha: binding.baselineSha,
+        commit: delivery.commit,
+      })) return false;
     }
     const approvedScenarioRefs = policy.body.targets.map(target => target.id);
     const allowedRuns = new Set(gateRunRefs);
@@ -1267,33 +1271,6 @@ export class KanbanService {
       approvedScenarioRefs,
       verificationRunIds,
     }) !== null;
-  }
-
-  private unchangedSourceTree(worktreeDir: string, baselineSha: string, commit: string): boolean {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
-    env.GIT_OPTIONAL_LOCKS = '0';
-    try {
-      execFileSync('git', ['-C', worktreeDir, 'merge-base', '--is-ancestor', baselineSha, commit], {
-        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const committed = execFileSync('git', ['-C', worktreeDir, 'diff', '--name-only', '--diff-filter=ACMRTD', '-z', `${baselineSha}..${commit}`, '--'], {
-        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      }).split('\0').filter(Boolean);
-      if (sourceLikeChangedFiles(committed).length > 0) return false;
-      const status = execFileSync('git', ['-C', worktreeDir, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], {
-        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const entries = status.split('\0').filter(Boolean);
-      if (entries.some(entry => entry.length < 4 || entry[2] !== ' '
-        || entry.slice(0, 2).includes('U') || entry.slice(0, 2) === 'AA' || entry.slice(0, 2) === 'DD')) return false;
-      const dirtyCodeFiles = entries.map(entry => entry.slice(3));
-      if (sourceLikeChangedFiles(dirtyCodeFiles).length > 0) return false;
-      return execFileSync('git', ['-C', worktreeDir, 'rev-parse', 'HEAD'], {
-        env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim() === commit;
-    } catch {
-      return false;
-    }
   }
 
   /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
@@ -6185,7 +6162,7 @@ export class KanbanService {
           await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-not-cover', reason) });
           throw new Error(reason);
         }
-        if (requiresNoCodeVerification(handoff) && !this.verifiedNoCodeChangeDelivery(handoff, t, runRefs)) {
+        if (requiresNoCodeVerification(handoff) && !await this.verifiedNoCodeChangeDelivery(handoff, t, runRefs)) {
           await this.rejectCompletion(t, 'delivery-evidence-invalid', ['no_code_change'],
             `delivery evidence required: no_code_change must bind the current commit, approved targets and their verified GREEN runs; available run refs: ${runRefs.join(', ')}`);
         }
@@ -6295,6 +6272,7 @@ export class KanbanService {
     if (v2CompletionGuard) {
       const guard = v2CompletionGuard;
       try {
+        let noCodeVerified = false;
         const completionPreflight = async (): Promise<void> => {
           const current = this.state;
           const currentTask = current.tasks.get(t.id);
@@ -6314,9 +6292,10 @@ export class KanbanService {
             throw new Error('contract-v2 active references or GREEN evidence changed before completed');
           }
           if (t.assignee === 'd' && requiresNoCodeVerification(handoff)
-            && !this.verifiedNoCodeChangeDelivery(handoff, t, guard.runRefs, current)) {
+            && !await this.verifiedNoCodeChangeDelivery(handoff, t, guard.runRefs, current)) {
             throw new Error('contract-v2 no-code evidence changed before completed');
           }
+          noCodeVerified = true;
           if (preparedReview) {
             const currentContext = this.reviewContext(currentTask, current);
             if (!currentContext || currentContext.phase !== t.assignee
@@ -6357,8 +6336,7 @@ export class KanbanService {
               || canonicalDigest(record.planRef) !== canonicalDigest(guard.planRef))) {
             throw new Error('contract-v2 active references or GREEN evidence changed before completed');
           }
-          if (t.assignee === 'd' && requiresNoCodeVerification(handoff)
-            && !this.verifiedNoCodeChangeDelivery(handoff, t, guard.runRefs, state)) {
+          if (t.assignee === 'd' && requiresNoCodeVerification(handoff) && !noCodeVerified) {
             throw new Error('contract-v2 no-code evidence changed before completed');
           }
           if (preparedReview) {
@@ -6519,7 +6497,7 @@ export class KanbanService {
     const dDone = !!dTask;
     const dHandoff = dTask ? this.state.handoffs.get(dTask.id) : undefined;
     const dEvidenceOk = dTask ? (chain?.executionContractVersion === 2 && requiresNoCodeVerification(dHandoff)
-        ? !!dHandoff && this.verifiedNoCodeChangeDelivery(dHandoff, dTask,
+        ? !!dHandoff && await this.verifiedNoCodeChangeDelivery(dHandoff, dTask,
           noCodeChangeEvidence(dHandoff)?.verificationRefs ?? [])
         : hasDeliveryEvidence(dHandoff)) : false;
     const completedEvents = this.state.events.filter((e) => e.chainId === t.chainId && e.kind === 'task/completed' && e.taskId);
