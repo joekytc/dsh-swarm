@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
-import { canonicalExecutionSourceRefs, resolveContract } from '../../src/domain/contract-policy.js';
+import { canonicalExecutionSourceRefs, executionSourceIssue, resolveContract } from '../../src/domain/contract-policy.js';
 import type { OperationResult, RepoBinding, RunRecord } from '../../src/domain/execution-contract.js';
 import type { RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { codeState, createContractExecutionFixture, SELECTED_TEST_FILE } from '../helpers/contract-execution-fixture.js';
@@ -36,6 +36,54 @@ function setCommandVerification(fixture: ReturnType<typeof createContractExecuti
 }
 
 describe('ContractExecution', () => {
+  it.each([
+    ['<testsuite tests="2"><testcase name="a"/></testsuite>\nTests: 1 passed', 'unknown'],
+    ['<testsuites failures="1"><testsuite><testcase name="a"/></testsuite></testsuites>', 'unknown'],
+    ['<testsuite tests="1"><testcase name="a"/></testsuite>', 'satisfied'],
+    ['<testsuite tests="1"><testcase name="a"><skipped/></testcase></testsuite>', 'unknown'],
+  ])('checks JUnit evidence from an opaque runner: %s', async (text, category) => {
+    const f = createContractExecutionFixture();
+    f.reviseContract({ item: { runner: 'internal', argv: ['internal', 'verify'], verificationType: 'test' } });
+    f.setResult({ stdout: { text, truncated: false } });
+    const record = runValue(await (await createExecution(f)).run(f.request));
+    expect(assessmentFor(f, record.id)?.category).toBe(category);
+  });
+  it.each([undefined, 'test'] as const)('does not downgrade a broken TAP stream to a command or accept a generic footer (%s)', async verificationType => {
+    for (const text of ['TAP version 13\n1..2\nok 1 - one', '1..1\nok 1 - case\nBail out! stopped\nTests: 1 passed',
+      '1..1\nok 1 - case\n# tests 2\n# tests 1', '1..1\nok 1 - case\n# fail 1']) {
+      const f = createContractExecutionFixture();
+      f.reviseContract({ item: { runner: 'custom', argv: ['custom', 'verify'], ...(verificationType ? { verificationType } : {}) } });
+      f.setResult({ stdout: { text, truncated: false } });
+      const run = runValue(await (await createExecution(f)).run(f.request));
+      expect(assessmentFor(f, run.id)?.category, text).toBe('unknown');
+    }
+  });
+
+  it('preserves a policy-bound complete command regardless of runner display name and uses the same binding on replay', async () => {
+    const f = createContractExecutionFixture();
+    const { evidenceApplicability } = await import('../../src/domain/contract-policy.js');
+    const runner = 'Internal verification (project)';
+    const argv = ['suite-launch', 'verify', '--scope', 'backend'];
+    const original = [...f.index.policies.values()][0]!;
+    f.reviseContract({ policyBody: { ...original.body, runnerConstraints: ['runner=' + runner + '; source=Buildfile#verify; command=' + JSON.stringify(argv)] },
+      item: { runner, argv, verificationType: 'test' } });
+    f.setResult({ stdout: { text: 'TAP version 13\n1..1\nok 1 - domain case\n', truncated: false } });
+    const run = runValue(await (await createExecution(f)).run(f.request));
+    expect(run.argv).toEqual(argv);
+    const active = resolveContract(f.index, run.chainId);
+    if (!active.ok) throw new Error(active.code);
+    expect(evidenceApplicability(run, active.value, run.after)).toBe('applicable');
+    expect(evidenceApplicability({ ...run, argv: ['different', ...argv] }, active.value, run.after)).toBe('stale');
+    expect(assessmentFor(f, run.id)?.category).toBe('satisfied');
+  });
+
+  it.each(['1..2\nok 1 - only', '1..1\nok 1 - case\nBail out! stopped', '1..2\nok 1 - first\nok 1 - duplicate'])('keeps incomplete portable reports unverified: %s', async text => {
+    const f = createContractExecutionFixture();
+    f.reviseContract({ item: { runner: 'internal', argv: ['internal', 'verify'], verificationType: 'test' } });
+    f.setResult({ stdout: { text, truncated: false } });
+    const run = runValue(await (await createExecution(f)).run(f.request));
+    expect(assessmentFor(f, run.id)?.category).toBe('unknown');
+  });
   it('runs a verification item in the selected additional repository without re-rooting its cwd', async () => {
     const fixture = createContractExecutionFixture();
     const active = fixture.index.active.get('chain-1')!;
@@ -172,6 +220,13 @@ describe('ContractExecution', () => {
       'spec:sc_1#testing',
     ], '/Users/jc/Documents/work/workspace/wecom-sidebar')).toEqual(['package.json', 'vite.config.js', 'vueadmin/package.json']);
     expect(canonicalExecutionSourceRefs(['package.json'], undefined)).toEqual(['package.json']);
+    expect(canonicalExecutionSourceRefs(['package.json:10', 'vitest.config.js:4-7', 'spec:123'])).toEqual(['package.json', 'vitest.config.js']);
+    const repos = ['/root/a','/root/b'];
+    expect(executionSourceIssue('b/package.json:10', repos, 0)).toBe('wrong-repository');
+    expect(executionSourceIssue('a/b/package.json:10', repos, 0)).toBeNull();
+    expect(executionSourceIssue('a/a/package.json:10', repos, 0)).toBeNull();
+    expect(executionSourceIssue('a/file', ['/one/a','/two/a'], 1)).toBe('ambiguous-repository');
+    expect(executionSourceIssue('a/../file', repos, 0)).toBe('invalid-path');
 
     const fixture = createContractExecutionFixture();
     const execution = await createExecution(fixture);
@@ -275,6 +330,60 @@ describe('ContractExecution', () => {
       expect(snapshotFiles[0]).toContain('package.json');
       expect(snapshotFiles[1]).toContain('package.json');
       expect(fixture.lastResolve?.['command']).toContain("'npm' 'run' 'test:unit' '--'");
+    } finally {
+      rmSync(worktree, { recursive: true, force: true });
+    }
+  });
+
+  it('runs a language-neutral project method declaration and binds its source', async () => {
+    const fixture = createContractExecutionFixture();
+    const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'contract-project-generic-')));
+    try {
+      const sourceRef = 'build.json#methods.verify';
+      writeFileSync(join(worktree, 'build.json'), JSON.stringify({
+        methods: { verify: ['tool-runner', 'verify', '--scope', 'backend', '{testFiles}'] },
+      }));
+      const priorPolicy = fixture.index.policies.get('policy-1:1')!;
+      const policyBody = {
+        ...priorPolicy.body,
+        runnerConstraints: ['runner=tool-runner; source=build.json#methods.verify; command=["tool-runner","verify","--scope","backend","{testFiles}"]'],
+        runnerConstraintKinds: ['project-recommendation' as const],
+      };
+      const policyRef = { ...priorPolicy.ref, digest: canonicalDigest(policyBody) };
+      const policy = { ...priorPolicy, ref: policyRef, body: policyBody, sourceRefs: [...priorPolicy.sourceRefs, sourceRef, 'build.json'] };
+      fixture.index.approvals.set('approval-1', { ...fixture.index.approvals.get('approval-1')!, candidateDigest: policyRef.digest });
+      fixture.index.consumedApprovals.set('approval-1', canonicalDigest(fixture.index.approvals.get('approval-1')!));
+      fixture.index.policies.set('policy-1:1', policy);
+      const priorPlan = fixture.index.plans.get('plan-1:1')!;
+      const planBody = { ...priorPlan.body, policyRef };
+      const planRef = { ...priorPlan.ref, digest: canonicalDigest(planBody) };
+      fixture.index.plans.set('plan-1:1', { ...priorPlan, ref: planRef, body: planBody });
+      fixture.index.active.set('chain-1', { policyRef, planRef });
+      fixture.request.expectedPolicyRef = policyRef;
+      fixture.request.expectedPlanRef = planRef;
+      fixture.dependencies.resolveWorktree = async () => worktree;
+      const snapshotFiles: string[][] = [];
+      const snapshots = [codeState(policyBody.repo, worktree, 'generic-before'), codeState(policyBody.repo, worktree, 'generic-before')];
+      fixture.dependencies.snapshot = async input => {
+        snapshotFiles.push([...(input as unknown as { selectedFiles: readonly string[] }).selectedFiles]);
+        return snapshots.shift()!;
+      };
+      const request = { ...fixture.request, methodSourceRef: sourceRef };
+      fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+      const execution = await createExecution(fixture);
+
+      const manifest = join(worktree, 'build.json');
+      writeFileSync(manifest, JSON.stringify({ methods: { verify: ['tool-runner', 'other', '{testFiles}'] } }));
+      expect(await execution.run(request)).toMatchObject({ ok: false, code: 'project-method-source-unbound' });
+      expect(fixture.trace).not.toContain('execute');
+      writeFileSync(manifest, JSON.stringify({ methods: { verify: ['tool-runner', 'verify', '--scope', 'backend', '{testFiles}'] } }));
+      const record = runValue(await execution.run(request));
+
+      expect(record.argv).toEqual(['tool-runner', 'verify', '--scope', 'backend', SELECTED_TEST_FILE]);
+      expect(record.cwd).toBe(worktree);
+      expect(fixture.index.pendingRuns.get(request.requestId)?.request.runner).toBe('tool-runner');
+      expect(snapshotFiles[0]).toContain('build.json');
+      expect(fixture.lastResolve?.command).toContain("'tool-runner' 'verify'");
     } finally {
       rmSync(worktree, { recursive: true, force: true });
     }
@@ -910,6 +1019,7 @@ describe('ContractExecution', () => {
     const result = await execution.run(fixture.request);
 
     expect(result).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'plan-source-unavailable' });
+    expect(result).toMatchObject({ nextAction: expect.stringMatching(/repoIndex=0.*analysis[/]source[.]md/) });
     expect(fixture.events).toHaveLength(0);
     expect(fixture.trace).not.toContain('execute');
 

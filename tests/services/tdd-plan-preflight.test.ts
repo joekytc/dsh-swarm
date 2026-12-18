@@ -51,6 +51,41 @@ const existingRunnerPlan = (source: string) => ({
   },
 });
 
+it('binds opaque methods to exact baseline argv independently of display names', async () => {
+  await withRepo(async repo => {
+    const command = ['suite-launch', 'verify', '{testFiles}'];
+    writeFileSync(join(repo, 'build.json'), JSON.stringify({ methods: { verify: command } }));
+    git(repo, 'add', 'build.json');
+    git(repo, 'commit', '-qm', 'declare method');
+    const plan = existingRunnerPlan('build.json#methods.verify');
+    plan.existingRunner.runner = 'Internal suite';
+    plan.existingRunner.evidence = [plan.existingRunner.source];
+    for (const argv of [[...command, '--extra'], ['other', 'verify', '{testFiles}'], command]) {
+      plan.existingRunner.command = argv;
+      expect(await preflightTddPlan(repo, null, plan)).toMatchObject(argv === command ? { ok: true } : { ok: false, code: 'tdd-source-unverified' });
+    }
+  });
+});
+
+it('uses concrete declared scope and preserves ambiguity for competing methods', async () => {
+  await withRepo(async repo => {
+    writeFileSync(join(repo, 'package.json'), '{}');
+    writeFileSync(join(repo, 'tests/check.opaque'), 'fixture');
+    const command = ['opaque-check', 'tests/check.opaque'];
+    for (const multiple of [false, true]) {
+      const methods = multiple ? { verify: command, second: ['other', '{testFiles}'] } : { verify: command };
+      writeFileSync(join(repo, 'build.json'), JSON.stringify({ methods }));
+      git(repo, 'add', '.');
+      git(repo, 'commit', '-qm', 'method discovery');
+      expect(await preflightTddPlan(repo, null, unavailablePlan)).toMatchObject(multiple
+        ? { ok: false, code: 'tdd-test-pattern-ambiguous', evidence: expect.arrayContaining(['build.json#methods.second']) }
+        : { ok: false, code: 'tdd-runner-already-available', recommendation: {
+          command, source: 'build.json#methods.verify', testPattern: ['tests/check.opaque'],
+        } });
+    }
+  });
+});
+
 const bootstrapPlan = {
   version: 1 as const,
   mode: 'tdd' as const,

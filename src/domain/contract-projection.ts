@@ -1,6 +1,7 @@
 import { canonicalDigest } from './execution-contract.js';
 import type { ContractIndex, ContractEvent, PlanProposalRecord, RecoveryCheckpoint } from './execution-contract.js';
 import { approvedRepoBindings, resolveContract, validatePolicy, validatePlan } from './contract-policy.js';
+import { validProjectMethodSourceRef } from './project-method.js';
 
 export function emptyContractIndex(): ContractIndex {
  return { revisionRequests: new Map(), planProposals: new Map(), planAdoptions: new Map(), revisionApprovals: new Map(), policies: new Map(), plans: new Map(), approvals: new Map(), policyApprovals: new Map(), active: new Map(), runs: new Map(), assessments: new Map(), docsVerifications: new Map(), consumedApprovals: new Map(), failureLedger: new Map(), budgetLimits: new Map(), obligationBindings: new Map(), revisionCandidates: new Map(), recoveries: new Map(), reviews: new Map(), publications: new Map(), pendingRuns: new Map(), pendingPublications: new Map(), technicalRecoveries: new Map() };
@@ -251,13 +252,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
   requireValid([request.requestId, request.chainId, request.taskId, request.itemId, resolved.cwd, resolved.command].every(text));
   requireValid(event.chainId === request.chainId && ['d-gate','red-capture','dt-recheck'].includes(request.origin));
   if (Object.hasOwn(request, 'methodSourceRef')) {
-   const methodSourceRef = request.methodSourceRef;
-   const match = typeof methodSourceRef === 'string'
-    ? /^(.+)#scripts\.([A-Za-z0-9:_-]+)$/.exec(methodSourceRef) : null;
-   requireValid(!!match && !match[1]!.startsWith('/') && !match[1]!.includes('\\')
-    && !match[1]!.split('/').some(part => !part || part === '.' || part === '..')
-    && (match[1] === 'package.json' || match[1]!.endsWith('/package.json'))
-    && /(^|:)test($|:)/i.test(match[2]!));
+   requireValid(validProjectMethodSourceRef(request.methodSourceRef));
   }
   for (const ref of [request.expectedPolicyRef, request.expectedPlanRef]) { exact(ref, 'id,revision,digest'); requireValid(text(ref.id) && Number.isSafeInteger(ref.revision) && ref.revision > 0 && digest(ref.digest)); }
   requireValid(strings(resolved.argv) && resolved.argv.length > 0 && strings(resolved.selectedFiles) && strings(request.selectedFiles));

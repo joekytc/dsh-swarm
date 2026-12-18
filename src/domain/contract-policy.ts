@@ -48,15 +48,33 @@ function repoSourcePrefix(repoDir: string | undefined): string | null {
   return name && name !== '.' && name !== '..' ? name + '/' : null;
 }
 
+function sourceCandidate(ref: string): string | null {
+  const value = ref.trim();
+  if (!value || executionSourceWhitespace.test(value)) return null;
+  const path = value.split('#', 1)[0] ?? '';
+  if (executionSourceScheme.test(path) && !/^[^:/]+[.][^:/]+:[0-9]+(?:-[0-9]+)?$/.test(path)) return null;
+  return path.replace(/:[0-9]+(?:-[0-9]+)?$/, '');
+}
+
+export function executionSourceIssue(ref: string, repos: readonly string[], selected: number): string | null {
+  const path = sourceCandidate(ref);
+  if (path === null) return null;
+  if (!file(path) || path.includes(String.fromCharCode(0))) return 'invalid-path';
+  const matches = repos.flatMap((repo, index) => {
+    const prefix = repoSourcePrefix(repo);
+    return prefix && path.startsWith(prefix) ? [index] : [];
+  });
+  if (matches.length > 1) return 'ambiguous-repository';
+  return matches.length && matches[0] !== selected ? 'wrong-repository' : null;
+}
+
 export function canonicalExecutionSourceRefs(refs: readonly string[], repoDir?: string): string[] {
   const prefix = repoSourcePrefix(repoDir);
   const canonical: string[] = [];
   for (const ref of refs) {
     if (typeof ref !== 'string') continue;
-    const value = ref.trim();
-    if (!value || executionSourceScheme.test(value) || executionSourceWhitespace.test(value)) continue;
-    const withoutFragment = value.split('#', 1)[0] ?? '';
-    let path = withoutFragment.replace(/:\d+(?:-\d+)?$/, '');
+    let path = sourceCandidate(ref);
+    if (!path) continue;
     if (prefix && path.startsWith(prefix)) path = path.slice(prefix.length);
     if (file(path) && !canonical.includes(path)) canonical.push(path);
   }
@@ -284,6 +302,13 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
   if (item.method === 'automated' && (!item.runner || !item.argv.length)) return planError('items');
   if (item.verificationType !== undefined && item.method !== 'automated') return planError(`items[${itemIndex}].verificationType`);
   if ((item.repoIndex ?? 0) >= approvedRepoBindings(policy.body).length) return planError('items[' + itemIndex + '].repoIndex');
+  const repos = approvedRepoBindings(policy.body).map(binding => binding.repoDir);
+  for (const [index, ref] of item.sourceRefs.entries()) {
+    const issue = executionSourceIssue(ref, repos, item.repoIndex ?? 0);
+    if (issue) return { ok: false, kind: 'correctable', code: 'invalid-plan',
+      paths: ['items[' + itemIndex + '].sourceRefs[' + index + ']'], evidenceRefs: [],
+      nextAction: issue + ': use an unambiguous relative path inside repoIndex=' + (item.repoIndex ?? 0) };
+  }
    if (item.argv.some(arg => /\{testFiles?\}/.test(arg) && arg !== '{testFile}' && arg !== '{testFiles}')) return planError('items.argv');
   if (item.selection.kind === 'files' && (!item.selection.values.length || item.selection.values.some(value => !file(value)))) return planError(`items[${itemIndex}].selection`);
   if (item.selection.values.some(value => !relative(value))) return planError(`items[${itemIndex}].selection`);
@@ -441,13 +466,36 @@ export function closeoutBinding(
   return { repoDir, targetBranch: branches.targetBranch, featureBranch: branches.explicit ? branches.targetBranch : legacyFeatureBranch, worktreeDir, deliveryCommit, originDigest };
 }
 
+const LAUNCHER_BINARIES: ReadonlySet<string> = new Set([
+  'npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx', 'corepack',
+]);
+
+/** The argv actually executed: the declared runner followed by its arguments. */
+export function executionArgv(runner: string | null, argv: readonly string[]): string[] {
+  if (!runner || argv.length === 0) return [...argv];
+  const head = argv[0];
+  if (head === runner) return [...argv];
+  if (LAUNCHER_BINARIES.has(head) || head.includes('/') || head.includes('\\')) return [...argv];
+  return [runner, ...argv];
+}
+
+// The planning policy explicitly records the full argv independently of
+// the human-readable runner label. Match before expanding file arguments.
+export function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded = item.argv): string[] {
+  const prefix = 'runner=' + item.runner + '; source=';
+  const suffix = '; command=' + JSON.stringify(item.argv);
+  const bound = policy.runnerConstraints.some(rule => rule.startsWith(prefix) && rule.endsWith(suffix)
+    && rule.length > prefix.length + suffix.length);
+  return bound ? [...expanded] : executionArgv(item.runner, expanded);
+}
+
 export function evidenceApplicability(run: RunRecord, current: ResolvedContract, code: CodeState): 'applicable' | 'stale' | 'needs-analysis' {
  if (run.chainId !== current.chainId || !current.plan || !sameRef(run.policyRef, current.policy.ref) || !sameRef(run.planRef, current.plan.ref)) return 'stale';
  const item = current.plan.body.items.find(value => value.id === run.itemId);
  if (!item || canonicalDigest(item.obligationIds) !== canonicalDigest(run.obligationIds)) return 'stale';
  if (!relative(item.cwd) || executionDirectory(code.worktreeDir, item.cwd) !== run.cwd) return 'stale';
  const dynamic = item.argv.some(arg => arg === '{testFile}' || arg === '{testFiles}');
- if (!dynamic && canonicalDigest(item.argv) !== canonicalDigest(run.argv)) return 'stale';
+ if (!dynamic && canonicalDigest(planExecutionArgv(item, current.policy.body)) !== canonicalDigest(run.argv)) return 'stale';
  if (run.before.inputDigest !== run.after.inputDigest || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return 'stale';
  const identity = (state: CodeState) => canonicalDigest({ repo: state.repo, worktreeDir: state.worktreeDir, branch: state.branch });
  const expectedRepo = approvedRepoBindings(current.policy.body)[item.repoIndex ?? 0];

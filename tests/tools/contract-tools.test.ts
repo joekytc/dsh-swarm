@@ -764,6 +764,7 @@ describe('contract tools', () => {
         expect(result).toMatchObject({
           ok: true,
           value: { origin: 'red-capture' },
+          assessment: { category: 'expected-red', nextAction: expect.stringContaining('redRunRef') },
           failureExplanation: 'The assertion should fail before implementation.',
         });
         expect(calls).toBe(1);

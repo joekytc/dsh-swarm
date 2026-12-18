@@ -17,6 +17,7 @@ import type {
 import { canonicalDigest } from '../domain/execution-contract.js';
 import { approvedRepoBindings, canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
+import { parseProjectMethodSourceRef } from '../domain/project-method.js';
 import { deliveryAnchorForRepo, runtimeAttemptKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -179,15 +180,24 @@ async function sourceArtifactFor(
   sourceRef: string,
   store: ContractArtifactStore,
   root: string,
+  stage: (value: string) => void,
 ): Promise<ArtifactRef> {
   const stat = await lstat(path);
+  stage('path-boundary');
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('source artifact is not a regular file');
   const real = await realpath(path);
   if (!isInside(root, real)) throw new Error('source artifact escapes the worktree');
-  return readFile(path).then(bytes => store.putJson({
-    sourceRef,
-    base64: bytes.toString('base64'),
-  }));
+  stage('read');
+  const bytes = await readFile(real);
+  stage('artifact-write');
+  const value = { sourceRef, base64: bytes.toString('base64') };
+  const expected = canonicalDigest(value);
+  const artifact = await store.putJson(value);
+  stage('artifact-digest');
+  if (!artifact.complete || artifact.mediaType !== 'application/json' || artifact.sha256 !== expected) {
+    throw new Error('source artifact digest mismatch');
+  }
+  return artifact;
 }
 
 export async function createContractProductionExecution(deps: ContractProductionDeps, input: ContractProductionInput): Promise<ContractProductionExecution> {
@@ -258,7 +268,7 @@ export async function createContractProductionExecution(deps: ContractProduction
   };
 
   const resolveCurrent = async (signal?: AbortSignal, item?: VerificationItem): Promise<
-    | { ok: true; worktreeDir: string; repo: RepoBinding; plan: PlanBody; branch: string }
+    | { ok: true; worktreeDir: string; repo: RepoBinding; plan: PlanBody; branch: string; singleRepo: boolean }
     | { ok: false; result: ReturnType<typeof fail> }
   > => {
     const current = deps.service.snapshotSync();
@@ -344,14 +354,17 @@ export async function createContractProductionExecution(deps: ContractProduction
       return { ok: false, result: fail('needs-evidence', 'repository-identity-unavailable', ['repo'], 'Restore a readable target repository identity') };
     }
     const repo = selectedBinding;
-    return { ok: true, worktreeDir: checked.workdir, repo, plan: currentPlan, branch: checked.branch };
+    return { ok: true, worktreeDir: checked.workdir, repo, plan: currentPlan, branch: checked.branch, singleRepo: approvedBindings.length === 1 };
   };
 
   const resolveCurrentItemSources = async (
-    currentPlan: PlanBody, refs: readonly string[], item?: VerificationItem,
+    currentPlan: PlanBody, refs: readonly string[], item?: VerificationItem, issue?: (ref: string, stage: string) => void,
   ): Promise<ReadonlyMap<string, ArtifactRef>> => {
     const current = await resolveCurrent(undefined, item);
-    if (!current.ok) return new Map();
+    if (!current.ok) {
+      for (const ref of refs) issue?.(ref, current.result.code);
+      return new Map();
+    }
     const repoIndex = item?.repoIndex ?? 0;
     const allowed = new Set(canonicalExecutionSourceRefs(currentPlan.items
       .filter(candidate => (candidate.repoIndex ?? 0) === repoIndex)
@@ -359,17 +372,23 @@ export async function createContractProductionExecution(deps: ContractProduction
     const result = new Map<string, ArtifactRef>();
     // Callers already resolved the qualifier. A second prefix can be a real directory.
     for (const ref of refs) {
-      if (!allowed.has(ref)) return new Map();
+      if (!allowed.has(ref)) { issue?.(ref, 'not-in-plan'); continue; }
       const root = current.worktreeDir;
       const target = sourcePath(ref, root);
-      if (!target) return new Map();
+      if (!target) { issue?.(ref, 'invalid-path'); continue; }
+      let stage = 'read';
       try {
-        result.set(ref, await sourceArtifactFor(target, ref, artifacts, root));
-      } catch {
-        return new Map();
+        result.set(ref, await sourceArtifactFor(target, ref, artifacts, root, value => { stage = value; }));
+      } catch (error) {
+        if (stage === 'read' && (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          // Bootstrap writes carry no repository identity. Never infer a producer across roots.
+          const declared = current.singleRepo && current.plan.bootstrap.some(step => step.writes.includes(ref));
+          stage = declared ? 'pending-generation' : 'missing-file';
+        }
+        issue?.(ref, stage);
       }
     }
-    return result;
+    return result.size === new Set(refs).size ? result : new Map();
   };
 
   const snapshotCurrentInputs = async (input: {
@@ -396,7 +415,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     // carry their own item/source selection and must not be marked partial merely
     // because a primary-only path is absent from their checkout.
     if (repoIndex === 0) for (const ref of input.policy.exactFiles) files.add(ref);
-    if (input.request.methodSourceRef) files.add(input.request.methodSourceRef.split('#', 1)[0]!);
+    if (input.request.methodSourceRef) files.add(parseProjectMethodSourceRef(input.request.methodSourceRef)?.path ?? input.request.methodSourceRef.split('#', 1)[0]!);
     const inputsByDigest = new Map<string, ArtifactRef>();
     for (const artifact of input.sourceArtifacts) inputsByDigest.set(artifact.sha256, artifact);
     let partial = false;
@@ -534,12 +553,12 @@ export async function createContractProductionExecution(deps: ContractProduction
       }
       return [...selected];
     },
-    resolveSources: async (refs, item) => {
+    resolveSources: async (refs, item, issue) => {
       const current = deps.service.snapshotSync();
       const task = current.tasks.get(input.taskId);
       const contract = task ? current.contracts?.active.get(task.chainId) : undefined;
       const planRecord = contract && current.contracts?.plans.get(`${contract.planRef!.id}:${contract.planRef!.revision}`);
-      return planRecord ? resolveCurrentItemSources(planRecord.body, refs, item) : new Map();
+      return planRecord ? resolveCurrentItemSources(planRecord.body, refs, item, issue) : new Map();
     },
     snapshot: snapshotCurrentInputs,
     exec: shellExecFrom(deps.ctx),
@@ -686,7 +705,7 @@ export async function createContractProductionExecution(deps: ContractProduction
           .filter(planItem => (planItem.repoIndex ?? 0) === repoIndex)
           .flatMap(planItem => planItem.sourceRefs), selectedBinding.repoDir),
         ...(repoIndex === 0 ? currentPolicy.body.exactFiles : []),
-        ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
+        ...(pending.methodSourceRef ? [parseProjectMethodSourceRef(pending.methodSourceRef)?.path ?? pending.methodSourceRef.split('#', 1)[0]!] : []),
       ]);
       // The delivered commit defines the reviewed code, so a tracked input must
       // equal its committed blob. An untracked input (a local skill script
@@ -738,7 +757,7 @@ export async function createContractProductionExecution(deps: ContractProduction
           item,
           selectedFiles: [
             ...requested.selectedFiles,
-            ...(pending.methodSourceRef ? [pending.methodSourceRef.split('#', 1)[0]!] : []),
+            ...(pending.methodSourceRef ? [parseProjectMethodSourceRef(pending.methodSourceRef)?.path ?? pending.methodSourceRef.split('#', 1)[0]!] : []),
           ],
           sourceArtifacts: sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact),
           worktreeDir: checked.workdir,

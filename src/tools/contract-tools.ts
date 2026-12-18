@@ -36,6 +36,30 @@ export interface ContractToolDeps {
 
 type ContractFailure = Extract<OperationResult<never>, { ok: false }>;
 
+// A successful transport only confirms that a run was recorded. Always
+// derive the handoff from the persisted assessment, never from agent prose.
+function runFeedback(state: BoardState, request: RunRequest, runId: string) {
+  const index = state.contracts;
+  const run = index?.runs.get(runId);
+  if (!index || !run || run.taskId !== request.taskId || run.chainId !== request.chainId
+    || run.requestId !== request.requestId || run.itemId !== request.itemId || run.origin !== request.origin) return {};
+  const latest = [...index.assessments.values()].filter(row => row.runId === runId).at(-1);
+  if (!latest || latest.producer !== 'system-adapter' || latest.authorSessionId !== run.sessionId) return {};
+  const category = latest.category;
+  const runRef = 'run:' + runId;
+  const nextAction = (() => {
+    if (category === 'infrastructure') return 'Inspect the interruption and restore execution prerequisites before retrying. Preserve the recorded evidence.';
+    if (category === 'stale') return 'Refresh the delivery and its inputs before collecting replacement evidence.';
+    if (category === 'unknown' || category === 'zero-tests') return 'Inspect the archived output and selected scope. Do not repeat unchanged. If the approved method cannot report executed cases, hand off for method revision.';
+    if (request.origin === 'red-capture') return category === 'expected-red'
+      ? 'Use this run ID as redRunRef for this item and proceed with implementation.'
+      : 'This is not RED evidence. Check the selected assertion and baseline before proceeding.';
+    if (category === 'true-test-failure') return 'Record the finding against the reviewed delivery with this run reference.';
+    return 'Cite this run in the review and independently assess the approved scope and assertions.';
+  })();
+  return { assessment: { runRef, category, nextAction } };
+}
+
 function recoveryCondition({ code, kind }: ContractFailure): string {
   switch (code) {
     case 'selected-files-unverified':
@@ -64,7 +88,7 @@ function recoveryCondition({ code, kind }: ContractFailure): string {
       return 'Report the missing prerequisite to the host owner. Retry only after restoration on the same authorized task';
   }
   if (kind === 'needs-approval') return 'Escalate to the owner. Retry only after explicit approval is recorded';
-  if (code.startsWith('project-method-')) return 'Check methodSourceRef against the approved project script in kanban_get_execution_contract {}. Retry only with an approved matching method';
+  if (code.startsWith('project-method-')) return 'Check methodSourceRef against the approved project method declaration in kanban_get_execution_contract {}. Retry only with an approved matching method';
   return 'Have the host owner reconcile the task binding and any pending execution with persisted evidence. Retry only after the cause is corrected and no unresolved or reusable run remains';
 }
 
@@ -382,12 +406,12 @@ function inspectOnlyReadTool(deps: ContractToolDeps) {
 function captureRedTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_capture_tdd_red',
-    description: 'Run one automated verification item through the host ShellExecutor and record an immutable red-capture RunRecord. Provide the plan item, exact concrete files and a failure explanation. Optional methodSourceRef may select an existing package.json test script only when its source was approved as a project recommendation; the system reads and validates that script, derives argv, and rejects arbitrary shell commands.',
+    description: 'Run one automated verification item through the host ShellExecutor and record an immutable red-capture RunRecord. Provide the plan item, exact concrete files and a failure explanation. Optional methodSourceRef may select an existing project test script (package.json#scripts.<name>) or a language-neutral argv method declaration (<relative>.json#methods.<name>) only when its source was approved as a project recommendation; the system reads and validates that declaration, derives argv, and rejects arbitrary shell commands.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },
       failureExplanation: { type: 'string', required: true },
-      methodSourceRef: { type: 'string', description: 'Optional package.json#scripts.<test-script> source from the approved project RunnerScan. Use only for a project-recommendation; user-requirement methods stay fixed.' },
+      methodSourceRef: { type: 'string', description: 'Optional approved project method source: package.json#scripts.<test-script> or <relative>.json#methods.<name>. Use only for a project-recommendation; user-requirement methods stay fixed.' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args: {
@@ -465,7 +489,7 @@ function captureRedTool(deps: ContractToolDeps) {
       });
       const result = await execution.run(request, exec?.signal);
       return json(result.ok
-        ? { ...result, failureExplanation: exact['failureExplanation'] }
+        ? { ...result, ...runFeedback(deps.kanban.snapshotSync(), request, result.value.id), failureExplanation: exact['failureExplanation'] }
         : withRecovery(result));
     },
   });
@@ -484,12 +508,12 @@ function captureRedTool(deps: ContractToolDeps) {
 function dtRecheckTool(deps: ContractToolDeps) {
   return defineTool({
     name: 'kanban_dt_recheck',
-    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Optional methodSourceRef may select an existing package.json test script only when its source was approved as a project recommendation; the system validates the script and records actual argv. Arbitrary shell commands are rejected.',
+    description: 'Re-verify one already-approved automated verification item during the DT review. Provide the plan item, exact concrete files and the doubt you are checking. Optional methodSourceRef may select an existing package test script or JSON methods.<name> argv declaration only when its source was approved as a project recommendation; the system validates the method and records actual argv. Arbitrary shell commands are rejected.',
     parameters: {
       itemId: { type: 'string', required: true },
       selectedFiles: { type: 'array', required: true, items: { type: 'string' } },
       doubt: { type: 'string', required: true },
-      methodSourceRef: { type: 'string', description: 'Optional package.json#scripts.<test-script> source from approved project evidence; user-requirement methods remain fixed.' },
+      methodSourceRef: { type: 'string', description: 'Optional approved project method source (package.json#scripts.<test-script> or <relative>.json#methods.<name>); user-requirement methods remain fixed.' },
     },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args: {
@@ -567,7 +591,7 @@ function dtRecheckTool(deps: ContractToolDeps) {
       });
       const result = await execution.run(request, exec?.signal);
       return json(result.ok
-        ? { ...result, doubt: exact['doubt'] }
+        ? { ...result, ...runFeedback(deps.kanban.snapshotSync(), request, result.value.id), doubt: exact['doubt'] }
         : withRecovery(result));
     },
   });

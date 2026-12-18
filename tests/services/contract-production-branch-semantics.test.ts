@@ -10,7 +10,7 @@ import * as policyModule from '../../src/domain/contract-policy.js';
 import * as worktreeModule from '../../src/services/worktree-binding.js';
 
 type ExecutionDeps = Parameters<typeof import('../../src/services/contract-execution.js').createContractExecution>[0];
-const captured = vi.hoisted(() => ({ deps: null as null | Pick<ExecutionDeps, 'verifyWorktree' | 'resolveSources'> }));
+const captured = vi.hoisted(() => ({ deps: null as null | Pick<ExecutionDeps, 'verifyWorktree' | 'resolveSources' | 'snapshot'> }));
 vi.mock('../../src/services/contract-execution.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/services/contract-execution.js')>();
   return {
@@ -103,7 +103,9 @@ describe('contract-production approved worktree wiring', () => {
     const item = f.plan.body.items[0]!;
     const refs = policyModule.canonicalExecutionSourceRefs(item.sourceRefs, f.repo.repoDir);
     expect(refs).toEqual(['package.json', 'repo/package.json']);
-    expect((await captured.deps!.resolveSources(refs, item)).size).toBe(0);
+    const missing = vi.fn();
+    expect((await captured.deps!.resolveSources(refs, item, missing)).size).toBe(0);
+    expect(missing).toHaveBeenCalledExactlyOnceWith('repo/package.json', 'missing-file');
     mkdirSync(join(f.worktreeDir, 'repo'));
     writeFileSync(join(f.worktreeDir, 'repo/package.json'), '{"name":"nested"}');
     const sources = await captured.deps!.resolveSources(refs, item);
@@ -112,6 +114,83 @@ describe('contract-production approved worktree wiring', () => {
     expect(artifact).toMatchObject({ complete: true });
     expect(await f.artifacts.readJson(artifact!)).toMatchObject({ sourceRef: 'package.json' });
     await execution.dispose();
+  });
+
+  it('requires actual bytes even for a declared bootstrap output and keeps unrelated missing files distinct', async () => {
+    const f = fixture('new');
+    const item = f.plan.body.items[0]!;
+    Object.assign(item, { sourceRefs: ['repo/generated.json:1', 'repo/existing.json:1'] });
+    Object.assign(f.plan.body, { bootstrap: [{ argv: ['node', 'prepare.js'], writes: ['generated.json'] }] });
+    const execution = await createContractProductionExecution({ service: f.service, ctx: { get: () => null }, artifacts: f.artifacts, timeoutMs: () => 1000 }, f.input);
+    const refs = ['generated.json', 'existing.json'];
+    const issue = vi.fn();
+    const collect = () => captured.deps!.resolveSources(refs, item, issue);
+    try {
+      expect((await collect()).size).toBe(0);
+      expect(issue.mock.calls).toEqual([['generated.json', 'pending-generation'], ['existing.json', 'missing-file']]);
+      writeFileSync(join(f.worktreeDir, 'existing.json'), '{}');
+      issue.mockClear();
+      expect((await collect()).size).toBe(0);
+      expect(issue.mock.calls).toEqual([['generated.json', 'pending-generation']]);
+      writeFileSync(join(f.worktreeDir, 'generated.json'), '{}');
+      expect([...(await collect()).keys()]).toEqual(refs);
+      expect(issue).toHaveBeenCalledTimes(1);
+    } finally { await execution.dispose(); }
+  });
+
+  it('distinguishes source storage failure and a mismatched digest before retrying', async () => {
+    const f = fixture('new');
+    const item = f.plan.body.items[0]!;
+    Object.assign(item, { sourceRefs: ['repo/tracked.txt:1'] });
+    const execution = await createContractProductionExecution({ service: f.service, ctx: { get: () => null }, artifacts: f.artifacts, timeoutMs: () => 1000 }, f.input);
+    const issue = vi.fn();
+    const collect = () => captured.deps!.resolveSources(['tracked.txt'], item, issue);
+    vi.spyOn(f.artifacts, 'putJson').mockRejectedValueOnce(new Error('write failed'))
+      .mockResolvedValueOnce({sha256:'0'.repeat(64),path:'objects/bad.json',mediaType:'application/json',complete:true});
+    try {
+      expect((await collect()).size).toBe(0);
+      expect(issue).toHaveBeenLastCalledWith('tracked.txt', 'artifact-write');
+      expect((await collect()).size).toBe(0);
+      expect(issue).toHaveBeenLastCalledWith('tracked.txt', 'artifact-digest');
+      expect((await collect()).size).toBe(1);
+      expect(issue).toHaveBeenCalledTimes(2);
+    } finally { await execution.dispose(); }
+  });
+
+  it('invalidates one selected input, all shared inputs, and every changed HEAD across ten items', async () => {
+    const f = fixture('new');
+    const items = Array.from({length: 10}, (_, i) => ({ ...f.plan.body.items[0]!, id: 'sample-' + i, sourceRefs: ['tracked.txt'] }));
+    const plan = { ...f.plan.body, items };
+    const policy = { ...f.policy.body, exactFiles: ['tracked.txt'] };
+    for (const item of items) writeFileSync(join(f.worktreeDir, item.id), item.id);
+    const execution = await createContractProductionExecution({ service: f.service, ctx: { get: () => null }, artifacts: f.artifacts, timeoutMs: () => 1000 }, f.input);
+    const collect = async () => {
+      const digests: { head: string | null; input: string }[] = [];
+      for (const item of items) {
+        const snap = await captured.deps!.snapshot({ phase: 'before', item, plan, policy,
+          request: { ...f.request, itemId: item.id }, selectedFiles: [item.id], sourceArtifacts: [],
+          repo: f.repo, worktreeDir: f.worktreeDir, branch: 'feature/delivery' });
+        expect(snap.inputCoverage).toBe('complete');
+        digests.push({ head: snap.headSha, input: snap.inputDigest });
+      }
+      return digests;
+    };
+    try {
+      const base = await collect();
+      const changed = async () => (await collect()).flatMap((digest,i) => digest.input === base[i]!.input && digest.head === base[i]!.head ? [] : [i]);
+      writeFileSync(join(f.worktreeDir, items[4]!.id), 'modified');
+      expect(await changed()).toEqual([4]);
+      writeFileSync(join(f.worktreeDir, items[4]!.id), items[4]!.id);
+      writeFileSync(join(f.worktreeDir, 'tracked.txt'), 'modified');
+      expect(await changed()).toHaveLength(10);
+      writeFileSync(join(f.worktreeDir, 'tracked.txt'), 'fixture' + String.fromCharCode(10));
+      expect(await changed()).toEqual([]);
+      execFileSync('git', ['-C', f.worktreeDir, 'commit', '--allow-empty', '-m', 'fixture revision']);
+      const revised = await collect();
+      expect(revised.map(row => row.input)).toEqual(base.map(row => row.input));
+      expect(revised.filter((row, i) => row.head !== base[i]!.head)).toHaveLength(10);
+      expect(await changed()).toHaveLength(10);
+    } finally { await execution.dispose(); }
   });
 
   it('uses the selected additional repository binding and persisted delivery anchor', async () => {

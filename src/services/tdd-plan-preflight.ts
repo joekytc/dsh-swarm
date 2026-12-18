@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { activeTddCommand, splitTddSource, deriveTddTestScope, type TddTestScope, validateTddPlan } from '../domain/tdd-plan.js';
 import { canonicalDigest, type ArtifactRef, type ContractArtifactStore } from '../domain/execution-contract.js';
+import { parseProjectMethodSourceRef, readProjectMethodArgv } from '../domain/project-method.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -285,6 +286,17 @@ export async function preflightTddPlan(
       reason: `冻结基线 ${baseline.sha.slice(0, 12)} 中无法核实 ${runner.source}。不要先保存或建链；请展示缺失证据并让用户确认修正 source / runner。`,
     };
   }
+  if (parsedSource.anchor.startsWith('methods.')) {
+    const method = parseProjectMethodSourceRef(active.source);
+    let declared: string[] | null = null;
+    if (method?.kind === 'method') {
+      try { declared = readProjectMethodArgv(JSON.parse(content), method.name); } catch { /* Invalid declaration. */ }
+    }
+    if (!declared || JSON.stringify(declared) !== JSON.stringify(runner.command)) {
+      return { ok: false, code: 'tdd-source-unverified', baseline,
+        reason: '冻结命令与基线方法声明不一致，请逐项核对 ' + active.source + ' 的完整 argv 后重新预检。' };
+    }
+  }
   const runnerInCommand = runnerCommandMatches(runner.runner, runner.command)
     || (parsedSource.path === 'package.json' && parsedSource.anchor.startsWith('scripts.')
       && runner.command.some((token) => token.toLowerCase() === parsedSource.anchor.slice('scripts.'.length).toLowerCase()));
@@ -329,6 +341,7 @@ async function showAt(repoDir: string, sha: string, path: string): Promise<strin
 }
 
 function sourceAnchorExists(sourcePath: string, content: string, anchor: string): boolean {
+  if (anchor.startsWith('methods.')) return true; // Checked against the full command during preflight.
   if (sourcePath !== 'package.json') return content.includes(anchor);
   if (!content.trimStart().startsWith('{')) return false;
   let parsed: unknown;
@@ -414,6 +427,7 @@ async function detectKnownRunner(
   const nodeRunner = detectNodeRunner(packageText);
   if (nodeRunner) return nodeRunner;
 
+
   const goMod = await read('go.mod');
   if (goMod && /^\s*module\s+\S+/m.test(goMod)) {
     return { runner: 'Go test (standard library)', command: ['go', 'test', './...'], source: 'go.mod#module', evidence: ['go.mod#module'] };
@@ -478,7 +492,8 @@ async function scanRunnerEvidence(
   const testFiles = paths.filter((path) => /(^|\/)(__tests__|tests?|specs?)(\/|\.)/i.test(path)
     || /(?:[._](?:test|spec)\.[^/]+$|(?:Test|Tests)\.[^/]+$|\.csproj$)/.test(path));
   const configFiles = paths.filter((path) => /(?:vitest|jest|mocha|pytest|testng|surefire)[^/]*|^\.github\/workflows\//i.test(path));
-  const inspected = [...new Set([...SCANNED_MANIFESTS, ...configFiles, ...paths.filter((path) => /(^|\/)package\.json$|\.csproj$/.test(path))])];
+  const inspected = [...new Set([...SCANNED_MANIFESTS, ...configFiles,
+    ...paths.filter((path) => /(^|\/)package\.json$|\.csproj$/.test(path) || path === 'build.json' || path.endsWith('.methods.json'))])];
   const contents = new Map<string, string | null>();
   const evidence = [...testFiles];
   const customScriptFacts: CustomScriptFact[] = [];
@@ -539,6 +554,31 @@ async function scanRunnerEvidence(
     } catch { /* The observed malformed manifest remains evidence for clarification. */ }
   }
   scan.complete = scan.errors.length === 0 && !scan.outcomes.some(({ status }) => status === 'unexamined');
+  const declarations: { source: string; command: string[] }[] = [];
+  for (const [path, text] of contents) {
+    if (!text || path.includes('/') || !path.endsWith('.json')) continue;
+    let root: Record<string, unknown>;
+    try { root = JSON.parse(text); } catch { continue; }
+    const methods = root?.['methods'];
+    if (!methods || typeof methods !== 'object' || Array.isArray(methods)) continue;
+    for (const name of Object.keys(methods)) {
+      const source = path + '#methods.' + name;
+      const command = readProjectMethodArgv(root, name);
+      if (!parseProjectMethodSourceRef(source) || !command) continue;
+      declarations.push({ source, command });
+      evidence.push(source);
+    }
+  }
+  if (declarations.length && scan.complete) {
+    const { command, source } = declarations[0]!;
+    const testPattern = [...new Set(command.slice(1).filter(token => testFiles.includes(token)))];
+    const facts = { evidence: [...new Set(evidence)], customScriptFacts, scan };
+    if (candidate || declarations.length !== 1 || makeTarget || scripts.length || configFiles.length
+      || !testPattern.length || command.some(token => token.startsWith('{'))) return { ...facts, ambiguous: true };
+    return { ...facts, ambiguous: false, recommendation: {
+      runner: command[0]!, command, source, testPattern, evidence: facts.evidence,
+    } };
+  }
   if (!candidate || !scan.complete) return { evidence: [...new Set(evidence)], customScriptFacts, ambiguous: false, scan };
   const patterns = new Set<string>();
   for (const path of paths) {

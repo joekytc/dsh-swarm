@@ -125,6 +125,30 @@ describe('Task 7A three-state verification verdict', () => {
     expect(decideVerificationVerdict(report).code).toBe('verification-report-unavailable');
   });
 
+  it('reads a JUnit XML report by content without relying on the runner name', () => {
+    const output = '<?xml version="1.0"?><testsuite name="backend" tests="3" failures="1" errors="0" skipped="1">'
+      + '<testcase classname="suite" name="works"/><testcase classname="suite" name="breaks"><failure message="x"/></testcase>'
+      + '<testcase classname="suite" name="waits"><skipped/></testcase></testsuite>';
+    const report = parseStructuredReport(output, 'junit-xml');
+
+    expect(report.parsed).toBe(true);
+    expect(report.cases).toMatchObject({ passed: 1, failed: 1, skipped: 1, total: 3 });
+    expect(decideVerificationVerdict(report)).toMatchObject({ kind: 'fail' });
+  });
+
+  it('keeps malformed or contradictory JUnit XML unknown', () => {
+    for (const output of [
+      '<testsuite tests="2"><testcase name="one"/></testsuite>',
+      '<testsuite tests="1" failures="1"><testcase name="one"/></testsuite>',
+      '<testsuite tests="1"><testcase name="one"></testsuite>',
+      '<testsuite tests="0"></testsuite>',
+    ]) {
+      const report = parseStructuredReport(output, 'junit-xml');
+      const verdict = decideVerificationVerdict(report);
+      expect(report.parsed && verdict.kind === 'pass', output).toBe(false);
+    }
+  });
+
   it('reads a TAP plan and counts its cases', () => {
     const report = parseStructuredReport('TAP version 13\nok 1 - first\nnot ok 2 - second\n', 'tap');
 

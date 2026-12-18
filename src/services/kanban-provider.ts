@@ -424,7 +424,13 @@ export class KanbanProvider extends Service {
         policy: resolved.value.policy,
         plan: resolved.value.plan,
       }, item.id, delivery, methodSourcesByItem.get(item.id) ?? null);
+      const verifyStarted = performance.now();
       let run = prior && await this.verifyCompletionContractInputs(prior) ? prior : null;
+      if (process.env['DSH_SWARM_TRACE_REUSE'] === '1') {
+        console.debug('[dsh-swarm] GREEN', { item: item.id, repoIndex: item.repoIndex ?? 0,
+          decision: run ? 'verified-reuse' : prior ? 'inputs-unverified' : 'no-current-certified-run',
+          verifyMs: performance.now() - verifyStarted });
+      }
       if (!run) {
         for (const obligationId of item.obligationIds) {
           const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
@@ -923,7 +929,9 @@ function greenUnknownNextAction(item: PlanBody['items'][number]): string {
   if (item.verificationType === undefined) {
     return 'The plan item does not declare whether it is a test or a command. If it verifies a non-test command such as lint or an assertion script, request a formal plan amendment that sets verificationType to command; otherwise obtain a verified GREEN run whose report shows the selected cases actually ran.';
   }
-  return 'The runner report did not confirm any executed case. Obtain a verified GREEN run whose report shows the selected cases actually ran.';
+  return 'The runner report did not confirm any executed case. Inspect the archived output and approved selection. '
+    + 'Use the project’s existing verified test report (for example TAP). If producing it requires changing the approved method, '
+    + 'request a method revision with the run evidence. Do not retry unchanged or downgrade tests to commands.';
 }
 
 function greenRequestId(

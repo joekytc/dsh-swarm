@@ -1519,10 +1519,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   });
 
-  it('reuses the GREEN evidence when only the delivery description changed, and re-runs when the code changed', async () => {
-    // The evidence reuse is bound to the controlled inputs: a delivery that
-    // only rewrites its description keeps the verified GREEN, while a changed
-    // input invalidates it and forces a new run.
+  async function reuseFixture(size: number) {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-reuse-')));
     const repo = join(root, 'repo');
     const wt = join(root, 'feature');
@@ -1533,9 +1530,10 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     git(repo, 'config', 'user.email', 'tester@test');
     mkdirSync(join(repo, 'tests'));
     mkdirSync(join(repo, 'analysis'));
-    writeFileSync(join(repo, 'tests', 'a.test.ts'), 'assert(true);\n');
+    writeFileSync(join(repo, 'tests', 'a.test.ts'), "require('node:assert/strict').ok(true);\n");
     writeFileSync(join(repo, 'analysis', 'source.md'), 'Approved source A\n');
     writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node -e \"process.exit(0)\"' } }));
+    for (let i = 1; i < size; i++) if (i !== 4) writeFileSync(join(repo, 'tests', i + '.test.ts'), "require('node:assert/strict').ok(true);\n");
     git(repo, 'add', '.');
     git(repo, 'commit', '-m', 'baseline');
     git(repo, 'worktree', 'add', '-b', 'feature/contract', wt);
@@ -1545,13 +1543,24 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     let shellCalls = 0;
     ctx.provide('shell' as never, {
       resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
-      execute: async () => {
-        shellCalls = 1;
+      execute: async (request: { command: string; workdir: string }) => {
+        let output = 'Tests: 1 passed';
+        if (size > 1) {
+          const selected = /^'node' '--test' '--test-reporter=tap' '(tests[/][a1-9][.]test[.]ts)'$/.exec(request.command);
+          if (!selected || request.workdir !== wt) throw new Error('Unexpected fixture command: ' + request.command);
+          const tap = execFileSync(process.execPath, ['--test', '--test-reporter=tap', selected[1]!], {
+            cwd: wt, encoding: 'utf8', timeout: 10_000,
+          });
+          const passed = /^# pass (\d+)$/m.exec(tap);
+          if (!passed || passed[1] !== '1' || !/^# fail 0$/m.test(tap)) throw new Error(tap);
+          output = tap + '\nTests: ' + passed[1] + ' passed';
+        }
+        shellCalls += 1;
         return {
           kill: () => true,
           result: async () => ({
             exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 60_000,
-            stdout: { text: 'Tests: 1 passed', truncated: false },
+            stdout: { text: output, truncated: false },
             stderr: { text: '', truncated: false },
           }),
         };
@@ -1595,11 +1604,16 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       }, 'v');
       await svc.approveSpecCard(card.id, 'human');
       const item = {
-        ...f.item, argv: ['npm', 'test'], cwd: '.', sourceRefs: ['analysis/source.md'],
+        ...f.item, runner: size > 1 ? 'node' : 'npm',
+        argv: size > 1 ? ['node', '--test', '--test-reporter=tap', '{testFile}'] : ['npm', 'test'], cwd: '.', sourceRefs: ['analysis/source.md'],
         selection: { kind: 'files' as const, values: ['tests/a.test.ts'] },
       };
+      const items = Array.from({ length: size }, (_, i) => i === 0 ? item : {
+        ...item, id: 'item-' + i, obligationIds: ['obligation-' + i],
+        selection: { kind: 'files' as const, values: ['tests/' + i + '.test.ts'] },
+      });
       const planBody = {
-        ...f.plan.body, policyRef, items: [item], constraintEvidence: [],
+        ...f.plan.body, policyRef, items, constraintEvidence: [],
         artifactRefs: [], bootstrap: [], dependencies: [],
       };
       const planRef = { ...f.plan.ref, digest: canonicalDigest(planBody) };
@@ -1616,13 +1630,24 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       await svc.appendContractEvent({
         type: 'contract/plan-adopted', chainId: chain.id, planRef,
         expectedPolicyRef: policyRef, expectedPlanRef: null, basisRefs: ['pt-pass'],
-        budgetSnapshot: { [item.obligationIds[0]!]: 5 },
-        obligationBindings: [{ itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved'] }],
+        budgetSnapshot: Object.fromEntries(items.map(value => [value.obligationIds[0]!, 5])),
+        obligationBindings: items.map(value => ({ itemId: value.id, obligationIds: value.obligationIds, basisRefs: ['approved'] })),
       }, null);
       const d = await createGateFixtureTask(svc, {
         chainId: chain.id, title: 'D', assignee: 'd', mode: 'execute',
         body: `TARGET_REPO=${realpathSync(repo)}`, parents: [producer.id],
       }, 'v');
+      await f.dispose();
+      return { root, svc, provider, git, wt, d, acceptanceArtifacts, item, items, producer, repo, chain, policyRef, planRef, starts: () => shellCalls };
+    } catch (error) {
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  it('reuses the GREEN evidence when only the delivery description changed, and re-runs when the code changed', async () => {
+    const { root, svc, git, wt, d, acceptanceArtifacts, item, producer, repo, chain, starts } = await reuseFixture(1);
+    try {
       const redRunRef = await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id, item.selection.values);
       const handoff = (commitHash: string, summary: string): Handoff => ({
         summary,
@@ -1634,10 +1659,9 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       const commitHash = git(wt, 'rev-parse', 'HEAD').trim();
       const done = await svc.completeTask(d.id, handoff(commitHash, 'first delivery'), 'd', { boundTaskId: d.id });
       expect(done.status).toBe('done');
-      expect(shellCalls).toBe(1);
-
-      // A second D card with the same inputs reuses the verified GREEN: only
-      // the delivery description changed, so the evidence is still valid.
+      expect(starts()).toBe(1);
+      // A distinct task must earn its own evidence even with the same commit.
+      const beforeSecond = starts();
       const d2 = await createGateFixtureTask(svc, {
         chainId: chain.id, title: 'D again', assignee: 'd', mode: 'execute',
         body: `TARGET_REPO=${realpathSync(repo)}`, parents: [producer.id],
@@ -1652,11 +1676,65 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       });
       const done2 = await svc.completeTask(d2.id, handoff2(commitHash, 'rewritten description'), 'd', { boundTaskId: d2.id });
       expect(done2.status).toBe('done');
-      expect(shellCalls).toBe(1);
+      expect(starts() - beforeSecond).toBe(1);
+      expect(starts()).toBe(2);
+      const green = [...svc.snapshotSync().contracts!.runs.values()].filter(run => run.origin === 'd-gate');
+      expect(green.map(run => run.taskId)).toEqual([d.id, d2.id]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('counts ten production gate decisions against persisted evidence and actual shell starts', async () => {
+    const { root, svc, provider, git, wt, d, acceptanceArtifacts, item, items, policyRef, planRef, starts } = await reuseFixture(10);
+    try {
+      await captureRed(svc, acceptanceArtifacts, d.id, wt, item.id, item.selection.values);
+      // A generated input has its own archived bytes outside the tracked delivery.
+      writeFileSync(join(wt, 'tests', '4.test.ts'), "require('node:assert/strict').ok(true);\n");
+      const task = svc.snapshotSync().tasks.get(d.id)!;
+      const current = () => [...svc.snapshotSync().contracts!.runs.values()].filter(run => run.origin === 'd-gate');
+      const all = items.map(value => value.id);
+      let previous: readonly string[] = [];
+      const measure = async (summary: string, expected: readonly string[], valid = true) => {
+        const before = starts();
+        const recorded = current().length;
+        const commitHash = git(wt, 'rev-parse', 'HEAD').trim();
+        const start = performance.now();
+        const { outcome } = await provider['evaluateGateV2'](task, {
+          protocol: 2, taskId: task.id, taskChainId: task.chainId, sessionId: task.sessionId!, policyRef, planRef,
+          branch: 'feature/contract', worktreeDir: wt, commitHash, selectedFiles: items.flatMap(v => v.selection.values),
+        }, { summary, completedAt: Date.now(), metadata: { worktree_dir: wt, branch: 'feature/contract', commit_hash: commitHash } });
+        if (!('kind' in outcome) || outcome.kind !== 'ready-for-dt') throw new Error(JSON.stringify(outcome));
+        expect(outcome.runRefs).toHaveLength(10);
+        expect(current().slice(recorded).map(run => run.itemId)).toEqual(expected);
+        expect(starts() - before).toBe(expected.length);
+        expect(all.filter((_, i) => outcome.runRefs[i] !== previous[i])).toEqual(expected);
+        expect(await outcome.completionGuard!({ chainId: task.chainId, taskId: task.id, worktreeDir: wt,
+          branch: 'feature/contract', commitHash, policyRef, planRef, runRefs: outcome.runRefs })).toBe(valid);
+        previous = outcome.runRefs;
+        console.log('[green-reuse]', summary, 'starts', starts() - before, 'ms', Math.round(performance.now() - start));
+      };
+      await measure('initial', all);
+      await measure('description only', []);
+      writeFileSync(join(wt, 'tests', '4.test.ts'), "require('node:assert/strict').ok(1);\n");
+      await measure('one selected input', ['item-4']);
+      writeFileSync(join(wt, 'analysis', 'source.md'), 'Updated shared input\n');
+      await measure('shared source', all, false);
+      writeFileSync(join(wt, 'analysis', 'source.md'), 'Approved source A\n');
+      await measure('restored shared source', all);
+      writeFileSync(join(wt, 'tests', '3.test.ts'), "require('node:assert/strict').ok(2);\n");
+      await measure('tracked edit', all, false);
+      writeFileSync(join(wt, 'tests', '3.test.ts'), "require('node:assert/strict').ok(true);\n");
+      await measure('restored tracked edit', ['item-3']);
+      git(wt, 'commit', '--allow-empty', '-m', 'new identity');
+      await measure('changed HEAD', all);
+      await measure('unchanged after refresh', []);
+      expect(starts()).toBe(52);
+      expect(svc.snapshotSync().tasks.get(d.id)?.status).toBe('running');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 300_000);
 
   it('interrupts completion when the system GREEN observes an input changed during execution', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-stale-')));

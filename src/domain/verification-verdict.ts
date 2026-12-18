@@ -60,7 +60,12 @@ export interface StructuredReportFacts {
  * A runner that printed no summary line produced no report; that is an
  * "unknown" outcome, never a pass.
  */
+export function hasTapEnvelope(output: string): boolean {
+  return /^(?:TAP version [0-9]+|1[.][.][0-9]+|Bail out!|(?:not )?ok [0-9]+(?: |$))/im.test(output);
+}
+
 export function parseRunnerSummary(output: string): StructuredReportFacts {
+  if (hasTapEnvelope(output)) return parseTapReport(output);
   // Vitest / Jest style: "Tests  2 failed | 3 passed | 4 skipped (5)" or
   // "Tests: 2 failed, 3 passed, 4 skipped, 5 total".
   // The word must be the plural `Tests` and must not be followed by another
@@ -252,12 +257,78 @@ export function decideVerificationVerdict(
  */
 export function parseStructuredReport(
   output: string,
-  protocol: 'vitest-json' | 'jest-json' | 'tap',
+  protocol: 'vitest-json' | 'jest-json' | 'tap' | 'junit-xml',
 ): StructuredReportFacts {
   if (protocol === 'tap') {
     return parseTapReport(output);
   }
+  if (protocol === 'junit-xml') {
+    return parseJunitXmlReport(output);
+  }
   return parseJsonReport(output, protocol);
+}
+
+// Accept a bounded JUnit subset. Check each suite against its own descendants.
+function parseJunitXmlReport(output: string): StructuredReportFacts {
+  const invalid = (): StructuredReportFacts => ({ parsed: false, parseError: 'Incomplete or conflicting JUnit XML', cases: null });
+  const xml = output.trim().replace(/^<\?xml\s+[^<>?]*\?>\s*/, '');
+  const counts = { tests: 0, failures: 0, errors: 0, skipped: 0 };
+  const observed: string[] = [];
+  type Frame = { name: string; attrs: Map<string, string>; start: typeof counts; status?: 'failures' | 'errors' | 'skipped' };
+  const stack: Frame[] = [];
+  let root = false;
+  const tags = /<([/]?)([\w.-]+)((?:\s+[\w:.-]+\s*=\s*(?:"[^"<]*"|'[^'<]*'))*)\s*(\/?)>/gy;
+  const attributes = /([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let pos = 0;
+  while (pos < xml.length) {
+    const parent = stack.at(-1);
+    const next = xml.indexOf('<', pos);
+    if (next < 0 || (next > pos && xml.slice(pos, next).trim() && !['failure','error','skipped','system-out','system-err','property'].includes(parent?.name ?? ''))) return invalid();
+    tags.lastIndex = next;
+    const tag = tags.exec(xml);
+    if (!tag) return invalid();
+    pos = tags.lastIndex;
+    const name = tag[2]!;
+    if (tag[1]) {
+      if (tag[3] || tag[4] || parent?.name !== name) return invalid();
+    } else {
+      if (stack.length >= 64) return invalid();
+      if (!parent) {
+        if (root || (name !== 'testsuites' && name !== 'testsuite')) return invalid();
+        root = true;
+      } else if (name === 'failure' || name === 'error' || name === 'skipped') {
+        if (parent.name !== 'testcase' || parent.status) return invalid();
+        parent.status = name === 'failure' ? 'failures' : name === 'error' ? 'errors' : 'skipped';
+      } else if (name === 'testsuite') {
+        if (!['testsuites', 'testsuite'].includes(parent.name)) return invalid();
+      } else if (name === 'testcase') {
+        if (parent.name !== 'testsuite') return invalid();
+      } else if (name === 'property' ? parent.name !== 'properties'
+        : !['properties', 'system-out', 'system-err'].includes(name) || !['testsuite', 'testcase'].includes(parent.name)) return invalid();
+      const attrs = new Map<string, string>();
+      for (const attr of tag[3]!.matchAll(attributes)) {
+        if (attrs.has(attr[1]!)) return invalid();
+        attrs.set(attr[1]!, attr[2] ?? attr[3]!);
+      }
+      stack.push({ name, attrs, start: { ...counts } });
+      if (!tag[4]) continue;
+    }
+    const frame = stack.pop()!;
+    if (name === 'testcase') {
+      if (!frame.attrs.get('name')?.trim()) return invalid();
+      counts.tests++;
+      if (frame.status) counts[frame.status]++;
+      if (frame.status !== 'skipped') observed.push([frame.attrs.get('classname'), frame.attrs.get('name')].filter(Boolean).join(' > '));
+    } else if (name === 'testsuites' || name === 'testsuite') {
+      for (const key of Object.keys(counts) as (keyof typeof counts)[]) {
+        const value = frame.attrs.get(key);
+        if (value !== undefined && (!/^\d+$/.test(value) || Number(value) !== counts[key] - frame.start[key])) return invalid();
+      }
+    }
+  }
+  if (!root || stack.length || counts.errors) return invalid();
+  const { tests: total, failures: failed, skipped } = counts;
+  return { parsed: true, parseError: null, cases: { passed: total - failed - skipped, failed, skipped, total, requested: [], observed } };
 }
 
 function parseJsonReport(
@@ -339,10 +410,31 @@ function parseTapReport(output: string): StructuredReportFacts {
   const observed: string[] = [];
   let sawPlan = false;
   let total: number | null = null;
+  let declared: number | null = null;
+  let ordinal = 0;
+  let reportedFailures: number | null = null;
+  let reportedPasses: number | null = null;
+  const invalid = (): StructuredReportFacts => ({ parsed: false, parseError: 'Incomplete or conflicting TAP output', cases: null });
   for (const line of lines) {
+    if (/^Bail out!/i.test(line)) return invalid();
+    const counts = /^#\s*(pass|fail)\s+(\d+)\s*$/.exec(line);
+    if (counts) {
+      if (counts[1] === 'fail') reportedFailures = Number(counts[2]);
+      else reportedPasses = Number(counts[2]);
+      continue;
+    }
+    const range = /^1[.][.](\d+)\s*(?:#.*)?$/.exec(line);
+    if (range) {
+      if (declared !== null) return invalid();
+      declared = Number(range[1]);
+      sawPlan = true;
+      continue;
+    }
     const test = /^(not ok|ok)\s+\d+\s+-?\s*(.*)$/.exec(line);
     if (test) {
       sawPlan = true;
+      const number = /^(?:not ok|ok)\s+(\d+)/.exec(line);
+      if (Number(number?.[1]) !== ++ordinal) return invalid();
       const identity = test[2].trim();
       if (/#\s*(?:skip|todo)(?:\s|$)/i.test(identity)) {
         skipped += 1;
@@ -361,8 +453,15 @@ function parseTapReport(output: string): StructuredReportFacts {
     const plan = /^#\s*tests\s+(\d+)\b/im.exec(line);
     if (plan) {
       sawPlan = true;
+      if (total !== null && total !== Number(plan[1])) return invalid();
       total = Number(plan[1]);
     }
+  }
+  if ((reportedFailures !== null && reportedFailures !== failed)
+    || (reportedPasses !== null && reportedPasses !== passed)) return invalid();
+  if (declared !== null) {
+    if (declared !== passed + failed + skipped || (total !== null && total !== declared)) return invalid();
+    total = declared;
   }
   if (!sawPlan) {
     return { parsed: false, parseError: 'no TAP plan found in output', cases: null };

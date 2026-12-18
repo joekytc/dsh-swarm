@@ -68,6 +68,35 @@ const previewJson = JSON.stringify({
 });
 
 describe('ocr_review tool', () => {
+  it('hands an excluded-only or malformed preview to independent review and releases the scope', async () => {
+    let stdout = JSON.stringify({ mode: 'commit', reviewable_files: [], excluded_files: [{path: 'tests/logic.any', exclude_reason: 'default_path'}] });
+    const run = vi.fn(async (args: string[]) => ({ stdout: args[0] === 'review' ? '{"status":"completed","comments":[]}' : stdout, stderr: '' }));
+    const tool = toolOf(baseDeps({runOcrFn: fakeRun(run)}));
+    const request = { sub: 'managed', commit: 'aabb' };
+    expect(JSON.parse(await tool.execute(request))).toMatchObject({ status: 'degraded', next: ['diff'],
+      excluded: [{ path: 'tests/logic.any' }], guidance: expect.stringContaining('diff') });
+    stdout = 'invalid preview';
+    expect(JSON.parse(await tool.execute(request))).toMatchObject({ status: 'degraded', next: ['diff'] });
+    expect(run).toHaveBeenCalledTimes(2);
+    stdout = previewJson;
+    expect(JSON.parse(await tool.execute(request)).status).toBe('completed');
+    expect(run).toHaveBeenCalledTimes(4);
+  });
+
+  it('separates distinct commits while coalescing a duplicate commit', async () => {
+    const pending: Array<(r: OcrRunResult) => void> = [];
+    const t = toolOf(baseDeps({ runOcrFn: fakeRun(() => new Promise<OcrRunResult>(resolve => pending.push(resolve))) }));
+    const first = t.execute({ sub: 'preview', commit: 'aa' });
+    const other = t.execute({ sub: 'preview', commit: 'bb' });
+    try {
+      expect(JSON.parse(await t.execute({ sub: 'preview', commit: 'aa' })).status).toBe('running');
+      expect(pending).toHaveLength(2);
+    } finally {
+      for (const finish of pending) finish({ stdout: previewJson, stderr: '' });
+      await Promise.all([first, other]);
+    }
+  });
+
   it('directs a missing CLI to ordinary review without retrying OCR commands', async () => {
     const deps = baseDeps({ probeFn: vi.fn(async () => ({ installed: false, version: '', binPath: null })) });
     const result = JSON.parse(await toolOf(deps).execute({ sub: 'preview' })) as { next: string[]; guidance: string };

@@ -368,6 +368,8 @@ describe('production DT recheck', () => {
       const record = (result as { value: { id: string; process: { aborted: boolean } } }).value;
       const assessment = [...state.contracts!.assessments.values()].find(value => value.runId === record.id);
       expect(assessment?.category).toBe(outcome === 'failing' ? 'true-test-failure' : outcome === 'canceled' ? 'infrastructure' : 'satisfied');
+      expect(result).toMatchObject({ assessment: { category: assessment!.category, runRef: 'run:' + record.id,
+        nextAction: expect.stringContaining(outcome === 'failing' ? 'finding' : outcome === 'canceled' ? 'restore' : 'review') } });
       if (outcome === 'canceled') {
         expect(hostAbortSeen).toBe(true);
         expect(record.process.aborted).toBe(true);

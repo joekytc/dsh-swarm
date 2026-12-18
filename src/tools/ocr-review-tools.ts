@@ -84,8 +84,9 @@ function acquireLock(
   };
 }
 
-const lockKey = (repo: string, from: string | undefined, to: string | undefined, sub: string): string =>
-  [repo, from ?? '', to ?? '', sub].join('|');
+const lockKey = (repo: string, args: { sub: string; commit?: string; from?: string; to?: string; paths?: string[] }): string =>
+  JSON.stringify([repo, args.sub, args.sub === 'rule' ? [...new Set(args.paths)].sort()
+    : args.commit ? ['commit', args.commit] : ['range', args.from ?? '', args.to ?? 'HEAD']]);
 
 const degradedResult = (reason: string, guidance: string, next = ['preview', 'rule', 'diff']): string => JSON.stringify({
   status: 'degraded',
@@ -137,7 +138,7 @@ export function buildOcrReviewTool(deps: {
       + "'rule' — batch-fetch review rule groups for the file paths returned by preview; "
       + "'managed' — full hosted review where ocr uses its own configured LLM and returns normalized findings JSON "
       + '(requires prior wiring: ocr config provider=dsh-managed). '
-      + "Start with 'preview' to scope the review; prefer 'managed' for large change sets when the managed provider is configured.",
+      + "Start with 'preview' to scope the review. Check excluded paths independently against the approved diff and evidence. Prefer 'managed' for large change sets when the managed provider is configured.",
     parameters: {
       sub: { type: 'string', required: true, description: "'preview' | 'rule' | 'managed'" },
       repo: { type: 'string', description: '目标仓库或其交付 worktree 的绝对路径；缺省用当前 DT 的主交付 worktree，其次用会话工作目录。评审附加仓或临时 clone 时必须显式传' },
@@ -170,7 +171,7 @@ export function buildOcrReviewTool(deps: {
       // 都没有则 fail-loud，绝不隐式兜底插件进程 cwd。
       if (!repo) throw new Error('ocr_review: 无法确定目标仓库——请显式传 repo=<仓库绝对路径>（当前会话未记录工作目录）');
 
-      const key = lockKey(repo, args.from, args.to, args.sub);
+      const key = lockKey(repo, args);
       const lock = acquireLock(locks, key, clock.now(), lockTtlMs);
       if (lock.status === 'running') {
         return JSON.stringify({
@@ -254,10 +255,14 @@ export function buildOcrReviewTool(deps: {
             buildOcrArgs('preview', { repo, from: args.from, to: args.to, commit: args.commit }),
             { cwd: repo, timeoutMs: DELEGATE_TIMEOUT_MS, signal: controller.signal, onProgress },
           );
-          if (timedOut) return JSON.stringify({ status: 'timeout', reason: 'no-progress-3min', sub: args.sub, repo });
+          if (timedOut) return JSON.stringify({ status: 'timeout', reason: 'no-progress-3min', sub: args.sub, repo, guidance: INDEPENDENT_REVIEW, next: ['diff'] });
           if (gate.status === 'cancelled') return await cancelled();
           if (gate.error) return degradedResult('preview-failed', `OCR preview failed: ${gate.error}. ${INDEPENDENT_REVIEW}`, ['diff']);
           const preview = parsePreviewJson(gate.stdout);
+          if (!preview.files.length || preview.files.some(file => !file.path.trim())) {
+            return JSON.stringify({ status: 'degraded', reason: 'no-reviewable-scope', excluded: preview.excluded,
+              next: ['diff'], guidance: INDEPENDENT_REVIEW });
+          }
           const lines = previewLineCount(gate.stdout);
           if (exceedsReviewScope(preview.files.length, lines)) {
             return JSON.stringify({
@@ -280,13 +285,15 @@ export function buildOcrReviewTool(deps: {
           buildOcrArgs(args.sub as OcrSub, { repo, from: args.from, to: args.to, commit: args.commit, paths: args.paths, background: args.background }),
           { cwd: repo, timeoutMs, signal: controller.signal, onProgress },
         );
-        if (timedOut) return JSON.stringify({ status: 'timeout', reason: 'no-progress-3min', sub: args.sub, repo });
+        if (timedOut) return JSON.stringify({ status: 'timeout', reason: 'no-progress-3min', sub: args.sub, repo, guidance: INDEPENDENT_REVIEW, next: ['diff'] });
         if (res.status === 'cancelled') return await cancelled();
         // 失败不抛错：结果附 error 摘要（error + stderr 前 500 字符），模型拿得到部分结果与原因后自行降级/重试
         const errSummary = res.error ? `${res.error} ${res.stderr.slice(0, 500)}`.trim() : '';
         if (args.sub === 'preview') {
           const preview = parsePreviewJson(res.stdout);
-          const errorPart = errSummary ? { error: errSummary, guidance: INDEPENDENT_REVIEW } : {};
+          const errorPart = errSummary ? { error: errSummary, guidance: INDEPENDENT_REVIEW }
+            : !preview.files.length ? { status: 'degraded', reason: 'no-reviewable-scope', next: ['diff'], guidance: INDEPENDENT_REVIEW }
+            : {};
           if (shouldSuggestManaged(preview.files.length)) {
             return JSON.stringify({ ...preview, ...errorPart, suggestion: `文件较多（N>${SUGGEST_MANAGED_FILES}），可在配置面板切换托管模式` });
           }

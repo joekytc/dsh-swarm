@@ -6,14 +6,15 @@ import type {
   RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
-import { approvedRepoBindings, canonicalExecutionSourceRefs, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, canonicalExecutionSourceRefs, executionSourceIssue, resolveContract, planExecutionArgv } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
 import { decideVerificationVerdict, parseRunnerSummary } from '../domain/verification-verdict.js';
-import { parseStructuredReport } from '../domain/verification-verdict.js';
+import { hasTapEnvelope, parseStructuredReport } from '../domain/verification-verdict.js';
 import type { ShellRunExec } from './shell-runner.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { validateRuntimeIdentity } from '../domain/runtime-execution.js';
+import { parseProjectMethodSourceRef, readProjectMethodArgv, validProjectMethodSourceRef } from '../domain/project-method.js';
 
 export interface ContractExecutionCaller {
   taskId: string;
@@ -52,7 +53,7 @@ export interface ContractExecutionDependencies {
   /** Resolve patterns/discovery and reject paths that fail the worktree boundary checks. */
   resolveSelection(item: VerificationItem, requested: readonly string[]): Promise<readonly string[]>;
   /** Resolve every immutable plan source to the exact content-addressed artifact. */
-  resolveSources(refs: readonly string[], item?: VerificationItem): Promise<ReadonlyMap<string, ArtifactRef>>;
+  resolveSources(refs: readonly string[], item?: VerificationItem, issue?: (ref: string, stage: string) => void): Promise<ReadonlyMap<string, ArtifactRef>>;
   /** Read-only input manifest snapshot; must include selected/new tests and declared source/config/lock inputs. */
   snapshot(input: {
     phase: 'before' | 'after'; request: RunRequest; policy: PolicyBody;
@@ -147,13 +148,6 @@ function validRelativePath(path: unknown): path is string {
   return parts.every(part => part !== '' && part !== '.' && part !== '..');
 }
 
-function validProjectMethodSourceRef(value: unknown): value is string {
-  if (typeof value !== 'string' || value.trim() !== value) return false;
-  const match = /^(.+)#scripts\.([A-Za-z0-9:_-]+)$/.exec(value);
-  return !!match && match[1] === 'package.json'
-    && /(^|:)test($|:)/i.test(match[2]!);
-}
-
 function safeInside(root: string, candidate: string): boolean {
   const rel = relative(resolve(root), resolve(candidate));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
@@ -164,13 +158,14 @@ async function resolveProjectScriptMethod(
   sourceRef: string,
   selectedFiles: readonly string[],
   approvedCwd: string,
+  policy: PolicyBody,
 ): Promise<{ ok: true; argv: string[]; runner: string; sourcePath: string; sourcePaths: string[]; cwd: string }
-  | { ok: false; code: 'project-method-source-invalid' | 'project-method-source-unreadable'
+  | { ok: false; code: 'project-method-source-invalid' | 'project-method-source-unreadable' | 'project-method-source-unbound'
     | 'project-method-script-missing' | 'project-method-script-unsafe' | 'project-method-runner-unsupported'
     | 'project-method-package-manager-unsupported' | 'project-method-selection-outside-package' }> {
-  if (!validProjectMethodSourceRef(sourceRef)) return { ok: false, code: 'project-method-source-invalid' };
-  const [sourcePath, anchor] = sourceRef.split('#', 2) as [string, string];
-  const target = resolve(worktreeDir, sourcePath);
+  const parsed = parseProjectMethodSourceRef(sourceRef);
+  if (!parsed) return { ok: false, code: 'project-method-source-invalid' };
+  const target = resolve(worktreeDir, parsed.path);
   if (!safeInside(worktreeDir, target)) return { ok: false, code: 'project-method-source-invalid' };
   let manifest: unknown;
   try {
@@ -184,8 +179,25 @@ async function resolveProjectScriptMethod(
   }
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return { ok: false, code: 'project-method-source-invalid' };
   const record = manifest as Record<string, unknown>;
+  const packageDir = resolve(dirname(target));
+  if (!safeInside(approvedCwd, packageDir)) return { ok: false, code: 'project-method-source-invalid' };
+  const selectedFromPackage = selectedFiles.map(file => relative(packageDir, resolve(worktreeDir, file)));
+  if (selectedFromPackage.some(file => file === '..' || file.startsWith(`..${sep}`) || isAbsolute(file))) {
+    return { ok: false, code: 'project-method-selection-outside-package' };
+  }
+  if (parsed.kind === 'method') {
+    const declared = readProjectMethodArgv(record, parsed.name);
+    if (!declared) return { ok: false, code: 'project-method-script-unsafe' };
+    const binding = '; source=' + sourceRef + '; command=' + JSON.stringify(declared);
+    if (!policy.runnerConstraints.some((rule, i) => policy.runnerConstraintKinds?.[i] === 'project-recommendation'
+      && rule.startsWith('runner=') && rule.endsWith(binding))) return { ok: false, code: 'project-method-source-unbound' };
+    const argv = expandArgv({ argv: declared }, selectedFromPackage);
+    if (!argv || selectedFromPackage.some(file => file.startsWith('-'))) return { ok: false, code: 'project-method-selection-outside-package' };
+    const runner = argv[0]!.replace(/^.*[\\/]/, '');
+    return { ok: true, argv, runner, sourcePath: parsed.path, sourcePaths: [parsed.path], cwd: packageDir };
+  }
   const scripts = record['scripts'];
-  const scriptName = anchor.slice('scripts.'.length);
+  const scriptName = parsed.name;
   if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)
     || typeof (scripts as Record<string, unknown>)[scriptName] !== 'string') {
     return { ok: false, code: 'project-method-script-missing' };
@@ -212,19 +224,11 @@ async function resolveProjectScriptMethod(
   if (!['npm', 'pnpm', 'yarn', 'bun'].includes(packageManager)) {
     return { ok: false, code: 'project-method-package-manager-unsupported' };
   }
-  const packageDir = resolve(dirname(target));
-  if (!safeInside(approvedCwd, packageDir)) return { ok: false, code: 'project-method-source-invalid' };
-  const selectedFromPackage = selectedFiles.map(file => relative(packageDir, resolve(worktreeDir, file)));
-  if (selectedFromPackage.some(file => file === '..' || file.startsWith(`..${sep}`) || isAbsolute(file))) {
-    return { ok: false, code: 'project-method-selection-outside-package' };
-  }
   const argv = packageManager === 'bun'
     ? ['bun', 'run', scriptName, '--', ...selectedFromPackage]
     : [packageManager, 'run', scriptName, '--', ...selectedFromPackage];
-  const sourcePaths = [sourcePath];
-  return { ok: true, argv, runner, sourcePath, sourcePaths, cwd: packageDir };
+  return { ok: true, argv, runner, sourcePath: parsed.path, sourcePaths: [parsed.path], cwd: packageDir };
 }
-
 function validArtifact(value: unknown): value is ArtifactRef {
   try {
     return exactObject(value, ['path', 'sha256', 'mediaType', 'complete'])
@@ -264,7 +268,7 @@ function codeStateChanged(before: CodeState, after: CodeState): boolean {
     || canonicalDigest(before.inputs) !== canonicalDigest(after.inputs);
 }
 
-function expandArgv(item: VerificationItem, selectedFiles: readonly string[]): string[] | null {
+function expandArgv(item: Pick<VerificationItem, 'argv'>, selectedFiles: readonly string[]): string[] | null {
   const argv: string[] = [];
   for (const token of item.argv) {
     if (token.includes('\0')) return null;
@@ -281,28 +285,7 @@ function expandArgv(item: VerificationItem, selectedFiles: readonly string[]): s
   return argv;
 }
 
-/**
- * Package-manager binaries that are themselves a complete invocation prefix.
- *
- * A plan item names its runner separately from its argv, and the two forms in
- * circulation differ: `runner: 'vitest'` with `argv: ['pnpm', 'test:run', ...]`
- * repeats the launcher inside argv, while `runner: 'pnpm'` with `argv: ['lint']`
- * leaves it out. Executing argv alone turns the second form into
- * `bash: lint: command not found`, so the launcher is prepended unless argv
- * already starts with it or with another package-manager binary.
- */
-const LAUNCHER_BINARIES: ReadonlySet<string> = new Set([
-  'npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'bunx', 'corepack',
-]);
-
-/** The argv actually executed: the declared runner followed by its arguments. */
-export function executionArgv(runner: string | null, argv: readonly string[]): string[] {
-  if (!runner || argv.length === 0) return [...argv];
-  const head = argv[0];
-  if (head === runner) return [...argv];
-  if (LAUNCHER_BINARIES.has(head) || head.includes('/') || head.includes('\\')) return [...argv];
-  return [runner, ...argv];
-}
+export { executionArgv } from '../domain/contract-policy.js';
 
 function quoteShellToken(token: string): string {
   return `'${token.replaceAll("'", "'\\''")}'`;
@@ -411,6 +394,24 @@ function structuredProtocolOf(runner: string | null): 'vitest-json' | 'jest-json
   if (name.includes('vitest')) return 'vitest-json';
   if (name.includes('jest')) return 'jest-json';
   if (name.includes('tap')) return 'tap';
+  return null;
+}
+
+/**
+ * Detect the report format from the output content itself, so a project method
+ * whose runner label is arbitrary is judged by the report it actually printed.
+ */
+function detectedProtocol(output: string): 'vitest-json' | 'jest-json' | 'tap' | 'junit-xml' | null {
+  const trimmed = output.trim();
+  if (trimmed.includes('<testsuites') || trimmed.includes('<testsuite')) {
+    if (/<testsuites\b|<testsuite\b/.test(trimmed)) return 'junit-xml';
+  }
+  if (hasTapEnvelope(output)) return 'tap';
+  if (trimmed.startsWith('{') || trimmed.includes('{"numTotalTests"')) {
+    if (/"testResults"\s*:/.test(trimmed) || /"numTotalTests"\s*:/.test(trimmed)) {
+      if (/"assertionResults"\s*:/.test(trimmed)) return trimmed.includes('"numTotalTests"') ? 'vitest-json' : 'jest-json';
+    }
+  }
   return null;
 }
 
@@ -683,7 +684,7 @@ class ContractExecutionService implements ManagedContractExecution {
             return fail('needs-evidence', 'project-method-source-unbound', ['methodSourceRef'],
               'Select an existing project test script whose source was included in the approved RunnerScan evidence.');
           }
-          const method = await resolveProjectScriptMethod(worktreeDir, request.methodSourceRef, selectedFiles, planCwd);
+          const method = await resolveProjectScriptMethod(worktreeDir, request.methodSourceRef, selectedFiles, planCwd, policy.body);
           if (!method.ok) {
             return fail('needs-evidence', method.code, ['methodSourceRef'],
               'The project source is unreadable, missing, or outside the supported direct test-script form; preserve the source and task for runtime handoff.');
@@ -697,12 +698,29 @@ class ContractExecutionService implements ManagedContractExecution {
 
         const repo = approvedRepoBindings(policy.body)[item.repoIndex ?? 0];
         if (!repo) return fail('correctable', 'verification-repo-index-invalid', ['repoIndex'], 'Select an approved repository index for this verification item');
+        const repoDirs = approvedRepoBindings(policy.body).map(binding => binding.repoDir);
+        for (const [index, ref] of item.sourceRefs.entries()) {
+          const issue = executionSourceIssue(ref, repoDirs, item.repoIndex ?? 0);
+          if (issue) return fail('needs-evidence', 'plan-source-unavailable', ['sourceRefs[' + index + ']'],
+            issue + ': refresh the approved source binding for repoIndex=' + (item.repoIndex ?? 0));
+        }
         const executionSourceRefs = canonicalExecutionSourceRefs(item.sourceRefs, repo.repoDir);
-        const sources = await this.deps.resolveSources(executionSourceRefs, item);
+        const issues = new Map<string, string>();
+        const sources = await this.deps.resolveSources(executionSourceRefs, item, (ref, stage) => issues.set(ref, stage));
         const sourceArtifacts = executionSourceRefs.map(ref => sources.get(ref));
         if (sourceArtifacts.length !== executionSourceRefs.length
           || sourceArtifacts.some(artifact => !artifact || !validArtifact(artifact) || !artifact.complete)) {
-          return fail('needs-evidence', 'plan-source-unavailable', ['sourceRefs'], 'Restore every immutable source artifact required by the active plan');
+          const missing = executionSourceRefs.flatMap((ref, i) => {
+            if (issues.size && !issues.has(ref)) return [];
+            const artifact = sourceArtifacts[i];
+            return artifact && validArtifact(artifact) && artifact.complete ? []
+              : [ref + ' (' + (issues.get(ref) ?? (artifact ? 'invalid-artifact' : 'unavailable')) + ')'];
+          });
+          return fail('needs-evidence', 'plan-source-unavailable', ['sourceRefs'],
+            'repoIndex=' + (item.repoIndex ?? 0) + ': ' + missing.join(', ')
+            + (request.origin === 'dt-recheck'
+              ? '. Report missing sources to D or storage faults to the host. Preserve the reviewed worktree and refresh the delivery before retrying.'
+              : '. D must verify declared bootstrap outputs and restore missing approved sources. The host must repair artifact storage or digest faults. Retry only after verification.'));
         }
         const typedSourceArtifacts = sourceArtifacts.filter((artifact): artifact is ArtifactRef => !!artifact);
         const environmentRef = await this.deps.artifacts.putJson({
@@ -726,7 +744,7 @@ class ContractExecutionService implements ManagedContractExecution {
         }
         const timeoutMs = await this.deps.timeoutMs(item);
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return fail('needs-evidence', 'execution-timeout-unavailable', ['timeoutMs'], 'Resolve the configured bounded host timeout');
-        const executedArgv = executionArgv(item.runner, argv);
+        const executedArgv = request.methodSourceRef ? [...argv] : planExecutionArgv(item, policy.body, argv);
         if (!executedArgv.length || !executedArgv[0].trim()) {
           return fail('correctable', 'invalid-plan-argv', ['argv'], 'Use the plan argv tokens and valid complete file-selection placeholders');
         }
@@ -1071,12 +1089,13 @@ class ContractExecutionService implements ManagedContractExecution {
     // only prints a summary line is read through the summary parser. The
     // summary is always read from stdout alone, so a "Tests ..." line that a
     // tool wrote to stderr can never be counted as test cases.
-    const protocol = structuredProtocolOf(runner);
+    const detected = completeText ? detectedProtocol(rawStdout.text) : null;
+    const protocol = detected ?? structuredProtocolOf(runner);
     const structured = completeText && protocol
       ? parseStructuredReport(rawStdout.text, protocol)
       : null;
     const summary = completeText
-      ? (structured?.parsed ? structured : parseRunnerSummary(rawStdout.text))
+      ? (structured && (detected || structured.parsed) ? structured : parseRunnerSummary(rawStdout.text))
       : { parsed: false, parseError: 'the runner output was not completely archived', cases: null };
     const verdict = decideVerificationVerdict({
       ...summary,
@@ -1102,6 +1121,9 @@ class ContractExecutionService implements ManagedContractExecution {
         category = 'unknown';
         explanation = 'Command completion is not established: inspect the process result, output completeness and input snapshot.';
       }
+    } else if (detected && !summary.parsed) {
+      category = 'unknown';
+      explanation = 'The structured report is incomplete or inconsistent. Inspect the archived output and repair the report before retrying.';
     } else if (caseCount === 0) {
       category = 'zero-tests';
       explanation = 'A complete output stream explicitly reported zero test cases.';
@@ -1123,8 +1145,8 @@ class ContractExecutionService implements ManagedContractExecution {
       explanation = run.origin === 'red-capture'
         ? 'The trusted RED action produced an explicit assertion failure; its order relative to implementation is not proven.'
         : verdict.reason;
-    } else if (verdict.kind === 'unknown' && verificationType === undefined
-      && run.origin !== 'red-capture' && !expectsCaseReport(declaredArgv, runner)
+    } else if (verdict.kind === 'unknown' && !summary.parsed && verificationType === undefined
+      && run.origin !== 'red-capture' && !expectsCaseReport(declaredArgv, runner) && detected === null
       && process.exitCode === 0 && completeText && caseCount === null
       && run.before.inputCoverage === 'complete' && run.after.inputCoverage === 'complete') {
       // An item that declares no verification type is ambiguous: its run may
@@ -1149,7 +1171,7 @@ class ContractExecutionService implements ManagedContractExecution {
         category = 'unknown';
         explanation = 'The runner reported passing cases but the process exited nonzero; the results conflict. '
           + 'Next step: inspect the complete runner output and rerun the verification.';
-      } else if (verificationType !== 'test' && !expectsCaseReport(declaredArgv, runner)) {
+      } else if (verificationType !== 'test' && !expectsCaseReport(declaredArgv, runner) && detected === null) {
         // A run whose approved argv promises no case report cannot be certified
         // as a passing test suite, whatever its output claims: a lint gate or an
         // assertion script has no cases to report, so a summary line in its
