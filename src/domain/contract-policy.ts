@@ -489,13 +489,20 @@ export function planExecutionArgv(item: PlanBody['items'][number], policy: Polic
   return bound ? [...expanded] : executionArgv(item.runner, expanded);
 }
 
+/** The approved argv forms of one plan item: the declared tokens and the executed form. */
+export function approvedArgvForms(item: PlanBody['items'][number], policy: PolicyBody): string[][] {
+ const forms = [planExecutionArgv(item, policy)];
+ if (canonicalDigest(forms[0]!) !== canonicalDigest(item.argv)) forms.push([...item.argv]);
+ return forms;
+}
+
 export function evidenceApplicability(run: RunRecord, current: ResolvedContract, code: CodeState): 'applicable' | 'stale' | 'needs-analysis' {
  if (run.chainId !== current.chainId || !current.plan || !sameRef(run.policyRef, current.policy.ref) || !sameRef(run.planRef, current.plan.ref)) return 'stale';
  const item = current.plan.body.items.find(value => value.id === run.itemId);
  if (!item || canonicalDigest(item.obligationIds) !== canonicalDigest(run.obligationIds)) return 'stale';
  if (!relative(item.cwd) || executionDirectory(code.worktreeDir, item.cwd) !== run.cwd) return 'stale';
  const dynamic = item.argv.some(arg => arg === '{testFile}' || arg === '{testFiles}');
- if (!dynamic && canonicalDigest(planExecutionArgv(item, current.policy.body)) !== canonicalDigest(run.argv)) return 'stale';
+ if (!dynamic && !approvedArgvForms(item, current.policy.body).some(form => canonicalDigest(form) === canonicalDigest(run.argv))) return 'stale';
  if (run.before.inputDigest !== run.after.inputDigest || canonicalDigest(run.before.inputs) !== canonicalDigest(run.after.inputs)) return 'stale';
  const identity = (state: CodeState) => canonicalDigest({ repo: state.repo, worktreeDir: state.worktreeDir, branch: state.branch });
  const expectedRepo = approvedRepoBindings(current.policy.body)[item.repoIndex ?? 0];
