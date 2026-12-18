@@ -510,6 +510,29 @@ describe('guardToolDefinition', () => {
     expect(limitBlocks).toBe(1);
   });
 
+  it('isolates heartbeat replies and retains intervening writes without cloning board history', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'heartbeat-reply-'));
+    try {
+      const store = new FileEventStore(dir);
+      const svc = v2FixtureService(store);
+      const chain = await svc.createChain({ title: 'heartbeat', ownerSessionId: 's' }, 'human');
+      const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: '', out_of_scope: '' }, 'human');
+      await svc.approveSpecCard(card.id, 'human');
+      const task = await svc.createTask({ chainId: chain.id, title: 'long task', assignee: 'w', mode: 'kb' }, 'v');
+      await svc.claimTask(task.id, 'system');
+      const beat = () => svc.heartbeat(task.id, 'w', { boundTaskId: task.id });
+      const first = await beat();
+      const expected = [...first.heartbeats];
+      first.heartbeats.push(-1);
+      const other = v2FixtureService(new FileEventStore(dir));
+      await other.heartbeat(task.id, 'w', { boundTaskId: task.id });
+      const last = await beat();
+      expect(last.heartbeats.slice(0, -2)).toEqual(expected);
+      expect(last.heartbeats).toHaveLength(expected.length + 2);
+      expect(svc.snapshotSync().tasks.get(task.id)).toEqual(other.snapshotSync().tasks.get(task.id));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it('keeps a long task alive across a full stale window at the fastest observed heartbeat cadence', async () => {
     // Real-chain measurement (ch_1_mvt6kobf / t_8_mvt6xuax, 35 within-task intervals):
     // min 3.335s, p25 4.675s, median 12.395s, p75 44.11s. The guard must not reclaim a legal
@@ -556,6 +579,8 @@ describe('guardToolDefinition', () => {
 
       // Every heartbeat in a full stale window succeeded: the task was never blocked.
       expect(calls).toBeGreaterThan(4000);
+      expect(calls).toBe(Math.ceil(STALE_WINDOW_SECONDS * 1000 / FASTEST_OBSERVED_INTERVAL_MS));
+      expect(new FileEventStore(dir).readAllSync().filter(event => event.kind === 'task/heartbeat' && event.taskId === task.id)).toHaveLength(calls);
       expect(limitBlocks).toBe(0);
 
       // And the watchdog still reclaims a task that stops heartbeating after that window.

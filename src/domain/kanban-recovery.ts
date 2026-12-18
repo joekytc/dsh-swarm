@@ -1,3 +1,4 @@
+import { canonicalDigest } from './execution-contract.js';
 import type { BoardState, Task } from './types.js';
 import type { FailureFact } from './failure-fact.js';
 
@@ -5,6 +6,18 @@ import type { FailureFact } from './failure-fact.js';
 export class CompletionRejected extends Error {
   readonly fact: FailureFact;
   constructor(message: string, fact: FailureFact) { super(message); this.fact = fact; }
+}
+
+/** Observation only. Never use a partial observation as permission to skip a gate. */
+export function failureFingerprint(taskId: string, code: string, contract: unknown, blockers: readonly string[]): string | null {
+  const facts = [...new Set(blockers.map(value => value.trim()).filter(Boolean))].sort();
+  if (!contract || !code.trim() || !facts.length) return null;
+  return canonicalDigest({ taskId, operation: 'kanban_complete', code, contract, facts });
+}
+
+export function stableFailureCode(value: unknown): string | null {
+  const code = (value as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && code.trim() ? code.trim() : null;
 }
 
 export interface Recovery {
@@ -20,11 +33,12 @@ export interface Recovery {
 export function publicationAction(state: BoardState, task: Task): string {
   if (state.contracts?.publications.has(task.id)) return '复用本卡回执，不重发';
   if ([...(state.contracts?.pendingPublications.values() ?? [])].some(p => p.taskId === task.id)) return '按已有检查点核对原文，不另发';
-  return '首发：路径由服务生成，本地 pagePath=auto，远端仅传 content';
+  return '首发：路径由服务生成，本地 pagePath=auto，远端仅传 content；绑定发布能力时可直接 kanban_complete 带 content';
 }
 
 export function completionAction(code: string, fields: readonly string[]): string {
   switch (code) {
+    case 'delivery-required': return `Correct metadata.${fields.join(', metadata.')} and call kanban_complete again on this same task.`;
     case 'checklist-incomplete': return '在本卡绑定工作树完成并验证 tasks.md 未完成项 ' + fields.join(', ') + '，只勾选已完成项。';
     case 'checklist-review-refs-out-of-scope': return '对照已批准清单修正评审引用，不改被评审文件。';
     case 'checklist-preflight-invalid': return '核对计划区 tasks.md 路径、清单格式和目标覆盖。';
@@ -35,7 +49,7 @@ export function completionAction(code: string, fields: readonly string[]): strin
   }
 }
 
-export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<FailureFact, 'code' | 'nextAction'>): Recovery {
+export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<FailureFact, 'code' | 'nextAction'> & Partial<Pick<FailureFact, 'owner'>>): Recovery {
   const state = task?.status ?? 'unknown';
   const advise = (code: string, owner: string, nextAction: string, retryWhen: string, doNot = '事实未变就停止，不换参数盲试。'): Recovery =>
     ({ code, state, owner, nextAction, retryWhen, doNot });
@@ -71,7 +85,11 @@ export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<
     return advise('completion-in-progress', 'system', '等待当前提交结束，再用 kanban_show 对账。', '在途提交已结束、卡仍可执行且确认没有完成回执');
   }
   if (tool === 'kanban_complete') {
-    if (fact) return advise(fact.code, owner, fact.nextAction, '缺口已修复，原卡 dryRun=true 通过后再正式提交');
+    if (fact && stableFailureCode(fact)) {
+      const responsible = fact.owner && fact.owner !== 'agent' ? fact.owner : owner;
+      return advise(fact.code.trim(), responsible, fact.nextAction,
+        responsible === owner ? '缺口已修复，原卡 dryRun=true 通过后再正式提交' : '责任方已处理并核实当前绑定后重新预检');
+    }
     if (/^metadata must|^kanban_complete input error|^delivery evidence required|^completion preflight failed/.test(reason)) {
       return advise('completion-preflight-failed', owner, completionAction('completion-preflight-failed', []), '原卡 dryRun=true 通过后');
     }
@@ -87,6 +105,6 @@ export function recoveryFor(tool: string, task?: Task, reason = '', fact?: Pick<
 }
 
 export function recoveryText(r: Recovery): string {
-  return '[recovery:' + r.code + '] state=' + r.state + ' owner=' + r.owner + ' ' + r.nextAction.slice(0, 500)
+  return '[recovery:' + r.code + '] state=' + r.state + ' owner=' + r.owner + ' ' + r.nextAction
     + ' 重试条件：' + r.retryWhen + '。' + r.doNot;
 }

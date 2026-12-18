@@ -121,6 +121,15 @@ describe('runtime tool execution budget', () => {
       .toMatchObject({ allowed: false, code: 'unchanged-failure-limit' });
   });
 
+  it('retains dispatch failure code when the final SDK event omits it', async () => {
+    const { service, identity } = await activeRuntimeTask();
+    await service.recordRuntimeToolUse(identity, use(identity, 'lost-code'));
+    await service.recordRuntimeToolResult(identity, 'lost-code', 'dispatch', 'failure', 'VALIDATION', []);
+    await service.recordRuntimeToolResult(identity, 'lost-code', 'final', 'failure', null, []);
+    const final = [...(await service.snapshot()).runtime.toolResults.values()].find(entry => entry.result.stage === 'final');
+    expect(final?.result.stableCode).toBe('VALIDATION');
+  });
+
   it('records a delayed final result against its original attempt after interruption', async () => {
     const { service, identity } = await activeRuntimeTask();
     expect(await service.recordRuntimeToolUse(identity, use(identity, 'late-call'))).toMatchObject({ allowed: true });

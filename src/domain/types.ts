@@ -116,7 +116,7 @@ export interface SpecCardSections {
 export type ChecklistValidator = 'local' | 'cli';
 export type ChecklistLifecycleVerdict =
   | { ok: true; validator: ChecklistValidator }
-  | { ok: false; reason: string }
+  | { ok: false; reason: string; contentDigest?: string }
   | null;
 
 export interface SpecCardAttachment {

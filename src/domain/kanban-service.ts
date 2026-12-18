@@ -13,7 +13,7 @@ import {
   hasDeliveryEvidence,
   noCodeChangeEvidence, sourceLikeChangedFiles, verifiedNoCodeChangeEvidence,
 } from './delivery-evidence.js';
-import { CompletionRejected, completionAction } from './kanban-recovery.js';
+import { CompletionRejected, completionAction, failureFingerprint } from './kanban-recovery.js';
 import { dispositionOf, normalizeRoleReportedFact, type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { assertRealBlock, failureEventKind, interruptionCodeOf, interruptionSourceOf, signedFailureFact } from './failure-write.js';
 import { deliveryFieldName, missingDeliveryKeys, missingChecklistContractKeys, publicationKbUrl } from './delivery-contract.js';
@@ -528,6 +528,10 @@ function pendingReviewIssue(role: Role, review: unknown): CompletionPreflightIss
 }
 
 export interface CompletionPreflightResult {
+  readiness?: 'ready' | 'not-ready' | 'requires-execution';
+  observedFingerprint?: string;
+  checked?: string[];
+  pendingChecks?: string[];
   taskId: string;
   role: Role;
   mode: TaskMode;
@@ -1125,7 +1129,10 @@ export class KanbanService {
     let emitted: KanbanEvent | undefined;
     const pending = this.emitQueue.then(async () => {
       emitted = await this.withExclusiveWrite(async () => {
-        this.state = this.snapshotSync();
+        // Heartbeats only append a timestamp. Refresh under the same lock,
+        // but avoid copying the entire event history for every tick.
+        if (ev.kind === 'task/heartbeat') this.refreshProjection();
+        else this.state = this.snapshotSync();
         this.assertWritableChain(ev.chainId);
         const candidate = applyTo(this.state, { ...ev, seq: -1 });
         const full = await this.store.append(ev);
@@ -1395,11 +1402,15 @@ export class KanbanService {
     };
   }
 
-  /** Execution guards require a synchronous read of persisted task state. */
-  snapshotSync(): BoardState {
+  private refreshProjection(): void {
     const projected = this.projectIncremental();
     this.state = projected.state;
     this.projectedOffset = projected.offset;
+  }
+
+  /** Execution guards require a synchronous read of persisted task state. */
+  snapshotSync(): BoardState {
+    this.refreshProjection();
     return structuredClone(this.state);
   }
 
@@ -4786,7 +4797,7 @@ export class KanbanService {
             && entry.identity.attemptId === identity.attemptId
             && runtimeTargetKey(entry.identity.target) === targetKey
             && entry.result.outcome === 'failure'
-            && entry.result.stableCode !== null
+            && Boolean(entry.result.stableCode?.trim())
             && state.runtime.toolUses.get(runtimeToolUseKey(entry.identity, entry.result.callId))?.use.tool === use.tool
             && state.runtime.toolUses.get(runtimeToolUseKey(entry.identity, entry.result.callId))?.use.signatureDigest === use.signatureDigest
             && state.runtime.toolUses.get(runtimeToolUseKey(entry.identity, entry.result.callId))?.use.contextDigest === use.contextDigest)
@@ -4841,13 +4852,16 @@ export class KanbanService {
     callId: string,
     stage: 'dispatch' | 'final',
     outcome: RuntimeToolResult['outcome'],
-    stableCode: string | null,
+    suppliedCode: string | null,
     evidenceRefs: string[] = [],
   ): Promise<void> {
     const identity = validateRuntimeIdentity(identityInput);
     const useKey = runtimeToolUseKey(identity, callId);
     await this.emitBatch(state => {
       if (!state.runtime.toolUses.has(useKey)) throw new Error('runtime tool result references an unknown callId');
+      const dispatch = state.runtime.toolResults.get(JSON.stringify([useKey, 'dispatch']))?.result;
+      const stableCode = suppliedCode?.trim() || (stage === 'final' && outcome === 'failure' && dispatch?.outcome === 'failure'
+        ? dispatch.stableCode?.trim() || null : null);
       const resultKey = JSON.stringify([useKey, stage]);
       const existing = state.runtime.toolResults.get(resultKey);
       if (existing) {
@@ -5418,10 +5432,12 @@ export class KanbanService {
       }
     }
 
+    let checklistDigest: string | undefined;
     if (this.checklistLifecycleHook) {
       let verdict: ChecklistLifecycleVerdict;
       try {
         verdict = await this.checklistLifecycleHook(task, effectiveHandoff, this.state);
+        if (verdict && !verdict.ok) checklistDigest = verdict.contentDigest;
       } catch (error) {
         verdict = { ok: false, reason: 'checklist lifecycle hook error: ' + String(error) };
       }
@@ -5630,8 +5646,19 @@ export class KanbanService {
         owner: task.assignee,
       });
     }
+    const gaps = deduped.filter(issue => issue.layer === 'checklist-lifecycle' && issue.actual.startsWith('checklist-incomplete:'))
+      .flatMap(issue => issue.actual.slice('checklist-incomplete:'.length).split(','));
+    const activeContract = this.state.contracts?.active.get(task.chainId);
+    const observedFingerprint = activeContract && checklistDigest
+      ? failureFingerprint(task.id, 'checklist-incomplete', { activeContract, checklistDigest }, gaps) : null;
     const result: CompletionPreflightResult = {
+      ...(observedFingerprint ? { observedFingerprint } : {}),
       taskId: task.id, role: task.assignee, mode: task.mode, ok: deduped.length === 0, errors: bounded,
+      readiness: deduped.length ? 'not-ready' : 'requires-execution',
+      checked: ['task-binding', 'summary', 'delivery-keys'],
+      pendingChecks: ['current-state', 'authoritative-gate',
+        ...(task.assignee === 'w' ? ['publication-readback', 'source-freshness'] : []),
+        ...(['d', 'dt'].includes(task.assignee) ? ['delivery-head', 'evidence-freshness'] : [])],
       ...(restored.coerced.length > 0 ? { coerced: restored.coerced } : {}),
     };
     if (bounded.length > 0 && task.status === 'running' && opts.recordRejection && !completionPreflightRequiresAuthoritativeGate(result)) {
@@ -5815,7 +5842,7 @@ export class KanbanService {
         // both the rule and the step that clears it.
         recentRejections: recentRejections(this.state.events, task.id),
       },
-      preflight: { ok: preflight.ok, errors: preflight.errors },
+      preflight,
       contractReady: true,
       readyToComplete: preflight.ok,
     };
@@ -7085,7 +7112,7 @@ export class KanbanService {
     if (!t) throw new Error('unknown task: ' + taskId);
     if (!can('heartbeat', actor, t, opts)) throw new Error('permission denied');
     await this.emit({ chainId: t.chainId, taskId, kind: 'task/heartbeat', payload: {}, author: actor, at: Date.now() });
-    return this.state.tasks.get(taskId)!;
+    return structuredClone(this.state.tasks.get(taskId)!);
   }
 
   /** 标记任务失败（runner 异常/心跳超时回收）；投影递增 attempts（infra 瞬时错误不计数）。重试由调度器重派。 */
@@ -8098,11 +8125,7 @@ export class KanbanService {
   }
 
   async snapshot(): Promise<BoardState> {
-    // 增量投影全程同步：读尾部字节与应用事件之间没有 await，不存在读旧写新交错。
-    const projected = this.projectIncremental();
-    this.state = projected.state;
-    this.projectedOffset = projected.offset;
-    return structuredClone(this.state);
+    return this.snapshotSync();
   }
 
   async listTasks(opts: { assignee?: Role; status?: Task['status'] } = {}): Promise<Task[]> {
