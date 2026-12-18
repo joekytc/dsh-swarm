@@ -1,6 +1,6 @@
 import { waiveReviewAndCancel, type WaiverAgents } from '../services/review-waiver.js';
 import { CompletionRejected, recoveryFor, recoveryText } from '../domain/kanban-recovery.js';
-import { recentRejections } from '../domain/role-contract.js';
+import { publicationInputErrors, recentRejections } from '../domain/role-contract.js';
 import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import { completionPreflightRequiresAuthoritativeGate, KanbanService, type CompletionPreflightResult } from '../domain/kanban-service.js';
@@ -12,9 +12,10 @@ import { resolveApprovedRepoDirs, resolveApprovedTargetBranch } from '../dispatc
 import { buildRuntimeView } from '../dispatcher/runtime-view.js';
 import { computeRuntimeStatistics } from '../domain/runtime-statistics.js';
 import type { BoardState, TaskMode, Role, Task } from '../domain/types.js';
-import { resolveRoleContractView } from '../dispatcher/contract-view.js';
+import { roleForTask, resolveRoleContractView } from '../dispatcher/contract-view.js';
 import { runtimeTargetKey, type PhaseCardAdmission, type RuntimePhase } from '../domain/runtime-execution.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
+import { noteToolFailure } from './tool-failure-context.js';
 export type { ToolCaller } from './tool-caller.js';
 
 function guard(action: Parameters<typeof can>[0], caller: ToolCaller, task: Task | null = null) {
@@ -269,6 +270,9 @@ class PreflightRejected extends Error {
 
 function completionRecovery(state: BoardState, task: Task | undefined, reason: string, fact?: { code: string; nextAction: string }, preflight?: CompletionPreflightResult) {
   const recovery = recoveryFor('kanban_complete', task, reason, fact);
+  if (task?.status === 'running' && task.assignee === 'w' && state.contracts?.publications.has(task.id)) {
+    return { ...recovery, nextAction: '已发布，核对来源及回执，修复交付错误后省略 content 继续完成。', doNot: '不重复发布，不覆盖正文。' };
+  }
   if (task?.status === 'running' && preflight) {
     const external = preflight.errors.find(issue => issue.owner === 'system');
     if (external) return { ...recovery, owner: 'system', nextAction: external.fix, retryWhen: '系统绑定或依赖恢复后重新预检' };
@@ -290,7 +294,7 @@ function taskRecovery(state: BoardState, task: Task) {
   }
   if (task.status !== 'running') return {};
   const last = recentRejections(state.events, task.id, 1)[0];
-  return last ? { recovery: completionRecovery(state, task, last.rule, last) } : {};
+  return last && !last.historical ? { recovery: completionRecovery(state, task, last.rule, last) } : {};
 }
 
 /** Keep SDK error semantics. Never infer authorization from a failed call or read another task's rejection. */
@@ -309,12 +313,16 @@ function withRecovery(def: ToolDefinition, service: KanbanService): ToolDefiniti
       const recovery = def.name === 'kanban_complete' && state
         ? completionRecovery(state, task, error.message, fact, error instanceof PreflightRejected ? error.result : undefined)
         : recoveryFor(def.name, task, error.message, fact);
-      throw new Error(error.message + '；' + recoveryText(recovery), { cause: error });
+      const message = error.message + '；' + recoveryText(recovery);
+      noteToolFailure(def.name, exec?.callId, message, recovery.code);
+      throw Object.assign(new Error(message, { cause: error }), { code: recovery.code, recovery });
     }
   } };
 }
 
-export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras) {
+export function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras,
+  publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>) {
+  const combined = !!publish && (role === 'w2' || role === 'w3');
   const metadataParameter = buildMetadataParameter(role, additionalRepos);
   return [
     defineTool({
@@ -453,13 +461,15 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
     }),
     defineTool({
       name: 'kanban_complete',
-      description: 'Complete a task with handoff summary and metadata.',
+      description: combined ? 'Pass content to publish and complete once. After publication omit content and reuse the verified receipt.'
+        : 'Complete a task with handoff summary and metadata.',
       parameters: {
         taskId: { type: 'string', required: true },
         summary: { type: 'string', required: true, description: 'Human-readable completion summary' },
         dryRun: { type: 'boolean', description: 'Check completion fields without completing or advancing the task. A passing preflight does not run the formal quality gate or guarantee completion.' },
         // metadata 声明：键名来自角色 descriptor，值域交给接收器按同一份 descriptor 校验。
         // additionalProperties:false 让"未声明键"在 L1 就被拒，而不是先邀请再被 L2 拒绝。
+        ...(combined ? { content: { type: 'string' as const, description: 'Markdown body to publish before completion. Service binds receipt. Omit for an existing receipt.' } } : {}),
         metadata: metadataParameter,
       },
       output: { schema: { type: 'json' }, render: (args, value) => {
@@ -469,14 +479,40 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           : '';
         return [{ type: 'text', text: receipt + JSON.stringify(value) }];
       } },
-      async execute(args: { taskId: string; summary: string; metadata?: JsonValue; dryRun?: boolean }, exec?: ToolExecContext) {
+      async execute(args: { taskId: string; summary: string; metadata?: JsonValue; dryRun?: boolean; content?: string }, exec?: ToolExecContext) {
         const caller = getCaller(exec);
         // 运行时诚实检查（纵深）：schema 已强制 object，此处拦截直调/回归路径——绝不静默强转字符串
+        if (caller.boundTaskId !== args.taskId) guard('complete', caller);
         const meta: unknown = args.metadata;
-        if (meta !== undefined && (typeof meta !== 'object' || Array.isArray(meta))) {
+        if (args.content !== undefined && (!exec?.agent || !publish || !combined || caller.actor !== 'w' || caller.boundTaskId !== args.taskId)) {
+          throw new Error('permission denied: content requires the bound W publication task');
+        }
+        if (meta !== undefined && (meta === null || typeof meta !== 'object' || Array.isArray(meta))) {
           throw new Error(`metadata must be a JSON object (got ${Array.isArray(meta) ? 'array' : typeof meta}) — pass the object itself, never a JSON-encoded string`);
         }
         const handoff = { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() };
+        if (args.content !== undefined) {
+          const state = service.snapshotSync();
+          const task = state.tasks.get(args.taskId);
+          if (!task || task.assignee !== 'w' || task.mode !== 'kb' || !publish || (role !== 'w2' && role !== 'w3')
+            || state.chains.get(task.chainId)?.executionContractVersion !== 2 || roleForTask(state, task) !== role) {
+            throw new Error('permission denied: invalid publication binding');
+          }
+          guard('complete', caller, task);
+          if (task.status !== 'running') throw new Error('publication requires a running task');
+          if (typeof args.content !== 'string' || !args.content.trim() || typeof args.summary !== 'string' || !args.summary.trim()
+            || (args.dryRun !== undefined && typeof args.dryRun !== 'boolean')) throw new Error('kanban_complete input error: non-empty content and summary, boolean dryRun required');
+          const invalid = publicationInputErrors(role, handoff.metadata);
+          if (invalid.length) throw new Error('kanban_complete input error: ' + invalid.join(' | '));
+          const preview = await service.preflightCompletion(args.taskId, handoff, caller.actor, { boundTaskId: caller.boundTaskId, recordRejection: false });
+          const errors = preview.errors.filter(issue => issue.path !== 'contract.publication' || issue.actual !== 'missing');
+          if (errors.length) throw new PreflightRejected('completion preflight failed: ' + errors.map(issue => issue.fix).join(' | '), preview);
+          if (args.dryRun === true) return { ...preview, errors, ok: true, readiness: 'requires-execution',
+            pendingChecks: ['publish-or-reconcile', ...(preview.pendingChecks ?? [])] } as unknown as JsonValue;
+          exec?.signal?.throwIfAborted();
+          await publish(args.taskId, args.content);
+          exec?.signal?.throwIfAborted();
+        }
         if (args.dryRun === true) {
           const preflight = await service.preflightCompletion(args.taskId, handoff, caller.actor, {
             ...(caller.boundTaskId ? { boundTaskId: caller.boundTaskId } : {}),
@@ -513,6 +549,11 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
           // prefix intact and bound the aggregate so one call cannot flood the model.
           throw new PreflightRejected('completion preflight failed: ' + detail.slice(0, 6000)
             + (detail.length > 6000 ? ' | … ' + preflight.errors.length + ' errors total; read kanban_completion_descriptor' : ''), preflight);
+        }
+        if (verifyPublished && args.content === undefined) {
+          if (!exec?.agent || caller.actor !== 'w' || caller.boundTaskId !== args.taskId) throw new Error('permission denied: publication verification');
+          await verifyPublished(args.taskId);
+          exec.signal?.throwIfAborted();
         }
         const done = await service.completeTask(args.taskId, { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() }, caller.actor, { boundTaskId: caller.boundTaskId });
         return done as unknown as JsonValue;

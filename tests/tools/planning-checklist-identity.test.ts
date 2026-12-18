@@ -161,7 +161,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
     try {
       const invalid = invalidRequirementConfirmationChecklist(workspace);
       const ref = `projects/${buildRepoSlug(workspace)}/checklists/invalid.md`;
-      planningBySession.set('session_main', {
+      planningBySession.set(workspace, {
         workspaceDir: workspace, sessionId: 'session_main', checklist: invalid,
         checklistRef: ref, checklistSource: 'kb', requirementName: '优化登录',
       });
@@ -182,7 +182,7 @@ describe('/openspec checklist identity recovery and spec-card persistence', () =
       expect(persisted.specCards.size).toBe(0);
       expect(persisted.events).toHaveLength(0);
     } finally {
-      planningBySession.delete('session_main');
+      planningBySession.delete(workspace);
       rmSync(root, { recursive: true, force: true });
     }
   });

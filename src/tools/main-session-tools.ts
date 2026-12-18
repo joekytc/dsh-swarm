@@ -78,6 +78,13 @@ export interface MainSessionToolsDeps {
 }
 export const planningBySession = new Map<string, PlanningContext>();
 
+function planningCacheKey(exec?: { agent?: { session?: unknown } }): string {
+  const session = exec?.agent?.session as { id?: unknown; header?: { id?: unknown } } | undefined;
+  const id = session?.header?.id ?? session?.id;
+  if (id === undefined || id === 'session_main') return 'session_main';
+  return planningSessionPrincipal(exec);
+}
+
 export const KANBAN_HANDOFF_RULE = (routes: PrefixRoutes, opts?: { swarm?: boolean }) => {
   const confirmLine = opts?.swarm
     ? `- 澄清期：PRD 链接必采集：用户给了 PRD/需求文档链接 → 父代理按本次需求及用户指定范围，用对应 CLI/skill 读取，失败才用授权 CDP 兜底；缺口保留在当前对话，已读内容可继续澄清，未补齐前不保存最终清单或建链，将来源 URL、读取范围、摘要、必要引文、获取时间和缺口处理记录写入需求澄清清单 KB 的 prdCollection.summary，不另存全文 → 按本轮未解决事实选 planning_research_code / planning_research_doc / planning_research_web 官方子代理；只在相互独立时并行，task + captured repo + 已 recall 的 KB 片段写进 prompt，child 不读全局 wiki、不提交表单。只认完成通知中的最终报告，送达 ack 与工具失败都不当事实；补问用 send_message(agent_id) 找同一子代理，不重派已完成范围。→ 逐问用户收敛 → planning_checklist_save 存需求澄清清单（每条问答完整决策正文，禁缩写），每条决策可追溯（问答/源码/文档位置至少其一，冲突值标【已调整】/【已确认】）。子代理不调用 checklist / route / learning 工具，父代理是唯一清单作者。
@@ -300,7 +307,7 @@ function withMainRecovery(tool: ToolDefinition): ToolDefinition {
       if (error instanceof ToolArgsError || exec?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
       const hint = message.startsWith('permission denied') ? CONTINUE_AUTH
         : '续跑结果未知，先查 kanban_chain 和 kanban_show 的运行状态并核对旧会话；停止重放。';
-      throw new Error(message + '；' + hint, { cause: error });
+      throw Object.assign(new Error(message + '；' + hint, { cause: error }), { code: hint === CONTINUE_AUTH ? 'permission-denied' : 'outcome-unknown' });
     }
   } };
 }
@@ -360,6 +367,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     ctx.on('session/disposed', (session) => {
       runtimeUserInput.clear(session.id);
       policyApprovalContinuations.delete(session.id);
+      planningBySession.delete(session.id);
     });
     ctx.effect(() => () => {
       runtimeUserInput.clearAll();
@@ -840,16 +848,16 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     kbMode: configProvider.mode, // 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/）
     prefixRoutes: configProvider.getEffective().prefixRoutes,
     memoryEnabled: configProvider.getEffective().memory?.enabled ?? true,
-    resolvePrimaryRepoDir: () => planningBySession.get('session_main')?.checklist?.manifest.repo.localPath,
+    resolvePrimaryRepoDir: exec => planningBySession.get(planningCacheKey(exec))?.checklist?.manifest.repo.localPath,
     resolveWorkspaceDir(exec) {
-      const captured = planningBySession.get('session_main')?.workspaceDir ?? null;
+      const captured = planningBySession.get(planningCacheKey(exec))?.workspaceDir ?? null;
       const current = (exec?.agent?.session?.header as { cwd?: string } | undefined)?.cwd;
       if (captured && current && captured !== current && resolvePlanningRepoTarget(current, captured).kind !== 'resolved') {
         throw new Error('[workspace-mismatch] Capture the repository from the current session before saving. Recovery: keep the original /plan workspace and pass draft.repoPaths from planning research (first = primary), or rerun /plan from that repository.');
       }
       return captured;
     },
-    flowMode: () => planningBySession.get('session_main')?.mode ?? null,
+    flowMode: exec => planningBySession.get(planningCacheKey(exec))?.mode ?? null,
     tddPlanPreflight: preflightTddPlan,
     userQuestions,
     runtimeUserInput,
@@ -857,9 +865,10 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
     contractArtifactStore: deps.contractArtifactStore,
     v2AdmissionMode: () => configProvider.getEffective().contracts?.v2Admission ?? 'closed',
     ownerSessionId: 'session_main',
-    onChecklistSaved({ ref, source, checklist }) {
-      const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
-      planningBySession.set('session_main', { ...cur, checklist, checklistRef: ref, checklistSource: source });
+    planningCacheKey,
+    onChecklistSaved({ ref, source, checklist }, exec) {
+      const cur = planningBySession.get(planningCacheKey(exec)) ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
+      planningBySession.set(planningCacheKey(exec), { ...cur, checklist, checklistRef: ref, checklistSource: source });
     },
   })) registry.register(tool);
 
@@ -892,7 +901,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       if (plan.kind === 'plan') {
         const headerCwd = exec?.agent?.session?.header?.cwd ?? null;
         const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话');
-        planningBySession.set('session_main', { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix' });
+        planningBySession.set(planningCacheKey(exec), { workspaceDir, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: plan.rest, mode: intent ? 'swarm' : 'prefix' });
         const defaultBranch = workspaceDir ? detectDefaultBranch(workspaceDir) : null;
         let guidance = buildPlanningGuidance(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan', defaultBranch, contractPolicyApproval: contractPolicyApprovalAvailable }) + REQUIREMENT_CONFIRMATION_RULE + KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: intent === 'plan' });
         if ((configProvider.getEffective().memory?.enabled ?? true) && workspaceDir) {
@@ -956,7 +965,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
           const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话（/openspec: 恢复）');
           if (workspaceDir) {
             pctx.workspaceDir = workspaceDir;
-            planningBySession.set('session_main', pctx);
+            planningBySession.set(planningCacheKey(exec), pctx);
           }
         }
         // 闸2：清单落库的仓库与当前工作区不一致 → 硬拦不建链（KB 页路径带 repoSlug 维度的前提是链与工作区同源）
@@ -1114,7 +1123,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
             if (!readback.startApprovalRef || canonicalDigest(readback.startApprovalRef) !== canonicalDigest(approved.startRef)) return { ok: false as const, reason: 'planning-start-readback-invalid', failure: 'checkpoint-mismatch' };
             const proof = await restoreStart({ ...current, checklist: readback });
             if (!proof || 'failure' in proof) return { ok: false as const, reason: 'planning-start-readback-invalid', failure: proof?.failure ?? 'artifact-unavailable' };
-            planningBySession.set('session_main', { ...pctx, checklist: readback });
+            planningBySession.set(planningCacheKey(exec), { ...pctx, checklist: readback });
             return { ok: true as const, checklist: readback, proof };
           } catch (error) {
             return { ok: false as const, reason: error instanceof Error ? error.message : 'planning-start-failed' };
@@ -1146,7 +1155,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         }
         return {
           kind: 'openspec', chainId: r.chainId, specCardId: r.specCardId, approved: true, firstCard: r.firstCard,
-          guidance: KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: planningBySession.get('session_main')?.mode === 'swarm' }) + '\n\n' + buildOpenspecNarrationRule({ chainId: r.chainId, specCardId: r.specCardId, firstCard: r.firstCard }),
+          guidance: KANBAN_HANDOFF_RULE(configProvider.getEffective().prefixRoutes, { swarm: planningBySession.get(planningCacheKey(exec))?.mode === 'swarm' }) + '\n\n' + buildOpenspecNarrationRule({ chainId: r.chainId, specCardId: r.specCardId, firstCard: r.firstCard }),
         } as unknown as JsonValue;
       };
       const openChainFromContext = (pctx: PlanningContext & { checklist: PlanningChecklist; checklistRef: string }): Promise<JsonValue> => {
@@ -1164,7 +1173,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
         return operation;
       };
       // 路由1（内存）：planningBySession 命中 → 直接建链
-      const pctx = planningBySession.get('session_main');
+      const pctx = planningBySession.get(planningCacheKey(exec));
       if (!args.restoreRef && pctx?.checklist && pctx.checklistRef) {
         // 恢复补捕①：内存有清单但 workspaceDir=null（主 agent 重启后清单经 KB 恢复、异常态）→
         // 从 exec.agent.session.header.cwd 捡回工作区（已有值绝不重解析，不重复弹 ask）。
@@ -1174,15 +1183,15 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       // → extractChecklistJson 提取 → 灌内存 → 当场建链（LLM 零参与，杜绝读页重建的失真/双重编码/回存绕路）；
       // 无段/损坏/校验不过（legacy 页）→ 回退既有 LLM 读页重建+回存流程。搜不到/不可达 → 两条路皆空。
       // 恢复补捕②：无内存条目或工作区未捕获 → 从 header.cwd 捡回，写入 planningBySession。
-      if (!planningBySession.get('session_main')?.workspaceDir) {
+      if (!planningBySession.get(planningCacheKey(exec))?.workspaceDir) {
         const headerCwd = exec?.agent?.session?.header?.cwd ?? null;
         const workspaceDir = await resolveOrCreateWorkspace(ctx, headerCwd, '主 agent 会话（/openspec: 恢复）');
         if (workspaceDir) {
-          const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
-          planningBySession.set('session_main', { ...cur, workspaceDir });
+          const cur = planningBySession.get(planningCacheKey(exec)) ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
+          planningBySession.set(planningCacheKey(exec), { ...cur, workspaceDir });
         }
       }
-      const stored = planningBySession.get('session_main');
+      const stored = planningBySession.get(planningCacheKey(exec));
       if (args.restoreRef) {
         let ref = args.restoreRef;
         const workspace = exec?.agent?.session?.header?.cwd ?? stored?.workspaceDir ?? null;
@@ -1298,9 +1307,9 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       }
       if (matches.length === 1) {
         const machineRestored = matches[0]!;
-        const cur = planningBySession.get('session_main') ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
+        const cur = planningBySession.get(planningCacheKey(exec)) ?? { workspaceDir: null, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null };
         const rpctx: PlanningContext & { checklist: PlanningChecklist; checklistRef: string } = { ...cur, mode: cur.mode ?? (intent ? 'swarm' : 'prefix'), checklist: machineRestored.checklist, checklistRef: machineRestored.path, checklistSource: machineRestored.path.startsWith(LOCAL_CHECKLIST_PREFIX) ? 'local-kb' : 'kb', requirementName: machineRestored.checklist.requirementName ?? null };
-        planningBySession.set('session_main', rpctx);
+        planningBySession.set(planningCacheKey(exec), rpctx);
         return await openChainFromContext(rpctx);
       }
       if (matches.length > 1) {

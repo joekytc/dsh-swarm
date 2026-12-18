@@ -666,7 +666,7 @@ describe('planning tools', () => {
       return undefined;
     } } as unknown as Context;
     const config = { ...Config({} as import('../../src/config.js').KanbanConfig), storageDir: h.root };
-    planningBySession.set('session_main', { workspaceDir: TEST_REPO, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null });
+    planningBySession.set('sdk-main-session', { workspaceDir: TEST_REPO, sessionId: 'session_main', checklist: null, checklistRef: null, checklistSource: null, requirementName: null });
     try {
       registerMainSessionTools(context, { mode: 'remote', getEffective: () => config } as never, { contractArtifactStore: h.store });
       const agent = { session: { header: { id: 'sdk-main-session', agentPreset: 'swarm', origin: 'user', delegationDepth: 0 } } };
@@ -675,7 +675,7 @@ describe('planning tools', () => {
       expect(await service.readPendingRunnerScan(scope, scope.sessionId)).not.toBeNull();
       expect(await service.readPendingRunnerScan({ ...scope, sessionId: 'unrelated-session' }, 'unrelated-session')).toBeNull();
       expect(h.wikiWrite).not.toHaveBeenCalled();
-    } finally { planningBySession.delete('session_main'); }
+    } finally { planningBySession.delete('sdk-main-session'); }
   });
 
   it('restores a retained observation and the same draft after service recreation without approval', async () => {

@@ -1067,6 +1067,50 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     },
   } };
 
+  it('keeps interleaved top-level planning contexts separate through save and teardown', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'planning-isolation-')));
+    const local = new LocalWikiClient(join(dir, 'local'));
+    const writeLocal = vi.spyOn(local, 'write');
+    const { registry, ask, pages } = setup(dir, true, true, false, local as unknown as WikiVaultClient);
+    const route = registry.find(tool => tool.name === 'kanban_route')!;
+    const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
+    const session = (id: string) => {
+      const cwd = join(dir, id);
+      mkdirSync(cwd);
+      execFileSync('git', ['init', '-b', 'main'], { cwd });
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-m', 'initial'], { cwd });
+      return { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header, id, cwd, origin: 'user', delegationDepth: 0 } } } };
+    };
+    const first = session('first-owner');
+    const second = session('second-owner');
+    try {
+      await route.execute({ message: 'first', intent: 'plan' }, first);
+      await route.execute({ message: '/plan: second' }, second);
+      const args = { requirementName: 'first', draft: {
+        problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't', docsOnly: true,
+        sources: [{ type: '其他', url: '', note: '无来源原因' }], prdCollection: [],
+        clarifications: [{ q: '目的?', a: '完整决策正文：采用方案 A，字段名 foo' }], targetBranch: 'main',
+      } };
+      const result = await save.execute(args, first) as { ref: string };
+      expect(result).toMatchObject({ ok: true, repoPath: first.agent.session.header.cwd, nextStep: expect.anything() });
+      expect(planningBySession.get('second-owner')).toMatchObject({ workspaceDir: second.agent.session.header.cwd, checklist: null, mode: 'prefix' });
+      planningBySession.delete('second-owner');
+      expect(planningBySession.get('first-owner')).toMatchObject({ checklistRef: result.ref, mode: 'swarm' });
+      const original = pages.get(result.ref)!;
+      pages.set(result.ref, 'changed by another writer');
+      await expect(save.execute(args, first)).rejects.toThrow(/draft-write-conflict/);
+      expect(writeLocal).not.toHaveBeenCalled();
+      expect(pages.get(result.ref)).toBe('changed by another writer');
+      pages.set(result.ref, original);
+      await expect(save.execute(args, first)).resolves.toMatchObject({ ref: result.ref, kbBackend: 'remote' });
+      expect(ask).not.toHaveBeenCalled();
+    } finally {
+      planningBySession.delete('first-owner');
+      planningBySession.delete('second-owner');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("intent:'plan' 无前缀 message → 走 plan 分支（等价于 /plan:）", async () => {
     const dir = mkdtempSync(join(tmpdir(), 'intent1-'));
     try {
@@ -1092,7 +1136,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(result).toMatchObject({ approved: false, reason: 'restore-ref-invalid' });
       expect((await svc.snapshot()).chains.size).toBe(0);
     } finally {
-      planningBySession.clear();
+      planningBySession.delete('session_main');
       rmSync(dir, { recursive: true, force: true });
       rmSync(workspaceDir, { recursive: true, force: true });
     }
@@ -1196,6 +1240,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
     { title: 'reconciles a lost approval response against the persisted chain before replay', lostResponse: true },
   ])('$title', async ({ lostResponse }) => {
     const dir = mkdtempSync(join(tmpdir(), 'local-kb-start-'));
+    const owner = `local-kb-owner-${lostResponse}`;
     const workspaceDir = realpathSync(mkdtempSync(join(tmpdir(), 'local-kb-repo-')));
     try {
       const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', ...args],
@@ -1215,7 +1260,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       const route = registry.find(tool => tool.name === 'kanban_route')!;
       const save = registry.find(tool => tool.name === 'planning_checklist_save')!;
       const exec = { agent: { ...EXEC.agent, session: { header: { ...EXEC.agent.session.header,
-        id: 'local-kb-owner', cwd: workspaceDir, origin: 'user', delegationDepth: 0 } } } };
+        id: owner, cwd: workspaceDir, origin: 'user', delegationDepth: 0 } } } };
       await route.execute({ message: '本地 KB 验证', intent: 'plan' }, exec);
       const saved = await save.execute({ requirementName: '本地 KB 验证', draft: {
         problem: 'p', solution: 's', outOfScope: 'o', acceptance: ['u'], testing: 't',
@@ -1227,7 +1272,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(saved.ref.startsWith('wiki/queries/checklists/')).toBe(true);
       expect(localPages.has(saved.ref)).toBe(true);
       expect(remotePages.size).toBe(0);
-      planningBySession.clear();
+      planningBySession.delete(owner);
       OPENSPEC_FIRST_CARD.timeoutMs = 0;
       const approve = svc.approveSpecCard.bind(svc);
       const writes = vi.spyOn(svc, 'approveSpecCard');
@@ -1252,7 +1297,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
       expect(localPages.get(saved.ref)).toContain('startApprovalRef');
       expect(remotePages.size).toBe(0);
     } finally {
-      planningBySession.clear();
+      planningBySession.delete(owner);
       rmSync(dir, { recursive: true, force: true });
       rmSync(workspaceDir, { recursive: true, force: true });
     }
@@ -1370,7 +1415,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           if (localPerRepo) await expect(recall.execute({ path: saved.ref }, exec)).rejects.toThrow(/outside current-repository/);
           else expect(await recall.execute({ path: saved.ref }, exec)).toMatchObject({ ok: true, path: saved.ref });
         }
-        if (scenario !== 'container') planningBySession.clear();
+        if (scenario !== 'container') planningBySession.delete(`semantic-planning-owner-${scenario}`);
         OPENSPEC_FIRST_CARD.timeoutMs = 0;
         const request = { message: '开工', intent: 'openspec',
           restoreRef: scenario === 'container-url' || scenario === 'restore-url' || scenario === 'restore-readback-url'
@@ -1393,7 +1438,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           expect(failed.guidance).not.toContain('草稿仍保留');
           expect((await svc.snapshot()).chains.size).toBe(0);
           expect(ask).toHaveBeenCalledTimes(1);
-          planningBySession.clear();
+          planningBySession.delete(`semantic-planning-owner-${scenario}`);
           const other = { agent: { ...exec.agent, session: { header: { ...exec.agent.session.header, id: 'another-session' } } } };
           const mismatch = await route.execute(request, other) as { reason: string; guidance: string };
           expect(mismatch.reason).toBe('start-approval-invalid');
@@ -1401,7 +1446,7 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           expect(mismatch.guidance).toContain('原会话');
           expect(ask).toHaveBeenCalledTimes(1);
           expect((await svc.snapshot()).chains.size).toBe(0);
-          planningBySession.clear();
+          planningBySession.delete(`semantic-planning-owner-${scenario}`);
         }
         if (scenario === 'container-url' || partial) {
           const ahead = git('-C', sibling, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'other work');
@@ -1463,12 +1508,12 @@ describe('kanban_route intent 路径（蜂群模式）', () => {
           manifest: { findings: draft.findings }, tddPlan: { existingRunner: (draft as { existingRunner?: unknown }).existingRunner },
           policyCandidate: { dependencyGrants: [], environmentEffects: [] },
         });
-        planningBySession.clear();
+        planningBySession.delete(`semantic-planning-owner-${scenario}`);
         expect(await route.execute(request, exec)).toMatchObject({ approved: true, chainId: first.chainId });
         expect((await svc.snapshot()).chains.size).toBe(1);
         expect(ask).toHaveBeenCalledTimes(1);
       } finally {
-        planningBySession.clear();
+        planningBySession.delete(`semantic-planning-owner-${scenario}`);
         if (tempRef) rmSync(tempRef, { force: true });
         rmSync(dir, { recursive: true, force: true });
         rmSync(root, { recursive: true, force: true });

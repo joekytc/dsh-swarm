@@ -241,16 +241,17 @@ export interface PlanningToolDeps {
   /** KB 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/），缺省 remote。 */
   kbMode?: 'remote' | 'local';
   ownerSessionId?: string;
+  planningCacheKey?: (exec?: PlanningExecContext) => string;
   /** 斜杠命令前缀路由（单一事实源），用于 description 文案派生。 */
   prefixRoutes: PrefixRoutes;
   defaultModel?: AgentModelOptions;
   /** 清单落库成功回调（kb 与 temp 两分支各调一次），供 main-session-tools 回写 planningBySession。 */
-  onChecklistSaved?(saved: { ref: string; source: 'kb' | 'temp'; checklist: PlanningChecklist }): void;
+  onChecklistSaved?(saved: { ref: string; source: 'kb' | 'temp'; checklist: PlanningChecklist }, exec?: PlanningExecContext): void;
   /** memory.enabled；false 时 planning_memory_recall 返回 disabled 提示（planning_learning_save 不受影响）。 */
   memoryEnabled?: boolean;
   /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
   resolveWorkspaceDir?: (exec?: PlanningExecContext) => string | null;
-  resolvePrimaryRepoDir?: () => string | undefined;
+  resolvePrimaryRepoDir?: (exec?: PlanningExecContext) => string | undefined;
   /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
   userQuestions?: UserQuestionsLike;
   /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */
@@ -265,9 +266,9 @@ export interface PlanningToolDeps {
   contractArtifactStore?: ContractArtifactStore;
   /** Effective contracts.v2Admission; non-closed modes require a verified EC before checklist persistence. */
   v2AdmissionMode?: () => V2AdmissionMode;
-  /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
+  /** Resolve the mode of the calling planning session.
    *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
-  flowMode?: () => 'swarm' | 'prefix' | null;
+  flowMode?: (exec?: PlanningExecContext) => 'swarm' | 'prefix' | null;
   /** 能力探测（澄清阶段）；缺省用真实探测，测试注入 stub。 */
   probe?: CapabilityProbe;
   /** 外部 CLI 项目本地安装；只由澄清阶段动作在人类显式同意后调用。 */
@@ -478,7 +479,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
   const hardMcpDependenciesBySession = new Map<string, string[]>();
   const priorChecklistErrors = new Map<string, string[]>();
   const SWARM_NEXT_STEP = '展示草稿摘要和 ref，向用户征求确认：调 kanban_route{intent:"openspec"} 发起一次“确认清单并开工”卡片。不要先要求用户发聊天确认再二次弹卡；由系统在真实确认后建链，取消或服务不可用保留草稿。';
-  const swarmNext = () => (deps.flowMode?.() === 'swarm' ? { nextStep: SWARM_NEXT_STEP } : {});
+  const swarmNext = (exec?: PlanningExecContext) => (deps.flowMode?.(exec) === 'swarm' ? { nextStep: SWARM_NEXT_STEP } : {});
   // 能力探测只发生在澄清阶段；/openspec 与角色会话只读清单里冻结的快照。
   const ocrPackage = deps.ocrPackage ?? { packageName: OCR_PACKAGE, version: OCR_PACKAGE_VERSION };
   const requiredPresets = deps.requiredPresets ?? [...PRESET_IDS];
@@ -539,7 +540,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           acceptance: { type: 'array', required: true, items: { type: 'string' }, description: 'One user-verifiable criterion per item' },
           designDecisions: { type: 'array', items: { type: 'string' }, description: 'Applicable design and interaction decisions' },
           testing: { type: 'string', required: true, description: 'User testing requirements and observed project methods' },
-          existingRunner: { type: 'json', description: 'Existing method only: {runner,command:string[],source:"package.json#scripts.test",testPattern:string[],evidence:string[]}' },
+          existingRunner: { type: 'json', description: 'Existing method only: {runner,command:string[],source:"<relative path>#<anchor>",testPattern:string[],evidence:string[]}; e.g. package.json#scripts.test or a JSON argv declaration file.json#methods.verify' },
           runnerUnavailable: { type: 'json', description: 'Unresolved method, {reason,evidence:string[]}. Saves a draft only, cannot be approved to start.' },
           docsOnly: { type: 'boolean', description: 'Only when the work is documentation-only' },
           repoPath: { type: 'string', description: 'Legacy alias for a single primary repository path; draft.repoPaths[0] takes precedence when both are present.' },
@@ -591,7 +592,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
                   properties: {
                     runner: { type: 'string', required: true, description: 'Existing runner name.' },
                     command: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty single-command argv; placeholders such as {testFile} allowed, no shell operators.' },
-                    source: { type: 'string', required: true, description: 'Existing safe repo-relative path#anchor, e.g. package.json#scripts.test; must exist in baseline.' },
+                    source: { type: 'string', required: true, description: 'Existing safe repo-relative path#anchor, e.g. package.json#scripts.test or <relative>.json#methods.<name>; must exist in baseline.' },
                     testPattern: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty safe repo-relative test glob patterns.' },
                     evidence: { type: 'array', required: true, items: { type: 'string' }, description: 'Non-empty evidence anchors from research children: manifests, scripts/config/test paths and CI commands.' },
                   },
@@ -1414,11 +1415,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             if (canonicalDigest(readback) !== contentDigest) throw new Error('[runner-scan-write-conflict] Checklist readback differs from the immutable write intent');
           }
           await recordSaved(destination);
-          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-          deps.onChecklistSaved?.({ ref: destination, source: temporary ? 'temp' : 'kb', checklist: frozen });
+          hardMcpDependenciesBySession.set(deps.planningCacheKey?.(exec) ?? session, [...(frozen.hardMcpDependencies ?? [])]);
+          deps.onChecklistSaved?.({ ref: destination, source: temporary ? 'temp' : 'kb', checklist: frozen }, exec);
           return { ok: true, ref: destination, source: temporary ? 'temp' : 'kb', repoPath: frozen.manifest.repo.localPath,
             capabilities: capabilityResult, ...runnerScanResult, executionContract: frozen.executionContract,
-            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(exec) } as unknown as JsonValue;
         }
         let kbFailure: KbWriteFailure | undefined;
         // 恢复路径（内存丢失后重建）：传 restoreRef 则覆盖原页，不产生重复页
@@ -1427,10 +1428,10 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           const { writeFileSync } = await import('node:fs');
           writeFileSync(pendingScan.savedRef, body, 'utf8');
           await recordSaved(pendingScan.savedRef);
-          deps.onChecklistSaved?.({ ref: pendingScan.savedRef, source: 'temp', checklist: frozen });
+          deps.onChecklistSaved?.({ ref: pendingScan.savedRef, source: 'temp', checklist: frozen }, exec);
           return { ok: true, ref: pendingScan.savedRef, source: 'temp', repoPath: frozen.manifest.repo.localPath,
             capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
-            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...swarmNext() } as unknown as JsonValue;
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...swarmNext(exec) } as unknown as JsonValue;
         }
         if (writeRestoreRef && ((!isLocalChecklistRef(writeRestoreRef)
           && (writeRestoreRef.startsWith(checklistPrefix) || isRepoChecklistRef(writeRestoreRef, buildRepoSlug(target.targetDir), pagePrefix)))
@@ -1456,11 +1457,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
             }));
           if (restored.ok) {
             await recordSaved(writeRestoreRef);
-            hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
+            hardMcpDependenciesBySession.set(deps.planningCacheKey?.(exec) ?? session, [...(frozen.hardMcpDependencies ?? [])]);
             const source = temporary ? 'temp' as const : 'kb' as const;
             const kbBackend = temporary ? 'temp' as const : localRef ? 'local' as const : 'remote' as const;
-            deps.onChecklistSaved?.({ ref: writeRestoreRef, source, checklist: frozen });
-            return { ok: true, ref: writeRestoreRef, source, kbBackend, repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+            deps.onChecklistSaved?.({ ref: writeRestoreRef, source, checklist: frozen }, exec);
+            return { ok: true, ref: writeRestoreRef, source, kbBackend, repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(exec) } as unknown as JsonValue;
           }
           if (!isWikiError(restored.error)) throw restored.error;
           // KB 不可达 → 落临时目录兜底（不覆盖原页），回调仍回填内存
@@ -1503,10 +1504,12 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const written = await withPlanningChecklistWrite(pagePath, () => writeKbWithRetry(writeNewPage));
         if (written.ok) {
           await recordSaved(pagePath);
-          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-          deps.onChecklistSaved?.({ ref: pagePath, source: 'kb', checklist: frozen });
-          return { ok: true, ref: pagePath, source: 'kb', kbBackend: local ? 'local' : 'remote', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext() } as unknown as JsonValue;
+          hardMcpDependenciesBySession.set(deps.planningCacheKey?.(exec) ?? session, [...(frozen.hardMcpDependencies ?? [])]);
+          deps.onChecklistSaved?.({ ref: pagePath, source: 'kb', checklist: frozen }, exec);
+          return { ok: true, ref: pagePath, source: 'kb', kbBackend: local ? 'local' : 'remote', repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult, ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}), ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(exec) } as unknown as JsonValue;
         }
+        // A conflicting or unverified destination must be reconciled before using another store.
+        if (!isWikiError(written.error)) throw written.error;
         const remoteKbFailure = written;
         let localWritten: { ok: true } | KbWriteFailure | undefined;
         let localPagePath: string | undefined;
@@ -1527,14 +1530,14 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         }
         if (localWritten?.ok && localPagePath) {
           await recordSaved(localPagePath);
-          hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-          deps.onChecklistSaved?.({ ref: localPagePath, source: 'kb', checklist: frozen });
+          hardMcpDependenciesBySession.set(deps.planningCacheKey?.(exec) ?? session, [...(frozen.hardMcpDependencies ?? [])]);
+          deps.onChecklistSaved?.({ ref: localPagePath, source: 'kb', checklist: frozen }, exec);
           return {
             ok: true, ref: localPagePath, source: 'kb', kbBackend: 'local', remotePending: true,
             fallbackReason: describeKbError(remoteKbFailure.error).message,
             repoPath: frozen.manifest.repo.localPath, capabilities: capabilityResult,
             ...runnerScanResult, ...(frozen.executionContract ? { executionContract: frozen.executionContract } : {}),
-            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(),
+            ...(tddPreflight === undefined ? {} : { tddPreflight }), ...(capabilityNotice ? { capabilityNotice } : {}), ...swarmNext(exec),
           } as unknown as JsonValue;
         }
         kbFailure = !localWritten || localWritten.ok ? remoteKbFailure : localWritten;
@@ -1554,8 +1557,8 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           }
         }
         await recordSaved(localPath);
-        hardMcpDependenciesBySession.set(session, [...(frozen.hardMcpDependencies ?? [])]);
-        deps.onChecklistSaved?.({ ref: localPath, source: 'temp', checklist: frozen });
+        hardMcpDependenciesBySession.set(deps.planningCacheKey?.(exec) ?? session, [...(frozen.hardMcpDependencies ?? [])]);
+        deps.onChecklistSaved?.({ ref: localPath, source: 'temp', checklist: frozen }, exec);
         return {
           ok: true,
           ref: localPath,
@@ -1570,7 +1573,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
           kbWriteFailed: true,
           kbError: describeKbError(kbFailure.error),
           attempts: kbFailure.attempts,
-          ...swarmNext(),
+          ...swarmNext(exec),
         } as unknown as JsonValue;
       },
     })),
@@ -1586,11 +1589,11 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const caller = deps.getCaller(exec);
         if (caller.actor !== 'human') throw new Error('permission denied: planning_capability_install');
         if (args.confirm !== true) throw new Error('explicit consent required: set confirm=true only after the user agreed to install');
-        const repo = deps.resolveWorkspaceDir?.() ?? null;
+        const repo = deps.resolveWorkspaceDir?.(exec) ?? null;
         if (!repo) {
           throw new Error(`[workspace-missing] planning_capability_install 需要活跃规划会话的工作区（当前未捕获 workspaceDir）。请先执行 ${deps.prefixRoutes.plan} 捕获工作区后再试。`);
         }
-        const hardMcpDependencies = hardMcpDependenciesBySession.get(session) ?? deps.hardMcpDependencies ?? [];
+        const hardMcpDependencies = hardMcpDependenciesBySession.get(deps.planningCacheKey?.(exec) ?? session) ?? deps.hardMcpDependencies ?? [];
         const capability = (await probeCapabilities(repo, repo, hardMcpDependencies, exec)).gate;
         const action = capability.actions.find(
           (a): a is Extract<CapabilityAction, { kind: 'install' }> => a.kind === 'install' && a.target === args.target,
@@ -1683,7 +1686,7 @@ export function buildPlanningTools(deps: PlanningToolDeps) {
         const hasPath = typeof args.path === 'string' && args.path.trim().length > 0;
         const hasQuery = typeof args.query === 'string' && args.query.trim().length > 0;
         if (hasPath === hasQuery) throw new Error('provide exactly one of path|query');
-        const repoTarget = local ? null : resolvePlanningRepoTarget(deps.resolveWorkspaceDir?.(exec) ?? null, deps.resolvePrimaryRepoDir?.());
+        const repoTarget = local ? null : resolvePlanningRepoTarget(deps.resolveWorkspaceDir?.(exec) ?? null, deps.resolvePrimaryRepoDir?.(exec));
         if (!local && repoTarget?.kind !== 'resolved') {
           return { ok: false, reason: repoTarget?.kind === 'rejected' ? repoTarget.code : 'workspace-missing' } as unknown as JsonValue;
         }

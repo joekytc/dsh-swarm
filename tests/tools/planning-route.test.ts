@@ -68,7 +68,7 @@ describe('main-session planning route (v2)', () => {
       } as unknown as Context;
       registerMainSessionTools(ctx, { getEffective: () => ({ prefixRoutes: DEFAULT_PREFIX_ROUTES, contracts: { v2Admission: 'acceptance' } }) } as never, { contractArtifactStore: runtime.artifactStore });
       const route = registry.find((t) => t.name === 'kanban_route')!;
-      const plan = await route.execute({ message: '/plan: 优化登录' }, { agent: { session: { header: { agentPreset: 'swarm', cwd: workspaceDir } } } }) as { kind: string };
+      const plan = await route.execute({ message: '/plan: 优化登录' }, mainExecution(workspaceDir)) as { kind: string };
       expect(plan.kind).toBe('plan');
       let state = await svc.snapshot();
       expect(state.chains.size).toBe(0);

@@ -315,7 +315,7 @@ export function registerKanbanHttp(
           const body = JSON.parse((await readBody(req)) || '{}') as {
             type?: string; taskId?: string; chainId?: string;
             title?: string; expectedTitle?: string; expectedOwnerSessionId?: string; sessionId?: string;
-            reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string;
+            reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; dryRun?: boolean;
             disposition?: string;
             requestId?: string; target?: unknown; expectedInterruptionId?: string; expectedBlockEpochId?: string; continuationNote?: string;
             expectedPolicyDigest?: string; policySnapshot?: RuntimePolicySnapshot;
@@ -809,7 +809,10 @@ export function registerKanbanHttp(
               break;
             }
             case 'complete': {
-              const summary = String(body.summary ?? '').trim();
+              if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+                json(res, 400, { error: 'dryRun must be boolean' }); return;
+              }
+              const summary = typeof body.summary === 'string' ? body.summary.trim() : '';
               if (!summary) { json(res, 400, { error: 'summary required' }); return; }
               const state = await provider.service.snapshot();
               const task = state.tasks.get(t);
@@ -817,12 +820,14 @@ export function registerKanbanHttp(
               if (task && chain?.executionContractVersion === 2) {
                 const preflight = await provider.service.preflightCompletion(t, {
                   summary, metadata: body.metadata ?? {}, completedAt: Date.now(),
-                }, 'human', { recordRejection: true });
+                }, 'human', { recordRejection: body.dryRun !== true });
+                if (body.dryRun === true) { json(res, 200, preflight); return; }
                 if (!preflight.ok) {
-                  json(res, 422, { error: 'completion preflight failed', errors: preflight.errors });
+                  json(res, 422, { ...preflight, error: 'completion preflight failed' });
                   return;
                 }
               }
+              if (body.dryRun === true) { json(res, 409, { error: 'preview requires a current V2 task' }); return; }
               await provider.service.completeTask(t, { summary, metadata: body.metadata ?? {}, completedAt: Date.now() }, 'human');
               break;
             }

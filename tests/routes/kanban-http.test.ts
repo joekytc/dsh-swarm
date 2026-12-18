@@ -1359,6 +1359,49 @@ describe('kanban HTTP bridge', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it('keeps the descriptor, tool, HTTP preview and audited submission on the same static facts', async () => {
+    const dir = newTempDir('http-cross-entry-');
+    const f = contractFixture();
+    try {
+      const service = new KanbanService(new FileEventStore(dir), undefined, undefined, undefined, () => 'open');
+      const approval = { ...f.index.approvals.get('approval-a')!, candidateDigest: f.policy.ref.digest,
+        context: { kind: 'planning' as const, sessionId: 'owner', repoDir: f.tempDir } };
+      const admission = approvedPolicyAdmission(f.policy, approval, 'open');
+      const chain = await service.createChain({title:'HTTP preview', ownerSessionId:'owner', workspaceDir:f.tempDir,
+        checklistContractVersion:1, v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy}, 'human');
+      const { seedV2TaskStateForDownstreamTest } = await import('../helpers/v2-admission-fixture.js');
+      const task = await seedV2TaskStateForDownstreamTest(service, {chainId:chain.id, title:'P', assignee:'p', mode:'openspec'});
+      await service.claimTask(task.id, 'system');
+      const route = await routeFor(service);
+      const before = structuredClone(service.snapshotSync().events);
+      const args = {taskId:task.id, summary:'descriptor preflight', metadata:{}};
+      const { buildKanbanTools } = await import('../../src/tools/kanban-tools.js');
+      const tool = buildKanbanTools(service, () => ({ actor:'p', boundTaskId: task.id }), undefined, 'p')
+        .find(t => t.name === 'kanban_complete')! as unknown as {execute(args: unknown): Promise<Record<string,unknown>>};
+      const dry = await tool.execute({...args, dryRun:true});
+      const descriptor = await service.completionDescriptor(task.id, 'p', {boundTaskId:task.id});
+      const http = await postAction(route, {type:'complete', ...args, dryRun:true});
+      expect(service.snapshotSync().events).toEqual(before);
+      const expected = {ok:false, readiness:'not-ready', errors:dry.errors, pendingChecks:dry.pendingChecks, checked:dry.checked};
+      expect(dry.pendingChecks).toContain('authoritative-gate');
+      expect(descriptor.preflight).toMatchObject(expected);
+      expect(http.status).toBe(200);
+      expect(http.body).toMatchObject(expected);
+      expect((await postAction(route, {type:'complete', ...args, dryRun:'true'})).status).toBe(400);
+      await expect(tool.execute({ ...args, dryRun: 'true' })).rejects.toThrow('invalid arguments: "dryRun" must be a boolean');
+      expect(service.snapshotSync().events).toEqual(before);
+      const submitted = await postAction(route, {type:'complete', ...args});
+      expect(submitted.status).toBe(422);
+      expect(submitted.body).toMatchObject(expected);
+      await expect(tool.execute(args)).rejects.toMatchObject({code:'completion-preflight-failed', recovery:{state:'running',owner:'p'}});
+      const after = service.snapshotSync();
+      const records = after.events.slice(before.length).filter(e => e.kind === 'task/completion-rejected');
+      expect(records).toHaveLength(2);
+      for (const record of records) expect(record.payload.errors).toEqual(dry.errors);
+      expect(after.tasks.get(task.id)?.status).toBe('running');
+    } finally { await f.dispose(); }
+  });
+
   it('rejects unknown actions and empty required fields', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'kb-http-'));
     try {

@@ -74,6 +74,8 @@ describe('shared completion preflight', () => {
       summary: 'plan target', metadata, completedAt: Date.now(),
     }, 'p', { boundTaskId: f.task.id, recordRejection: false });
     expect(result.ok).toBe(false);
+    expect(result.readiness).toBe('not-ready');
+    expect(result.pendingChecks).toContain('authoritative-gate');
     expect(result.errors).toEqual(expect.arrayContaining([expect.objectContaining({
       path: 'metadata.execution_plan.items[0].targetIds[0]',
       expected: expect.stringContaining(f.fixture.policy.body.targets[0]!.id),
@@ -384,6 +386,19 @@ describe('shared completion preflight', () => {
     expect(state.events.some(event => event.taskId === f.task.id && event.kind === 'task/completed')).toBe(false);
   });
 
+  it('does not reveal another task status or existence while recovering a completion', async () => {
+    const { service, task } = await pFixture();
+    const other = buildKanbanTools(service, () => ({ actor: 'p', boundTaskId: 'other' }), undefined, 'p')
+      .find(t => t.name === 'kanban_complete')! as unknown as { execute(args: unknown): Promise<unknown> };
+    const before = service.snapshotSync().events.length;
+    for (const taskId of [task.id, 'absent-card']) {
+      await expect(other.execute({ taskId, summary: 'preview', metadata: {}, dryRun: true })).rejects.toMatchObject({
+        code: 'permission-denied', recovery: { state: 'unknown', owner: 'system' },
+      });
+    }
+    expect(service.snapshotSync().events).toHaveLength(before);
+  });
+
   it('delivers actionable recovery on both completion paths, without writing on dry run', async () => {
     const { service, task, chain } = await pFixture();
     const tools = buildKanbanTools(service, () => ({ actor: 'p', boundTaskId: task.id }), undefined, 'p');
@@ -440,6 +455,34 @@ describe('shared completion preflight', () => {
       ...base, role: 'w', mode: 'kb',
       errors: [{ ...base.errors[0]!, layer: 'descriptor', path: 'metadata.publication' }],
     })).toBe(false);
+  });
+
+  it('observes checklist identity across unrelated wording and refreshed content without charging attempts', async () => {
+    const f = await pFixture();
+    const d = await seedV2TaskStateForDownstreamTest(f.service, {chainId:f.chain.id,title:'D',assignee:'d',mode:'execute',parents:[f.task.id]});
+    await f.service.claimTask(d.id,'system');
+    const before = structuredClone(f.service.snapshotSync().events);
+    let refs = ['1.2','1.1'];
+    let contentDigest = canonicalDigest('initial');
+    f.service.setChecklistLifecycleHook(async () => refs.length ? {
+      ok:false as const, reason:'checklist-incomplete: ' + refs.join(', '), contentDigest,
+    } : {ok:true as const, validator:'local' as const});
+    const preview = (summary = 'original') => f.service.preflightCompletion(d.id,
+      {summary,metadata:{},completedAt:Date.now()}, 'd', {boundTaskId:d.id});
+    const first = await preview();
+    expect(first.observedFingerprint).toBeTruthy();
+    refs.reverse();
+    expect((await preview('new wording')).observedFingerprint).toBe(first.observedFingerprint);
+    contentDigest = canonicalDigest('new content');
+    const revised = await preview();
+    expect(revised.observedFingerprint).not.toBe(first.observedFingerprint);
+    refs.pop();
+    expect((await preview()).observedFingerprint).not.toBe(revised.observedFingerprint);
+    refs = [];
+    const resolved = await preview();
+    expect(resolved.observedFingerprint).toBeUndefined();
+    expect(resolved.errors.some(issue => issue.layer === 'checklist-lifecycle')).toBe(false);
+    expect(f.service.snapshotSync().events).toEqual(before);
   });
 
   it('hands an authoritative-gate failure to completeTask instead of short-circuiting', async () => {
