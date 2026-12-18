@@ -192,7 +192,6 @@ export declare class KanbanService {
      * this chain.
      */
     private verifiedNoCodeChangeDelivery;
-    private unchangedSourceTree;
     /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
     private blockDiagnosis;
     /** All system-issued blockers share one persisted diagnosis shape. */
@@ -400,6 +399,12 @@ export declare class KanbanService {
     recordContractFailure(runId: string, assessmentId: string, obligationId: string): Promise<ContractFailureAdmission>;
     /** One GREEN assessment may affect several obligations; all debits and any exhaustion interrupt commit together. */
     recordContractFailures(runId: string, assessmentId: string, obligationIds: readonly string[]): Promise<ContractFailureAdmission[]>;
+    /**
+     * Single GREEN-failure accounting rule for both the explicit admission entry
+     * and the runtime-guarded assessment commit. The caller supplies the
+     * assessment when it is being appended in the same batch.
+     */
+    private contractFailureAdmission;
     /** Provider-internal reader for the contract execution adapter. */
     contractIndexSnapshot(): ReturnType<KanbanService['snapshotSync']>['contracts'];
     /** Read the active finite GREEN window without erasing lifetime failure history. */

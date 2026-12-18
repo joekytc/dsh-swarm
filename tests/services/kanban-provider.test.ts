@@ -357,6 +357,37 @@ async function multiGateFixture(docs: boolean) {
 }
 
 describe('per-repository delivery evidence', () => {
+  it('resolves the pre-handoff verification candidate from the adopted contract and task anchors', async () => {
+    const f = await multiGateFixture(true);
+    try {
+      vi.spyOn(f.provider.service, 'archiveDeliveryLintEvidence').mockResolvedValue('artifact');
+      vi.spyOn(f.provider.service, 'recordDocsVerification').mockImplementation(async record => {
+        f.index.docsVerifications.set(record.id, record);
+      });
+      const result = await (f.provider as unknown as {
+        evaluateGateV2(task: Task, context: unknown): Promise<{ outcome: {
+          kind?: string; code?: string; runRefs?: readonly string[]; docsVerificationIds?: readonly string[];
+        } }>;
+      }).evaluateGateV2(f.task, f.context);
+
+      expect(result.outcome).toMatchObject({ kind: 'ready-for-dt', runRefs: [] });
+      expect(result.outcome.docsVerificationIds).toHaveLength(2);
+    } finally { await f.dispose(); }
+  });
+
+  it('refuses a pre-handoff candidate when a repository has no persisted task anchor', async () => {
+    const f = await multiGateFixture(true);
+    try {
+      const anchors = deliveryAnchorsForTask(f.state.runtime, f.task.id);
+      f.state.runtime.deliveryAnchors.set(f.task.id, anchors.slice(0, 1));
+      const result = await (f.provider as unknown as {
+        evaluateGateV2(task: Task, context: unknown): Promise<{ outcome: { kind?: string; code?: string } }>;
+      }).evaluateGateV2(f.task, f.context);
+
+      expect(result.outcome).toMatchObject({ ok: false, kind: 'correctable', code: 'delivery-binding-mismatch' });
+    } finally { await f.dispose(); }
+  });
+
   it('discovers, keys and reuses GREEN only in the submitted item checkout, keeping DT on primary', async () => {
     const f = await multiGateFixture(false);
     try {

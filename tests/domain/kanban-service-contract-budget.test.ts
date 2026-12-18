@@ -637,4 +637,67 @@ describe('KanbanService contract failure admission', () => {
       expect(f.service.snapshotSync().contracts?.failureLedger.size).toBe(4);
     } finally { await f.dispose(); }
   });
+
+  it('records the true-failure debit when the runtime-guarded assessment commits without a D submission', async () => {
+    const f = await contractServiceFixture({ runtimeAdopted: true });
+    try {
+      const requestId = 'auto-debit-request';
+      const runId = 'auto-debit-run';
+      const selectedFiles = ['tests/a.test.ts'];
+      const resolved = {
+        request: {
+          requestId, chainId: f.chainId, taskId: f.taskId, itemId: f.f.item.id, origin: 'd-gate' as const,
+          expectedPolicyRef: f.f.policy.ref, expectedPlanRef: f.f.plan.ref, selectedFiles,
+        },
+        argv: f.run.argv, cwd: f.run.cwd, command: 'npm test', sourceArtifacts: [], selectedFiles,
+        environmentRef: f.run.stdout,
+      };
+      const guard = { identity: f.runtimeIdentity!, requestId };
+      const budget = f.service.currentGreenFailureBudget(f.chainId, 'obligation-a')!;
+      await f.service.appendContractEvent({
+        type: 'contract/run-requested', chainId: f.chainId, request: resolved,
+        before: f.run.before, requestedAt: 1, effectiveTimeoutMs: 1000,
+      }, f.taskId, {
+        ...guard,
+        budgetSnapshot: [{ obligationId: 'obligation-a', ...budget }],
+      });
+      const pending = f.service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
+      await f.service.appendContractEvent({
+        type: 'contract/run-checkpoint', chainId: f.chainId,
+        pending: { ...pending, state: 'running' },
+      }, f.taskId, guard);
+      const run = {
+        ...f.run, id: runId, requestId, chainId: f.chainId, taskId: f.taskId, sessionId: f.run.sessionId,
+        process: { ...f.run.process, exitCode: 1 }, startedAt: 2, endedAt: 3,
+      };
+      await f.service.appendContractEvent({ type: 'contract/run-recorded', chainId: f.chainId, run }, f.taskId, guard);
+      const assessment = {
+        id: 'auto-debit-assessment', runId, category: 'true-test-failure' as const,
+        producer: 'system-adapter' as const, failureObligationIds: ['obligation-a'],
+        authorTaskId: null, authorSessionId: f.run.sessionId, caseCount: 1,
+        observedFiles: selectedFiles,
+        evidenceRefs: [{ id: 'auto-evidence', artifact: run.stdout }],
+        explanation: 'The system adapter observed a real assertion failure.',
+      };
+      const beforeCount = f.service.currentGreenFailureBudget(f.chainId, 'obligation-a')!.count;
+
+      await f.service.appendContractEvent(
+        { type: 'contract/run-assessed', chainId: f.chainId, assessment }, null, guard,
+      );
+
+      expect(f.service.currentGreenFailureBudget(f.chainId, 'obligation-a'))
+        .toMatchObject({ count: beforeCount + 1, limit: 5 });
+      expect(f.service.snapshotSync().events.some(event =>
+        event.kind === 'contract/failure-ledger-recorded'
+        && (event.payload['entry'] as { runId?: string } | undefined)?.runId === runId)).toBe(true);
+
+      await f.service.appendContractEvent(
+        { type: 'contract/run-assessed', chainId: f.chainId, assessment }, null, guard,
+      );
+
+      expect(f.service.currentGreenFailureBudget(f.chainId, 'obligation-a')!.count).toBe(beforeCount + 1);
+      expect([...f.service.snapshotSync().contracts!.failureLedger.values()]
+        .filter(entry => entry.runId === runId && entry.action === 'debit')).toHaveLength(1);
+    } finally { await f.dispose(); }
+  });
 });

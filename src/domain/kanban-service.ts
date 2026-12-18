@@ -2237,176 +2237,196 @@ export class KanbanService {
     }
     let admissions: ContractFailureAdmission[] = [];
     await this.emitBatch((state) => {
-      const reject = (reason: string): never => { throw new Error('contract failure admission rejected: ' + reason); };
-      const contracts = state.contracts;
-      const run = contracts?.runs.get(runId);
-      if (!run) reject('run not found');
-      const chain = state.chains.get(run!.chainId);
-      if (!chain || chain.executionContractVersion !== 2) reject('run is not bound to an execution-contract-v2 chain');
-      const task = state.tasks.get(run!.taskId);
-      if (!task || task.chainId !== run!.chainId || task.assignee !== 'd' || task.mode !== 'execute') {
-        reject('run is not bound to a D execute task in the same chain');
-      }
-      const runQualityBinding = state.runtime.qualityRunBindings.get(run!.requestId);
-      const currentRuntimeTarget = state.runtime.currentByTarget.get(runtimeTargetKey({
-        kind: 'task', chainId: run!.chainId, taskId: run!.taskId,
-      }));
-      const runQualityAttempt = runQualityBinding
-        ? state.runtime.attempts.get(runtimeAttemptKey(runQualityBinding.identity)) : undefined;
-      const runAttemptIsActive = !!runQualityBinding && !!currentRuntimeTarget && !!runQualityAttempt
-        && runQualityBinding.identity.roundId === currentRuntimeTarget.roundId
-        && runQualityBinding.identity.attemptId === currentRuntimeTarget.attemptId
-        && runQualityAttempt.status === 'active' && currentRuntimeTarget.interruptionId === null;
-      const lateBoundRun = !!runQualityBinding && !runAttemptIsActive;
-      const assessment = contracts!.assessments.get(assessmentId);
-      if (!assessment || assessment.id !== assessmentId || assessment.runId !== run!.id) {
-        reject('assessment is not bound to the recorded run');
-      }
-      if (run!.origin !== 'd-gate') reject('run origin is not d-gate');
-      if (run!.process.exitCode === null || run!.process.exitCode === 0 || run!.process.signal !== null
-        || run!.process.timedOut || run!.process.aborted || run!.process.infrastructureError !== null) {
-        reject('run is not a completed non-infrastructure failure');
-      }
-      if (canonicalDigest(run!.before) !== canonicalDigest(run!.after)
-        || run!.before.inputCoverage !== 'complete'
-        || run!.after.inputCoverage !== 'complete'
-        || [...run!.before.inputs, ...run!.after.inputs].some((input) => !input.complete)) {
-        reject('run is stale or its input coverage is incomplete');
-      }
-      const active = contracts!.active.get(run!.chainId);
-      if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(run!.policyRef)
-        || canonicalDigest(active.planRef) !== canonicalDigest(run!.planRef)) {
-        reject('run does not match the active policy and plan');
-      }
-      const plan = contracts!.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`);
-      const item = plan?.body.items.find((value) => value.id === run!.itemId);
-      if (!plan || canonicalDigest(plan.ref) !== canonicalDigest(run!.planRef)
-        || canonicalDigest(plan.body.policyRef) !== canonicalDigest(run!.policyRef)
-        || !item || item.method !== 'automated'
-        || canonicalDigest(item.obligationIds) !== canonicalDigest(run!.obligationIds)) {
-        reject('run item does not match its adopted automated plan item');
-      }
-      const bindingKey = `${run!.chainId}:${run!.planRef.id}:${run!.planRef.revision}:${run!.itemId}`;
-      const binding = contracts!.obligationBindings.get(bindingKey);
-      if (assessment!.category !== 'true-test-failure' || assessment!.caseCount === 0
-        || assessment!.failureObligationIds.length === 0
-        || new Set(assessment!.failureObligationIds).size !== assessment!.failureObligationIds.length
-        ) {
-        reject('assessment does not establish one or more true failures');
-      }
-      if (assessment!.authorSessionId !== run!.sessionId) reject('assessment session does not match the persisted run session');
-      if (assessment!.producer === 'system-adapter') {
-        if (assessment!.authorTaskId !== null) reject('system-adapter assessment has an agent task identity');
-      } else if (assessment!.producer === 'agent-analysis') {
-        const authorTask = assessment!.authorTaskId ? state.tasks.get(assessment!.authorTaskId) : undefined;
-        if (!authorTask || authorTask.chainId !== run!.chainId || authorTask.id !== run!.taskId) {
-          reject('agent analysis is not associated with the D run task');
-        }
-      } else {
-        reject('assessment producer is unsupported');
-      }
-
-      const runArtifacts = new Set([
-        run!.stdout, run!.stderr, ...run!.before.inputs, ...run!.after.inputs,
-      ].map((artifact) => canonicalDigest(artifact)));
-      if (assessment!.evidenceRefs.length === 0
-        || new Set(assessment!.evidenceRefs.map((evidence) => evidence.id)).size !== assessment!.evidenceRefs.length
-        || assessment!.evidenceRefs.some((evidence) => !evidence.artifact.complete
-          || !runArtifacts.has(canonicalDigest(evidence.artifact)))) {
-        reject('assessment evidence is incomplete or not bound to the run artifacts');
-      }
-      const basisRefs = assessment!.evidenceRefs.map((evidence) => evidence.id);
-      const nextEntries = new Map<string, GreenFailureEntry>();
-      const ledger = [...contracts!.failureLedger.values()];
-      const results: ContractFailureAdmission[] = [];
-      for (const obligationId of obligationIds) {
-        if (!binding || binding.itemId !== run!.itemId || !binding.basisRefs.length
-          || !binding.obligationIds.includes(obligationId) || !run!.obligationIds.includes(obligationId)) {
-          reject('obligation is not part of the persisted plan binding');
-        }
-        if (!assessment!.failureObligationIds.includes(obligationId)) reject('assessment does not establish a true failure for ' + obligationId);
-        const window = greenWindowForRun(state, run!, obligationId);
-        const limit = window?.limit ?? contracts!.budgetLimits.get(`${run!.chainId}:${obligationId}`);
-        if (!Number.isSafeInteger(limit) || limit! <= 0) reject('frozen obligation budget limit is missing or invalid');
-        const duplicate = [...contracts!.failureLedger.values()].find(entry => entry.action === 'debit'
-          && entry.chainId === run!.chainId && entry.obligationId === obligationId && entry.runId === run!.id);
-        let entry: GreenFailureEntry;
-        if (duplicate) {
-          if (duplicate.assessmentId !== assessment!.id
-            || canonicalDigest(duplicate.basisRefs) !== canonicalDigest(basisRefs)) {
-            reject('run already has a different failure debit for this obligation');
-          }
-          entry = duplicate;
-        } else {
-          if (task!.status !== 'running' && !lateBoundRun) reject('only the active running D task may record a new failure');
-          entry = {
-            id: `debit-${canonicalDigest([run!.chainId, obligationId, run!.id])}`,
-            chainId: run!.chainId,
-            obligationId,
-            runId: run!.id,
-            action: 'debit',
-            debitId: null,
-            assessmentId: assessment!.id,
-            basisRefs,
-            correctionApprovalId: null,
-          };
-          nextEntries.set(obligationId, entry);
-          ledger.push(entry);
-        }
-        const count = window
-          ? countGreenFailuresForWindow(state, window, ledger)
-          : countTrueGreenFailures(ledger, run!.chainId, obligationId);
-        results.push({ entry, count, limit: limit!, decision: greenBudgetDecision(count, limit!) });
-      }
-      admissions = results;
-      if (nextEntries.size === 0) return null;
-      const events: Omit<KanbanEvent, 'seq'>[] = [
-        storedContractEvent({ type: 'contract/run-assessed', chainId: run!.chainId, assessment: assessment! },
-          assessment!.producer === 'system-adapter' ? null : assessment!.authorTaskId),
-        ...[...nextEntries.values()].map(entry =>
-          storedContractEvent({ type: 'contract/failure-ledger-recorded', chainId: run!.chainId, entry }, run!.taskId)),
-      ];
-      const exhausted = results.filter(value => value.decision === 'human-decision-required');
-      if (!exhausted.length) return events;
-      const currentTask = state.tasks.get(run!.taskId);
-      if (!currentTask) throw new Error('contract failure admission task is unavailable');
-      const detail = 'contract true-green failure budget exhausted: ' + exhausted
-        .map(value => `${value.count}/${value.limit} for ${value.entry.obligationId}`).join(', ');
-      if (state.runtime.adoptedChains.has(run!.chainId)) {
-        if (lateBoundRun) return events;
-        const target = { kind: 'task' as const, chainId: run!.chainId, taskId: run!.taskId };
-        const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
-        const identity = current?.attemptId
-          ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-            && attempt.identity.roundId === current.roundId
-            && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-          : undefined;
-        const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-        if (!identity || identity.sessionId !== run!.sessionId || !attempt || attempt.status !== 'active'
-          || current?.interruptionId) {
-          reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
-        }
-        const verifiedIdentity = identity as RuntimeIdentity;
-        const evidenceRefs = [...assessment!.evidenceRefs.map(value => value.id),
-          ...exhausted.map(value => `quality-obligation:${value.entry.obligationId}`)];
-        const interruption: RuntimeInterruption = {
-          id: randomUUID(), identity: verifiedIdentity, target, code: 'green-limit', category: 'real-quality-failure',
-          source: 'gate', confidence: 'verified', detail, evidenceRefs,
-        };
-        events.push({
-          chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/attempt-ended',
-          payload: { identity: verifiedIdentity, outcome: 'failure', failure: { code: 'green-limit', category: 'real-quality-failure', detail }, evidenceRefs },
-          author: 'system', at: Date.now(),
-        });
-        events.push({
-          chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/interrupted',
-          payload: { ...interruption }, author: 'system', at: Date.now(),
-        });
-      } else events.push(this.blockedEvent(currentTask, detail));
-      return events;
+      const result = this.contractFailureAdmission(state, runId, assessmentId, obligationIds, {
+        includeAssessmentEvent: true,
+      });
+      admissions = result.admissions;
+      return result.events;
     });
     if (!admissions.length) throw new Error('contract failure admission did not produce a result');
     return admissions;
+  }
+
+  /**
+   * Single GREEN-failure accounting rule for both the explicit admission entry
+   * and the runtime-guarded assessment commit. The caller supplies the
+   * assessment when it is being appended in the same batch.
+   */
+  private contractFailureAdmission(
+    state: BoardState,
+    runId: string,
+    assessmentId: string,
+    obligationIds: readonly string[],
+    options: { includeAssessmentEvent: boolean; assessment?: RunAssessment },
+  ): { admissions: ContractFailureAdmission[]; events: Omit<KanbanEvent, 'seq'>[] | null } {
+    const reject = (reason: string): never => { throw new Error('contract failure admission rejected: ' + reason); };
+    const contracts = state.contracts;
+    const run = contracts?.runs.get(runId);
+    if (!run) reject('run not found');
+    const chain = state.chains.get(run!.chainId);
+    if (!chain || chain.executionContractVersion !== 2) reject('run is not bound to an execution-contract-v2 chain');
+    const task = state.tasks.get(run!.taskId);
+    if (!task || task.chainId !== run!.chainId || task.assignee !== 'd' || task.mode !== 'execute') {
+      reject('run is not bound to a D execute task in the same chain');
+    }
+    const runQualityBinding = state.runtime.qualityRunBindings.get(run!.requestId);
+    const currentRuntimeTarget = state.runtime.currentByTarget.get(runtimeTargetKey({
+      kind: 'task', chainId: run!.chainId, taskId: run!.taskId,
+    }));
+    const runQualityAttempt = runQualityBinding
+      ? state.runtime.attempts.get(runtimeAttemptKey(runQualityBinding.identity)) : undefined;
+    const runAttemptIsActive = !!runQualityBinding && !!currentRuntimeTarget && !!runQualityAttempt
+      && runQualityBinding.identity.roundId === currentRuntimeTarget.roundId
+      && runQualityBinding.identity.attemptId === currentRuntimeTarget.attemptId
+      && runQualityAttempt.status === 'active' && currentRuntimeTarget.interruptionId === null;
+    const lateBoundRun = !!runQualityBinding && !runAttemptIsActive;
+    const assessment = options.assessment ?? contracts!.assessments.get(assessmentId);
+    if (!assessment || assessment.id !== assessmentId || assessment.runId !== run!.id) {
+      reject('assessment is not bound to the recorded run');
+    }
+    if (run!.origin !== 'd-gate') reject('run origin is not d-gate');
+    if (run!.process.exitCode === null || run!.process.exitCode === 0 || run!.process.signal !== null
+      || run!.process.timedOut || run!.process.aborted || run!.process.infrastructureError !== null) {
+      reject('run is not a completed non-infrastructure failure');
+    }
+    if (canonicalDigest(run!.before) !== canonicalDigest(run!.after)
+      || run!.before.inputCoverage !== 'complete'
+      || run!.after.inputCoverage !== 'complete'
+      || [...run!.before.inputs, ...run!.after.inputs].some((input) => !input.complete)) {
+      reject('run is stale or its input coverage is incomplete');
+    }
+    const active = contracts!.active.get(run!.chainId);
+    if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(run!.policyRef)
+      || canonicalDigest(active.planRef) !== canonicalDigest(run!.planRef)) {
+      reject('run does not match the active policy and plan');
+    }
+    const plan = contracts!.plans.get(`${run!.planRef.id}:${run!.planRef.revision}`);
+    const item = plan?.body.items.find((value) => value.id === run!.itemId);
+    if (!plan || canonicalDigest(plan.ref) !== canonicalDigest(run!.planRef)
+      || canonicalDigest(plan.body.policyRef) !== canonicalDigest(run!.policyRef)
+      || !item || item.method !== 'automated'
+      || canonicalDigest(item.obligationIds) !== canonicalDigest(run!.obligationIds)) {
+      reject('run item does not match its adopted automated plan item');
+    }
+    const bindingKey = `${run!.chainId}:${run!.planRef.id}:${run!.planRef.revision}:${run!.itemId}`;
+    const binding = contracts!.obligationBindings.get(bindingKey);
+    if (assessment!.category !== 'true-test-failure' || assessment!.caseCount === 0
+      || assessment!.failureObligationIds.length === 0
+      || new Set(assessment!.failureObligationIds).size !== assessment!.failureObligationIds.length
+      ) {
+      reject('assessment does not establish one or more true failures');
+    }
+    if (assessment!.authorSessionId !== run!.sessionId) reject('assessment session does not match the persisted run session');
+    if (assessment!.producer === 'system-adapter') {
+      if (assessment!.authorTaskId !== null) reject('system-adapter assessment has an agent task identity');
+    } else if (assessment!.producer === 'agent-analysis') {
+      const authorTask = assessment!.authorTaskId ? state.tasks.get(assessment!.authorTaskId) : undefined;
+      if (!authorTask || authorTask.chainId !== run!.chainId || authorTask.id !== run!.taskId) {
+        reject('agent analysis is not associated with the D run task');
+      }
+    } else {
+      reject('assessment producer is unsupported');
+    }
+
+    const runArtifacts = new Set([
+      run!.stdout, run!.stderr, ...run!.before.inputs, ...run!.after.inputs,
+    ].map((artifact) => canonicalDigest(artifact)));
+    if (assessment!.evidenceRefs.length === 0
+      || new Set(assessment!.evidenceRefs.map((evidence) => evidence.id)).size !== assessment!.evidenceRefs.length
+      || assessment!.evidenceRefs.some((evidence) => !evidence.artifact.complete
+        || !runArtifacts.has(canonicalDigest(evidence.artifact)))) {
+      reject('assessment evidence is incomplete or not bound to the run artifacts');
+    }
+    const basisRefs = assessment!.evidenceRefs.map((evidence) => evidence.id);
+    const nextEntries = new Map<string, GreenFailureEntry>();
+    const ledger = [...contracts!.failureLedger.values()];
+    const results: ContractFailureAdmission[] = [];
+    for (const obligationId of obligationIds) {
+      if (!binding || binding.itemId !== run!.itemId || !binding.basisRefs.length
+        || !binding.obligationIds.includes(obligationId) || !run!.obligationIds.includes(obligationId)) {
+        reject('obligation is not part of the persisted plan binding');
+      }
+      if (!assessment!.failureObligationIds.includes(obligationId)) reject('assessment does not establish a true failure for ' + obligationId);
+      const window = greenWindowForRun(state, run!, obligationId);
+      const limit = window?.limit ?? contracts!.budgetLimits.get(`${run!.chainId}:${obligationId}`);
+      if (!Number.isSafeInteger(limit) || limit! <= 0) reject('frozen obligation budget limit is missing or invalid');
+      const duplicate = [...contracts!.failureLedger.values()].find(entry => entry.action === 'debit'
+        && entry.chainId === run!.chainId && entry.obligationId === obligationId && entry.runId === run!.id);
+      let entry: GreenFailureEntry;
+      if (duplicate) {
+        if (duplicate.assessmentId !== assessment!.id
+          || canonicalDigest(duplicate.basisRefs) !== canonicalDigest(basisRefs)) {
+          reject('run already has a different failure debit for this obligation');
+        }
+        entry = duplicate;
+      } else {
+        if (task!.status !== 'running' && !lateBoundRun) reject('only the active running D task may record a new failure');
+        entry = {
+          id: `debit-${canonicalDigest([run!.chainId, obligationId, run!.id])}`,
+          chainId: run!.chainId,
+          obligationId,
+          runId: run!.id,
+          action: 'debit',
+          debitId: null,
+          assessmentId: assessment!.id,
+          basisRefs,
+          correctionApprovalId: null,
+        };
+        nextEntries.set(obligationId, entry);
+        ledger.push(entry);
+      }
+      const count = window
+        ? countGreenFailuresForWindow(state, window, ledger)
+        : countTrueGreenFailures(ledger, run!.chainId, obligationId);
+      results.push({ entry, count, limit: limit!, decision: greenBudgetDecision(count, limit!) });
+    }
+    if (nextEntries.size === 0) return { admissions: results, events: null };
+    const events: Omit<KanbanEvent, 'seq'>[] = [
+      ...(options.includeAssessmentEvent
+        ? [storedContractEvent({ type: 'contract/run-assessed', chainId: run!.chainId, assessment: assessment! },
+          assessment!.producer === 'system-adapter' ? null : assessment!.authorTaskId)]
+        : []),
+      ...[...nextEntries.values()].map(entry =>
+        storedContractEvent({ type: 'contract/failure-ledger-recorded', chainId: run!.chainId, entry }, run!.taskId)),
+    ];
+    const exhausted = results.filter(value => value.decision === 'human-decision-required');
+    if (!exhausted.length) return { admissions: results, events };
+    const currentTask = state.tasks.get(run!.taskId);
+    if (!currentTask) throw new Error('contract failure admission task is unavailable');
+    const detail = 'contract true-green failure budget exhausted: ' + exhausted
+      .map(value => `${value.count}/${value.limit} for ${value.entry.obligationId}`).join(', ');
+    if (state.runtime.adoptedChains.has(run!.chainId)) {
+      if (lateBoundRun) return { admissions: results, events };
+      const target = { kind: 'task' as const, chainId: run!.chainId, taskId: run!.taskId };
+      const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+      const identity = current?.attemptId
+        ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
+          && attempt.identity.roundId === current.roundId
+          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
+        : undefined;
+      const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
+      if (!identity || identity.sessionId !== run!.sessionId || !attempt || attempt.status !== 'active'
+        || current?.interruptionId) {
+        reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
+      }
+      const verifiedIdentity = identity as RuntimeIdentity;
+      const evidenceRefs = [...assessment!.evidenceRefs.map(value => value.id),
+        ...exhausted.map(value => `quality-obligation:${value.entry.obligationId}`)];
+      const interruption: RuntimeInterruption = {
+        id: randomUUID(), identity: verifiedIdentity, target, code: 'green-limit', category: 'real-quality-failure',
+        source: 'gate', confidence: 'verified', detail, evidenceRefs,
+      };
+      events.push({
+        chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/attempt-ended',
+        payload: { identity: verifiedIdentity, outcome: 'failure', failure: { code: 'green-limit', category: 'real-quality-failure', detail }, evidenceRefs },
+        author: 'system', at: Date.now(),
+      });
+      events.push({
+        chainId: run!.chainId, taskId: run!.taskId, kind: 'runtime/interrupted',
+        payload: { ...interruption }, author: 'system', at: Date.now(),
+      });
+    } else events.push(this.blockedEvent(currentTask, detail));
+    return { admissions: results, events };
   }
 
   /** Provider-internal reader for the contract execution adapter. */
@@ -2532,6 +2552,18 @@ export class KanbanService {
           if (canonicalDigest(event.reconciliation.windowIds) !== canonicalDigest(expectedWindows)) {
             throw new Error('run reconciliation window binding changed');
           }
+        }
+        const assessedRun = event.type === 'contract/run-assessed'
+          ? state.contracts?.runs.get(event.assessment.runId)
+          : undefined;
+        if (event.type === 'contract/run-assessed' && assessedRun?.origin === 'd-gate'
+          && event.assessment.category === 'true-test-failure'
+          && event.assessment.failureObligationIds.length > 0) {
+          const admission = this.contractFailureAdmission(
+            state, event.assessment.runId, event.assessment.id, event.assessment.failureObligationIds,
+            { includeAssessmentEvent: false, assessment: event.assessment },
+          );
+          return [stored, ...(admission.events ?? [])];
         }
         return [stored];
       }, true);
@@ -2743,7 +2775,8 @@ export class KanbanService {
       metadata,
     });
     if (!decision.ok) {
-      throw new Error('contract-v2 P delivery plan is invalid: ' + decision.paths.join('; ') + '. ' + decision.nextAction);
+      throw new Error('contract-v2 P delivery plan is invalid: '
+        + decision.issues.map(issue => issue.message).join('; ') + '. ' + decision.nextAction);
     }
     if (decision.value.unchangedAdoption) return [];
     const { body, planRef, sourceRefs, ptNeeded } = decision.value;
