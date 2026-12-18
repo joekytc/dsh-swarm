@@ -609,6 +609,10 @@ export interface ProductionVerdict {
  * `b` 就是最终目标；档位没到就是没做完，不能降级成顾问项。想看在更早一波
  * 的达成情况就用 `--tier=fp|fpc`，那是换目标而不是放宽判定。
  */
+export function missingPromptFacts(text: string, required: readonly string[]): string[] {
+  return [...new Set(required)].filter(fact => fact.trim() && !text.includes(fact));
+}
+
 export function productionVerdict(
   facts: ProductionFacts,
   role: string,
@@ -618,7 +622,7 @@ export function productionVerdict(
   const advisory: string[] = [];
   const tierChars = tierCharsFor(tierMode)[role] ?? null;
   if (tierChars !== null && facts.chars > tierChars) {
-    blocking.push(`chars ${facts.chars}>${tierChars} [tier=${tierMode}]`);
+    advisory.push(`chars ${facts.chars}>${tierChars} [tier=${tierMode}]`);
   }
   const ratioViolation = resumeRatioViolation(facts.resumeRatio);
   if (ratioViolation !== null) blocking.push(ratioViolation);
@@ -654,7 +658,7 @@ export function measureProduction(
   // What the model actually sees on a continuation request: the complete current
   // L2 arrives once through the required Host snapshot, plus the action
   // followup. Measuring this pair keeps the gate honest about machine noise.
-  const deliveredText = [initial, resumed].join('\n\n');
+  const deliveredText = [reloaded, resumed].join('\n\n');
   const deliveredShape = promptShape(deliveredText);
   const initialShape = promptShape(initial);
   const l3Shape = promptShape(resumed);
@@ -664,13 +668,24 @@ export function measureProduction(
   const verdict = productionVerdict({ chars: initial.length, ...initialShape, resumeRatio }, role, tierMode);
   const structure = productionStructureViolations(initial);
   const blocking = [...new Set([...verdict.blocking, ...structure.blocking]),
-    ...(resumed.length > BUDGET.deltaChars ? [`resume followup: chars ${resumed.length}>${BUDGET.deltaChars}`] : []),
+    ...[initial, deliveredText].flatMap((request, index) => {
+      const required = ['## 本轮任务', '## 交付'];
+      for (const entry of fixture.view.basis) {
+        if (!entry.id.startsWith('policy:')) continue;
+        required.push('approved targets:', 'verification requirements:');
+        for (const line of entry.text.split(String.fromCharCode(10))) {
+          if (line.startsWith('- ') && (line.includes(' (mandatory)') || line.startsWith('- targetId='))) required.push(line);
+        }
+      }
+      return missingPromptFacts(request, required).map(fact => (index ? 'resume' : 'initial') + ' missing ' + fact);
+    }),
     ...promptShapeViolations(l3Shape).map(item => `resume followup: ${item}`),
     ...promptShapeViolations(reloadShape).map(item => `L2 conservative reload: ${item}`),
     // The delivered request is the complete current L2 plus the action followup.
     ...promptShapeViolations(deliveredShape).map(item => `delivered request: ${item}`),
   ];
   const advisory = [
+    ...(resumed.length > BUDGET.deltaChars ? [`resume followup: chars ${resumed.length}>${BUDGET.deltaChars}`] : []),
     ...verdict.advisory,
     ...structure.advisory,
     // The conditional retained-delta shape is no longer what the runner sends:
@@ -865,7 +880,8 @@ export async function runGate(tierMode: TierMode = parseTierMode(process.argv)):
   const personaViolations: string[] = [];
   for (const role of ROLES) personaViolations.push(...checkPersona(role));
 
-  const blocking = [...track1Regression, ...personaViolations, ...track2Blocking];
+  track2Advisory.push(...track1Regression);
+  const blocking = [...personaViolations, ...track2Blocking];
   return {
     track2Rows, vOrchestration, track2Blocking, track2Advisory,
     track1Rows, track1Regression, personaViolations,

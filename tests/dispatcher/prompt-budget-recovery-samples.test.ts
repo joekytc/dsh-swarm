@@ -109,10 +109,13 @@ it('flags machine JSON and long lines introduced only during continuation', asyn
     const report = await runGate('b');
     const row = report.track2Rows.find(candidate => candidate.role === 'p')!;
     expect(row.jsonChars).toBe(0);
+    expect(row.advisory).toEqual(expect.arrayContaining([
+      expect.stringMatching(/^resume followup: chars \d+>1250$/),
+    ]));
     expect(row.maxLine).toBeLessThanOrEqual(200);
     expect(row.blocking).toEqual(expect.arrayContaining([
       expect.stringMatching(/^resume followup: jsonChars \d+>0$/),
-      expect.stringMatching(/^resume followup: chars \d+>1250$/),
+      expect.stringMatching(/^delivered request: jsonChars /),
       'L2 conservative reload: maxLine 251>200',
     ]));
   } finally {

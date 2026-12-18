@@ -201,6 +201,8 @@ it.each([true, false])('sends the latest three persisted rejection exits (requir
     expect(prompt).toContain(note);
     expect(prompt).toContain(detail);
     checkRejections(prompt);
+    expect([retainedCard, prompt].join(' ')).toContain('续跑后尚未观察到正式提交');
+    expect(prompt).toContain('历史记录（非本轮结果');
 
     // Verify the same facts independently on the projection that produced the action.
     const resolved = resolveRoleContractView(state, task, true);

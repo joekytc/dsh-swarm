@@ -326,9 +326,10 @@ function issueLines(view: RoleContractView): string[] {
 function recentRejectionLines(view: RoleContractView): string[] {
   const rejections = view.recentRejections ?? [];
   if (rejections.length === 0) return [];
-  return rejections.map(rejection => {
+  return rejections.flatMap(rejection => {
     const fields = rejection.fields.length > 0 ? rejection.fields.join(', ') : 'none named';
-    return `- 第 ${rejection.attempt} 次被拒（${rejection.code}）：字段=${fields}；规则=${rejection.rule}；下一步=${rejection.nextAction}`;
+    const line = `- 第 ${rejection.attempt} 次被拒（${rejection.code}）：字段=${fields}；规则=${rejection.rule}；下一步=${rejection.nextAction}`;
+    return rejection.historical ? ['历史记录（非本轮结果，旧动作仅供核对）：', line] : [line];
   });
 }
 
@@ -493,6 +494,11 @@ function recoveryLines(view: RoleContractView, focusOwnsFacts = false, retainedC
     `- nextAction=${recovery.nextAction || 'unknown'}`,
     `- userComment=${recovery.userComment ?? 'unknown'}`,
   ];
+  if (recovery.submissionAfterResume) {
+    lines.push(recovery.submissionAfterResume === 'observed'
+      ? '- 续跑后已发现正式提交调用，按本轮结果或持久化回执对账，调用本身不代表完成。'
+      : '- 续跑后尚未观察到正式提交。上轮停因仅供复核，重启不证明已修复。核对当前证据，按本轮门禁结果判断，勿复述旧结论。');
+  }
   if (recovery.runtimeInterruption) {
     lines.push(
       `- 系统中断原因（运行事实，独立于人工续跑说明）：code=${recovery.runtimeInterruption.code}; `
@@ -976,7 +982,7 @@ function renderContract(
     ...emit('stable-w2-w3-publication', (renderView.role === 'w2' || renderView.role === 'w3') && !continuation ? [
       '',
       '### Publication tool',
-      '- 用受绑定发布工具；page_path、kb_url、digest 只取工具回执值。',
+      '- 首发可用 kanban_complete 带 content 和空 metadata 一次发布并完成。已发布则省略 content。独立发布仍用受绑定发布工具；page_path、kb_url、digest 只取工具回执值。',
     ] : []),
   ];
 

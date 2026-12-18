@@ -31,6 +31,7 @@ export interface ContentEntry {
  * gate instead of correcting the delivery.
  */
 export interface RecentRejection {
+  historical?: boolean;
   code: string;
   fields: readonly string[];
   /** The rule that rejected the delivery. */
@@ -108,6 +109,7 @@ export interface RoleContractRecovery {
    * the normal case — a continuation may carry no note at all.
    */
   continuationNote?: string | null;
+  submissionAfterResume?: 'observed' | 'not-observed';
   /** Persisted system stop fact for a runtime continuation; separate from the human note. */
   runtimeInterruption?: { id: string; code: string; category: string; detail: string } | null;
   /** Why the task was blocked. This is the block reason, not the unblock
@@ -529,7 +531,7 @@ function dItemSchema(item: VerificationItem): RoleDeliverySchema {
     analysisEvidenceRefs: nonBlankStrings(),
     methodSourceRef: {
       ...text(1),
-      description: 'Optional source-backed package.json test script used for an approved project-recommendation. The system validates and records the actual run; omit for user-requirement methods.',
+      description: 'Optional approved project method source (package.json#scripts.<test-script> or <relative>.json#methods.<name>) used for an approved project-recommendation. The system validates and records the actual run; omit for user-requirement methods.',
     },
   };
   const required = ['itemId', 'selectedFiles', 'analysisEvidenceRefs'];
@@ -1208,6 +1210,12 @@ export function validatePDeliveryAgainstDescriptor(
 }
 
 /** The W completion receipt must describe the publication recorded by the trusted writer. */
+export function publicationInputErrors(role: 'w2' | 'w3', metadata: unknown): string[] {
+  const { schema } = describeRoleDelivery(role, { phase: role, items: [], featurePushRequired: false });
+  const fields = Object.entries(schema.properties ?? {}).filter(([key]) => !schema.required?.includes(key));
+  return validateSchema({ ...schema, required: [], properties: Object.fromEntries(fields), additionalProperties: false }, metadata, 'metadata');
+}
+
 export function validatePublicationDeliveryAgainstDescriptor(
   role: 'w2' | 'w3',
   payload: unknown,
@@ -1671,10 +1679,12 @@ export function recentRejections(
   if (limit <= 0) return [];
   // Completion clears feedback, but attempt numbers span the card's lifetime.
   const pending: KanbanEvent[] = [];
+  let resumedAt = -1;
   let attempts = 0;
   for (const event of events) {
     if (event.taskId !== taskId) continue;
     if (event.kind === 'task/completed') pending.length = 0;
+    if (event.kind === 'runtime/continue-requested') resumedAt = event.seq;
     if (event.kind === 'task/completion-rejected') {
       attempts++;
       pending.push(event);
@@ -1694,6 +1704,7 @@ export function recentRejections(
       const fact = payload['failureFact'];
       const action = boundedText(payload['nextAction'], '') || (isRecord(fact) ? fact['nextAction'] : undefined);
       return {
+        ...(event.seq < resumedAt ? { historical: true } : {}),
         code: boundedText(payload['code'], 'completion-rejected'),
         fields,
         rule: boundedText(payload['reason'], 'completion rejected by the delivery gate'),

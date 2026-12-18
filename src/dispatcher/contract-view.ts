@@ -506,23 +506,21 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
   // The latest continuation request of this card carries the optional human
   // note. It is a note, not an authorization: it stays separate from the
   // system stop reason, the recovery checkpoint and the approved contract.
-  const continuation = [...state.runtime.continueReceipts.values()]
-    .filter(receipt => receipt.target.kind === 'task'
-      && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id)
-    .at(-1) ?? null;
-  // Freeze human comments at the request boundary, including after replay.
-  const stop = continuation && state.events.find(event => event.kind === 'runtime/interrupted'
-    && event.taskId === task.id && event.payload['id'] === continuation.expectedInterruptionId);
-  const resume = continuation && state.events.find(event => event.kind === 'runtime/continue-requested'
-    && event.taskId === task.id && event.payload['requestId'] === continuation.requestId);
+  const stop = state.events.findLast(event => event.kind === 'runtime/interrupted'
+    && event.taskId === task.id && event.chainId === task.chainId);
+  const resume = stop && state.events.findLast(event => event.kind === 'runtime/continue-requested'
+    && event.taskId === task.id && event.chainId === task.chainId && event.seq > stop.seq
+    && event.payload['expectedInterruptionId'] === stop.payload['id']);
+  const continuation = resume && [...state.runtime.continueReceipts.values()].find(receipt =>
+    receipt.target.kind === 'task' && receipt.target.chainId === task.chainId && receipt.target.taskId === task.id
+    && receipt.requestId === resume.payload['requestId'] && receipt.expectedInterruptionId === stop?.payload['id']);
   const notes = stop && resume ? state.events.filter(event => event.taskId === task.id
     && event.chainId === task.chainId && event.kind === 'task/commented' && event.author === 'human'
     && event.seq > stop.seq && event.seq < resume.seq).map(event => text(event.payload['body'])).filter(Boolean) : [];
   if (continuation?.continuationNote?.trim()) notes.push(continuation.continuationNote);
   const continuationNote = notes.join('\n') || null;
-  const interrupted = continuation
-    ? state.runtime.interruptions.get(continuation.expectedInterruptionId)
-    : undefined;
+  const stopId = stop?.payload['id'];
+  const interrupted = typeof stopId === 'string' ? state.runtime.interruptions.get(stopId) : undefined;
   const runtimeInterruption = interrupted
     && interrupted.target.kind === 'task'
     && interrupted.target.chainId === task.chainId
@@ -579,6 +577,10 @@ export function resolveRecoveryFacts(state: BoardState, task: Task, currentIssue
     // replaces the user comment, the block reason or the approved contract.
     continuationNote,
     ...(runtimeInterruption ? { runtimeInterruption } : {}),
+    ...(resume ? { submissionAfterResume: state.events.some(event => event.taskId === task.id
+      && event.seq > resume.seq && event.kind === 'runtime/tool-used'
+      && event.payload['tool'] === 'kanban_complete' && event.payload['dryRun'] !== true)
+      ? 'observed' as const : 'not-observed' as const } : {}),
     blockReason: block ? text(block.payload['reason'])
       : replacementArchive ? text(replacementArchive.payload['blockReason']) : null,
     unblockReason: unblock ? text(unblock.payload['reason']) : null,

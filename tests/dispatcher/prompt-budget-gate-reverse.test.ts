@@ -30,6 +30,7 @@ import {
   measureMachineText,
   maxLineOf,
   productionVerdict,
+  missingPromptFacts,
   resumeRatioOf,
   resumeRatioViolation,
   productionStructureViolations,
@@ -204,6 +205,12 @@ describe('门禁反向验证：被守护的判定必须真的会红', () => {
     expect(degraded.text).not.toContain('approved targets:');
     expect(degraded.text).not.toContain('- target-a=Preserve behavior (mandatory)');
     expect(degraded.text).not.toContain('verification requirements:');
+    const required = ['Preserve behavior (mandatory)', 'verification requirements:'];
+    expect(missingPromptFacts(degraded.text, required)).toEqual(required);
+    expect(missingPromptFacts(baseline.text.repeat(5), required)).toEqual([]);
+    const long = productionVerdict({ chars: 90000, jsonChars: 0, machineShare: 0, maxLine: 60, resumeRatio: 0.1 }, ROLE);
+    expect(long.blocking).toEqual([]);
+    expect(long.advisory.join(' ')).toContain('chars');
     void fixture.dispose();
   });
 

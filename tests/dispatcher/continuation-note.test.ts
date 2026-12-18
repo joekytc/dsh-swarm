@@ -117,6 +117,34 @@ describe('human continuation note', () => {
     expect(renderRoleContract(viewWithRecovery(recovery))).toContain('fixed config');
   });
 
+  it('expires the old continuation on a second stop and binds the next note to only its own interval', async () => {
+    const { service, target } = await fixture('obsolete direction');
+    const state = await service.snapshot();
+    const task = state.tasks.get(taskId)!;
+    const first = state.events.find(event => event.kind === 'runtime/interrupted')!;
+    const resumed = state.events.find(event => event.kind === 'runtime/continue-requested')!;
+    const second = { ...first, seq: resumed.seq + 1, payload: { ...first.payload, id:'int-2', detail:'new stop' } };
+    const interruptions = new Map(state.runtime.interruptions);
+    interruptions.set('int-2', { ...interruptions.get('int-1')!, id:'int-2', detail:'new stop' });
+    const stopped = { ...state, events:[...state.events,second], runtime:{ ...state.runtime, interruptions } };
+    const active = resolveRecoveryFacts(stopped, task)[0]!;
+    expect(active.continuationNote).toBeNull();
+    expect(active.runtimeInterruption?.id).toBe('int-2');
+    const receipts = new Map(state.runtime.continueReceipts);
+    const receipt = [...receipts.values()][0]!;
+    receipts.set('req-2', { ...receipt, requestId:'req-2', expectedInterruptionId:'int-2', continuationNote:'confirm next', target });
+    const comment = { ...second, kind:'task/commented' as const, author:'human' as const };
+    const events = [...stopped.events,
+      { ...comment, seq:second.seq+1, payload:{body:'first comment'} },
+      { ...comment, seq:second.seq+2, taskId:'other', payload:{body:'wrong card'} },
+      { ...comment, seq:second.seq+3, payload:{body:'second comment'} },
+      { ...resumed, seq:second.seq+4, payload:{...resumed.payload,requestId:'req-2',expectedInterruptionId:'int-2'} },
+      { ...comment, seq:second.seq+5, payload:{body:'later draft'} }];
+    const after = resolveRecoveryFacts({...stopped,events,runtime:{...stopped.runtime,continueReceipts:receipts}}, task)[0]!;
+    expect(after.continuationNote).toBe(['first comment','second comment','confirm next'].join(String.fromCharCode(10)));
+    expect(renderRoleContract(viewWithRecovery(after))).not.toContain('obsolete direction');
+  });
+
   it('carries the note into the resume prompt as a note', async () => {
     const { service, target } = await fixture('re-run the failing check first');
     const state = await service.snapshot();
