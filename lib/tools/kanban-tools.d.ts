@@ -1,6 +1,7 @@
 import { type WaiverAgents } from '../services/review-waiver.js';
+import { type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { KanbanService } from '../domain/kanban-service.js';
-import { type RoleContractRole } from '../domain/role-contract.js';
+import { type RoleContractRole, type RoleDeliveryContext } from '../domain/role-contract.js';
 import type { GetToolCaller } from './tool-caller.js';
 export type { ToolCaller } from './tool-caller.js';
 /**
@@ -8,8 +9,9 @@ export type { ToolCaller } from './tool-caller.js';
  * from the descriptor itself, so the tool schema and the receiving gate cannot
  * drift into two different lists.
  */
-export declare function deliveryKeyNames(role: RoleContractRole): {
+type ApprovedExtras = RoleDeliveryContext['additionalRepos'];
+export declare function deliveryKeyNames(role: RoleContractRole, additionalRepos?: ApprovedExtras): {
     names: readonly string[];
     fallbackReason: string | null;
 };
-export declare function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole): import("@deepseek-ai/dsh-tools").ToolDefinition[];
+export declare function buildKanbanTools(service: KanbanService, getCaller: GetToolCaller, getAgents?: () => WaiverAgents | undefined, role?: RoleContractRole, additionalRepos?: ApprovedExtras, publish?: (taskId: string, content: string) => Promise<unknown>, verifyPublished?: (taskId: string) => Promise<void>): ToolDefinition[];

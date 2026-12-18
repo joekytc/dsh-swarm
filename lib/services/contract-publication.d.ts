@@ -4,6 +4,7 @@ import type { BoardState, Task } from '../domain/types.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 export type PublicationPhase = 'w2' | 'w3';
 export interface PublicationWriter {
+    readonly requireExactRequest?: boolean;
     readonly baseUrl?: string;
     write(pagePath: string, content: string): Promise<{
         path: string;
@@ -20,7 +21,7 @@ export interface TrustedGitEvidence {
     branchMatchesHead: boolean;
     commitInHead: boolean;
     targetRepo: string;
-    targetBranch: string;
+    targetBranch: string | null;
     featureBranch: string;
     targetRepoBound: boolean;
     featureBranchVerified: boolean;
@@ -122,10 +123,13 @@ export declare class ContractPublicationService {
     private readonly queues;
     private readonly deps;
     constructor(deps: ContractPublicationDependencies);
+    verifyForCompletion(taskId: string, read: PublicationWriter['read']): Promise<void>;
+    private verifyReadbackSources;
     publishForTask(taskId: string, content: string, writer: PublicationWriter): Promise<PublicationResult>;
     private publishOnce;
     /** 把清单页链接写进待发布正文（V2 的 W:kb 任务）。其它任务原样返回。 */
     private withChecklistBackLink;
     private markUncertain;
+    private requireMatchingPage;
     private observeOriginal;
 }

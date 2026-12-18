@@ -99,7 +99,7 @@ export declare function readRunnerScanArtifact(store: ContractArtifactStore | un
 }>;
 /** Read-only clarification preflight. It checks the selected plan against the captured repo baseline;
  * it never installs packages, writes files, or executes the proposed test command. */
-export declare function preflightTddPlan(repoDir: string, targetBranch: string | null, rawPlan: unknown, baselineOverride?: {
+export declare function preflightTddPlan(repoDir: string, baseBranch: string | null, rawPlan: unknown, baselineOverride?: {
     ref: string;
     sha: string;
 } | null): Promise<TddPlanPreflightResult>;

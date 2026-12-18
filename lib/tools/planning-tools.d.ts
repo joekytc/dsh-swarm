@@ -36,6 +36,7 @@ export interface PlanningToolDeps {
     /** KB 双模式：local 时 checklist/learning 落本地库命名空间（wiki/queries/checklists/、wiki/synthesis/learnings/），缺省 remote。 */
     kbMode?: 'remote' | 'local';
     ownerSessionId?: string;
+    planningCacheKey?: (exec?: PlanningExecContext) => string;
     /** 斜杠命令前缀路由（单一事实源），用于 description 文案派生。 */
     prefixRoutes: PrefixRoutes;
     defaultModel?: AgentModelOptions;
@@ -44,18 +45,19 @@ export interface PlanningToolDeps {
         ref: string;
         source: 'kb' | 'temp';
         checklist: PlanningChecklist;
-    }): void;
+    }, exec?: PlanningExecContext): void;
     /** memory.enabled；false 时 planning_memory_recall 返回 disabled 提示（planning_learning_save 不受影响）。 */
     memoryEnabled?: boolean;
     /** 闸1：/plan: 捕获的当前工作区（main-session-tools 注入）；非 null 且与清单 localPath 不一致 → 阻断落库。 */
     resolveWorkspaceDir?: (exec?: PlanningExecContext) => string | null;
+    resolvePrimaryRepoDir?: (exec?: PlanningExecContext) => string | undefined;
     /** Read-only TDD check against the target repository baseline; omitted only by isolated tool tests. */
     userQuestions?: UserQuestionsLike;
     /** Host-recorded raw user message evidence; only exact later input may continue a timed-out approval. */
     runtimeUserInput?: Pick<RuntimeUserInputEvidence, 'resolveMessage'>;
     /** Session-scoped timeout continuation state; cleared when its main session is disposed. */
     policyApprovalContinuations?: PlanningPolicyApprovalContinuationStore;
-    tddPlanPreflight?: (repoDir: string, targetBranch: string | null, plan: unknown) => Promise<{
+    tddPlanPreflight?: (repoDir: string, baseBranch: string | null, plan: unknown) => Promise<{
         ok: boolean;
         code?: string;
         reason?: string;
@@ -76,9 +78,9 @@ export interface PlanningToolDeps {
     contractArtifactStore?: ContractArtifactStore;
     /** Effective contracts.v2Admission; non-closed modes require a verified EC before checklist persistence. */
     v2AdmissionMode?: () => V2AdmissionMode;
-    /** 蜂群模式分叉：main-session-tools 注入 () => planningBySession.get('session_main')?.mode ?? null。
+    /** Resolve the mode of the calling planning session.
      *  'swarm' 时 checklist_save 成功返回体附 nextStep 确认闸指引；前缀模式返回体不变。 */
-    flowMode?: () => 'swarm' | 'prefix' | null;
+    flowMode?: (exec?: PlanningExecContext) => 'swarm' | 'prefix' | null;
     /** 能力探测（澄清阶段）；缺省用真实探测，测试注入 stub。 */
     probe?: CapabilityProbe;
     /** 外部 CLI 项目本地安装；只由澄清阶段动作在人类显式同意后调用。 */

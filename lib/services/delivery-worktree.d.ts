@@ -28,6 +28,13 @@ export interface PrepareDeliveryWorktreeInput {
     targetBranch?: string;
     executionMode?: 'checkout' | 'in-repo-worktree';
     storageDir: string;
+    /**
+     * The chain workspace directory (the main agent workspace the chain was
+     * started from). Every delivery execution directory — the approved checkout,
+     * a linked worktree, or a rework's source delivery directory — must stay
+     * inside it.
+     */
+    chainWorkspaceDir: string;
     baseSha: string;
     sourceTaskId: string | null;
     /**

@@ -43,9 +43,12 @@ export declare function buildOpenspecNarrationRule(r: {
         pending: true;
     };
 }): string;
+export declare const RETIRED_PLANNING_TOOL_RECOVERY = "planning_prefetch and planning_prd_collect were retired in 0.5.4. Recovery: upgrade dsh-swarm to >=0.5.4 and clean the residual persona registration (stale installed lib or leftover persona asset). Official research flow: parent agent -> planning_research_code / planning_research_doc / planning_research_web official subagents -> parent planning_checklist_save.";
+/** Fail-closed assembly self-check: refuse a main-session tool surface that still exposes retired planning tools. */
+export declare function assertNoRetiredPlanningTools(names: readonly string[]): void;
 /** v2 主会话工具面：/plan: 捕获规划上下文（零副作用）→ planning_checklist_save 回写 → /openspec: 建链。
  *  工具面 = kanban_route + 只读 kanban 子集 + spec_card_view + planning 工具；
- *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + prefetch 子代理只读护栏双保险）。 */
+ *  无 spec_card_edit/approve、无 kanban_create/complete/block（主会话越权写由工具面裁剪 + 装配期退役自检双保险）。 */
 export declare function registerMainSessionTools(ctx: Context, configProvider: ConfigProvider, deps?: MainSessionToolsDeps): void;
 /** 需求调查子代理工具面裁剪：agent/created 时按统一身份判定裁剪继承工具面。 */
 export declare function registerPlanningChildToolScope(ctx: Context): void;

@@ -31,7 +31,8 @@ export interface RuntimeQuiescenceHost {
     agents: {
         get(id: string): RuntimeQuiescenceAgent | undefined;
         list(): RuntimeQuiescenceAgent[];
-        isOwnedBy(id: string, owner: RuntimeQuiescenceAgent): boolean;
+        /** Hosts before subagents.rootOf; optional while the current API is present. */
+        isOwnedBy?(id: string, owner: RuntimeQuiescenceAgent): boolean;
     };
     terminals?: {
         list(owner: RuntimeQuiescenceAgent): RuntimeQuiescenceTerminal[];
@@ -55,6 +56,8 @@ export interface RuntimeQuiescenceHost {
         drainChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
         drainContinuableChildren?(parent: RuntimeQuiescenceAgent, childIds: readonly string[]): Promise<void>;
         listDescendants(rootSessionId: string): Promise<RuntimeQuiescenceDescendant[]>;
+        /** Current Host API: top-level live tree root, or UNAUTHORIZED for an inaccessible candidate. */
+        rootOf?(agent: RuntimeQuiescenceAgent): RuntimeQuiescenceAgent;
     };
 }
 export interface RuntimeHostQuiescenceOptions {

@@ -19,6 +19,7 @@ export interface MemoryIndexEntry {
 export declare function buildMemoryIndexBlock(entries: MemoryIndexEntry[]): string | null;
 export declare function weightedRank<T>(items: T[], scoreOf: (t: T) => number, timeOf: (t: T) => number): T[];
 export declare function buildRepoSlug(workspaceDir: string): string;
+export declare function chainRepoSlug(state: BoardState, chainId: string, workspaceDir: string): string;
 export type { BoardState };
 /** 机械提取四类信号（事件流/投影，禁 LLM 猜测），渲染紧凑 markdown。
  *  头部带信号统计（判据 A 准入：累计 ≥2 次才可沉淀犯错教训，模型不用自己数）。 */

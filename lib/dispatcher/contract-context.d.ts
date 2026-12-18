@@ -41,7 +41,7 @@ export declare function effectiveRequiredKeys(schema: RoleDeliverySchema): strin
  * 移到静态层后模型照样在系统提示里拿到这条禁令，而 L2 只留本卡事实
  * （repoDir / worktreeDir / branch / baseSha 仍在锚点里）。
  */
-export declare const D_WORKTREE_SCOPE_RULE = "- \u7F16\u8F91\u3001\u6D4B\u8BD5\u3001Git \u64CD\u4F5C\u4EC5\u9650\u7ED1\u5B9A\u5DE5\u4F5C\u6811\uFF1B\u4E0D\u5F97\u521B\u5EFA\u3001\u9009\u62E9\u6216\u62A5\u544A\u5176\u4ED6\u5DE5\u4F5C\u6811\u3002";
+export declare const D_WORKTREE_SCOPE_RULE = "- \u7F16\u8F91\u3001\u6D4B\u8BD5\u3001Git \u64CD\u4F5C\u4EC5\u9650\u7ED1\u5B9A\u5DE5\u4F5C\u6811\uFF1B\u4E0D\u5F97\u521B\u5EFA\u3001\u9009\u62E9\u6216\u62A5\u544A\u5176\u4ED6\u5DE5\u4F5C\u6811\u3002\u9010\u4ED3\u4F7F\u7528\u5BF9\u5E94 worktreeDir\uFF0C\u547D\u4EE4\u6307\u5B9A workdir \u6216 git -C\uFF0C\u9A8C\u8BC1 cwd \u76F8\u5BF9\u8BE5\u4ED3\u3002";
 export interface RoleContractRenderOptions {
     /** True for a followup round on the same card: stable blocks are not replayed. */
     resume?: boolean;

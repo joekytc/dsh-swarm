@@ -1,5 +1,13 @@
 import { type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
 import type { BoardState } from './types.js';
+export type ReviewDeliveryTarget = Readonly<{
+    commit: string;
+    worktree: string;
+    branch: string;
+}>;
+export declare function reviewDeliveryCommit(metadata: Record<string, unknown> | undefined, repoIndex: number): string | null;
+/** Resolve one repository's complete delivered checkout from the canonical D handoff. */
+export declare function reviewDeliveryTarget(metadata: Record<string, unknown> | undefined, repoIndex: number): ReviewDeliveryTarget | null;
 export declare function normalizedReviewCodeDigest(code: CodeState): string;
 /** The latest persisted run in event order is a recorded fact, not a live filesystem proof. */
 export declare function latestRecordedCodeDigest(state: BoardState, taskId: string): string | null;

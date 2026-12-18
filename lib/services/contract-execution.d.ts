@@ -33,18 +33,19 @@ export interface ContractExecutionDependencies {
     commit(event: ContractEvent, guard: ContractExecutionCommitGuard): Promise<boolean>;
     /** Authenticated action and actor from host invocation context; receives no request/body arguments. */
     trustedEntry(): Promise<ContractExecutionEntry | null>;
-    /** Return an already-canonical absolute path owned by this task. */
-    resolveWorktree(request: RunRequest): Promise<string | null>;
+    /** Resolve the approved repository selected by the request's plan item and its canonical task worktree. */
+    resolveWorktree(request: RunRequest, item?: VerificationItem): Promise<ResolvedWorktree | string | null>;
     /** Verify repository, branch and worktree ownership against the actual task binding. */
     verifyWorktree(input: {
         request: RunRequest;
+        item?: VerificationItem;
         repo: CodeState['repo'];
         worktreeDir: string;
     }): Promise<boolean>;
     /** Resolve patterns/discovery and reject paths that fail the worktree boundary checks. */
     resolveSelection(item: VerificationItem, requested: readonly string[]): Promise<readonly string[]>;
     /** Resolve every immutable plan source to the exact content-addressed artifact. */
-    resolveSources(refs: readonly string[]): Promise<ReadonlyMap<string, ArtifactRef>>;
+    resolveSources(refs: readonly string[], item?: VerificationItem, issue?: (ref: string, stage: string) => void): Promise<ReadonlyMap<string, ArtifactRef>>;
     /** Read-only input manifest snapshot; must include selected/new tests and declared source/config/lock inputs. */
     snapshot(input: {
         phase: 'before' | 'after';
@@ -55,6 +56,8 @@ export interface ContractExecutionDependencies {
         selectedFiles: readonly string[];
         sourceArtifacts: readonly ArtifactRef[];
         worktreeDir: string;
+        repo: CodeState['repo'];
+        branch: string;
     }): Promise<CodeState>;
     exec: ShellRunExec | null;
     artifacts: ContractArtifactStore;
@@ -66,6 +69,11 @@ export interface ContractExecutionDependencies {
     } | null>;
     now(): number;
     createId(): string;
+}
+export interface ResolvedWorktree {
+    worktreeDir: string;
+    repo: CodeState['repo'];
+    branch: string;
 }
 export interface ManagedContractExecution extends ContractExecution {
     /** Abort only executions owned by this service and await their result projections. */
@@ -91,8 +99,7 @@ export interface ManagedContractExecution extends ContractExecution {
     }): Promise<OperationResult<RunRecord>>;
 }
 export declare function codeStateInputDigest(state: Omit<CodeState, 'inputDigest'>): string;
-/** The argv actually executed: the declared runner followed by its arguments. */
-export declare function executionArgv(runner: string | null, argv: readonly string[]): string[];
+export { executionArgv } from '../domain/contract-policy.js';
 /** Serialize argv to the host's documented bash command string without exposing shell metacharacters. */
 export declare function quoteShellArgv(argv: readonly string[]): string;
 export declare function createContractExecution(dependencies: ContractExecutionDependencies): ManagedContractExecution;

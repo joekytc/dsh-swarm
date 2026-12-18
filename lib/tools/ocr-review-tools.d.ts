@@ -24,8 +24,8 @@ export interface OcrProgressEvent {
     bytes: number;
 }
 /** 构造 ocr_review 工具定义（defineTool 返回形态，与 kanban-tools 一致）。
- *  deps.cwd = 会话工作目录兜底注入（测试/特殊宿主）；生产不注入——目标仓库只来自
- *  repo 参数或 exec.agent.session.header.cwd，绝不隐式用插件进程 cwd（非仓库）。 */
+ *  deps.cwd = bound primary delivery worktree（DT）或测试显式目录；生产由角色装配
+ *  从父 D anchor 解析。优先级：repo 参数 → deps.cwd → 会话 header.cwd；绝不回退插件进程 cwd。 */
 export declare function buildOcrReviewTool(deps: {
     runOcrFn?: typeof runOcr;
     probeFn?: typeof probeOcr;

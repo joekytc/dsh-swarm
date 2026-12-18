@@ -19,6 +19,7 @@ export interface ContentEntry {
  * gate instead of correcting the delivery.
  */
 export interface RecentRejection {
+    historical?: boolean;
     code: string;
     fields: readonly string[];
     /** The rule that rejected the delivery. */
@@ -91,6 +92,7 @@ export interface RoleContractRecovery {
      * the normal case — a continuation may carry no note at all.
      */
     continuationNote?: string | null;
+    submissionAfterResume?: 'observed' | 'not-observed';
     /** Persisted system stop fact for a runtime continuation; separate from the human note. */
     runtimeInterruption?: {
         id: string;
@@ -276,7 +278,9 @@ export declare const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema;
 /** Descriptor-bound P validation shared by completion tooling and production receivers. */
 export declare function validatePDeliveryAgainstDescriptor(payload: unknown, context: RoleDeliveryContext): string[];
 /** The W completion receipt must describe the publication recorded by the trusted writer. */
+export declare function publicationInputErrors(role: 'w2' | 'w3', metadata: unknown): string[];
 export declare function validatePublicationDeliveryAgainstDescriptor(role: 'w2' | 'w3', payload: unknown, record: PublicationRecord | null, taskId: string): string[];
+export declare function validateAdditionalRepoReviews(payload: Record<string, unknown>, context: DeliveryContext): string[];
 /** Receives descriptor-bound P/D/PT/DT deliveries and applies the shared role rules. */
 export declare function validateV2RoleDelivery(role: V2ReceivingRole, payload: unknown, context: RoleDeliveryContext): string[];
 export declare function describeRoleDelivery(role: RoleContractRole, context: RoleDeliveryContext): DeliveryDescriptor;
@@ -290,7 +294,7 @@ export declare function describeRoleDelivery(role: RoleContractRole, context: Ro
  */
 export declare function buildDeliverySkeleton(role: RoleContractRole, context: RoleDeliveryContext, descriptor: DeliveryDescriptor): Readonly<Record<string, unknown>>;
 /**
- * The last few completion rejections of one task, newest first.
+ * Unresolved completion rejections of one task, newest first.
  *
  * A rejection only existed as an event, so the rejected role had to re-derive
  * why it was refused from its own transcript. The projection pairs the rule

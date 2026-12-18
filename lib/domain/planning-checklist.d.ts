@@ -43,6 +43,21 @@ export interface PlanningClarification {
     evidence?: DecisionEvidence[];
     requirementConfirmation?: RequirementConfirmation;
 }
+export interface PlanningTargetRepo {
+    path: string;
+    role: 'primary' | 'additional';
+    baseBranch: string;
+    baselineSha: string | null;
+    targetBranch: string;
+    mergeTarget?: string | null;
+    executionDir?: string;
+    runner?: {
+        runner: string;
+        source: string;
+        command: readonly string[];
+    };
+    dirtyFiles?: readonly string[];
+}
 export interface PlanningChecklist {
     /** Unapproved persisted planning data; never executable without explicit confirmation. */
     status?: 'draft';
@@ -53,6 +68,10 @@ export interface PlanningChecklist {
     requirementName?: string | null;
     spec: SpecCardSections;
     manifest: PrefetchManifest;
+    /** Planning-research target repositories. First entry is the primary repo; remainders are additional deliveries. */
+    targetRepoPaths?: readonly string[];
+    /** Explicit per-repository branch decisions; legacy checklists may omit it. */
+    targetRepos?: readonly PlanningTargetRepo[];
     clarifications: PlanningClarification[];
     doubts: Array<{
         q: string;
@@ -68,8 +87,7 @@ export interface PlanningChecklist {
     prdCollection: PrdCollectionEntry[];
     placeholders?: PlaceholderEntry[];
     greenfield?: boolean;
-    /** 目标分支（diff 反证基准与合入目标以它为准）：P 产出、human approve 时确认。
-     *  可选；空/缺省=未声明（闸门回落 D 卡 body 的 TARGET_BRANCH 解析）。 */
+    /** 旧格式交付分支；与 targetRepos[0].targetBranch 同时存在时必须一致。 */
     targetBranch?: string;
     /** User-approved execution isolation. Defaults to checkout when omitted. */
     executionMode?: 'checkout' | 'in-repo-worktree';
@@ -144,6 +162,10 @@ export declare function validRequirementConfirmation(value: unknown): value is R
  * require exactly one unique positive typed decision.
  */
 export declare function checklistMatchesRequest(checklist: PlanningChecklist, requestText: string): ChecklistMatchResult;
+/** Resolve the delivery branch without writing a legacy mirror into the checklist. */
+export declare function resolveChecklistDeliveryBranch(checklist: PlanningChecklist): string | null;
+/** Resolve the approved baseline branch, falling back only for legacy checklists. */
+export declare function resolveChecklistBaseBranch(checklist: PlanningChecklist): string | null;
 /** Canonical object shape is shared by save, page serialization and identity digesting. */
 export declare function canonicalChecklistSnapshot(checklist: PlanningChecklist): PlanningChecklist;
 /** The page machine payload always materializes targetBranch:null for an undeclared branch. */
@@ -165,7 +187,7 @@ export declare function validateChecklistBranchAssembly(checklist: PlanningCheck
 /** Source ids that can be referenced by an approved planning policy; only values present in this checklist are returned. */
 export declare function collectPlanningSourceRefs(checklist: PlanningChecklist): string[];
 /** Check an untrusted policy candidate against source-backed planning fields without inventing missing values. */
-export declare function validatePolicyCandidateForChecklist(raw: unknown, checklist: PlanningChecklist, repoDir: string, baselineSha?: string | null): string[];
+export declare function validatePolicyCandidateForChecklist(raw: unknown, checklist: PlanningChecklist, repoDir: string, baselineSha?: string | null, additionalBaselines?: readonly (string | null)[]): string[];
 /** 闸2 禁词表：澄清答案中指代不明的缩写；宁窄后扩，避免误伤正常表述。 */
 export declare const FORBIDDEN_SHORTHANDS: string[];
 /** 整段近似缩写判定：只看短答案，命中禁词即拒。 */

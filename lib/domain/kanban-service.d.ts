@@ -7,6 +7,7 @@ import { type FailureFact } from './failure-fact.js';
 import { type TransportCoercion } from './transport-coercion.js';
 import { type TddPlanV1 } from './tdd-plan.js';
 import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type DocsVerificationRecord, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
+import { closeoutBinding } from './contract-policy.js';
 import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
 import { type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
 import { type PlanningPrefetchFacts } from './planning-facts.js';
@@ -71,6 +72,10 @@ export interface CompletionPreflightIssue {
     owner: string;
 }
 export interface CompletionPreflightResult {
+    readiness?: 'ready' | 'not-ready' | 'requires-execution';
+    observedFingerprint?: string;
+    checked?: string[];
+    pendingChecks?: string[];
     taskId: string;
     role: Role;
     mode: TaskMode;
@@ -187,8 +192,7 @@ export declare class KanbanService {
      * this chain.
      */
     private verifiedNoCodeChangeDelivery;
-    /** The current head commit of a worktree, or null when it cannot be read. */
-    private currentHeadShaOf;
+    private unchangedSourceTree;
     /** Human-facing classification. Unknown reasons stay unknown instead of being guessed. */
     private blockDiagnosis;
     /** All system-issued blockers share one persisted diagnosis shape. */
@@ -198,6 +202,7 @@ export declare class KanbanService {
     /** Abandonment keeps the old card as a historical record and returns a
      *  structured recovery entry for the replacement's first prompt. */
     private abandonedArchiveEvent;
+    private refreshProjection;
     /** Execution guards require a synchronous read of persisted task state. */
     snapshotSync(): BoardState;
     /**
@@ -514,6 +519,7 @@ export declare class KanbanService {
         approvedPolicy?: ApprovedPolicy;
         runtimePolicySnapshot?: RuntimePolicySnapshot;
         signal?: AbortSignal;
+        beforeCreate?: () => Promise<void>;
     }, actor: Actor): Promise<Chain>;
     findV2AcceptanceChain(binding: V2AcceptanceBinding): Chain | null;
     findPlanningApprovalChain(approval: PlanningPolicyReceipt, state?: BoardState): Chain | null;
@@ -631,7 +637,7 @@ export declare class KanbanService {
     /** Reserve a real ToolExecution.callId against the current active attempt before its body runs. */
     recordRuntimeToolUse(identityInput: RuntimeIdentity, useInput: RuntimeToolUse): Promise<RuntimeToolUseAdmission>;
     /** Persist dispatch and final outcomes separately; a late result remains attached to its original attempt. */
-    recordRuntimeToolResult(identityInput: RuntimeIdentity, callId: string, stage: 'dispatch' | 'final', outcome: RuntimeToolResult['outcome'], stableCode: string | null, evidenceRefs?: string[]): Promise<void>;
+    recordRuntimeToolResult(identityInput: RuntimeIdentity, callId: string, stage: 'dispatch' | 'final', outcome: RuntimeToolResult['outcome'], suppliedCode: string | null, evidenceRefs?: string[]): Promise<void>;
     /** Derive quality scope only from a persisted GREEN-limit interruption and current approved plan. */
     runtimeQualityScopeForInterruption(targetInput: RuntimeTarget, interruptionId: string): string[];
     /** Persist a verified blocker and settle its reserved/active runtime attempt atomically. */
@@ -700,20 +706,15 @@ export declare class KanbanService {
         boundTaskId?: string;
     }): Promise<Record<string, unknown>>;
     private completeTaskOnce;
-    /** W3 收尾后进入人工合入确认；没有 D feature branch 的旧链显式跳过合入并完成。 */
+    /** A rework leaves more than one terminal delivery. Use the same accepted lineage as W3. */
+    private closeoutDelivery;
+    /** Request closeout for the reviewed delivery, never an earlier superseded commit. */
     requestChainMerge(chainId: string): Promise<KanbanEvent>;
     /** 人工确认合入（reason 入事件流）；状态保持 awaiting，执行器成功后另发 chain/completed。 */
     confirmMerge(chainId: string, reason: string, actor: Actor): Promise<KanbanEvent>;
     /** 合入已由 dispatcher 验证成功，完成等待确认的链。 */
     completeChainMerge(chainId: string): Promise<KanbanEvent>;
-    recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: {
-        repoDir: string;
-        targetBranch: string;
-        featureBranch: string;
-        worktreeDir: string;
-        deliveryCommit: string;
-        originDigest: string;
-    }, evidenceDigest?: string): Promise<KanbanEvent>;
+    recordCloseoutStage(chainId: string, taskId: string, stage: 'audit-verified' | 'intent' | 'remote-uncertain' | 'remote-verified' | 'workspace-synced' | 'cleanup-completed', binding: ReturnType<typeof closeoutBinding>, evidenceDigest?: string): Promise<KanbanEvent>;
     /** 链完成验收核对发警告（仅 system/dispatcher 可发）；只记录审计视图，不改变链状态。 */
     auditWarning(chainId: string, evidence: AuditEvidence[], actor: Actor): Promise<KanbanEvent>;
     /** 用户确认产物归属（仅 human，GUI confirm-audit action）；最终汇报仍须等 chain/completed。 */

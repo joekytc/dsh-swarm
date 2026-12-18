@@ -54,6 +54,7 @@ export interface StructuredReportFacts {
  * A runner that printed no summary line produced no report; that is an
  * "unknown" outcome, never a pass.
  */
+export declare function hasTapEnvelope(output: string): boolean;
 export declare function parseRunnerSummary(output: string): StructuredReportFacts;
 /**
  * Decide the verdict for one structured verification report.
@@ -70,4 +71,4 @@ export declare function decideVerificationVerdict(report: StructuredReportFacts)
  * prose is deliberately not part of the parse, so ordinary output text can
  * never decide the verdict on its own.
  */
-export declare function parseStructuredReport(output: string, protocol: 'vitest-json' | 'jest-json' | 'tap'): StructuredReportFacts;
+export declare function parseStructuredReport(output: string, protocol: 'vitest-json' | 'jest-json' | 'tap' | 'junit-xml'): StructuredReportFacts;

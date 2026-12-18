@@ -1,5 +1,5 @@
 import type { BoardState, Chain, Handoff, Role, TaskMode } from './types.js';
-import type { ArtifactRef, OperationResult, PendingPublicationRecord, PublicationRecord, ReviewResult, VerificationItem } from './execution-contract.js';
+import type { ArtifactRef, OperationResult, PendingPublicationRecord, PublicationRecord, RepoBinding, ReviewResult, VerificationItem } from './execution-contract.js';
 import type { RoleContractView } from './role-contract.js';
 export interface DeliveryContext {
     phase: RoleContractView['role'];
@@ -7,6 +7,17 @@ export interface DeliveryContext {
     featurePushRequired: boolean;
     /** Affirmative binding derived from trusted chain protocol/recovery state; never read from a delivery payload. */
     fallbackEvidenceRequired?: true;
+    /** Approved additional repositories from the active policy; dispatcher supplies canonical strings. */
+    additionalRepos?: readonly RepoBinding[];
+    /** Canonical D runtime worktrees in policy order; null means no matching anchor. */
+    deliveryWorktrees?: {
+        primary: string | null;
+        additional: readonly (string | null)[];
+    };
+    /** Persisted handoff entries of the resolved D target, never supplied by DT. */
+    currentAdditionalDeliveries?: readonly unknown[];
+    /** Injected dispatcher path canonicalizer; the domain layer never imports node:* or calls realpath. */
+    canonicalizeRepoDir?: (input: string) => string;
 }
 export interface DelegationPackage {
     id: string;

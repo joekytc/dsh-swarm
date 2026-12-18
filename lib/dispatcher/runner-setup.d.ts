@@ -8,7 +8,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { Task } from '../domain/types.js';
+import type { BoardState, Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
 import { type SetupAgent } from './session-identity.js';
 import { type RuntimeActivationContext, type RuntimeIdentity } from '../domain/runtime-execution.js';
@@ -20,6 +20,7 @@ export declare function bindRuntimeActivation(agent: object, identity: RuntimeId
 export declare function installRoleContractSection(agent: object | undefined, role: RoleContractRole | 'w'): Promise<string | undefined>;
 /** Setup can be skipped for a live session; verify an untracked incarnation through its own context. */
 export declare function roleContractFallbackFor(agent: object, role: RoleContractRole | 'w'): Promise<string | undefined>;
+export declare function completionContextDigest(digest: string, state: BoardState, task: Task, boundDir: string | undefined, args: Readonly<Record<string, unknown>> | undefined): Promise<string>;
 /** runTask 内 setup 闭包的工厂形态：闭包体逐字承自 agent-runner（技术注释一字不动），
  *  服务经 deps 注入（原 this.ctx/kanban/wiki/configProvider）、外捕变量经 scope 注入；
  *  guard 注册顺序 = 契约：PT/DT 或 P/W 护栏成功后才标记角色组合，git 凭据最后。 */

@@ -1,4 +1,5 @@
-import type { Role, TaskMode } from './types.js';
+import type { BoardState, Role, TaskMode } from './types.js';
+import type { RepoBinding } from './execution-contract.js';
 import { type ReviewTarget } from './execution-contract.js';
 export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/policy-upgraded", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
 export type RuntimeEventKind = typeof RUNTIME_EVENT_KINDS[number];
@@ -425,7 +426,8 @@ export interface RuntimeIndex {
     interruptions: Map<string, RuntimeInterruption>;
     continueReceipts: Map<string, RuntimeContinueReceipt>;
     phaseCards: Map<string, RuntimePhaseCardReceipt>;
-    deliveryAnchors: Map<string, RuntimeDeliveryAnchor>;
+    /** Anchors for one D task, ordered by the approved repository binding order. */
+    deliveryAnchors: Map<string, readonly RuntimeDeliveryAnchor[]>;
     toolUses: Map<string, BoundRuntimeToolUse>;
     toolResults: Map<string, BoundRuntimeToolResult>;
     launches: Map<string, RuntimeLaunch>;
@@ -436,9 +438,42 @@ export interface RuntimeIndex {
     completionIntents: Map<string, RuntimeCompletionIntent>;
     finalization: Map<string, RuntimeFinalization>;
 }
-export type RuntimeIndexWire = {
-    [Key in keyof RuntimeIndex]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
+type RuntimeIndexWireMap = {
+    [Key in Exclude<keyof RuntimeIndex, 'deliveryAnchors'>]: RuntimeIndex[Key] extends Map<string, infer Value> ? Array<[string, Value]> : never;
 };
+export type RuntimeIndexWire = RuntimeIndexWireMap & {
+    /**
+     * Current wire protocol: one per-task anchor array. Legacy snapshots may still
+     * carry a single anchor object for a task; runtimeIndexFromWire normalizes it.
+     */
+    deliveryAnchors: Array<[string, readonly RuntimeDeliveryAnchor[] | RuntimeDeliveryAnchor]>;
+};
+export declare function deliveryAnchorsForTask(runtime: Pick<RuntimeIndex, 'deliveryAnchors'>, taskId: string): readonly RuntimeDeliveryAnchor[];
+export declare function deliveryAnchorForRepo(runtime: Pick<RuntimeIndex, 'deliveryAnchors'>, taskId: string, repoDir: string, sameRepo?: (left: string, right: string) => boolean): RuntimeDeliveryAnchor | undefined;
+export declare function missingApprovedDeliveryAnchorRepoDirs(anchors: readonly RuntimeDeliveryAnchor[], approvedRepoDirs: readonly string[]): string[];
+export type DeliveryAnchorSetIssue = {
+    code: 'anchor-missing-for-repo';
+    missingRepoDirs: string[];
+    message: string;
+} | {
+    code: 'anchor-set-binding-mismatch';
+    missingRepoDirs: [];
+    message: string;
+};
+/** Validate the persisted anchor set against the task binding and every approved repository. */
+export declare function deliveryAnchorSetIssue(input: {
+    anchors: readonly RuntimeDeliveryAnchor[];
+    chainId: string;
+    taskId: string;
+    approvedRepoDirs: readonly string[];
+    target?: RuntimeTarget;
+    sessionId?: string;
+}): DeliveryAnchorSetIssue | null;
+/** Resolve all multi-repository sources before binding any rework anchor. Replay uses the same evidence as dispatch. */
+export declare function resolveReworkSources(state: Pick<BoardState, 'tasks' | 'runtime' | 'handoffs'>, chainId: string, sourceTaskId: string, bindings: readonly RepoBinding[], candidate?: RuntimeDeliveryAnchor): ReadonlyMap<string, {
+    anchor: RuntimeDeliveryAnchor;
+    commit: string;
+}>;
 export declare function emptyRuntimeIndex(): RuntimeIndex;
 export declare function runtimeIndexToWire(index: RuntimeIndex): RuntimeIndexWire;
 export declare function runtimeIndexFromWire(wire: RuntimeIndexWire): RuntimeIndex;

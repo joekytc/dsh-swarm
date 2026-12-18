@@ -16,6 +16,7 @@ export declare function worktreeEntries(output: string): WorktreeEntry[];
 export declare function branchCheckedOut(git: GitRun, repoDir: string, branch: string): boolean;
 export declare function remoteBranchExists(git: GitRun, repoDir: string, branch: string, remote: string): boolean;
 export declare function canonical(path: string): string;
+export declare function samePath(left: string, right: string): boolean;
 export declare function commonGitDir(path: string, git: GitRun): string;
 /** 解析 porcelain 输出中的路径与状态条目（重命名/复制条目同时给出原路径）。 */
 export declare function statusPaths(status: string): string[];

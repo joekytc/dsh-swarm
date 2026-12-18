@@ -11,6 +11,8 @@ export interface PlanningStartProof {
     approvalDigest: string;
     artifactIdentity: string;
     answeredAt: number;
+    worktreeMoves?: Readonly<Record<string, string>>;
+    workspaceDir?: string;
 }
 /** A model-supplied object cannot authorize a second approval scope. */
 export declare function matchesPlanningStart(proof: PlanningStartProof | undefined, binding: V2AcceptanceRequestBinding): boolean;
@@ -21,6 +23,7 @@ export declare function requestPlanningStart(input: {
     sessionId: string;
     policyCandidate: PolicyBody;
     impact: unknown;
+    workspaceDir?: string;
     store: ContractArtifactStore;
     userQuestions?: UserQuestionsLike;
     execution?: {
@@ -38,10 +41,16 @@ export declare function requestPlanningStart(input: {
     userFeedback?: string;
 }>;
 /** Reconstruct trusted in-memory start evidence only after immutable approval readback. */
-export declare function verifyPlanningStart(input: {
+interface PlanningStartInput {
     store: ContractArtifactStore;
     startRef: ArtifactRef;
     checklist: PlanningChecklist;
     checklistRef: string;
     sessionId: string;
-}): Promise<PlanningStartProof | null>;
+}
+export declare function verifyPlanningStart(input: PlanningStartInput): Promise<PlanningStartProof | null>;
+/** Only successful checks issue a proof. Failure labels never contain storage errors or approval data. */
+export declare function inspectPlanningStart(input: PlanningStartInput): Promise<PlanningStartProof | {
+    failure: string;
+}>;
+export {};

@@ -61,6 +61,8 @@ export declare function requestV2ChainAcceptance(input: {
         agent?: unknown;
         signal?: AbortSignal;
     };
+    /** Human-readable per-repository display for the approval card; never persisted in the binding or receipt. */
+    repositoryDetails?: readonly string[];
     /** Issued only after an actual combined checklist/start decision is read-back verified. */
     startApproval?: PlanningStartProof;
 }): Promise<V2ChainAcceptanceResult>;

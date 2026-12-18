@@ -1,7 +1,8 @@
 import { type TddPlanV1 } from '../domain/tdd-plan.js';
 import { type ApprovalReceipt, type ArtifactRef, type ContractArtifactStore, type PlanningPolicyReceipt, type PolicyBody, type Versioned } from '../domain/execution-contract.js';
 import { type PlanningChecklist } from '../domain/planning-checklist.js';
-import { type RunnerScanArtifactRecord } from './tdd-plan-preflight.js';
+import { type CapabilityAction, type CapabilitySnapshot } from '../domain/capability.js';
+import { type RunnerScanArtifactRecord, type TddPlanPreflightResult } from './tdd-plan-preflight.js';
 import type { RuntimeUserMessageProof } from './runtime-user-input.js';
 export type TddPlanConfirmationContext = {
     kind: 'checklist';
@@ -191,8 +192,21 @@ export type PlanningPolicyApprovalResult = {
     ok: false;
     reason: 'service-unavailable' | 'artifact-store-unavailable' | 'caller-unresolved' | 'declined' | 'timeout' | 'cancelled' | 'invalid-answer' | 'store-failed' | 'invalid-continuation';
 };
+type PlanningApprovalImpact = {
+    tddPlan: TddPlanV1 | null;
+    tddPreflight: TddPlanPreflightResult | null;
+    runnerScanArtifact: {
+        ref: ArtifactRef;
+        record: RunnerScanArtifactRecord;
+    } | null;
+    capabilities: CapabilitySnapshot;
+    capabilityActions: CapabilityAction[];
+    targetBranch: string | null;
+};
 export declare function diffPlanningPolicies(base: PolicyBody | undefined, candidate: PolicyBody): PlanningPolicyDeltaEntry[];
 export declare function diffPlanningChecklistSupplements(base: PlanningChecklist | undefined, candidate: PlanningChecklist): PlanningChecklistSupplementEntry[];
+export declare function formatApprovedRepoBlock(policy: PolicyBody, checklist: PlanningChecklist | undefined): string[];
+export declare function formatPlanningPolicyApprovalCard(policy: PolicyBody, request: PlanningPolicyApprovalRequest, candidateDigest: string, impact: PlanningApprovalImpact): string;
 /** Creates a planning receipt only after the injected question service returns the exact affirmative answer.
  * The approval ref is an opaque serialization of the injected store's ArtifactRef; no filesystem layout is assumed. */
 export declare function requestPlanningPolicyApproval(request: PlanningPolicyApprovalRequest): Promise<PlanningPolicyApprovalResult>;
@@ -238,3 +252,4 @@ export declare function requestTddPlanConfirmation(userQuestions: UserQuestionsL
     agent?: unknown;
     signal?: AbortSignal;
 }): Promise<TddPlanConfirmationResult>;
+export {};
