@@ -25,6 +25,7 @@ import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { logToDispatcherLog } from '../dispatcher/dispatcher-log.js';
 import { acceptanceIssuesActionDigest, acceptancePassActionDigest } from '../domain/human-acceptance.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
+import { completionPreflightRequiresAuthoritativeGate } from '../domain/kanban-service.js';
 
 interface WebRouteLike {
   kind: 'exact' | 'prefix';
@@ -823,6 +824,17 @@ export function registerKanbanHttp(
                 }, 'human', { recordRejection: body.dryRun !== true });
                 if (body.dryRun === true) { json(res, 200, preflight); return; }
                 if (!preflight.ok) {
+                  if (completionPreflightRequiresAuthoritativeGate(preflight)) {
+                    try {
+                      await provider.service.completeTask(t, {
+                        summary, metadata: body.metadata ?? {}, completedAt: Date.now(),
+                      }, 'human');
+                    } catch (error) {
+                      json(res, 409, { error: String(error instanceof Error ? error.message : error), preflight });
+                      return;
+                    }
+                    break;
+                  }
                   json(res, 422, { ...preflight, error: 'completion preflight failed' });
                   return;
                 }

@@ -1416,6 +1416,44 @@ describe('kanban HTTP bridge', () => {
       expect((await postAction(route, { type: 'archive' })).body.error).toContain('taskId required');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+
+  it('sends an authoritative preflight failure through the formal receiver instead of downgrading to 422', async () => {
+    const task = {
+      id: 'd-authoritative', chainId: 'chain-authoritative', title: 'D', body: '', assignee: 'd',
+      status: 'running', mode: 'execute', priority: 1, parents: [], children: [], createdBy: 'v',
+      attempts: 0, heartbeats: [], sessionId: 'kbn-d-authoritative', reworkOfTaskId: null,
+      resumeSessionId: null, reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+    };
+    const state = {
+      chains: new Map([['chain-authoritative', { id: 'chain-authoritative', status: 'executing', executionContractVersion: 2 }]]),
+      tasks: new Map([[task.id, task]]),
+      runtime: { adoptedChains: new Map() },
+    };
+    const preflight = {
+      ok: false, taskId: task.id, role: 'd', mode: 'execute', readiness: 'not-ready',
+      errors: [{
+        layer: 'descriptor', path: 'metadata.tdd', expected: 'a valid tdd delivery',
+        actual: 'missing', fix: 'Correct metadata.tdd using the descriptor skeleton.', owner: 'd',
+      }],
+      checked: ['task-binding'], pendingChecks: ['authoritative-gate'],
+    };
+    const completeTask = vi.fn(async () => { throw new Error('D delivery invalid: tdd is missing'); });
+    const svc = {
+      snapshot: async () => state,
+      snapshotSync: () => state,
+      preflightCompletion: vi.fn(async () => preflight),
+      completeTask,
+    } as unknown as KanbanService;
+    const route = await routeFor(svc);
+
+    const response = await postAction(route, {
+      type: 'complete', taskId: task.id, summary: 'delivery', metadata: {},
+    });
+
+    expect(completeTask).toHaveBeenCalledTimes(1);
+    expect(completeTask).toHaveBeenCalledWith(task.id, expect.objectContaining({ summary: 'delivery' }), 'human');
+    expect(response.status).not.toBe(422);
+  });
 });
 
 function configRoute(svc: KanbanService): { route: { handler(req: IncomingMessage, res: ServerResponse): Promise<void> }; cp: ConfigProvider; dir: string } {
