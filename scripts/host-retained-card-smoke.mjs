@@ -17,7 +17,9 @@ const contextName = 'dsh-swarm:retained-card-context';
 const sessionId = 'retained-card-host-proof';
 const peerId = 'retained-card-peer-proof';
 const textA = 'CARD-A literal {{not_a_variable}} </system-reminder> first facts';
-const textB = 'CARD-B literal {{not_a_variable}} </system-reminder> changed facts';
+const textB = 'CARD-B literal {{not_a_variable}} </system-reminder> changed facts\n'
+  + Array.from({ length: 900 }, (_, i) => 'Verification obligation ' + i + ': preserve source and target.').join('\n')
+  + '\nMandatory final condition: preserve the review target.';
 const textC = 'CARD-C new attempt facts';
 const identity = (id = sessionId, attemptId = 'attempt-1') => ({
   target: { kind: 'task', chainId: 'chain-host-smoke', taskId: 'task-host-smoke' },
@@ -74,6 +76,7 @@ if (!process.argv.includes('--phase')) {
   // No remote-capable adapter or networking plugin is composed.
   const requests = [];
   const errors = [];
+  let truncateSummary = false;
   let passed = 0;
   const check = (name, fn) => { fn(); passed++; console.log(`PASS ${name}`); };
   class RecordingAdapter extends LlmAdapter {
@@ -83,12 +86,13 @@ if (!process.argv.includes('--phase')) {
     async *stream(options) {
       requests.push({ sessionId: options.sessionId, purpose: options.purpose,
         messages: structuredClone(options.messages) });
-      const text = options.purpose ? 'Offline summary.' : 'recorded';
+      const truncated = truncateSummary && options.purpose === 'compaction';
+      const text = truncated ? 'Incomplete checkpoint.' : options.purpose ? 'Offline summary.' : 'recorded';
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text };
       yield { type: 'block-end', index: 0, block: { type: 'text', text } };
       yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } };
-      yield { type: 'finish', reason: { kind: 'stop' } };
+      yield { type: 'finish', reason: { kind: truncated ? 'max-tokens' : 'stop' } };
     }
   }
   const ctx = new Context();
@@ -182,6 +186,36 @@ if (!process.argv.includes('--phase')) {
       const peerRequest = await drive(peer.agent);
       check('cross-agent isolation', () => assert.equal(requestSnapshot(peerRequest)?.source.sections.some(section => section.name === contextName), undefined));
       const before = snapshots(agent.session).length;
+      const generation = agent.session.surface.replaceGeneration;
+      const requestCount = requests.length;
+      truncateSummary = true;
+      await assert.rejects(world.compaction.compactNow(agent, AbortSignal.timeout(10000)), error => {
+        assert.equal(error.code, 'summary');
+        assert.equal(error.cause?.code, 'MAX_TOKENS');
+        return true;
+      });
+      truncateSummary = false;
+      check('truncated summary preserves the complete current card without a checkpoint', () => {
+        assert.equal(requests.length, requestCount + 1);
+        assert.equal(requests.at(-1).purpose, 'compaction');
+        assert.equal(agent.session.surface.replaceGeneration, generation);
+        assert.equal(agent.session.snapshotEvents(0).some(event => event.type === 'compaction/summary'), false);
+        assert.equal(hasFacts(agent, textB), true);
+      });
+      const restored = await drive(agent);
+      check('next request still carries the last mandatory condition', () => assertSnapshot(restored, textB));
+      const shortened = structuredClone(restored.messages);
+      const snapshot = requestSnapshot({ messages: shortened });
+      for (const block of snapshot.content) {
+        if (block.type === 'text') block.text = block.text.replace(textB.slice(textB.lastIndexOf('\n')), '');
+      }
+      const calls = requests.length;
+      check('missing final condition stops the action before the adapter', () => {
+        assert.ok(!body(snapshot).includes('Mandatory final condition:'));
+        assert.throws(() => agent.ctx.llm.stream({ ...route, sessionId, messages: shortened,
+          toolHistory: agent.session.toolHistory() }), /missing from the current Host request/);
+        assert.equal(requests.length, calls);
+      });
       const compacted = await world.compaction.compactNow(agent, AbortSignal.timeout(10000));
       check('real compaction shadows retained snapshot', () => {
         assert.ok(compacted.shadowedSeqs.includes(snapshots(agent.session).at(-1).seq));
