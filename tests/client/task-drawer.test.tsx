@@ -277,7 +277,7 @@ describe('TaskDrawer', () => {
     ['field error: metadata.worktree_dir invalid', 'field error'],
     ['plugin exception: handler crashed', 'plugin exception'],
     ['unauthorized but system retry scheduled', 'unauthorized but system retry'],
-  ])('keeps recoverable system fault visible with a reachable recovery entry instead of demanding field fixes: %s', (reason, label) => {
+  ])('keeps recoverable system fault visible without asking the user to continue, unblock, fix fields or rerun: %s', (reason, label) => {
     const onAction = vi.fn();
     const { unmount } = renderDetail({
       task: { ...task, status: 'blocked' },
@@ -288,8 +288,8 @@ describe('TaskDrawer', () => {
     const text = document.body.textContent ?? '';
     expect(text).toContain(label);
     expect(text).toContain('系统正在处理，无需操作');
-    expect(screen.getByRole('button', { name: '解除阻塞' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
     expect(text).not.toContain('修字段');
     expect(text).not.toContain('重跑');
