@@ -421,6 +421,7 @@ export class KanbanProvider extends Service {
       }
     }
     const preparedRuns = new Map<string, RunRecord | null>();
+    const requestedSelections = new Map<string, readonly string[]>();
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
       const prior = findCurrentRun(contracts!, task, {
@@ -455,6 +456,25 @@ export class KanbanProvider extends Service {
           } };
         }
       }
+      let requestedSelection: readonly string[] = item.selection.values;
+      const mode = greenSelectionMode(item);
+      if (mode === 'command') {
+        requestedSelection = commandSelectionFiles(items, item.repoIndex);
+      }
+      if (mode === 'patterns') {
+        const discovered = await discoverContractSelection(delivery.worktreeDir, item.selection.values);
+        if (!discovered.ok) {
+          return { run: null, outcome: {
+            ok: false, kind: discovered.code === 'green-selection-empty' ? 'correctable' : 'needs-evidence', code: discovered.code,
+            paths: [item.id + '.selection'], evidenceRefs: [],
+            nextAction: discovered.code === 'green-selection-empty'
+              ? 'No regular files matched ' + item.id + '. Restore the approved inputs in the delivery worktree or request a method revision. Retry only after a change.'
+              : 'Restore access to the verified task worktree and its regular files before retrying ' + item.id,
+          } };
+        }
+        requestedSelection = discovered.files;
+      }
+      requestedSelections.set(item.id, requestedSelection);
     }
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
@@ -467,56 +487,24 @@ export class KanbanProvider extends Service {
           verifyMs: performance.now() - verifyStarted });
       }
       if (!run) {
-        for (const obligationId of item.obligationIds) {
-          const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
-          if (!budget) {
-            return { run: null, outcome: {
-              ok: false, kind: 'needs-evidence', code: 'green-failure-budget-unavailable',
-              paths: ['budgetLimits'], evidenceRefs: [],
-              nextAction: 'Restore the adopted per-obligation GREEN failure limit before another system run',
-            } };
-          }
-          const { count, limit } = budget;
-          if (greenBudgetDecision(count, limit) === 'human-decision-required') {
-            return { run: null, outcome: {
-              ok: false, kind: 'needs-approval', code: 'green-failure-budget-exhausted',
-              paths: [obligationId], evidenceRefs: [],
-              nextAction: 'Obtain an explicit human decision before another automatic D GREEN run',
-            } };
-          }
-          if (count + budget.reservedCount >= limit) {
-            return { run: null, outcome: {
-              ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved',
-              paths: [obligationId], evidenceRefs: [],
-              nextAction: 'Wait for or reconcile the already reserved GREEN run before starting another run for this obligation',
-            } };
-          }
-        }
-        let requestedSelection: readonly string[] = item.selection.values;
-        if (item.selection.kind === 'patterns' || item.selection.kind === 'discovery') {
-          const discovered = await discoverContractSelection(delivery.worktreeDir, item.selection.values);
-          if (!discovered.ok) {
-            return { run: null, outcome: {
-              ok: false, kind: 'needs-evidence', code: discovered.code,
-              paths: ['plan.items.selection'], evidenceRefs: [],
-              nextAction: 'Provide a non-empty pattern selection whose regular files stay inside the verified task worktree',
-            } };
-          }
-          requestedSelection = discovered.files;
-        }
+        const requestedSelection = requestedSelections.get(item.id) ?? item.selection.values;
         const execution = await this.contractExecutionForTool({
           taskId: task.id, sessionId: context.sessionId,
           agentCwd: delivery.worktreeDir, action: 'd-gate',
         });
-        const result = await execution.run({
-          requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, delivery.commitHash),
-          chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
-          expectedPolicyRef: resolved.value.policy.ref,
-          expectedPlanRef: resolved.value.plan.ref,
-          selectedFiles: requestedSelection,
-          ...(methodSourcesByItem.has(item.id) ? { methodSourceRef: methodSourcesByItem.get(item.id)! } : {}),
-        });
-        await execution.dispose();
+        let result;
+        try {
+          result = await execution.run({
+            requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, delivery.commitHash),
+            chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
+            expectedPolicyRef: resolved.value.policy.ref,
+            expectedPlanRef: resolved.value.plan.ref,
+            selectedFiles: requestedSelection,
+            ...(methodSourcesByItem.has(item.id) ? { methodSourceRef: methodSourcesByItem.get(item.id)! } : {}),
+          });
+        } finally {
+          await execution.dispose();
+        }
         if (!result.ok) return { run: null, outcome: result };
         run = result.value;
       }
