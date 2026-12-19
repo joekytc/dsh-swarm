@@ -233,15 +233,20 @@ function deliveryKeysLine(schema: RoleDeliverySchema, continuation = false, comp
  * the first card already answered (measured: dt 6 evidence entries = 876
  * characters, 330 of which were decoration).
  */
-function entryLines(entries: readonly ContentEntry[], emptyLabel: string, compact = false): string[] {
+function entryLines(entries: readonly ContentEntry[], emptyLabel: string, compact = false, role?: RoleContractRole): string[] {
   if (entries.length === 0) return [`- ${emptyLabel}`];
   // One entry stays one line. Wrapping an entry would split a machine-readable
   // fact (`active policy ref=…`, `plan.items[0].argv=…`) across two lines and
   // change what the line-start parsers see, so long entries are shortened at
   // their source instead of here.
-  return entries.map(entry => (compact
-    ? `- ${entry.text}`
-    : `- [${entry.status}; producer=${entry.producer}] ${entry.text} (id=${entry.id})`));
+  return entries.map(entry => {
+    if (compact) return `- ${entry.text}`;
+    if (role === 'd' && entry.status === 'current') {
+      if (/^(green|request):/.test(entry.id) && entry.producer === 'system') return `- 系统记录：${entry.text}`;
+      if (/^(policy|plan):/.test(entry.id)) return `- [${entry.producer}] ${entry.text}`;
+    }
+    return `- [${entry.status}; producer=${entry.producer}] ${entry.text} (id=${entry.id})`;
+  });
 }
 
 /**
@@ -405,7 +410,7 @@ function effectiveReferenceLines(view: RoleContractView): string[] {
   }
   const lines: string[] = [];
   for (const label of labels) {
-    if (labels.has('task:' + label)) continue;
+    if (labels.has('task:' + label) || (view.role === 'd' && label.startsWith('plan:') && labels.has(label.slice(5)))) continue;
     const last = lines.length - 1;
     if (last < 0 || lines[last]!.length + 2 + label.length > 200) lines.push(prefix + label);
     else lines[last] += ', ' + label;
@@ -836,7 +841,7 @@ function renderContract(
     // one line and break the 200-character ceiling. Only the section moves.
     ...emit('current-target', retainedDelta ? [] : currentTargetLines(renderView)),
     ...emit('basis-upstream', cardDetail ? ['有效上游：', ...asDetails(entryLines(renderView.upstream, 'upstream=unknown'))] : []),
-    ...emit('basis-entries', cardDetail ? ['依据：', ...asDetails(entryLines(renderView.basis, 'basis=unknown'))] : []),
+    ...emit('basis-entries', cardDetail ? ['依据：', ...asDetails(entryLines(renderView.basis, 'basis=unknown', false, renderView.role))] : []),
     ...emit('basis-references', cardDetail ? refs : []),
     ...emit('current-issues', continuation
       ? [issueBody.length === 1 && issueBody[0] === '- 无当前问题'
@@ -926,7 +931,7 @@ function renderContract(
   const staticCoverage = renderView.role === 'd' && ruleIds.includes('plan-coverage');
   const deliverySection = [
     ...emit('delivery-entries', !retainedDelta && renderView.delivery.length > 0
-      ? asDetails(entryLines(renderView.delivery, 'delivery=unknown', continuation))
+      ? asDetails(entryLines(renderView.delivery, 'delivery=unknown', continuation, renderView.role))
       : []),
     ...emit('delivery-mount', cardDetail ? [renderView.contractVersion === 'v2' && (renderView.role === 'p' || renderView.role === 'pt')
       ? `- 交付对象挂载位置：handoff.${descriptor.mount} 的**顶层键**（格式以 kanban_completion_descriptor 为准）`
