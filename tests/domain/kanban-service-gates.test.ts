@@ -1232,6 +1232,29 @@ describe('completeTask concurrency', () => {
     }
   });
 
+  it('refuses a conflicting explicit GREEN reference before recording gate success and accepts the corrected request', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      svc.setGateV2Hook(async () => ({ run: green, outcome: {
+        kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      const binding = { boundTaskId: task.id };
+      const submitted = handoff.metadata['tdd'] as { items: { greenRunRef?: string }[] };
+      submitted.items[0]!.greenRunRef = 'wrong-run';
+      await expect(svc.completeTask(task.id, handoff, 'd', binding)).rejects.toThrow(/greenRunRef/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id
+        && ['task/gate-passed', 'task/completed'].includes(event.kind))).toHaveLength(0);
+      submitted.items[0]!.greenRunRef = green.id;
+      await expect(svc.completeTask(task.id, handoff, 'd', binding)).resolves.toMatchObject({ status: 'done' });
+      await expect(svc.completeTask(task.id, handoff, 'd', binding)).resolves.toMatchObject({ status: 'done' });
+      expect(svc.snapshotSync().events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(1);
+    } finally { fixture.dispose(); }
+  });
+
   it('rejects duplicate completion before a second gate execution', async () => {
     const fixture = await realV2DGateFixture();
     const { svc, task, handoff, greenRuns } = fixture;
@@ -1310,6 +1333,18 @@ describe('completeTask concurrency', () => {
       expect(executions).toBe(1);
       const preflight = await svc.preflightCompletion(taskId, handoff, 'd', { boundTaskId: taskId });
       expect(preflight).toMatchObject({ ok: true, readiness: 'completed', errors: [] });
+      const receipt = structuredClone(svc.snapshotSync().handoffs.get(taskId)!);
+      const submitted = receipt.metadata['tdd'] as { items: { greenRunRef: string }[] };
+      expect(submitted.items[0]!.greenRunRef).toBe(greenRuns[0]!.id);
+      submitted.items[0]!.greenRunRef = 'different-green';
+      await expect(svc.preflightCompletion(taskId, receipt, 'd', { boundTaskId: taskId }))
+        .rejects.toThrow(/different delivery request/);
+      await expect(svc.completeTask(taskId, receipt, 'd', { boundTaskId: taskId }))
+        .rejects.toThrow(/different delivery request/);
+      await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId }))
+        .resolves.toMatchObject({ status: 'done' });
+      expect(svc.snapshotSync().events).toHaveLength(before);
+      expect(executions).toBe(1);
       // A stale session or wrong role cannot read the original receipt.
       await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: 'other-task' }))
         .rejects.toThrow(/permission denied/);

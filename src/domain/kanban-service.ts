@@ -453,24 +453,6 @@ function withInitialGreenWindows(
   return expanded;
 }
 
-function withoutSystemGreenRefs(handoff: Handoff): unknown {
-  const metadata = handoff.metadata ?? {};
-  const tdd = metadata['tdd'];
-  if (!tdd || typeof tdd !== 'object' || Array.isArray(tdd)) return { ...handoff, metadata };
-  const record = tdd as Record<string, unknown>;
-  const items = Array.isArray(record['items'])
-    ? record['items'].map(value => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-        const { greenRunRef: _greenRunRef, ...rest } = value as Record<string, unknown>;
-        return rest;
-      })
-    : record['items'];
-  return {
-    ...handoff,
-    metadata: { ...metadata, tdd: { ...record, items } },
-  };
-}
-
 function sameStringList(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
@@ -754,15 +736,25 @@ function nextPhaseCardRevision(state: BoardState, chainId: string, phase: Runtim
   return Math.max(0, ...revisions) + 1;
 }
 
-function sameV2CompletionRequest(left: Handoff, right: Handoff, ignoreSystemGreenRefs = true): boolean {
-  const normalize = (handoff: Handoff): unknown => {
-    const value = (ignoreSystemGreenRefs ? withoutSystemGreenRefs(handoff) : handoff) as {
-      summary: string; metadata: Record<string, unknown>; completedAt?: number;
-    };
-    const { completedAt: _completedAt, ...rest } = value;
-    return rest;
-  };
-  return canonicalDigest(normalize(left)) === canonicalDigest(normalize(right));
+function sameV2CompletionRequest(task: Task, submitted: Handoff, stored: Handoff): boolean {
+  const { completedAt: _submittedAt, ...request } = submitted;
+  const { completedAt: _storedAt, ...receipt } = stored;
+  if (task.assignee === 'd' && task.mode === 'execute') {
+    const tdd = request.metadata?.['tdd'];
+    const saved = receipt.metadata?.['tdd'];
+    if (tdd && typeof tdd === 'object' && !Array.isArray(tdd) && 'items' in tdd && Array.isArray(tdd.items)
+      && saved && typeof saved === 'object' && 'items' in saved && Array.isArray(saved.items)) {
+      const originals = saved.items;
+      const items = tdd.items.map((item, index) => {
+        const original = originals[index];
+        if (!item || typeof item !== 'object' || Array.isArray(item) || 'greenRunRef' in item
+          || !original?.greenRunRef || original.itemId !== item.itemId) return item;
+        return { ...item, greenRunRef: original.greenRunRef };
+      });
+      request.metadata = { ...request.metadata, tdd: { ...tdd, items } };
+    }
+  }
+  return canonicalDigest(request) === canonicalDigest(receipt);
 }
 
 /**
@@ -779,7 +771,7 @@ function replayTerminalCompletion(
 ): Task | null {
   if (task.status !== 'done' && task.status !== 'archived') return null;
   const stored = state.handoffs.get(task.id);
-  if (stored && sameV2CompletionRequest(handoff, stored, task.assignee !== 'p')) return task;
+  if (stored && sameV2CompletionRequest(task, handoff, stored)) return task;
   throw new Error('task already completed with a different delivery request: ' + task.id);
 }
 
@@ -6258,6 +6250,13 @@ export class KanbanService {
           const reason = 'contract-v2 GREEN runs, docs verifications or TDD items do not cover the active plan';
           await this.blockTask(t.id, reason, 'system', { fact: signedFailureFact('correctable-input', 'contract-v2-green-run-set-not-cover', reason) });
           throw new Error(reason);
+        }
+        const conflicts = items.flatMap((item, index) => 'greenRunRef' in item
+          && item['greenRunRef'] !== runsByItem.get(String(item['itemId'])) ? [`tdd.items[${index}].greenRunRef`] : []);
+        if (conflicts.length) {
+          await this.rejectCompletion(t, 'green-reference-mismatch', conflicts,
+            'Explicit greenRunRef does not match the verified run for its item.', runRefs,
+            'Omit greenRunRef or use the verified reference for each item, then resubmit on this card.');
         }
         if (requiresNoCodeVerification(handoff) && !await this.verifiedNoCodeChangeDelivery(handoff, t, runRefs)) {
           await this.rejectCompletion(t, 'delivery-evidence-invalid', ['no_code_change'],

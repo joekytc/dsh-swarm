@@ -773,6 +773,21 @@ describe('T09 production DT review completion', () => {
       .not.toContain(giant);
   });
 
+  it('rejects D-only evidence on both initial DT submission and receipt replay', async () => {
+    const review = await fixture();
+    const payload = review.accepted();
+    const submit = (greenRunRef: string) => review.service.completeTask(review.dt.id, {
+      ...payload, metadata: { ...payload.metadata, tdd: { items: [{ greenRunRef }] } },
+    }, 'dt', { boundTaskId: review.dt.id });
+    await expect(submit('original')).rejects.toThrow(/delivery.tdd is not allowed/);
+    const binding = { boundTaskId: review.dt.id };
+    await review.service.completeTask(review.dt.id, payload, 'dt', binding);
+    const before = review.service.snapshotSync().events.length;
+    await expect(submit('changed')).rejects.toThrow(/different delivery request/);
+    await expect(review.service.completeTask(review.dt.id, payload, 'dt', binding)).resolves.toMatchObject({ status: 'done' });
+    expect(review.service.snapshotSync().events).toHaveLength(before);
+  });
+
   it('replays an identical DT completion receipt without a second review record', async () => {
     const f = await fixture();
     const payload = f.accepted();
