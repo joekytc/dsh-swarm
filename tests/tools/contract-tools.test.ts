@@ -211,7 +211,10 @@ describe('contract tools', () => {
     const task = await createDownstreamFixtureTask(service, {
       chainId: chain.id, title: 'D execution', assignee: 'd', mode: 'execute',
     }, 'v');
-    const f = { dir, service, chain, task, agent: makeAgent(task.id) };
+    const f = {
+      dir, service, chain, task, agent: makeAgent(task.id),
+      dispose: () => rmSync(dir, { recursive: true, force: true }),
+    };
     try {
       await seedContractWithRun(f);
       const agent = makeAgent(f.task.id);
