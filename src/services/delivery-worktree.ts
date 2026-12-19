@@ -251,14 +251,19 @@ function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<{ ex
       if (process.platform === 'win32') {
         // Windows has no Unix process groups: negative-PID signals are
         // unsupported, so the spawned Git tree is stopped through taskkill.
-        const taskkill = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-          stdio: 'ignore', windowsHide: true,
-        });
         const fallback = () => {
+          if (settled || child.killed) return;
           try { child.kill('SIGKILL'); } catch { /* the Git process already exited */ }
         };
-        taskkill.once('error', fallback);
-        taskkill.once('close', code => { if (code !== 0) fallback(); });
+        try {
+          const taskkill = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            stdio: 'ignore', windowsHide: true,
+          });
+          taskkill.once('error', fallback);
+          taskkill.once('close', code => { if (code !== 0) fallback(); });
+        } catch {
+          fallback();
+        }
       } else {
         try { process.kill(-child.pid, 'SIGKILL'); }
         catch (error) {
