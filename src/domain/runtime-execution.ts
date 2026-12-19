@@ -1191,7 +1191,7 @@ export function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: numbe
     || !AUTO_RECOVERY_CATEGORIES.has(interruption.category)
     || (interruption.code === 'unknown' && interruption.category === 'session-protocol')
     || /(?:permission[-_ ]?denied|unauthori[sz]ed|approval|authorization|未授权|授权|审批|豁免|预算|budget)/i.test(interruption.detail)
-    || /^(?:runtime-green-run-slots-reserved|green-request-unresolved)/.test(interruption.detail)) return null;
+    || /(?:runtime-green-run-slots-reserved|green-request-unresolved)/.test(interruption.detail)) return null;
   const autoCount = [...state.runtime.continueReceipts.values()].filter(receipt =>
     receipt.requestId.startsWith('auto:') && runtimeTargetKey(receipt.target) === targetKey).length;
   if (autoCount >= policy.maxAttemptsPerRound) return null;

@@ -615,6 +615,16 @@ describe('runtime projection', () => {
     expect(runtimeAutoRecoveryDue(restarted, restarted.tasks.get('task_v2')!, 5009)).toMatchObject({
       interruptionId: 'stop-restart', requestId: 'auto:stop-restart',
     });
+    const occupied = project([
+      ...history.slice(0, -1),
+      event(9, 'ch_v2', 'runtime/interrupted', {
+        id: 'stop-slots', identity: firstIdentity, target: taskTarget, code: 'runtime-unavailable',
+        category: 'runtime-assembly', source: 'gate', confidence: 'verified',
+        detail: 'contract-v2 needs-evidence: runtime-green-run-slots-reserved — wait for the original GREEN run',
+        evidenceRefs: [],
+      }, 'task_v2'),
+    ]);
+    expect(runtimeAutoRecoveryDue(occupied, occupied.tasks.get('task_v2')!, 5009)).toBeNull();
   });
 
   it('interrupts a cancelled scheduled retry and cannot leave the task ready to be revived', () => {
