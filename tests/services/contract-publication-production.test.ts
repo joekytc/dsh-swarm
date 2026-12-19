@@ -775,6 +775,202 @@ describe('trusted v2 publication coordinator', () => {
     )?.step).toBe('verified');
   });
 
+  it.each(['w2', 'w3'] as const)(
+    'recovers %s from a fresh store when the external write happened before the receipt checkpoint',
+    async phase => {
+      const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture(false, true);
+      const pages = new Map<string, string>();
+      const calls = { write: 0, read: 0 };
+      let lostReceipt = true;
+      const writer: PublicationWriter = {
+        baseUrl: 'https://kb.example.test',
+        async write(pagePath, content) {
+          calls.write++;
+          pages.set(pagePath, content);
+          return { path: pagePath };
+        },
+        async read(pagePath) {
+          calls.read++;
+          const rawMd = pages.get(pagePath);
+          if (rawMd === undefined) throw new Error('missing');
+          return { path: pagePath, rawMd };
+        },
+      };
+      const firstKanban = new KanbanService(new FileEventStore(fixture.dir));
+      const firstPublication = new ContractPublicationService({
+        kanban: firstKanban,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      const firstKanbanWithFault = {
+        snapshot: () => firstKanban.snapshot(),
+        appendContractEvent: async (...args: Parameters<KanbanService['appendContractEvent']>) => {
+          if (lostReceipt && args[0].type === 'contract/publication-checkpoint'
+            && args[0].publication.step === 'written') {
+            lostReceipt = false;
+            throw new Error('process exited before written receipt persisted');
+          }
+          return await firstKanban.appendContractEvent(...args);
+        },
+      };
+      const failingPublication = new ContractPublicationService({
+        kanban: firstKanbanWithFault,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      await expect(failingPublication.publishForTask(fixture.task.id, '# canonical notes\n', writer))
+        .rejects.toThrow(/receipt|written/i);
+      expect(calls.write).toBe(1);
+      expect(calls.read).toBe(0);
+      expect(pages.size).toBe(1);
+      const beforeRestart = firstKanban.snapshotSync().contracts!;
+      const pendingBefore = [...beforeRestart.pendingPublications.values()].find(entry => entry.taskId === fixture.task.id)!;
+      expect(pendingBefore.step).toBe('uncertain');
+      expect(beforeRestart.publications.has(fixture.task.id)).toBe(false);
+      expect(firstKanban.snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(0);
+      expect(firstKanban.snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(0);
+      const writtenPage = [...pages.values()][0]!;
+      const writtenDigest = sha256Utf8(writtenPage);
+
+      const restartedKanban = new KanbanService(new FileEventStore(fixture.dir));
+      const restartedPublication = new ContractPublicationService({
+        kanban: restartedKanban,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      expect(restartedKanban.snapshotSync().contracts!.publications.has(fixture.task.id)).toBe(false);
+      expect(restartedKanban.snapshotSync().contracts!.pendingPublications.get(pendingBefore.requestId)?.step).toBe('uncertain');
+      expect(restartedKanban.snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(0);
+
+      const recovered = await restartedPublication.publishForTask(fixture.task.id, '# canonical notes\n', writer);
+
+      expect(calls.write).toBe(1);
+      expect(calls.read).toBe(2);
+      expect(pages.size).toBe(1);
+      expect(recovered.pagePath).toBe(pendingBefore.pagePath);
+      expect(recovered.publication.contentDigest).toBe(writtenDigest);
+      expect(recovered.publication.result).toEqual({
+        path: pendingBefore.pagePath,
+        sha256: writtenDigest,
+        mediaType: 'text/markdown',
+        complete: true,
+      });
+      const replayKanban = new KanbanService(new FileEventStore(fixture.dir));
+      const replayPublication = new ContractPublicationService({
+        kanban: replayKanban,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      const replay = await replayPublication.publishForTask(fixture.task.id, '# canonical notes\n', writer);
+      expect(replay.replayed).toBe(true);
+      expect(replay.publication).toEqual(recovered.publication);
+      expect(calls.write).toBe(1);
+      expect(calls.read).toBe(2);
+      expect(replayKanban.snapshotSync().contracts!.pendingPublications.get(pendingBefore.requestId)?.step).toBe('verified');
+      expect(replayKanban.snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(1);
+      expect(replayKanban.snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(0);
+    },
+  );
+
+  it.each(['w2', 'w3'] as const)(
+    'resumes %s completion from a fresh store after the publication receipt is stored but the card is not completed',
+    async phase => {
+      const fixture = phase === 'w2' ? await w2Fixture() : await acceptedW3Fixture(false, true);
+      const pages = new Map<string, string>();
+      const calls = { write: 0, read: 0 };
+      const writer: PublicationWriter = {
+        baseUrl: 'https://kb.example.test',
+        async write(pagePath, content) {
+          calls.write++;
+          pages.set(pagePath, content);
+          return { path: pagePath };
+        },
+        async read(pagePath) {
+          calls.read++;
+          const rawMd = pages.get(pagePath);
+          if (rawMd === undefined) throw new Error('missing');
+          return { path: pagePath, rawMd };
+        },
+      };
+      const firstKanban = new KanbanService(new FileEventStore(fixture.dir));
+      const firstPublication = new ContractPublicationService({
+        kanban: firstKanban,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      const published = await firstPublication.publishForTask(fixture.task.id, '# stored receipt\n', writer);
+      const beforeRestart = firstKanban.snapshotSync();
+      const receipt = beforeRestart.contracts!.publications.get(fixture.task.id)!;
+      expect(receipt.result.complete).toBe(true);
+      expect(beforeRestart.tasks.get(fixture.task.id)?.status).toBe('running');
+      expect(beforeRestart.handoffs.has(fixture.task.id)).toBe(false);
+      expect(beforeRestart.events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(calls).toEqual({ write: 1, read: 1 });
+
+      const restartedKanban = new KanbanService(new FileEventStore(fixture.dir), () => 'https://kb.example.test');
+      const restartedPublication = new ContractPublicationService({
+        kanban: restartedKanban,
+        artifacts: fixture.artifacts,
+        mode: 'remote',
+        ...('git' in fixture ? { readGitEvidence: async () => fixture.git, verifyRunInputs: async () => true } : {}),
+      });
+      const restartedState = restartedKanban.snapshotSync();
+      expect(restartedState.contracts!.publications.get(fixture.task.id)).toEqual(receipt);
+      expect(restartedState.tasks.get(fixture.task.id)?.status).toBe('running');
+      expect(restartedState.events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(1);
+      expect(restartedState.events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(0);
+      await restartedPublication.verifyForCompletion(fixture.task.id, writer.read);
+      expect(calls).toEqual({ write: 1, read: 2 });
+
+      const completed = await restartedKanban.completeTask(fixture.task.id, {
+        summary: 'published from the stored receipt',
+        metadata: {},
+        completedAt: Date.now(),
+      }, 'w', { boundTaskId: fixture.task.id });
+
+      expect(completed.status).toBe('done');
+      expect(calls).toEqual({ write: 1, read: 2 });
+      const finalState = new KanbanService(new FileEventStore(fixture.dir), () => 'https://kb.example.test').snapshotSync();
+      expect(finalState.tasks.get(fixture.task.id)?.status).toBe('done');
+      expect(finalState.handoffs.get(fixture.task.id)?.metadata).toMatchObject({
+        page_path: published.pagePath,
+        kb_url: published.kbUrl,
+        publication: {
+          sourceRefs: receipt.sourceRefs,
+          contentDigest: receipt.contentDigest,
+          resultRef: receipt.result,
+        },
+      });
+      expect(finalState.events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(1);
+      expect(finalState.events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'contract/publication-recorded')).toHaveLength(1);
+      const replay = await new KanbanService(new FileEventStore(fixture.dir), () => 'https://kb.example.test')
+        .completeTask(fixture.task.id, {
+          summary: 'published from the stored receipt',
+          metadata: {},
+          completedAt: Date.now(),
+        }, 'w', { boundTaskId: fixture.task.id });
+      expect(replay.status).toBe('done');
+      expect(new KanbanService(new FileEventStore(fixture.dir)).snapshotSync().events.filter(event =>
+        event.taskId === fixture.task.id && event.kind === 'task/completed')).toHaveLength(1);
+      expect(calls).toEqual({ write: 1, read: 2 });
+    },
+  );
+
   it('derives local page identity while keeping kb_url empty', async () => {
     const fixture = await w2Fixture();
     const sink = memoryWriter('');
