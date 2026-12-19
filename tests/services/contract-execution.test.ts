@@ -1555,7 +1555,7 @@ describe('ContractExecution', () => {
     expect(missing.events.some(event => event.type === 'contract/run-reconciled')).toBe(false);
   });
 
-  it('keeps a reconciled run unknown even when its output reports passing tests', async () => {
+  it.each([false, true])('keeps a reconciled run unknown even when its output reports passing tests (lost assessment: %s)', async lostAssessment => {
     const fixture = createContractExecutionFixture();
     fixture.seedPendingRun('interrupted');
     fixture.setTrustedEntry({
@@ -1569,6 +1569,7 @@ describe('ContractExecution', () => {
       },
     });
     fixture.setReconciliationWindowIds(['window-real']);
+    if (lostAssessment) fixture.setCommitFailure('contract/run-assessed');
     const execution = await createExecution(fixture);
     const result = await execution.reconcileInterruptedRun(fixture.request, {
       requestId: fixture.request.requestId,
@@ -1579,7 +1580,15 @@ describe('ContractExecution', () => {
       stdout: { text: 'Tests: 3 passed', truncated: false },
       stderr: { text: '', truncated: false },
     });
-    if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    if (lostAssessment) {
+      expect(result).toMatchObject({ ok: false, code: 'run-assessment-cas-failed' });
+      expect(fixture.index.assessments.size).toBe(0);
+      fixture.setCommitFailure(null);
+      const restarted = await createExecution(fixture);
+      expect(runValue(await restarted.run(fixture.request)).id).toBe('reconciled-passing-output');
+    } else if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.index.assessments.size).toBe(1);
     expect(assessmentFor(fixture, 'reconciled-passing-output')).toMatchObject({
       category: 'unknown',
       failureObligationIds: [],

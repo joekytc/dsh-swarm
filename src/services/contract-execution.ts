@@ -3,7 +3,7 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import type {
   ArtifactRef, CodeState, ContractArtifactStore, ContractEvent, ContractExecution,
   ContractIndex, OperationResult, PlanBody, PolicyBody, Ref, ResolvedRunRequest, RunAssessment,
-  RunRecord, RunRequest, VerificationItem,
+  PendingRunRecord, RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
 import { approvedRepoBindings, canonicalExecutionSourceRefs, executionSourceIssue, resolveContract, planExecutionArgv } from '../domain/contract-policy.js';
@@ -834,7 +834,7 @@ class ContractExecutionService implements ManagedContractExecution {
           };
           let assessment: RunAssessment;
           try {
-            assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, hostResult.stdout, hostResult.stderr,
+            assessment = this.assess(run, 'running', hostResult.stdout, hostResult.stderr,
               resolved.runner ?? item.runner, item.verificationType, item.argv);
           } catch (error) {
             await markInterrupted();
@@ -916,7 +916,7 @@ class ContractExecutionService implements ManagedContractExecution {
     let assessment: RunAssessment;
     try {
       assessment = this.assess(
-        run, run.sessionId, run.stdout, run.stderr,
+        run, pending.state,
         { text: stdout, truncated: !run.stdout.complete },
         { text: stderr, truncated: !run.stderr.complete },
         pending.request.runner ?? item.runner, item.verificationType, item.argv,
@@ -988,22 +988,11 @@ class ContractExecutionService implements ManagedContractExecution {
       stdout: stdout.ref, stderr: stderr.ref,
     };
     let assessment: RunAssessment;
-    try { assessment = this.assess(run, entry.caller.sessionId, stdout.ref, stderr.ref, observation.stdout, observation.stderr,
+    try { assessment = this.assess(run, pending.state, observation.stdout, observation.stderr,
       pending.request.runner ?? item.runner, item.verificationType, item.argv); }
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }
-    // Host facts prove the process and output streams, not the post-execution
-    // code state. Keep the archived material as unknown rather than certifying
-    // an unobserved after-snapshot as satisfied or as a changed input.
-    assessment = {
-      ...assessment,
-      category: 'unknown',
-      failureObligationIds: [],
-      caseCount: null,
-      observedFiles: null,
-      explanation: 'The host reported process and output facts for an interrupted run, but the post-execution input snapshot was not observed. This run cannot certify the current code; inspect the archived output and obtain a fresh verified run if needed.',
-    };
     const identity = entry.caller.runtimeIdentity;
     if (!identity) {
       return fail('needs-evidence', 'reconciliation-runtime-identity-unavailable', ['runtimeIdentity'],
@@ -1101,12 +1090,13 @@ class ContractExecutionService implements ManagedContractExecution {
   }
 
   private assess(
-    run: RunRecord, sessionId: string, stdout: ArtifactRef, stderr: ArtifactRef,
+    run: RunRecord, checkpoint: PendingRunRecord['state'],
     rawStdout: { text: string; truncated: boolean }, rawStderr: { text: string; truncated: boolean },
     runner: string | null = null,
     verificationType?: VerificationItem['verificationType'],
     declaredArgv: readonly string[] = [],
   ): RunAssessment {
+    const { sessionId, stdout, stderr } = run;
     const stale = codeStateChanged(run.before, run.after);
     const completeOutput = stdout.complete && stderr.complete;
     const caseCount = completeOutput && !rawStdout.truncated && !rawStderr.truncated
@@ -1134,7 +1124,9 @@ class ContractExecutionService implements ManagedContractExecution {
     let category: RunAssessment['category'] = 'unknown';
     let explanation = 'Execution facts were recorded, but the runner produced no report that shows which cases ran. '
       + 'Next step: run the verification again with a runner whose report names the executed cases.';
-    if (stale) {
+    if (checkpoint !== 'running') {
+      explanation = 'The post-execution input snapshot was not observed. Inspect the archived output and obtain a fresh verified run before certification.';
+    } else if (stale) {
       category = 'stale';
       explanation = 'Controlled inputs changed during execution; this run does not certify the current code.';
     } else if (process.infrastructureError !== null || process.exitCode === null || process.exitCode === 127
@@ -1230,7 +1222,7 @@ class ContractExecutionService implements ManagedContractExecution {
       authorTaskId: null, authorSessionId: sessionId,
       // A command assessment certifies process facts only, so it never carries
       // a case count — including when an untyped item is certified as a command.
-      caseCount: category === 'command-completed' ? null : caseCount, observedFiles: null,
+      caseCount: checkpoint !== 'running' || category === 'command-completed' ? null : caseCount, observedFiles: null,
       evidenceRefs: [
         { id: `${run.id}:stdout`, artifact: stdout },
         { id: `${run.id}:stderr`, artifact: stderr },
