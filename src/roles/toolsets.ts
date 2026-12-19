@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanProvider } from '../services/kanban-provider.js';
 import { WikiVaultClient } from '../wiki/wiki-vault-client.js';
-import type { BoardState, Role, Task } from '../domain/types.js';
+import type { Role } from '../domain/types.js';
 import type { RoleContractRole } from '../domain/role-contract.js';
 import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 import { isInsideKbRoot, ensureLocalKbRoot } from '../wiki/local-kb.js';

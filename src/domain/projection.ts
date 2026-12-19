@@ -8,9 +8,16 @@ import { tddPlanSha256 } from './tdd-plan-fingerprint.js';
 import { isV2AcceptanceBinding, isV2ExecutionContract } from './execution-contract-version.js';
 import { applyRuntimeEvent } from './runtime-projection.js';
 import {
-  deliveryAnchorsForTask, deliveryAnchorSetIssue, emptyRuntimeIndex, isRuntimeEventKind, runtimeAttemptKey, runtimeBlockedDispositionActionDigest,
-  runtimeBlockedDispositionQuiescenceDigest, runtimeTargetKey, validateRuntimeIdentity,
-  type RuntimeBlockedDispositionReceipt, type RuntimeBlockedDispositionQuiescence,
+  deliveryAnchorsForTask,
+  deliveryAnchorSetIssue,
+  emptyRuntimeIndex,
+  isRuntimeEventKind,
+  runtimeAttemptKey,
+  runtimeBlockedDispositionActionDigest,
+  runtimeBlockedDispositionQuiescenceDigest,
+  runtimeTargetKey,
+  validateRuntimeIdentity,
+  type RuntimeBlockedDispositionReceipt,
 } from './runtime-execution.js';
 import { applyAcceptanceEvent } from './acceptance-projection.js';
 import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';

@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
-import type { BoardState, KanbanEvent, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
+import type { BoardState, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import type { RoleContractView } from '../domain/role-contract.js';
 import { renderCardFacts } from './contract-context.js';
@@ -30,7 +30,7 @@ import {
 } from './phase-model.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import { projectVContext, type VContextPlanProjection, type VContextPublicationProjection } from './v-context-projection.js';
-import { runtimeAttemptKey, runtimeTargetKey, type RuntimePhase, type RuntimeTargetOrchestration } from '../domain/runtime-execution.js';
+import { runtimeTargetKey, type RuntimePhase, type RuntimeTargetOrchestration } from '../domain/runtime-execution.js';
 import type { AcceptanceCandidate } from '../domain/human-acceptance.js';
 import { acceptanceAppliesTo } from '../domain/human-acceptance.js';
 import { humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';

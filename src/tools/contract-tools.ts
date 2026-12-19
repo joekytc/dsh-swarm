@@ -3,7 +3,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { resolveContract } from '../domain/contract-policy.js';
-import { canonicalDigest } from '../domain/execution-contract.js';
 import { isRunnerOnlyAmendment, resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
 import { latestRecordedCodeDigest, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type {

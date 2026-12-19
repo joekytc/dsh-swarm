@@ -2,7 +2,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
 import type { KanbanService } from '../domain/kanban-service.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import type { ConfigProvider } from '../services/config-provider.js';

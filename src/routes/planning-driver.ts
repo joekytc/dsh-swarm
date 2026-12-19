@@ -1,7 +1,7 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { parsePrefix } from './prefix-router.js';
 import type { SpecCard } from '../domain/types.js';
-import { DEFAULT_PREFIX_ROUTES, type PrefixRoutes } from '../config.js';
+import { type PrefixRoutes } from '../config.js';
 
 /** 阶段 0 规划引导：命令串从 config 派生，/openspec: 改名时文案自动跟随。
  *  提问节奏与 skills/grill-me/SKILL.md 对齐：官方 frontier 分轮制（整批问 + 推荐答案 + 答复后解锁下一轮）；

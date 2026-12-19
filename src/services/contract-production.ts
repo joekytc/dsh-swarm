@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { lstat, readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type {
   ArtifactRef,
   CodeState,
@@ -22,7 +22,7 @@ import { deliveryAnchorForRepo, runtimeAttemptKey } from '../domain/runtime-exec
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
-import { resolveApprovedRepoDirs, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
+import { resolveApprovedRepoDirs } from '../dispatcher/target-repo.js';
 import {
   codeStateInputDigest,
   createContractExecution,

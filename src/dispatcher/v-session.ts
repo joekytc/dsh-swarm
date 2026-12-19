@@ -6,8 +6,11 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState } from '../domain/types.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
-  runtimeAttemptKey, runtimeTargetKey,
-  type RuntimeActivationContext, type RuntimeIdentity, type RuntimePhase, type RuntimeTargetOrchestration,
+  runtimeTargetKey,
+  type RuntimeActivationContext,
+  type RuntimeIdentity,
+  type RuntimePhase,
+  type RuntimeTargetOrchestration,
 } from '../domain/runtime-execution.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';

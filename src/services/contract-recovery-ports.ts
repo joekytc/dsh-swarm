@@ -1,11 +1,10 @@
 import type { KanbanService } from '../domain/kanban-service.js';
-import { canonicalDigest, type RevisionCandidateRecord } from '../domain/execution-contract.js';
+import { canonicalDigest } from '../domain/execution-contract.js';
 import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import { resolveRevisionCandidateProposal } from '../domain/revision-candidate.js';
 import type { RuntimeBlockedDispositionControl } from '../domain/runtime-execution.js';
 import type {
   ActivationObservation,
-  CandidateAmendment,
   ContractRecoveryPorts,
   RecoveryActivation,
   RecoveryMutation,

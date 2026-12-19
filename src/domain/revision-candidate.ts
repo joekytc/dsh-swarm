@@ -1,4 +1,4 @@
-import { canonicalDigest, type PlanBody, type PolicyBody, type Ref, type Versioned } from './execution-contract.js';
+import { canonicalDigest, type PlanBody, type PolicyBody, type Versioned } from './execution-contract.js';
 import { validateProposedPlan, validatePolicy } from './contract-policy.js';
 
 export interface RevisionCandidateProposal {

@@ -4,7 +4,7 @@ import { Watchdog } from './watchdog.js';
 import { ChainStallWatchdog } from './stall-watchdog.js';
 import { logToFile } from './dispatcher-log.js';
 import { reconcileOrphanRunningTasks } from './reconcile.js';
-import { deliverVerificationResult, verificationDeliveryDue } from './verification-delivery.js';
+import { verificationDeliveryDue } from './verification-delivery.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';

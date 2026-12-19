@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import type { PostToolDecision } from '@deepseek-ai/dsh-tools';
@@ -29,7 +29,7 @@ import { syncKbLinks } from '../wiki/kb-linkage.js';
 import { reconcileChainPublications } from '../services/contract-publication.js';
 import { runtimeControlFor } from '../services/runtime-control.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
-import type { AuditEvidence, BoardState, Task } from '../domain/types.js';
+import type { AuditEvidence, BoardState } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import type { KanbanService } from '../domain/kanban-service.js';

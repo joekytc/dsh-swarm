@@ -1,6 +1,6 @@
 import { planningDirtyFiles } from '../services/planning-dirty-files.js';
 import { diffPlanningChecklistSupplements, PlanningPolicyApprovalContinuationStore, verifyPlanningPolicyApproval, type PlanningPolicyLegacyBaseline, type UserQuestionsLike } from '../services/tdd-plan-confirmation.js';
-import type { RuntimeUserInputEvidence, RuntimeUserMessageProof } from '../services/runtime-user-input.js';
+import type { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
 import { createRunnerScanArtifactRecord, persistRunnerScanArtifact, readRunnerScanArtifact, type CustomScriptFact, type RunnerScanArtifactRecord, type TddPlanPreflightResult } from '../services/tdd-plan-preflight.js';
 import { canonicalDigest, type ArtifactRef, type ContractArtifactStore, type PolicyBody } from '../domain/execution-contract.js';
 // src/tools/planning-tools.ts
@@ -8,10 +8,10 @@ import { defineTool, ToolArgsError, validateJsonSchemaValue, type ToolDefinition
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { readFile, lstat } from 'node:fs/promises';
-import { basename, isAbsolute, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { canonicalizeAuthorizationPath, isPathInside } from '../dispatcher/target-repo.js';
 import type { PlanningScope, PendingRunnerScan } from '../domain/planning-journal.js';
 import type { KanbanService } from '../domain/kanban-service.js';
@@ -25,7 +25,7 @@ import { createCapabilityProbe, readRuntimeCapabilityFacts, type RuntimeCapabili
 import { createCapabilityInstaller } from '../services/capability-installer.js';
 import { OCR_PACKAGE, OCR_PACKAGE_VERSION } from '../services/ocr-cli.js';
 import { PRESET_IDS } from '../roles/preset-installer.js';
-import { resolvePlanningRepoTarget, type PlanningRepoTarget } from '../domain/planning-repo-target.js';
+import { resolvePlanningRepoTarget } from '../domain/planning-repo-target.js';
 import { verifyPlanningEvidence } from '../services/planning-evidence-verifier.js';
 import type { ToolCaller, ToolExecContext } from './tool-caller.js';
 import type { AgentModelOptions } from '../dispatcher/model-candidates.js';

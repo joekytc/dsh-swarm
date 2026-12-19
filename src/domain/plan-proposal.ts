@@ -1,6 +1,5 @@
 import {
   canonicalDigest,
-  type OperationResult,
   type PlanBody,
   type PolicyBody,
   type Ref,
