@@ -456,6 +456,40 @@ describe('runtime projection', () => {
     expect(() => project(events)).toThrow(/blocked task/i);
   });
 
+  it('refuses a finalization obligation that follows neither a completion intent nor a completed card', () => {
+    const events = [
+      chain('ch_v2', true),
+      adopted('ch_v2'),
+      taskCreated(2),
+      event(3, 'ch_v2', 'task/claimed', {}, 'task_v2'),
+      event(4, 'ch_v2', 'runtime/finalization-pending', {
+        completionRequestId: 'completion:task_v2', operationKey: 'linkage:task_v2',
+        kind: 'linkage', target: taskTarget, evidenceRefs: [],
+      }, 'task_v2'),
+    ];
+
+    expect(() => project(events)).toThrow(/finalization requires a completion intent or a completed task/);
+  });
+
+  it('accepts a finalization obligation that follows the completion fact of the same card', () => {
+    const events = [
+      chain('ch_v2', true),
+      adopted('ch_v2'),
+      taskCreated(2),
+      event(3, 'ch_v2', 'task/claimed', {}, 'task_v2'),
+      event(4, 'ch_v2', 'task/completed', { summary: 'published', metadata: {}, completedAt: 4 }, 'task_v2'),
+      event(5, 'ch_v2', 'runtime/finalization-pending', {
+        completionRequestId: 'completion:task_v2', operationKey: 'linkage:task_v2',
+        kind: 'linkage', target: taskTarget, evidenceRefs: [],
+      }, 'task_v2'),
+    ];
+
+    const state = project(events);
+    expect(state.runtime.finalization.get('linkage:task_v2')).toMatchObject({
+      completionRequestId: 'completion:task_v2', result: 'pending',
+    });
+  });
+
   it('rejects an unverified blocked-disposition round on a newly adopted V2 chain', () => {
     const historicalPolicy = { ...policySnapshot, deliveryAnchorVersion: 1 as const };
     const policy = { ...historicalPolicy, blockedDispositionVersion: 1 as const };
