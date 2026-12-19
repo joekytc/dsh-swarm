@@ -319,6 +319,25 @@ describe('W3 final D selection', () => {
     expect(request.payload['dTaskId']).toBe(cycle.rework.id);
   });
 
+  it('does not fail a completed card when the merge request is repeated', async () => {
+    const f = await fixture();
+    await f.store.append({
+      chainId: f.chainId, taskId: null, kind: 'chain/merge-requested', author: 'system', at: Date.now(),
+      payload: { dTaskId: f.d.id },
+    });
+    await f.service.snapshot();
+    const recorded = f.service.snapshotSync().events.find(event => event.kind === 'chain/merge-requested');
+    expect(recorded).toBeDefined();
+    expect(f.service.snapshotSync().chains.get(f.chainId)?.status).toBe('awaiting-merge-confirm');
+    // The completion receipt and the automatic closeout both ask for the
+    // merge. The second ask must find the recorded request instead of
+    // reporting the already completed card as failed.
+    const second = await f.service.requestChainMerge(f.chainId);
+    expect(second.kind).toBe('chain/merge-requested');
+    expect(second.seq).toBe(recorded!.seq);
+    expect(f.service.snapshotSync().events.filter(event => event.kind === 'chain/merge-requested')).toHaveLength(1);
+  });
+
   it('fails closed with the no-review reason when no D has accepted delivery evidence', async () => {
     const f = await fixture();
     const state = f.service.snapshotSync();

@@ -344,6 +344,14 @@ export declare class KanbanService {
      */
     private runtimeCompletionCloseoutEvents;
     /**
+     * Whether completing this card leaves the chain ready for its closeout.
+     *
+     * The closeout is owed by the last card of the chain: every other card is
+     * already terminal and the delivery that the merge would take is done. A
+     * card that is not the last one owns no closeout, so it registers none.
+     */
+    private chainCloseoutReady;
+    /**
      * Read a stored revision candidate back from the artifact store.
      *
      * The recovery service validates a request against the stored candidate and

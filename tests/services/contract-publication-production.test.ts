@@ -561,6 +561,34 @@ describe('trusted v2 publication coordinator', () => {
     expect(message).toContain('状态：Published for user review');
   });
 
+  it('keeps the W3 completion when the chain closeout request fails', async () => {
+    const fixture = await acceptedW3Fixture(false, true);
+    const plan = [...fixture.service.snapshotSync().tasks.values()].find(task => task.assignee === 'p')!;
+    await fixture.service.claimTask(plan.id, 'system');
+    await fixture.service.completeTask(plan.id, {
+      summary: 'plan', completedAt: 20,
+      metadata: v2PDelivery({ artifactsPath: fixture.codeState.worktreeDir, planBody: fixture.planBody,
+        policyRef: fixture.policyRef, planRef: fixture.planRef }) as Record<string, unknown>,
+    }, 'p', { boundTaskId: plan.id });
+    const card = await fixture.service.createSpecCard(fixture.chainId, {
+      problem: 'delivery report', solution: 'publish the accepted delivery', user_stories: [],
+      impl_decisions: [], testing: 'check the persistent receipt', out_of_scope: 'host runtime acceptance',
+    }, 'human');
+    await fixture.service.approveSpecCard(card.id, 'human');
+    const tools = await localPublicationTools(fixture);
+    const receipt = await tools.publish('# final accepted delivery\n');
+    // The card is already delivered and durable. A closeout failure belongs to
+    // the chain recovery path and must not turn the delivery into a failure.
+    vi.spyOn(fixture.service, 'requestChainMerge').mockRejectedValue(new Error('closeout unavailable'));
+    await tools.complete({ page_path: receipt.page_path, kb_url: receipt.kb_url, publication: receipt.publication });
+    const state = fixture.service.snapshotSync();
+    expect(state.tasks.get(fixture.task.id)?.status).toBe('done');
+    const pending = state.events.filter(event => event.kind === 'task/commented'
+      && String(event.payload['body'] ?? '').startsWith('[closeout-pending]'));
+    expect(pending).toHaveLength(1);
+    expect(String(pending[0]?.payload['body'] ?? '')).toContain('closeout unavailable');
+  });
+
   it('rejects an explicitly provided malformed W3 report before recording completion', async () => {
     const fixture = await acceptedW3Fixture(false, true);
     const tools = await localPublicationTools(fixture);

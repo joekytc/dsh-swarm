@@ -218,6 +218,71 @@ describe('V2 phase card admission and atomic creation', () => {
     expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
   });
 
+  it('registers the chain closeout obligation in the same batch as the W2 completion', async () => {
+    const { service, store, chainId, contract } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    // The chain already carries its delivery, so the W card that finishes it
+    // owns the closeout.
+    const at = Date.now();
+    const delivery: Task = {
+      id: 'd-task', chainId, title: 'D', body: '', assignee: 'd', status: 'todo', mode: 'execute',
+      priority: 1, parents: [], children: [], createdBy: 'v', attempts: 1, heartbeats: [],
+      sessionId: 'kbn-d-task', reworkOfTaskId: null, resumeSessionId: null,
+      reviewAttempt: 0, reviewStatus: 'not-required', capabilities: null,
+    };
+    await store.append({ chainId, taskId: delivery.id, kind: 'task/created', author: 'v', at, payload: { ...delivery } });
+    await store.append({ chainId, taskId: delivery.id, kind: 'task/claimed', author: 'system', at, payload: {} });
+    await store.append({ chainId, taskId: delivery.id, kind: 'task/completed', author: 'd', at,
+      payload: { summary: 'implementation', metadata: {}, completedAt: at } });
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-closeout', callId: 'call-w2-closeout' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 closeout obligation', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const pagePath = 'projects/repo/chain/w2-closeout.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-closeout', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest,
+      result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true },
+    } }, w2.id);
+    await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: {
+        page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } },
+      },
+    }, 'w', { boundTaskId: w2.id });
+    const state = service.snapshotSync();
+    expect(state.runtime.finalization.get(`closeout:${w2.id}`)).toMatchObject({
+      kind: 'closeout', result: 'pending',
+    });
+    // The obligation is written in the same persisted batch as the completion
+    // fact, so a process exit can only leave it pending, never lose it.
+    const completed = state.events.find(event => event.kind === 'task/completed' && event.taskId === w2.id);
+    const linkage = state.events.find(event => event.kind === 'runtime/finalization-pending'
+      && event.payload['operationKey'] === `linkage:${w2.id}`);
+    const closeout = state.events.find(event => event.kind === 'runtime/finalization-pending'
+      && event.payload['operationKey'] === `closeout:${w2.id}`);
+    expect(completed?.seq).toBeTypeOf('number');
+    expect(linkage?.seq).toBe((completed?.seq ?? 0) + 1);
+    expect(closeout?.seq).toBe((completed?.seq ?? 0) + 2);
+    const restarted = new KanbanService(new FileEventStore(contract.tempDir));
+    expect(restarted.pendingFinalizations().map(entry => entry.operationKey)).toContain(`closeout:${w2.id}`);
+  });
+
   it('registers the linkage obligation for a W2 completion that had no live attempt', async () => {
     const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
     service.setContractArtifactStore(new MemoryExecutionArtifacts());

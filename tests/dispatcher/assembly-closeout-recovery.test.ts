@@ -54,6 +54,10 @@ function fixture() {
     state.chains.get(chainId)!.status = 'completed';
     return 'merged';
   });
+  const requestChainMerge = vi.fn(async () => {
+    calls.push('request-merge');
+    state.chains.get(chainId)!.status = 'awaiting-merge-confirm';
+  });
   const service = {
     snapshot: async () => state, setOnChainExecutionDone: vi.fn(), setOnTaskCompleted: vi.fn(),
     snapshotSync: () => state,
@@ -61,6 +65,7 @@ function fixture() {
     settleFinalization: vi.fn(async (_input: {
       operationKey: string; result: 'success' | 'failed' | 'unknown'; evidenceRefs: string[];
     }) => {}), auditWarning: vi.fn(),
+    requestChainMerge,
     recordCloseoutStage: vi.fn(async (_id, _task, stage) => { calls.push(stage); trail(stage); }),
   };
   const provider = { service, onMergeConfirmed: undefined as undefined | ((id: string) => Promise<string>) };
@@ -77,10 +82,61 @@ function fixture() {
     expect(provider.onMergeConfirmed).toBeTypeOf('function');
     await setImmediate();
   };
-  return { chainId, taskId, state, calls, start, check, merge, service, provider, request, trail };
+  return { chainId, taskId, state, calls, start, check, merge, service, provider, request, trail, requestChainMerge };
 }
 
 describe('startup closeout reconciliation', () => {
+  it('resumes the chain closeout that a process exit left pending', async () => {
+    const fixtureState = fixture();
+    const { state, chainId, service, start, merge, requestChainMerge } = fixtureState;
+    const taskId = 'writer';
+    state.tasks.set(taskId, { ...state.tasks.get(fixtureState.taskId)!, id: taskId, assignee: 'w', mode: 'kb' });
+    state.runtime.adoptedChains.set(chainId, { ...DEFAULT_RUNTIME_POLICY, retryDelaysMs: [5, 10] });
+    state.runtime.finalization.set('closeout:writer', {
+      operationKey: 'closeout:writer', completionRequestId: 'written',
+      target: { kind: 'task' as const, chainId, taskId }, kind: 'closeout', result: 'pending', evidenceRefs: [],
+    });
+    // The process exited before the merge request was written: the chain is
+    // still executing and the durable closeout obligation is the only fact
+    // that says the chain still owes its merge.
+    state.chains.get(chainId)!.status = 'executing';
+    state.events = state.events.filter(event => event.kind !== 'chain/merge-requested');
+    await start();
+    for (let round = 0; round < 12; round += 1) await setImmediate();
+    expect(requestChainMerge).toHaveBeenCalledTimes(1);
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(service.settleFinalization).toHaveBeenCalledWith(expect.objectContaining({
+      operationKey: 'closeout:writer', result: 'success',
+      evidenceRefs: expect.arrayContaining(['closeout:merged']),
+    }));
+  });
+
+  it('settles a closeout that does not belong to the completed card as not applicable', async () => {
+    const fixtureState = fixture();
+    const { state, chainId, service, start, merge, requestChainMerge } = fixtureState;
+    const taskId = 'writer';
+    state.tasks.set(taskId, { ...state.tasks.get(fixtureState.taskId)!, id: taskId, assignee: 'w', mode: 'kb' });
+    // Another card of the chain is still open: the closeout is owed later.
+    state.tasks.set('open-card', {
+      ...state.tasks.get(fixtureState.taskId)!, id: 'open-card', assignee: 'd', mode: 'execute', status: 'running',
+    });
+    state.chains.get(chainId)!.status = 'executing';
+    state.events = state.events.filter(event => event.kind !== 'chain/merge-requested');
+    state.runtime.adoptedChains.set(chainId, { ...DEFAULT_RUNTIME_POLICY, retryDelaysMs: [5, 10] });
+    state.runtime.finalization.set('closeout:writer', {
+      operationKey: 'closeout:writer', completionRequestId: 'written',
+      target: { kind: 'task' as const, chainId, taskId }, kind: 'closeout', result: 'pending', evidenceRefs: [],
+    });
+    await start();
+    for (let round = 0; round < 6; round += 1) await setImmediate();
+    expect(requestChainMerge).not.toHaveBeenCalled();
+    expect(merge).not.toHaveBeenCalled();
+    expect(service.settleFinalization).toHaveBeenCalledWith(expect.objectContaining({
+      operationKey: 'closeout:writer', result: 'success',
+      evidenceRefs: expect.arrayContaining(['closeout:not-applicable']),
+    }));
+  });
+
   it.each(['recover', 'cancel', 'exhaust', 'skip', 'stop', 'persist'])('reconciles a persisted linkage without replaying completion: %s', async scenario => {
     const fixtureState = fixture();
     const { state, chainId, service, start } = fixtureState;

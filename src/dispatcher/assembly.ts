@@ -725,9 +725,79 @@ function startDispatcherInner(
     linkageQueues.set(chainId, work);
     return work;
   }
+  const closeoutTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const closeoutQueues = new Map<string, Promise<void>>();
+  /**
+   * Settle the chain closeout that a W completion registered.
+   *
+   * The card is already complete; the obligation only says that the chain
+   * still owes its audit and merge. The merge request is a durable local fact
+   * and therefore idempotent, so the recovery path can repeat it after a
+   * process exit without producing a second request.
+   */
+  function enqueueCloseout(taskId: string, chainId: string, retry = 0): Promise<void> {
+    const operationKey = `closeout:${taskId}`;
+    const previous = closeoutQueues.get(chainId) ?? Promise.resolve();
+    const work = previous.then(async () => {
+      if (stopped || closeoutTimers.has(taskId)) return;
+      const snap = await kanban.snapshot();
+      const task = snap.tasks.get(taskId);
+      const chain = snap.chains.get(chainId);
+      const policy = snap.runtime.adoptedChains.get(chainId);
+      const obligation = snap.runtime.finalization.get(operationKey);
+      if (stopped || !policy || chain?.executionContractVersion !== 2 || chain.status === 'aborted' || chain.status === 'blocked'
+        || task?.chainId !== chainId || task.status !== 'done' || task.assignee !== 'w' || task.mode !== 'kb'
+        || obligation?.kind !== 'closeout' || obligation.result !== 'pending'
+        || obligation.target.kind !== 'task' || obligation.target.chainId !== chainId || obligation.target.taskId !== taskId) return;
+      const chainTasks = [...snap.tasks.values()].filter(candidate => candidate.chainId === chainId);
+      if (chainTasks.some(candidate => !['done', 'archived'].includes(candidate.status))) {
+        // Another card of the chain still has work: the closeout belongs to
+        // that card, not to this one.
+        await kanban.settleFinalization({
+          operationKey, result: 'success',
+          evidenceRefs: [`task:${taskId}`, 'closeout:not-applicable'],
+        });
+        return;
+      }
+      if (chain.status === 'completed') {
+        await kanban.settleFinalization({
+          operationKey, result: 'success',
+          evidenceRefs: [`task:${taskId}`, 'closeout:completed'],
+        });
+        return;
+      }
+      try {
+        if (chain.status === 'executing') await kanban.requestChainMerge(chainId);
+        const result = await runAutomaticCloseout(chainId);
+        logToFile(logFile, `[merge-gate] pending closeout chain=${chainId} result=${result}`);
+        if (result === 'merged') {
+          await kanban.settleFinalization({
+            operationKey, result: 'success',
+            evidenceRefs: [`task:${taskId}`, 'closeout:merged'],
+          });
+          return;
+        }
+        if (result === 'skipped') return;
+      } catch (error) {
+        logToFile(logFile, `[merge-gate] pending closeout chain=${chainId} error=${redactGitError(error)}`);
+      }
+      const delay = policy.retryDelaysMs[retry];
+      if (stopped || delay === undefined || retry + 1 >= policy.maxAttemptsPerRound) return;
+      closeoutTimers.set(taskId, setTimeout(() => {
+        closeoutTimers.delete(taskId);
+        void enqueueCloseout(taskId, chainId, retry + 1);
+      }, delay));
+    }).catch(error => logToFile(logFile, `[merge-gate] pending closeout task=${taskId} error=${redactGitError(error)}`))
+      .finally(() => { if (closeoutQueues.get(chainId) === work) closeoutQueues.delete(chainId); });
+    closeoutQueues.set(chainId, work);
+    return work;
+  }
   kanban.setOnTaskCompleted(async taskId => {
     const task = kanban.snapshotSync().tasks.get(taskId);
-    if (task) await enqueueLinkage(taskId, task.chainId);
+    if (task) {
+      await enqueueLinkage(taskId, task.chainId);
+      await enqueueCloseout(taskId, task.chainId);
+    }
   });
   // Global guards, standalone reviewer tools, and post-execute handlers share the role runtime lifecycle.
   provider.runner = runner; // HTTP retry 复用同一执行器（failed→claim→spawn/resume）
@@ -736,6 +806,8 @@ function startDispatcherInner(
       stopped = true;
       for (const timer of linkageTimers.values()) clearTimeout(timer);
       linkageTimers.clear();
+      for (const timer of closeoutTimers.values()) clearTimeout(timer);
+      closeoutTimers.clear();
       dispatcher.stop(); watchdog.stop(); vOrch.dispose();
     },
   };
@@ -754,6 +826,9 @@ function startDispatcherInner(
   for (const obligation of kanban.pendingFinalizations()) {
     if (obligation.kind === 'linkage' && obligation.target.kind === 'task') {
       void enqueueLinkage(obligation.target.taskId, obligation.target.chainId);
+    }
+    if (obligation.kind === 'closeout' && obligation.target.kind === 'task') {
+      void enqueueCloseout(obligation.target.taskId, obligation.target.chainId);
     }
   }
   void dispatcher.tick();
