@@ -6,6 +6,7 @@ import {
   type ReviewCompletionFixture,
 } from '../helpers/contract-review-completion-fixture.js';
 import { selectFinalDParent, w3ParentsWithFinalD } from '../../src/domain/w3-parent-selection.js';
+import { nextContractAction } from '../../src/dispatcher/phase-model.js';
 import { createDownstreamFixtureTask } from '../helpers/v2-admission-fixture.js';
 
 const fixtures: ReviewCompletionFixture[] = [];
@@ -306,6 +307,11 @@ describe('W3 final D selection', () => {
     expect(selected.ok).toBe(true);
     if (!selected.ok) return;
     expect(selected.finalD.id).toBe(cycle.rework.id);
+    const action = nextContractAction({
+      board: state,
+      cursor: { chainId: f.chainId, phase: 'w3', sessionId: null, waitingOn: null },
+    }, f.chainId);
+    expect(action).toMatchObject({ kind: 'create', phase: 'w3', parentIds: [cycle.rework.id] });
     expect(w3ParentsWithFinalD(state, f.chainId, [f.d.id, cycle.rework.id]))
       .toEqual({ ok: true, parents: [cycle.rework.id] });
     const request = await f.service.requestChainMerge(f.chainId);

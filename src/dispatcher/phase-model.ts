@@ -7,6 +7,7 @@ import type { ArtifactRef, ContractReviewRecord, Ref, ReviewTarget } from '../do
 import { canonicalDigest } from '../domain/execution-contract.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { evaluatePtRisk } from '../domain/contract-policy.js';
+import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { validatePlanReviewResult } from '../domain/review-result-validation.js';
 import { acceptanceAppliesTo, humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
 
@@ -280,6 +281,31 @@ function latestTask(
     && (parents === undefined || sameIds(task.parents, parents))).at(-1);
 }
 
+/** The newest review card of a phase that still counts as a review.
+ *  A review card archived without a verdict is void: the orchestrator treats
+ *  it as absent, so the phase model must not wait for a verdict that will
+ *  never arrive. */
+function latestReviewTask(
+  state: ContractActionState,
+  chainId: string,
+  assignee: Role,
+  mode: TaskMode,
+): Task | undefined {
+  return [...state.board.tasks.values()].filter(task => task.chainId === chainId
+    && task.assignee === assignee && task.mode === mode
+    && !isVoidReview(task, state.board.events)).at(-1);
+}
+
+/** The W3 delivery parents are the one accepted final D, the same card the
+ *  admission will bind. A chain without a unique accepted D keeps every
+ *  terminal D so the orchestrator can report the ambiguity instead of
+ *  silently picking one. */
+function w3DeliveryParents(state: ContractActionState, chainId: string): string[] {
+  const parents = resolveTaskParents(state.board.tasks.values(), chainId, 'w', 'kb');
+  const selected = selectFinalDParent(state.board, chainId, parents);
+  return selected.ok ? [selected.finalD.id] : parents;
+}
+
 function latestReviewEvent(state: ContractActionState, chainId: string, reviewTaskId: string): KanbanEvent | undefined {
   return state.board.events.filter(event => event.chainId === chainId && event.taskId === reviewTaskId
     && (event.kind === 'review/passed' || event.kind === 'review/failed'
@@ -440,7 +466,7 @@ export function nextContractAction(state: ContractActionState, chainId: string):
       return p && taskOpen(p) ? wait(p, 'p-delivery-required') : coordinate('pt-decision-unavailable');
     }
     if (phase === 'w2' && decision.needed) {
-      const pt = latestTask(state, chainId, 'pt', 'review-plan');
+      const pt = latestReviewTask(state, chainId, 'pt', 'review-plan');
       const bound = pt && boundContractReviewOf(state.board.events, chainId, pt.id);
       if (!pt || bound?.terminalKind !== 'review/passed' || !acceptedCurrentPlan(state, pt, bound.record)) {
         return wait(pt, 'pt-approval-required');
@@ -462,7 +488,7 @@ export function nextContractAction(state: ContractActionState, chainId: string):
       if (d.status === 'failed') return coordinate('d-task-failed');
     }
     if (phase === 'w3') {
-      const dt = latestTask(state, chainId, 'dt', 'review-impl');
+      const dt = latestReviewTask(state, chainId, 'dt', 'review-impl');
       const accepted = dt ? boundContractReviewOf(state.board.events, chainId, dt.id, false) : null;
       if (!accepted || accepted.record.reasonKind !== 'accepted'
         || accepted.record.target.kind !== 'delivery') {
@@ -477,7 +503,7 @@ export function nextContractAction(state: ContractActionState, chainId: string):
   }
 
   if (phase === 'pt' || phase === 'dt') {
-    const current = latestTask(state, chainId, expect.assignee, expect.mode);
+    const current = latestReviewTask(state, chainId, expect.assignee, expect.mode);
     if (current && taskOpen(current)) return wait(current, 'current-review-open');
     if (current?.status === 'failed') return coordinate('current-review-task-failed');
     if (current) {
@@ -500,7 +526,9 @@ export function nextContractAction(state: ContractActionState, chainId: string):
   // W2 publishes the current P delivery, not every completed P in its rework lineage.
   const parents = phase === 'w2'
     ? [decisionOf(state, chainId)!.task.id]
-    : resolveTaskParents(state.board.tasks.values(), chainId, expect.assignee, expect.mode);
+    : phase === 'w3'
+      ? w3DeliveryParents(state, chainId)
+      : resolveTaskParents(state.board.tasks.values(), chainId, expect.assignee, expect.mode);
   const current = latestTask(state, chainId, expect.assignee, expect.mode, parents);
   if (current && taskOpen(current)) return wait(current, 'current-phase-task-open');
   if (current?.status === 'failed') return coordinate('current-phase-task-failed');

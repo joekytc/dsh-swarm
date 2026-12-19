@@ -362,4 +362,18 @@ describe('contract review rounds and pure V actions', () => {
       kind: 'coordinate', phase: 'pt', nextPhase: 'w2', reason: 'review-accepted',
     });
   });
+
+  it('treats an archived review without a verdict as absent instead of waiting for it', () => {
+    const nextContractAction = requireNextContractAction();
+    const f = reviewFlowFixture();
+    const p = completedTask('p-void-review', 'p', 'openspec');
+    f.addTask(p);
+    f.addHandoff(p.id, { pt_decision: { needed: true, reason: 'review required' } });
+    const voided = reviewTask({ id: 'pt-void', assignee: 'pt', mode: 'review-plan', status: 'archived', parents: [p.id] });
+    f.addTask(voided);
+    f.setCursor('pt');
+    expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
+      kind: 'create', phase: 'pt', assignee: 'pt', mode: 'review-plan', parentIds: [p.id],
+    });
+  });
 });
