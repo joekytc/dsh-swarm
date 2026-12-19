@@ -598,6 +598,7 @@ export function repairAdmission(
  */
 function acquireLifetimeTicket(
   dir: string, taskId: string, token: string, staleAfterMs: number, observe?: AdmissionObserver,
+  startId?: string,
 ): { reason: 'busy' | 'unsupported' | 'error'; held: boolean; release(): void; verify(): boolean } {
   const prefix = `${taskId}.ticket.`;
   const path = join(dir, prefix + token);
@@ -664,7 +665,7 @@ function acquireLifetimeTicket(
     return { tickets };
   };
   try {
-    const owner: OwnerRecord = { token, pid: process.pid, host: hostname(), startId: processStartId(process.pid) };
+    const owner: OwnerRecord = { token, pid: process.pid, host: hostname(), startId: startId ?? processStartId(process.pid) };
     publish({ owner, number: null });
     observe?.({ phase: 'choosing', taskId, token });
     const selection = scan();
@@ -719,11 +720,11 @@ function removeOwnerFiles(dir: string, taskId: string, token: string): void {
  *
  * @returns 取得的占位路径与持有者私有链接；未取得时返回 undefined。
  */
-function tryPlaceLock(dir: string, taskId: string, token: string): { lockPath: string; hold: string; lease: string } | undefined {
+function tryPlaceLock(dir: string, taskId: string, token: string, startId?: string): { lockPath: string; hold: string; lease: string } | undefined {
   const lockPath = join(dir, `${taskId}.lock`);
   const hold = holdPath(dir, taskId, token);
   const lease = leasePath(dir, taskId, token);
-  const owner: OwnerRecord = { token, pid: process.pid, host: hostname(), startId: processStartId(process.pid) };
+  const owner: OwnerRecord = { token, pid: process.pid, host: hostname(), startId: startId ?? processStartId(process.pid) };
   // 唯一临时名：不会与任何他人候选冲突，open('wx') 必然成功。
   const tmp = join(dir, `.${taskId}.${token}.candidate`);
   let fd: number | undefined;
@@ -778,11 +779,13 @@ export function acquireCreationAdmission(
     acquired: false, path, reason, release: () => {}, heartbeat: () => {}, verify: () => false,
   });
   try { mkdirSync(dir, { recursive: true }); } catch { return noAdmission('error'); }
+  let startId: string;
+  try { startId = processStartId(process.pid); } catch { return noAdmission('error'); }
   const token = randomUUID();
-  const lifetime = acquireLifetimeTicket(dir, taskId, token, staleAfterMs, observe);
+  const lifetime = acquireLifetimeTicket(dir, taskId, token, staleAfterMs, observe, startId);
   if (!lifetime.held) return noAdmission(lifetime.reason);
   let admission: CreationAdmission;
-  try { admission = acquireUnderLifetime(storageDir, taskId, staleAfterMs, token, observe); }
+  try { admission = acquireUnderLifetime(storageDir, taskId, staleAfterMs, token, observe, startId); }
   catch { lifetime.release(); return noAdmission('error'); }
   if (!admission.acquired) { lifetime.release(); return admission; }
   let released = false;
@@ -799,6 +802,7 @@ export function acquireCreationAdmission(
 
 function acquireUnderLifetime(
   storageDir: string, taskId: string, staleAfterMs: number, token: string, observe?: AdmissionObserver,
+  startId?: string,
 ): CreationAdmission {
   const dir = admissionDir(storageDir);
   const lockPath = join(dir, `${taskId}.lock`);
@@ -814,7 +818,7 @@ function acquireUnderLifetime(
 
   let placed: { lockPath: string; hold: string; lease: string } | undefined;
   try {
-    placed = tryPlaceLock(dir, taskId, token);
+    placed = tryPlaceLock(dir, taskId, token, startId);
   } catch (error) {
     // 并发丢失占位 → 正常竞争（busy），不是环境缺陷：不得据此阻断共享卡。
     const code = (error as { code?: string }).code;
@@ -876,7 +880,7 @@ function acquireUnderLifetime(
   try { unlinkSync(quarantine); } catch { /* 忽略 */ }
   removeOwnerFiles(dir, taskId, observedToken);
   try {
-    placed = tryPlaceLock(dir, taskId, token);
+    placed = tryPlaceLock(dir, taskId, token, startId);
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code === 'ENOENT' || code === 'EEXIST') return noAdmission('busy');

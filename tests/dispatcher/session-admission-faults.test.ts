@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { acquireCreationAdmission } from '../../src/dispatcher/session-admission.js';
 
-const faults = vi.hoisted(() => ({ lease: false, inspector: false }));
+const faults = vi.hoisted(() => ({ lease: false, inspector: false, inspectorCalls: 0 }));
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -24,13 +24,14 @@ vi.mock('node:child_process', async importOriginal => {
   return {
     ...actual,
     execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
+      faults.inspectorCalls += 1;
       if (faults.inspector) throw new Error('injected process inspection failure');
       return actual.execFileSync(...args);
     },
   };
 });
 
-afterEach(() => { faults.lease = false; faults.inspector = false; vi.restoreAllMocks(); });
+afterEach(() => { faults.lease = false; faults.inspector = false; faults.inspectorCalls = 0; vi.restoreAllMocks(); });
 
 describe('session admission owner establishment failures', () => {
   it('treats EPERM as an existing owner and does not block its shared task with an infrastructure error', () => {
@@ -64,6 +65,18 @@ describe('session admission owner establishment failures', () => {
       faults.inspector = true;
       expect(acquireCreationAdmission(dir, 't_fault')).toMatchObject({ acquired: false, reason: 'error' });
       expect(readdirSync(join(dir, 'session-admission'))).toEqual([]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.skipIf(process.platform === 'linux')('reuses one process birth identity per admission', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'admission-owner-once-'));
+    try {
+      const held = acquireCreationAdmission(dir, 't_once');
+      expect(held.acquired).toBe(true);
+      // One explicit resolution plus the purge scan of the just-written lease;
+      // the lock placement no longer spawns a third inspector.
+      expect(faults.inspectorCalls).toBeLessThanOrEqual(2);
+      held.release();
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
