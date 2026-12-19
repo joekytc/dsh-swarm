@@ -79,9 +79,9 @@ export function TaskDrawer(props: {
     value.id === task.id ? runtime : null);
   const systemManaged = attention.kind === 'system';
   const showContinue = task.status === 'interrupted' && Boolean(props.continueAction)
-    && (attention.kind === 'paused' || attention.kind === 'unknown');
-  const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0 && !systemManaged;
-  const showRetry = task.status === 'failed' && !systemManaged;
+    && (attention.kind === 'paused' || attention.kind === 'unknown' || attention.kind === 'system');
+  const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0;
+  const showRetry = task.status === 'failed';
   const [tab, setTab] = useState<string>('overview');
   const [pending, setPending] = useState<{
     kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition;
@@ -313,8 +313,8 @@ export function TaskDrawer(props: {
             <dt>优先级</dt><dd>{task.priority}</dd>
             <dt>心跳</dt><dd>{task.heartbeats.length}</dd>
             <dt>依赖</dt><dd>{props.parentTasks && props.parentTasks.length > 0 ? props.parentTasks.map((p) => p.title).join(' → ') : '无'}</dd>
-            <dt>尝试次数</dt><dd>{task.attempts} 次{!systemManaged && task.status === 'failed' ? ' · 可立即重试' : !systemManaged && task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
-            {blockInfo && !systemManaged && (<><dt>阻塞诊断</dt><dd>{blockCategoryLabel(blockInfo.category)} · 责任方：{blockOwnerLabel(blockInfo.owner)} · blocked {blockInfo.blockCount} 次 · 已解除 {blockInfo.unblockCount} 次 · 上次处置：{blockDispositionLabel(blockInfo.lastDisposition)}</dd></>)}
+            <dt>尝试次数</dt><dd>{task.attempts} 次{task.status === 'failed' ? ' · 可立即重试' : task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
+            {blockInfo && (<><dt>阻塞诊断</dt><dd>{blockCategoryLabel(blockInfo.category)} · 责任方：{blockOwnerLabel(blockInfo.owner)} · blocked {blockInfo.blockCount} 次 · 已解除 {blockInfo.unblockCount} 次 · 上次处置：{blockDispositionLabel(blockInfo.lastDisposition)}</dd></>)}
           </dl>
           <p>{task.body || '无附加任务描述'}</p>
           {contractEvidence && (
@@ -445,7 +445,7 @@ export function TaskDrawer(props: {
         </section>
       )}
       {/* 豁免评审弹窗（2026-09-15）：由行内编辑改为弹窗确认——行内输入框会挤压 header 按钮（文字被迫竖排） */}
-      {!props.readOnly && !systemManaged && pending?.kind === 'unblock' && (
+      {!props.readOnly && pending?.kind === 'unblock' && (
         <div className="dsh-kb-rename-overlay" onClick={(e) => { e.stopPropagation(); if (!unblockBusy) { setPending(null); setUnblockError(null); } }}>
           <div
             className="dsh-kb-rename-modal"

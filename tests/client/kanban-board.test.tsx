@@ -813,7 +813,7 @@ describe('KanbanBoard', () => {
     expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
     expect(screen.queryByText(/已解除阻塞/)).toBeNull();
   });
-  it('does not expose continue or unblock actions for a system-recoverable interrupted card', () => {
+  it('keeps the system-managed status and a reachable recovery action for a system-recoverable interrupted card', () => {
     history.replaceState({ kanbanTaskId: 't_d' }, '');
     const fixture = workflowFixture();
     const task = fixture.tasks.get('t_d')!;
@@ -831,7 +831,7 @@ describe('KanbanBoard', () => {
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
     expect(screen.getByText('系统处理中')).toBeTruthy();
     expect(screen.getByText(/系统正在处理，无需操作/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.getByRole('button', { name: '继续' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });
