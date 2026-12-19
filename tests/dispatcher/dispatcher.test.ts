@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Dispatcher } from '../../src/dispatcher/dispatcher.js';
 import { makeWakeImpl } from '../../src/dispatcher/assembly.js';
 import { reconcileOrchestrations, collectExecutingChains } from '../../src/dispatcher/reconcile.js';
@@ -79,6 +79,60 @@ async function seedLegacyChainForDispatch(store: FileEventStore, id: string, tit
 }
 
 describe('Dispatcher', () => {
+  it('defers a persisted retry without starving other cards and dispatches it once due', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-retry-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'retry', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      const create = (title: string) => service.createTask({ chainId: chain.id, title, assignee: 'v', mode: 'kb' }, 'v');
+      const first = await create('first');
+      const other = await create('other');
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: first.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.settleRuntimeAttempt(identity, 'failure', ['host:timeout'], {
+        code: 'MODEL_TIMEOUT', category: 'environment-unavailable', detail: 'temporary timeout',
+      });
+      const notBefore = Date.now() + 5000;
+      await store.append({ chainId: chain.id, taskId: first.id, kind: 'runtime/retry-scheduled', author: 'system', at: Date.now(),
+        payload: { target, roundId: round.id, previousAttemptId: identity.attemptId, nextOrdinal: 2, notBefore, causeRefs: ['host:timeout'] } });
+      const restarted = new KanbanService(store);
+      const dispatched: string[] = [];
+      const dispatcher = makeDispatcher(restarted, { stateFile: join(dir, 'state.json'), runner: {
+        async runTask(taskId, attempt) {
+          dispatched.push(taskId);
+          await restarted.activateRuntimeAttempt(attempt!, 1, 1, 0, new AbortController().signal, {
+            roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+          });
+        },
+      } });
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(notBefore - 1);
+      await expect(restarted.reserveRuntimeAttempt(target, round.id)).rejects.toThrow(/not due/);
+      await dispatcher.tick();
+      expect(dispatched).toEqual([other.id]);
+      clock.mockReturnValue(notBefore);
+      await dispatcher.tick();
+      await dispatcher.tick();
+      expect(dispatched).toEqual([other.id, first.id]);
+      expect(restarted.snapshotSync().runtime.attempts.size).toBe(3);
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not dispatch a reserved attempt after the dispatcher is stopped', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-stop-'));
     try {

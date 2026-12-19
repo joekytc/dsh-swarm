@@ -528,6 +528,23 @@ describe('runtime projection', () => {
     expect(state.tasks.get('task_v2')?.status).toBe('ready');
   });
 
+  it('rejects early retry reservations and accepts the same attempt at the scheduled time', () => {
+    const history = [
+      ...activeTaskEvents(),
+      event(7, 'ch_v2', 'runtime/attempt-ended', {
+        identity: firstIdentity, outcome: 'failure', evidenceRefs: ['host:timeout'],
+        failure: { code: 'MODEL_TIMEOUT', category: 'environment-unavailable', detail: 'temporary timeout' },
+      }, 'task_v2'),
+      event(8, 'ch_v2', 'runtime/retry-scheduled', {
+        target: taskTarget, roundId: 'round-1', previousAttemptId: 'attempt-1',
+        nextOrdinal: 2, notBefore: 100, causeRefs: ['host:timeout'],
+      }, 'task_v2'),
+    ];
+    const retry = attemptReserved(9, { ...firstIdentity, attemptId: 'attempt-2' }, 2);
+    expect(() => project([...history, { ...retry, at: 99 }])).toThrow(/not due/);
+    expect(project([...history, { ...retry, at: 100 }]).runtime.attempts.size).toBe(2);
+  });
+
   it('interrupts a cancelled scheduled retry and cannot leave the task ready to be revived', () => {
     const events = [
       ...activeTaskEvents(),

@@ -186,6 +186,8 @@ function projectionWith(
   return { ...state, runtime, tasks };
 }
 
+export class RuntimeRetryDeferred extends Error {}
+
 /** Apply one strict runtime event to the replay index. Host/service identity is verified before append. */
 export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardState {
   if (!isRuntimeEventKind(event.kind)) return state;
@@ -443,6 +445,7 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       const retryKey = JSON.stringify([targetKey, identity.roundId, ordinal]);
       const scheduled = runtime.retrySchedules.get(retryKey);
       if (!scheduled || scheduled.cancelled) throw new Error('runtime projection: retry attempt was not scheduled or was cancelled');
+      if (!(event.at >= scheduled.notBefore)) throw new RuntimeRetryDeferred('runtime retry is not due yet');
     }
     const key = runtimeAttemptKey(identity);
     duplicate(runtime.attempts, key, 'attempt');

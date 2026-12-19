@@ -7,6 +7,7 @@ import { reconcileOrphanRunningTasks } from './reconcile.js';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';
+import { RuntimeRetryDeferred } from '../domain/runtime-projection.js';
 import { runtimeAttemptKey, runtimeTargetKey, type RuntimeIdentity, type RuntimeTargetTask } from '../domain/runtime-execution.js';
 
 function parentsDone(task: Task, state: { tasks: Map<string, { status: string }> }): boolean {
@@ -232,7 +233,12 @@ export class Dispatcher {
       if (attempt.status === 'active') return; // running activity is reconciled by the runtime lifecycle path.
       identity = attempt.identity;
     } else {
-      identity = await this.kanban.reserveRuntimeAttempt(target, current.roundId);
+      try {
+        identity = await this.kanban.reserveRuntimeAttempt(target, current.roundId);
+      } catch (error) {
+        if (error instanceof RuntimeRetryDeferred) return;
+        throw error;
+      }
     }
     if (generation !== this.purgeGeneration) return;
     await this.runner.runTask(taskId, identity);
