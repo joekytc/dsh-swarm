@@ -1,5 +1,5 @@
 import type { BoardState, Task } from '../domain/types.js';
-export type TargetRepoRejectionCode = 'chain-unavailable' | 'spec-card-not-approved' | 'attachment-missing' | 'attachment-ambiguous' | 'attachment-path-invalid' | 'marker-missing' | 'marker-ambiguous' | 'marker-path-invalid' | 'marker-mismatch' | 'marker-count-mismatch' | 'attachment-order-mismatch';
+export type TargetRepoRejectionCode = 'chain-unavailable' | 'spec-card-not-approved' | 'attachment-missing' | 'attachment-ambiguous' | 'attachment-path-invalid' | 'policy-repository-missing' | 'marker-missing' | 'marker-ambiguous' | 'marker-path-invalid' | 'marker-mismatch' | 'marker-count-mismatch' | 'attachment-order-mismatch';
 export type TargetRepoResolution = {
     kind: 'resolved';
     repoDir: string;

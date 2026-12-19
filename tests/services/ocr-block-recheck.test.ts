@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import type { EventKind } from '../../src/domain/types.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
+import type { PolicyBody } from '../../src/domain/execution-contract.js';
 import { recheckOcrBlock, matchesOcrBlockBinding } from '../../src/services/ocr-block-recheck.js';
 
 async function fixture(options: { executable?: string; cwdMismatch?: boolean; author?: string; parent?: boolean; wrongIdentity?: boolean; wrongKind?: boolean } = {}) {
@@ -23,12 +25,32 @@ async function fixture(options: { executable?: string; cwdMismatch?: boolean; au
   const identity = { target, roundId: 'round', attemptId: 'attempt', sessionId: 'session' };
   const policySnapshot = { ...DEFAULT_RUNTIME_POLICY, deliveryAnchorVersion: 1 as const };
   const add = (kind: string, payload: Record<string, unknown>, task: string | null = null, author = 'system') => ({ chainId, taskId: task, kind: kind as EventKind, payload, author, at: 1 });
+  // On a v2 chain the approved policy is the only repository authority, so the
+  // replay needs one that binds the same repository as the spec card.
+  const policyBody: PolicyBody = {
+    repo: { repoDir: cwd, commonGitDir: null, baselineSha: null, targetBranch: 'main', baseBranch: 'main' },
+    targets: [{ id: 'target-tests', text: 'Run the approved checks', mandatory: true }],
+    runnerConstraints: [], dependencyGrants: [], environmentEffects: [],
+    verificationRequirements: [{ targetId: 'target-tests', layer: 'unit', method: 'automated', gapId: null }],
+    exactFiles: [], gaps: [], featurePushRequired: false,
+  };
+  const policyRef = { id: 'policy-ocr', revision: 1, digest: canonicalDigest(policyBody) };
+  const approval = {
+    id: 'approval-ocr', requestId: 'request-ocr', candidateDigest: policyRef.digest,
+    context: { kind: 'planning' as const, sessionId: 'owner', repoDir: cwd },
+    decision: 'approved' as const, source: 'userQuestions' as const, answeredAt: 1,
+  };
   await store.appendBatch([
     add('chain/created', { id: chainId, title: 'chain', ownerSessionId: 'owner', executionContractVersion: 2, workspaceDir: workspace }),
     add('runtime/adopted', { version: 1, policySnapshot }),
     ...(options.parent ? [
       add('spec-card/created', { id: 'spec', chainId, status: 'approved', attachments: [{ kind: 'file-prefetch', ref: cwd }] }),
       add('task/created', { id: 'd', chainId, title: 'D', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${cwd}`, parents: [] }, 'd'),
+      add('contract/policy-approved', {
+        chainId,
+        policy: { ref: policyRef, body: policyBody, previous: null, sourceRefs: [approval.id] },
+        approval,
+      }),
     ] : []),
     add('task/created', { id: taskId, chainId, title: 'DT', assignee: 'dt', mode: 'review-impl', parents: options.parent ? ['d'] : [] }, taskId),
     add('runtime/round-opened', { target, roundId: 'round', previousRoundId: null, cause: 'initial', controlRef: 'initial:dt', policySnapshot }, taskId),

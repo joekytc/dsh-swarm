@@ -300,4 +300,18 @@ describe('resolveTargetRepoDir (v2 approved repo order)', () => {
         .toEqual({ kind: 'resolved', repoDir: realpathSync(a!) });
     } finally { rmSync(dirname(a!), { recursive: true, force: true }); }
   });
+  it('refuses to fall back to the spec card attachments when the v2 policy authority is unavailable', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'v2-no-policy-'));
+    try {
+      const state = stateWithCard(specCard(repo));
+      // The chain is a v2 chain, but its approved policy is not in the index.
+      // The attachments are a planning-era fact and must not become the
+      // repository authority of a v2 chain.
+      state.chains.set('ch_1', { ...state.chains.get('ch_1')!, executionContractVersion: 2 });
+      expect(resolveApprovedRepoDirs(state, 'ch_1'))
+        .toMatchObject({ kind: 'rejected', code: 'policy-repository-missing' });
+      expect(resolveTargetRepoDir(task('TARGET_REPO=' + repo + '\nexecute'), state))
+        .toMatchObject({ kind: 'rejected', code: 'policy-repository-missing' });
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  });
 });

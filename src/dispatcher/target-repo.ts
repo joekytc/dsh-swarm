@@ -9,6 +9,7 @@ export type TargetRepoRejectionCode =
   | 'attachment-missing'
   | 'attachment-ambiguous'
   | 'attachment-path-invalid'
+  | 'policy-repository-missing'
   | 'marker-missing'
   | 'marker-ambiguous'
   | 'marker-path-invalid'
@@ -115,12 +116,19 @@ export function resolveApprovedRepoDirs(state: BoardState, chainId: string): App
   if (attachments.length === 0) {
     return { kind: 'rejected', code: 'attachment-missing', reason: '已批准 SpecCard 缺少 file-prefetch 仓库附件，不能原地补附件；请用 /openspec 新建链，并在批准前加入有效的仓库路径（主仓库为第一个附件）。' };
   }
-  const bindings = chain.executionContractVersion === 2 ? resolveApprovedRepoBindings(state, chainId) : [];
+  const isV2 = chain.executionContractVersion === 2;
+  const bindings = isV2 ? resolveApprovedRepoBindings(state, chainId) : [];
   const attachmentDirs: string[] = [];
   for (const [index, attachment] of attachments.entries()) {
     const canonical = canonicalRepoPath(attachment.ref, '已批准 SpecCard 的仓库附件', index, 'attachment-path-invalid');
     if (!canonical.ok) return canonical.rejection;
     attachmentDirs.push(canonical.path);
+  }
+  if (isV2 && bindings.length === 0) {
+    // The approved policy is the only repository authority on a v2 chain. An
+    // empty binding list means the authority is unavailable, so the spec card
+    // attachments must not become a second source.
+    return { kind: 'rejected', code: 'policy-repository-missing', reason: '已批准 policy 没有仓库绑定；V2 链的仓库只能来自 policy 绑定，请修复 policy 后重试。' };
   }
   if (bindings.length === 0) return { kind: 'resolved', repoDirs: attachmentDirs };
   const approvedDirs: string[] = [];

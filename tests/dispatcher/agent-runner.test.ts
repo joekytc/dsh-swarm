@@ -11,6 +11,7 @@ import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { DEFAULT_PREFIX_ROUTES } from '../../src/config.js';
 import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
+import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { acquireCreationAdmission, admissionExists, hasStableIdentity } from '../../src/dispatcher/session-admission.js';
 import { spawnSync } from 'node:child_process';
 
@@ -141,12 +142,33 @@ async function setupTask(_completes: boolean, assignee: 'w' | 'dt' = 'w', mode: 
   return { svc, dir, t, card };
 }
 
-/** Seed a V2 chain + card for inline dispatcher fixtures that block before buildContext. */
-async function seedDInlineChain(dir: string, ws: string, title = 'c') {
+/**
+ * Seed a V2 chain + card for inline dispatcher fixtures that block before buildContext.
+ *
+ * `repoDir` binds the approved policy to the chain: on a v2 chain the policy is
+ * the only repository authority, so a delivery card needs one.
+ */
+async function seedDInlineChain(dir: string, ws: string, title = 'c', repoDir?: string) {
   const store = new FileEventStore(dir);
   await seedControlledV2Chain(store, { id: 'ch_d_inline', title, ownerSessionId: 's', workspaceDir: ws });
   const svc = new KanbanService(store);
   const chain = (await svc.snapshot()).chains.get('ch_d_inline')!;
+  if (repoDir) {
+    const index = createContractExecutionFixture().index;
+    rebindContractIndex(index, chain.id);
+    const key = 'policy-1:1';
+    const current = index.policies.get(key)!;
+    const body = { ...current.body, repo: { repoDir, commonGitDir: null, baselineSha: null, targetBranch: 'main', baseBranch: 'main' } };
+    const ref = { id: current.ref.id, revision: current.ref.revision, digest: canonicalDigest(body) };
+    index.policies.set(key, { ...current, ref, body });
+    index.active.set(chain.id, { ...index.active.get(chain.id)!, policyRef: ref });
+    const originalSnapshot = svc.snapshot.bind(svc);
+    vi.spyOn(svc, 'snapshot').mockImplementation(async () => {
+      const state = await originalSnapshot();
+      state.contracts = index;
+      return state;
+    });
+  }
   return { svc, chain };
 }
 
@@ -1137,7 +1159,7 @@ describe('AgentRunner', () => {
       execFileSync('git', ['-C', repo, 'config', 'user.email', 'a@b.c']);
       execFileSync('git', ['-C', repo, 'config', 'user.name', 'a']);
 
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c', repo);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1192,7 +1214,7 @@ describe('AgentRunner', () => {
     const ws = mkdtempSync(join(tmpdir(), 'runner-d2-ws-'));
     const repo = mkdtempSync(join(tmpdir(), 'runner-d2-repo-')); // 仓库在工作空间外
     try {
-      const { svc, chain } = await seedDInlineChain(dir, ws);
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c', repo);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1216,7 +1238,7 @@ describe('AgentRunner', () => {
     const alias = join(ws, 'repo-link');
     try {
       symlinkSync(externalRepo, alias, 'dir');
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c', alias);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: alias }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1257,7 +1279,7 @@ describe('AgentRunner', () => {
     try {
       symlinkSync(externalParent, alias, 'dir');
       expect(existsSync(target)).toBe(false);
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield', target);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: target }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1300,7 +1322,7 @@ describe('AgentRunner', () => {
     try {
       execFileSync('git', ['init', '-q', approved]);
       execFileSync('git', ['init', '-q', foreign]);
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'c');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'c', approved);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'approved repository', kind: 'file-prefetch', ref: approved }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1325,7 +1347,7 @@ describe('AgentRunner', () => {
     const repo = join(ws, 'new project');
     try {
       expect(existsSync(repo)).toBe(false);
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'greenfield', repo);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
       await svc.approveSpecCard(card.id, 'human');
@@ -1345,7 +1367,7 @@ describe('AgentRunner', () => {
     const ws = mkdtempSync(join(tmpdir(), 'runner-d-reapprove-ws-'));
     const repo = join(ws, 'new repo');
     try {
-      const { svc, chain } = await seedDInlineChain(dir, ws, 'reapprove');
+      const { svc, chain } = await seedDInlineChain(dir, ws, 'reapprove', repo);
       const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
       await svc.addSpecCardAttachment(card.id, { name: 'manifest repository', kind: 'file-prefetch', ref: repo }, 'v');
       const t = await seedV2TaskStateForDownstreamTest(svc, { chainId: chain.id, title: 'd', assignee: 'd', mode: 'execute', body: `TARGET_REPO=${repo}` }, 'v');
