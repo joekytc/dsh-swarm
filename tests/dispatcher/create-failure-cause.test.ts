@@ -1,0 +1,42 @@
+import { describe, expect, it } from 'vitest';
+import { classifyCreateFailure } from '../../src/dispatcher/session-events.js';
+
+describe('stage card failure attribution', () => {
+  it('names a missing parent delivery instead of a generic tool refusal', () => {
+    const cause = classifyCreateFailure({
+      hasSession: true,
+      outcome: {
+        kind: 'tool-rejected',
+        failures: [{
+          name: 'kanban_create',
+          detail: 'phase card admission has no expected card for phase w2',
+        }],
+      },
+    });
+    expect(cause.kind).toBe('parent-not-delivered');
+    expect(cause.detail).toContain('父交付未就绪');
+  });
+
+  it('keeps a refused tool that is not an admission refusal on the tool owner', () => {
+    const cause = classifyCreateFailure({
+      hasSession: true,
+      outcome: { kind: 'tool-rejected', failures: [{ name: 'kanban_create', detail: 'schema mismatch' }] },
+    });
+    expect(cause.kind).toBe('tool-rejected');
+    expect(cause.detail).toContain('建卡工具被拒绝');
+  });
+
+  it('separates a model that never called the tool from an unreadable receipt', () => {
+    const missingCall = classifyCreateFailure({ hasSession: true, outcome: { kind: 'no-tool-call' } });
+    expect(missingCall.kind).toBe('no-tool-call');
+    const unreadable = classifyCreateFailure({ hasSession: true, outcome: { kind: 'unknown' } });
+    expect(unreadable.kind).toBe('receipt-unknown');
+    expect(unreadable.detail).toContain('先查账再重试');
+  });
+
+  it('reports a missing session as a host fault before reading any tool outcome', () => {
+    const cause = classifyCreateFailure({ hasSession: false, outcome: { kind: 'unknown' } });
+    expect(cause.kind).toBe('no-session');
+    expect(cause.detail).toContain('宿主');
+  });
+});

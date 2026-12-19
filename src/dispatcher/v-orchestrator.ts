@@ -12,7 +12,7 @@ import { isReplacedTask, resolveTaskParents } from '../domain/task-parents.js';
 import { w3ParentsWithFinalD } from '../domain/w3-parent-selection.js';
 import { missingParentDelivery, versionedPublicationPagePath } from '../domain/delivery-contract.js';
 import { chainRepoSlug } from '../domain/memory.js';
-import { replayModel, toolCallOutcome, turnEndOf } from './session-events.js';
+import { classifyCreateFailure, replayModel, toolCallOutcome, turnEndOf } from './session-events.js';
 import { classifyTurnError, describeConfigError } from './agent-runner.js';
 import type { AgentModelOptions } from './model-candidates.js';
 import { blockReviewState, getVAgent, runVBlockedReview, sessionEventsOf, type AgentLike } from './v-session.js';
@@ -1114,11 +1114,7 @@ export class VOrchestrator {
           const outcome = agent
             ? toolCallOutcome(sessionEventsOf(agent), new Set(['kanban_create']))
             : { kind: 'unknown' as const };
-          const cause = outcome.kind === 'tool-rejected'
-            ? `建卡工具被拒绝：${outcome.failures.map(failure => `${failure.name}: ${failure.detail}`).join('; ')}`
-            : outcome.kind === 'no-tool-call'
-              ? '模型本轮未调用建卡工具（仅输出文本）'
-              : '建卡结果无法从会话事件中判定';
+          const cause = classifyCreateFailure({ hasSession: agent !== null, outcome }).detail;
           if (anchor) {
             if (!state.events.some((e) => e.taskId === anchor.id && e.kind === 'task/commented' && String(e.payload['body'] ?? '').startsWith('[create-failed]'))) {
               await this.kanban.comment(anchor.id, `[create-failed] 阶段 ${orch.phase} 连续 ${orch.stallCount} 轮建卡未产生期望卡（assignee=${expect.assignee}, mode=${expect.mode}，已自动重试 ${VOrchestrator.STALL_REWAKE_LIMIT} 次）。原因：${cause}。请按该原因核对工具 schema 或模型输出后人工处理。`, 'system');

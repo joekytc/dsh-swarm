@@ -42,6 +42,46 @@ export type ToolCallOutcome =
   | { kind: 'no-tool-call' }
   | { kind: 'unknown' };
 
+/** Why the stage card was not created.
+ *  Each cause has a different owner: a missing parent delivery waits for the
+ *  fact to arrive, a refused tool is a server answer, a missing call is
+ *  sampling noise, a missing session is a host fault and an unreadable
+ *  receipt means the card may already exist and has to be reconciled. */
+export type CreateFailureCause =
+  | { kind: 'parent-not-delivered'; detail: string }
+  | { kind: 'no-session'; detail: string }
+  | { kind: 'tool-rejected'; detail: string }
+  | { kind: 'no-tool-call'; detail: string }
+  | { kind: 'receipt-unknown'; detail: string };
+
+/** The phase card admission refuses the card when its parent delivery is not
+ *  accepted yet. That is a missing fact, not a malformed model request. */
+const PHASE_ADMISSION_DETAIL = /phase card admission|admission is ambiguous/;
+
+/** Name the single reason a stage card was not created.
+ *
+ *  The retry budget is unchanged; only the diagnosis becomes specific, so
+ *  the responsible party can be named instead of guessing. */
+export function classifyCreateFailure(input: {
+  hasSession: boolean;
+  outcome: ToolCallOutcome;
+}): CreateFailureCause {
+  if (!input.hasSession) {
+    return { kind: 'no-session', detail: '建卡会话未建立（宿主未返回可用会话），属宿主侧故障' };
+  }
+  if (input.outcome.kind === 'tool-rejected') {
+    const detail = input.outcome.failures.map(failure => `${failure.name}: ${failure.detail}`).join('; ');
+    if (PHASE_ADMISSION_DETAIL.test(detail)) {
+      return { kind: 'parent-not-delivered', detail: `父交付未就绪，建卡准入被拒：${detail}` };
+    }
+    return { kind: 'tool-rejected', detail: `建卡工具被拒绝：${detail}` };
+  }
+  if (input.outcome.kind === 'no-tool-call') {
+    return { kind: 'no-tool-call', detail: '模型本轮未调用建卡工具（仅输出文本）' };
+  }
+  return { kind: 'receipt-unknown', detail: '建卡已调用但回执无法从会话事件中判定（可能已提交，须先查账再重试）' };
+}
+
 function dataFieldOf(e: unknown, key: string): unknown {
   const obj = (e ?? {}) as Record<string, unknown>;
   if (obj[key] !== undefined) return obj[key];

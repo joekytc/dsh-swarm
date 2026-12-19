@@ -33,6 +33,35 @@ export type ToolCallOutcome = {
 } | {
     kind: 'unknown';
 };
+/** Why the stage card was not created.
+ *  Each cause has a different owner: a missing parent delivery waits for the
+ *  fact to arrive, a refused tool is a server answer, a missing call is
+ *  sampling noise, a missing session is a host fault and an unreadable
+ *  receipt means the card may already exist and has to be reconciled. */
+export type CreateFailureCause = {
+    kind: 'parent-not-delivered';
+    detail: string;
+} | {
+    kind: 'no-session';
+    detail: string;
+} | {
+    kind: 'tool-rejected';
+    detail: string;
+} | {
+    kind: 'no-tool-call';
+    detail: string;
+} | {
+    kind: 'receipt-unknown';
+    detail: string;
+};
+/** Name the single reason a stage card was not created.
+ *
+ *  The retry budget is unchanged; only the diagnosis becomes specific, so
+ *  the responsible party can be named instead of guessing. */
+export declare function classifyCreateFailure(input: {
+    hasSession: boolean;
+    outcome: ToolCallOutcome;
+}): CreateFailureCause;
 /** Classify how the named tools behaved in one session.
  *  Only the named tools count: a session may call other tools successfully
  *  while the step's own tool was never reached. */
