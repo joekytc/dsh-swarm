@@ -152,6 +152,22 @@ describe('TaskDrawer', () => {
     expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
   });
 
+  it.each([
+    ['blocked', 'lock timeout while acquiring task lock', 'environment', 'agent'],
+    ['failed', 'stale-session: session invalidated', 'environment', 'agent'],
+  ] as const)('hides manual archive on a system-managed %s card', (status, reason, category, owner) => {
+    const kind = status === 'failed' ? 'task/failed' : 'task/blocked';
+    renderDetail({
+      task: { ...task, status },
+      events: [...events, {
+        seq: 10, chainId: 'ch_1', taskId: 't_1', kind,
+        payload: { reason, category, owner }, author: 'system', at: 10,
+      }],
+    });
+    expect(screen.getByText('系统处理中')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
+  });
+
   it('解除阻塞先选处置再填说明，成功后提交 epoch 与 requestId 并显示反馈', async () => {
     const onAction = vi.fn().mockResolvedValue(undefined);
     renderDetail({ task: { ...task, status: 'blocked', blockedEpochId: 'blocked-epoch-1' }, onAction });
