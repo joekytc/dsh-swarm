@@ -69,6 +69,7 @@ export interface ContractExecutionDependencies {
         limit: number;
         reservedCount: number;
     } | null>;
+    resolveReconciliationWindowIds?(request: RunRequest, identity: RuntimeIdentity): Promise<readonly string[] | null>;
     now(): number;
     createId(): string;
 }

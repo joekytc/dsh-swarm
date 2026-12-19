@@ -1,5 +1,6 @@
 import type { ContractArtifactStore, ContractExecution, RunRecord } from '../domain/execution-contract.js';
 import type { KanbanService } from '../domain/kanban-service.js';
+import { type ManagedContractExecution } from './contract-execution.js';
 export interface ContractProductionInput {
     taskId: string;
     sessionId: string;
@@ -22,6 +23,8 @@ export interface ContractProductionExecution extends ContractExecution {
     verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
     /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */
     verifyCompletionSnapshot(run: RunRecord): Promise<boolean>;
+    /** Settle an interrupted host execution from trusted facts without rerunning it. */
+    reconcileInterruptedRun: ManagedContractExecution['reconcileInterruptedRun'];
     dispose(): Promise<void>;
 }
 export declare function createContractProductionExecution(deps: ContractProductionDeps, input: ContractProductionInput): Promise<ContractProductionExecution>;

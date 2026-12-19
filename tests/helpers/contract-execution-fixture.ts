@@ -77,6 +77,7 @@ export class MemoryExecutionArtifacts implements ContractArtifactStore {
       mediaType: 'text/plain', complete,
     };
   }
+
   async readOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<string> {
     const value = this.output.get(`${runId}/${stream}`);
     if (value === undefined || ref.path !== `runs/${runId}/${stream}.log`
@@ -210,6 +211,7 @@ export function createContractExecutionFixture() {
   let currentAction: RunOrigin = 'd-gate';
   let failCommitType: string | null = null;
   let runtimeGreenBudget: { count: number; limit: number; reservedCount: number } | null = null;
+  let reconciliationWindowIds: readonly string[] | null = ['window-reconciled'];
   let runtimeGreenBudgetAtNextRequest: { count: number; limit: number; reservedCount: number } | null = null;
   const guards: ContractExecutionCommitGuard[] = [];
   let snapshotHook: ((phase: 'before' | 'after') => void) | null = null;
@@ -258,6 +260,7 @@ export function createContractExecutionFixture() {
     artifacts,
     timeoutMs: async () => 10_000,
     resolveRuntimeGreenBudget: async () => runtimeGreenBudget,
+    resolveReconciliationWindowIds: async () => reconciliationWindowIds,
     now: () => time++,
     createId: () => `run-${++idCounter}`,
   };
@@ -337,6 +340,7 @@ export function createContractExecutionFixture() {
       if (currentCaller) currentEntry = { action, caller: currentCaller };
     },
     setTrustedEntry(value: FakeExecutionEntry | null) { currentEntry = value; },
+    setReconciliationWindowIds(value: readonly string[] | null) { reconciliationWindowIds = value; },
     setCommitFailure(type: ContractEvent['type'] | null) { failCommitType = type; },
     setRuntimeGreenBudget(value: { count: number; limit: number; reservedCount?: number } | null) {
       runtimeGreenBudget = value ? { ...value, reservedCount: value.reservedCount ?? 0 } : null;

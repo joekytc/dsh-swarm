@@ -68,6 +68,7 @@ export interface ContractExecutionDependencies {
   artifacts: ContractArtifactStore;
   timeoutMs(item: VerificationItem): Promise<number>;
   resolveRuntimeGreenBudget?(request: RunRequest, identity: RuntimeIdentity, obligationId: string): Promise<{ count: number; limit: number; reservedCount: number } | null>;
+  resolveReconciliationWindowIds?(request: RunRequest, identity: RuntimeIdentity): Promise<readonly string[] | null>;
   now(): number;
   createId(): string;
 }
@@ -997,6 +998,11 @@ class ContractExecutionService implements ManagedContractExecution {
       return fail('needs-evidence', 'reconciliation-runtime-identity-unavailable', ['runtimeIdentity'],
         'An adopted V2 interrupted run can be reconciled only through its original persisted runtime identity');
     }
+    const windowIds = await this.deps.resolveReconciliationWindowIds?.(request, identity) ?? null;
+    if (!windowIds || (request.origin !== 'dt-recheck' && windowIds.length === 0)) {
+      return fail('needs-evidence', 'reconciliation-runtime-binding-unavailable', ['runtimeIdentity'],
+        'Restore the persisted quality run binding before reconciling the interrupted execution');
+    }
     const guard: ContractExecutionCommitGuard = {
       chainId: request.chainId, taskId: request.taskId, requestId: request.requestId,
       policyRef: request.expectedPolicyRef, planRef: request.expectedPlanRef,
@@ -1007,7 +1013,7 @@ class ContractExecutionService implements ManagedContractExecution {
       reconciliation: {
         requestId: request.requestId,
         runtimeIdentity: identity,
-        windowIds: request.origin === 'dt-recheck' ? [] : ['reconciled-history'], runId, source: 'host-result',
+        windowIds, runId, source: 'host-result',
         evidence: [
           { id: `${runId}:stdout`, kind: 'stdout', artifact: stdout.ref },
           { id: `${runId}:stderr`, kind: 'stderr', artifact: stderr.ref },

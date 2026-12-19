@@ -57,6 +57,8 @@ export interface ContractProductionExecution extends ContractExecution {
   verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
   /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */
   verifyCompletionSnapshot(run: RunRecord): Promise<boolean>;
+  /** Settle an interrupted host execution from trusted facts without rerunning it. */
+  reconcileInterruptedRun: ManagedContractExecution['reconcileInterruptedRun'];
   dispose(): Promise<void>;
 }
 
@@ -211,6 +213,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
+      async reconcileInterruptedRun() { return fail('needs-evidence', 'artifact-store-unavailable', ['artifacts'], 'Inject a reviewed contract artifact store before reconciling'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -223,6 +226,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
+      async reconcileInterruptedRun() { return fail('needs-evidence', 'task-binding-unavailable', ['taskId'], 'Restore the authenticated task binding'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -234,6 +238,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
+      async reconcileInterruptedRun() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -244,6 +249,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyRevisionSnapshot() { return false; },
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
+      async reconcileInterruptedRun() { return fail('correctable', 'contract-v2-required', ['chainId'], 'Use this tool only on an execution-contract-v2 chain'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -569,6 +575,14 @@ export async function createContractProductionExecution(deps: ContractProduction
       if (!budget || runtimeAttemptKey(budget.identity) !== runtimeAttemptKey(identity)) return null;
       return { count: budget.count, limit: budget.limit, reservedCount: budget.reservedCount };
     },
+    resolveReconciliationWindowIds: async (request, identity) => {
+      const current = deps.service.snapshotSync();
+      const binding = request.origin === 'dt-recheck'
+        ? current.runtime.dtRecheckRunBindings.get(request.requestId)
+        : current.runtime.qualityRunBindings.get(request.requestId);
+      if (!binding || runtimeAttemptKey(binding.identity) !== runtimeAttemptKey(identity)) return null;
+      return 'windowIds' in binding ? [...binding.windowIds] : [];
+    },
     now: () => Date.now(),
     createId: () => `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
   });
@@ -590,6 +604,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     verifyRevisionSnapshot: async (run: RunRecord) => verifyRevisionSnapshot(run),
     verifyCurrentDeliveryInputs: async (run: RunRecord) => verifyInputs(run, 'delivery'),
     verifyCompletionSnapshot: async (run: RunRecord) => verifyInputs(run, 'completion-snapshot'),
+    reconcileInterruptedRun: (request, observation) => execution.reconcileInterruptedRun(request, observation),
     async dispose() {
       await execution.dispose();
     },

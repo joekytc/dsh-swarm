@@ -1511,6 +1511,50 @@ describe('ContractExecution', () => {
     expect(changed).toMatchObject({ ok: false, kind: 'correctable', code: 'reconciliation-conflict' });
   });
 
+  it('reconciles only with the real persisted window binding and refuses without one', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-reconciled', attemptId: 'attempt-reconciled', sessionId: 'session-d',
+        },
+      },
+    });
+    fixture.setReconciliationWindowIds(['window-real-a', 'window-real-b']);
+    const execution = await createExecution(fixture);
+    const observation = {
+      requestId: fixture.request.requestId,
+      runId: 'reconciled-bound-window',
+      source: 'host-result' as const,
+      observedAt: 140,
+      process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'custom checks finished', truncated: false },
+      stderr: { text: '', truncated: false },
+    };
+    const result = await execution.reconcileInterruptedRun(fixture.request, observation);
+    if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(fixture.events.find(event => event.type === 'contract/run-reconciled')).toMatchObject({
+      reconciliation: { windowIds: ['window-real-a', 'window-real-b'] },
+    });
+
+    const missing = createContractExecutionFixture();
+    missing.seedPendingRun('interrupted');
+    missing.setTrustedEntry(fixture.dependencies.trustedEntry ? await fixture.dependencies.trustedEntry() : null);
+    missing.setReconciliationWindowIds(null);
+    const missingExecution = await createExecution(missing);
+    const denied = await missingExecution.reconcileInterruptedRun(missing.request, {
+      ...observation,
+      requestId: missing.request.requestId,
+      runId: 'reconciled-missing-binding',
+    });
+    expect(denied).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'reconciliation-runtime-binding-unavailable' });
+    expect(missing.events.some(event => event.type === 'contract/run-reconciled')).toBe(false);
+  });
+
   it('recovers a recorded run whose assessment commit failed without rerunning the host', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
