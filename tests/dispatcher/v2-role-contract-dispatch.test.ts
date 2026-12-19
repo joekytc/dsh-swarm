@@ -121,11 +121,12 @@ async function createAdmittedW2(service: KanbanService, chainId: string, title: 
  * object the runner reuses) and the created session cwd is recorded for the
  * session-persistence fake.
  */
-function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>, activate = false, cancellation?: 'user' | 'hook') {
+function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof vi.fn>, activate = false, cancellation?: 'user' | 'hook', turnError?: string, onResume?: () => Promise<void>) {
   const sessions = new Map<string, string>();
   const makeAgent = async (options: unknown) => {
     const opts = options as {
       sessionId?: string;
+      resumeSessionId?: string;
       meta?: { cwd?: string };
       setup?: (ctx: unknown, agent: unknown) => Promise<void>;
     };
@@ -146,14 +147,18 @@ function v2Agents(captured: string[], followupFactory?: () => ReturnType<typeof 
             if (cancellation) events.push({
               type: 'turn/end', seq: events.length + 1, data: { turn: events.length + 1, reason: { kind: 'aborted', reason: { kind: cancellation } } },
             });
+            if (opts.resumeSessionId && onResume) await onResume();
+            else if (turnError) events.push({
+              type: 'turn/end', seq: events.length + 1, data: { turn: 1, reason: { kind: 'error', error: { code: turnError, message: 'timeout' } } },
+            });
           })
           : Promise.resolve());
       });
     const agent = {
-      id: opts.sessionId,
+      id: opts.sessionId ?? opts.resumeSessionId,
       followup,
       whenIdle: vi.fn(async () => { await Promise.all(pending); }),
-      session: { ...mockSession(events), header: { id: opts.sessionId } },
+      session: { ...mockSession(events), header: { id: opts.sessionId ?? opts.resumeSessionId } },
     };
     // Mirror the host registry: setup registers the role surface, and the
     // runner's completion gate reads it back for this same agent scope.
@@ -491,6 +496,91 @@ describe('v2 role contract reaches the real model prompt', () => {
       expect(fixture.service.snapshotSync().events.some(event => event.taskId === fixture.dt.id
         && event.kind === 'runtime/attempt-started')).toBe(false);
     } finally { await fixture.dispose(); }
+  });
+
+  it.each(['exhaust', 'cancel', 'tool', 'AUTH', 'recover'] as const)('bounds same-round model recovery: %s', async scenario => {
+    const dir = mkdtempSync(join(tmpdir(), 'v2-model-retry-'));
+    const service = new KanbanService(new FileEventStore(dir), undefined, new FileEventStore<never>(join(dir, 'planning')),
+      (review, state) => resolveReviewDeliveryContext(state, review, 'pt'), () => 'acceptance');
+    try {
+      const { chain, plan, planRef, policyRef } = await v2Chain(service, dir, true);
+      const task = await createDownstreamFixtureTask(service, {
+        chainId: chain.id, title: 'PT recovery', assignee: 'pt', mode: 'review-plan', parents: [plan.id],
+      }, 'v');
+      const { agents } = v2Agents([], undefined, true, undefined, scenario === 'AUTH' ? 'AUTH' : 'TRANSPORT',
+        scenario === 'recover' ? async () => {
+          await service.completeTask(task.id, {
+            summary: 'Plan reviewed', completedAt: Date.now(),
+            metadata: { reviewPage: 'reviews/pt.md',
+              review_evidence: { verdict: 'pass', evidenceRefs: ['source:approval-a'], gaps: [], issues: [] } },
+          }, 'pt', { boundTaskId: task.id });
+        } : undefined);
+      const runner = new AgentRunner(fakeCtx(agents) as never, service, stubConfigProvider({ storageDir: dir }),
+        {} as never, { provider: 'test', model: 'test-model' });
+      const first = await reserveAttempt(service, chain.id, task.id);
+      if (scenario === 'tool') {
+        const activate = service.activateRuntimeAttempt.bind(service);
+        vi.spyOn(service, 'activateRuntimeAttempt').mockImplementation(async (...args) => {
+          await activate(...args);
+          await service.recordRuntimeToolUse(first, { callId: 'prior-write', tool: 'write', counterClass: 'host-owned',
+            signatureDigest: 'a'.repeat(64), contextDigest: 'b'.repeat(64) });
+        });
+      }
+      const events = () => service.snapshotSync().events.filter(event => event.taskId === task.id);
+      await runner.runTask(task.id, first);
+      if (scenario === 'tool' || scenario === 'AUTH') {
+        if (scenario === 'tool') expect(events().some(event => event.kind === 'runtime/tool-used')).toBe(true);
+        expect(events().some(event => event.kind === 'runtime/retry-scheduled')).toBe(false);
+        expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+        return;
+      }
+      const scheduled = events().at(-1)!;
+      expect(scheduled.kind).toBe('runtime/retry-scheduled');
+      expect(events().at(-2)?.kind).toBe('runtime/attempt-ended');
+      expect(scheduled.payload).toMatchObject({ previousAttemptId: first.attemptId, roundId: first.roundId,
+        nextOrdinal: 2, notBefore: scheduled.at + 5000 });
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+      if (scenario === 'cancel') {
+        await service.interruptRuntime(first, { id: 'stop-retry', identity: first, target: first.target, code: 'user-cancelled',
+          category: 'session-protocol', source: 'host', confidence: 'verified', detail: 'user stopped', evidenceRefs: [] });
+        expect(events().slice(-2).map(event => event.kind)).toEqual(['runtime/retry-cancelled', 'runtime/interrupted']);
+        expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('interrupted');
+        await expect(service.reserveRuntimeAttempt(first.target, first.roundId)).rejects.toThrow(/ready round/);
+        return;
+      }
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(scheduled.at + 5000);
+      const second = await service.reserveRuntimeAttempt(first.target, first.roundId);
+      await runner.runTask(task.id, second);
+      if (scenario === 'recover') {
+        expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('done');
+        expect(service.snapshotSync().contracts?.reviews.get(task.id)?.target).toEqual({
+          kind: 'plan', taskId: plan.id, policyRef, planRef,
+        });
+        expect(events().filter(event => event.kind === 'task/completed')).toHaveLength(1);
+        expect(events().filter(event => event.kind === 'runtime/interrupted')).toHaveLength(0);
+        expect(agents.create).toHaveBeenCalledTimes(1);
+        expect(agents.resume).toHaveBeenCalledTimes(1);
+        return;
+      }
+      const retry = events().at(-1)!;
+      expect(retry.payload).toMatchObject({ previousAttemptId: second.attemptId, nextOrdinal: 3, notBefore: retry.at + 10000 });
+      await service.interruptRuntime(first, { id: 'late-user-stop', identity: first, target: first.target, code: 'user-cancelled',
+        category: 'session-protocol', source: 'host', confidence: 'verified', detail: 'late cancellation', evidenceRefs: [] });
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+      expect(events().filter(event => event.kind === 'runtime/retry-cancelled')).toHaveLength(0);
+      clock.mockReturnValue(retry.at + 10000);
+      await runner.runTask(task.id, await service.reserveRuntimeAttempt(first.target, first.roundId));
+      expect(events().at(-1)).toMatchObject({ kind: 'runtime/interrupted', payload: {
+        code: 'runtime-limit', detail: expect.stringContaining('retry budget exhausted'),
+      } });
+      expect(events().filter(event => event.kind === 'runtime/attempt-started')).toHaveLength(3);
+      expect(events().filter(event => event.kind === 'runtime/round-opened')).toHaveLength(1);
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      expect(agents.resume).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.each([

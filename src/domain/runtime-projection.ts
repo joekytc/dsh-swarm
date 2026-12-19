@@ -7,6 +7,8 @@ import { transitionTask as transitionRuntimeTask } from './state-machine.js';
 import {
   assertRuntimeEvent,
   copyRuntimePolicy,
+  currentRuntimeRetry,
+  nextAttemptOrdinal,
   deliveryAnchorsForTask,
   deliveryAnchorSetIssue,
   resolveReworkSources,
@@ -430,13 +432,11 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
       && p['ordinal'] === existing.ordinal) {
       return projectionWith(state, { ...runtime });
     }
-    if (!current || current.roundId !== identity.roundId || current.attemptId !== null) {
+    if (!current || current.roundId !== identity.roundId || current.attemptId !== null || current.interruptionId) {
       throw new Error('runtime projection: attempt reservation is stale or already occupied');
     }
     const ordinal = p['ordinal'] as number;
-    const priorAttempts = [...runtime.attempts.values()].filter(attempt => attempt.identity.roundId === identity.roundId
-      && sameTarget(attempt.identity.target, identity.target));
-    const expectedOrdinal = priorAttempts.length + 1;
+    const expectedOrdinal = nextAttemptOrdinal(runtime, targetKey, identity.roundId);
     const policy = runtime.rounds.get(identity.roundId)?.policySnapshot;
     if (!policy || ordinal !== expectedOrdinal || ordinal > policy.maxAttemptsPerRound) {
       throw new Error('runtime projection: invalid or exhausted attempt ordinal');
@@ -579,8 +579,10 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     const targetKey = runtimeTargetKey(target);
     const current = runtime.currentByTarget.get(targetKey);
     const roundId = p['roundId'] as string;
-    if (!current || current.roundId !== roundId) throw new Error('runtime projection: retry schedule is stale');
     const previousAttemptId = p['previousAttemptId'] as string;
+    if (!current || current.roundId !== roundId || current.attemptId !== previousAttemptId || current.interruptionId) {
+      throw new Error('runtime projection: retry schedule is stale');
+    }
     const previous = [...runtime.attempts.values()].find(attempt => attempt.identity.attemptId === previousAttemptId
       && attempt.identity.roundId === roundId && sameTarget(attempt.identity.target, target));
     if (!previous || previous.status !== 'settled' || previous.outcome !== 'failure') {
@@ -609,13 +611,11 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
   if (event.kind === 'runtime/retry-cancelled') {
     const target = validateRuntimeTarget(p['target']);
     const targetKey = runtimeTargetKey(target);
-    const current = runtime.currentByTarget.get(targetKey);
-    if (!current || current.roundId !== p['roundId'] || current.attemptId !== null) {
+    const schedule = currentRuntimeRetry(runtime, target);
+    if (!schedule || schedule.roundId !== p['roundId'] || schedule.nextOrdinal !== p['scheduledOrdinal'] || schedule.cancelled) {
       throw new Error('runtime projection: retry cancellation is stale');
     }
     const scheduleKey = JSON.stringify([targetKey, p['roundId'], p['scheduledOrdinal']]);
-    const schedule = runtime.retrySchedules.get(scheduleKey);
-    if (!schedule || schedule.cancelled) throw new Error('runtime projection: retry cancellation has no pending schedule');
     const retrySchedules = new Map(runtime.retrySchedules).set(scheduleKey, { ...schedule, cancelled: true });
     return projectionWith(state, { ...runtime, retrySchedules });
   }
@@ -640,11 +640,8 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
     } satisfies RuntimeInterruption;
     const interruptions = new Map(runtime.interruptions).set(id, interruption);
     const current = runtime.currentByTarget.get(targetKey);
-    const cancelledRetryMatches = !!current && current.attemptId === null && !!identity
-      && [...runtime.retrySchedules.values()].some(schedule => schedule.cancelled
-        && schedule.roundId === identity.roundId
-        && schedule.previousAttemptId === identity.attemptId
-        && sameTarget(schedule.target, target));
+    const retry = currentRuntimeRetry(runtime, target);
+    const cancelledRetryMatches = retry?.cancelled && retry.previousAttemptId === identity?.attemptId;
     const currentMatches = !!current && (!identity
       ? true
       : (current.roundId === identity.roundId && current.attemptId === identity.attemptId)

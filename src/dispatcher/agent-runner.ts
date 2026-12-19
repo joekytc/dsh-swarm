@@ -885,6 +885,15 @@ export class AgentRunner {
             return;
           }
           if (runtimeTurnInfo?.kind === 'error') {
+            if (attempt?.status === 'active' && runtimeTurnInfo.turn === attempt.turn
+              && ['TRANSPORT', 'TIMEOUT', 'SERVER', 'RATE_LIMIT'].includes(runtimeTurnInfo.code ?? '')
+              && turns === 1) {
+              await this.kanban.settleRuntimeAttempt(runtimeIdentity, 'failure', evidenceRefs, {
+                code: 'transient-model-turn', category: 'environment-unavailable',
+                detail: `${runtimeTurnInfo.code}: ${runtimeTurnInfo.message ?? 'model request failed'}`.slice(0, 2000),
+              });
+              return;
+            }
             await this.stopRuntimeForError(runtimeIdentity,
               new Error((runtimeTurnInfo.code ?? 'UNKNOWN') + ': ' + (runtimeTurnInfo.message ?? 'turn error')), evidenceRefs);
             return;

@@ -1146,6 +1146,22 @@ export function runtimeTargetKey(target: RuntimeTarget): string {
     : JSON.stringify(['orchestration', target.chainId, target.phase]);
 }
 
+export function nextAttemptOrdinal(runtime: RuntimeIndex, targetKey: string, roundId: string): number {
+  let ordinal = 1;
+  for (const attempt of runtime.attempts.values()) {
+    if (attempt.identity.roundId === roundId && runtimeTargetKey(attempt.identity.target) === targetKey) ordinal++;
+  }
+  return ordinal;
+}
+
+export function currentRuntimeRetry(runtime: RuntimeIndex, target: RuntimeTarget): RuntimeRetrySchedule | undefined {
+  const targetKey = runtimeTargetKey(target);
+  const current = runtime.currentByTarget.get(targetKey);
+  if (!current || current.attemptId || current.interruptionId) return undefined;
+  const ordinal = nextAttemptOrdinal(runtime, targetKey, current.roundId);
+  return runtime.retrySchedules.get(JSON.stringify([targetKey, current.roundId, ordinal]));
+}
+
 export function runtimeAttemptKey(identity: RuntimeIdentity): string {
   validateRuntimeIdentity(identity);
   return JSON.stringify([runtimeTargetKey(identity.target), identity.roundId, identity.attemptId, identity.sessionId]);

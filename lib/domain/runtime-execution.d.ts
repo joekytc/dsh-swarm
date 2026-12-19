@@ -493,6 +493,8 @@ export declare function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asse
     payload: Record<string, unknown>;
 };
 export declare function runtimeTargetKey(target: RuntimeTarget): string;
+export declare function nextAttemptOrdinal(runtime: RuntimeIndex, targetKey: string, roundId: string): number;
+export declare function currentRuntimeRetry(runtime: RuntimeIndex, target: RuntimeTarget): RuntimeRetrySchedule | undefined;
 export declare function runtimeAttemptKey(identity: RuntimeIdentity): string;
 export declare function runtimeToolUseKey(identity: RuntimeIdentity, callId: string): string;
 export declare function copyRuntimePolicy(policy: RuntimePolicySnapshot): RuntimePolicySnapshot;
