@@ -224,6 +224,102 @@ describe('V2 phase card admission and atomic creation', () => {
     expect(hookCompleted).toBe(true);
   });
 
+  it('keeps a failed linkage obligation recoverable until a later attempt succeeds', async () => {
+    const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-recoverable-linkage', callId: 'call-w2-recoverable-linkage' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 recoverable linkage', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const pagePath = 'projects/repo/chain/w2-recoverable.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-recoverable', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    const artifact = { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest, result: artifact,
+    } }, w2.id);
+    await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: { page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: artifact } },
+    }, 'w', { boundTaskId: w2.id });
+    const completed = service.snapshotSync().events.filter(event =>
+      event.taskId === w2.id && event.kind === 'task/completed').length;
+    const first = await service.settlePendingFinalizations(async () => ({
+      result: 'failed' as const, evidenceRefs: [`task:${w2.id}`, 'kb-linkage:failed'],
+    }));
+    expect(first).toEqual({ settled: 0, failed: 1, unknown: 0 });
+    expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
+    const second = await service.settlePendingFinalizations(async () => ({
+      result: 'success' as const, evidenceRefs: [`task:${w2.id}`, 'kb-linkage:existing=2'],
+    }));
+    expect(second).toEqual({ settled: 1, failed: 0, unknown: 0 });
+    expect(service.pendingFinalizations()).toHaveLength(0);
+    expect(service.snapshotSync().events.filter(event =>
+      event.taskId === w2.id && event.kind === 'task/completed')).toHaveLength(completed);
+  });
+
+  it('keeps a pending linkage obligation recoverable after a process restart and settles it once', async () => {
+    const { service, chainId, contract, store } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-restart-linkage', callId: 'call-w2-restart-linkage' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 restart linkage', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const pagePath = 'projects/repo/chain/w2-restart.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-restart', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    const artifact = { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: artifact } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest, result: artifact,
+    } }, w2.id);
+    await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: { page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: artifact } },
+    }, 'w', { boundTaskId: w2.id });
+    const completed = service.snapshotSync().events.filter(event =>
+      event.taskId === w2.id && event.kind === 'task/completed').length;
+    // Simulate a process exit after completion: a fresh service reads the same
+    // store and settles the pending obligation without re-running completion.
+    const restarted = new KanbanService(store, () => '', undefined, undefined, () => 'acceptance');
+    restarted.setContractArtifactStore(new MemoryExecutionArtifacts());
+    expect(restarted.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
+    const settled = await restarted.settlePendingFinalizations(async () => ({
+      result: 'success' as const, evidenceRefs: [`task:${w2.id}`, 'kb-linkage:existing=1'],
+    }));
+    expect(settled).toEqual({ settled: 1, failed: 0, unknown: 0 });
+    expect(restarted.pendingFinalizations()).toHaveLength(0);
+    expect(restarted.snapshotSync().events.filter(event =>
+      event.taskId === w2.id && event.kind === 'task/completed')).toHaveLength(completed);
+  });
+
   it('issues PT only when P persisted a needed decision and an approved proposal exists', async () => {
     const { service, chainId, pTask } = await adoptedChainFixture(true, true, false, true);
     await liveOrchestrationAttempt(service, chainId, 'pt');
