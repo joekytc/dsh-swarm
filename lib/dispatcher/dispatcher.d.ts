@@ -31,6 +31,11 @@ export interface DispatcherDeps {
         chainId: string;
         interruptionId: string;
     }) => Promise<void>;
+    /** Deliver one finished verification result to the card that asked for it. */
+    deliverVerification?: (input: {
+        taskId: string;
+        chainId: string;
+    }) => Promise<void>;
 }
 /** 调度器：事件唤醒 V（逐阶段建卡）+ 每任务一次性角色 agent + 心跳看门狗。
  *  - failed 且 attempts<maxRetries 的任务重派（claim→running，AgentRunner resume 同一会话）；
@@ -48,6 +53,7 @@ export declare class Dispatcher {
     private readonly agents;
     private readonly chainStallWatchdog;
     private readonly autoRecover?;
+    private readonly deliverVerification?;
     private readonly autoRecoveryAttempted;
     private lastSeq;
     private orphanReconciled;

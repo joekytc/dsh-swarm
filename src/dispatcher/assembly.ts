@@ -22,6 +22,7 @@ import { redactGitError } from './merge-git.js';
 import { closeoutAuditProof, verifyCloseoutAuditRecovery } from './merge-proof.js';
 import { logToFile } from './dispatcher-log.js';
 import { reconcileOrchestrations, startupRewakeExecutingChains } from './reconcile.js';
+import { deliverVerificationResult, verificationDeliveryDue } from './verification-delivery.js';
 import type { AgentModelOptions } from './model-candidates.js';
 import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
@@ -211,6 +212,17 @@ export function buildDispatcherRuntime(
       if (!result.ok) {
         logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} code=${result.code} detail=${result.detail}`);
       }
+    },
+    deliverVerification: async ({ taskId, chainId }) => {
+      const snapshot = await kanban.snapshot();
+      const task = snapshot.tasks.get(taskId);
+      if (!task) return;
+      const delivery = verificationDeliveryDue(snapshot, task);
+      if (!delivery) return;
+      await deliverVerificationResult({
+        kanban, agents: ctx.get('agents'), delivery,
+        log: message => logToFile(logFile, message),
+      });
     },
   });
   return {
