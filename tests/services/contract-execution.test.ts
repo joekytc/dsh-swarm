@@ -1378,6 +1378,27 @@ describe('ContractExecution', () => {
     expect(recorded.sessionId).toBe('session-d');
   });
 
+  it.each(['same', 'different', 'revoked'] as const)('rechecks the %s caller when a run appears during worktree resolution', async scenario => {
+    const fixture = createContractExecutionFixture();
+    const initial = structuredClone(fixture.index);
+    const recorded = runValue(await (await createExecution(fixture)).run(fixture.request));
+    let reads = 0;
+    fixture.dependencies.getIndex = async () => ++reads === 1 ? initial : fixture.index;
+    if (scenario === 'different') fixture.setCaller({ ...fixture.caller, sessionId: 'other-session' });
+    if (scenario === 'revoked') fixture.dependencies.resolveWorktree = async () => {
+      fixture.setCaller(null);
+      return recorded.before.worktreeDir;
+    };
+    const result = await (await createExecution(fixture)).run(fixture.request);
+    if (scenario === 'same') expect(runValue(result)).toEqual(recorded);
+    else {
+      expect(result).toMatchObject({ ok: false, code: scenario === 'different' ? 'request-id-conflict' : 'execution-origin-untrusted' });
+      expect(result).not.toHaveProperty('value');
+    }
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
+    expect(fixture.index.assessments.size).toBe(1);
+  });
+
   it('不同 session 不能附着到相同 requestId 的运行中 promise', async () => {
     const fixture = createContractExecutionFixture();
     const release = fixture.holdResult();

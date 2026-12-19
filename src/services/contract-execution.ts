@@ -527,61 +527,46 @@ class ContractExecutionService implements ManagedContractExecution {
     }
   }
 
+  private async replayRequest(
+    request: RunRequest, index: ContractIndex, caller: ContractExecutionCaller,
+  ): Promise<OperationResult<RunRecord> | null> {
+    const pending = index.pendingRuns.get(request.requestId);
+    const run = [...index.runs.values()].find(value => value.requestId === request.requestId);
+    if (!run && !pending) return null;
+    if (!pending || canonicalDigest(pending.request.request) !== canonicalDigest(request)
+      || (run && (run.sessionId !== caller.sessionId || !sameRef(run.policyRef, request.expectedPolicyRef)
+        || !sameRef(run.planRef, request.expectedPlanRef)))) {
+      return fail('correctable', 'request-id-conflict', ['requestId'], 'Use the original authorized session and frozen inputs');
+    }
+    if (!run) return this.interruptOrRejectExisting(request, pending,
+      request.origin === 'dt-recheck' ? caller.runtimeIdentity : undefined);
+    const recovered = await this.recoverAssessment(run, index, caller);
+    if (recovered && !recovered.ok) return recovered;
+    const current = recovered ? await this.deps.getIndex() : index;
+    const assessments = [...current.assessments.values()].filter(value => value.runId === run.id);
+    const assessment = assessments[0];
+    if (!assessment) {
+      return fail('technical-fault', 'run-assessment-missing', ['requestId'], 'The run exists without its required assessment; reconcile it before returning evidence');
+    }
+    if (assessments.some(value => value.category === 'stale')) {
+      return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
+    }
+    const item = current.plans.get(`${run.planRef.id}:${run.planRef.revision}`)?.body.items.find(value => value.id === run.itemId);
+    if (assessment.category === 'unknown' || certifiesAssessmentCategory(item?.verificationType, assessment.category)) {
+      return { ok: true, value: run };
+    }
+    return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'],
+      'Create a new request generation after correcting the execution precondition; this completed run is not reusable evidence');
+  }
+
   private async runNew(
     request: RunRequest, signal: AbortSignal | undefined, initialEntry: ContractExecutionEntry,
   ): Promise<OperationResult<RunRecord>> {
     const initialCaller = initialEntry.caller;
     try {
       const existingIndex = await this.deps.getIndex();
-      const existingRun = [...existingIndex.runs.values()].find(run => run.requestId === request.requestId);
-      const existingPending = existingIndex.pendingRuns.get(request.requestId);
-      if (existingRun) {
-        if (!existingPending || !sameRef(existingRun.policyRef, request.expectedPolicyRef)
-          || !sameRef(existingRun.planRef, request.expectedPlanRef)
-          || existingRun.sessionId !== initialCaller.sessionId
-          || canonicalDigest(existingPending.request.request) !== canonicalDigest(request)) {
-          return fail('correctable', 'request-id-conflict', ['requestId'], 'Use a new request ID for different frozen inputs');
-        }
-        const recovered = await this.recoverAssessment(existingRun, existingIndex, initialCaller);
-        if (recovered && !recovered.ok) return recovered;
-        const currentIndex = recovered ? await this.deps.getIndex() : existingIndex;
-        if (![...currentIndex.assessments.values()].some(assessment => assessment.runId === existingRun.id)) {
-          return fail('technical-fault', 'run-assessment-missing', ['requestId'], 'The run exists without its required assessment; reconcile it before returning evidence');
-        }
-        const existingAssessments = [...currentIndex.assessments.values()]
-          .filter(assessment => assessment.runId === existingRun.id);
-        if (existingAssessments.some(assessment => assessment.category === 'stale')) {
-          return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
-        }
-        const existingAssessment = existingAssessments[0]!;
-        if (existingAssessment.category === 'stale') {
-          return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
-        }
-        const existingItem = currentIndex.plans.get(
-          `${existingRun.planRef.id}:${existingRun.planRef.revision}`,
-        )?.body.items.find(value => value.id === existingRun.itemId);
-        // The same request id must not start a second host execution. This is
-        // mechanical idempotency, not evidence quality: the assessment decides
-        // whether the run may serve as GREEN evidence, and the gate refuses an
-        // `unknown` assessment.
-        if (existingAssessment.category === 'unknown'
-          || certifiesAssessmentCategory(existingItem?.verificationType, existingAssessment.category)) {
-          return { ok: true, value: existingRun };
-        }
-        return fail(
-          'needs-evidence',
-          'existing-run-requires-new-request',
-          ['requestId', 'assessment'],
-          'Create a new request generation after correcting the execution precondition; this completed run is not reusable evidence',
-        );
-      }
-      if (existingPending) {
-        if (canonicalDigest(existingPending.request.request) !== canonicalDigest(request)) {
-          return fail('correctable', 'request-id-conflict', ['requestId'], 'Use a new request ID for different frozen inputs');
-        }
-        return this.interruptOrRejectExisting(request, existingPending,
-          request.origin === 'dt-recheck' ? initialCaller.runtimeIdentity : undefined);
-      }
+      const replay = await this.replayRequest(request, existingIndex, initialCaller);
+      if (replay) return replay;
       if (this.canceledRequests.has(request.requestId)) {
         return fail('technical-fault', 'execution-canceled-before-start', ['requestId'], 'Create a fresh authorized request after task recovery');
       }
@@ -601,46 +586,13 @@ class ContractExecutionService implements ManagedContractExecution {
         if (this.closed) return fail('technical-fault', 'execution-service-closed', [], 'Wait for owned executions to settle');
         if (this.canceledRequests.has(request.requestId)) return fail('technical-fault', 'execution-canceled-before-start', ['requestId'], 'Create a fresh authorized request after task recovery');
         const latestIndex = await this.deps.getIndex();
-        const racedRun = [...latestIndex.runs.values()].find(run => run.requestId === request.requestId);
-        const racedPending = latestIndex.pendingRuns.get(request.requestId);
-        if (racedRun && racedPending && canonicalDigest(racedPending.request.request) === canonicalDigest(request)) {
-          const recovered = await this.recoverAssessment(racedRun, latestIndex, initialCaller);
-          if (recovered && !recovered.ok) return recovered;
-          const racedIndex = recovered ? await this.deps.getIndex() : latestIndex;
-          if (![...racedIndex.assessments.values()].some(assessment => assessment.runId === racedRun.id)) {
-            return fail('technical-fault', 'run-assessment-missing', ['requestId'], 'The run exists without its required assessment; reconcile it before returning evidence');
-          }
-          const racedAssessments = [...racedIndex.assessments.values()]
-            .filter(assessment => assessment.runId === racedRun.id);
-          if (racedAssessments.some(assessment => assessment.category === 'stale')) {
-            return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
-          }
-          const racedAssessment = racedAssessments[0]!;
-          if (racedAssessment.category === 'stale') {
-            return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
-          }
-          const racedItem = racedIndex.plans.get(
-            `${racedRun.planRef.id}:${racedRun.planRef.revision}`,
-          )?.body.items.find(value => value.id === racedRun.itemId);
-          if (racedAssessment.category === 'unknown'
-            || certifiesAssessmentCategory(racedItem?.verificationType, racedAssessment.category)) {
-            return { ok: true, value: racedRun };
-          }
-          return fail(
-            'needs-evidence',
-            'existing-run-requires-new-request',
-            ['requestId', 'assessment'],
-            'Create a new request generation after correcting the execution precondition; this completed run is not reusable evidence',
-          );
-        }
-        if (racedPending) return this.interruptOrRejectExisting(request, racedPending,
-          request.origin === 'dt-recheck' ? initialCaller.runtimeIdentity : undefined);
-
         const entry = await this.resolveTrustedEntry();
         const entryFailure = trustedEntryFailure(request, entry);
         if (entryFailure || !entry || canonicalDigest(entry) !== canonicalDigest(initialEntry)) {
           return entryFailure ?? fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the same authenticated host action and caller session through execution');
         }
+        const raced = await this.replayRequest(request, latestIndex, entry.caller);
+        if (raced) return raced;
         const resolvedContract = resolveContract(latestIndex, request.chainId);
         if (!resolvedContract.ok || !resolvedContract.value.plan) {
           return fail('needs-evidence', 'active-contract-unavailable', ['chainId'], 'Restore the approved active policy and plan');
