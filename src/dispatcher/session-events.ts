@@ -33,6 +33,68 @@ export function toolArgs(e: unknown): Record<string, unknown> {
   return {};
 }
 
+/** Why a tool call did not produce the expected effect.
+ *  A session can fail a step in different ways and they need different
+ *  owners: the tool refused (the server answered), the model never called it
+ *  (sampling noise), or the outcome cannot be read. */
+export type ToolCallOutcome =
+  | { kind: 'tool-rejected'; failures: { name: string; detail: string }[] }
+  | { kind: 'no-tool-call' }
+  | { kind: 'unknown' };
+
+function dataFieldOf(e: unknown, key: string): unknown {
+  const obj = (e ?? {}) as Record<string, unknown>;
+  if (obj[key] !== undefined) return obj[key];
+  const data = obj['data'] as Record<string, unknown> | undefined;
+  return data?.[key];
+}
+
+function toolResultDetail(e: unknown): string {
+  const message = (dataFieldOf(e, 'message') ?? {}) as Record<string, unknown>;
+  const error = message['error'] ?? dataFieldOf(e, 'error');
+  if (typeof error === 'string' && error.trim()) return error.trim().slice(0, 200);
+  const content = message['content'];
+  if (Array.isArray(content)) {
+    const text = content.map(entry => (entry && typeof entry === 'object'
+      ? String((entry as Record<string, unknown>)['text'] ?? '') : '')).filter(Boolean).join(' ').trim();
+    if (text) return text.slice(0, 200);
+  }
+  return '工具返回失败';
+}
+
+/** Classify how the named tools behaved in one session.
+ *  Only the named tools count: a session may call other tools successfully
+ *  while the step's own tool was never reached. */
+export function toolCallOutcome(events: readonly unknown[], names: ReadonlySet<string>): ToolCallOutcome {
+  const calledNames = new Set<string>();
+  const nameByCallId = new Map<string, string>();
+  for (const ev of events) {
+    const type = eventType(ev as never);
+    if (type !== 'tool/call' && type !== 'tool-call') continue;
+    const name = toolName(ev) ?? '';
+    if (!names.has(name)) continue;
+    calledNames.add(name);
+    const callId = String(dataFieldOf(ev, 'callId') ?? '');
+    if (callId) nameByCallId.set(callId, name);
+  }
+  const failures: { name: string; detail: string }[] = [];
+  for (const ev of events) {
+    if (eventType(ev as never) !== 'tool/result') continue;
+    const data = (ev ?? {}) as Record<string, unknown>;
+    const message = (data['message']
+      ?? (data['data'] as Record<string, unknown> | undefined)?.['message']) as Record<string, unknown> | undefined;
+    const callId = String(message?.['toolCallId'] ?? dataFieldOf(ev, 'callId') ?? '');
+    const name = callId ? (nameByCallId.get(callId) ?? '') : String(dataFieldOf(ev, 'name') ?? '');
+    if (!name || !names.has(name)) continue;
+    const failed = message?.['isError'] === true || dataFieldOf(ev, 'isError') === true
+      || typeof dataFieldOf(ev, 'error') === 'string' || typeof message?.['error'] === 'string';
+    if (failed) failures.push({ name, detail: toolResultDetail(ev) });
+  }
+  if (failures.length > 0) return { kind: 'tool-rejected', failures };
+  if (calledNames.size === 0) return { kind: 'no-tool-call' };
+  return { kind: 'unknown' };
+}
+
 /** run_code 派发子调用事件名（start 与完成两种）新旧宿主双名集合：
  *  旧宿主会话落盘为 tool/code-dispatch-start / tool/code-dispatch；
  *  宿主 V3+ 会话格式改名为 tool/ptc-dispatch-start / tool/ptc-dispatch。

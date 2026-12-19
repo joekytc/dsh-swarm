@@ -18,6 +18,25 @@ export declare function eventType(e: {
 export declare function toolName(e: unknown): string | undefined;
 /** 取工具调用参数对象（兼容 JSON 字符串 / 对象两种落盘形态）。 */
 export declare function toolArgs(e: unknown): Record<string, unknown>;
+/** Why a tool call did not produce the expected effect.
+ *  A session can fail a step in different ways and they need different
+ *  owners: the tool refused (the server answered), the model never called it
+ *  (sampling noise), or the outcome cannot be read. */
+export type ToolCallOutcome = {
+    kind: 'tool-rejected';
+    failures: {
+        name: string;
+        detail: string;
+    }[];
+} | {
+    kind: 'no-tool-call';
+} | {
+    kind: 'unknown';
+};
+/** Classify how the named tools behaved in one session.
+ *  Only the named tools count: a session may call other tools successfully
+ *  while the step's own tool was never reached. */
+export declare function toolCallOutcome(events: readonly unknown[], names: ReadonlySet<string>): ToolCallOutcome;
 /** run_code 派发子调用事件名（start 与完成两种）新旧宿主双名集合：
  *  旧宿主会话落盘为 tool/code-dispatch-start / tool/code-dispatch；
  *  宿主 V3+ 会话格式改名为 tool/ptc-dispatch-start / tool/ptc-dispatch。

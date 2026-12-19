@@ -1230,6 +1230,29 @@ describe('adopted V2 phase creation receipts', () => {
     }
   });
 
+  it('names the refused create call as the cause of the give-up', async () => {
+    vi.useFakeTimers();
+    const fixture = await setup();
+    const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } },
+      { type: 'tool/result', data: { name: 'kanban_create', error: 'phase card admission has no expected card for phase p' } }];
+    const agents = agentsFor(async () => {}, events);
+    const cursors = new Map<string, ChainOrchestration>();
+    const orchestrator = new VOrchestrator(fakeWsCtx() as never, fixture.svc, agents as never, stubConfigProvider(), cursors, {} as never);
+    try {
+      for (let round = 0; round < 4; round += 1) await orchestrator.wakeV(fixture.chain.id);
+      const state = await fixture.svc.snapshot();
+      const blocked = state.events.findLast(event => event.kind === 'chain/blocked');
+      expect(blocked?.payload['reason']).toContain('建卡工具被拒绝');
+      expect(blocked?.payload['reason']).toContain('phase card admission has no expected card for phase p');
+      expect(cursors.get(fixture.chain.id)).toMatchObject({ phase: 'p', stallCount: 4 });
+    } finally {
+      vi.useRealTimers();
+      orchestrator.dispose();
+      rmSync(fixture.dir, { recursive: true, force: true });
+      await fixture.contract.dispose();
+    }
+  });
+
   it('fails closed without advancing a V2 chain that has not adopted the runtime protocol', async () => {
     const fixture = await setup(false);
     const events = [{ type: 'tool/call', data: { name: 'kanban_create', arguments: { assignee: 'p', mode: 'openspec' } } }];
