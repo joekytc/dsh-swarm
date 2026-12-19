@@ -5,6 +5,8 @@ import { contractFixture } from '../helpers/contract-fixtures.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
+import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
 import type { Task } from '../../src/domain/types.js';
 import { MemoryExecutionArtifacts } from '../helpers/contract-execution-fixture.js';
 
@@ -138,6 +140,45 @@ describe('V2 phase card admission and atomic creation', () => {
       admission, chainId, title: 'W2', createRequestId: request.createRequestId, callId: request.callId,
     }, 'v');
     expect(task).toMatchObject({ assignee: 'w', mode: 'kb', parents: [p.id] });
+  });
+
+  it('rechecks the reviewed P at W2 creation and refuses another admission after P rework', async () => {
+    const { store, chainId, contract, pTask } = await adoptedChainFixture(true, true, false, true);
+    try {
+      const service = new KanbanService(store, undefined, undefined,
+        (task, state) => resolveReviewDeliveryContext(state, task, 'pt'));
+      service.setContractArtifactStore(new MemoryReviewArtifacts());
+      await liveOrchestrationAttempt(service, chainId, 'pt');
+      const request = { chainId, phase: 'pt' as const, phaseRevision: 1, createRequestId: 'pt-create', callId: 'pt-call' };
+      const review = await service.createPhaseTask({ ...request, title: 'Review plan',
+        admission: await service.issuePhaseCardAdmission(request) }, 'v');
+      await service.claimTask(review.id, 'system');
+      await service.completeTask(review.id, { summary: 'Plan accepted', completedAt: Date.now(), metadata: {
+        reviewPage: 'reviews/plan.md', review_evidence: {
+          target: { kind: 'plan', taskId: pTask!.id, policyRef: contract.policy.ref, planRef: contract.plan.ref },
+          verdict: 'pass', evidenceRefs: ['analysis-a'], gaps: [], issues: [],
+        },
+      } }, 'pt', { boundTaskId: review.id });
+      await liveOrchestrationAttempt(service, chainId, 'w2');
+      const publish = { chainId, phase: 'w2' as const, phaseRevision: 1, createRequestId: 'w2-create', callId: 'w2-call' };
+      const admission = await service.issuePhaseCardAdmission(publish);
+      expect(admission.canonicalParentIds).toEqual([pTask!.id]);
+      const taskId = 'new-plan';
+      const at = Date.now();
+      await store.append({ chainId, taskId, at, kind: 'task/created', author: 'system', payload: {
+        ...pTask, id: taskId, sessionId: `kbn-${taskId}`, parents: [pTask!.id], reworkOfTaskId: pTask!.id,
+      } });
+      await store.append({ chainId, taskId, at, kind: 'task/claimed', author: 'system', payload: {} });
+      await store.append({ chainId, taskId, at, kind: 'task/completed', author: 'p', payload: {
+        summary: 'Updated plan', completedAt: at, metadata: { pt_decision: { needed: true } },
+      } });
+      await expect(service.createPhaseTask({ ...publish, admission, title: 'Publish plan' }, 'v'))
+        .rejects.toThrow(/no longer matches the current phase facts/);
+      await expect(service.issuePhaseCardAdmission(publish)).rejects.toThrow(/no expected card for phase w2/);
+      const state = await service.snapshot();
+      expect(state.runtime.phaseCards.has(publish.createRequestId)).toBe(false);
+      expect([...state.tasks.values()].filter(task => task.assignee === 'w')).toHaveLength(0);
+    } finally { await contract.dispose(); }
   });
 
   it('registers the linkage obligation when a real W2 card completes', async () => {
