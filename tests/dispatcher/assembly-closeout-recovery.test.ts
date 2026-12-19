@@ -58,7 +58,9 @@ function fixture() {
     snapshot: async () => state, setOnChainExecutionDone: vi.fn(), setOnTaskCompleted: vi.fn(),
     snapshotSync: () => state,
     pendingFinalizations: () => [...state.runtime.finalization.values()].filter(row => row.result === 'pending'),
-    settleFinalization: vi.fn(async () => {}), auditWarning: vi.fn(),
+    settleFinalization: vi.fn(async (_input: {
+      operationKey: string; result: 'success' | 'failed' | 'unknown'; evidenceRefs: string[];
+    }) => {}), auditWarning: vi.fn(),
     recordCloseoutStage: vi.fn(async (_id, _task, stage) => { calls.push(stage); trail(stage); }),
   };
   const provider = { service, onMergeConfirmed: undefined as undefined | ((id: string) => Promise<string>) };

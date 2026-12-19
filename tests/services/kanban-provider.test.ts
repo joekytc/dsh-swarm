@@ -1767,6 +1767,29 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     }
   }, 300_000);
 
+  it('validates every selected item before starting any GREEN process', async () => {
+    const { root, svc, provider, git, wt, d, acceptanceArtifacts, items, policyRef, planRef, starts } = await reuseFixture(2);
+    try {
+      await captureRed(svc, acceptanceArtifacts, d.id, wt, items[0]!.id, [...items[0]!.selection.values]);
+      const task = svc.snapshotSync().tasks.get(d.id)!;
+      const commitHash = git(wt, 'rev-parse', 'HEAD').trim();
+      vi.spyOn(svc, 'currentGreenFailureBudget').mockImplementation((_chainId, obligationId) =>
+        obligationId === 'obligation-1'
+          ? { count: 0, limit: 1, reservedCount: 1 }
+          : { count: 0, limit: 5, reservedCount: 0 });
+      const before = starts();
+      const { outcome } = await provider['evaluateGateV2'](task, {
+        protocol: 2, taskId: task.id, taskChainId: task.chainId, sessionId: task.sessionId!, policyRef, planRef,
+        branch: 'feature/contract', worktreeDir: wt, commitHash, selectedFiles: items.flatMap(v => v.selection.values),
+      }, { summary: 'batch precheck', completedAt: Date.now(), metadata: { worktree_dir: wt, branch: 'feature/contract', commit_hash: commitHash } });
+      expect(outcome).toMatchObject({ ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved' });
+      expect(starts() - before).toBe(0);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   it('interrupts completion when the system GREEN observes an input changed during execution', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-v2-stale-')));
     const repo = join(root, 'repo');

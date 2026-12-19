@@ -420,14 +420,47 @@ export class KanbanProvider extends Service {
         }
       }
     }
+    const preparedRuns = new Map<string, RunRecord | null>();
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
       const prior = findCurrentRun(contracts!, task, {
         policy: resolved.value.policy,
         plan: resolved.value.plan,
       }, item.id, delivery, methodSourcesByItem.get(item.id) ?? null);
+      const verified = prior && await this.verifyCompletionContractInputs(prior) ? prior : null;
+      preparedRuns.set(item.id, verified);
+      if (verified) continue;
+      for (const obligationId of item.obligationIds) {
+        const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
+        if (!budget) {
+          return { run: null, outcome: {
+            ok: false, kind: 'needs-evidence', code: 'green-failure-budget-unavailable',
+            paths: ['budgetLimits'], evidenceRefs: [],
+            nextAction: 'Restore the adopted per-obligation GREEN failure limit before another system run',
+          } };
+        }
+        const { count, limit } = budget;
+        if (greenBudgetDecision(count, limit) === 'human-decision-required') {
+          return { run: null, outcome: {
+            ok: false, kind: 'needs-approval', code: 'green-failure-budget-exhausted',
+            paths: [obligationId], evidenceRefs: [],
+            nextAction: 'Obtain an explicit human decision before another automatic D GREEN run',
+          } };
+        }
+        if (count + budget.reservedCount >= limit) {
+          return { run: null, outcome: {
+            ok: false, kind: 'needs-evidence', code: 'runtime-green-run-slots-reserved',
+            paths: [obligationId], evidenceRefs: [],
+            nextAction: 'Wait for or reconcile the already reserved GREEN run before starting another run for this obligation',
+          } };
+        }
+      }
+    }
+    for (const item of automated) {
+      const delivery = deliveries[item.repoIndex ?? 0]!;
       const verifyStarted = performance.now();
-      let run = prior && await this.verifyCompletionContractInputs(prior) ? prior : null;
+      const prior = preparedRuns.get(item.id) ?? null;
+      let run = prior;
       if (process.env['DSH_SWARM_TRACE_REUSE'] === '1') {
         console.debug('[dsh-swarm] GREEN', { item: item.id, repoIndex: item.repoIndex ?? 0,
           decision: run ? 'verified-reuse' : prior ? 'inputs-unverified' : 'no-current-certified-run',
