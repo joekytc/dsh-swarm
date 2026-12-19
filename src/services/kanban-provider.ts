@@ -30,7 +30,7 @@ import {
   type Versioned,
 } from '../domain/execution-contract.js';
 import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
-import { currentReviewDeliveryCommit, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
+import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
 import type { BoardState, Handoff, Role, Task } from '../domain/types.js';
@@ -422,17 +422,31 @@ export class KanbanProvider extends Service {
         }
       }
     }
-    const preparedRuns = new Map<string, RunRecord | null>();
+    const latestByItem = latestGreenEvidence(contracts!, task, context.policyRef, context.planRef);
+    const preparedRuns = new Map<string, RunRecord>();
     const requestedSelections = new Map<string, readonly string[]>();
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
-      const prior = findCurrentRun(contracts!, task, {
-        policy: resolved.value.policy,
-        plan: resolved.value.plan,
-      }, item.id, delivery, methodSourcesByItem.get(item.id) ?? null);
-      const verified = prior && await this.verifyCompletionContractInputs(prior) ? prior : null;
-      preparedRuns.set(item.id, verified);
-      if (verified) continue;
+      const verifyStarted = performance.now();
+      const evidence = latestByItem.get(item.id);
+      const prior = evidence?.run;
+      const assessment = evidence?.assessment;
+      const verified = prior && !evidence.stale && matchesGateDelivery(prior, delivery)
+        && (contracts!.pendingRuns.get(prior.requestId)?.request.request.methodSourceRef ?? null) === (methodSourcesByItem.get(item.id) ?? null)
+        && canonicalDigest(prior.before) === canonicalDigest(prior.after)
+        && canonicalDigest(prior.obligationIds) === canonicalDigest(item.obligationIds)
+        && assessment?.producer === 'system-adapter' && assessment.authorSessionId === prior.sessionId
+        && certifiesAssessmentCategory(item.verificationType, assessment.category)
+        && await this.verifyCompletionContractInputs(prior);
+      if (process.env['DSH_SWARM_TRACE_REUSE'] === '1') {
+        console.debug('[dsh-swarm] GREEN', { item: item.id, repoIndex: item.repoIndex ?? 0,
+          decision: verified ? 'verified-reuse' : prior ? 'inputs-unverified' : 'no-current-certified-run',
+          verifyMs: performance.now() - verifyStarted });
+      }
+      if (verified) {
+        preparedRuns.set(item.id, prior);
+        continue;
+      }
       for (const obligationId of item.obligationIds) {
         const budget = this.service.currentGreenFailureBudget(task.chainId, obligationId);
         if (!budget) {
@@ -480,14 +494,7 @@ export class KanbanProvider extends Service {
     }
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
-      const verifyStarted = performance.now();
-      const prior = preparedRuns.get(item.id) ?? null;
-      let run = prior;
-      if (process.env['DSH_SWARM_TRACE_REUSE'] === '1') {
-        console.debug('[dsh-swarm] GREEN', { item: item.id, repoIndex: item.repoIndex ?? 0,
-          decision: run ? 'verified-reuse' : prior ? 'inputs-unverified' : 'no-current-certified-run',
-          verifyMs: performance.now() - verifyStarted });
-      }
+      let run = preparedRuns.get(item.id);
       if (!run) {
         const requestedSelection = requestedSelections.get(item.id) ?? item.selection.values;
         const execution = await this.contractExecutionForTool({
@@ -879,33 +886,6 @@ function matchesGateDelivery(run: RunRecord, delivery: GateDelivery): boolean {
   return [run.before, run.after].every(code => code.headSha === delivery.commitHash
     && code.worktreeDir === delivery.worktreeDir && code.branch === delivery.branch
     && canonicalDigest(code.repo) === canonicalDigest(delivery.repo));
-}
-
-function findCurrentRun(
-  contracts: NonNullable<BoardState['contracts']>,
-  task: Task,
-  resolved: { policy: Versioned<PolicyBody>; plan: Versioned<PlanBody> },
-  itemId: string,
-  delivery: GateDelivery,
-  methodSourceRef: string | null,
-): RunRecord | null {
-  const matches = [...contracts.runs.values()].filter(run =>
-    run.chainId === task.chainId && run.taskId === task.id && run.origin === 'd-gate'
-    && run.itemId === itemId
-    && canonicalDigest(run.policyRef) === canonicalDigest(resolved.policy.ref)
-    && canonicalDigest(run.planRef) === canonicalDigest(resolved.plan.ref));
-  // Use persisted order, as DT does: a newer attempt supersedes an older pass.
-  const run = matches.at(-1);
-  if (!run || !matchesGateDelivery(run, delivery)
-    || (contracts.pendingRuns.get(run.requestId)?.request.request.methodSourceRef ?? null) !== methodSourceRef
-    || canonicalDigest(run.before) !== canonicalDigest(run.after)) return null;
-  const assessments = [...contracts.assessments.values()].filter(value => value.runId === run.id);
-  const assessment = assessments.at(-1);
-  const item = resolved.plan.body.items.find(value => value.id === itemId);
-  return item && canonicalDigest(run.obligationIds) === canonicalDigest(item.obligationIds)
-    && assessment?.producer === 'system-adapter' && assessment.authorSessionId === run.sessionId
-    && !assessments.some(value => value.category === 'stale')
-    && certifiesAssessmentCategory(item.verificationType, assessment.category) ? run : null;
 }
 
 function nextGreenRequestId(

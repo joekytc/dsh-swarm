@@ -1,4 +1,4 @@
-import type { ContractIndex, GreenFailureEntry, RunRequest } from './execution-contract.js';
+import type { ContractIndex, GreenFailureEntry, PendingRunRecord } from './execution-contract.js';
 
 export class UnresolvedGreen extends Error {
   readonly code = 'green-request-unresolved';
@@ -6,31 +6,38 @@ export class UnresolvedGreen extends Error {
   readonly paths: string[];
   readonly evidenceRefs: string[];
 
-  constructor(requests: RunRequest[]) {
+  constructor(requests: PendingRunRecord[]) {
     super('An unresolved GREEN request must be reconciled before another run or delivery');
-    this.paths = [...new Set(requests.map(request => request.itemId))];
-    this.evidenceRefs = requests.map(request => `request:${request.requestId}`);
+    this.paths = [...new Set(requests.map(pending => pending.request.request.itemId))];
+    this.evidenceRefs = requests.map(pending => `request:${pending.request.request.requestId}`);
   }
 }
 
 export function unresolvedGreenRequests(
   contracts: ContractIndex, task: { id: string; chainId: string }, itemId?: string,
 ): UnresolvedGreen | null {
-  const requests = new Map<string, RunRequest>();
+  const pending = pendingGreenRecords(contracts, task, itemId);
+  return pending.length ? new UnresolvedGreen(pending) : null;
+}
+
+export function pendingGreenRecords(
+  contracts: ContractIndex, task: { id: string; chainId: string }, itemId?: string,
+): PendingRunRecord[] {
+  const requests = new Map<string, PendingRunRecord>();
   for (const pending of contracts.pendingRuns.values()) {
     const request = pending.request.request;
     if (request.origin === 'd-gate' && request.taskId === task.id && request.chainId === task.chainId
       && (itemId === undefined || request.itemId === itemId)) {
-      requests.set(request.requestId, request);
+      requests.set(request.requestId, pending);
     }
   }
-  if (!requests.size) return null;
+  if (!requests.size) return [];
   for (const assessment of contracts.assessments.values()) {
     if (assessment.producer !== 'system-adapter') continue;
     const run = contracts.runs.get(assessment.runId);
     if (run && run.sessionId === assessment.authorSessionId) requests.delete(run.requestId);
   }
-  return requests.size ? new UnresolvedGreen([...requests.values()]) : null;
+  return [...requests.values()];
 }
 
 function hasEvidence(refs: readonly string[]): boolean {

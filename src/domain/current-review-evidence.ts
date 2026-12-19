@@ -1,6 +1,7 @@
 import { canonicalDigest, certifiesAssessmentCategory, type CodeState, type Ref, type RunAssessment, type RunRecord } from './execution-contract.js';
 import { approvedRepoBindings } from './contract-policy.js';
-import type { BoardState } from './types.js';
+import type { BoardState, Task } from './types.js';
+import type { ContractIndex } from './execution-contract.js';
 
 export type ReviewDeliveryTarget = Readonly<{ commit: string; worktree: string; branch: string }>;
 
@@ -69,6 +70,28 @@ function sameRef(left: Ref, right: Ref): boolean {
   return left.id === right.id
     && left.revision === right.revision
     && left.digest === right.digest;
+}
+
+export function latestGreenEvidence(
+  contracts: ContractIndex, task: Task, policyRef: Ref, planRef: Ref,
+) {
+  const latest = new Map<string, { run: RunRecord; assessment?: RunAssessment; stale: boolean }>();
+  const policyDigest = canonicalDigest(policyRef);
+  const planDigest = canonicalDigest(planRef);
+  for (const run of contracts.runs.values()) {
+    if (run.chainId === task.chainId && run.taskId === task.id && run.origin === 'd-gate'
+      && canonicalDigest(run.policyRef) === policyDigest && canonicalDigest(run.planRef) === planDigest) {
+      latest.set(run.itemId, { run, stale: false });
+    }
+  }
+  for (const assessment of contracts.assessments.values()) {
+    const run = contracts.runs.get(assessment.runId);
+    const evidence = run && latest.get(run.itemId);
+    if (!evidence || evidence.run.id !== assessment.runId) continue;
+    evidence.stale ||= assessment.category === 'stale';
+    evidence.assessment = assessment;
+  }
+  return latest;
 }
 
 /**

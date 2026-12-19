@@ -9,7 +9,7 @@ import type { BoardState, Task } from '../../src/domain/types.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import { resolveReviewDeliveryContext, resolveRoleContractView } from '../../src/dispatcher/contract-view.js';
 import { currentReviewDeliveryCommit, selectCurrentReviewEvidence } from '../../src/domain/current-review-evidence.js';
-import { renderRoleContract } from '../../src/dispatcher/contract-context.js';
+import { renderCardFacts, renderRoleContract, renderSnapshotAction, renderTurnDelta } from '../../src/dispatcher/contract-context.js';
 import { buildContext } from '../../src/dispatcher/task-context.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { FileEventStore } from '../../src/domain/event-store.js';
@@ -168,6 +168,60 @@ function appendSatisfiedAssessment(
 }
 
 describe('production role contract view resolver', () => {
+  it.each([false, true])('shows only this D card’s active GREEN facts and unresolved requests (resume=%s)', async resume => {
+    const { chainId, index, pTaskId, fixture } = adoptedIndex();
+    const developer = task('developer', chainId, 'd', 'execute');
+    const state = stateWith(index, [developer], pTaskId);
+    const render = () => {
+      const resolved = resolveRoleContractView(state, developer, resume);
+      if (!resolved.ok) throw new Error(resolved.code);
+      const options = { resume, task: developer };
+      expect(renderTurnDelta(resolved.view, { ...options, retainedCard: true })).not.toContain('GREEN item=');
+      expect(renderSnapshotAction(resolved.view, options)).not.toContain('GREEN item=');
+      return [renderCardFacts(resolved.view, options), renderTurnDelta(resolved.view, options)];
+    };
+    try {
+      const run = { ...fixture.run, taskId: developer.id, sessionId: developer.sessionId };
+      for (const prompt of render()) expect(prompt).toContain('GREEN item=item-a status=missing');
+      index.runs.set(run.id, run);
+      appendSatisfiedAssessment(state, run, 'first');
+      for (const prompt of render()) {
+        expect(prompt).toContain('GREEN item=item-a runId=run-a assessment=satisfied');
+        expect(prompt).toContain('不代表当前版本可交付');
+      }
+      const request = { taskId: developer.id, chainId, itemId: run.itemId, requestId: 'pending-next', origin: 'd-gate' as const,
+        expectedPolicyRef: run.policyRef, expectedPlanRef: run.planRef, selectedFiles: ['tests/a.test.ts'] };
+      const pending = { request: { request, argv: run.argv, cwd: run.cwd, command: 'hidden-command', sourceArtifacts: [],
+        selectedFiles: request.selectedFiles, environmentRef: run.stdout }, before: run.before, requestedAt: 3,
+        effectiveTimeoutMs: 1000, state: 'interrupted' as const };
+      index.pendingRuns.set(request.requestId, pending);
+      for (const prompt of render()) {
+        expect(prompt).toContain('requestId=pending-next');
+        expect(prompt).toContain('不得重复启动');
+        expect(prompt).not.toContain('assessment=satisfied');
+        expect(prompt).not.toContain('hidden-command');
+      }
+      const next = { ...run, id: 'newer', requestId: request.requestId };
+      index.runs.set(next.id, next);
+      appendSatisfiedAssessment(state, next, 'second');
+      const assessment = index.assessments.get('assessment-second')!;
+      index.assessments.set(assessment.id, { ...assessment, category: 'unknown', caseCount: null });
+      for (const foreign of [
+        { ...next, id: 'foreign-task', taskId: 'unrelated' },
+        { ...next, id: 'old-plan', planRef: { ...next.planRef, revision: 99 } },
+        { ...next, id: 'red-capture', origin: 'red-capture' as const },
+      ]) index.runs.set(foreign.id, foreign);
+      for (const prompt of render()) {
+        expect(prompt).toContain('GREEN item=item-a runId=newer assessment=unknown');
+        expect(prompt).not.toMatch(/runId=(?:run-a|foreign-task|old-plan|red-capture)|requestId=pending-next/);
+        expect(prompt).not.toContain(run.stdout.path);
+      }
+    } finally {
+      await fixture.dispose();
+      rmSync(state.chains.get(chainId)!.workspaceDir!, { recursive: true, force: true });
+    }
+  });
+
   it('shows D each runner constraint origin and treats unmarked historical constraints as user requirements', () => {
     const runner = 'runner=vitest; source=package.json#scripts.test; command=["npm","test"]';
     const { chainId, index, pTaskId } = adoptedIndex({

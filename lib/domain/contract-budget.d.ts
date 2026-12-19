@@ -1,15 +1,19 @@
-import type { ContractIndex, GreenFailureEntry, RunRequest } from './execution-contract.js';
+import type { ContractIndex, GreenFailureEntry, PendingRunRecord } from './execution-contract.js';
 export declare class UnresolvedGreen extends Error {
     readonly code = "green-request-unresolved";
     readonly nextAction = "Wait for the original GREEN results or reconcile missing host facts and assessments. Do not restart or resubmit while unresolved.";
     readonly paths: string[];
     readonly evidenceRefs: string[];
-    constructor(requests: RunRequest[]);
+    constructor(requests: PendingRunRecord[]);
 }
 export declare function unresolvedGreenRequests(contracts: ContractIndex, task: {
     id: string;
     chainId: string;
 }, itemId?: string): UnresolvedGreen | null;
+export declare function pendingGreenRecords(contracts: ContractIndex, task: {
+    id: string;
+    chainId: string;
+}, itemId?: string): PendingRunRecord[];
 /**
  * Count distinct run IDs in one chain and obligation from an already service-validated ledger.
  * This pure function does not authenticate run origin, assessment producer, evidence contents,

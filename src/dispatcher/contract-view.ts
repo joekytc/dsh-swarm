@@ -1,4 +1,5 @@
 import { publicationAction } from '../domain/kanban-recovery.js';
+import { pendingGreenRecords } from '../domain/contract-budget.js';
 import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
 import { canonicalizeAuthorizationPath } from './target-repo.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
@@ -6,6 +7,7 @@ import { emptyContractIndex } from '../domain/contract-projection.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   currentReviewDeliveryCommit,
+  latestGreenEvidence,
   reviewDeliveryTarget,
   selectCurrentReviewEvidence,
 } from '../domain/current-review-evidence.js';
@@ -234,6 +236,32 @@ function entry(
   status: ContentEntry['status'] = 'current',
 ): ContentEntry {
   return { id, text: value, sourceRefs, producer, status };
+}
+
+function developerExecutionEntries(contracts: ContractIndex, task: Task, policyRef: Ref, planRef: Ref, items: readonly VerificationItem[]): ContentEntry[] {
+  const unresolved = pendingGreenRecords(contracts, task);
+  const latest = latestGreenEvidence(contracts, task, policyRef, planRef);
+  const pendingItems = new Set<string>();
+  const entries = unresolved.map(pending => {
+    const { requestId, itemId } = pending.request.request;
+    pendingItems.add(itemId);
+    const reference = `request:${requestId}`;
+    return entry(reference, `GREEN item=${itemId} requestId=${requestId} checkpoint=${pending.state}；等待原请求结果或由系统对账，不得重复启动或提交。`, [reference], 'system');
+  });
+  for (const item of items) {
+    if (item.method !== 'automated' || pendingItems.has(item.id)) continue;
+    const evidence = latest.get(item.id);
+    const label = `GREEN item=${item.id}`;
+    if (!evidence) {
+      entries.push(entry(`green:${item.id}`, `${label} status=missing；按采纳计划取得系统验证记录。`, [`plan:${planRef.id}`], 'system'));
+      continue;
+    }
+    const { run, assessment, stale } = evidence;
+    const category = stale ? 'stale' : assessment?.producer === 'system-adapter' && assessment.authorSessionId === run.sessionId
+      ? assessment.category : 'unconfirmed';
+    entries.push(entry(`green:${item.id}`, `${label} runId=${run.id} assessment=${category}；核对版本和证据，记录不代表当前版本可交付。`, [`run:${run.id}`], 'system'));
+  }
+  return entries;
 }
 
 function runnerConstraintSummary(policy: PolicyBody): string {
@@ -1048,7 +1076,9 @@ export function resolveRoleContractView(state: BoardState, task: Task, resumeOve
       ...greenfieldBasis,
       ...(tddOrderAssessment ? [tddOrderAssessment] : []),
     ],
-    delivery: role === 'dt' ? dtExecutionEntries : role === 'w3' ? acceptedReviews : [],
+    delivery: role === 'd' && resolved.value.plan
+      ? developerExecutionEntries(contracts, task, basisPolicyRef, resolved.value.plan.ref, resolved.value.plan.body.items)
+      : role === 'dt' ? dtExecutionEntries : role === 'w3' ? acceptedReviews : [],
     upstream: task.parents.flatMap(parentId => {
       const parent = state.tasks.get(parentId);
       return parent ? [entry(`task:${parent.id}`, `${parent.assignee}/${parent.mode}: ${parent.title}`, [`task:${parent.id}`], 'system')] : [];
