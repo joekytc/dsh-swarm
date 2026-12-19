@@ -662,6 +662,17 @@ describe('KanbanService contract failure admission', () => {
         budgetSnapshot: [{ obligationId: 'obligation-a', ...budget }],
       });
       const pending = f.service.snapshotSync().contracts!.pendingRuns.get(requestId)!;
+      const competingId = 'concurrent-auto-debit-request';
+      const competing = () => f.service.appendContractEvent({
+        type: 'contract/run-requested', chainId: f.chainId,
+        request: { ...resolved, request: { ...resolved.request, requestId: competingId } },
+        before: f.run.before, requestedAt: 4, effectiveTimeoutMs: 1000,
+      }, f.taskId, {
+        identity: guard.identity, requestId: competingId,
+        budgetSnapshot: [{ obligationId: 'obligation-a', ...f.service.currentGreenFailureBudget(f.chainId, 'obligation-a')! }],
+      });
+      await expect(competing()).rejects.toThrow(/unresolved GREEN request/);
+      expect(f.service.snapshotSync().contracts!.pendingRuns.has(competingId)).toBe(false);
       await f.service.appendContractEvent({
         type: 'contract/run-checkpoint', chainId: f.chainId,
         pending: { ...pending, state: 'running' },
@@ -671,6 +682,8 @@ describe('KanbanService contract failure admission', () => {
         process: { ...f.run.process, exitCode: 1 }, startedAt: 2, endedAt: 3,
       };
       await f.service.appendContractEvent({ type: 'contract/run-recorded', chainId: f.chainId, run }, f.taskId, guard);
+      await expect(competing()).rejects.toThrow(/unresolved GREEN request/);
+      expect(f.service.snapshotSync().runtime.qualityRunBindings.has(competingId)).toBe(false);
       const assessment = {
         id: 'auto-debit-assessment', runId, category: 'true-test-failure' as const,
         producer: 'system-adapter' as const, failureObligationIds: ['obligation-a'],
@@ -687,6 +700,8 @@ describe('KanbanService contract failure admission', () => {
 
       expect(f.service.currentGreenFailureBudget(f.chainId, 'obligation-a'))
         .toMatchObject({ count: beforeCount + 1, limit: 5 });
+      await competing();
+      expect(f.service.snapshotSync().runtime.qualityRunBindings.has(competingId)).toBe(true);
       expect(f.service.snapshotSync().events.some(event =>
         event.kind === 'contract/failure-ledger-recorded'
         && (event.payload['entry'] as { runId?: string } | undefined)?.runId === runId)).toBe(true);

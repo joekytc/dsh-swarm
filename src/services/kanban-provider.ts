@@ -17,7 +17,7 @@ import { checkIssueEvidence, resolveTargetWorktree } from './evidence-replay.js'
 import { delegationT12TraceResults } from '../domain/delegation.js';
 import { evaluateChecklistLifecycle } from './checklist-lifecycle.js';
 import type { EvidenceCheckSummary, GateV2HookContext, GateV2HookResult } from '../domain/kanban-service.js';
-import { greenBudgetDecision } from '../domain/contract-budget.js';
+import { greenBudgetDecision, unresolvedGreenRequests } from '../domain/contract-budget.js';
 import {
   canonicalDigest,
   certifiesAssessmentCategory,
@@ -393,6 +393,8 @@ export class KanbanProvider extends Service {
         nextAction: 'Refresh the current contract and resubmit the completion request',
       } };
     }
+    const unresolved = unresolvedGreenRequests(contracts!, task);
+    if (unresolved) return { run: null, outcome: { ok: false, kind: 'correctable', ...unresolved } };
     const deliveries = await gateDeliveries(state, task, resolved.value.policy.body, handoff, context);
     if (!deliveries) {
       return { run: null, outcome: {

@@ -1,4 +1,37 @@
-import type { GreenFailureEntry } from './execution-contract.js';
+import type { ContractIndex, GreenFailureEntry, RunRequest } from './execution-contract.js';
+
+export class UnresolvedGreen extends Error {
+  readonly code = 'green-request-unresolved';
+  readonly nextAction = 'Wait for the original GREEN results or reconcile missing host facts and assessments. Do not restart or resubmit while unresolved.';
+  readonly paths: string[];
+  readonly evidenceRefs: string[];
+
+  constructor(requests: RunRequest[]) {
+    super('An unresolved GREEN request must be reconciled before another run or delivery');
+    this.paths = [...new Set(requests.map(request => request.itemId))];
+    this.evidenceRefs = requests.map(request => `request:${request.requestId}`);
+  }
+}
+
+export function unresolvedGreenRequests(
+  contracts: ContractIndex, task: { id: string; chainId: string }, itemId?: string,
+): UnresolvedGreen | null {
+  const requests = new Map<string, RunRequest>();
+  for (const pending of contracts.pendingRuns.values()) {
+    const request = pending.request.request;
+    if (request.origin === 'd-gate' && request.taskId === task.id && request.chainId === task.chainId
+      && (itemId === undefined || request.itemId === itemId)) {
+      requests.set(request.requestId, request);
+    }
+  }
+  if (!requests.size) return null;
+  for (const assessment of contracts.assessments.values()) {
+    if (assessment.producer !== 'system-adapter') continue;
+    const run = contracts.runs.get(assessment.runId);
+    if (run && run.sessionId === assessment.authorSessionId) requests.delete(run.requestId);
+  }
+  return requests.size ? new UnresolvedGreen([...requests.values()]) : null;
+}
 
 function hasEvidence(refs: readonly string[]): boolean {
   return Array.isArray(refs) && refs.some((ref) => typeof ref === 'string' && ref.trim().length > 0);

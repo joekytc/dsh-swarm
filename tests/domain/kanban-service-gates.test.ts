@@ -396,6 +396,57 @@ async function realV2DGateFixture(
 }
 
 describe('completeTask concurrency', () => {
+  it('keeps D running when a newer GREEN request arrives after evidence selection', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    try {
+      const green = greenRuns[0]!;
+      const prior = svc.snapshotSync().contracts!.pendingRuns.get(green.requestId)!;
+      const identity = svc.currentRuntimeIdentityForTask(task.id, task.sessionId)!;
+      const requestId = 'newer-request';
+      svc.setGateV2Hook(async () => {
+        await svc.appendContractEvent({
+          type: 'contract/run-requested', chainId: task.chainId,
+          request: { ...prior.request, request: { ...prior.request.request, requestId } },
+          before: prior.before, requestedAt: Date.now(), effectiveTimeoutMs: prior.effectiveTimeoutMs,
+        }, task.id, { identity, requestId, budgetSnapshot: green.obligationIds.map(obligationId => ({
+          obligationId, ...svc.currentGreenFailureBudget(task.chainId, obligationId)!,
+        })) });
+        return { run: green, outcome: {
+          kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [], completionGuard: async () => true,
+        } };
+      });
+      await expect(svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id })).rejects.toThrow(/green-request-unresolved/);
+      const state = svc.snapshotSync();
+      expect(state.tasks.get(task.id)?.status).toBe('running');
+      expect(state.events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(0);
+      expect(state.runtime.qualityRunBindings.get(requestId)?.identity).toEqual(identity);
+      const pending = state.contracts!.pendingRuns.get(requestId)!;
+      await svc.appendContractEvent({ type: 'contract/run-checkpoint', chainId: task.chainId,
+        pending: { ...pending, state: 'interrupted' } }, task.id, { identity, requestId });
+      const execution = await createContractProductionExecution({
+        service: svc, ctx: fixtureShell(0), artifacts: fixture.artifacts, timeoutMs: () => 60_000,
+      }, { taskId: task.id, sessionId: task.sessionId, agentCwd: fixture.worktree, action: 'd-gate' });
+      try {
+        const result = await execution.reconcileInterruptedRun(pending.request.request, {
+          requestId, runId: 'reconciled-newer', source: 'host-result', observedAt: pending.requestedAt + 2,
+          process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+          stdout: { text: 'Tests: 1 passed', truncated: false }, stderr: { text: '', truncated: false },
+        });
+        expect(result).toMatchObject({ ok: true });
+      } finally { await execution.dispose(); }
+      expect([...svc.snapshotSync().contracts!.assessments.values()]).toContainEqual(expect.objectContaining({
+        runId: 'reconciled-newer', category: 'unknown',
+      }));
+      const fresh = await fixture.produceGreen(0);
+      svc.setGateV2Hook(async () => ({ run: fresh, outcome: {
+        kind: 'ready-for-dt', runRefs: [fresh.id], semanticUnknowns: [], completionGuard: async () => true,
+      } }));
+      expect((await svc.completeTask(task.id, handoff, 'd', { boundTaskId: task.id })).status).toBe('done');
+      expect(svc.snapshotSync().events.filter(event => event.taskId === task.id && event.kind === 'task/completed')).toHaveLength(1);
+    } finally { fixture.dispose(); }
+  });
+
   it('v2 validates a no-code claim even when changed_files is nonempty', async () => {
     const fixture = await realV2DGateFixture(1, true, false, true);
     const { svc, task, handoff, greenRuns } = fixture;

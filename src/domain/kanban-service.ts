@@ -36,7 +36,7 @@ import {
   prepareContractReviewCompletion,
   type PreparedReviewCompletion,
 } from './review-completion.js';
-import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
+import { countTrueGreenFailures, greenBudgetDecision, UnresolvedGreen, unresolvedGreenRequests } from './contract-budget.js';
 import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validateProposedPlan, validatePolicy } from './contract-policy.js';
 import { evaluatePPlanProposal } from './plan-proposal.js';
 import { wPublicationPhase } from './review-target.js';
@@ -2712,6 +2712,8 @@ export class KanbanService {
               throw new Error('runtime GREEN failure slots are already reserved');
             }
           }
+          const unresolved = unresolvedGreenRequests(state.contracts!, task, item.id);
+          if (unresolved) throw unresolved;
         }
         if (windows.length > 0) {
           const windowIds = [...new Set(windows.map(window => window.id))];
@@ -6384,6 +6386,8 @@ export class KanbanService {
           }
         };
         const completionBuild = (state: BoardState): Omit<KanbanEvent, 'seq'>[] => {
+          const unresolved = t.assignee === 'd' && state.contracts && unresolvedGreenRequests(state.contracts, t);
+          if (unresolved) throw unresolved;
           const active = state.contracts?.active.get(t.chainId);
           const runs = guard.runRefs.map(runRef => state.contracts?.runs.get(runRef));
           const docsVerifications = (guard.docsVerificationIds ?? [])
@@ -6459,6 +6463,10 @@ export class KanbanService {
           : null;
         await this.emitBatchAfterPreflight(completionPreflight, completionBuild);
       } catch (error) {
+        if (error instanceof UnresolvedGreen) {
+          return this.rejectCompletion(t, 'contract-v2-correctable', error.paths,
+            `contract-v2 correctable: ${error.code} — ${error.nextAction}`, error.evidenceRefs, error.nextAction);
+        }
         const reason = 'contract-v2 active references or GREEN evidence changed before completed';
         if (error instanceof Error && error.message === 'contract-v2 completion intent artifact store unavailable') {
           const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };

@@ -388,6 +388,25 @@ describe('per-repository delivery evidence', () => {
     } finally { await f.dispose(); }
   });
 
+  it('keeps an unresolved GREEN request on its original identity despite spare budget', async () => {
+    const fixture = await multiGateFixture(false);
+    try {
+      const { task, context, index, provider, worktreeDir } = fixture;
+      const request = { taskId: task.id, chainId: task.chainId, itemId: 'secondary', origin: 'd-gate' as const,
+        expectedPolicyRef: context.policyRef, expectedPlanRef: context.planRef, requestId: 'in-flight', selectedFiles: ['other.test.ts'] };
+      const resolved = { request, argv: ['npm', 'test'], command: 'npm test', cwd: worktreeDir,
+        environmentRef: fixture.fixture.run.stdout, selectedFiles: request.selectedFiles, sourceArtifacts: [] };
+      vi.spyOn(provider.service, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 1 });
+      const adapter = vi.spyOn(provider, 'contractExecutionForTool').mockRejectedValue(new Error('duplicate execution'));
+      for (const state of ['requested', 'running', 'interrupted'] as const) {
+        index.pendingRuns.set(request.requestId, { request: resolved, before: fixture.fixture.code, requestedAt: 1, effectiveTimeoutMs: 1000, state });
+        expect((await fixture.gate()).outcome).toMatchObject({ ok: false, kind: 'correctable', code: 'green-request-unresolved',
+          paths: ['secondary'], evidenceRefs: ['request:in-flight'] });
+        expect(adapter).not.toHaveBeenCalled();
+      }
+    } finally { await fixture.dispose(); }
+  });
+
   it('discovers, keys and reuses GREEN only in the submitted item checkout, keeping DT on primary', async () => {
     const f = await multiGateFixture(false);
     try {
