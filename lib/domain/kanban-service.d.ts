@@ -72,7 +72,7 @@ export interface CompletionPreflightIssue {
     owner: string;
 }
 export interface CompletionPreflightResult {
-    readiness?: 'ready' | 'not-ready' | 'requires-execution';
+    readiness?: 'ready' | 'not-ready' | 'requires-execution' | 'completed';
     observedFingerprint?: string;
     checked?: string[];
     pendingChecks?: string[];

@@ -530,7 +530,7 @@ function pendingReviewIssue(role: Role, review: unknown): CompletionPreflightIss
 }
 
 export interface CompletionPreflightResult {
-  readiness?: 'ready' | 'not-ready' | 'requires-execution';
+  readiness?: 'ready' | 'not-ready' | 'requires-execution' | 'completed';
   observedFingerprint?: string;
   checked?: string[];
   pendingChecks?: string[];
@@ -761,6 +761,24 @@ function sameV2CompletionRequest(left: Handoff, right: Handoff, ignoreSystemGree
     return rest;
   };
   return canonicalDigest(normalize(left)) === canonicalDigest(normalize(right));
+}
+
+/**
+ * A terminal card can only replay its original delivery receipt.
+ *
+ * The check runs after the caller's permission and chain-writability checks,
+ * so a stale or wrong-role session learns nothing about another task's
+ * delivery. A conflicting request is refused instead of rewriting history.
+ */
+function replayTerminalCompletion(
+  state: BoardState,
+  task: Task,
+  handoff: Handoff,
+): Task | null {
+  if (task.status !== 'done' && task.status !== 'archived') return null;
+  const stored = state.handoffs.get(task.id);
+  if (stored && sameV2CompletionRequest(handoff, stored, task.assignee !== 'p')) return task;
+  throw new Error('task already completed with a different delivery request: ' + task.id);
 }
 
 /**
@@ -5341,12 +5359,20 @@ export class KanbanService {
     if (!task) throw new Error('unknown task: ' + taskId);
     if (!can('complete', actor, task, opts)) throw new Error('permission denied');
     this.assertWritableChain(task.chainId);
+    const restored = this.restoreTransportTypes(task, handoff);
+    const replayed = replayTerminalCompletion(this.state, task, restored.handoff);
+    if (replayed) {
+      return {
+        taskId: task.id, role: task.assignee, mode: task.mode, ok: true, errors: [],
+        readiness: 'completed', checked: ['task-binding', 'terminal-receipt'],
+        pendingChecks: [],
+      };
+    }
     const chain = this.state.chains.get(task.chainId);
     if (!chain) throw new Error('unknown chain: ' + task.chainId);
     // 传输层类型还原（2026-11-26 P 卡事故）：宿主会把数字与空数组字符串化，
     // 13 条预检错误里 11 条来自同一个传输事实。还原只按 schema 已声明的类型，
     // 不猜、不补值；还原记录作为可审计事实返回。
-    const restored = this.restoreTransportTypes(task, handoff);
     const effectiveHandoff = restored.handoff;
     const metadata = effectiveHandoff.metadata ?? {};
     const errors: CompletionPreflightIssue[] = [];
@@ -5793,11 +5819,8 @@ export class KanbanService {
     // 正式完成走与预检同一条传输还原：否则 dryRun 通过而正式提交仍报同样的类型错
     // （2026-11-26 P 卡：预检报 11 条字符串化错误，正式路径会再报一遍）。
     handoff = this.restoreTransportTypes(t, handoff).handoff;
-    if (t.status === 'done') {
-      const stored = this.state.handoffs.get(taskId);
-      if (stored && sameV2CompletionRequest(handoff, stored, t.assignee !== 'p')) return t;
-      throw new Error('task already completed with a different delivery request: ' + taskId);
-    }
+    const replayed = replayTerminalCompletion(this.state, t, handoff);
+    if (replayed) return replayed;
     const reviewTargetError = this.reviewAttemptTargetError(t, handoff);
     if (reviewTargetError) throw new Error('contract-v2 review target: ' + reviewTargetError);
     transitionTask(t.status, 'task/completed');

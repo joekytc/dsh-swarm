@@ -1215,11 +1215,58 @@ describe('completeTask concurrency', () => {
         .resolves.toMatchObject({ status: 'done' });
       expect(executions).toBe(1);
       expect(svc.snapshotSync().events.filter(event => event.taskId === taskId && event.kind === 'task/completed')).toHaveLength(1);
+      // An archived delivery keeps the same original receipt and refuses a
+      // conflicting replay instead of rewriting history.
+      await svc.archiveTask(taskId, 'human');
+      await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId }))
+        .resolves.toMatchObject({ status: 'archived' });
+      await expect(svc.completeTask(taskId, { ...handoff, summary: 'different delivery' }, 'd', { boundTaskId: taskId }))
+        .rejects.toThrow(/already completed with a different delivery request/);
+      await expect(svc.preflightCompletion(taskId, handoff, 'd', { boundTaskId: taskId }))
+        .resolves.toMatchObject({ ok: true, readiness: 'completed', pendingChecks: [] });
+      expect(executions).toBe(1);
     } finally {
       release.resolve();
       await Promise.allSettled([first]);
       fixture.dispose();
     }
+  });
+
+  it('replays a completed card before preflight and refuses a wrong-role or stale-session replay', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    const taskId = task.id;
+    try {
+      let executions = 0;
+      svc.setGateV2Hook(async () => {
+        executions += 1;
+        return {
+          run: greenRuns[0]!,
+          outcome: {
+            kind: 'ready-for-dt', runRefs: [greenRuns[0]!.id], semanticUnknowns: [],
+            completionGuard: async () => true,
+          },
+        };
+      });
+      await svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId });
+      // A completed card's original receipt is replayable even when the
+      // preflight hooks can no longer produce a running-state answer.
+      svc.setChecklistLifecycleHook(async () => ({ ok: false, reason: 'checklist lifecycle hook error: storage offline' }));
+      const before = svc.snapshotSync().events.length;
+      const replay = await svc.completeTask(taskId, handoff, 'd', { boundTaskId: taskId });
+      expect(replay.status).toBe('done');
+      expect(svc.snapshotSync().events).toHaveLength(before);
+      expect(executions).toBe(1);
+      const preflight = await svc.preflightCompletion(taskId, handoff, 'd', { boundTaskId: taskId });
+      expect(preflight).toMatchObject({ ok: true, readiness: 'completed', errors: [] });
+      // A stale session or wrong role cannot read the original receipt.
+      await expect(svc.completeTask(taskId, handoff, 'd', { boundTaskId: 'other-task' }))
+        .rejects.toThrow(/permission denied/);
+      await expect(svc.completeTask(taskId, handoff, 'pt', { boundTaskId: taskId }))
+        .rejects.toThrow(/permission denied/);
+      await expect(svc.preflightCompletion(taskId, handoff, 'd', { boundTaskId: 'other-task' }))
+        .rejects.toThrow(/permission denied/);
+    } finally { fixture.dispose(); }
   });
 
 
