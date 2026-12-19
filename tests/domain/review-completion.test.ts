@@ -275,6 +275,18 @@ describe('T09 production DT review completion', () => {
     await expect(service.completeTask(f.dt.id, handoff, 'dt', { boundTaskId: f.dt.id }))
       .resolves.toMatchObject({ status: 'done' });
     expect(service.snapshotSync().contracts?.reviews.get(f.dt.id)?.target).toEqual(reviewTarget);
+    const restarted = new KanbanService(new FileEventStore(f.eventDir));
+    const before = await restarted.snapshot();
+    const binding = { boundTaskId: f.dt.id };
+    await expect(restarted.preflightCompletion(f.dt.id, handoff, 'dt', binding))
+      .resolves.toMatchObject({ ok: true, readiness: 'completed' });
+    await expect(restarted.completeTask(f.dt.id, handoff, 'dt', binding)).resolves.toMatchObject({ status: 'done' });
+    const conflict = { ...review, target: { ...reviewTarget, taskId: 'wrong-delivery' } };
+    await expect(restarted.completeTask(f.dt.id, {
+      ...handoff, metadata: { ...handoff.metadata, review_evidence: conflict },
+    }, 'dt', binding)).rejects.toThrow(/different delivery request/);
+    await expect(restarted.completeTask(f.dt.id, handoff, 'dt', { boundTaskId: 'other' })).rejects.toThrow(/permission denied/);
+    expect((await restarted.snapshot()).events).toEqual(before.events);
   });
 
   it('reports citation and pending decision together, then accepts a supported review on the same task', async () => {
