@@ -153,6 +153,39 @@ describe('Dispatcher', () => {
       await failing.tick();
       expect(attempts).toBe(1);
       expect(service.snapshotSync().tasks.get(failed.id)?.status).toBe('interrupted');
+
+      const restartedTask = await service.createTask({ chainId: chain.id, title: 'restart', assignee: 'v', mode: 'kb' }, 'v');
+      const restartTarget = { kind: 'task' as const, chainId: chain.id, taskId: restartedTask.id };
+      const restartRound = await service.openRuntimeRound(restartTarget);
+      const restartIdentity = await service.reserveRuntimeAttempt(restartTarget, restartRound.id);
+      await service.activateRuntimeAttempt(restartIdentity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.interruptRuntime(restartIdentity, {
+        id: 'stop-restart', identity: restartIdentity, target: restartTarget, code: 'host-interrupted',
+        category: 'environment-unavailable', source: 'host', confidence: 'verified',
+        detail: 'runner-interrupted: process restarted', evidenceRefs: [],
+      });
+      const restartEvent = service.snapshotSync().events.find(event => event.kind === 'runtime/interrupted' && event.payload['id'] === 'stop-restart')!;
+      clock.mockReturnValue(restartEvent.at + 5000);
+      let restartRecovered = false;
+      const restarting = makeDispatcher(service, {
+        stateFile: join(dir, 'state-restart.json'),
+        runner: { runTask: async () => {} },
+        autoRecover: async ({ taskId: id, chainId: idChain, interruptionId }) => {
+          const result = await runtimeControlFor(service).continueFromBoard({
+            requestId: `auto:${interruptionId}`, target: { kind: 'task', chainId: idChain, taskId: id },
+            expectedInterruptionId: interruptionId,
+          }, quiescenceHostStub());
+          restartRecovered = result.ok;
+        },
+      });
+      await restarting.tick();
+      expect(restartRecovered).toBe(true);
+      expect(service.snapshotSync().tasks.get(restartedTask.id)?.status).toBe('ready');
+      expect(service.snapshotSync().runtime.continueReceipts.get('auto:stop-restart')).toMatchObject({
+        sourceKind: 'board', target: restartTarget,
+      });
     } finally {
       vi.restoreAllMocks();
       await fixture.dispose();

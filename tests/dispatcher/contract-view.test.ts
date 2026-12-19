@@ -168,6 +168,46 @@ function appendSatisfiedAssessment(
 }
 
 describe('production role contract view resolver', () => {
+  it('shows D docs-only verification state without conflating it with a command run', async () => {
+    const f = contractFixture();
+    const policyBody: PolicyBody = {
+      ...f.policy.body,
+      verificationRequirements: f.policy.body.verificationRequirements.map(requirement => ({
+        ...requirement, layer: 'documentation', method: 'docs-only' as const,
+      })),
+    };
+    const approval = { ...f.index.approvals.get('approval-a')!, candidateDigest: canonicalDigest(policyBody) };
+    const policy = { ...f.policy, body: policyBody, ref: { ...f.policy.ref, digest: canonicalDigest(policyBody) } };
+    const item = { ...f.item, method: 'docs-only' as const, layer: 'documentation', runner: null, argv: [] };
+    const planBody: PlanBody = { ...f.plan.body, policyRef: policy.ref, items: [item] };
+    const plan = { ...f.plan, body: planBody, ref: { ...f.plan.ref, digest: canonicalDigest(planBody) } };
+    let index = applyContractEvent(emptyContractIndex(), { type: 'contract/policy-approved', chainId: f.chainId, policy, approval });
+    index = applyContractEvent(index, { type: 'contract/plan-proposed', chainId: f.chainId, plan, producerTaskId: 't_contract_p' });
+    index = applyContractEvent(index, { type: 'contract/plan-adopted', chainId: f.chainId, planRef: plan.ref,
+      expectedPolicyRef: policy.ref, expectedPlanRef: null, basisRefs: ['pt-pass'], budgetSnapshot: { 'obligation-a': 5 },
+      obligationBindings: [{ itemId: item.id, obligationIds: item.obligationIds, basisRefs: ['approved'] }] });
+    const developer = task('t_d_docs', f.chainId, 'd', 'execute');
+    const state = stateWith(index, [developer], 't_contract_p');
+    const delivery = () => {
+      const resolved = resolveRoleContractView(state, developer, true);
+      if (!resolved.ok) throw new Error(resolved.code);
+      return resolved.view.delivery.map(value => value.text).join('\n');
+    };
+    try {
+      expect(delivery()).toContain('DOCS item=item-a status=missing');
+      index.docsVerifications.set('docs-verify', {
+        id: 'docs-verify', chainId: f.chainId, taskId: developer.id, sessionId: developer.sessionId,
+        policyRef: policy.ref, planRef: plan.ref, itemId: item.id, category: 'satisfied',
+        changedFiles: ['README.md'], approvedFiles: ['README.md'], expectedAssertions: ['Badge updated'],
+        commitHash: 'a'.repeat(40), baseSha: 'b'.repeat(40), evidenceRefs: [], explanation: 'within scope',
+      });
+      expect(delivery()).toContain('DOCS item=item-a recordId=docs-verify category=satisfied');
+    } finally {
+      await f.dispose();
+      rmSync(state.chains.get(f.chainId)!.workspaceDir!, { recursive: true, force: true });
+    }
+  });
+
   it.each([false, true])('shows only this D card’s active GREEN facts and unresolved requests (resume=%s)', async resume => {
     const { chainId, index, pTaskId, fixture } = adoptedIndex();
     const developer = task('developer', chainId, 'd', 'execute');
