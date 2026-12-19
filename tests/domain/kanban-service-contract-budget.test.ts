@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import { canonicalDigest, type ContractEvent, type GreenFailureEntry, type RunAssessment, type RunOrigin, type RunRecord } from '../../src/domain/execution-contract.js';
@@ -257,6 +257,23 @@ async function contractServiceFixture(options: {
 }
 
 describe('KanbanService contract failure admission', () => {
+  it('keeps execution reads isolated and current without cloning the entire board', async () => {
+    const fixture = await contractServiceFixture();
+    try {
+      const { service, chainId, run, assessment } = fixture;
+      const snapshot = vi.spyOn(service, 'snapshotSync');
+      const index = service.contractIndexSnapshot()!;
+      expect(index.runs.has(run.id)).toBe(true);
+      index.runs.clear();
+      expect(service.contractIndexSnapshot()!.runs.has(run.id)).toBe(true);
+      expect(service.currentGreenFailureBudget(chainId, 'obligation-a')?.count).toBe(0);
+      expect(snapshot).not.toHaveBeenCalled();
+      snapshot.mockRestore();
+      await service.recordContractFailure(run.id, assessment.id, 'obligation-a');
+      expect(service.currentGreenFailureBudget(chainId, 'obligation-a')?.count).toBe(1);
+    } finally { await fixture.dispose(); }
+  });
+
   it('derives one debit from the persisted run, assessment and obligation binding in an atomic batch', async () => {
     const f = await contractServiceFixture();
     try {

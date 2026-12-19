@@ -1,9 +1,10 @@
 import { publicationAction } from '../domain/kanban-recovery.js';
 import { pendingGreenRecords } from '../domain/contract-budget.js';
-import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, greenSelectionIssue, resolveContract } from '../domain/contract-policy.js';
 import { canonicalizeAuthorizationPath } from './target-repo.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
+import { wPublicationPhase } from '../domain/review-target.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
 import {
   currentReviewDeliveryCommit,
@@ -173,6 +174,7 @@ export function resolveDeliveryContractContext(
   return {
     phase: 'd',
     items: resolved.value.plan?.body.items ?? [],
+    selectionIssue: greenSelectionIssue(resolved.value.plan?.body.items ?? [], resolved.value.policy.body),
     featurePushRequired: resolved.value.policy.body.featurePushRequired,
     ...(fallbackRequired ? { fallbackEvidenceRequired: true as const } : {}),
     ...multiRepoContextFields(resolved.value.policy.body, state, task),
@@ -180,23 +182,8 @@ export function resolveDeliveryContractContext(
 }
 
 export function roleForTask(state: BoardState, task: Task): RoleContractRole {
-  if (task.assignee === 'w') return task.mode === 'kb' && isW3(state, task) ? 'w3' : 'w2';
+  if (task.assignee === 'w') return wPublicationPhase(state, task) === 'w3' ? 'w3' : 'w2';
   return task.assignee;
-}
-
-function isW3(state: BoardState, task: Task): boolean {
-  if (state.contracts?.publications instanceof Map
-    && state.contracts.publications.get(task.id)?.phase === 'w3') return true;
-  const parentTasks = task.parents.map(parentId => state.tasks.get(parentId));
-  if (parentTasks.some(parent => parent?.assignee === 'd' || parent?.assignee === 'dt')) return true;
-  const created = state.events.findIndex(event =>
-    event.chainId === task.chainId && event.taskId === task.id && event.kind === 'task/created');
-  if (created < 0) return false;
-  return state.events.slice(0, created).some(event => {
-    if (event.chainId !== task.chainId || event.kind !== 'task/completed' || !event.taskId) return false;
-    const completed = state.tasks.get(event.taskId);
-    return completed?.assignee === 'd' && completed.mode === 'execute';
-  });
 }
 
 function scenarioFor(task: Task, state: BoardState, resumeOverride?: boolean): RoleContractView['scenario'] {

@@ -58,7 +58,39 @@ it('validates policy structure and explicit boundary mappings', () => {
   } finally { /* Cleanup is centralized in afterEach. */ }
 });
 
-import { validatePlan } from '../../src/domain/contract-policy.js';
+import { validatePlan, validateProposedPlan } from '../../src/domain/contract-policy.js';
+it('keeps historical plans readable but rejects empty test discovery at proposal time', () => {
+ const f = contractFixture();
+ const plan = { ...f.plan.body, items: [{ ...f.item, id: 'check', obligationIds: ['check'], verificationType: 'test', selection: { kind: 'discovery', values: [] } }, f.item] };
+ expect(validatePlan(plan, f.policy).ok).toBe(true);
+ expect(validateProposedPlan(plan, f.policy)).toMatchObject({ ok: false, paths: ['items[0].selection'] });
+ expect(validateProposedPlan({ ...plan, items: [{ ...plan.items[0], verificationType: 'command', argv: ['git', 'status'] }, f.item] }, f.policy).ok).toBe(true);
+ const body = { ...f.policy.body, exactFiles: [] };
+ const policy = { ...f.policy, body, ref: { ...f.policy.ref, digest: canonicalDigest(body) } };
+ const noAnchor = { ...plan, policyRef: policy.ref, items: [{ ...plan.items[0], verificationType: 'command', argv: ['git', 'status'], sourceRefs: ['spec:card'] }] };
+ expect(validateProposedPlan(noAnchor, policy)).toMatchObject({ ok: false, paths: ['items[0].sourceRefs'] });
+});
+it.each(['other-repo', 'docs-files', 'docs-source', 'bare-runner'] as const)('binds command discovery to local snapshot inputs: %s', scenario => {
+ const fixture = contractFixture();
+ const body = { ...fixture.policy.body, additionalRepos: [{ ...fixture.policy.body.repo, repoDir: '/secondary' }],
+   exactFiles: scenario === 'other-repo' ? fixture.policy.body.exactFiles : [],
+   verificationRequirements: [...fixture.policy.body.verificationRequirements,
+     ...(scenario.startsWith('docs') ? [{ ...fixture.policy.body.verificationRequirements[0]!, method: 'docs-only' as const }] : [])] };
+ const policy = { ...fixture.policy, body, ref: { ...fixture.policy.ref, digest: canonicalDigest(body) } };
+ const command = { ...fixture.item, id: 'check', obligationIds: ['check'], verificationType: 'command',
+   repoIndex: scenario === 'other-repo' ? 1 : 0, sourceRefs: ['spec:card'], runner: 'vitest',
+   argv: scenario === 'bare-runner' ? ['vitest'] : ['bash', '-lc', 'git rev-parse HEAD'],
+   selection: { kind: 'discovery', values: [] } };
+ const sibling = scenario.startsWith('docs')
+   ? { ...fixture.item, method: 'docs-only', runner: null, argv: [],
+       sourceRefs: scenario === 'docs-source' ? ['docs/source.md#section'] : ['spec:story'] }
+   : fixture.item;
+ const plan = { ...fixture.plan.body, policyRef: policy.ref, items: [command, sibling] };
+ expect(validatePlan(plan, policy)).toMatchObject({ ok: true });
+ const result = validateProposedPlan(plan, policy);
+ if (scenario === 'docs-source') expect(result).toMatchObject({ ok: true });
+ else expect(result).toMatchObject({ ok: false, paths: [scenario === 'bare-runner' ? 'items[0].selection' : 'items[0].sourceRefs'] });
+});
 it('identifies the unapproved target within the plan item', () => {
  const f = contractFixture();
  const bad = { ...f.plan.body, items: [{ ...f.item, targetIds: ['v13-1-1'] }] };

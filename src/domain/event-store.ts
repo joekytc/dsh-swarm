@@ -45,6 +45,16 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
   /** 已消费的最后一条事件 seq；追加时据此分配下一号。 */
   private lastSeq = -1;
   private observedFile: { dev: number; ino: number; size: number; mtimeMs: number } | null = null;
+  private verifiedFile: ReturnType<typeof statSync> | null = null;
+
+  private prefixUnchanged(): boolean {
+    const prior = this.verifiedFile;
+    if (!prior) return false;
+    const current = statSync(this.file, { throwIfNoEntry: false });
+    return !!current && current.dev === prior.dev && current.ino === prior.ino
+      && current.size === this.cursor && current.size === prior.size
+      && current.mtimeMs === prior.mtimeMs && current.ctimeMs === prior.ctimeMs;
+  }
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
@@ -63,7 +73,6 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
     while (fd === null) {
       try {
         fd = openSync(this.lockFile, 'wx');
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         holderPid = this.reclaimStaleLock();
@@ -74,11 +83,13 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
       }
     }
     try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }));
       return await operation();
     } finally {
-      if (fd !== null) closeSync(fd);
-      try { unlinkSync(this.lockFile); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      try { closeSync(fd); } finally {
+        try { unlinkSync(this.lockFile); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
       }
     }
   }
@@ -119,6 +130,7 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
     // （见 AGENTS.md：禁止开第二个实例）。
     // appendFileSync 单行 JSONL 追加在 POSIX 上原子（行 < 4KB，无锁无残留）。
     // 尾行 seq 用增量读取刷新（只读新增字节），不再为分配一个 seq 重放整份日志。
+    const verified = this.prefixUnchanged();
     const tail = this.readAppendedSince(this.cursor);
     // 尾号取自刚读到的尾部事件：跨实例追加时内存里的 lastSeq 可能过期，
     // 直接用它会撞号（事件存储的 seq 唯一性契约）。
@@ -131,32 +143,39 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
     appendFileSync(this.file, line);
     this.cursor = tail.offset + Buffer.byteLength(line, 'utf8');
     this.lastSeq = seq;
+    this.verifiedFile = verified || tail.kind === 'full' ? statSync(this.file) : null;
     return full;
   }
 
   async appendBatch(events: Omit<E, 'seq'>[]): Promise<E[]> {
     if (events.length === 0) return [];
-    const all = this.readAllSync();
-    const firstSeq = all.length > 0 ? all[all.length - 1]!.seq + 1 : 0;
+    if (!this.prefixUnchanged()) this.readAllSync();
+    const firstSeq = this.lastSeq + 1;
     const full = events.map((event, index) => ({ ...event, seq: firstSeq + index }) as E);
-    const contents = [...all, ...full].map((event) => JSON.stringify(event)).join('\n') + '\n';
+    const separator = this.cursor && !this.byteIsLineBreak(this.cursor - 1) ? '\n' : '';
+    const contents = separator + full.map((event) => JSON.stringify(event)).join('\n') + '\n';
     const temp = this.file + '.tmp';
     try {
       this.commitBatch(temp, contents);
-      this.observedFile = statSync(this.file);
+      const committed = statSync(this.file);
+      this.verifiedFile = this.observedFile = committed;
+      this.cursor = committed.size;
     } catch (error) {
       try { unlinkSync(temp); } catch { /* keep the original commit error */ }
       throw error;
     }
-    // 批提交重写整份日志但前缀逐行不变（同一 JSONL 序列化格式）：偏移继续有效，
-    // 新增行由下一次增量读取取走；lastSeq 直接推进到本次最后一条。
     this.lastSeq = full[full.length - 1]!.seq;
     return full;
   }
 
   /** Batch commit point: same-directory rename exposes either the old log or the complete replacement. */
   protected commitBatch(tempPath: string, contents: string): void {
-    writeFileSync(tempPath, contents, 'utf8');
+    if (this.cursor > 0) {
+      copyFileSync(this.file, tempPath);
+      appendFileSync(tempPath, contents, 'utf8');
+    } else {
+      writeFileSync(tempPath, contents, 'utf8');
+    }
     renameSync(tempPath, this.file);
   }
 
@@ -173,6 +192,7 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
         this.cursor = 0;
         this.lastSeq = -1;
         this.observedFile = null;
+        this.verifiedFile = null;
         return []; // 首次运行文件不存在属合法
       }
       throw this.quarantineCorrupt(error); // 其他 IO 错误同样响亮失败，不吞成空看板
@@ -181,7 +201,7 @@ export class FileEventStore<E extends { seq: number } = KanbanEvent> implements 
       const events = text.split('\n').filter(Boolean).map((l) => JSON.parse(l) as E);
       this.cursor = Buffer.byteLength(text, 'utf8');
       this.lastSeq = events.length > 0 ? events[events.length - 1]!.seq : -1;
-      this.observedFile = statSync(this.file);
+      this.verifiedFile = this.observedFile = statSync(this.file);
       return events;
     } catch (error) {
       throw this.quarantineCorrupt(error);

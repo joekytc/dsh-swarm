@@ -316,7 +316,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
   const completedPackages = new Set<string>();
   const failedEvents: Record<string, unknown>[] = [];
   const unsupportedEvents: Record<string, unknown>[] = [];
-  let activeAttempt: string | null = null;
+  const activeChildren = new Set<string>();
 
   attempts.forEach((entry, index) => {
     const path = `delegation.attempts[${index}]`;
@@ -335,7 +335,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
 
     const currentPackageIndex = packageIndex.get(packageId)!;
     if (status === 'unsupported-effort') {
-      if (activeAttempt) errors.push(`${path} cannot record unsupported effort while a child is active`);
+      if (childByPackage.has(packageId)) errors.push(path + ' cannot record unsupported effort after a child started for this package');
       if (childTaskId !== null || typeof effort !== 'string' || !effort.trim() || evidenceRefs.length === 0) {
         errors.push(`${path} unsupported-effort requires the rejected effort, no child task, and failure evidence`);
       }
@@ -347,14 +347,9 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
     }
 
     if (status === 'started') {
-      if (activeAttempt) errors.push(`${path} started while child attempt ${activeAttempt} is still active`);
-      for (let priorIndex = 0; priorIndex < currentPackageIndex; priorIndex += 1) {
-        const prior = packages[priorIndex];
-        const priorId = isPlainRecord(prior) ? prior['id'] : undefined;
-        if (typeof priorId === 'string' && !completedPackages.has(priorId)) {
-          errors.push(`${path} started before the prior package completed`);
-          break;
-        }
+      const dependencies = packages[currentPackageIndex]?.['dependsOn'];
+      if (Array.isArray(dependencies) && dependencies.some(id => !completedPackages.has(id))) {
+        errors.push(path + ' started before the prior package completed');
       }
       if (typeof childTaskId !== 'string' || !childTaskId.trim() || typeof effort !== 'string' || !effort.trim()) {
         errors.push(`${path} started requires childTaskId and effort`);
@@ -369,7 +364,8 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
       if (priorChild) errors.push(`${path} creates a second child for one package`);
       childByPackage.set(packageId, childTaskId);
       started.set(attemptId, { packageId, childTaskId, effort });
-      activeAttempt = attemptId;
+      if (activeChildren.has(childTaskId)) errors.push(path + ' child ' + childTaskId + ' is already active');
+      activeChildren.add(childTaskId);
       return;
     }
 
@@ -379,7 +375,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
       errors.push(`${path} must close one previously started child attempt exactly once`);
       return;
     }
-    if (activeAttempt !== attemptId || start.packageId !== packageId || start.childTaskId !== childTaskId || start.effort !== effort) {
+    if (start.packageId !== packageId || start.childTaskId !== childTaskId || start.effort !== effort || !activeChildren.has(start.childTaskId)) {
       errors.push(`${path} must match the active child attempt`);
       return;
     }
@@ -391,7 +387,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
       failedEvents.push(entry);
     }
     terminal.add(attemptId);
-    activeAttempt = null;
+    activeChildren.delete(start.childTaskId);
   });
 
   const recoveryStatus = recovery['status'];
@@ -456,7 +452,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
     }
     if (recoveryStatus === 'exhausted') errors.push('delegation.takeover is required when recovery is exhausted');
   } else if (takeoverStatus === 'taken-over') {
-    if (activeAttempt) errors.push('delegation.takeover cannot begin while a child attempt is active');
+    if (activeChildren.size) errors.push('delegation.takeover cannot begin while a child attempt is active');
     if (!hasFaults || recoveryStatus !== 'exhausted') errors.push('delegation.takeover requires exhausted recovery after a recorded fault');
     if (takeoverEvidence.length === 0) errors.push('delegation.takeover.evidenceRefs requires actual D work evidence');
     if (takeoverPackages.length === 0) errors.push('delegation.takeover.packageIds requires packages completed by D');
@@ -480,7 +476,7 @@ export function validateDelegationContract(value: unknown, plannedItems: readonl
     errors.push('delegation.takeover status is invalid');
   }
 
-  if (activeAttempt && !errors.some(error => error === 'delegation.takeover cannot begin while a child attempt is active')) {
+  if (activeChildren.size && !errors.some(error => error === 'delegation.takeover cannot begin while a child attempt is active')) {
     errors.push('delegation.attempts contains an unfinished child attempt');
   }
   if (packages.length > 1 && takeoverStatus !== 'taken-over') {

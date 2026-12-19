@@ -22,7 +22,7 @@ export interface ContractProductionExecution extends ContractExecution {
     /** Replay the run's controlled inputs after D has completed, for the downstream DT review boundary. */
     verifyCurrentDeliveryInputs(run: RunRecord): Promise<boolean>;
     /** Prove the completed D delivery still matches the exact run snapshot without requiring a running task. */
-    verifyCompletionSnapshot(run: RunRecord): Promise<boolean>;
+    verifyCompletionSnapshot(run: RunRecord, signal?: AbortSignal): Promise<boolean>;
     /** Settle an interrupted host execution from trusted facts without rerunning it. */
     reconcileInterruptedRun: ManagedContractExecution['reconcileInterruptedRun'];
     dispose(): Promise<void>;

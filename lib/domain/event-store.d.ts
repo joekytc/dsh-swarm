@@ -44,6 +44,8 @@ export declare class FileEventStore<E extends {
     /** 已消费的最后一条事件 seq；追加时据此分配下一号。 */
     private lastSeq;
     private observedFile;
+    private verifiedFile;
+    private prefixUnchanged;
     constructor(dir: string);
     withExclusive<T>(operation: () => Promise<T>): Promise<T>;
     private reclaimStaleLock;

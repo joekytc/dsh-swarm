@@ -34,6 +34,41 @@ describe('role-contract fallback delivery evidence', () => {
       .toContain('delivery.fallbackEvidenceRequired is not allowed');
   });
 
+  it('reports empty test discovery before dispatching GREEN', () => {
+    const items = fixture.dContext.items.map(item => ({ ...item, verificationType: 'test' as const,
+      selection: { kind: 'discovery' as const, values: [] } }));
+    expect(validateV2RoleDelivery('d', fixture.normalSequentialD(), { ...fixture.dContext, items }))
+      .toContainEqual(expect.stringContaining('item-a.selection'));
+  });
+
+  function parallelDelivery() {
+    const delivery = structuredClone(fixture.normalSequentialD());
+    const delegation = delivery['delegation'] as {
+      packages: { dependsOn: string[] }[];
+      attempts: { sequence: number; childTaskId: string; effort: string }[];
+    };
+    delegation.packages[1]!.dependsOn = [];
+    const [a, aDone, b, bDone] = delegation.attempts;
+    delegation.attempts = [a!, b!, bDone!, aDone!].map((entry, i) => ({ ...entry, sequence: i + 1 }));
+    return { delivery, delegation };
+  }
+
+  it('accepts independent child packages finishing in reverse order', () => {
+    expect(validateV2RoleDelivery('d', parallelDelivery().delivery, fixture.dContext)).toEqual([]);
+  });
+
+  it('rejects reuse of an active child by another package', () => {
+    const { delivery, delegation } = parallelDelivery();
+    for (const i of [1, 2]) delegation.attempts[i]!.childTaskId = 'child-a';
+    expect(validateV2RoleDelivery('d', delivery, fixture.dContext)).toContainEqual(expect.stringContaining('child-a is already active'));
+  });
+
+  it('does not lose an unfinished sibling when the other child closes', () => {
+    const { delivery, delegation } = parallelDelivery();
+    delegation.attempts.pop();
+    expect(validateV2RoleDelivery('d', delivery, fixture.dContext)).toContain('delegation.attempts contains an unfinished child attempt');
+  });
+
   it('rejects starting the next package before the previous child completes', () => {
     expect(validateV2RoleDelivery('d', fixture.startsNextPackageBeforeCompletion(), fixture.dContext))
       .toContain('delegation.attempts[1] started before the prior package completed');

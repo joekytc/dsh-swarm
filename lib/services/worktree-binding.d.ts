@@ -20,6 +20,7 @@ export type RegisteredWorktreeResult = {
     kind: 'registered';
     workdir: string;
     branch: string;
+    commonDir: string;
 } | {
     kind: 'bounce';
     reason: string;

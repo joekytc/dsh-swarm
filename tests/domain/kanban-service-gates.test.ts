@@ -1,5 +1,5 @@
 import { tddPlanSha256 } from '../../src/domain/tdd-plan.js';
-import { describe, it, expect } from 'vitest';
+import { describe, it, vi, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -151,23 +151,11 @@ function fixtureGit(cwd: string, ...args: string[]): string {
 }
 
 function fixtureCommit(cwd: string, branch: string, message: string, parent?: string): string {
-  const blobs = ['package.json', 'tests/a.test.ts', 'tests/second.test.ts', 'src/unused.ts']
-    .map(path => [path, fixtureGit(cwd, 'hash-object', '-w', path).trim()] as const);
-  const testsTree = execFileSync('git', ['mktree'], {
-    cwd, encoding: 'utf8', input: blobs.slice(1)
-      .filter(([path]) => path.startsWith('tests/'))
-      .map(([path, blob]) => `100644 blob ${blob}\t${path.split('/').at(-1)}\n`).join(''),
-  }).trim();
-  const srcTree = execFileSync('git', ['mktree'], {
-    cwd, encoding: 'utf8', input: `100644 blob ${blobs[3]![1]}\tunused.ts\n`,
-  }).trim();
-  const rootTree = execFileSync('git', ['mktree'], {
-    cwd, encoding: 'utf8', input: `100644 blob ${blobs[0]![1]}\tpackage.json\n040000 tree ${testsTree}\ttests\n040000 tree ${srcTree}\tsrc\n`,
-  }).trim();
+  fixtureGit(cwd, 'add', '--', 'package.json', 'tests/a.test.ts', 'tests/second.test.ts', 'src/unused.ts');
+  const rootTree = fixtureGit(cwd, 'write-tree').trim();
   const commit = fixtureGit(cwd, 'commit-tree', rootTree,
     ...(parent ? ['-p', parent] : []), '-m', message).trim();
   fixtureGit(cwd, 'update-ref', `refs/heads/${branch}`, commit);
-  fixtureGit(cwd, 'checkout', '--force', branch);
   return commit;
 }
 
@@ -202,8 +190,7 @@ async function realV2DGateFixture(
   writeFileSync(join(repo, 'src', 'unused.ts'), 'export const retained = true;\n');
   for (const name of ['a', 'second']) writeFileSync(join(repo, 'tests', `${name}.test.ts`), noCodeBaseline ? 'assert(true);\n' : 'assert(false);\n');
   writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { test: 'node -e "process.exit(0)"' } }));
-  fixtureCommit(repo, 'main', 'baseline');
-  const baselineSha = fixtureGit(repo, 'rev-parse', 'HEAD').trim();
+  const baselineSha = fixtureCommit(repo, 'main', 'baseline');
 
   const files = itemCount === 1 ? ['tests/a.test.ts'] : ['tests/a.test.ts', 'tests/second.test.ts'];
   const policyBody: PolicyBody = {
@@ -688,6 +675,42 @@ describe('completeTask concurrency', () => {
         attempt.identity.target.kind === 'task' && attempt.identity.target.taskId === task.id))
         .toMatchObject([{ status: 'settled', outcome: 'success' }]);
     } finally { fixture.dispose(); }
+  });
+
+  it('releases the writer on a stalled final read and ignores late success after retry', async () => {
+    const fixture = await realV2DGateFixture();
+    const { svc, task, handoff, greenRuns } = fixture;
+    const green = greenRuns[0]!;
+    let enter!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    let release!: (v: boolean) => void;
+    const late = new Promise<boolean>(resolve => { release = resolve; });
+    let wait = true;
+    const aborted = vi.fn();
+    svc.setGateV2Hook(async () => ({ run: green, outcome: {
+      kind: 'ready-for-dt', runRefs: [green.id], semanticUnknowns: [],
+      completionGuard: async guard => {
+        guard.signal?.addEventListener('abort', aborted, { once: true });
+        enter();
+        return wait ? late : true;
+      },
+    } }));
+    const complete = () => svc.completeTask(task.id, structuredClone(handoff), 'd', { boundTaskId: task.id });
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const first = complete().then(() => 'unexpected completion', err => String(err));
+      await entered;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await Promise.race([first, Promise.resolve('still locked')])).toContain('completion-guard-timeout');
+      expect(aborted).toHaveBeenCalledTimes(1);
+      vi.useRealTimers();
+      expect(svc.snapshotSync().tasks.get(task.id)?.status).toBe('running');
+      wait = false;
+      await expect(complete()).resolves.toMatchObject({ status: 'done' });
+      release(true);
+      await late;
+      expect((await svc.snapshot()).events.filter(e => e.taskId === task.id && e.kind === 'task/completed')).toHaveLength(1);
+    } finally { vi.useRealTimers(); release(false); fixture.dispose(); }
   });
 
   it('persists failed lint evidence references on the correctable completion event', async () => {

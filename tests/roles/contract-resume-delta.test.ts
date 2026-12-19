@@ -68,6 +68,12 @@ describe('V2 role contract continuation delta (design: 续跑增加本次恢复)
   it('does not replay the first card\'s cross-card rules on a continuation', () => {
     const p = render(viewOf('p', 'resume'), { resume: true });
     const pInitial = render(viewOf('p', 'initial'));
+    const initialD = render(viewOf('d', 'initial'));
+    const resumedD = render(viewOf('d', 'resume'), { resume: true });
+    for (const term of ['subagent', 'dependsOn', '写入范围', '自行判断', '接管']) {
+      expect(initialD).toContain(term);
+    }
+    expect(resumedD).not.toContain('包拆分与委派门槛');
     // 原来锁：续跑必须重放 `- shape example:`、`- delivery rules:` 与三条稳定规则锚点。
     // 现在锁：设计改为「续跑是增量」——shape 与 delivery rules 属跨卡规则，
     // 续跑不重发（docs 7.2 硬约束：续跑不许出现首轮内容），只保留卡事实（delivery keys）。

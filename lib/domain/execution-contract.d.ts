@@ -378,6 +378,7 @@ export type GateV2Outcome = {
     nextAction: string;
 };
 export type GateV2CompletionGuard = (input: {
+    signal?: AbortSignal;
     chainId: string;
     taskId: string;
     worktreeDir: string;

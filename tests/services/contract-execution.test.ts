@@ -36,6 +36,22 @@ function setCommandVerification(fixture: ReturnType<typeof createContractExecuti
 }
 
 describe('ContractExecution', () => {
+  it.each(['required', 'unclassified', 'foreign-files'] as const)('rejects unapproved command discovery before reservation: %s', async scenario => {
+    const fixture = createContractExecutionFixture();
+    const policy = [...fixture.index.policies.values()][0]!.body;
+    const kind = scenario === 'required' ? 'user-requirement' as const : 'project-recommendation' as const;
+    fixture.reviseContract({
+      policyBody: { ...policy, exactFiles: [], ...(scenario === 'unclassified' ? {} : { runnerConstraintKinds: [kind] }) },
+      item: { verificationType: 'command', argv: ['bash', '-lc', 'git rev-parse HEAD'],
+        sourceRefs: ['src/current.ts'], selection: { kind: 'discovery', values: [] } },
+    });
+    const request = { ...fixture.request, selectedFiles: scenario === 'foreign-files' ? ['other.ts'] : [] };
+    expect(await (await createExecution(fixture)).run(request)).toMatchObject({
+      ok: false, code: scenario === 'foreign-files' ? 'selected-files-unverified' : 'green-command-not-approved',
+    });
+    expect(fixture.index.pendingRuns.size).toBe(0);
+    expect(fixture.events).toHaveLength(0);
+  });
   it.each([
     ['<testsuite tests="2"><testcase name="a"/></testsuite>\nTests: 1 passed', 'unknown'],
     ['<testsuites failures="1"><testsuite><testcase name="a"/></testsuite></testsuites>', 'unknown'],

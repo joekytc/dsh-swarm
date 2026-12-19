@@ -1,5 +1,5 @@
 import { canonicalDigest, type PlanBody, type PolicyBody, type Ref, type Versioned } from './execution-contract.js';
-import { validatePlan, validatePolicy } from './contract-policy.js';
+import { validateProposedPlan, validatePolicy } from './contract-policy.js';
 
 export interface RevisionCandidateProposal {
   version: 1;
@@ -118,8 +118,8 @@ export function resolveRevisionCandidateProposal(
       }
     }
 
-    const checkedPlan = validatePlan(raw.planBody, policy);
-    if (!checkedPlan.ok) return { ok: false, reason: `invalid planBody at ${checkedPlan.paths.join(', ')}` };
+    const checkedPlan = validateProposedPlan(raw.planBody, policy);
+    if (!checkedPlan.ok) return { ok: false, reason: `invalid planBody at ${checkedPlan.paths.join(', ')}. ${checkedPlan.nextAction}` };
     const planBody = structuredClone(checkedPlan.value);
     const plan: Versioned<PlanBody> = {
       ref: {

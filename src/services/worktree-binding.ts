@@ -17,7 +17,7 @@ export type WorktreeBindingResult =
   | { kind: 'alarm-skip'; reason: string };
 
 export type RegisteredWorktreeResult =
-  | { kind: 'registered'; workdir: string; branch: string }
+  | { kind: 'registered'; workdir: string; branch: string; commonDir: string }
   | { kind: 'bounce'; reason: string }
   | { kind: 'alarm-skip'; reason: string };
 
@@ -103,7 +103,7 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
     const status = await gitStatus(binding.workdir, input.signal);
     if (status === null) return { kind: 'alarm-skip', reason: 'Git status unavailable; bootstrap not run' };
     if (status) return { kind: 'bounce', reason: 'repository root is dirty; commit or stash changes before task bootstrap' };
-    return { kind: 'registered', workdir: binding.workdir, branch };
+    return { kind: 'registered', workdir: binding.workdir, branch, commonDir: binding.commonDir };
   }
 
   const listing = await readWorktreeList(input.targetRepoDir, input.signal);
@@ -126,7 +126,7 @@ export async function checkRegisteredWorktree(input: WorktreeBindingInput & {
   if (!approvedDelivery && targetBranchRef && entry.branch === targetBranchRef && !(input.executionMode === 'in-repo-worktree' && inRepoPath)) {
     return { kind: 'bounce', reason: 'target branch worktree cannot be used for task bootstrap; bootstrap not run' };
   }
-  return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length) };
+  return { kind: 'registered', workdir: binding.workdir, branch: entry.branch.slice('refs/heads/'.length), commonDir: binding.commonDir };
 }
 
 async function gitBranch(dir: string, signal?: AbortSignal): Promise<string | null> {

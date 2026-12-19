@@ -286,6 +286,7 @@ export type GateV2Outcome =
       code: string; paths: readonly string[]; evidenceRefs: readonly string[]; nextAction: string };
 
 export type GateV2CompletionGuard = (input: {
+  signal?: AbortSignal;
   chainId: string;
   taskId: string;
   worktreeDir: string;

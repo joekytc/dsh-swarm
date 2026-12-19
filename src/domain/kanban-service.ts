@@ -157,6 +157,25 @@ function contractRefKey(ref: { id: string; revision: number; digest: string }): 
   return `${ref.id}@${ref.revision}:${ref.digest}`;
 }
 
+class CompletionGuardTimeout extends Error {}
+
+// Bound only the read-only check. Never race an event append or release a writer mid-commit.
+// Leave headroom for cleanup before a competing FileEventStore writer times out at 30s.
+async function boundedCompletionRead(read: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new CompletionGuardTimeout('completion-guard-timeout');
+        reject(error);
+        controller.abort(error);
+      }, 25_000);
+    });
+    return await Promise.race([read(controller.signal), deadline]);
+  } finally { clearTimeout(timer); }
+}
+
 function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false }>): FailureFactCategory {
   if (outcome.kind === 'needs-evidence') {
     switch (outcome.code) {
@@ -872,16 +891,7 @@ export class KanbanService {
   // W2/W3 完成互链登记钩子（dispatcher 注入：拿 page_path → 机械写三方互链，失败不阻塞完成）
   private onTaskCompletedHook: ((taskId: string) => void | Promise<void>) | null = null;
   private gateV2Hook: ((task: Task, handoff: Handoff, context: GateV2HookContext) => Promise<GateV2HookResult>) | null = null;
-  private gateV2CompletionHook: ((input: {
-    chainId: string;
-    taskId: string;
-    worktreeDir: string;
-    branch: string;
-    commitHash: string;
-    policyRef: Ref;
-    planRef: Ref;
-    runRefs: readonly string[];
-  }) => Promise<boolean>) | null = null;
+  private gateV2CompletionHook: GateV2CompletionGuard | null = null;
   private reviewCompletionPreflight: ((task: Task) => Promise<Extract<GateV2Outcome, { ok: false }> | null>) | null = null;
   // 评审证据核验钩子（PR2，非阻塞）：仅 DT 卡 complete 时调用，结果只发 review/evidence-check 事件留痕
   // （differs/could-not-replay 不阻塞 complete、不改 verdict——转人工信号走事件流）。
@@ -1475,16 +1485,7 @@ export class KanbanService {
   }
 
   /** Re-read current inputs at the final serialized completion boundary. */
-  setGateV2CompletionHook(hook: ((input: {
-    chainId: string;
-    taskId: string;
-    worktreeDir: string;
-    branch: string;
-    commitHash: string;
-    policyRef: Ref;
-    planRef: Ref;
-    runRefs: readonly string[];
-  }) => Promise<boolean>) | null): void {
+  setGateV2CompletionHook(hook: GateV2CompletionGuard | null): void {
     this.gateV2CompletionHook = hook;
   }
 
@@ -2444,9 +2445,9 @@ export class KanbanService {
 
   /** Provider-internal reader for the contract execution adapter. */
   contractIndexSnapshot(): ReturnType<KanbanService['snapshotSync']>['contracts'] {
-    return this.snapshotSync().contracts;
+    this.refreshProjection();
+    return structuredClone(this.state.contracts);
   }
-
 
   /**
    * Resolve the live attempt that currently owns one target.
@@ -2472,11 +2473,13 @@ export class KanbanService {
 
   /** Read the active finite GREEN window without erasing lifetime failure history. */
   currentGreenFailureBudget(chainId: string, obligationId: string): { count: number; limit: number; reservedCount: number } | null {
-    return currentGreenFailureBudget(this.snapshotSync(), chainId, obligationId);
+    this.refreshProjection();
+    return currentGreenFailureBudget(this.state, chainId, obligationId);
   }
 
   currentRuntimeIdentityForTask(taskId: string, sessionId: string): RuntimeIdentity | null {
-    const state = this.snapshotSync();
+    this.refreshProjection();
+    const state = this.state;
     const task = state.tasks.get(taskId);
     if (!task || task.assignee !== 'd' || task.mode !== 'execute' || task.status !== 'running') return null;
     const chain = state.chains.get(task.chainId);
@@ -2489,11 +2492,12 @@ export class KanbanService {
       }))
       : undefined;
     if (!current || current.interruptionId || !attempt || attempt.status !== 'active') return null;
-    return attempt.identity;
+    return structuredClone(attempt.identity);
   }
 
   currentDtRecheckRuntimeIdentityForTask(taskId: string, sessionId: string): RuntimeIdentity | null {
-    const state = this.snapshotSync();
+    this.refreshProjection();
+    const state = this.state;
     const task = state.tasks.get(taskId);
     if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.status !== 'running'
       || task.sessionId !== sessionId || !state.runtime.adoptedChains.has(task.chainId)) return null;
@@ -2503,7 +2507,7 @@ export class KanbanService {
       target, roundId: current.roundId, attemptId: current.attemptId, sessionId,
     })) : undefined;
     if (!current || current.interruptionId || !attempt || attempt.status !== 'active') return null;
-    return attempt.identity;
+    return structuredClone(attempt.identity);
   }
 
   runtimeGreenBudgetForTask(
@@ -2511,9 +2515,9 @@ export class KanbanService {
     sessionId: string,
     obligationId: string,
   ): { count: number; limit: number; reservedCount: number; identity: RuntimeIdentity } | null {
-    const state = this.snapshotSync();
     const identity = this.currentRuntimeIdentityForTask(taskId, sessionId);
     if (!identity) return null;
+    const state = this.state;
     const window = currentGreenQualityWindow(state, identity.target.chainId, obligationId);
     if (!window) return null;
     return {
@@ -2605,7 +2609,8 @@ export class KanbanService {
       }, true);
       return;
     }
-    if (!this.snapshotSync().runtime.adoptedChains.has(event.chainId)) {
+    this.refreshProjection();
+    if (!this.state.runtime.adoptedChains.has(event.chainId)) {
       await this.emit(stored);
       return;
     }
@@ -6397,7 +6402,8 @@ export class KanbanService {
             }
           }
           const verifyCurrent = guard.verifyCurrent ?? this.gateV2CompletionHook;
-          if (!verifyCurrent || !await verifyCurrent({
+          if (!verifyCurrent || !await boundedCompletionRead(signal => verifyCurrent({
+            signal,
             chainId: t.chainId,
             taskId: t.id,
             worktreeDir: String((handoff.metadata ?? {})['worktree_dir'] ?? ''),
@@ -6406,7 +6412,7 @@ export class KanbanService {
             policyRef: guard.policyRef,
             planRef: guard.planRef,
             runRefs: guard.runRefs,
-          })) {
+          }))) {
             throw new Error('contract-v2 current input binding changed before completed');
           }
         };
@@ -6492,6 +6498,12 @@ export class KanbanService {
         if (error instanceof UnresolvedGreen) {
           return this.rejectCompletion(t, 'contract-v2-correctable', error.paths,
             `contract-v2 correctable: ${error.code} — ${error.nextAction}`, error.evidenceRefs, error.nextAction);
+        }
+        if (error instanceof CompletionGuardTimeout) {
+          return this.rejectCompletion(t, 'completion-guard-timeout', ['inputs'],
+            'contract-v2 needs-evidence: completion-guard-timeout — the final input read exceeded its deadline.',
+            guard.runRefs.map(id => 'run:' + id),
+            'Check the worktree and current evidence with kanban_show and kanban_get_execution_contract. Retry the same running card after the read path recovers.');
         }
         const reason = 'contract-v2 active references or GREEN evidence changed before completed';
         if (error instanceof Error && error.message === 'contract-v2 completion intent artifact store unavailable') {

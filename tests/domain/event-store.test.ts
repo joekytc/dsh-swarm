@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, vi, expect, beforeEach, afterEach } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,16 @@ describe('FileEventStore', () => {
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'kanban-ev-')); });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+  it('releases its lock when writing owner metadata fails', async () => {
+    const store = new FileEventStore(dir);
+    const serialize = vi.spyOn(JSON, 'stringify').mockImplementationOnce(() => { throw new Error('owner write failed'); });
+    let failed: Promise<number>;
+    try { failed = store.withExclusive(async () => 1); } finally { serialize.mockRestore(); }
+    await expect(failed).rejects.toThrow('owner write failed');
+    expect(existsSync(store.coordinationKey + '.lock')).toBe(false);
+    await expect(new FileEventStore(dir).withExclusive(async () => 2)).resolves.toBe(2);
+  });
+
   it('assigns monotonic seq and persists across reopen', async () => {
     const s1 = new FileEventStore(dir);
     await s1.append(ev(0)); // seq 忽略入参，由存储分配
@@ -26,6 +36,35 @@ describe('FileEventStore', () => {
     expect(all).toHaveLength(2);
     expect(all[0].seq).toBe(0);
     expect(all[1].seq).toBe(1);
+  });
+
+  it('preserves a verified prefix byte for byte without replaying it and sees external batches', async () => {
+    const file = join(dir, 'events.jsonl');
+    const prefix = '  ' + JSON.stringify(ev(7)) + '\r\n';
+    writeFileSync(file, prefix);
+    const store = new FileEventStore(dir);
+    const replay = vi.spyOn(store, 'readAllSync');
+    await store.withExclusive(() => store.appendBatch([ev(8)]));
+    await store.withExclusive(() => store.appendBatch([ev(9)]));
+    expect(replay).not.toHaveBeenCalled();
+    expect(readFileSync(file, 'utf8')).toBe(prefix + JSON.stringify(ev(8)) + '\n' + JSON.stringify(ev(9)) + '\n');
+    const other = new FileEventStore(dir);
+    await other.withExclusive(() => other.appendBatch([ev(10)]));
+    await store.withExclusive(() => store.appendBatch([ev(11)]));
+    expect(new FileEventStore(dir).readAllSync()).toEqual([7, 8, 9, 10, 11].map(ev));
+  });
+
+  it('rejects a corrupt external rewrite before a batch and recovers after repair', async () => {
+    const file = join(dir, 'events.jsonl');
+    const original = JSON.stringify(ev(3)) + '\n';
+    writeFileSync(file, original);
+    const store = new FileEventStore(dir);
+    writeFileSync(file, '!' + original.slice(1));
+    await expect(store.withExclusive(() => store.appendBatch([ev(4)]))).rejects.toThrow('事件流');
+    expect(readFileSync(file, 'utf8')).toBe('!' + original.slice(1));
+    writeFileSync(file, original.trimEnd());
+    await store.withExclusive(() => store.appendBatch([ev(4)]));
+    expect(store.readAllSync()).toEqual([ev(3), ev(4)]);
   });
 
   it('appends a batch with contiguous sequence numbers and replays the full batch', async () => {

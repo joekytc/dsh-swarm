@@ -6,7 +6,7 @@ import type { CapabilitySnapshot } from './capability.js';
 import { type FailureFact } from './failure-fact.js';
 import { type TransportCoercion } from './transport-coercion.js';
 import { type TddPlanV1 } from './tdd-plan.js';
-import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type DocsVerificationRecord, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
+import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
 import { closeoutBinding } from './contract-policy.js';
 import { type V2AcceptanceBinding, type V2AdmissionContext, type V2AdmissionMode } from './execution-contract-version.js';
 import { type PlanningFactsScope, type PlanningApprovalBinding, type PlanningWriteIntent, type PlanningJournalEvent, type PlanningScope, type PendingRunnerScan, type V2AcceptanceJournalRecord } from './planning-journal.js';
@@ -220,16 +220,7 @@ export declare class KanbanService {
     /** Inject the execution-contract-v2 gate boundary. It cannot return a legacy skip verdict. */
     setGateV2Hook(hook: ((task: Task, handoff: Handoff, context: GateV2HookContext) => Promise<GateV2HookResult>) | null): void;
     /** Re-read current inputs at the final serialized completion boundary. */
-    setGateV2CompletionHook(hook: ((input: {
-        chainId: string;
-        taskId: string;
-        worktreeDir: string;
-        branch: string;
-        commitHash: string;
-        policyRef: Ref;
-        planRef: Ref;
-        runRefs: readonly string[];
-    }) => Promise<boolean>) | null): void;
+    setGateV2CompletionHook(hook: GateV2CompletionGuard | null): void;
     /** Provider-owned check that current D code/input verification can still be replayed before DT completion. */
     setReviewCompletionPreflight(hook: ((task: Task) => Promise<Extract<GateV2Outcome, {
         ok: false;
@@ -407,6 +398,14 @@ export declare class KanbanService {
     private contractFailureAdmission;
     /** Provider-internal reader for the contract execution adapter. */
     contractIndexSnapshot(): ReturnType<KanbanService['snapshotSync']>['contracts'];
+    /**
+     * Resolve the live attempt that currently owns one target.
+     *
+     * A settled attempt, a missing attempt or an interruption never counts as
+     * active. Every gate that needs "the current attempt" reads this one
+     * definition instead of repeating the lookup.
+     */
+    private activeRuntimeAttempt;
     /** Read the active finite GREEN window without erasing lifetime failure history. */
     currentGreenFailureBudget(chainId: string, obligationId: string): {
         count: number;

@@ -6,7 +6,7 @@ import type {
   PendingRunRecord, RunRecord, RunRequest, VerificationItem,
 } from '../domain/execution-contract.js';
 import { canonicalDigest, certifiesAssessmentCategory } from '../domain/execution-contract.js';
-import { approvedRepoBindings, canonicalExecutionSourceRefs, executionSourceIssue, resolveContract, planExecutionArgv } from '../domain/contract-policy.js';
+import { approvedRepoBindings, canonicalExecutionSourceRefs, commandSelectionFiles, executionSourceIssue, greenSelectionIssue, greenSelectionMode, resolveContract, planExecutionArgv } from '../domain/contract-policy.js';
 import { countTrueGreenFailures, greenBudgetDecision } from '../domain/contract-budget.js';
 import { RUN_ENV_MARK_RE } from '../domain/run-verdict.js';
 import { decideVerificationVerdict, parseRunnerSummary } from '../domain/verification-verdict.js';
@@ -606,6 +606,18 @@ class ContractExecutionService implements ManagedContractExecution {
         if (!item || item.method !== 'automated' || !item.runner || !item.argv.length) {
           return fail('correctable', 'verification-item-not-executable', ['itemId'], 'Select an active automated verification item');
         }
+        const issue = greenSelectionIssue(plan.body.items, policy.body, request.origin === 'd-gate' ? undefined : item.id);
+        if (issue) {
+          if (request.origin === 'dt-recheck' && issue.field === 'selection') {
+            return fail('needs-evidence', 'selected-files-unverified', ['selectedFiles'], issue.nextAction);
+          }
+          return fail('correctable', issue.code, [`${issue.id}.${issue.field}`], issue.nextAction);
+        }
+        if (greenSelectionMode(item) === 'command'
+          && canonicalDigest(request.selectedFiles) !== canonicalDigest(commandSelectionFiles(plan.body.items, item.repoIndex))) {
+          return fail('correctable', 'selected-files-unverified', ['selectedFiles'],
+            'Use the sorted, unique automated file selections from the same approved repository for this independent command.');
+        }
         if (!this.deps.exec) return fail('needs-evidence', 'execution-capability-unavailable', ['shell'], 'Restore the host shell capability; v2 must not skip execution');
         const budgetSnapshot = await this.greenBudgetSnapshot(latestIndex, request, item, initialCaller);
         if (!budgetSnapshot.ok) return budgetSnapshot;
@@ -878,7 +890,6 @@ class ContractExecutionService implements ManagedContractExecution {
     }
     return fail('technical-fault', 'run-interrupted', ['requestId'], 'Reconcile the previous host execution through its public handle before another run');
   }
-
 
   /**
    * Rebuild a missing assessment from the persisted run and its bound output.
