@@ -137,6 +137,35 @@ describe('startup closeout reconciliation', () => {
     expect(f.state.chains.get(f.chainId)?.status).toBe('completed');
   });
 
+  it('coalesces a completion hook with the startup linkage worker into one external write', async () => {
+    const fixtureState = fixture();
+    const { state, chainId, service, start } = fixtureState;
+    const taskId = 'writer-coalesce';
+    const target = { kind: 'task' as const, chainId, taskId };
+    state.tasks.set(taskId, { ...state.tasks.get(fixtureState.taskId)!, id: taskId, assignee: 'w', mode: 'kb' });
+    state.runtime.adoptedChains.set(chainId, { ...DEFAULT_RUNTIME_POLICY, retryDelaysMs: [5] });
+    state.runtime.finalization.set('linkage:' + taskId, {
+      operationKey: 'linkage:' + taskId, completionRequestId: 'written', target, kind: 'linkage', result: 'pending', evidenceRefs: [],
+    });
+    service.settleFinalization.mockImplementation(async ({ operationKey, result, evidenceRefs }) => {
+      const prior = state.runtime.finalization.get(operationKey);
+      if (prior) state.runtime.finalization.set(operationKey, { ...prior, result, evidenceRefs });
+    });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const sync = vi.spyOn(linkage, 'syncKbLinks').mockImplementation(async () => {
+      await held;
+      return { result: 'success', written: 1, existing: 0, skipped: 0 };
+    });
+    const started = start();
+    await Promise.resolve();
+    const hook = service.setOnTaskCompleted.mock.calls[0]![0]!(taskId);
+    release();
+    await Promise.all([started, hook]);
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(service.settleFinalization).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['missing request', 'non-system request', 'different D', 'missing approval', 'legacy', 'cancelled', 'unknown remote', 'unknown finalization', 'unresolved warning'])(
     'does not auto-replay %s', async scenario => {
       const f = fixture();
