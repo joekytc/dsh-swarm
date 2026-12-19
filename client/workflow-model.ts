@@ -4,7 +4,7 @@ import { canonicalDigest } from '../src/domain/execution-contract.js';
 import { acceptanceAppliesTo } from '../src/domain/human-acceptance.js';
 import type { GreenFailureEntry, Ref, RunAssessment, RunRecord } from '../src/domain/execution-contract.js';
 import { countReviewReworks, MAX_CONTRACT_REVIEW_REWORKS } from '../src/dispatcher/phase-model.js';
-import { buildRuntimeView, type RuntimeView } from '../src/dispatcher/runtime-view.js';
+import { buildRuntimeView, type RuntimeView, type RuntimeViewStopReason } from '../src/dispatcher/runtime-view.js';
 import type { KanbanEvent } from '../src/domain/types.js';
 
 export type WorkflowLineState = 'complete' | 'active' | 'pending' | 'blocked';
@@ -54,6 +54,8 @@ export interface TaskCardView {
   contractEvidence: ContractEvidenceView | null;
   phase: string;
   statusLabel: string;
+  attention: AttentionKind;
+  progressLabel: string;
   activityLabel: string;
   dependencyLabel: string;
   lineState: WorkflowLineState;
@@ -696,6 +698,8 @@ export interface ChainWorkflowView {
   chain: Chain;
   tasks: TaskCardView[];
   blockedSummary: string | null;
+  attention: AttentionKind;
+  progressLabel: string;
   mergeWarnings: string[];
   /** 收尾现场的说明性留痕（已完成链保留的临时资源），不阻塞流转。 */
   closeoutNotices: string[];
@@ -967,6 +971,209 @@ export function blockInfoOf(task: Task, events: readonly KanbanEvent[]): BlockIn
   };
 }
 
+export type AttentionKind = 'system' | 'human-decision' | 'paused' | 'unknown';
+
+export interface TaskAttention {
+  kind: AttentionKind;
+  reason: string;
+  waitingFor: 'system' | 'upstream' | 'human' | null;
+}
+
+const SYSTEM_RECOVERABLE_REASON = /(lock|stale[-_ ]?session|session[-_ ]|snapshot|transient\s+io|temporary\s+io|临时\s*io|kb[-_ ]?(unreachable|insufficient|linkage)|plugin|field|schema|runtime-adoption-required|stale-reclaim|互链|快照|锁|会话失效|插件异常|字段错误|(?:unauthori[sz]ed|permission[-_ ]?denied|未授权).{0,80}(?:retry|retri|recover|恢复|重试))/i;
+const HUMAN_DECISION_REASON = /(stall-watchdog|create-failed|config-error|model-unavailable|plan-revision|method-revision|guard-exhausted|retry-exhausted|gave_up|infra-retry-exhausted|gate bounced|green-limit|rework-limit|approval|budget|预算|审批|豁免|permission[-_ ]?denied|unauthori[sz]ed|requires?\s+(approval|authorization))/i;
+
+/**
+ * User attention classification for persisted failure reasons.
+ *
+ * A reason is never promoted to a human decision while it names a system or
+ * agent recoverable condition. Auto-recovery exhaustion, authorization and
+ * quality/budget decisions stay human decisions instead of being hidden.
+ */
+export function recoveryAttentionOfReason(reason: string): AttentionKind {
+  const value = reason.trim();
+  if (!value) return 'unknown';
+  if (SYSTEM_RECOVERABLE_REASON.test(value)) return 'system';
+  if (HUMAN_DECISION_REASON.test(value)) return 'human-decision';
+  return 'unknown';
+}
+
+function interruptedAttentionOf(
+  task: Task,
+  events: readonly KanbanEvent[],
+  runtime: RuntimeView | null,
+): TaskAttention | null {
+  if (task.status !== 'interrupted') return null;
+  const stop = runtime?.stop ?? (() => {
+    const latest = [...events].reverse().find(event => event.taskId === task.id && event.kind === 'runtime/interrupted');
+    if (!latest) return null;
+    const payload = latest.payload;
+    return {
+      code: String(payload['code'] ?? 'unknown'),
+      category: String(payload['category'] ?? 'unknown'),
+      confidence: String(payload['confidence'] ?? 'unknown'),
+      detail: String(payload['detail'] ?? ''),
+      evidenceRefs: Array.isArray(payload['evidenceRefs']) ? payload['evidenceRefs'].map(String) : [],
+    } as RuntimeViewStopReason;
+  })();
+  if (!stop) return null;
+  const reason = stop.detail;
+  if (stop.code === 'user-cancelled') return { kind: 'paused', reason, waitingFor: null };
+  if (stop.code === 'green-limit' || stop.code === 'rework-limit' || stop.code === 'configuration-invalid') {
+    return { kind: 'human-decision', reason, waitingFor: 'human' };
+  }
+  if (recoveryAttentionOfReason(reason) === 'human-decision') {
+    return { kind: 'human-decision', reason, waitingFor: 'human' };
+  }
+  return {
+    kind: 'system',
+    reason,
+    waitingFor: runtime?.waitingFor ? 'upstream' : 'system',
+  };
+}
+
+function blockedAttentionOf(task: Task, events: readonly KanbanEvent[]): TaskAttention | null {
+  if (task.status !== 'blocked') return null;
+  const latest = [...events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+  if (!latest) return null;
+  const payload = latest.payload;
+  const fact = isRecord(payload['failureFact']) ? payload['failureFact'] : null;
+  const category = typeof payload['category'] === 'string'
+    ? payload['category']
+    : typeof fact?.['category'] === 'string' ? fact['category'] : null;
+  const owner = typeof payload['owner'] === 'string'
+    ? payload['owner']
+    : typeof fact?.['owner'] === 'string' ? fact['owner'] : null;
+  const reason = typeof payload['reason'] === 'string' ? payload['reason'] : '';
+  if (recoveryAttentionOfReason(reason) === 'human-decision') {
+    return { kind: 'human-decision', reason, waitingFor: 'human' };
+  }
+  if (recoveryAttentionOfReason(reason) === 'system') {
+    return { kind: 'system', reason, waitingFor: 'system' };
+  }
+  if (!category && !owner) return null;
+  if (category === 'permission-denied') {
+    return { kind: 'human-decision', reason, waitingFor: 'human' };
+  }
+  if (category === 'real-quality-failure' || category === 'plan-revision-required'
+    || category === 'guard-exhausted' || owner === 'human-decision') {
+    return { kind: 'human-decision', reason, waitingFor: 'human' };
+  }
+  if (category === 'environment' || category === 'correctable-exhausted' || category === 'role-reported'
+    || category === 'environment-unavailable' || category === 'runtime-assembly' || category === 'session-protocol'
+    || category === 'correctable-input' || category === 'contract-evidence-missing'
+    || owner === 'agent' || owner === 'human-env' || owner === 'upstream') {
+    return { kind: 'system', reason, waitingFor: 'system' };
+  }
+  return { kind: 'unknown', reason, waitingFor: null };
+}
+
+function failedAttentionOf(task: Task, events: readonly KanbanEvent[]): TaskAttention | null {
+  if (task.status !== 'failed') return null;
+  const latest = [...events].reverse().find(event => event.taskId === task.id && event.kind === 'task/failed');
+  if (!latest) return null;
+  const reason = typeof latest.payload['reason'] === 'string' ? latest.payload['reason'] : '';
+  if (latest.payload['infra'] === true || recoveryAttentionOfReason(reason) === 'system') {
+    return { kind: 'system', reason, waitingFor: 'system' };
+  }
+  return { kind: 'unknown', reason, waitingFor: null };
+}
+
+/**
+ * Classify what the current card needs from the user.
+ *
+ * Only persisted facts are used. Missing or legacy diagnosis stays unknown so
+ * the existing human entry is never silently removed.
+ */
+export function taskAttentionOf(
+  task: Task,
+  events: readonly KanbanEvent[],
+  runtime: RuntimeView | null = null,
+): TaskAttention {
+  return interruptedAttentionOf(task, events, runtime)
+    ?? blockedAttentionOf(task, events)
+    ?? failedAttentionOf(task, events)
+    ?? { kind: 'unknown', reason: '', waitingFor: null };
+}
+
+export function chainAttentionOf(chain: Chain, events: readonly KanbanEvent[]): { kind: AttentionKind; reason: string } {
+  if (chain.status !== 'blocked') return { kind: 'unknown', reason: '' };
+  const latest = [...events].reverse().find(event => event.chainId === chain.id && event.kind === 'chain/blocked');
+  const reason = typeof latest?.payload['reason'] === 'string' ? latest.payload['reason'] : '';
+  return { kind: recoveryAttentionOfReason(reason), reason };
+}
+
+export function chainProgressLabel(
+  chain: Chain,
+  events: readonly KanbanEvent[],
+  tasks: readonly Task[] = [],
+  runtimeOf?: (task: Task) => RuntimeView | null,
+): string {
+  if (chain.status === 'completed') return '整链完成';
+  if (chain.status === 'awaiting-human-acceptance') return '待人工验收';
+  if (chain.status === 'awaiting-merge-confirm') return '系统收尾中';
+  if (chain.status === 'aborted') return '已中止';
+  if (chain.status === 'blocked') {
+    const attention = chainAttentionOf(chain, events);
+    if (attention.kind === 'system') return '系统处理中';
+    if (attention.kind === 'human-decision') return '待你决定';
+    return '链路受阻';
+  }
+  if (chain.status === 'planning') {
+    const cardEvent = [...events].reverse().find(event => event.chainId === chain.id
+      && (event.kind === 'spec-card/created' || event.kind === 'spec-card/approved'));
+    return cardEvent?.kind === 'spec-card/created' ? '待审批' : '规划中';
+  }
+  for (const task of tasks) {
+    if (task.status !== 'blocked' && task.status !== 'failed' && task.status !== 'interrupted') continue;
+    const attention = taskAttentionOf(task, events, runtimeOf?.(task) ?? null);
+    if (attention.kind === 'human-decision') return '待你决定';
+    if (attention.kind === 'system') return '系统处理中';
+  }
+  if (tasks.some(task => task.status === 'interrupted')) return '已暂停';
+  return '进行中';
+}
+
+export function chainAttentionKind(
+  chain: Chain,
+  tasks: readonly Task[],
+  events: readonly KanbanEvent[],
+  runtimeOf?: (task: Task) => RuntimeView | null,
+): AttentionKind {
+  if (chain.status === 'blocked') return chainAttentionOf(chain, events).kind;
+  if (chain.status === 'awaiting-human-acceptance') return 'human-decision';
+  if (chain.status === 'awaiting-merge-confirm') return 'system';
+  if (chain.status === 'completed' || chain.status === 'aborted') return 'unknown';
+  for (const task of tasks) {
+    if (task.status !== 'blocked' && task.status !== 'failed' && task.status !== 'interrupted') continue;
+    const attention = taskAttentionOf(task, events, runtimeOf?.(task) ?? null);
+    if (attention.kind === 'human-decision') return 'human-decision';
+    if (attention.kind === 'system') return 'system';
+  }
+  if (tasks.some(task => task.status === 'interrupted')) return 'paused';
+  if (chain.status === 'planning') {
+    const cardEvent = [...events].reverse().find(event => event.chainId === chain.id
+      && (event.kind === 'spec-card/created' || event.kind === 'spec-card/approved'));
+    if (cardEvent?.kind === 'spec-card/created') return 'human-decision';
+  }
+  return 'unknown';
+}
+
+export function taskProgressLabel(
+  task: Task,
+  events: readonly KanbanEvent[],
+  runtime: RuntimeView | null = null,
+): string {
+  if (task.status === 'done') return '卡片已完成';
+  if (task.status === 'archived') return '已归档';
+  if (task.status === 'interrupted' || task.status === 'blocked' || task.status === 'failed') {
+    const attention = taskAttentionOf(task, events, runtime);
+    if (attention.kind === 'system') return '系统处理中';
+    if (attention.kind === 'paused') return '已暂停';
+    if (attention.kind === 'human-decision') return '待你决定';
+  }
+  return statusLabelOf(task.status);
+}
+
 function relatedIds(state: BoardState, chainId: string, selectedTaskId: string): Set<string> {
   const set = new Set<string>();
   const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
@@ -1040,6 +1247,8 @@ export function deriveWorkflowBoard(
       sortRank: sortRankOf(chain, chainTasks),
       lastActivityAt,
       blockedSummary: blockedSummary(chain.id, state),
+      attention: chainAttentionKind(chain, chainTasks, state.events, task => buildRuntimeView(state, task)),
+      progressLabel: chainProgressLabel(chain, state.events, chainTasks, task => buildRuntimeView(state, task)),
       mergeWarnings: closeout.warnings,
       closeoutNotices: closeout.notices,
       closeoutStatus: closeout.status,
@@ -1053,23 +1262,28 @@ export function deriveWorkflowBoard(
           }
         : null,
       acceptance: acceptanceViewOf(chain.id, state),
-      tasks: ordered.map((task) => ({
-        task,
-        contractEvidence: contractEvidenceOf(task, chain, state.events),
-        phase: phaseOf(task, ordered),
-        statusLabel: statusLabelOf(task.status),
-        activityLabel: activityLabel(task, state, opts.now),
-        // D15/D17：阻塞/失败任务优先展示阻塞原因，其余展示父依赖
-        dependencyLabel: task.status === 'blocked' || task.status === 'failed'
-          ? String(state.events.findLast(event => event.taskId === task.id
-            && event.kind === (task.status === 'blocked' ? 'task/blocked' : 'task/failed'))?.payload['reason'] ?? blockedSummary(chain.id, state) ?? '')
-          : task.parents.map((id) => state.tasks.get(id)?.title ?? id).join(', '),
-        lineState: lineStateOf(task, opts.selectedTaskId),
-        selected: task.id === opts.selectedTaskId,
-        related: opts.selectedTaskId === task.id || related.has(task.id),
-        blockInfo: blockInfoOf(task, state.events),
-        runtime: buildRuntimeView(state, task),
-      })),
+      tasks: ordered.map((task) => {
+        const runtime = buildRuntimeView(state, task);
+        return {
+          task,
+          contractEvidence: contractEvidenceOf(task, chain, state.events),
+          phase: phaseOf(task, ordered),
+          statusLabel: statusLabelOf(task.status),
+          attention: taskAttentionOf(task, state.events, runtime).kind,
+          progressLabel: taskProgressLabel(task, state.events, runtime),
+          activityLabel: activityLabel(task, state, opts.now),
+          // D15/D17：阻塞/失败任务优先展示阻塞原因，其余展示父依赖
+          dependencyLabel: task.status === 'blocked' || task.status === 'failed'
+            ? String(state.events.findLast(event => event.taskId === task.id
+              && event.kind === (task.status === 'blocked' ? 'task/blocked' : 'task/failed'))?.payload['reason'] ?? blockedSummary(chain.id, state) ?? '')
+            : task.parents.map((id) => state.tasks.get(id)?.title ?? id).join(', '),
+          lineState: lineStateOf(task, opts.selectedTaskId),
+          selected: task.id === opts.selectedTaskId,
+          related: opts.selectedTaskId === task.id || related.has(task.id),
+          blockInfo: blockInfoOf(task, state.events),
+          runtime,
+        };
+      }),
     });
   }
 

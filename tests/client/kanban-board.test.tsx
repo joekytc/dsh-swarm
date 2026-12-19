@@ -10,6 +10,7 @@ import type { BoardState, KanbanEvent } from '../../src/domain/types.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import type { GreenFailureEntry, RunAssessment, RunRecord } from '../../src/domain/execution-contract.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
+import { runtimeTargetKey } from '../../src/domain/runtime-execution.js';
 import { workflowFixture } from './workflow-fixtures.js';
 import {
   contractReviewEvent, reviewFailureFacts, reviewTask, taskCreatedEvent,
@@ -798,6 +799,11 @@ describe('KanbanBoard', () => {
     // 解除阻塞是已采纳 V2 链的能力；旧链只读，不提供恢复入口。
     fixture.chains.get('ch_blocked')!.executionContractVersion = 2;
     fixture.runtime.adoptedChains.set('ch_blocked', DEFAULT_RUNTIME_POLICY);
+    fixture.events.push({
+      seq: 20, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/blocked',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 900,
+    });
     const postAction = vi.fn(async () => { throw new Error('server rejected'); });
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={postAction} />);
     fireEvent.click(screen.getByRole('button', { name: '解除阻塞' }));
@@ -806,6 +812,28 @@ describe('KanbanBoard', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认解除' }));
     expect(await screen.findByText(/解除阻塞失败/)).toBeTruthy();
     expect(screen.queryByText(/已解除阻塞/)).toBeNull();
+  });
+  it('does not expose continue or unblock actions for a system-recoverable interrupted card', () => {
+    history.replaceState({ kanbanTaskId: 't_d' }, '');
+    const fixture = workflowFixture();
+    const task = fixture.tasks.get('t_d')!;
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    fixture.runtime.adoptedChains.set('ch_running', DEFAULT_RUNTIME_POLICY);
+    fixture.tasks.set(task.id, { ...task, status: 'interrupted' });
+    const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
+    fixture.runtime.currentByTarget.set(runtimeTargetKey(target), {
+      target, roundId: 'round', attemptId: 'attempt', interruptionId: 'stop',
+    });
+    fixture.runtime.interruptions.set('stop', {
+      id: 'stop', identity: null, target, code: 'host-interrupted', category: 'environment-unavailable',
+      source: 'host', confidence: 'verified', detail: 'lock timeout while resuming', evidenceRefs: [],
+    });
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
+    expect(screen.getByText('系统处理中')).toBeTruthy();
+    expect(screen.getByText(/系统正在处理，无需操作/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });
   it('keeps committed waiver cancellation warning visible with failed session IDs', async () => {
     history.replaceState({ kanbanTaskId: 't_p' }, '');

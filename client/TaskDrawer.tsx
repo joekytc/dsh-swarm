@@ -1,11 +1,13 @@
 import { useRef, useState } from 'react';
 import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
 import {
-  blockCategoryLabel, blockDispositionLabel, blockInfoOf, blockOwnerLabel, contractEvidenceOf, nextHandlerOf, statusLabelOf,
+  blockCategoryLabel, blockDispositionLabel, blockInfoOf, blockOwnerLabel, chainProgressLabel, contractEvidenceOf,
+  nextHandlerOf, taskAttentionOf, taskProgressLabel,
   type BlockDisposition, type ContractRunStatus,
 } from './workflow-model.js';
 import { foldTimeline, timelineEventsFor } from './timeline-model.js';
 import type { RuntimeTarget } from '../src/domain/runtime-execution.js';
+import type { RuntimeView } from '../src/dispatcher/runtime-view.js';
 
 const ROLE_NAME: Record<Task['assignee'], string> = {
   v: 'orchestrator', p: 'planner', w: 'wiki-bridge', d: 'fullstack-dev', pt: 'plan-review', dt: 'impl-review',
@@ -60,6 +62,7 @@ export function TaskDrawer(props: {
   readOnly?: boolean;
   dispositions?: readonly string[];
   continueAction?: { target: RuntimeTarget; interruptionId: string } | null;
+  runtime?: RuntimeView | null;
   onRetry?: () => void;
   onComment(body: string): void | Promise<unknown>;
   onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string; requestId?: string; expectedBlockEpochId?: string; target?: RuntimeTarget; expectedInterruptionId?: string; continuationNote?: string }): void | Promise<unknown>;
@@ -69,6 +72,16 @@ export function TaskDrawer(props: {
   const contractEvidence = contractEvidenceOf(task, chain, events);
   const blockInfo = blockInfoOf(task, events);
   const nextHandler = nextHandlerOf(task, events);
+  const runtime = props.runtime ?? null;
+  const attention = taskAttentionOf(task, events, runtime);
+  const progressLabel = taskProgressLabel(task, events, runtime);
+  const chainProgress = chainProgressLabel(chain, events, [...props.upstream, task, ...props.downstream], value =>
+    value.id === task.id ? runtime : null);
+  const systemManaged = attention.kind === 'system';
+  const showContinue = task.status === 'interrupted' && Boolean(props.continueAction)
+    && (attention.kind === 'paused' || attention.kind === 'unknown');
+  const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0 && !systemManaged;
+  const showRetry = task.status === 'failed' && !systemManaged;
   const [tab, setTab] = useState<string>('overview');
   const [pending, setPending] = useState<{
     kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition;
@@ -108,7 +121,7 @@ export function TaskDrawer(props: {
       setComment('');
       setCommentStatus('评论已发送');
     } catch (error) {
-      setCommentStatus('评论发送失败，请重试。' + String(error));
+      setCommentStatus('评论发送失败，草稿已保留。' + String(error));
     } finally {
       setSending(false);
     }
@@ -219,9 +232,9 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {task.status === 'interrupted' && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在继续…' : '继续'}</button>}
-          {task.status === 'blocked' && props.dispositions?.length !== 0 && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
-          {task.status === 'failed' && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
+          {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在继续…' : '继续'}</button>}
+          {showUnblock && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
+          {showRetry && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
           {['done', 'failed'].includes(task.status) && (
             <button type="button" data-confirming={pending?.kind === 'archive' || undefined} onClick={pending?.kind === 'archive' ? submitArchive : () => arm('archive')}>
               {pending?.kind === 'archive' ? '确认归档' : '归档'}
@@ -238,7 +251,7 @@ export function TaskDrawer(props: {
           </div>
         )}
       </header>
-      {!props.readOnly && task.status === 'interrupted' && props.continueAction && continuedInterruption !== props.continueAction.interruptionId && (
+      {!props.readOnly && showContinue && props.continueAction && continuedInterruption !== props.continueAction.interruptionId && (
         <section aria-label="中断恢复">
           <label>续跑说明（选填）
             <textarea className="dsh-kb-comment-input" aria-label="续跑说明" rows={2} value={note}
@@ -249,7 +262,7 @@ export function TaskDrawer(props: {
         </section>
       )}
       {continueError && <div role="alert">{continueError}</div>}
-      {props.continueAction && continuedInterruption === props.continueAction.interruptionId && <div role="status">已提交继续请求，等待系统派发。</div>}
+      {showContinue && props.continueAction && continuedInterruption === props.continueAction.interruptionId && <div role="status">已提交继续请求，等待系统派发。</div>}
       {props.actionError?.taskId === task.id && (
         <div className="dsh-kb-action-error" role="alert">
           <span>操作失败：{props.actionError.message}</span>
@@ -258,12 +271,27 @@ export function TaskDrawer(props: {
       )}
       {task.status === 'done' && handoff && (
         <section aria-label="完成回执">
-          <h4>任务已完成</h4>
+          <h4>{progressLabel}</h4>
+          <p>整链状态：{chainProgress}</p>
           <p>{handoff.summary}</p>
           <p>下一处理方：{nextHandler
             ? `${nextHandler.assignee.toUpperCase()} / ${ROLE_NAME[nextHandler.assignee]}（${nextHandler.taskId}）`
             : '未知（无持久路由记录）'}</p>
         </section>
+      )}
+      {systemManaged && (
+        <div className="dsh-kb-system-note" role="status">
+          系统正在处理，无需操作。技术诊断保留在审计记录中。
+          {attention.reason ? <span className="dsh-kb-system-note__detail">{attention.reason}</span> : null}
+        </div>
+      )}
+      {attention.kind === 'paused' && (
+        <div className="dsh-kb-system-note" role="status">已按你的操作暂停。</div>
+      )}
+      {attention.kind === 'human-decision' && (
+        <div className="dsh-kb-system-note" role="status">
+          需要你决定：{attention.reason || '当前任务需要业务决策。'}
+        </div>
       )}
       <div role="tablist" aria-label="任务详情">
         {TABS.map(([id, label]) => (
@@ -280,13 +308,13 @@ export function TaskDrawer(props: {
             <dt>下一处理方</dt><dd>下一处理方：{nextHandler
               ? `${nextHandler.assignee.toUpperCase()} / ${ROLE_NAME[nextHandler.assignee]}（${nextHandler.taskId}）`
               : '未知（无持久路由记录）'}</dd>
-            <dt>状态</dt><dd>{statusLabelOf(task.status)}</dd>
+            <dt>状态</dt><dd>{progressLabel}</dd>
             <dt>Chain</dt><dd>{chain.title}</dd>
             <dt>优先级</dt><dd>{task.priority}</dd>
             <dt>心跳</dt><dd>{task.heartbeats.length}</dd>
             <dt>依赖</dt><dd>{props.parentTasks && props.parentTasks.length > 0 ? props.parentTasks.map((p) => p.title).join(' → ') : '无'}</dd>
-            <dt>重试</dt><dd>{task.attempts} 次{task.status === 'failed' ? ' · 可立即重试' : task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
-            {blockInfo && (<><dt>阻塞诊断</dt><dd>{blockCategoryLabel(blockInfo.category)} · 责任方：{blockOwnerLabel(blockInfo.owner)} · blocked {blockInfo.blockCount} 次 · 已解除 {blockInfo.unblockCount} 次 · 上次处置：{blockDispositionLabel(blockInfo.lastDisposition)}</dd></>)}
+            <dt>尝试次数</dt><dd>{task.attempts} 次{!systemManaged && task.status === 'failed' ? ' · 可立即重试' : !systemManaged && task.status === 'blocked' ? ' · 解除阻塞后可重试' : ''}</dd>
+            {blockInfo && !systemManaged && (<><dt>阻塞诊断</dt><dd>{blockCategoryLabel(blockInfo.category)} · 责任方：{blockOwnerLabel(blockInfo.owner)} · blocked {blockInfo.blockCount} 次 · 已解除 {blockInfo.unblockCount} 次 · 上次处置：{blockDispositionLabel(blockInfo.lastDisposition)}</dd></>)}
           </dl>
           <p>{task.body || '无附加任务描述'}</p>
           {contractEvidence && (
@@ -417,7 +445,7 @@ export function TaskDrawer(props: {
         </section>
       )}
       {/* 豁免评审弹窗（2026-09-15）：由行内编辑改为弹窗确认——行内输入框会挤压 header 按钮（文字被迫竖排） */}
-      {!props.readOnly && pending?.kind === 'unblock' && (
+      {!props.readOnly && !systemManaged && pending?.kind === 'unblock' && (
         <div className="dsh-kb-rename-overlay" onClick={(e) => { e.stopPropagation(); if (!unblockBusy) { setPending(null); setUnblockError(null); } }}>
           <div
             className="dsh-kb-rename-modal"

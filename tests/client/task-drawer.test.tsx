@@ -268,6 +268,49 @@ describe('TaskDrawer', () => {
     expect(onAction).toHaveBeenCalledWith({ type: 'retry', taskId: 't_1' });
   });
 
+  it.each([
+    ['lock timeout while acquiring task lock', 'lock timeout'],
+    ['stale-session: session invalidated', 'stale-session'],
+    ['transient io while reading snapshot', 'transient io'],
+    ['snapshot invalid after reload', 'snapshot invalid'],
+    ['kb-unreachable: linkage failed', 'kb-unreachable'],
+    ['field error: metadata.worktree_dir invalid', 'field error'],
+    ['plugin exception: handler crashed', 'plugin exception'],
+    ['unauthorized but system retry scheduled', 'unauthorized but system retry'],
+  ])('keeps recoverable system fault visible without asking the user to continue, unblock, fix fields or rerun: %s', (reason, label) => {
+    const onAction = vi.fn();
+    const { unmount } = renderDetail({
+      task: { ...task, status: 'blocked' },
+      events: [...events, { seq: 10, chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked', payload: { reason, category: 'environment', owner: 'agent' }, author: 'system', at: 10 }],
+      dispositions: ['continue'],
+      onAction,
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain(label);
+    expect(text).toContain('系统正在处理，无需操作');
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+    expect(text).not.toContain('修字段');
+    expect(text).not.toContain('重跑');
+    unmount();
+  });
+
+  it('keeps a real human decision and its risk visible instead of hiding it', () => {
+    const onAction = vi.fn();
+    renderDetail({
+      task: { ...task, status: 'blocked' },
+      events: [...events, { seq: 10, chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked',
+        payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+        author: 'system', at: 10 }],
+      dispositions: ['continue'],
+      onAction,
+    });
+    expect(screen.getByText(/需要你决定：plan-revision-required/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '解除阻塞' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '解除阻塞' }).closest('div')).toBeTruthy();
+  });
+
   it('requires a second click before destructive archive fires', () => {
     const onAction = vi.fn();
     renderDetail({ task: { ...task, status: 'failed' }, onAction });

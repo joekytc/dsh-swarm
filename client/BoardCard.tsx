@@ -10,6 +10,8 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
   const { task } = view;
   const evidence = view.contractEvidence;
   const blocked = view.lineState === 'blocked' && view.dependencyLabel.length > 0;
+  const systemManaged = view.attention === 'system' && (task.status === 'interrupted' || task.status === 'blocked' || task.status === 'failed');
+  const progressLabel = view.progressLabel;
   const sessionIds = useSessionIds();
   const sessionId = task.resumeSessionId ?? task.sessionId;
   const runStatus = evidence?.runStatus === 'not-run' ? '未执行'
@@ -31,7 +33,7 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); props.onOpen(task.id); }
       }}
-      aria-label={`${view.phase} ${task.title} ${view.statusLabel}`}
+      aria-label={`${view.phase} ${task.title} ${progressLabel}`}
     >
       <span className={`dsh-kb-profile dsh-kb-profile--${task.assignee}`}>{task.assignee.toUpperCase()}</span>
       <span className="dsh-kb-task__title">{task.title}</span>
@@ -53,7 +55,7 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
             会话
           </button>
         )}
-        <span className="dsh-kb-task__status">{view.statusLabel}</span>
+        <span className="dsh-kb-task__status">{progressLabel}</span>
       </span>
       <span className="dsh-kb-task__meta">
         {view.phase} · {view.activityLabel}{!blocked && view.dependencyLabel ? ` · ${view.dependencyLabel}` : ''}
@@ -81,10 +83,15 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
           <span>{view.dependencyLabel}</span>
         </span>
       )}
-      {view.blockInfo && (
+      {view.blockInfo && !systemManaged && (
         <span className="dsh-kb-task__blockinfo" aria-label="阻塞诊断">
           <span>{blockCategoryLabel(view.blockInfo.category)} · {blockOwnerLabel(view.blockInfo.owner)}</span>
           <span>blocked {view.blockInfo.blockCount} 次 · 已解除 {view.blockInfo.unblockCount} 次</span>
+        </span>
+      )}
+      {systemManaged && (
+        <span className="dsh-kb-task__blockinfo" aria-label="系统处理">
+          <span>系统正在处理，无需操作</span>
         </span>
       )}
       {evidence && task.assignee === 'd' && task.mode === 'execute' && (

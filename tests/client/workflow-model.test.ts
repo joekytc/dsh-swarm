@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
+import { chainAttentionKind, chainProgressLabel, taskAttentionOf, taskProgressLabel } from '../../client/workflow-model.js';
 import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
 
@@ -251,5 +252,58 @@ describe('workflow model', () => {
     const dt = { ...base, id: 't_dt', assignee: 'dt' as const, mode: 'review-impl' as const };
     expect(phaseOf(pt, [...ordered, pt])).toBe('PT');
     expect(phaseOf(dt, [...ordered, dt])).toBe('DT');
+  });
+
+  it('classifies recoverable system faults as system-managed while keeping diagnostics visible', () => {
+    const state = workflowFixture();
+    const blocked = state.tasks.get('t_blocked')!;
+    const cases = [
+      'lock timeout while acquiring task lock',
+      'stale-session: session invalidated',
+      'transient io while reading snapshot',
+      'snapshot invalid after reload',
+      'kb-unreachable: linkage failed',
+      'field error: metadata.worktree_dir invalid',
+      'plugin exception: handler crashed',
+      'unauthorized but system retry scheduled',
+    ];
+    for (const reason of cases) {
+      const attention = taskAttentionOf({ ...blocked, status: 'blocked' }, [
+        { seq: 1, chainId: blocked.chainId, taskId: blocked.id, kind: 'task/blocked', payload: { reason, category: 'environment', owner: 'agent' }, author: 'system', at: 1 },
+      ]);
+      expect(attention).toMatchObject({ kind: 'system', reason, waitingFor: 'system' });
+      expect(taskProgressLabel({ ...blocked, status: 'blocked' }, [
+        { seq: 1, chainId: blocked.chainId, taskId: blocked.id, kind: 'task/blocked', payload: { reason, category: 'environment', owner: 'agent' }, author: 'system', at: 1 },
+      ])).toBe('系统处理中');
+    }
+  });
+
+  it('keeps real human decisions and quality/budget risks visible', () => {
+    const state = workflowFixture();
+    const blocked = state.tasks.get('t_blocked')!;
+    const events = [
+      { seq: 1, chainId: blocked.chainId, taskId: blocked.id, kind: 'task/blocked' as const,
+        payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+        author: 'system', at: 1 },
+    ];
+    expect(taskAttentionOf({ ...blocked, status: 'blocked' }, events)).toMatchObject({ kind: 'human-decision', waitingFor: 'human' });
+    expect(taskProgressLabel({ ...blocked, status: 'blocked' }, events)).toBe('待你决定');
+  });
+
+  it('distinguishes card completion, chain completion, pending approval, human acceptance and system closeout', () => {
+    const state = workflowFixture();
+    const chain = state.chains.get('ch_running')!;
+    expect(chainProgressLabel(chain, state.events)).toBe('进行中');
+    expect(chainProgressLabel({ ...chain, status: 'completed' }, state.events)).toBe('整链完成');
+    expect(chainProgressLabel({ ...chain, status: 'awaiting-human-acceptance' }, state.events)).toBe('待人工验收');
+    expect(chainProgressLabel({ ...chain, status: 'awaiting-merge-confirm' }, state.events)).toBe('系统收尾中');
+    expect(chainProgressLabel({ ...chain, status: 'planning' }, [
+      { seq: 1, chainId: chain.id, taskId: null, kind: 'spec-card/created', payload: {}, author: 'p', at: 1 },
+    ])).toBe('待审批');
+    expect(chainAttentionKind({ ...chain, status: 'planning' }, [], [
+      { seq: 1, chainId: chain.id, taskId: null, kind: 'spec-card/created', payload: {}, author: 'p', at: 1 },
+    ])).toBe('human-decision');
+    expect(chainProgressLabel(chain, state.events, [...state.tasks.values()].filter(task => task.chainId === chain.id))).toBe('进行中');
+    expect(taskProgressLabel(state.tasks.get('t_d')!, state.events)).toBe('执行中');
   });
 });

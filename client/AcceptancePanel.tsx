@@ -76,7 +76,7 @@ function AcceptancePanelRound(props: AcceptancePanelProps) {
   return (
     <section className="dsh-kb-acceptance" aria-label="待人工验收">
       <header className="dsh-kb-acceptance-head">
-        <strong>待人工验收</strong>
+        <strong>待人工验收 · 需要你决定</strong>
         <span className="dsh-kb-acceptance-meta">
           候选 {view.candidateDigest.slice(0, 12)} · 第 {view.round} 轮
         </span>

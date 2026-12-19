@@ -28,6 +28,8 @@ describe('BoardCard', () => {
     render(<BoardCard view={view} onOpen={() => {}} />);
     expect(document.querySelector('.dsh-kb-task__warn svg')).toBeTruthy();
     expect(screen.getByText('kb-unreachable')).toBeTruthy();
+    expect(screen.getByText('系统处理中')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /继续|解除阻塞|重试/ })).toBeNull();
   });
 
   it('marks the card with the related-path class while a task is selected', () => {

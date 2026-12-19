@@ -27,7 +27,6 @@ export function WorkflowRail(props: {
   /** 会话跳转后切回对话视图：透传给 BoardCard，由宿主 conversation shell owner props（openView）下发。 */
   onOpenView?(view: string, focus: string): void;
   onConfirmAudit?(chainId: string): void;
-  onRetryCloseout?(chainId: string): Promise<void>;
   /** T7：GUI 链标题改名（POST /kanban/action {type:'rename', chainId, title}）。 */
   onRenameChain?(chainId: string, title: string): void;
   /** 整链硬删除（POST /kanban/action {type:'delete', chainId}）；失败 throw 由弹窗展示。 */
@@ -53,8 +52,6 @@ export function WorkflowRail(props: {
 }) {
   const sessionIds = useSessionIds();
   const [sessionToast, setSessionToast] = useState<string | null>(null);
-  const [retryingCloseout, setRetryingCloseout] = useState<string | null>(null);
-  const [closeoutError, setCloseoutError] = useState<{ chainId: string; message: string } | null>(null);
   const sessionToastTimer = useRef<number | null>(null);
   useEffect(() => () => {
     if (sessionToastTimer.current !== null) window.clearTimeout(sessionToastTimer.current);
@@ -167,8 +164,14 @@ export function WorkflowRail(props: {
           const matched = searching ? view.tasks.filter((item) => item.task.title.toLowerCase().includes(props.query.trim().toLowerCase())) : view.tasks;
           const expanded = searching || !props.collapsedChainIds.has(view.chain.id);
           const done = view.tasks.filter((item) => item.task.status === 'done' || item.task.status === 'archived').length;
-          const blocked = view.tasks.some((item) => item.task.status === 'blocked' || item.task.status === 'failed');
-          const summary = view.blockedSummary ?? (blocked ? '链路受阻' : `${done}/${view.tasks.length}`);
+          const blocked = view.tasks.some((item) => item.task.status === 'blocked' || item.task.status === 'failed' || item.task.status === 'interrupted');
+          const systemManaged = view.attention === 'system'
+            && (view.chain.status === 'blocked' || view.chain.status === 'awaiting-merge-confirm'
+              || (view.chain.status !== 'completed' && view.chain.status !== 'aborted' && blocked));
+          const humanDecision = view.attention === 'human-decision';
+          const summary = view.blockedSummary ?? (blocked
+            ? (view.attention === 'paused' ? '已暂停' : systemManaged ? '系统处理中' : '链路受阻')
+            : `${done}/${view.tasks.length}`);
           const chainId = view.chain.id;
           const writable = view.chain.executionContractVersion === 2;
           const saveDraft = props.onSaveAcceptanceDraft;
@@ -191,8 +194,8 @@ export function WorkflowRail(props: {
                 <span className="dsh-kb-chain__name">{view.chain.title}</span>
                 {!writable && <span className="dsh-kb-chain__status">历史只读</span>}
                 <span className="dsh-kb-chain__meta">{done}/{view.tasks.length}</span>
-                {view.chain.status === 'awaiting-merge-confirm' && <span className="dsh-kb-chain__status">合入待处理</span>}
-                {view.chain.status === 'awaiting-human-acceptance' && <span className="dsh-kb-chain__status">待人工验收</span>}
+                {view.progressLabel !== '进行中' && view.progressLabel !== '规划中'
+                  ? <span className="dsh-kb-chain__status">{view.progressLabel}</span> : null}
                 <button
                   type="button"
                   className="dsh-kb-chain__session"
@@ -236,40 +239,27 @@ export function WorkflowRail(props: {
                   </button>
                 )}
                 {/* 人工恢复（2026-09-15）：仅 blocked 链显示；文字按钮（低频高价值，明确性优先，⟳ 易被误读为刷新） */}
-                {writable && props.onReopenChain && view.chain.status === 'blocked' && (
+                {writable && props.onReopenChain && view.chain.status === 'blocked'
+                  && (humanDecision || view.attention === 'unknown' || view.attention === 'paused') && (
                   <button
                     type="button"
                     className="dsh-kb-chain__reopen"
                     aria-label="人工恢复链路"
-                    title="将 blocked 链恢复为 executing，编排器继续推进后续阶段"
+                    title="按你的决定恢复链路并交由编排器推进"
                     onClick={(e) => { e.stopPropagation(); setReopenError(null); setReopenReason(''); setReopeningChainId(view.chain.id); }}
                     onKeyDown={(e) => { e.stopPropagation(); }}
                   >
                     恢复
                   </button>
                 )}
-                {writable && props.onRetryCloseout && view.chain.status === 'awaiting-merge-confirm'
-                  && (view.mergeWarnings.length > 0 || (view.audit && !view.audit.confirmed && !view.audit.resolved)
-                    || view.closeoutStatus === '远端合入结果待核验') && (
-                  <button
-                    type="button"
-                    className="dsh-kb-chain__reopen"
-                    disabled={retryingCloseout !== null}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      setCloseoutError(null);
-                      setRetryingCloseout(view.chain.id);
-                      void props.onRetryCloseout!(view.chain.id)
-                        .catch(error => setCloseoutError({ chainId: view.chain.id, message: '收尾重试失败：' + String(error) }))
-                        .finally(() => setRetryingCloseout(null));
-                    }}
-                  >
-                    {retryingCloseout === view.chain.id ? '重试中…' : '重试收尾'}
-                  </button>
-                )}
               </div>
-              {(blocked || view.blockedSummary) && (
+              {(blocked || view.blockedSummary) && !systemManaged && (
                 <div className="dsh-kb-chain__warning" title={summary}>{summary}</div>
+              )}
+              {systemManaged && view.chain.status !== 'awaiting-merge-confirm' && (
+                <div className="dsh-kb-chain__note" title={summary}>
+                  {summary || '系统处理中'}
+                </div>
               )}
               {view.closeoutStatus && (
                 <div
@@ -279,8 +269,6 @@ export function WorkflowRail(props: {
                   {view.closeoutStatus}
                 </div>
               )}
-              {closeoutError?.chainId === view.chain.id && view.chain.status === 'awaiting-merge-confirm'
-                && <div className="dsh-kb-chain__warning" role="alert">{closeoutError.message}</div>}
               {view.mergeWarnings.map((warning) => (
                 <div key={warning} className="dsh-kb-chain__warning" role="status">{warning}</div>
               ))}

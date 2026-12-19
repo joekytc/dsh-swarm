@@ -34,7 +34,7 @@ function railProps(over: Partial<Parameters<typeof WorkflowRail>[0]> = {}) {
 }
 
 describe('WorkflowRail', () => {
-  it('offers a closeout retry only after an issue and displays retry failure', async () => {
+  it('shows system closeout status instead of asking the user to retry closeout', () => {
     const fixture = workflowFixture();
     fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
     fixture.chains.get('ch_running')!.executionContractVersion = 2;
@@ -46,14 +46,12 @@ describe('WorkflowRail', () => {
       confirmedSeq: null,
       resolvedAt: null, resolvedSeq: null, resolvedBy: null,
     });
-    const onRetryCloseout = vi.fn(async () => { throw new Error('still unavailable'); });
     render(<WorkflowRail {...railProps({
       chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
-      onRetryCloseout,
     })} />);
-    fireEvent.click(screen.getByRole('button', { name: '重试收尾' }));
-    expect((await screen.findByRole('alert')).textContent).toContain('still unavailable');
-    expect(onRetryCloseout).toHaveBeenCalledWith('ch_running');
+    expect(screen.getByText('系统收尾中')).toBeTruthy();
+    expect(screen.getByText(/page unavailable/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '重试收尾' })).toBeNull();
   });
 
   it('shows the persisted remote uncertainty on the chain', () => {
@@ -208,7 +206,8 @@ describe('WorkflowRail', () => {
     fixture.chains.get('ch_running')!.status = 'awaiting-merge-confirm';
     fixture.chains.get('ch_running')!.executionContractVersion = 2;
     render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
-    expect(screen.getAllByText('合入待处理').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText('系统收尾中')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '合入待处理' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '确认合入' })).toBeNull();
   });
 

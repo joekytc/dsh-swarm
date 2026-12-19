@@ -1129,3 +1129,11 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.dsh-kb-system-note {
+  padding: 6px 10px;
+  margin: 6px 0;
+  border-left: 3px solid var(--dsh-kb-active);
+  color: var(--dsh-kb-text-secondary);
+  font-size: 12px;
+}

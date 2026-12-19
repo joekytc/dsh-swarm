@@ -149,12 +149,14 @@ export function KanbanBoard(props: {
     const downstream = related.filter((t) => chainTasks.findIndex((v) => v.task.id === t.id) > selectedIndex);
     // T32：详情打开后到达的该任务新事件 → 头部未读提示，不自动切换 tab/列表
     const unreadCount = board.events.filter((e) => e.taskId === task.id && e.seq > (detailOpenedSeq.current ?? props.snapshot.lastSeq)).length;
-    const continueAction = selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null;
+    const systemManaged = selectedView.attention === 'system';
+    const continueAction = systemManaged ? null : selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null;
     return (
       <TaskDrawer
         key={JSON.stringify([task.id, continueAction?.interruptionId])}
-        dispositions={selectedView.runtime.actions.find(action => action.kind === 'disposition')?.dispositions ?? []}
+        dispositions={systemManaged ? [] : (selectedView.runtime.actions.find(action => action.kind === 'disposition')?.dispositions ?? [])}
         continueAction={continueAction}
+        runtime={selectedView.runtime}
         task={task}
         chain={chain}
         events={board.events}
@@ -212,7 +214,6 @@ export function KanbanBoard(props: {
         onOpenTask={openTask}
         onOpenView={props.onOpenView}
         onConfirmAudit={(chainId) => void runAction({ type: 'confirm-audit', chainId })}
-        onRetryCloseout={(chainId) => props.postAction({ type: 'retry-closeout', chainId }).then(() => undefined)}
         onRenameChain={(chainId, title) => void runAction({ type: 'rename', chainId, title })}
         // 2026-09-15 恢复能力：直连 postAction（失败 throw 由弹窗展示；无乐观更新，走服务端事件收敛）
         onReopenChain={(chainId, reason) => props.postAction({ type: 'reopen-chain', chainId, reason }).then(() => undefined)}

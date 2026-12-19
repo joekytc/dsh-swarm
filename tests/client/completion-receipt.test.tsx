@@ -29,7 +29,7 @@ function fixture(status: 'running' | 'done' = 'done') {
 }
 
 describe('conversation completion receipt', () => {
-  it('shows the board continuation instruction only for the matching interrupted V2 card', () => {
+  it('shows a paused status without asking the user to continue for the matching interrupted V2 card', () => {
     const { board, store } = fixture('running');
     const task = board.tasks.get('t_d')!;
     const target = { kind: 'task' as const, chainId: task.chainId, taskId: task.id };
@@ -43,13 +43,15 @@ describe('conversation completion receipt', () => {
       source: 'host', confidence: 'verified', detail: 'user stopped', evidenceRefs: [],
     });
     const view = render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.getByRole('status', { name: '任务中断' }).textContent).toContain('看板');
-    expect(screen.getByRole('status', { name: '任务中断' }).textContent).toContain('继续');
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('已暂停');
+    expect(status.textContent).not.toContain('继续');
+    expect(status.textContent).not.toContain('看板');
     view.rerender(<CompletionReceipt session={{ sessionId: 'kbn-t_other' }} store={store} />);
-    expect(screen.queryByRole('status', { name: '任务中断' })).toBeNull();
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
     board.tasks.set(task.id, { ...task, status: 'running' });
     view.rerender(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.queryByRole('status', { name: '任务中断' })).toBeNull();
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
   });
   it('reads the interruption from the actual board snapshot wire format', async () => {
     const { board } = fixture('running');
@@ -61,8 +63,8 @@ describe('conversation completion receipt', () => {
       target, roundId: 'round', attemptId: 'attempt', interruptionId: 'stop',
     });
     board.runtime.interruptions.set('stop', {
-      id: 'stop', identity: null, target, code: 'user-cancelled', category: 'session-protocol',
-      source: 'host', confidence: 'verified', detail: 'user stopped', evidenceRefs: [],
+      id: 'stop', identity: null, target, code: 'host-interrupted', category: 'environment-unavailable',
+      source: 'host', confidence: 'verified', detail: 'lock timeout while resuming', evidenceRefs: [],
     });
     const source: EventSourceLike = { onopen: null, onmessage: null, onerror: null, close: vi.fn() };
     const store = createBoardStore({
@@ -78,7 +80,9 @@ describe('conversation completion receipt', () => {
     });
     await store.start();
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.getByRole('status', { name: '任务中断' }).textContent).toContain('看板');
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('系统处理中');
+    expect(status.textContent).not.toContain('继续');
     store.stop();
   });
   it('does not advise continuation for an unadopted V2 chain or without a current interruption', () => {
@@ -86,14 +90,17 @@ describe('conversation completion receipt', () => {
     const task = board.tasks.get('t_d')!;
     board.tasks.set(task.id, { ...task, status: 'interrupted' });
     const view = render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.queryByRole('status', { name: '任务中断' })).toBeNull();
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
     board.runtime.adoptedChains.set(task.chainId, DEFAULT_RUNTIME_POLICY);
     view.rerender(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.queryByRole('status', { name: '任务中断' })).toBeNull();
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
   });
-  it('does not show a completion card in the conversation', () => {
+  it('distinguishes card completion from chain completion in the conversation', () => {
     const { store } = fixture();
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
-    expect(screen.queryByRole('status', { name: '完成回执' })).toBeNull();
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('卡片已完成');
+    expect(status.textContent).toContain('整链状态：进行中');
+    expect(status.textContent).not.toContain('整链完成');
   });
 });
