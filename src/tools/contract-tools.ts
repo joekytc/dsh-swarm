@@ -15,6 +15,8 @@ import type {
 } from '../domain/execution-contract.js';
 import type { BoardState, Task } from '../domain/types.js';
 import type { GetToolCaller, ToolCaller, ToolExecContext } from './tool-caller.js';
+import { runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
+import type { RuntimeIdentity } from '../domain/runtime-execution.js';
 
 export interface ContractExecutionFactoryInput {
   taskId: string;
@@ -32,6 +34,12 @@ export interface ContractToolDeps {
   readRunOutput?: (input: {
     runId: string; stream: 'stdout' | 'stderr'; ref: ArtifactRef; caller: ToolCaller;
   }) => Promise<string>;
+  verifyDItems?: (input: {
+    task: Task;
+    sessionId: string;
+    runtimeIdentity: RuntimeIdentity;
+    itemIds: readonly string[];
+  }) => Promise<JsonValue>;
 }
 
 type ContractFailure = Extract<OperationResult<never>, { ok: false }>;
@@ -133,6 +141,58 @@ function sessionIdentity(exec: ToolExecContext | undefined, boundTaskId: string)
     ? header['cwd'].trim()
     : null;
   return { sessionId, agentCwd };
+}
+
+export function kanbanVerifyTool(deps: ContractToolDeps) {
+  return defineTool({
+    name: 'kanban_verify',
+    description: 'D role explicitly verifies selected automated plan items through the controlled execution path. The caller supplies only itemIds. This never completes the card.',
+    parameters: {
+      itemIds: { type: 'array', required: true, items: { type: 'string' } },
+    },
+    output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+    async execute(args: { itemIds?: unknown }, exec?: ToolExecContext) {
+      const exact = exactArgs(args, ['itemIds']);
+      if (!Array.isArray(exact['itemIds']) || exact['itemIds'].length === 0
+        || exact['itemIds'].some(value => typeof value !== 'string' || !value.trim())) {
+        throw new Error('itemIds must be a non-empty array of strings');
+      }
+      const itemIds = (exact['itemIds'] as string[]).map(value => value.trim());
+      if (new Set(itemIds).size !== itemIds.length) throw new Error('itemIds must not contain duplicates');
+      const caller = deps.getCaller(exec);
+      if (caller.actor !== 'd' || !caller.boundTaskId) {
+        throw new Error('permission denied: kanban_verify is reserved for the authenticated bound D task');
+      }
+      const state = deps.kanban.snapshotSync();
+      const task = scopedTask(state, caller);
+      if (task.assignee !== 'd' || task.mode !== 'execute' || task.status !== 'running') {
+        throw new Error('permission denied: kanban_verify requires an active D execution task');
+      }
+      const identity = sessionIdentity(exec, task.id);
+      const runtimeIdentity = exec?.agent && typeof exec.agent === 'object' ? runtimeIdentityForAgent(exec.agent) : null;
+      if (!runtimeIdentity || runtimeIdentity.target.kind !== 'task'
+        || runtimeIdentity.target.chainId !== task.chainId || runtimeIdentity.target.taskId !== task.id
+        || runtimeIdentity.sessionId !== identity.sessionId) {
+        throw new Error('permission denied: kanban_verify requires the current active runtime identity');
+      }
+      const resolved = state.contracts ? resolveContract(state.contracts, task.chainId) : null;
+      if (!resolved?.ok || !resolved.value.plan) {
+        return typedFailure('needs-evidence', 'active-contract-unavailable', ['policyRef', 'planRef'],
+          'Restore the adopted policy and plan before requesting D verification') as unknown as JsonValue;
+      }
+      const items = resolved.value.plan.body.items;
+      const requested = itemIds.map(itemId => items.find(item => item.id === itemId));
+      if (requested.some(item => !item || item.method !== 'automated')) {
+        return typedFailure('correctable', 'verification-item-not-executable', ['itemIds'],
+          'Select only automated items from the current adopted plan') as unknown as JsonValue;
+      }
+      if (!deps.verifyDItems) {
+        return typedFailure('needs-evidence', 'verification-capability-unavailable', ['execution'],
+          'Restore the controlled D verification adapter before requesting verification') as unknown as JsonValue;
+      }
+      return deps.verifyDItems({ task, sessionId: identity.sessionId, runtimeIdentity, itemIds });
+    },
+  });
 }
 
 function scopedTask(state: BoardState, caller: ToolCaller): Task {

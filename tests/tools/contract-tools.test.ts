@@ -16,7 +16,7 @@ import { ConfigProvider } from '../../src/services/config-provider.js';
 import { prepareDeliveryWorktree } from '../../src/services/delivery-worktree.js';
 import { KanbanProvider } from '../../src/services/kanban-provider.js';
 import { installRoleTools } from '../../src/roles/toolsets.js';
-import { buildContractTools } from '../../src/tools/contract-tools.js';
+import { buildContractTools, kanbanVerifyTool } from '../../src/tools/contract-tools.js';
 import type { WikiVaultClient } from '../../src/wiki/wiki-vault-client.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { reviewCompletionFixture } from '../helpers/contract-review-completion-fixture.js';
@@ -27,6 +27,8 @@ import { validatePlan } from '../../src/domain/contract-policy.js';
 import { resolveContract } from '../../src/domain/contract-policy.js';
 import type { PlanBody, PolicyBody } from '../../src/domain/execution-contract.js';
 import { createTaskSetup } from '../../src/dispatcher/runner-setup.js';
+import { bindRuntimeIdentity } from '../../src/services/runtime-identity-binding.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import {
   admittedV2Service,
@@ -51,7 +53,7 @@ function makeAgent(taskId: string) {
 }
 
 /** A V2 contract run is only admitted for the current active runtime attempt. */
-async function startV2D(service: KanbanService, taskId: string, storageDir: string): Promise<string> {
+async function startV2D(service: KanbanService, taskId: string, storageDir: string, agent?: object): Promise<{ worktreeDir: string; identity: unknown }> {
   const state = service.snapshotSync();
   const task = state.tasks.get(taskId);
   if (!task) throw new Error(`missing D task ${taskId}`);
@@ -77,7 +79,8 @@ async function startV2D(service: KanbanService, taskId: string, storageDir: stri
   await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
     roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
   });
-  return fields.worktreeDir;
+  if (agent) bindRuntimeIdentity(agent, identity);
+  return { worktreeDir: fields.worktreeDir, identity };
 }
 
 async function fixture() {
@@ -198,6 +201,77 @@ function readContractTool(
 }
 
 describe('contract tools', () => {
+  it('kanban_verify validates the D identity and delegates only the selected automated items', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'contract-verify-'));
+    const store = new FileEventStore(dir);
+    const chain = await seedControlledV2Chain(store, {
+      id: 'contract-verify-fixture', title: 'verify fixture', ownerSessionId: 'owner', workspaceDir: '/chain/workspace',
+    });
+    const service = admittedV2Service(store);
+    const task = await createDownstreamFixtureTask(service, {
+      chainId: chain.id, title: 'D execution', assignee: 'd', mode: 'execute',
+    }, 'v');
+    const f = { dir, service, chain, task, agent: makeAgent(task.id) };
+    try {
+      await seedContractWithRun(f);
+      const agent = makeAgent(f.task.id);
+      await new FileEventStore(f.dir).append({
+        chainId: f.chain.id, taskId: null, kind: 'runtime/adopted', author: 'system', at: 5,
+        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+      });
+      await new FileEventStore(f.dir).append({
+        chainId: f.chain.id, taskId: null, kind: 'chain/executing', author: 'system', at: 6, payload: {},
+      });
+      await f.service.snapshot();
+      const target = { kind: 'task' as const, chainId: f.chain.id, taskId: f.task.id };
+      const round = await f.service.openRuntimeRound(target);
+      const identity = await f.service.reserveRuntimeAttempt(target, round.id);
+      await f.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      bindRuntimeIdentity(agent, identity);
+      const calls: unknown[] = [];
+      const tool = kanbanVerifyTool({
+        kanban: f.service,
+        getCaller: () => ({ actor: 'd', boundTaskId: f.task.id }),
+        verifyDItems: async input => {
+          calls.push(input);
+          return { ok: true, items: input.itemIds, completed: false } as never;
+        },
+      });
+      const item = f.service.snapshotSync().contracts!.plans.values().next().value?.body.items[0];
+      if (!item) throw new Error('missing plan item');
+      await expect(callTool(tool, { itemIds: [item.id] }, agent)).resolves.toMatchObject({
+        ok: true, completed: false,
+      });
+      expect(calls).toHaveLength(1);
+      expect((calls[0] as { itemIds: string[] }).itemIds).toEqual([item.id]);
+      await expect(callTool(tool, { itemIds: [] }, agent)).rejects.toThrow(/non-empty/);
+      await expect(callTool(tool, { itemIds: [item.id, item.id] }, agent)).rejects.toThrow(/duplicates/);
+      await expect(callTool(tool, { itemIds: ['unknown'] }, agent)).resolves.toMatchObject({
+        ok: false, code: 'verification-item-not-executable',
+      });
+      void identity;
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('kanban_verify rejects non-D and completed cards before invoking the adapter', async () => {
+    const f = await fixture();
+    try {
+      const agent = makeAgent(f.task.id);
+      const calls = vi.fn(async () => ({ ok: true }) as never);
+      const tool = kanbanVerifyTool({
+        kanban: f.service, getCaller: () => ({ actor: 'dt', boundTaskId: f.task.id }), verifyDItems: calls,
+      });
+      await expect(callTool(tool, { itemIds: ['item-a'] }, agent)).rejects.toThrow(/permission denied/);
+      expect(calls).not.toHaveBeenCalled();
+      const task = f.service.snapshotSync().tasks.get(f.task.id)!;
+      task.status = 'done';
+      await expect(callTool(tool, { itemIds: ['item-a'] }, agent)).rejects.toThrow(/permission denied/);
+      expect(calls).not.toHaveBeenCalled();
+    } finally { f.dispose(); }
+  });
+
   it('exposes the read contract and refuses to invent active plan fields', async () => {
     const f = await fixture();
     try {
@@ -702,7 +776,7 @@ describe('contract tools', () => {
         assignee: 'd',
         mode: 'execute',
       }, 'v');
-      const worktree = await startV2D(service, task.id, data);
+      const worktree = (await startV2D(service, task.id, data, makeAgent(task.id))).worktreeDir;
 
       const sourceRef = 'analysis:red-test';
       const item: PlanBody['items'][number] = {
@@ -879,7 +953,7 @@ describe('contract tools', () => {
         chainId: chain.id, title: 'D', body: `TARGET_REPO=${repoDir}\nTARGET_BRANCH=main`,
         assignee: 'd', mode: 'execute',
       }, 'v');
-      const worktree = await startV2D(service, task.id, data);
+      const worktree = (await startV2D(service, task.id, data, makeAgent(task.id))).worktreeDir;
       const item: PlanBody['items'][number] = {
         id: 'item-multi', obligationIds: ['obligation-multi'], targetIds: ['target-1'],
         method: 'automated', layer: 'unit', runner: 'npm',
