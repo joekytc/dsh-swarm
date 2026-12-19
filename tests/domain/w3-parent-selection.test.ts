@@ -381,6 +381,22 @@ describe('W3 final D selection', () => {
     });
   });
 
+  it('refuses ambiguous or inconsistent review projections until the persisted review is restored', async () => {
+    const delivery = await fixture();
+    await delivery.service.completeTask(delivery.dt.id, delivery.accepted(), 'dt', { boundTaskId: delivery.dt.id });
+    const state = delivery.service.snapshotSync();
+    const reviews = state.contracts!.reviews;
+    const accepted = reviews.get(delivery.dt.id)!;
+    const select = () => selectFinalDParent(state, delivery.chainId, [delivery.d.id]);
+    reviews.set('duplicate', { ...accepted, reviewTaskId: 'duplicate' });
+    expect(select()).toEqual({ ok: false, reason: 'multiple D parents have accepted delivery reviews' });
+    reviews.delete('duplicate');
+    reviews.set(delivery.dt.id, { ...accepted, result: { ...accepted.result, path: 'other-review.json' } });
+    expect(select()).toEqual({ ok: false, reason: 'no D parent has an accepted delivery review' });
+    reviews.set(delivery.dt.id, accepted);
+    expect(select()).toMatchObject({ ok: true, finalD: { id: delivery.d.id } });
+  });
+
   it('selects the canonical final D when no candidate list is supplied and binds a supplied list to it', async () => {
     const f = await fixture();
     await f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id });
