@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as phaseModel from '../../src/dispatcher/phase-model.js';
+import { emptyContractIndex } from '../../src/domain/contract-projection.js';
+import type { ContractReviewRecord } from '../../src/domain/execution-contract.js';
 import { validateContractReviewResult } from '../../src/domain/review-evidence.js';
 import type { BoardState, KanbanEvent } from '../../src/domain/types.js';
 import type { ChainOrchestration, VPhase } from '../../src/dispatcher/phase-model.js';
@@ -287,12 +289,42 @@ describe('contract review rounds and pure V actions', () => {
     });
     f.addTask(original);
     f.addHandoff(original.id, { pt_decision: { needed: true, reason: 'initial review' } });
+    const first = completedTask('pt-first', 'pt', 'review-plan', { parents: [original.id] });
+    f.addTask(first);
+    const contracts = emptyContractIndex();
+    f.state.contracts = contracts;
+    const accept = (reviewId: string, producerId: string) => {
+      f.addEvent(reviewEvent('review/passed', reviewId, original.id, f.state.events.length + 1));
+      const event = contractReviewEvent('pt', 'accepted', reviewId, { seq: f.state.events.length + 1, targetTaskId: producerId });
+      f.addEvent(event);
+      const record = event.payload['review'] as ContractReviewRecord;
+      contracts.reviews.set(reviewId, record);
+      contracts.active.set(f.chainId, { policyRef: record.target.policyRef, planRef: record.target.planRef });
+      return record;
+    };
+    accept(first.id, original.id);
     f.addTask(rework);
     f.addHandoff(rework.id, { pt_decision: { needed: true, reason: 're-review required' } });
+    const action = () => nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId);
+    f.setCursor('w2');
+    expect(action()).toMatchObject({ kind: 'wait', reason: 'pt-approval-required' });
+    f.setCursor('pt');
+    expect(action()).not.toHaveProperty('nextPhase');
     const pt = reviewTask({ id: 'pt-recheck', assignee: 'pt', mode: 'review-plan', status: 'done', parents: [rework.id] });
     f.addTask(pt);
-    f.addEvent(reviewEvent('review/passed', pt.id, original.id, 10));
-    f.addEvent(contractReviewEvent('pt', 'accepted', pt.id, { seq: 11, targetTaskId: rework.id }));
+    const accepted = accept(pt.id, rework.id);
+    f.setCursor('w2');
+    const active = contracts.active.get(f.chainId)!;
+    contracts.active.set(f.chainId, { ...active, planRef: { ...accepted.target.planRef, revision: 2 } });
+    expect(action()).toMatchObject({ kind: 'wait', reason: 'pt-approval-required' });
+    contracts.active.set(f.chainId, active);
+    contracts.reviews.delete(pt.id);
+    expect(action()).toMatchObject({ kind: 'wait', reason: 'pt-approval-required' });
+    contracts.reviews.set(pt.id, { ...accepted, target: { ...accepted.target, taskId: original.id } });
+    expect(action()).toMatchObject({ kind: 'wait', reason: 'pt-approval-required' });
+    contracts.reviews.set(pt.id, accepted);
+    f.setCursor('pt');
+    expect(action()).toMatchObject({ kind: 'coordinate', nextPhase: 'w2', reason: 'review-accepted' });
     f.setCursor('w2');
     expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
       kind: 'create', phase: 'w2', parentIds: [rework.id],
@@ -314,15 +346,18 @@ describe('contract review rounds and pure V actions', () => {
     const pt = reviewTask({ id: 'pt-key-order', assignee: 'pt', mode: 'review-plan', status: 'done', parents: [p.id] });
     f.addTask(pt);
     f.addEvent(reviewEvent('review/passed', pt.id, p.id, 20));
-    f.addEvent(contractReviewEvent('pt', 'accepted', pt.id, { seq: 21, targetTaskId: p.id }));
+    const event = contractReviewEvent('pt', 'accepted', pt.id, { seq: 21, targetTaskId: p.id });
+    f.addEvent(event);
     f.setCursor('pt');
     const activePlanRef = { id: 'plan-a', revision: 1, digest: 'a'.repeat(64) };
     f.state.contracts = {
+      ...emptyContractIndex(),
+      reviews: new Map([[pt.id, event.payload['review'] as ContractReviewRecord]]),
       active: new Map([[f.chainId, {
         policyRef: { digest: activePlanRef.digest, revision: activePlanRef.revision, id: activePlanRef.id },
         planRef: activePlanRef,
       }]]),
-    } as never;
+    };
     expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
       kind: 'coordinate', phase: 'pt', nextPhase: 'w2', reason: 'review-accepted',
     });
