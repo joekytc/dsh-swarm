@@ -537,7 +537,7 @@ export async function sendChainReport(
     text = rendered;
   } else {
     const reason = state.events.filter((e) => e.chainId === chainId && e.kind === 'chain/blocked').at(-1)?.payload['reason'];
-    text = buildBlockMessage(state, chainId, String(reason ?? ''), deriveStorageDir(configProvider));
+    text = buildBlockMessage(state, chainId, String(reason ?? ''));
   }
   const r = await createSender(ctx, kanban, configProvider, { ...opts, manual: true })(chainId, text);
   if (!r.ok) {
@@ -594,7 +594,7 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
       } else if (ev.kind === 'chain/blocked') {
         const chain = state.chains.get(ev.chainId);
         if (!chain) return;
-        const msg = buildBlockMessage(state, ev.chainId, String(ev.payload['reason'] ?? ''), storageDir);
+        const msg = buildBlockMessage(state, ev.chainId, String(ev.payload['reason'] ?? ''));
         await deliver(ev.chainId, msg);
       } else if (ev.kind === 'review/gave-up') {
         const chain = state.chains.get(ev.chainId);

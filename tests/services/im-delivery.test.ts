@@ -308,10 +308,11 @@ describe('wireImDelivery', () => {
       expect(im.calls).toHaveLength(1);
       expect(im.calls[0]!.text).toContain('【交付阻塞】');
       expect(im.calls[0]!.text).toContain('无（链级停滞，见阻塞原因）'); // 无 blocked 卡 → 链级停滞兜底行
-      expect(im.calls[0]!.text).toContain('**排查建议**');
-      expect(im.calls[0]!.text).toContain('events.jsonl'); // 取证路径三件套
-      expect(im.calls[0]!.text).toContain('orchestration.json');
-      expect(im.calls[0]!.text).toContain('dispatcher.log');
+      expect(im.calls[0]!.text).toContain('**下一步**');
+      // 内部排查步骤与取证路径留在 Agent 视图与审计，不进用户通道
+      expect(im.calls[0]!.text).not.toContain('events.jsonl');
+      expect(im.calls[0]!.text).not.toContain('orchestration.json');
+      expect(im.calls[0]!.text).not.toContain('dispatcher.log');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('review/gave-up → 投递「评审超限待裁决」+ 两条出口指引（2026-09-15）', async () => {
@@ -338,7 +339,7 @@ describe('wireImDelivery', () => {
       expect(text).toContain(p.id);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
-  it('chain/blocked + blocked 卡 → 阻塞通知含阻塞卡行与排查建议', async () => {
+  it('chain/blocked + blocked 卡 → 阻塞通知含阻塞卡行与用户下一步', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw10-'));
     try {
       const im = fakeIm();
@@ -355,11 +356,11 @@ describe('wireImDelivery', () => {
       expect(im.calls).toHaveLength(1);
       expect(im.calls[0]!.text).toContain('【交付阻塞】');
       expect(im.calls[0]!.text).toContain('- p 卡：kb-insufficient: 知识不足'); // blocked 卡行：标题：原因
-      expect(im.calls[0]!.text).toContain('**排查建议**');
-      expect(im.calls[0]!.text).toContain('dispatcher.log 的 [wakeV]'); // [create-failed] 建议行片段
-      expect(im.calls[0]!.text).toContain('events.jsonl'); // 取证路径三件套
-      expect(im.calls[0]!.text).toContain('orchestration.json');
-      expect(im.calls[0]!.text).toContain('dispatcher.log');
+      expect(im.calls[0]!.text).toContain('**下一步**');
+      expect(im.calls[0]!.text).toContain('不处理则该链不会继续推进');
+      expect(im.calls[0]!.text).not.toContain('dispatcher.log');
+      expect(im.calls[0]!.text).not.toContain('events.jsonl');
+      expect(im.calls[0]!.text).not.toContain('orchestration.json');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('投递重试耗尽 → noteImDeliveryFailed 落 events.jsonl + log 留痕，不影响链状态', async () => {
@@ -529,7 +530,7 @@ describe('sendChainReport (/sms 手动投递)', () => {
       expect(r).toMatchObject({ ok: true, chainId: chain.id, botId: 'wecom_a', targetId: 'tgt_g' });
       expect(im.calls[0]!.text).toContain('【交付阻塞】');
       expect(im.calls[0]!.text).toContain('[stall-watchdog] phase=p 持续无进展');
-      expect(im.calls[0]!.text).toContain('**排查建议**');
+      expect(im.calls[0]!.text).toContain('**下一步**');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('dshIm 服务缺失 → ok:false 显式错误 + 安装指引（不抛、不静默、不重试）', async () => {

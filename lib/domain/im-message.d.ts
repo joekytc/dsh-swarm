@@ -20,7 +20,7 @@ export declare function parseChainReportForChain(_state: BoardState, _chainId: s
 /** 成功汇报（markdown）。判据不满足（W2 中间态/非 w:kb/非收尾）返回 null。
  *  W3 交接带合法 metadata.report → 交付汇报骨架；否则回退机械格式（旧链兼容）。 */
 export declare function buildCompletionMessage(state: BoardState, chainId: string, completedTaskId: string, now: number): string | null;
-export declare function suggestionsFor(reason: string): string[];
+export declare function nextStepsFor(reason: string): string[];
 /** 链下全部 blocked 卡（title + 最近一次 task/blocked 原因）。 */
 export declare function latestBlockedTasks(events: KanbanEvent[], tasks: Iterable<Task>, chainId: string): Array<{
     id: string;
@@ -28,5 +28,6 @@ export declare function latestBlockedTasks(events: KanbanEvent[], tasks: Iterabl
     reason: string;
 }>;
 /** 阻塞通知（markdown）。阻塞是系统性事件（看门狗/stall/人工），时刻 LLM 大多不在环：
- *  保持机械渲染（事实 + 静态建议，防编造），仅做视觉对齐（标题/链 id/已完成进度）。 */
-export declare function buildBlockMessage(state: BoardState, chainId: string, chainReason: string, storageDir: string): string;
+ *  保持机械渲染（事实 + 静态下一步，防编造），仅做视觉对齐（标题/链 id/已完成进度）。
+ *  内部排查步骤与取证路径属于 Agent 视图与审计，不进入用户通道。 */
+export declare function buildBlockMessage(state: BoardState, chainId: string, chainReason: string): string;

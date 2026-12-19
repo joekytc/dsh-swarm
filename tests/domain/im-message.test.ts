@@ -7,7 +7,7 @@ import { FileEventStore } from '../../src/domain/event-store.js';
 import { KanbanService } from '../../src/domain/kanban-service.js';
 import type { BoardState, Handoff, KanbanEvent, Task } from '../../src/domain/types.js';
 import { seedControlledV2Chain, seedV2TaskStateForDownstreamTest } from '../helpers/v2-admission-fixture.js';
-import { buildCompletionMessage, buildBlockMessage, isFinalW3Completion, latestBlockedTasks, suggestionsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
+import { buildCompletionMessage, buildBlockMessage, isFinalW3Completion, latestBlockedTasks, nextStepsFor, parseChainReport, parseChainReportForChain } from '../../src/domain/im-message.js';
 
 const messageStores = new WeakMap<KanbanService, FileEventStore>();
 let messageChainSequence = 0;
@@ -275,8 +275,8 @@ describe('parseChainReportForChain（report 形状与链版本无关）', () => 
   });
 });
 
-describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
-  it('阻塞消息：卡+原因+专用建议+取证路径', async () => {
+describe('buildBlockMessage / latestBlockedTasks / nextStepsFor', () => {
+  it('阻塞消息：卡+原因+进度+用户下一步，不含内部排查与取证路径', async () => {
     const { svc, dir } = await freshChain();
     try {
       const chain2 = await seedMessageChain(svc, '【需求】阻塞链');
@@ -287,12 +287,16 @@ describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
       await svc.blockTask(t.id, 'kb-insufficient: 知识不足', 'p', { boundTaskId: t.id });
       await svc.blockChain(chain2.id, '[create-failed] 阶段 p 连续 3 轮建卡未产生期望卡，已自动重试 3 次');
       const state = await svc.snapshot();
-      const msg = buildBlockMessage(state, chain2.id, '[create-failed] 阶段 p 连续 3 轮建卡未产生期望卡，已自动重试 3 次', '/storages/kanban');
+      const msg = buildBlockMessage(state, chain2.id, '[create-failed] 阶段 p 连续 3 轮建卡未产生期望卡，已自动重试 3 次');
       expect(msg).toContain(`【交付阻塞】【需求】阻塞链（${chain2.id}）`);
       expect(msg).toContain('- p 卡：kb-insufficient: 知识不足');
       expect(msg).toContain('> [create-failed]');
-      expect(msg).toContain('roles.models.v');
-      expect(msg).toContain('/storages/kanban/events.jsonl');
+      expect(msg).toContain('**下一步**');
+      // The user channel carries the business fact, the option and the
+      // consequence. Internal diagnostics stay in the audit.
+      expect(msg).not.toContain('roles.models.v');
+      expect(msg).not.toContain('events.jsonl');
+      expect(msg).not.toContain('dispatcher.log');
       // 链上有 1 张 p 卡（blocked）→ 已完成 0/1
       expect(msg).toContain('**已完成**：0/1 卡');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -306,9 +310,10 @@ describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
       await svc.snapshot();
       await svc.blockChain(chain2.id, '[stall-watchdog] phase=p 持续无进展，重唤醒 3 次未建卡');
       const state = await svc.snapshot();
-      const msg = buildBlockMessage(state, chain2.id, '[stall-watchdog] phase=p 持续无进展', '/s');
+      const msg = buildBlockMessage(state, chain2.id, '[stall-watchdog] phase=p 持续无进展');
       expect(msg).toContain('无（链级停滞，见阻塞原因）');
-      expect(msg).toContain('orchestration.json 的 phase');
+      expect(msg).not.toContain('orchestration.json');
+      expect(msg).toContain('**下一步**');
       // 该链未建任何卡 → 无「已完成」行（避免 0/0 噪声）
       expect(msg).not.toContain('**已完成**');
     } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -327,8 +332,9 @@ describe('buildBlockMessage / latestBlockedTasks / suggestionsFor', () => {
     expect(latestBlockedTasks(events, tasks, 'c9')).toEqual([{ id: 't1', title: '卡一', reason: '最新原因' }]);
     // The guidance names the real recovery entries: the chain-level reopen and
     // the four card-level dispositions. Deleting the chain is not a recovery.
-    expect(suggestionsFor('未知原因 xyz')).toContain('GUI 打开该链逐卡核对状态；链级恢复 = kanban_reopen_chain，卡级恢复 = 对该卡的四项处置');
-    expect(suggestionsFor('未知原因 xyz').join('\n')).not.toContain('删链重跑');
-    expect(suggestionsFor('... [stall-watchdog] ...').length).toBeGreaterThan(0);
+    expect(nextStepsFor('未知原因 xyz')).toContain('链已阻塞且系统无法自行恢复：在看板逐卡核对当前状态后恢复该链（链级恢复 = kanban_reopen_chain）。');
+    expect(nextStepsFor('未知原因 xyz').join('\n')).not.toContain('删链重跑');
+    expect(nextStepsFor('未知原因 xyz').join('\n')).not.toContain('events.jsonl');
+    expect(nextStepsFor('... [stall-watchdog] ...').length).toBeGreaterThan(0);
   });
 });
