@@ -1,8 +1,18 @@
-import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, RiskInput, PtDecision, RepoBinding } from './execution-contract.js';
+import type { OperationResult, PolicyBody, PlanBody, Versioned, ContractIndex, ResolvedContract, RunRecord, CodeState, RiskInput, PtDecision, RiskKey, RepoBinding } from './execution-contract.js';
 export declare function executionSourceIssue(ref: string, repos: readonly string[], selected: number): string | null;
 export declare function canonicalExecutionSourceRefs(refs: readonly string[], repoDir?: string): string[];
 export declare function validatePolicy(raw: unknown): OperationResult<PolicyBody>;
 export declare function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody>;
+export declare function validateProposedPlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody>;
+export declare function commandSelectionFiles(items: PlanBody['items'], repoIndex?: number): string[];
+export declare function repositorySnapshotFiles(items: PlanBody['items'], policy: PolicyBody, repoIndex: number): string[];
+export declare function greenSelectionIssue(items: PlanBody['items'], policy?: PolicyBody, itemId?: string): {
+    index: number;
+    id: string;
+    field: string;
+    code: string;
+    nextAction: string;
+} | null;
 export declare function resolveContract(index: ContractIndex, chainId: string): OperationResult<ResolvedContract>;
 export type BranchSemantics = {
     targetBranch: string;
@@ -60,8 +70,12 @@ export declare function closeoutBinding(repoDir: string, worktreeDir: string, de
 };
 /** The argv actually executed: the declared runner followed by its arguments. */
 export declare function executionArgv(runner: string | null, argv: readonly string[]): string[];
+/** Empty discovery denotes a complete, file-independent command only. */
+export declare function greenSelectionMode(item: PlanBody['items'][number]): 'files' | 'patterns' | 'command' | 'invalid';
 export declare function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded?: readonly string[]): string[];
 /** The approved argv forms of one plan item: the declared tokens and the executed form. */
 export declare function approvedArgvForms(item: PlanBody['items'][number], policy: PolicyBody): string[][];
 export declare function evidenceApplicability(run: RunRecord, current: ResolvedContract, code: CodeState): 'applicable' | 'stale' | 'needs-analysis';
+/** The risk categories every P declaration must cover exactly once. */
+export declare const PT_RISK_KEYS: readonly RiskKey[];
 export declare function evaluatePtRisk(input: RiskInput): OperationResult<PtDecision>;

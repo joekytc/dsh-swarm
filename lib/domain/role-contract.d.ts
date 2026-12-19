@@ -1,4 +1,5 @@
 import type { DeliveryContext, DeliveryItemCoverage } from './delivery-contract.js';
+import { greenSelectionIssue } from './contract-policy.js';
 import { type PublicationRecord, type Ref } from './execution-contract.js';
 import type { KanbanEvent } from './types.js';
 export { DT_ACCEPTANCE_VERDICTS } from './review-result-validation.js';
@@ -178,6 +179,7 @@ export interface RoleDeliveryCurrentTarget {
     codeDigest: string | null;
 }
 export interface RoleDeliveryContext extends DeliveryContext {
+    selectionIssue?: ReturnType<typeof greenSelectionIssue>;
     currentTarget?: RoleDeliveryCurrentTarget;
     roleBindings?: readonly RoleContractBinding[];
     /** Trusted current policy/gaps exposed to descriptor rules; never inferred from the delivery. */

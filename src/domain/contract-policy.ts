@@ -335,6 +335,49 @@ export function validatePlan(raw: unknown, policy: Versioned<PolicyBody>): Opera
  return { ok: true, value: plan };
 }
 
+// New proposals must be executable; replay still accepts the historical plan shape.
+export function validateProposedPlan(raw: unknown, policy: Versioned<PolicyBody>): OperationResult<PlanBody> {
+ const validated = validatePlan(raw, policy);
+ if (!validated.ok) return validated;
+ const issue = greenSelectionIssue(validated.value.items, policy.body);
+ if (!issue) return validated;
+ return { ok: false, kind: 'correctable', code: 'invalid-plan', paths: [`items[${issue.index}].${issue.field}`],
+   evidenceRefs: [], nextAction: issue.nextAction };
+}
+
+export function commandSelectionFiles(items: PlanBody['items'], repoIndex = 0): string[] {
+ return [...new Set(items.flatMap(item => (item.repoIndex ?? 0) === repoIndex
+   && item.method === 'automated' && item.selection.kind === 'files' ? item.selection.values : []))].sort();
+}
+
+export function repositorySnapshotFiles(items: PlanBody['items'], policy: PolicyBody, repoIndex: number): string[] {
+ const refs = items.filter(item => (item.repoIndex ?? 0) === repoIndex).flatMap(item => item.sourceRefs);
+ return [...canonicalExecutionSourceRefs(refs, approvedRepoBindings(policy)[repoIndex]?.repoDir),
+   ...(repoIndex === 0 ? policy.exactFiles : [])];
+}
+
+export function greenSelectionIssue(items: PlanBody['items'], policy?: PolicyBody, itemId?: string) {
+ for (const [index, item] of items.entries()) {
+  if (item.method !== 'automated' || (itemId !== undefined && item.id !== itemId)) continue;
+  const mode = greenSelectionMode(item);
+  if (mode === 'invalid') return { index, id: item.id, field: 'selection', code: 'green-selection-empty-pattern',
+    nextAction: 'Request a plan correction with non-empty approved patterns. Empty discovery requires a complete independent command without file placeholders.' };
+  if (mode === 'command' && policy) {
+   const required = policy.runnerConstraints.filter((_, position) => policy.runnerConstraintKinds?.[position] !== 'project-recommendation');
+   if (required.length && !hasBoundArgv(item, required)) return {
+    index, id: item.id, field: 'argv', code: 'green-command-not-approved',
+    nextAction: 'Use the exact runner and command bound by the required policy. Ask the owner to review any change of verification scope.',
+   };
+  }
+  if (mode === 'command' && policy && !commandSelectionFiles(items, item.repoIndex).length
+    && !repositorySnapshotFiles(items, policy, item.repoIndex ?? 0).length) {
+   return { index, id: item.id, field: 'sourceRefs', code: 'green-selection-unbound',
+     nextAction: `Bind a real source path or automated files selection in repoIndex=${item.repoIndex ?? 0}. For an adopted plan, request a scope amendment via kanban_request_tdd_revision with recorded D evidence, or report missing evidence to the owner. Retry after adoption.` };
+  }
+ }
+ return null;
+}
+
 function executionDirectory(worktreeDir: string, cwd: string): string {
  const parts: string[] = [];
  for (const part of `${worktreeDir}/${cwd}`.split('/')) {
@@ -479,14 +522,28 @@ export function executionArgv(runner: string | null, argv: readonly string[]): s
   return [runner, ...argv];
 }
 
+/** Empty discovery denotes a complete, file-independent command only. */
+export function greenSelectionMode(item: PlanBody['items'][number]): 'files' | 'patterns' | 'command' | 'invalid' {
+  if (item.selection.kind === 'files') return 'files';
+  if (item.selection.values.length) return 'patterns';
+  if (item.selection.kind === 'discovery' && item.method === 'automated' && item.verificationType === 'command'
+    && item.argv[0]?.trim() && !item.argv[0].trimStart().startsWith('-')
+    && !(item.argv.length === 1 && item.argv[0] === item.runner)
+    && !item.argv.some(arg => /\{testFiles?\}/.test(arg))) return 'command';
+  return 'invalid';
+}
+
 // The planning policy explicitly records the full argv independently of
 // the human-readable runner label. Match before expanding file arguments.
-export function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded = item.argv): string[] {
+function hasBoundArgv(item: PlanBody['items'][number], constraints: readonly string[]): boolean {
   const prefix = 'runner=' + item.runner + '; source=';
   const suffix = '; command=' + JSON.stringify(item.argv);
-  const bound = policy.runnerConstraints.some(rule => rule.startsWith(prefix) && rule.endsWith(suffix)
+  return constraints.some(rule => rule.startsWith(prefix) && rule.endsWith(suffix)
     && rule.length > prefix.length + suffix.length);
-  return bound ? [...expanded] : executionArgv(item.runner, expanded);
+}
+
+export function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded = item.argv): string[] {
+  return hasBoundArgv(item, policy.runnerConstraints) || greenSelectionMode(item) === 'command' ? [...expanded] : executionArgv(item.runner, expanded);
 }
 
 /** The approved argv forms of one plan item: the declared tokens and the executed form. */
@@ -513,12 +570,13 @@ export function evidenceApplicability(run: RunRecord, current: ResolvedContract,
  return 'applicable';
 }
 
-const riskKeys: readonly RiskKey[] = [
+/** The risk categories every P declaration must cover exactly once. */
+export const PT_RISK_KEYS: readonly RiskKey[] = [
  'security-data', 'shared-contract', 'state-concurrency',
  'runtime-impact', 'unit-coupling', 'verification',
 ];
 const riskItemShape = shape({
- key: value => typeof value === 'string' && riskKeys.includes(value as RiskKey),
+ key: value => typeof value === 'string' && PT_RISK_KEYS.includes(value as RiskKey),
  status: value => value === 'hit' || value === 'clear' || value === 'unknown',
  materialUnknown: bool,
  basisRefs: list(value => typeof value === 'string'),
@@ -554,14 +612,19 @@ function riskInputError(path: string, kind: 'correctable' | 'needs-evidence' = '
 
 export function evaluatePtRisk(input: RiskInput): OperationResult<PtDecision> {
  try { canonicalDigest(input); } catch { return riskInputError('$'); }
+  // The category coverage is judged before the shape: a declaration that does
+  // not name every category once is incomplete whatever else it declares, and
+  // the descriptor reports that one verdict instead of a shape error.
+  const rawItems = input && typeof input === 'object' && Array.isArray(input.items) ? input.items : [];
+  const rawKeys = rawItems.flatMap(item => item && typeof item === 'object' && !Array.isArray(item)
+    && typeof (item as { key?: unknown }).key === 'string' ? [(item as { key: string }).key] : []);
+  if (rawKeys.length !== PT_RISK_KEYS.length || new Set(rawKeys).size !== rawKeys.length
+    || PT_RISK_KEYS.some(key => !rawKeys.includes(key))) {
+    return riskInputError('items');
+  }
  if (!riskInputShape(input)) return riskInputError('$');
 
  const declared = input as RiskInput;
- if (declared.items.length !== riskKeys.length || !unique(declared.items.map(item => item.key))) {
-  return riskInputError('items');
- }
- if (riskKeys.some(key => !declared.items.some(item => item.key === key))) return riskInputError('items');
-
  for (const [index, item] of declared.items.entries()) {
   if (!item.basisRefs.length || item.basisRefs.some(ref => !text(ref))) {
    return riskInputError(`items[${index}].basisRefs`, 'needs-evidence');
