@@ -38,12 +38,12 @@ export declare class KanbanProvider extends Service {
         taskId: string;
         candidateId: string;
     }): boolean;
-    private verifyCurrentContractInputs;
     verifyCompletedW3Publication(state: BoardState, taskId: string, readPage: (pagePath: string) => Promise<{
         path: string;
         rawMd: string;
     }>): Promise<boolean>;
     readCloseoutReviewArtifact(ref: import('../domain/execution-contract.js').ArtifactRef): Promise<unknown>;
+    private verifyCompletionRuns;
     private verifyCompletionContractInputs;
     /** Inject the same reviewed artifact store used by planning; absence remains fail-closed. */
     setContractArtifactStore(store: ContractArtifactStore): void;
@@ -57,6 +57,7 @@ export declare class KanbanProvider extends Service {
      * every tool still refuses a caller that is not the bound role.
      */
     installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
+    private prepareGreenBatch;
     private evaluateGateV2;
     /**
      * Deliver a docs-only plan item without a command run.
@@ -68,7 +69,6 @@ export declare class KanbanProvider extends Service {
      * verification record — it never claims that a command ran.
      */
     private evaluateDocsOnlyGate;
-    private contractFailureCount;
     /**
      * The trusted changed-file scope of this round.
      *

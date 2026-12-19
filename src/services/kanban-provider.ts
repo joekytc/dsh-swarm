@@ -26,10 +26,11 @@ import {
   type PlanBody,
   type PolicyBody,
   type Ref,
+  type RunRequest,
   type RunRecord,
   type Versioned,
 } from '../domain/execution-contract.js';
-import { approvedRepoBindings, resolveContract } from '../domain/contract-policy.js';
+import { approvedRepoBindings, commandSelectionFiles, greenSelectionIssue, greenSelectionMode, resolveContract } from '../domain/contract-policy.js';
 import { currentReviewDeliveryCommit, latestGreenEvidence, reviewDeliveryTarget, selectCurrentReviewEvidence } from '../domain/current-review-evidence.js';
 import type { KanbanConfig } from '../config.js';
 import type { ConfigProvider } from './config-provider.js';
@@ -94,15 +95,7 @@ export class KanbanProvider extends Service {
     this.service.setContractArtifactStore(this.runtimeContractArtifacts ?? null);
     this.service.setGreenFailureLimit(configProvider.getEffective().gates?.maxTrueGreenFailures ?? 5);
     this.installReviewCompletionPreflight();
-    this.service.setGateV2CompletionHook(async (guard) => {
-      if (guard.runRefs.length === 0) return true;
-      const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
-      if (runs.some(run => !run)) return false;
-      for (const run of runs) {
-        if (!run || !await this.verifyCompletionContractInputs(run)) return false;
-      }
-      return true;
-    });
+    this.service.setGateV2CompletionHook(guard => this.verifyCompletionRuns(guard.runRefs, guard.signal));
     // OpenSpec checklist 生命周期闸装配：D/DT/W3 complete 前只读核对真实 tasks.md。
     // 执行目录：D=自身 handoff worktree_dir；DT/W3=语义父 D(execute) 卡的 worktree_dir（evidence-replay 同口径）。
     // 合同 tasksPath 是 P 主工作目录绝对源路径，执行副本 = 执行目录下同相对路径；D 普通轮证明逐 ref [ ]→[x]；关联返工证明修复提交，复审核对同组 refs resolved。
@@ -170,20 +163,6 @@ export class KanbanProvider extends Service {
     return notifyRevisionApprovalOwner(agents, chain.ownerSessionId, input);
   }
 
-  private async verifyCurrentContractInputs(run: RunRecord): Promise<boolean> {
-    const execution = await this.contractExecutionForTool({
-      taskId: run.taskId,
-      sessionId: run.sessionId,
-      agentCwd: run.before.worktreeDir,
-      action: 'd-gate',
-    });
-    try {
-      return await execution.verifyCurrentInputs(run);
-    } finally {
-      await execution.dispose();
-    }
-  }
-
   async verifyCompletedW3Publication(
     state: BoardState, taskId: string,
     readPage: (pagePath: string) => Promise<{ path: string; rawMd: string }>,
@@ -200,7 +179,17 @@ export class KanbanProvider extends Service {
     return store.readJson(ref);
   }
 
-  private async verifyCompletionContractInputs(run: RunRecord): Promise<boolean> {
+  private async verifyCompletionRuns(runRefs: readonly string[], signal?: AbortSignal): Promise<boolean> {
+    const contracts = this.service.snapshotSync().contracts;
+    const runs = runRefs.map(ref => contracts?.runs.get(ref));
+    if (runs.some(run => !run)) return false;
+    for (const run of runs) {
+      if (signal?.aborted || !run || !await this.verifyCompletionContractInputs(run, signal)) return false;
+    }
+    return !signal?.aborted;
+  }
+
+  private async verifyCompletionContractInputs(run: RunRecord, signal?: AbortSignal): Promise<boolean> {
     const execution = await this.contractExecutionForTool({
       taskId: run.taskId,
       sessionId: run.sessionId,
@@ -208,7 +197,7 @@ export class KanbanProvider extends Service {
       action: 'd-gate',
     });
     try {
-      return await execution.verifyCompletionSnapshot(run);
+      return signal ? await execution.verifyCompletionSnapshot(run, signal) : await execution.verifyCompletionSnapshot(run);
     } finally {
       await execution.dispose();
     }
@@ -294,19 +283,7 @@ export class KanbanProvider extends Service {
       }
       for (const run of selected.runs) {
         try {
-          const execution = await this.contractExecutionForTool({
-            taskId: run.taskId,
-            sessionId: run.sessionId,
-            agentCwd: run.before.worktreeDir,
-            action: 'd-gate',
-          });
-          let valid = false;
-          try {
-            valid = await execution.verifyCompletionSnapshot(run);
-          } finally {
-            await execution.dispose();
-          }
-          if (!valid) {
+          if (!await this.verifyCompletionContractInputs(run)) {
             return {
               ok: false,
               kind: 'needs-evidence',
@@ -370,11 +347,13 @@ export class KanbanProvider extends Service {
     for (const tool of contractTools) registerScopedToolIdempotent(agentCtx, registry, brandScopedTool(tool as object, { role, taskId }));
   }
 
-  private async evaluateGateV2(
+  private async prepareGreenBatch(
     task: Task,
     context: GateV2HookContext,
     handoff?: Handoff,
-  ): Promise<GateV2HookResult> {
+  ): Promise<GateV2HookResult | { batch: PreparedGreen[] } | {
+    docs: true; policy: Versioned<PolicyBody>; plan: Versioned<PlanBody>; deliveries: GateDelivery[];
+  }> {
     const state = this.service.snapshotSync();
     const contracts = state.contracts;
     const resolved = contracts ? resolveContract(contracts, task.chainId) : null;
@@ -402,13 +381,16 @@ export class KanbanProvider extends Service {
         nextAction: 'Submit each approved repository in order with its current D anchor, branch and commit',
       } };
     }
-    const automated = resolved.value.plan.body.items.filter(item => item.method === 'automated');
+    const items = resolved.value.plan.body.items;
+    const issue = greenSelectionIssue(items, resolved.value.policy.body);
+    if (issue) return { run: null, outcome: {
+      ok: false, kind: 'correctable', code: issue.code, paths: [`${issue.id}.${issue.field}`],
+      evidenceRefs: [], nextAction: issue.nextAction,
+    } };
+    const automated = items.filter(item => item.method === 'automated');
     if (automated.length === 0) {
-      return this.evaluateDocsOnlyGate(task, context, resolved.value.policy, resolved.value.plan, deliveries);
+      return { docs: true, policy: resolved.value.policy, plan: resolved.value.plan, deliveries };
     }
-    const runRefs: string[] = [];
-    const semanticUnknowns: string[] = [];
-    let lastRun: RunRecord | null = null;
     const methodSourcesByItem = new Map<string, string>();
     const tdd = handoff?.metadata?.['tdd'];
     const tddItems = tdd && typeof tdd === 'object' && !Array.isArray(tdd)
@@ -423,8 +405,7 @@ export class KanbanProvider extends Service {
       }
     }
     const latestByItem = latestGreenEvidence(contracts!, task, context.policyRef, context.planRef);
-    const preparedRuns = new Map<string, RunRecord>();
-    const requestedSelections = new Map<string, readonly string[]>();
+    const batch: PreparedGreen[] = [];
     for (const item of automated) {
       const delivery = deliveries[item.repoIndex ?? 0]!;
       const verifyStarted = performance.now();
@@ -444,7 +425,7 @@ export class KanbanProvider extends Service {
           verifyMs: performance.now() - verifyStarted });
       }
       if (verified) {
-        preparedRuns.set(item.id, prior);
+        batch.push({ item, delivery, run: prior });
         continue;
       }
       for (const obligationId of item.obligationIds) {
@@ -490,27 +471,37 @@ export class KanbanProvider extends Service {
         }
         requestedSelection = discovered.files;
       }
-      requestedSelections.set(item.id, requestedSelection);
+      const methodSourceRef = methodSourcesByItem.get(item.id);
+      batch.push({ item, delivery, run: null, request: {
+        requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, delivery.commitHash),
+        chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
+        expectedPolicyRef: resolved.value.policy.ref, expectedPlanRef: resolved.value.plan.ref,
+        selectedFiles: requestedSelection,
+        ...(methodSourceRef === undefined ? {} : { methodSourceRef }),
+      } });
     }
-    for (const item of automated) {
-      const delivery = deliveries[item.repoIndex ?? 0]!;
-      let run = preparedRuns.get(item.id);
-      if (!run) {
-        const requestedSelection = requestedSelections.get(item.id) ?? item.selection.values;
+    return { batch };
+  }
+
+  private async evaluateGateV2(task: Task, context: GateV2HookContext, handoff?: Handoff): Promise<GateV2HookResult> {
+    const prepared = await this.prepareGreenBatch(task, context, handoff);
+    if ('outcome' in prepared) return prepared;
+    if ('docs' in prepared) return this.evaluateDocsOnlyGate(task, context, prepared.policy, prepared.plan, prepared.deliveries);
+    const runRefs: string[] = [];
+    const semanticUnknowns: string[] = [];
+    let lastRun: RunRecord | null = null;
+    for (const entry of prepared.batch) {
+      const { item, delivery } = entry;
+      let run: RunRecord;
+      if (entry.run) run = entry.run;
+      else {
         const execution = await this.contractExecutionForTool({
           taskId: task.id, sessionId: context.sessionId,
           agentCwd: delivery.worktreeDir, action: 'd-gate',
         });
         let result;
         try {
-          result = await execution.run({
-            requestId: nextGreenRequestId(contracts!, task.id, resolved.value.policy.ref, resolved.value.plan.ref, item.id, delivery.commitHash),
-            chainId: task.chainId, taskId: task.id, itemId: item.id, origin: 'd-gate',
-            expectedPolicyRef: resolved.value.policy.ref,
-            expectedPlanRef: resolved.value.plan.ref,
-            selectedFiles: requestedSelection,
-            ...(methodSourcesByItem.has(item.id) ? { methodSourceRef: methodSourcesByItem.get(item.id)! } : {}),
-          });
+          result = await execution.run(entry.request);
         } finally {
           await execution.dispose();
         }
@@ -518,7 +509,7 @@ export class KanbanProvider extends Service {
         run = result.value;
       }
       const latest = this.service.snapshotSync().contracts;
-      const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run!.id);
+      const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run.id);
       if (!assessment) {
         return { run, outcome: {
           ok: false, kind: 'needs-evidence', code: 'run-assessment-unavailable',
@@ -576,14 +567,7 @@ export class KanbanProvider extends Service {
     }
     return { run: lastRun, outcome: {
       kind: 'ready-for-dt', runRefs, semanticUnknowns,
-      completionGuard: async guard => {
-        const runs = guard.runRefs.map(runRef => this.service.snapshotSync().contracts?.runs.get(runRef));
-        if (runs.some(run => !run)) return false;
-        for (const run of runs) {
-          if (!run || !await this.verifyCompletionContractInputs(run)) return false;
-        }
-        return true;
-      },
+      completionGuard: guard => this.verifyCompletionRuns(guard.runRefs, guard.signal),
     } };
   }
 
@@ -721,10 +705,6 @@ export class KanbanProvider extends Service {
     } };
   }
 
-  private contractFailureCount(chainId: string, obligationId: string): number {
-    return this.service.currentGreenFailureBudget(chainId, obligationId)?.count ?? 0;
-  }
-
   /**
    * The trusted changed-file scope of this round.
    *
@@ -830,6 +810,8 @@ export class KanbanProvider extends Service {
 
 
 type GateDelivery = Pick<GateV2HookContext, 'worktreeDir' | 'branch' | 'commitHash'> & { repo: PolicyBody['repo'] };
+type PreparedGreen = { item: PlanBody['items'][number]; delivery: GateDelivery }
+  & ({ run: RunRecord } | { run: null; request: RunRequest });
 
 /**
  * Resolve the delivery candidate for every approved repository.
@@ -910,7 +892,6 @@ async function discoverContractSelection(
   worktreeDir: string,
   patterns: readonly string[],
 ): Promise<{ ok: true; files: readonly string[] } | { ok: false; code: string }> {
-  if (!patterns.length) return { ok: false, code: 'green-selection-empty-pattern' };
   let root: string;
   try { root = await realpath(worktreeDir); } catch { return { ok: false, code: 'green-selection-worktree-unavailable' }; }
   const found = new Set<string>();
