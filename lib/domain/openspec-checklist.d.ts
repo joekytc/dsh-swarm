@@ -43,5 +43,4 @@ export declare function checklistProgress(items: readonly ChecklistItem[]): Chec
 /** 绑定提交 diff 中从 [ ] 变为 [x] 的 ref 集合（CRLF 已归一，ref 边界精确匹配）。 */
 export declare function flippedChecklistRefs(diff: string): string[];
 export declare function resolveChainChecklistContract(state: BoardState, chainId: string): ResolvedChecklistContract;
-export declare const validateChecklistContract: typeof validateOpenSpecChecklistContractV1;
 export declare function resolveChecklistContract(input: unknown): ResolvedChecklistContract;

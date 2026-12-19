@@ -112,7 +112,6 @@ export declare function missingPtDecisionKeys(handoff: Handoff | undefined): str
  *  命名空间格式校验（防 LLM 自造路径/拼错层级）——未提供则仅非空校验（兼容旧调用/测试）。 */
 export declare function missingDeliveryKeys(assignee: Role, mode: TaskMode, handoff: Handoff | undefined, kbUrlBase?: string): string[];
 export declare function missingChecklistContractKeys(chain: Chain, handoff: Handoff | undefined): string[];
-export declare function hasRequiredDelivery(assignee: Role, mode: TaskMode, handoff: Handoff | undefined): boolean;
 export interface GitDelivery {
     commitHash: string;
     branch: string;

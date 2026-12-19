@@ -250,13 +250,6 @@ export type RunAssessment = Readonly<{
  * such an item unverifiable forever.
  */
 export declare function expectedAssessmentCategories(verificationType: 'test' | 'command' | undefined): readonly RunAssessment['category'][];
-/**
- * The assessment category that certifies one adopted verification item.
- *
- * Prefer {@link expectedAssessmentCategories}: an untyped item accepts either
- * certifying category, so a single-value comparison rejects valid evidence.
- */
-export declare function expectedAssessmentCategory(verificationType: 'test' | 'command' | undefined): RunAssessment['category'];
 /** Whether one assessment category certifies the item's declared verification type. */
 export declare function certifiesAssessmentCategory(verificationType: 'test' | 'command' | undefined, category: RunAssessment['category']): boolean;
 export type OperationResult<T> = {

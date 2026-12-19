@@ -43,13 +43,6 @@ export function isTemporaryChecklistRef(ref: string, root: string): boolean {
   return ref.startsWith(root + '/') && /^[A-Za-z0-9_-]+\.md$/.test(ref.slice(root.length + 1));
 }
 
-export function isChecklistRef(ref: string, pagePrefix = 'projects/'): boolean {
-  if (ref.includes('\\') || ref.includes('\0') || ref.split('/').some(part => !part || part === '.' || part === '..')) return false;
-  const normalized = ref.startsWith(pagePrefix) ? ref : ref.startsWith('projects/') ? ref : null;
-  if (!normalized) return false;
-  return /^projects\/[a-z0-9-]+\/checklists\/[^/]+$/.test(normalized);
-}
-
 export function isRepoChecklistRef(ref: string, repoSlug: string, pagePrefix = 'projects/'): boolean {
   if (!/^[a-z0-9-]+$/.test(repoSlug)) return false;
   const normalized = ref.startsWith(pagePrefix) ? 'projects/' + ref.slice(pagePrefix.length) : ref;

@@ -23,4 +23,3 @@ export declare function classifyGitInvocation(argv: string[], opts?: {
     allowWorktreeAdd?: boolean;
     reviewOnly?: boolean;
 }): GitVerdict;
-export declare function gitVerbFromArgv(argv: string[]): string | null;

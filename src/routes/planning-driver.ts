@@ -1,6 +1,6 @@
 import { KanbanService } from '../domain/kanban-service.js';
 import { parsePrefix } from './prefix-router.js';
-import type { SpecCard, SpecCardAttachment } from '../domain/types.js';
+import type { SpecCard } from '../domain/types.js';
 import { DEFAULT_PREFIX_ROUTES, type PrefixRoutes } from '../config.js';
 
 /** 阶段 0 规划引导：命令串从 config 派生，/openspec: 改名时文案自动跟随。
@@ -55,15 +55,6 @@ export function validateSpecCardForApproval(card: SpecCard): string[] {
   if (typeof s.out_of_scope !== 'string' || !s.out_of_scope.trim()) missing.push('out_of_scope');
   if (!card.attachments.some((a) => a.kind === 'file-prefetch')) missing.push('attachments:file-prefetch');
   return missing;
-}
-
-export function buildPlanningContext(chainId: string, card: SpecCard, attachments: SpecCardAttachment[], routes: PrefixRoutes = DEFAULT_PREFIX_ROUTES): string {
-  return [
-    `# 规划上下文 chain=${chainId} specCard=${card.id}`,
-    buildPlanningGuidance(routes),
-    `## 当前规格卡\n${JSON.stringify(card.sections, null, 2)}`,
-    `## 仓库事实附件\n${attachments.map((a) => `${a.name}: ${a.ref}`).join('\n') || '(无)'}`,
-  ].join('\n\n');
 }
 
 export async function approveIfReady(

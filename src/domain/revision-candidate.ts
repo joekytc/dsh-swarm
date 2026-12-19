@@ -32,11 +32,6 @@ function runnerMethodShape(plan: PlanBody): string {
   });
 }
 
-export function isRunnerOnlyPlanChange(current: PlanBody, candidate: PlanBody): boolean {
-  return canonicalDigest(current) !== canonicalDigest(candidate)
-    && runnerMethodShape(current) === runnerMethodShape(candidate);
-}
-
 function policyExceptRunnerConstraints(policy: PolicyBody): string {
   const stable = { ...policy } as Record<string, unknown>;
   delete stable['runnerConstraints'];

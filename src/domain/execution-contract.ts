@@ -170,18 +170,6 @@ export function expectedAssessmentCategories(
   return ['satisfied', 'command-completed'];
 }
 
-/**
- * The assessment category that certifies one adopted verification item.
- *
- * Prefer {@link expectedAssessmentCategories}: an untyped item accepts either
- * certifying category, so a single-value comparison rejects valid evidence.
- */
-export function expectedAssessmentCategory(
-  verificationType: 'test' | 'command' | undefined,
-): RunAssessment['category'] {
-  return verificationType === 'command' ? 'command-completed' : 'satisfied';
-}
-
 /** Whether one assessment category certifies the item's declared verification type. */
 export function certifiesAssessmentCategory(
   verificationType: 'test' | 'command' | undefined,

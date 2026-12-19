@@ -649,10 +649,6 @@ export function missingChecklistContractKeys(chain: Chain, handoff: Handoff | un
   return result.ok ? [] : result.errors;
 }
 
-export function hasRequiredDelivery(assignee: Role, mode: TaskMode, handoff: Handoff | undefined): boolean {
-  return missingDeliveryKeys(assignee, mode, handoff).length === 0;
-}
-
 export interface GitDelivery {
   commitHash: string;
   branch: string;

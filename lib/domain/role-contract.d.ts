@@ -276,7 +276,6 @@ export interface DeliveryDescriptor {
 }
 /** 交付对象相对 handoff 的挂载位置。 */
 export type DeliveryMount = 'metadata';
-export declare const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema;
 /** Descriptor-bound P validation shared by completion tooling and production receivers. */
 export declare function validatePDeliveryAgainstDescriptor(payload: unknown, context: RoleDeliveryContext): string[];
 /** The W completion receipt must describe the publication recorded by the trusted writer. */

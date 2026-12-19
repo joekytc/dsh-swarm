@@ -226,8 +226,6 @@ export interface AcceptanceConfirmation {
     confirmation: string;
     source?: AcceptanceHumanSource;
 }
-/** 审计事件不是状态转换（不改变 Chain 状态，见 state-machine.ts）。 */
-export declare const isAuditEventKind: (kind: EventKind) => boolean;
 export interface KanbanEvent {
     seq: number;
     chainId: string;

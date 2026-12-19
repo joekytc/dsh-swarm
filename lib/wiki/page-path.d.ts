@@ -4,7 +4,6 @@ export declare const KB_PAGE_NAMESPACES_HINT = "projects/<repoSlug>/checklists/\
 export declare function buildChecklistSlug(name: string): string;
 export declare function checklistTitleFileName(title: string): string;
 export declare function isTemporaryChecklistRef(ref: string, root: string): boolean;
-export declare function isChecklistRef(ref: string, pagePrefix?: string): boolean;
 export declare function isRepoChecklistRef(ref: string, repoSlug: string, pagePrefix?: string): boolean;
 export declare function isAllowedWikiPagePath(pagePath: string, pagePrefix?: string): boolean;
 /** Remote evidence paths must use an allowed namespace under the captured repository. */

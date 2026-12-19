@@ -329,9 +329,6 @@ const object = (
   required: readonly string[] = Object.keys(properties),
 ): RoleDeliverySchema => ({ type: 'object', properties, required, additionalProperties: false });
 
-export const PT_NESTED_REVIEW_PAGE_SCHEMA: RoleDeliverySchema = PT_REVIEW_ARTIFACT_LOCATIONS
-  .find(location => location.completeKey === 'review_evidence.reviewPage')!.valueSchema;
-
 const refSchema = object({ id: text(1), revision: { type: 'integer' }, digest: text(1) });
 const artifactRefSchema = object({
   path: text(1),

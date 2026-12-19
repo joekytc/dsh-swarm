@@ -128,7 +128,6 @@ export function resolveChainChecklistContract(state: BoardState, chainId: string
   return result.ok ? { kind: 'v1', contract: result.value } : invalid(result.errors);
 }
 
-export const validateChecklistContract = validateOpenSpecChecklistContractV1;
 export function resolveChecklistContract(input: unknown): ResolvedChecklistContract {
   if (!isObject(input)) return { kind: 'absent' };
   const metadata = 'metadata' in input ? input.metadata : input;

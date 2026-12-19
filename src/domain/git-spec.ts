@@ -137,7 +137,3 @@ export function classifyGitInvocation(argv: string[], opts: { allowWorktreeAdd?:
   if (verb === 'worktree' && rest[0] === 'add') return { cls: opts.allowWorktreeAdd ? 'read' : 'unknown', verb, writeOutput: false };
   return { cls: 'unknown', verb, writeOutput: false };
 }
-
-export function gitVerbFromArgv(argv: string[]): string | null {
-  return classifyGitInvocation(argv).verb;
-}

@@ -38,21 +38,6 @@ export function userPresetsRoot(): string {
   return join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), '.agent-presets');
 }
 
-/** 上报已安装 preset id（用户目录与包内目录取并集，只读，不改安装语义）。 */
-export function listInstalledPresets(opts?: { dstRoot?: string; pkgDir?: string }): string[] {
-  const ids = new Set<string>();
-  for (const root of [opts?.dstRoot ?? userPresetsRoot(), opts?.pkgDir ?? packagePresetsDir()]) {
-    try {
-      for (const entry of readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory() && existsSync(join(root, entry.name, 'agent.cordis.yml'))) ids.add(entry.name);
-      }
-    } catch {
-      // 目录不可读：忽略该来源
-    }
-  }
-  return [...ids].sort();
-}
-
 /** 单条 preset 组合行（官方 PresetDefinition.plugins 行的结构面：cordis entry list）。 */
 export interface PresetPluginRow {
   readonly id?: string;

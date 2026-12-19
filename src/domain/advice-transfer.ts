@@ -5,9 +5,6 @@
  * rendered advice lines unchanged in the final `评审遗留建议` section.
  */
 
-/** The section heading the D card body must use for the transferred advice. */
-export const ADVICE_SECTION_HEADING = '## 评审遗留建议';
-
 interface AdviceSection {
   text: string;
   isFinal: boolean;

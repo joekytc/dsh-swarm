@@ -8,7 +8,7 @@
  * The path prefix has to be traceable to the current contract: there is no
  * loose whole-repo search.
  */
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 export interface ChecklistReferenceContext {
   /** The absolute path of the trusted tasks file of the current contract. */
@@ -152,11 +152,5 @@ export function normalizeChecklistReferences(
     refs.push(result.ref);
   }
   return { ok: true, refs };
-}
-
-/** The directory that holds the trusted tasks file; used to reject foreign paths. */
-export function checklistTasksDirectory(tasksPath: string): string {
-  const index = tasksPath.lastIndexOf(sep);
-  return index < 0 ? tasksPath : tasksPath.slice(0, index);
 }
 

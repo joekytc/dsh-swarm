@@ -43,5 +43,3 @@ export declare function normalizeChecklistReferences(raw: readonly unknown[], co
     reason: string;
     index: number;
 };
-/** The directory that holds the trusted tasks file; used to reject foreign paths. */
-export declare function checklistTasksDirectory(tasksPath: string): string;
