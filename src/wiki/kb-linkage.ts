@@ -74,8 +74,8 @@ function upsertLinkedBlock(content: string, header: string, lines: string[]): st
   if (idx === -1) return content.replace(/\n*$/, '\n\n') + block;
   // 替换旧区块：找到下一个二级标题或结尾
   const next = content.indexOf('\n## ', idx + '## 关联文档'.length);
-  const end = next === -1 ? content.length : next + 1;
-  return content.slice(0, idx) + block + '\n' + content.slice(end);
+  if (next === -1) return content.slice(0, idx) + block;
+  return content.slice(0, idx) + block + '\n' + content.slice(next + 1);
 }
 
 /**
@@ -114,11 +114,19 @@ export async function syncKbLinks(
   };
   const prefix = typeof pagePrefix === 'function' ? pagePrefix() : pagePrefix;
   const task = state.tasks.get(taskId);
-  if (!task || task.assignee !== 'w' || task.mode !== 'kb') {
+  if (!task) {
+    counts.skipped += 1;
+    return finish('unknown', `task not found: ${taskId}`);
+  }
+  if (task.assignee !== 'w' || task.mode !== 'kb') {
     counts.skipped += 1;
     return finish('success');
   }
   const checklistPath = resolveChecklistLinkPath(state, task, prefix);
+  if (!checklistPath) {
+    counts.skipped += 1;
+    return finish('success');
+  }
 
   // 链上已 done 的 W2/W3 页（含当前任务所属页）
   const pages = [...state.tasks.values()]
@@ -132,21 +140,27 @@ export async function syncKbLinks(
     }))
     .filter((p): p is { taskId: string; title: string; pagePath: string } =>
       p.pagePath !== null && isLinkablePagePath(p.pagePath, prefix));
-  if (pages.length === 0) {
+  if (!pages.some((p) => p.taskId === task.id)) {
     counts.skipped += 1;
-    return finish('success');
+    return finish('unknown', `current task page is unavailable: ${task.id}`);
   }
   let failure: string | null = null;
   let readFailure: string | null = null;
+  let unverified: string | null = null;
 
   // 1) 清单页：登记全部 W2/W3 页链接
-  if (checklistPath) {
+  {
     const cur = await tryRead(wiki, checklistPath);
     if (cur.content !== null) {
       const lines = pages.map((p) => linkLine(p.title, p.pagePath));
-      const error = await tryWrite(wiki, checklistPath, upsertLinkedBlock(cur.content, '需求完整链路', lines));
-      if (error) failure = error;
-      else counts.written += 1;
+      const next = upsertLinkedBlock(cur.content, '需求完整链路', lines);
+      if (next === cur.content) {
+        counts.existing += 1;
+      } else {
+        const error = await tryWrite(wiki, checklistPath, next);
+        if (error) failure = error;
+        else counts.written += 1;
+      }
     } else {
       readFailure = cur.error;
       counts.skipped += 1;
@@ -154,31 +168,30 @@ export async function syncKbLinks(
   }
 
   // 2) 每个 W2/W3 页：写回清单页链接
-  if (checklistPath) {
-    for (const p of pages) {
-      const cur = await tryRead(wiki, p.pagePath);
-      if (cur.content === null) {
-        readFailure = cur.error;
-        counts.skipped += 1;
-        continue;
-      }
-      const line = linkLine('需求清单', checklistPath);
-      if (containsLine(cur.content, line)) {
-        counts.existing += 1;
-        continue;
-      }
-      // 已盖章的发布页不可改写：回执摘要必须与落盘正文逐字一致。
-      // 清单页链接由发布路径在写入前随正文一起落盘，这里不再追加。
-      if (state.contracts?.publications.has(p.taskId)) {
-        counts.existing += 1;
-        continue;
-      }
-      const error = await tryWrite(wiki, p.pagePath, upsertLinkedBlock(cur.content, '需求清单', [line]));
-      if (error) failure = error;
-      else counts.written += 1;
+  for (const p of pages) {
+    const cur = await tryRead(wiki, p.pagePath);
+    if (cur.content === null) {
+      readFailure = cur.error;
+      counts.skipped += 1;
+      continue;
     }
+    const line = linkLine('需求清单', checklistPath);
+    if (containsLine(cur.content, line)) {
+      counts.existing += 1;
+      continue;
+    }
+    // 已盖章的发布页不可改写：回执摘要必须与落盘正文逐字一致。
+    // 清单页链接由发布路径在写入前随正文一起落盘，这里不再追加。
+    if (state.contracts?.publications.has(p.taskId)) {
+      unverified = `sealed publication page is missing checklist backlink: ${p.pagePath}`;
+      continue;
+    }
+    const error = await tryWrite(wiki, p.pagePath, upsertLinkedBlock(cur.content, '需求清单', [line]));
+    if (error) failure = error;
+    else counts.written += 1;
   }
   if (failure) return finish('failed', failure);
   if (readFailure) return finish('unknown', readFailure);
+  if (unverified) return finish('unknown', unverified);
   return finish('success');
 }

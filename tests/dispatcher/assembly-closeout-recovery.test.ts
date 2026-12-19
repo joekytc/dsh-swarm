@@ -10,12 +10,15 @@ import { ChainAuditor } from '../../src/dispatcher/chain-auditor.js';
 import * as proof from '../../src/dispatcher/merge-proof.js';
 import * as gate from '../../src/dispatcher/merge-gate.js';
 import * as publications from '../../src/services/contract-publication.js';
+import * as linkage from '../../src/wiki/kb-linkage.js';
+import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
 import { emptyRuntimeIndex } from '../../src/domain/runtime-execution.js';
 import type { BoardState, KanbanEvent } from '../../src/domain/types.js';
 import { createContractExecutionFixture } from '../helpers/contract-execution-fixture.js';
 
 const cleanups: (() => void)[] = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
 });
@@ -53,7 +56,9 @@ function fixture() {
   });
   const service = {
     snapshot: async () => state, setOnChainExecutionDone: vi.fn(), setOnTaskCompleted: vi.fn(),
-    settlePendingFinalizations: async () => ({}), auditWarning: vi.fn(),
+    snapshotSync: () => state,
+    pendingFinalizations: () => [...state.runtime.finalization.values()].filter(row => row.result === 'pending'),
+    settleFinalization: vi.fn(async () => {}), auditWarning: vi.fn(),
     recordCloseoutStage: vi.fn(async (_id, _task, stage) => { calls.push(stage); trail(stage); }),
   };
   const provider = { service, onMergeConfirmed: undefined as undefined | ((id: string) => Promise<string>) };
@@ -74,6 +79,57 @@ function fixture() {
 }
 
 describe('startup closeout reconciliation', () => {
+  it.each(['recover', 'cancel', 'exhaust', 'skip', 'stop', 'persist'])('reconciles a persisted linkage without replaying completion: %s', async scenario => {
+    const fixtureState = fixture();
+    const { state, chainId, service, start } = fixtureState;
+    const taskId = 'writer';
+    const target = { kind: 'task' as const, chainId, taskId };
+    state.tasks.set(taskId, { ...state.tasks.get(fixtureState.taskId)!, id: taskId, assignee: 'w', mode: 'kb' });
+    state.runtime.adoptedChains.set(chainId, { ...DEFAULT_RUNTIME_POLICY, retryDelaysMs: [5, 10] });
+    state.runtime.finalization.set('linkage:writer', {
+      operationKey: 'linkage:writer', completionRequestId: 'written', target, kind: 'linkage', result: 'pending', evidenceRefs: [],
+    });
+    const sync = vi.spyOn(linkage, 'syncKbLinks').mockResolvedValue({
+      result: 'unknown', error: 'read failed', written: 0, existing: 0, skipped: 1,
+    });
+    if (scenario === 'skip') sync.mockResolvedValueOnce({ result: 'success', written: 0, existing: 0, skipped: 1 });
+    if (scenario === 'persist') {
+      sync.mockResolvedValue({ result: 'success', written: 0, existing: 2, skipped: 0 });
+      service.settleFinalization.mockRejectedValueOnce(new Error('disk unavailable'));
+    }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await start();
+    expect(sync).toHaveBeenCalledTimes(1);
+    if (scenario === 'skip') {
+      expect(service.settleFinalization).toHaveBeenCalledWith(expect.objectContaining({
+        evidenceRefs: expect.arrayContaining(['kb-linkage:not-applicable']),
+      }));
+      return;
+    }
+    await service.setOnTaskCompleted.mock.calls[0][0](taskId);
+    if (scenario === 'persist') {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sync).toHaveBeenCalledTimes(2);
+      expect(service.settleFinalization).toHaveBeenCalledTimes(2);
+      return;
+    }
+    expect(service.settleFinalization).not.toHaveBeenCalled();
+    if (scenario === 'stop') {
+      cleanups.pop()!();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sync).toHaveBeenCalledTimes(1);
+      return;
+    }
+    if (scenario === 'cancel') state.chains.get(chainId)!.status = 'aborted';
+    if (scenario === 'recover') sync.mockResolvedValue({ result: 'success', written: 0, existing: 2, skipped: 0 });
+    await vi.advanceTimersByTimeAsync(4);
+    expect(sync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sync).toHaveBeenCalledTimes(scenario === 'recover' ? 2 : scenario === 'cancel' ? 1 : 3);
+    expect(service.settleFinalization).toHaveBeenCalledTimes(scenario === 'recover' ? 1 : 0);
+    expect(state.events.filter(event => event.kind === 'task/completed')).toHaveLength(0);
+  });
+
   it('rechecks the complete audit before resuming a requested V2 chain with no stage', async () => {
     const f = fixture();
     await f.start();
