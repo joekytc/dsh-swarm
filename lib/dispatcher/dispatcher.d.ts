@@ -25,6 +25,12 @@ export interface DispatcherDeps {
         isWakeInFlight(chainId: string): boolean;
         wake(chainId: string): Promise<void>;
     };
+    /** Continue one persisted system-managed interruption through verified host quiescence. */
+    autoRecover?: (input: {
+        taskId: string;
+        chainId: string;
+        interruptionId: string;
+    }) => Promise<void>;
 }
 /** 调度器：事件唤醒 V（逐阶段建卡）+ 每任务一次性角色 agent + 心跳看门狗。
  *  - failed 且 attempts<maxRetries 的任务重派（claim→running，AgentRunner resume 同一会话）；
@@ -41,6 +47,8 @@ export declare class Dispatcher {
     private readonly logFile;
     private readonly agents;
     private readonly chainStallWatchdog;
+    private readonly autoRecover?;
+    private readonly autoRecoveryAttempted;
     private lastSeq;
     private orphanReconciled;
     private inFlight;

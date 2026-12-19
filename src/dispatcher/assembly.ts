@@ -26,6 +26,8 @@ import type { AgentModelOptions } from './model-candidates.js';
 import { buildPlanningChildGuard, buildSubagentTreeGuard, buildSwarmSessionGuard, buildStandaloneDtGuard, buildStandalonePtGuard, buildStandaloneWGuard, buildCompletedRoleSessionGuard, registerStandaloneReviewerTools } from '../roles/toolsets.js';
 import { syncKbLinks } from '../wiki/kb-linkage.js';
 import { reconcileChainPublications } from '../services/contract-publication.js';
+import { runtimeControlFor } from '../services/runtime-control.js';
+import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
 import type { AuditEvidence, BoardState, Task } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
@@ -192,6 +194,24 @@ export function buildDispatcherRuntime(
     logFile,
     agents, // 启动 reconcile 热重载豁免判据（宿主 agents 注册表）
     stallProbe: vOrch, // 防线①：链级停滞探针（orchestrationOf/isWakeInFlight/wake）
+    autoRecover: async ({ taskId, chainId, interruptionId }) => {
+      const hostAgents = ctx.get('agents') as RuntimeQuiescenceHost['agents'] | undefined;
+      const jobs = ctx.get('jobs') as RuntimeQuiescenceHost['jobs'] | undefined;
+      const subagents = ctx.get('subagents') as RuntimeQuiescenceHost['subagents'] | undefined;
+      const terminals = ctx.get('terminals') as RuntimeQuiescenceHost['terminals'] | undefined;
+      if (!hostAgents || !jobs || !subagents) {
+        logToFile(logFile, `[auto-recovery] task=${taskId} skipped: host quiescence inventory unavailable`);
+        return;
+      }
+      const result = await runtimeControlFor(kanban).continueFromBoard({
+        requestId: `auto:${interruptionId}`,
+        target: { kind: 'task', chainId, taskId },
+        expectedInterruptionId: interruptionId,
+      }, { agents: hostAgents, jobs, subagents, ...(terminals ? { terminals } : {}) });
+      if (!result.ok) {
+        logToFile(logFile, `[auto-recovery] task=${taskId} interruption=${interruptionId} code=${result.code} detail=${result.detail}`);
+      }
+    },
   });
   return {
     kanban, wiki, defaultModel, orchestrations, saveOrchs,

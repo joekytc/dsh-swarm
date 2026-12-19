@@ -25,6 +25,7 @@ export declare class AgentRunner {
         storageDir?: string;
     });
     runTask(taskId: string, runtimeIdentity?: RuntimeIdentity): Promise<void>;
+    private liveBackgroundActivity;
     private stopRuntimeForError;
     /**
      * 在真正创建会话前复核跨实例准入。

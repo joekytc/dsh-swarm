@@ -8,7 +8,10 @@ import type { KanbanService } from '../domain/kanban-service.js';
 import type { KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';
 import { RuntimeRetryDeferred } from '../domain/runtime-projection.js';
-import { runtimeAttemptKey, runtimeTargetKey, type RuntimeIdentity, type RuntimeTargetTask } from '../domain/runtime-execution.js';
+import {
+  runtimeAttemptKey, runtimeAutoRecoveryDue, runtimeTargetKey,
+  type RuntimeIdentity, type RuntimeTargetTask,
+} from '../domain/runtime-execution.js';
 
 function parentsDone(task: Task, state: { tasks: Map<string, { status: string }> }): boolean {
   return task.parents.every((pid) => {
@@ -51,6 +54,8 @@ export interface DispatcherDeps {
     isWakeInFlight(chainId: string): boolean;
     wake(chainId: string): Promise<void>;
   };
+  /** Continue one persisted system-managed interruption through verified host quiescence. */
+  autoRecover?: (input: { taskId: string; chainId: string; interruptionId: string }) => Promise<void>;
 }
 
 /** 从状态文件恢复 lastSeq；无文件时回退到事件日志尾行（不重放旧事件重复唤醒 V）。 */
@@ -92,6 +97,8 @@ export class Dispatcher {
   private readonly logFile: string;
   private readonly agents: unknown; // 宿主 agents 注册表（热重载豁免判据）
   private readonly chainStallWatchdog: ChainStallWatchdog;
+  private readonly autoRecover?: DispatcherDeps['autoRecover'];
+  private readonly autoRecoveryAttempted = new Set<string>();
   private lastSeq: number | null = null; // null=尚未加载（首轮 tick 从状态文件/事件日志尾行恢复）
   private orphanReconciled = false; // 启动 reconcile 一次性闸：仅首轮 tick 执行孤儿收敛
   private inFlight = false;
@@ -109,6 +116,7 @@ export class Dispatcher {
     this.logFile = deps.logFile;
     this.agents = deps.agents;
     this.chainStallWatchdog = new ChainStallWatchdog({ kanban: deps.kanban, logFile: deps.logFile, stallProbe: deps.stallProbe });
+    this.autoRecover = deps.autoRecover;
   }
 
   private async ensureLastSeq(state: { events: KanbanEvent[] }): Promise<void> {
@@ -165,6 +173,20 @@ export class Dispatcher {
         }
       }
       if (advanced) saveLastSeq(this.stateFile, this.lastSeq!);
+      if (this.autoRecover) {
+        for (const task of state.tasks.values()) {
+          if (generation !== this.purgeGeneration) return;
+          const due = runtimeAutoRecoveryDue(state, task, Date.now());
+          if (!due || this.autoRecoveryAttempted.has(due.interruptionId)) continue;
+          this.autoRecoveryAttempted.add(due.interruptionId);
+          try {
+            await this.autoRecover({ taskId: task.id, chainId: task.chainId, interruptionId: due.interruptionId });
+            logToFile(this.logFile, `[auto-recovery] task=${task.id} interruption=${due.interruptionId}`);
+          } catch (error) {
+            logToFile(this.logFile, `[auto-recovery] task=${task.id} interruption=${due.interruptionId} failed: ${String(error)}`);
+          }
+        }
+      }
       for (const t of state.tasks.values()) {
         if (generation !== this.purgeGeneration) return;
         if (!parentsDone(t, state)) continue;

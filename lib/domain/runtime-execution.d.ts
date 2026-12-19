@@ -1,4 +1,4 @@
-import type { BoardState, Role, TaskMode } from './types.js';
+import type { BoardState, Role, Task, TaskMode } from './types.js';
 import type { RepoBinding } from './execution-contract.js';
 import { type ReviewTarget } from './execution-contract.js';
 export declare const RUNTIME_EVENT_KINDS: readonly ["runtime/adopted", "runtime/policy-upgraded", "runtime/round-opened", "runtime/phase-card-created", "runtime/attempt-reserved", "runtime/delivery-anchor-bound", "runtime/attempt-started", "runtime/attempt-ended", "runtime/retry-scheduled", "runtime/retry-cancelled", "runtime/interrupted", "runtime/continue-requested", "runtime/tool-used", "runtime/tool-result", "runtime/tool-finalized", "runtime/launch-prepared", "runtime/launch-observed", "runtime/quality-extension-granted", "runtime/quality-run-bound", "runtime/dt-recheck-run-bound", "runtime/rework-bound", "runtime/completion-intent", "runtime/finalization-pending", "runtime/finalization-settled"];
@@ -495,6 +495,14 @@ export declare function assertRuntimeEvent(envelope: RuntimeEventEnvelope): asse
 export declare function runtimeTargetKey(target: RuntimeTarget): string;
 export declare function nextAttemptOrdinal(runtime: RuntimeIndex, targetKey: string, roundId: string): number;
 export declare function currentRuntimeRetry(runtime: RuntimeIndex, target: RuntimeTarget): RuntimeRetrySchedule | undefined;
+export interface RuntimeAutoRecovery {
+    target: RuntimeTargetTask;
+    interruptionId: string;
+    requestId: string;
+    autoCount: number;
+}
+/** Decide only from persisted runtime facts whether a system-managed interruption should continue itself. */
+export declare function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: number): RuntimeAutoRecovery | null;
 export declare function runtimeAttemptKey(identity: RuntimeIdentity): string;
 export declare function runtimeToolUseKey(identity: RuntimeIdentity, callId: string): string;
 export declare function copyRuntimePolicy(policy: RuntimePolicySnapshot): RuntimePolicySnapshot;

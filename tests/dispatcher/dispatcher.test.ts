@@ -14,10 +14,12 @@ import { dirname, join } from 'node:path';
 import { runtimeAttemptKey, runtimeTargetKey, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { approvedPolicyAdmission } from '../helpers/v2-admission-fixture.js';
+import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
 
 function makeDispatcher(
   svc: KanbanService,
-  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> } },
+  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> }; autoRecover?: (input: { taskId: string; chainId: string; interruptionId: string }) => Promise<void> },
 ) {
   const waker = new EventWaker({} as never, {} as never);
   if (opts.wakes) waker.setWakeImpl(async (chainId: string) => { opts.wakes!.push(chainId); });
@@ -31,6 +33,7 @@ function makeDispatcher(
     logFile: join(dirname(opts.stateFile), 'dispatcher.log'),
     agents: opts.agents,
     stallProbe: opts.stallProbe,
+    autoRecover: opts.autoRecover,
   });
 }
 
@@ -79,6 +82,84 @@ async function seedLegacyChainForDispatch(store: FileEventStore, id: string, tit
 }
 
 describe('Dispatcher', () => {
+  it('continues a system-managed interruption once through trusted quiescence and does not retry a failed attempt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-auto-recover-'));
+    const fixture = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const admission = approvedPolicyAdmission(fixture.policy, {
+        ...fixture.index.approvals.get('approval-a')!, candidateDigest: fixture.policy.ref.digest,
+        context: { kind: 'planning', sessionId: 'owner', repoDir: fixture.tempDir },
+      }, 'open');
+      const chain = await service.createChain({ title: 'recover', ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+        v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy }, 'human');
+      await approveV2ChainForDispatch(service, chain.id);
+      const task = await service.createTask({ chainId: chain.id, title: 'recovering', assignee: 'v', mode: 'kb' }, 'v');
+      const target = { kind: 'task' as const, chainId: chain.id, taskId: task.id };
+      const round = await service.openRuntimeRound(target);
+      const identity = await service.reserveRuntimeAttempt(target, round.id);
+      await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.interruptRuntime(identity, {
+        id: 'stop-auto', identity, target, code: 'runtime-unavailable', category: 'environment-unavailable',
+        source: 'host', confidence: 'verified', detail: 'temporary infrastructure failure', evidenceRefs: ['host:temporary'],
+      });
+      const interrupted = service.snapshotSync().events.find(event => event.kind === 'runtime/interrupted' && event.payload['id'] === 'stop-auto')!;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(interrupted.at + 5000);
+      const recovered: string[] = [];
+      const dispatched: string[] = [];
+      const dispatcher = makeDispatcher(service, {
+        stateFile: join(dir, 'state.json'),
+        runner: { runTask: async (taskId) => { dispatched.push(taskId); } },
+        autoRecover: async ({ taskId, chainId, interruptionId }) => {
+          recovered.push(interruptionId);
+          const result = await runtimeControlFor(service).continueFromBoard({
+            requestId: `auto:${interruptionId}`, target: { kind: 'task', chainId, taskId }, expectedInterruptionId: interruptionId,
+          }, quiescenceHostStub());
+          expect(result).toMatchObject({ ok: true });
+        },
+      });
+      await dispatcher.tick();
+      expect(recovered).toEqual(['stop-auto']);
+      expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+      expect(service.snapshotSync().runtime.continueReceipts.get('auto:stop-auto')).toMatchObject({
+        sourceKind: 'board', target,
+      });
+      await dispatcher.tick();
+      expect(dispatched).toEqual([task.id]);
+
+      const failed = await service.createTask({ chainId: chain.id, title: 'still interrupted', assignee: 'v', mode: 'kb' }, 'v');
+      const failedTarget = { kind: 'task' as const, chainId: chain.id, taskId: failed.id };
+      const failedRound = await service.openRuntimeRound(failedTarget);
+      const failedIdentity = await service.reserveRuntimeAttempt(failedTarget, failedRound.id);
+      await service.activateRuntimeAttempt(failedIdentity, 1, 1, 0, new AbortController().signal, {
+        roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      });
+      await service.interruptRuntime(failedIdentity, {
+        id: 'stop-failed', identity: failedIdentity, target: failedTarget, code: 'closeout-missing',
+        category: 'session-protocol', source: 'host', confidence: 'verified', detail: 'idle', evidenceRefs: [],
+      });
+      const failedEvent = service.snapshotSync().events.find(event => event.kind === 'runtime/interrupted' && event.payload['id'] === 'stop-failed')!;
+      clock.mockReturnValue(failedEvent.at + 5000);
+      let attempts = 0;
+      const failing = makeDispatcher(service, {
+        stateFile: join(dir, 'state-failed.json'),
+        runner: { runTask: async () => {} },
+        autoRecover: async () => { attempts++; throw new Error('quiescence unavailable'); },
+      });
+      await failing.tick();
+      await failing.tick();
+      expect(attempts).toBe(1);
+      expect(service.snapshotSync().tasks.get(failed.id)?.status).toBe('interrupted');
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('defers a persisted retry without starving other cards and dispatches it once due', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'disp-retry-'));
     const fixture = contractFixture();

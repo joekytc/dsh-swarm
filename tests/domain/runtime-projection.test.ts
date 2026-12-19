@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { project } from '../../src/domain/projection.js';
 import { canonicalDigest, type PolicyBody } from '../../src/domain/execution-contract.js';
 import {
-  runtimeBlockedDispositionActionDigest, runtimeBlockedDispositionQuiescenceDigest,
-  type RuntimeHostQuiescenceEvidence,
+  runtimeAutoRecoveryDue, runtimeBlockedDispositionActionDigest, runtimeBlockedDispositionQuiescenceDigest,
+  type RuntimeContinueReceipt, type RuntimeHostQuiescenceEvidence,
 } from '../../src/domain/runtime-execution.js';
 import type { EventKind, KanbanEvent } from '../../src/domain/types.js';
 
@@ -543,6 +543,78 @@ describe('runtime projection', () => {
     const retry = attemptReserved(9, { ...firstIdentity, attemptId: 'attempt-2' }, 2);
     expect(() => project([...history, { ...retry, at: 99 }])).toThrow(/not due/);
     expect(project([...history, { ...retry, at: 100 }]).runtime.attempts.size).toBe(2);
+  });
+
+  it('auto-continues only system-managed interruptions after their delay and within the round budget', () => {
+    const base = activeTaskEvents();
+    const executing = event(2, 'ch_v2', 'chain/executing', {});
+    const shifted = base.slice(2).map(entry => ({ ...entry, seq: entry.seq + 1, at: entry.at + 1 }));
+    const interrupted = event(9, 'ch_v2', 'runtime/interrupted', {
+      id: 'stop-recover', identity: firstIdentity, target: taskTarget, code: 'runtime-unavailable',
+      category: 'environment-unavailable', source: 'host', confidence: 'verified',
+      detail: 'temporary runtime failure', evidenceRefs: ['host:temporary'],
+    }, 'task_v2');
+    const history = [
+      base[0]!, base[1]!, executing, ...shifted,
+      event(8, 'ch_v2', 'runtime/attempt-ended', {
+        identity: firstIdentity, outcome: 'failure',
+        failure: { code: 'runtime-unavailable', category: 'environment-unavailable', detail: 'temporary' },
+        evidenceRefs: ['host:temporary'],
+      }, 'task_v2'),
+      interrupted,
+    ];
+    const state = project(history);
+    const task = state.tasks.get('task_v2')!;
+    expect(task.status).toBe('interrupted');
+    expect(runtimeAutoRecoveryDue(state, task, 5008)).toBeNull();
+    expect(runtimeAutoRecoveryDue(state, task, 5009)).toEqual({
+      target: taskTarget, interruptionId: 'stop-recover', requestId: 'auto:stop-recover', autoCount: 0,
+    });
+
+    const receipts = new Map<string, RuntimeContinueReceipt>();
+    for (let index = 0; index < 3; index++) {
+      receipts.set(`auto:${index}`, {
+        requestId: `auto:${index}`, target: taskTarget, expectedInterruptionId: `old-${index}`,
+        controlRef: `board:auto:${index}`, sourceKind: 'board', roundId: 'round-1', qualityScope: [],
+      });
+    }
+    expect(runtimeAutoRecoveryDue({ ...state, runtime: { ...state.runtime, continueReceipts: receipts } }, task, 5009)).toBeNull();
+
+    for (const [code, category] of [
+      ['user-cancelled', 'session-protocol'],
+      ['activity-unknown', 'session-protocol'],
+      ['runtime-unavailable', 'permission-denied'],
+      ['closeout-missing', 'real-quality-failure'],
+    ] as const) {
+      const blockedState = project([
+        ...history.slice(0, -1),
+        event(9, 'ch_v2', 'runtime/interrupted', {
+          id: 'stop-denied', identity: firstIdentity, target: taskTarget, code, category,
+          source: 'host', confidence: 'verified', detail: 'not auto recoverable', evidenceRefs: [],
+        }, 'task_v2'),
+      ]);
+      expect(runtimeAutoRecoveryDue(blockedState, blockedState.tasks.get('task_v2')!, 5009)).toBeNull();
+    }
+    const approvalState = project([
+      ...history.slice(0, -1),
+      event(9, 'ch_v2', 'runtime/interrupted', {
+        id: 'stop-approval', identity: firstIdentity, target: taskTarget, code: 'runtime-unavailable',
+        category: 'environment-unavailable', source: 'host', confidence: 'verified',
+        detail: 'approval required before retry', evidenceRefs: [],
+      }, 'task_v2'),
+    ]);
+    expect(runtimeAutoRecoveryDue(approvalState, approvalState.tasks.get('task_v2')!, 5009)).toBeNull();
+    const restarted = project([
+      ...history.slice(0, -1),
+      event(9, 'ch_v2', 'runtime/interrupted', {
+        id: 'stop-restart', identity: firstIdentity, target: taskTarget, code: 'host-interrupted',
+        category: 'environment-unavailable', source: 'host', confidence: 'verified',
+        detail: 'runner-interrupted: process restarted', evidenceRefs: [],
+      }, 'task_v2'),
+    ]);
+    expect(runtimeAutoRecoveryDue(restarted, restarted.tasks.get('task_v2')!, 5009)).toMatchObject({
+      interruptionId: 'stop-restart', requestId: 'auto:stop-restart',
+    });
   });
 
   it('interrupts a cancelled scheduled retry and cannot leave the task ready to be revived', () => {

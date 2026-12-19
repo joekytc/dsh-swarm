@@ -1,4 +1,4 @@
-import type { BoardState, Role, TaskMode } from './types.js';
+import type { BoardState, Role, Task, TaskMode } from './types.js';
 import type { RepoBinding } from './execution-contract.js';
 import { reviewDeliveryTarget } from './current-review-evidence.js';
 import { canonicalDigest, type ReviewTarget } from './execution-contract.js';
@@ -1160,6 +1160,45 @@ export function currentRuntimeRetry(runtime: RuntimeIndex, target: RuntimeTarget
   if (!current || current.attemptId || current.interruptionId) return undefined;
   const ordinal = nextAttemptOrdinal(runtime, targetKey, current.roundId);
   return runtime.retrySchedules.get(JSON.stringify([targetKey, current.roundId, ordinal]));
+}
+
+const AUTO_RECOVERY_CODES: ReadonlySet<RuntimeStopCode> = new Set([
+  'runtime-unavailable', 'closeout-missing', 'host-interrupted', 'unknown',
+]);
+const AUTO_RECOVERY_CATEGORIES: ReadonlySet<RuntimeFailureCategory> = new Set([
+  'environment-unavailable', 'runtime-assembly', 'session-protocol',
+]);
+
+export interface RuntimeAutoRecovery {
+  target: RuntimeTargetTask;
+  interruptionId: string;
+  requestId: string;
+  autoCount: number;
+}
+
+/** Decide only from persisted runtime facts whether a system-managed interruption should continue itself. */
+export function runtimeAutoRecoveryDue(state: BoardState, task: Task, now: number): RuntimeAutoRecovery | null {
+  if (task.status !== 'interrupted') return null;
+  const chain = state.chains.get(task.chainId);
+  if (!chain || chain.executionContractVersion !== 2 || chain.status !== 'executing') return null;
+  const policy = state.runtime.adoptedChains.get(task.chainId);
+  if (!policy) return null;
+  const target: RuntimeTargetTask = { kind: 'task', chainId: task.chainId, taskId: task.id };
+  const targetKey = runtimeTargetKey(target);
+  const current = state.runtime.currentByTarget.get(targetKey);
+  const interruption = current?.interruptionId ? state.runtime.interruptions.get(current.interruptionId) : undefined;
+  if (!interruption?.identity || !AUTO_RECOVERY_CODES.has(interruption.code)
+    || !AUTO_RECOVERY_CATEGORIES.has(interruption.category)
+    || (interruption.code === 'unknown' && interruption.category === 'session-protocol')
+    || /(?:permission[-_ ]?denied|unauthori[sz]ed|approval|authorization|未授权|授权|审批|豁免|预算|budget)/i.test(interruption.detail)
+    || /^(?:runtime-green-run-slots-reserved|green-request-unresolved)/.test(interruption.detail)) return null;
+  const autoCount = [...state.runtime.continueReceipts.values()].filter(receipt =>
+    receipt.requestId.startsWith('auto:') && runtimeTargetKey(receipt.target) === targetKey).length;
+  if (autoCount >= policy.maxAttemptsPerRound) return null;
+  const event = state.events.findLast(entry => entry.kind === 'runtime/interrupted'
+    && entry.taskId === task.id && entry.payload['id'] === interruption.id);
+  if (!event || now < event.at + (policy.retryDelaysMs[autoCount] ?? 0)) return null;
+  return { target, interruptionId: interruption.id, requestId: `auto:${interruption.id}`, autoCount };
 }
 
 export function runtimeAttemptKey(identity: RuntimeIdentity): string {
