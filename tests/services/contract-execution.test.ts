@@ -1555,6 +1555,38 @@ describe('ContractExecution', () => {
     expect(missing.events.some(event => event.type === 'contract/run-reconciled')).toBe(false);
   });
 
+  it('keeps a reconciled run unknown even when its output reports passing tests', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-reconciled', attemptId: 'attempt-reconciled', sessionId: 'session-d',
+        },
+      },
+    });
+    fixture.setReconciliationWindowIds(['window-real']);
+    const execution = await createExecution(fixture);
+    const result = await execution.reconcileInterruptedRun(fixture.request, {
+      requestId: fixture.request.requestId,
+      runId: 'reconciled-passing-output',
+      source: 'host-result',
+      observedAt: 140,
+      process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'Tests: 3 passed', truncated: false },
+      stderr: { text: '', truncated: false },
+    });
+    if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(assessmentFor(fixture, 'reconciled-passing-output')).toMatchObject({
+      category: 'unknown',
+      failureObligationIds: [],
+      caseCount: null,
+    });
+  });
+
   it('recovers a recorded run whose assessment commit failed without rerunning the host', async () => {
     const fixture = createContractExecutionFixture();
     fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });

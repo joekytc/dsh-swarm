@@ -993,6 +993,17 @@ class ContractExecutionService implements ManagedContractExecution {
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }
+    // Host facts prove the process and output streams, not the post-execution
+    // code state. Keep the archived material as unknown rather than certifying
+    // an unobserved after-snapshot as satisfied or as a changed input.
+    assessment = {
+      ...assessment,
+      category: 'unknown',
+      failureObligationIds: [],
+      caseCount: null,
+      observedFiles: null,
+      explanation: 'The host reported process and output facts for an interrupted run, but the post-execution input snapshot was not observed. This run cannot certify the current code; inspect the archived output and obtain a fresh verified run if needed.',
+    };
     const identity = entry.caller.runtimeIdentity;
     if (!identity) {
       return fail('needs-evidence', 'reconciliation-runtime-identity-unavailable', ['runtimeIdentity'],
