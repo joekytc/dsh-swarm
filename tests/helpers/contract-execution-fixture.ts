@@ -77,6 +77,14 @@ export class MemoryExecutionArtifacts implements ContractArtifactStore {
       mediaType: 'text/plain', complete,
     };
   }
+  async readOutput(runId: string, stream: 'stdout' | 'stderr', ref: ArtifactRef): Promise<string> {
+    const value = this.output.get(`${runId}/${stream}`);
+    if (value === undefined || ref.path !== `runs/${runId}/${stream}.log`
+      || !ref.complete || ref.mediaType !== 'text/plain' || hash(value) !== ref.sha256) {
+      throw new Error('bound output is unavailable');
+    }
+    return value;
+  }
 }
 
 export function codeState(repo: CodeState['repo'], worktreeDir: string, input: string, coverage: CodeState['inputCoverage'] = 'complete', branch = 'feature/contract'): CodeState {
@@ -200,6 +208,7 @@ export function createContractExecutionFixture() {
   let currentCaller: typeof caller | null = caller;
   let currentEntry: FakeExecutionEntry | null = { action: 'd-gate', caller };
   let currentAction: RunOrigin = 'd-gate';
+  let failCommitType: string | null = null;
   let runtimeGreenBudget: { count: number; limit: number; reservedCount: number } | null = null;
   let runtimeGreenBudgetAtNextRequest: { count: number; limit: number; reservedCount: number } | null = null;
   const guards: ContractExecutionCommitGuard[] = [];
@@ -209,6 +218,7 @@ export function createContractExecutionFixture() {
     getIndex: async () => index,
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
       guards.push(structuredClone(guard));
+      if (failCommitType === event.type) return false;
       if (event.type === 'contract/run-requested' && runtimeGreenBudgetAtNextRequest) {
         runtimeGreenBudget = runtimeGreenBudgetAtNextRequest;
         runtimeGreenBudgetAtNextRequest = null;
@@ -327,6 +337,7 @@ export function createContractExecutionFixture() {
       if (currentCaller) currentEntry = { action, caller: currentCaller };
     },
     setTrustedEntry(value: FakeExecutionEntry | null) { currentEntry = value; },
+    setCommitFailure(type: ContractEvent['type'] | null) { failCommitType = type; },
     setRuntimeGreenBudget(value: { count: number; limit: number; reservedCount?: number } | null) {
       runtimeGreenBudget = value ? { ...value, reservedCount: value.reservedCount ?? 0 } : null;
     },

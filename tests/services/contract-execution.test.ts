@@ -1490,6 +1490,28 @@ describe('ContractExecution', () => {
     expect(changed).toMatchObject({ ok: false, kind: 'correctable', code: 'reconciliation-conflict' });
   });
 
+  it('recovers a recorded run whose assessment commit failed without rerunning the host', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.setResult({ stdout: { text: 'Tests: 1 passed', truncated: false } });
+    fixture.setCommitFailure('contract/run-assessed');
+    const execution = await createExecution(fixture);
+
+    const first = await execution.run(fixture.request);
+
+    expect(first).toMatchObject({ ok: false, kind: 'technical-fault', code: 'run-assessment-cas-failed' });
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
+    expect([...fixture.index.runs.values()]).toHaveLength(1);
+    expect([...fixture.index.assessments.values()]).toHaveLength(0);
+
+    fixture.setCommitFailure(null);
+    const recovered = runValue(await execution.run(fixture.request));
+
+    expect(recovered.requestId).toBe(fixture.request.requestId);
+    expect(fixture.trace.filter(entry => entry === 'execute')).toHaveLength(1);
+    expect(assessmentFor(fixture, recovered.id)?.category).toBe('satisfied');
+    expect([...fixture.index.assessments.values()]).toHaveLength(1);
+  });
+
   it('refuses an adopted runtime reconciliation without the original persisted identity', async () => {
     const fixture = createContractExecutionFixture();
     fixture.seedPendingRun('interrupted');

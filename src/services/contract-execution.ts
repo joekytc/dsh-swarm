@@ -542,10 +542,13 @@ class ContractExecutionService implements ManagedContractExecution {
           || canonicalDigest(existingPending.request.request) !== canonicalDigest(request)) {
           return fail('correctable', 'request-id-conflict', ['requestId'], 'Use a new request ID for different frozen inputs');
         }
-        if (![...existingIndex.assessments.values()].some(assessment => assessment.runId === existingRun.id)) {
+        const recovered = await this.recoverAssessment(existingRun, existingIndex, initialCaller);
+        if (recovered && !recovered.ok) return recovered;
+        const currentIndex = recovered ? await this.deps.getIndex() : existingIndex;
+        if (![...currentIndex.assessments.values()].some(assessment => assessment.runId === existingRun.id)) {
           return fail('technical-fault', 'run-assessment-missing', ['requestId'], 'The run exists without its required assessment; reconcile it before returning evidence');
         }
-        const existingAssessments = [...existingIndex.assessments.values()]
+        const existingAssessments = [...currentIndex.assessments.values()]
           .filter(assessment => assessment.runId === existingRun.id);
         if (existingAssessments.some(assessment => assessment.category === 'stale')) {
           return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
@@ -554,7 +557,7 @@ class ContractExecutionService implements ManagedContractExecution {
         if (existingAssessment.category === 'stale') {
           return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
         }
-        const existingItem = existingIndex.plans.get(
+        const existingItem = currentIndex.plans.get(
           `${existingRun.planRef.id}:${existingRun.planRef.revision}`,
         )?.body.items.find(value => value.id === existingRun.itemId);
         // The same request id must not start a second host execution. This is
@@ -601,10 +604,13 @@ class ContractExecutionService implements ManagedContractExecution {
         const racedRun = [...latestIndex.runs.values()].find(run => run.requestId === request.requestId);
         const racedPending = latestIndex.pendingRuns.get(request.requestId);
         if (racedRun && racedPending && canonicalDigest(racedPending.request.request) === canonicalDigest(request)) {
-          if (![...latestIndex.assessments.values()].some(assessment => assessment.runId === racedRun.id)) {
+          const recovered = await this.recoverAssessment(racedRun, latestIndex, initialCaller);
+          if (recovered && !recovered.ok) return recovered;
+          const racedIndex = recovered ? await this.deps.getIndex() : latestIndex;
+          if (![...racedIndex.assessments.values()].some(assessment => assessment.runId === racedRun.id)) {
             return fail('technical-fault', 'run-assessment-missing', ['requestId'], 'The run exists without its required assessment; reconcile it before returning evidence');
           }
-          const racedAssessments = [...latestIndex.assessments.values()]
+          const racedAssessments = [...racedIndex.assessments.values()]
             .filter(assessment => assessment.runId === racedRun.id);
           if (racedAssessments.some(assessment => assessment.category === 'stale')) {
             return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
@@ -613,7 +619,7 @@ class ContractExecutionService implements ManagedContractExecution {
           if (racedAssessment.category === 'stale') {
             return fail('needs-evidence', 'existing-run-requires-new-request', ['requestId', 'assessment'], 'Create a new request generation after correcting the changed inputs; stale evidence cannot be reused');
           }
-          const racedItem = latestIndex.plans.get(
+          const racedItem = racedIndex.plans.get(
             `${racedRun.planRef.id}:${racedRun.planRef.revision}`,
           )?.body.items.find(value => value.id === racedRun.itemId);
           if (racedAssessment.category === 'unknown'
@@ -918,6 +924,64 @@ class ContractExecutionService implements ManagedContractExecution {
       }, guard).catch(() => false);
     }
     return fail('technical-fault', 'run-interrupted', ['requestId'], 'Reconcile the previous host execution through its public handle before another run');
+  }
+
+
+  /**
+   * Rebuild a missing assessment from the persisted run and its bound output.
+   *
+   * The command already ran and its raw streams were archived; losing only the
+   * assessment event must not force a second host execution. When an
+   * assessment already exists this returns null and the caller keeps its
+   * normal idempotency rules.
+   */
+  private async recoverAssessment(
+    run: RunRecord,
+    index: ContractIndex,
+    caller: ContractExecutionCaller,
+  ): Promise<OperationResult<RunAssessment> | null> {
+    if ([...index.assessments.values()].some(assessment => assessment.runId === run.id)) return null;
+    const pending = index.pendingRuns.get(run.requestId);
+    const item = index.plans.get(`${run.planRef.id}:${run.planRef.revision}`)
+      ?.body.items.find(value => value.id === run.itemId);
+    const unavailable = (detail: string): OperationResult<RunAssessment> =>
+      fail('technical-fault', 'run-assessment-missing', ['requestId'], detail);
+    if (!pending || !item) {
+      return unavailable('The run exists without its frozen request or plan item; restore both before assessing it');
+    }
+    if (!this.deps.artifacts.readOutput) {
+      return unavailable('The run exists without its assessment and the bound output reader is unavailable; restore the artifact reader before assessing it');
+    }
+    let stdout: string;
+    let stderr: string;
+    try {
+      stdout = await this.deps.artifacts.readOutput(run.id, 'stdout', run.stdout);
+      stderr = await this.deps.artifacts.readOutput(run.id, 'stderr', run.stderr);
+    } catch (error) {
+      return unavailable(`The run exists without its assessment and its bound output is unreadable: ${errorText(error)}`);
+    }
+    let assessment: RunAssessment;
+    try {
+      assessment = this.assess(
+        run, run.sessionId, run.stdout, run.stderr,
+        { text: stdout, truncated: !run.stdout.complete },
+        { text: stderr, truncated: !run.stderr.complete },
+        pending.request.runner ?? item.runner, item.verificationType, item.argv,
+      );
+    } catch (error) {
+      return fail('technical-fault', 'run-assessment-unavailable', ['assessment'],
+        `The run exists but its assessment could not be constructed: ${errorText(error)}`);
+    }
+    const guard: ContractExecutionCommitGuard = {
+      chainId: run.chainId, taskId: run.taskId, requestId: run.requestId,
+      policyRef: run.policyRef, planRef: run.planRef,
+      ...(caller.runtimeIdentity ? { runtimeIdentity: caller.runtimeIdentity } : {}),
+    };
+    if (!await this.commit({ type: 'contract/run-assessed', chainId: run.chainId, assessment }, guard)) {
+      return fail('technical-fault', 'run-assessment-cas-failed', ['assessment'],
+        'The run is recorded but its missing assessment could not be committed; retry only the assessment');
+    }
+    return { ok: true, value: assessment };
   }
 
   private async commit(event: ContractEvent, guard: ContractExecutionCommitGuard): Promise<boolean> {
