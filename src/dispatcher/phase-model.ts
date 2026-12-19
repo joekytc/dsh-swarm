@@ -355,6 +355,13 @@ function reviewPassed(state: ContractActionState, chainId: string, role: 'pt' | 
     && reviewReasonKind(state, chainId, task.id, role) === 'accepted';
 }
 
+function sameRefFields(left: unknown, right: unknown): boolean {
+  if (!isRecord(left) || !isRecord(right)) return false;
+  return left['id'] === right['id']
+    && left['revision'] === right['revision']
+    && left['digest'] === right['digest'];
+}
+
 function adoptedPlanMatchesReview(
   state: ContractActionState,
   chainId: string,
@@ -363,8 +370,8 @@ function adoptedPlanMatchesReview(
   if (review.kind !== 'plan') return true;
   const active = state.board.contracts?.active.get(chainId);
   return !!active?.planRef
-    && JSON.stringify(active.policyRef) === JSON.stringify(review.policyRef)
-    && JSON.stringify(active.planRef) === JSON.stringify(review.planRef);
+    && sameRefFields(active.policyRef, review.policyRef)
+    && sameRefFields(active.planRef, review.planRef);
 }
 
 function failedReviewAction(

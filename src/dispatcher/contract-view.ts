@@ -354,7 +354,11 @@ function revisionPayloadSummary(policy: PolicyBody, plan: PlanBody): string {
 }
 
 function sameRef(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  if (!left || typeof left !== 'object' || Array.isArray(left)
+    || !right || typeof right !== 'object' || Array.isArray(right)) return false;
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  return a['id'] === b['id'] && a['revision'] === b['revision'] && a['digest'] === b['digest'];
 }
 
 export function resolveCurrentReviewTarget(

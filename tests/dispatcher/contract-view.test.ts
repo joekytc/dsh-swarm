@@ -909,6 +909,26 @@ describe('production role contract view resolver', () => {
     expect(resolveRoleContractView(state, pt)).toMatchObject({ ok: true });
   });
 
+  it('matches the active PT plan reference regardless of persisted key order', () => {
+    const { chainId, index, pTaskId } = adoptedIndex();
+    const p = task(pTaskId, chainId, 'p', 'openspec');
+    p.status = 'done';
+    const pt = task('t_contract_pt_key_order', chainId, 'pt', 'review-plan', [p.id]);
+    const active = index.active.get(chainId)!;
+    const reordered = {
+      digest: active.planRef!.digest,
+      revision: active.planRef!.revision,
+      id: active.planRef!.id,
+    };
+    const reorderedIndex: ContractIndex = {
+      ...index,
+      active: new Map(index.active).set(chainId, { ...active, planRef: reordered }),
+    };
+    const state = stateWith(reorderedIndex, [pt, p], pTaskId);
+
+    expect(resolveRoleContractView(state, pt)).toMatchObject({ ok: true });
+  });
+
   it('rejects a stale PT ReviewResult with the same current-target validator used by the prompt', () => {
     const { chainId, index, pTaskId } = adoptedIndex();
     const p = task(pTaskId, chainId, 'p', 'openspec');

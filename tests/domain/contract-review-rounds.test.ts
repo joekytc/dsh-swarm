@@ -304,4 +304,27 @@ describe('contract review rounds and pure V actions', () => {
       kind: 'create', phase: 'd', parentIds: [w2.id],
     });
   });
+
+  it('accepts an identical PT plan review regardless of policyRef key order', () => {
+    const nextContractAction = requireNextContractAction();
+    const f = reviewFlowFixture();
+    const p = completedTask('p-key-order', 'p', 'openspec');
+    f.addTask(p);
+    f.addHandoff(p.id, { pt_decision: { needed: true, reason: 'review required' } });
+    const pt = reviewTask({ id: 'pt-key-order', assignee: 'pt', mode: 'review-plan', status: 'done', parents: [p.id] });
+    f.addTask(pt);
+    f.addEvent(reviewEvent('review/passed', pt.id, p.id, 20));
+    f.addEvent(contractReviewEvent('pt', 'accepted', pt.id, { seq: 21, targetTaskId: p.id }));
+    f.setCursor('pt');
+    const activePlanRef = { id: 'plan-a', revision: 1, digest: 'a'.repeat(64) };
+    f.state.contracts = {
+      active: new Map([[f.chainId, {
+        policyRef: { digest: activePlanRef.digest, revision: activePlanRef.revision, id: activePlanRef.id },
+        planRef: activePlanRef,
+      }]]),
+    } as never;
+    expect(nextContractAction({ board: f.state, cursor: f.cursor }, f.chainId)).toMatchObject({
+      kind: 'coordinate', phase: 'pt', nextPhase: 'w2', reason: 'review-accepted',
+    });
+  });
 });
