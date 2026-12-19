@@ -5,7 +5,7 @@
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { Task } from '../domain/types.js';
-import { isV2W3Task } from '../domain/review-target.js';
+import { isV2W3Candidate } from '../domain/review-target.js';
 import { isHistoricalChain } from '../domain/execution-contract-version.js';
 import { resolveRoleContractView, resolveW3StopContractView } from './contract-view.js';
 import { renderCardFacts, renderTurnDelta } from './contract-context.js';
@@ -45,7 +45,7 @@ export function buildContext(
       'legacy-chain-read-only: historical chain execution is disabled; only V2 chains can be dispatched');
   }
   let resolved = resolveRoleContractView(state, task, resume);
-  if (!resolved.ok && task.assignee === 'w' && task.mode === 'kb' && isV2W3Task(state, task)) {
+  if (!resolved.ok && task.assignee === 'w' && task.mode === 'kb' && isV2W3Candidate(state, task)) {
     resolved = resolveW3StopContractView(state, task, resume);
   }
   if (!resolved.ok) {

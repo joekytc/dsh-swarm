@@ -7,7 +7,7 @@ import { eventType, isRunCodeDispatchEvent, toolArgs, toolName } from './session
 import { isPathInside } from './target-repo.js';
 import { headerPresetOf } from './session-preset.js';
 import { AUDIT_TOOLCHAIN_RE, BASH_WRITE_RE, CODE_WRITE_RE, DIRECT_WRITE_TOOLS } from '../domain/write-markers.js';
-import { contractW3PublicationBlockers, isV2W3Task } from '../domain/review-target.js';
+import { contractW3PublicationBlockers, isV2W3Candidate } from '../domain/review-target.js';
 import type { ArtifactReadabilityVerdict } from '../domain/review-target.js';
 import type { BoardState } from '../domain/types.js';
 
@@ -63,7 +63,7 @@ export function contractPublicationAuditEvidence(
   if (state.chains.get(chainId)?.executionContractVersion !== 2) return [];
   const tasks = [...state.tasks.values()].filter(task => task.chainId === chainId);
   return tasks
-    .filter(task => task.status === 'done' && isV2W3Task(state, task))
+    .filter(task => task.status === 'done' && isV2W3Candidate(state, task))
     .flatMap(task => {
       const publication = state.contracts?.publications.get(task.id);
       const sourceBlockers = contractW3PublicationBlockers(state, task.id, artifactReadability?.get(task.id) ?? 'unknown');
@@ -249,7 +249,7 @@ export class ChainAuditor {
     // so the verdict is injected instead of guessed.
     const artifactReadability = new Map<string, ArtifactReadabilityVerdict>();
     for (const task of publicationState.tasks.values()) {
-      if (task.chainId !== chainId || task.status !== 'done' || !isV2W3Task(publicationState, task)) continue;
+      if (task.chainId !== chainId || task.status !== 'done' || !isV2W3Candidate(publicationState, task)) continue;
       let verified = false;
       if (this.verifyPublication) {
         try { verified = await this.verifyPublication(publicationState, task.id); } catch { verified = false; }

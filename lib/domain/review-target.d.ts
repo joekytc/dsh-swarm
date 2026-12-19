@@ -32,6 +32,16 @@ export type WPublicationPhase = 'w1' | 'w2' | 'w3' | 'unknown';
 export declare function wPublicationPhase(state: BoardState, task: Task): WPublicationPhase;
 export declare function isV2W3Task(state: BoardState, task: Task): boolean;
 /**
+ * A W card that has to be audited as a W3 attempt.
+ *
+ * The phase identity answers what a card is. The audit answers whether a
+ * broken W3 is still reported: a card whose parents name a delivery or a
+ * review, or that was created after a delivery, is a W3 attempt even when
+ * its own parents cannot resolve the phase. Reporting it keeps a missing
+ * final D visible instead of silently downgrading the card.
+ */
+export declare function isV2W3Candidate(state: BoardState, task: Task): boolean;
+/**
  * The accepted ReviewResult artifact could not be independently read.
  *
  * This is a real condition, not a placeholder: it is reported only when the

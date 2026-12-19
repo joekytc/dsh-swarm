@@ -213,7 +213,10 @@ export function wPublicationPhase(state: BoardState, task: Task): WPublicationPh
     const deliveryParents = parents.filter(parent => parent?.assignee === 'd' && parent.mode === 'execute');
     const dtParents = parents.filter(parent => parent?.assignee === 'dt' && parent.mode === 'review-impl');
     if (planParents.length === 1 && deliveryParents.length === 0 && dtParents.length === 0 && parents.length === 1) {
-      return historyW3 ? 'w3' : 'w2';
+      // The card is bound to one P delivery: it publishes the plan, whatever
+      // else happened in the chain earlier. Only a card whose parents cannot
+      // decide falls back to the creation-order history.
+      return 'w2';
     }
     if (deliveryParents.length === 1 && dtParents.length <= 1 && parents.length === 1 + dtParents.length) return 'w3';
     if (deliveryParents.length > 1 || (deliveryParents.length === 1 && dtParents.length > 1)) return 'w3';
@@ -230,6 +233,27 @@ export function wPublicationPhase(state: BoardState, task: Task): WPublicationPh
 
 export function isV2W3Task(state: BoardState, task: Task): boolean {
   return wPublicationPhase(state, task) === 'w3';
+}
+
+/**
+ * A W card that has to be audited as a W3 attempt.
+ *
+ * The phase identity answers what a card is. The audit answers whether a
+ * broken W3 is still reported: a card whose parents name a delivery or a
+ * review, or that was created after a delivery, is a W3 attempt even when
+ * its own parents cannot resolve the phase. Reporting it keeps a missing
+ * final D visible instead of silently downgrading the card.
+ */
+export function isV2W3Candidate(state: BoardState, task: Task): boolean {
+  if (isV2W3Task(state, task)) return true;
+  if (task.assignee !== 'w' || task.mode !== 'kb') return false;
+  if (state.chains.get(task.chainId)?.executionContractVersion !== 2) return false;
+  const parents = task.parents.map(parentId => state.tasks.get(parentId));
+  if (parents.some(parent => parent
+    && (parent.assignee === 'd' || parent.assignee === 'dt'))) return true;
+  const createdIndex = state.events.findIndex(event => event.chainId === task.chainId
+    && event.kind === 'task/created' && event.taskId === task.id);
+  return createdIndex >= 0 && hasCompletedDExecutionBefore(state, task.chainId, createdIndex);
 }
 
 /**
@@ -263,7 +287,7 @@ export type ArtifactReadabilityVerdict = 'verified' | 'unreadable' | 'enforced-b
  */
 export function contractW3StructuralBlockers(state: BoardState, w3TaskId: string): string[] {
   const task = state.tasks.get(w3TaskId);
-  if (!task || !isV2W3Task(state, task)) return [];
+  if (!task || !isV2W3Candidate(state, task)) return [];
   const parentTasks = task.parents
     .map(parentId => state.tasks.get(parentId))
     .filter((parent): parent is Task => !!parent);
@@ -345,7 +369,7 @@ export function contractW3PublicationBlockers(
   artifactReadability: ArtifactReadabilityVerdict = 'unknown',
 ): string[] {
   const task = state.tasks.get(w3TaskId);
-  if (!task || !isV2W3Task(state, task)) return [];
+  if (!task || !isV2W3Candidate(state, task)) return [];
   const structural = contractW3StructuralBlockers(state, w3TaskId);
   if (structural.length > 0) return structural;
   if (artifactReadability === 'verified' || artifactReadability === 'enforced-by-caller') return [];
