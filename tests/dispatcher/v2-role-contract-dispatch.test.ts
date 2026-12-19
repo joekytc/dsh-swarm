@@ -64,11 +64,11 @@ function fakeSessionPersistence(agents: unknown) {
   };
 }
 
-function fakeCtx(agents: unknown) {
+function fakeCtx(agents: unknown, extra: Record<string, unknown> = {}) {
   return {
     get: (name: string) => (name === 'agents'
       ? agents
-      : name === 'sessionPersistence' ? fakeSessionPersistence(agents) : undefined),
+      : name === 'sessionPersistence' ? fakeSessionPersistence(agents) : extra[name]),
   };
 }
 
@@ -282,6 +282,33 @@ async function v2Chain(service: KanbanService, dir: string, ptNeeded = false) {
 }
 
 describe('v2 role contract reaches the real model prompt', () => {
+  it.each([['running', 'active'], ['completed', 'interrupted']] as const)(
+    'keeps an owned background job from being misclassified as closeout-missing: %s', async (jobStatus, expected) => {
+      const dir = mkdtempSync(join(tmpdir(), 'v2-background-'));
+      const service = new KanbanService(new FileEventStore(dir), undefined,
+        new FileEventStore<never>(join(dir, 'planning')),
+        (review, state) => resolveReviewDeliveryContext(state, review, 'pt'), () => 'acceptance');
+      try {
+        const { chain, plan } = await v2Chain(service, dir, true);
+        const task = await createDownstreamFixtureTask(service, {
+          chainId: chain.id, title: 'P background', assignee: 'p', mode: 'openspec', parents: [plan.id],
+        }, 'v');
+        const identity = await reserveAttempt(service, chain.id, task.id);
+        const { agents } = v2Agents([], undefined, true);
+        const jobs = { list: () => [{ id: 'job-1', owner: identity.sessionId, status: jobStatus }] };
+        const runner = new AgentRunner(fakeCtx(agents, { jobs }) as never, service,
+          stubConfigProvider({ storageDir: dir }), {} as never, { provider: 'test', model: 'test-model' });
+        await runner.runTask(task.id, identity);
+        const state = service.snapshotSync();
+        expect(state.runtime.attempts.get(JSON.stringify([
+          JSON.stringify(['task', chain.id, task.id]), identity.roundId, identity.attemptId, identity.sessionId,
+        ]))?.status, JSON.stringify(state.events.filter(event => event.taskId === task.id))).toBe(expected === 'active' ? 'active' : 'settled');
+        const stop = state.events.findLast(event => event.taskId === task.id && event.kind === 'runtime/interrupted');
+        if (expected === 'active') expect(stop).toBeUndefined();
+        else expect(stop?.payload.code).toBe('closeout-missing');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+
   it('refuses W2 phase-card admission before the required PT adoption', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v2-w2-unadopted-plan-'));
     const service = new KanbanService(new FileEventStore(dir), undefined,

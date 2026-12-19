@@ -884,6 +884,14 @@ export class AgentRunner {
             }
             return;
           }
+          if (attempt && (attempt.status === 'reserved' || attempt.status === 'active')) {
+            const background = await this.liveBackgroundActivity(agent!, runtimeIdentity.sessionId);
+            if (background !== 'none') {
+              logToDispatcherLog(this.configProvider,
+                `[runtime-background] task=${taskId} status=${background}; keep attempt active while owned background work remains`);
+              return;
+            }
+          }
           if (runtimeTurnInfo?.kind === 'error') {
             if (attempt?.status === 'active' && runtimeTurnInfo.turn === attempt.turn
               && ['TRANSPORT', 'TIMEOUT', 'SERVER', 'RATE_LIMIT'].includes(runtimeTurnInfo.code ?? '')
@@ -1045,6 +1053,43 @@ export class AgentRunner {
     } finally {
       if (task.assignee === 'dt') unregisterDtTaskChain(task.id);
     }
+  }
+
+  private async liveBackgroundActivity(agent: AgentLike, sessionId: string): Promise<'none' | 'active' | 'unknown'> {
+    try {
+      const jobs = this.ctx.get('jobs') as { list?(owner: string): ReadonlyArray<{ status?: unknown }> } | undefined;
+      if (jobs && typeof jobs.list === 'function') {
+        const owned = jobs.list(sessionId);
+        if (!Array.isArray(owned)) return 'unknown';
+        if (owned.some(job => job?.status === 'running' || job?.status === 'stopping')) return 'active';
+      }
+    } catch { return 'unknown'; }
+    try {
+      const terminals = this.ctx.get('terminals') as {
+        list?(owner: unknown): ReadonlyArray<unknown>;
+        hasOwnerActivity?(owner: unknown): boolean;
+      } | undefined;
+      if (terminals) {
+        if (typeof terminals.hasOwnerActivity === 'function' && terminals.hasOwnerActivity(agent)) return 'active';
+        if (typeof terminals.list === 'function' && terminals.list(agent).length > 0) return 'active';
+      }
+    } catch { return 'unknown'; }
+    try {
+      const subagents = this.ctx.get('subagents') as {
+        listDescendants?(root: string): Promise<ReadonlyArray<{ kind?: unknown; activity?: unknown }>>;
+      } | undefined;
+      if (subagents && typeof subagents.listDescendants === 'function') {
+        const descendants = await subagents.listDescendants(sessionId);
+        if (!Array.isArray(descendants)) return 'unknown';
+        if (descendants.some(entry => entry?.kind === 'child' && entry.activity === 'running')) return 'active';
+        if (descendants.some(entry => entry?.kind === 'diagnostic')) return 'unknown';
+      }
+    } catch (error) {
+      if (!(typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'SESSION_QUERY_SESSION_NOT_FOUND')) {
+        return 'unknown';
+      }
+    }
+    return 'none';
   }
 
   private async stopRuntimeForError(identity: RuntimeIdentity, error: unknown, evidenceRefs: string[] = []): Promise<void> {
