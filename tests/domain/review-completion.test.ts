@@ -783,6 +783,9 @@ describe('T09 production DT review completion', () => {
     const binding = { boundTaskId: review.dt.id };
     await review.service.completeTask(review.dt.id, payload, 'dt', binding);
     const before = review.service.snapshotSync().events.length;
+    await expect(review.service.preflightCompletion(review.dt.id, {
+      ...payload, metadata: { ...payload.metadata, tdd: { items: [{ greenRunRef: 'changed' }] } },
+    }, 'dt', binding)).rejects.toThrow(/different delivery request/);
     await expect(submit('changed')).rejects.toThrow(/different delivery request/);
     await expect(review.service.completeTask(review.dt.id, payload, 'dt', binding)).resolves.toMatchObject({ status: 'done' });
     expect(review.service.snapshotSync().events).toHaveLength(before);

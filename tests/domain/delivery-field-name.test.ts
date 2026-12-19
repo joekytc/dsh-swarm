@@ -8,6 +8,12 @@ import { deliveryFieldName } from '../../src/domain/delivery-contract.js';
  * W 卡（kb_url / page_path）与 P 卡（checklist_contract）都会中招。
  */
 describe('deliveryFieldName', () => {
+  it('preserves numeric indices without including explanations or invalid subscripts', () => {
+    expect(deliveryFieldName(' tdd.items[12].greenRunRef (wrong run)')).toBe('tdd.items[12].greenRunRef');
+    expect(deliveryFieldName('items[0].files[2] missing')).toBe('items[0].files[2]');
+    expect(deliveryFieldName('items[other]')).toBe('items');
+  });
+
   it('returns the bare field name for plain entries', () => {
     for (const entry of ['artifacts_path', 'page_path', 'kb_url', 'pt_decision.needed']) {
       expect(deliveryFieldName(entry)).toBe(entry);

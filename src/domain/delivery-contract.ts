@@ -550,7 +550,7 @@ export function requiredDeliveryKeys(assignee: Role, mode: TaskMode): string[] {
  * 模型照着补永远补不上（2026-11-26 P 卡）。这里只切出真实字段名。
  */
 export function deliveryFieldName(entry: string): string {
-  const match = /^[A-Za-z_][\w.]*/.exec(entry.trim());
+  const match = /^[A-Za-z_](?:[\w.]|\[\d+\])*/.exec(entry.trim());
   return match ? match[0] : entry.trim();
 }
 

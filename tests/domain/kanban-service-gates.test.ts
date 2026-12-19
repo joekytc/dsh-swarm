@@ -1245,6 +1245,9 @@ describe('completeTask concurrency', () => {
       submitted.items[0]!.greenRunRef = 'wrong-run';
       await expect(svc.completeTask(task.id, handoff, 'd', binding)).rejects.toThrow(/greenRunRef/);
       const state = svc.snapshotSync();
+      expect(state.events.findLast(event => event.taskId === task.id && event.kind === 'task/completion-rejected')?.payload)
+        .toMatchObject({ code: 'green-reference-mismatch', fields: ['tdd.items[0].greenRunRef'],
+          evidenceRefs: [green.id], nextAction: expect.stringContaining('Omit greenRunRef') });
       expect(state.tasks.get(task.id)?.status).toBe('running');
       expect(state.events.filter(event => event.taskId === task.id
         && ['task/gate-passed', 'task/completed'].includes(event.kind))).toHaveLength(0);
@@ -1554,6 +1557,17 @@ describe('completeTask gateHook（实测闸）', () => {
           { itemId: planBody.items[1]!.id, greenRunRef: greenRuns[1]!.id },
         ],
       });
+      const before = svc.snapshotSync().events.length;
+      const mixed = structuredClone(handoff);
+      const submitted = mixed.metadata['tdd'] as { items: { greenRunRef?: string }[] };
+      expect(submitted.items[0]).not.toHaveProperty('greenRunRef');
+      submitted.items[1]!.greenRunRef = greenRuns[0]!.id;
+      const replay = () => svc.completeTask(task.id, mixed, 'd', { boundTaskId: task.id });
+      await expect(replay()).rejects.toThrow(/different delivery request/);
+      submitted.items[1]!.greenRunRef = greenRuns[1]!.id;
+      await expect(replay()).resolves.toMatchObject({ status: 'done' });
+      expect(submitted.items[0]).not.toHaveProperty('greenRunRef');
+      expect(svc.snapshotSync().events).toHaveLength(before);
     } finally {
       fixture.dispose();
     }
