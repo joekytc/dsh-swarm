@@ -2781,6 +2781,41 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       }
     });
 
+    it('does not call V again while W3 waits for a mandatory human acceptance', async () => {
+      const fixture = await reviewCompletionFixture({
+        phaseReady: true,
+        humanAcceptance: true,
+        runtimePhaseReceipts: true,
+        capabilities: contractCapabilitySnapshot,
+      });
+      try {
+        await fixture.service.completeTask(fixture.dt.id, fixture.accepted(), 'dt', { boundTaskId: fixture.dt.id });
+        await prepareReviewFixtureForV2PhaseAdmission(fixture);
+        const agents = authorityAgents([]);
+        const cursors = new Map<string, ChainOrchestration>([[fixture.chainId, {
+          chainId: fixture.chainId, phase: 'w3', sessionId: null, waitingOn: 'task/completed', stallCount: 0,
+        }]]);
+        const orchestrator = new VOrchestrator(
+          fakeWsCtx() as never, fixture.service, agents as never, stubConfigProvider(), cursors, {} as never,
+        );
+        try {
+          await orchestrator.wakeV(fixture.chainId);
+          await orchestrator.wakeV(fixture.chainId);
+          expect(agents.followup).not.toHaveBeenCalled();
+          expect(agents.create).not.toHaveBeenCalled();
+          expect(cursors.get(fixture.chainId)).toMatchObject({
+            phase: 'w3', waitingOn: 'awaiting-human-acceptance', stallCount: 0,
+          });
+          expect([...fixture.service.snapshotSync().runtime.phaseCards.values()].some(receipt =>
+            receipt.target.chainId === fixture.chainId && receipt.target.phase === 'w3')).toBe(false);
+        } finally {
+          orchestrator.dispose();
+        }
+      } finally {
+        await fixture.dispose();
+      }
+    });
+
 
 
 

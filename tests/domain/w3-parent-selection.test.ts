@@ -380,4 +380,21 @@ describe('W3 final D selection', () => {
       reason: 'multiple D parents have accepted delivery reviews',
     });
   });
+
+  it('selects the canonical final D when no candidate list is supplied and binds a supplied list to it', async () => {
+    const f = await fixture();
+    await f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id });
+    const state = f.service.snapshotSync();
+
+    expect(selectFinalDParent(state, f.chainId)).toMatchObject({
+      ok: true, finalD: { id: f.d.id },
+    });
+    expect(selectFinalDParent(state, f.chainId, [f.d.id])).toMatchObject({
+      ok: true, finalD: { id: f.d.id },
+    });
+    expect(selectFinalDParent(state, f.chainId, ['unrelated-d'])).toEqual({
+      ok: false,
+      reason: 'the selected final D is not bound to the requested delivery parents',
+    });
+  });
 });

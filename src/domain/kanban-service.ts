@@ -37,7 +37,7 @@ import {
   type PreparedReviewCompletion,
 } from './review-completion.js';
 import { countTrueGreenFailures, greenBudgetDecision } from './contract-budget.js';
-import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validatePolicy } from './contract-policy.js';
+import { approvedRepoBindings, closeoutBinding, closeoutMode, matchesApprovedRepoBaseline, resolveApprovedRepoBindings, resolveApprovedRepoBranchSemantics, resolveChainTargetBranch, resolveContract, validatePlan, validateProposedPlan, validatePolicy } from './contract-policy.js';
 import { evaluatePPlanProposal } from './plan-proposal.js';
 import { wPublicationPhase } from './review-target.js';
 import {
@@ -686,16 +686,19 @@ function expectedPhaseCardOf(
   if (phase === 'p') {
     if (active.value.plan !== null) return null;
   } else if (phase === 'pt') {
+    // The latest P card is the current plan producer. A blocked rework P must
+    // not be masked by an earlier completed P.
     const p = [...state.tasks.values()].filter(task => task.chainId === chainId
-      && task.assignee === 'p' && task.mode === 'openspec' && task.status === 'done').at(-1);
+      && task.assignee === 'p' && task.mode === 'openspec').at(-1);
     const proposal = p ? [...contracts.planProposals.values()].filter(value => value.chainId === chainId
       && value.producerTaskId === p.id).at(-1) : undefined;
     const decision = p ? state.handoffs.get(p.id)?.metadata['pt_decision'] : undefined;
-    if (!p || !proposal || !decision || typeof decision !== 'object' || Array.isArray(decision)
+    if (!p || p.status !== 'done' || !proposal || !decision
+      || typeof decision !== 'object' || Array.isArray(decision)
       || (decision as Record<string, unknown>)['needed'] !== true
       || canonicalDigest(proposal.plan.body) !== proposal.plan.ref.digest
       || canonicalDigest(proposal.plan.body.policyRef) !== canonicalDigest(active.value.policy.ref)
-      || !validatePlan(proposal.plan.body, active.value.policy).ok) return null;
+      || !validateProposedPlan(proposal.plan.body, active.value.policy).ok) return null;
   } else if (!active.value.plan) {
     return null;
   }

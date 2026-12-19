@@ -36,7 +36,7 @@ export function hasDeliverySuccessor(state: BoardState, chainId: string, parent:
 export function selectFinalDParent(
   state: BoardState,
   chainId: string,
-  candidateDTaskIds: readonly string[],
+  candidateDTaskIds?: readonly string[],
 ): { ok: true; finalD: Task } | { ok: false; reason: string } {
   const contracts = state.contracts;
   const active = contracts?.active.get(chainId);
@@ -49,8 +49,11 @@ export function selectFinalDParent(
     && task.mode === 'execute' && !isReplacedTask(task) && task.status !== 'done' && task.status !== 'archived')) {
     return { ok: false, reason: 'D delivery is still in progress' };
   }
-  const dParents = candidateDTaskIds
-    .map(parentId => state.tasks.get(parentId))
+  // The chain has one canonical final delivery. A caller may bind a narrower
+  // candidate set (for example the parents recorded on a W3 card), but that
+  // set can only confirm the canonical choice; it can never substitute an
+  // older or ambiguous D.
+  const dParents = [...state.tasks.values()]
     .filter((parent): parent is Task => parent?.chainId === chainId && parent.assignee === 'd' && parent.mode === 'execute'
       && parent.status === 'done' && !isReplacedTask(parent));
   if (dParents.length === 0) return { ok: false, reason: 'W3 requires a D parent' };
@@ -102,7 +105,11 @@ export function selectFinalDParent(
   if (accepted.length > 1) {
     return { ok: false, reason: 'multiple D parents have accepted delivery reviews' };
   }
-  return { ok: true, finalD: accepted[0]! };
+  const finalD = accepted[0]!;
+  if (candidateDTaskIds !== undefined && !candidateDTaskIds.includes(finalD.id)) {
+    return { ok: false, reason: 'the selected final D is not bound to the requested delivery parents' };
+  }
+  return { ok: true, finalD };
 }
 
 /** Replace the W3 D parents with only the accepted final D; other parents are kept. */

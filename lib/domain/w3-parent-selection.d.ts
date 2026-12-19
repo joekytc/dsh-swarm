@@ -10,7 +10,7 @@ export declare function hasDeliverySuccessor(state: BoardState, chainId: string,
  * the current policy and plan. No accepted review, or more than one candidate,
  * fails closed instead of guessing.
  */
-export declare function selectFinalDParent(state: BoardState, chainId: string, candidateDTaskIds: readonly string[]): {
+export declare function selectFinalDParent(state: BoardState, chainId: string, candidateDTaskIds?: readonly string[]): {
     ok: true;
     finalD: Task;
 } | {
