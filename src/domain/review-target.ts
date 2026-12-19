@@ -213,7 +213,7 @@ export function wPublicationPhase(state: BoardState, task: Task): WPublicationPh
     const deliveryParents = parents.filter(parent => parent?.assignee === 'd' && parent.mode === 'execute');
     const dtParents = parents.filter(parent => parent?.assignee === 'dt' && parent.mode === 'review-impl');
     if (planParents.length === 1 && deliveryParents.length === 0 && dtParents.length === 0 && parents.length === 1) {
-      return 'w2';
+      return historyW3 ? 'w3' : 'w2';
     }
     if (deliveryParents.length === 1 && dtParents.length <= 1 && parents.length === 1 + dtParents.length) return 'w3';
     if (deliveryParents.length > 1 || (deliveryParents.length === 1 && dtParents.length > 1)) return 'w3';
