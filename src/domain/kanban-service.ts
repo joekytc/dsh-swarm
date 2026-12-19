@@ -2427,18 +2427,11 @@ export class KanbanService {
     if (state.runtime.adoptedChains.has(run!.chainId)) {
       if (lateBoundRun) return { admissions: results, events };
       const target = { kind: 'task' as const, chainId: run!.chainId, taskId: run!.taskId };
-      const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
-      const identity = current?.attemptId
-        ? [...state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-          && attempt.identity.roundId === current.roundId
-          && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-        : undefined;
-      const attempt = identity ? state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-      if (!identity || identity.sessionId !== run!.sessionId || !attempt || attempt.status !== 'active'
-        || current?.interruptionId) {
-        reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
+      const live = this.activeRuntimeAttempt(state, target);
+      if (!live || live.identity.sessionId !== run!.sessionId) {
+        return reject('adopted V2 GREEN exhaustion is not bound to the current active runtime attempt');
       }
-      const verifiedIdentity = identity as RuntimeIdentity;
+      const verifiedIdentity = live.identity;
       const evidenceRefs = [...assessment!.evidenceRefs.map(value => value.id),
         ...exhausted.map(value => `quality-obligation:${value.entry.obligationId}`)];
       const interruption: RuntimeInterruption = {
@@ -2461,6 +2454,29 @@ export class KanbanService {
   /** Provider-internal reader for the contract execution adapter. */
   contractIndexSnapshot(): ReturnType<KanbanService['snapshotSync']>['contracts'] {
     return this.snapshotSync().contracts;
+  }
+
+
+  /**
+   * Resolve the live attempt that currently owns one target.
+   *
+   * A settled attempt, a missing attempt or an interruption never counts as
+   * active. Every gate that needs "the current attempt" reads this one
+   * definition instead of repeating the lookup.
+   */
+  private activeRuntimeAttempt(
+    state: BoardState,
+    target: RuntimeTarget,
+  ): { current: NonNullable<ReturnType<BoardState['runtime']['currentByTarget']['get']>>; identity: RuntimeIdentity; attempt: RuntimeAttempt } | null {
+    const current = state.runtime.currentByTarget.get(runtimeTargetKey(target));
+    if (!current || current.interruptionId || !current.attemptId) return null;
+    const targetKey = runtimeTargetKey(target);
+    const attempt = [...state.runtime.attempts.values()].find(candidate =>
+      candidate.identity.attemptId === current.attemptId
+      && candidate.identity.roundId === current.roundId
+      && runtimeTargetKey(candidate.identity.target) === targetKey);
+    if (!attempt || attempt.status !== 'active') return null;
+    return { current, identity: attempt.identity, attempt };
   }
 
   /** Read the active finite GREEN window without erasing lifetime failure history. */
@@ -6059,18 +6075,12 @@ export class KanbanService {
             && result.outcome.code === 'green-failure-budget-exhausted'
             && this.state.runtime.adoptedChains.has(t.chainId)) {
             const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
-            const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
-            const identity = current?.attemptId
-              ? [...this.state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-                && attempt.identity.roundId === current.roundId
-                && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-              : undefined;
-            const attempt = identity ? this.state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-            if (!identity || !attempt || attempt.status !== 'active' || current?.interruptionId) {
+            const live = this.activeRuntimeAttempt(this.state, target);
+            if (!live) {
               throw new Error('green-failure-budget-exhausted: current V2 runtime attempt is unavailable; refusing to claim a successful or blocked disposition');
             }
-            await this.interruptRuntime(identity, {
-              id: randomUUID(), identity, target, code: 'green-limit', category: 'real-quality-failure',
+            await this.interruptRuntime(live.identity, {
+              id: randomUUID(), identity: live.identity, target, code: 'green-limit', category: 'real-quality-failure',
               source: 'gate', confidence: 'verified', detail: reason, evidenceRefs: [],
             });
             throw new Error(reason);
@@ -6079,18 +6089,12 @@ export class KanbanService {
             && result.outcome.code === 'runtime-green-run-slots-reserved'
             && this.state.runtime.adoptedChains.has(t.chainId)) {
             const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
-            const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
-            const identity = current?.attemptId
-              ? [...this.state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-                && attempt.identity.roundId === current.roundId
-                && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-              : undefined;
-            const attempt = identity ? this.state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-            if (!identity || !attempt || attempt.status !== 'active' || current?.interruptionId) {
+            const live = this.activeRuntimeAttempt(this.state, target);
+            if (!live) {
               throw new Error('runtime-green-run-slots-reserved: current V2 runtime attempt is unavailable; refusing to claim a successful or blocked disposition');
             }
-            await this.interruptRuntime(identity, {
-              id: randomUUID(), identity, target, code: 'runtime-unavailable', category: 'runtime-assembly',
+            await this.interruptRuntime(live.identity, {
+              id: randomUUID(), identity: live.identity, target, code: 'runtime-unavailable', category: 'runtime-assembly',
               source: 'gate', confidence: 'verified', detail: reason, evidenceRefs: [],
             });
             throw new Error(reason);
@@ -6099,19 +6103,13 @@ export class KanbanService {
           if (failureCategory === 'environment-unavailable' && this.state.runtime.adoptedChains.has(t.chainId)) {
             const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
             const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
-            const identity = current?.attemptId
-              ? [...this.state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-                && attempt.identity.roundId === current.roundId
-                && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-              : undefined;
-            const attempt = identity ? this.state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
+            const live = this.activeRuntimeAttempt(this.state, target);
             if (current?.interruptionId
-              || (current?.attemptId && !identity)
-              || (identity && (!attempt || attempt.status !== 'active'))) {
+              || (current?.attemptId && !live)) {
               throw new Error('contract-v2 runtime evidence cannot be relayed because the current attempt is unavailable');
             }
-            await this.interruptRuntime(identity ?? null, {
-              id: randomUUID(), identity: identity ?? null, target,
+            await this.interruptRuntime(live?.identity ?? null, {
+              id: randomUUID(), identity: live?.identity ?? null, target,
               code: 'runtime-unavailable', category: 'environment-unavailable',
               source: 'gate', confidence: 'verified', detail: reason,
               evidenceRefs: [...result.outcome.evidenceRefs],
@@ -6463,17 +6461,10 @@ export class KanbanService {
         const reason = 'contract-v2 active references or GREEN evidence changed before completed';
         if (error instanceof Error && error.message === 'contract-v2 completion intent artifact store unavailable') {
           const target = { kind: 'task' as const, chainId: t.chainId, taskId: t.id };
-          const current = this.state.runtime.currentByTarget.get(runtimeTargetKey(target));
-          const identity = current?.attemptId
-            ? [...this.state.runtime.attempts.values()].find(attempt => attempt.identity.attemptId === current.attemptId
-              && attempt.identity.roundId === current.roundId
-              && runtimeTargetKey(attempt.identity.target) === runtimeTargetKey(target))?.identity
-            : undefined;
-          const attempt = identity ? this.state.runtime.attempts.get(runtimeAttemptKey(identity)) : undefined;
-          if (this.state.runtime.adoptedChains.has(t.chainId) && identity && attempt?.status === 'active'
-            && !current?.interruptionId) {
-            await this.interruptRuntime(identity, {
-              id: randomUUID(), identity, target, code: 'runtime-unavailable', category: 'runtime-assembly',
+          const live = this.activeRuntimeAttempt(this.state, target);
+          if (this.state.runtime.adoptedChains.has(t.chainId) && live) {
+            await this.interruptRuntime(live.identity, {
+              id: randomUUID(), identity: live.identity, target, code: 'runtime-unavailable', category: 'runtime-assembly',
               source: 'gate', confidence: 'verified', detail: error.message, evidenceRefs: [],
             });
           }
