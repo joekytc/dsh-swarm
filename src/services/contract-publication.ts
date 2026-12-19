@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { relative } from 'node:path';
-import { contractW3PublicationBlockers, wPublicationPhase } from '../domain/review-target.js';
+import { contractW3PublicationBlockers } from '../domain/review-target.js';
 import { validateContractReviewResult } from '../domain/review-result-validation.js';
 import { verifyReferencedRecheckOutputs } from '../domain/review-completion.js';
 import { verifiedNoCodeChangeEvidence, sourceLikeChangedFiles } from '../domain/delivery-evidence.js';
@@ -153,8 +153,6 @@ function requireRunningW(k: Task, state: BoardState): void {
 }
 
 function publicationPhase(state: BoardState, task: Task): PublicationPhase {
-  const phase = wPublicationPhase(state, task);
-  if ((phase === 'w2' || phase === 'w3') && task.parents.length > 0) return phase;
   const parents = task.parents.map(parentId => state.tasks.get(parentId));
   if (parents.some((parent): parent is undefined => !parent)) {
     throw fail('publication parent task is unavailable');

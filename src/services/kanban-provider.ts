@@ -821,7 +821,9 @@ async function gateDeliveries(
     let delivery = target ? { worktreeDir: target.worktree, branch: target.branch, commitHash: target.commit } : null;
     if (!delivery && !handoff) {
       const repoDir = canonicalizeAuthorizationPath(repo.repoDir);
-      const anchor = deliveryAnchorForRepo(state.runtime, task.id, repoDir, left => canonicalizeAuthorizationPath(left) === repoDir);
+      const anchor = state.runtime
+        ? deliveryAnchorForRepo(state.runtime, task.id, repoDir, left => canonicalizeAuthorizationPath(left) === repoDir)
+        : undefined;
       if (anchor?.repoDir && anchor.taskId === task.id && anchor.chainId === task.chainId
         && anchor.identity.sessionId === task.sessionId && anchor.worktreeDir && anchor.branch) {
         const head = await probeGit(anchor.worktreeDir, ['rev-parse', '--verify', 'HEAD^{commit}']);
@@ -837,7 +839,9 @@ async function gateDeliveries(
       const repoDir = canonicalizeAuthorizationPath(repo.repoDir);
       const submitted = !handoff ? repoDir
         : index === 0 ? repoDir : Array.isArray(entries) && entries[index - 1]?.repo;
-      const anchor = deliveryAnchorForRepo(state.runtime, task.id, repoDir, left => canonicalizeAuthorizationPath(left) === repoDir);
+      const anchor = state.runtime
+        ? deliveryAnchorForRepo(state.runtime, task.id, repoDir, left => canonicalizeAuthorizationPath(left) === repoDir)
+        : undefined;
       if (typeof submitted !== 'string' || canonicalizeAuthorizationPath(submitted) !== repoDir
         || !anchor?.repoDir || anchor.taskId !== task.id || anchor.chainId !== task.chainId
         || anchor.identity.sessionId !== task.sessionId || anchor.worktreeDir !== delivery.worktreeDir
