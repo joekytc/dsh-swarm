@@ -134,7 +134,7 @@ export function timelineStatusOf(kind: EventKind): TimelineStatus {
 const KIND_LABEL: Record<EventKind, string> = {
   'chain/created': '链路创建',
   'chain/executing': '链路开始执行',
-  'chain/merge-requested': '待人工确认合入',
+  'chain/merge-requested': '请求合入',
   'chain/merge-confirmed': '人工确认合入',
   'chain/closeout-stage': '自动收尾进度',
   'chain/completed': '链路完成',

@@ -559,6 +559,13 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
   const mergeReminder = (title: string, chainId: string): string =>
     `【待人工确认合入】${title || chainId}\n链路已完成 W3，代码尚未合入。请在看板 GUI 查看差异并填写确认理由；系统不会自动合入。`;
 
+  /**
+   * V2 收尾由调度层自动完成：审计、合入与远端验证都在系统手里，合入确认理由
+   * 不是用户的待办。收尾受阻时另发合入告警并给出原因，才需要人工介入。
+   */
+  const automaticCloseoutNotice = (title: string, chainId: string): string =>
+    `【自动收尾中】${title || chainId}\n链路已完成 W3，系统正在执行审计与合入验证，无需操作；结果会在链路完成时通知，若收尾受阻会另行给出原因与所需动作。`;
+
   const handle = (ev: KanbanEvent): void => {
     void (async () => {
       const cfg = configProvider.getEffective().imDelivery;
@@ -576,7 +583,11 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
         if (msg) await deliver(ev.chainId, msg);
       } else if (ev.kind === 'chain/merge-requested') {
         const chain = state.chains.get(ev.chainId);
-        if (chain) await deliver(ev.chainId, mergeReminder(chain.title, chain.id));
+        if (chain) {
+          await deliver(ev.chainId, chain.executionContractVersion === 2
+            ? automaticCloseoutNotice(chain.title, chain.id)
+            : mergeReminder(chain.title, chain.id));
+        }
       } else if (isMergeAlert) {
         const chain = state.chains.get(ev.chainId);
         if (chain) await deliver(ev.chainId, `【合入处理需要人工处理】${chain.title || chain.id}\n${mergeError}\n请在看板查看任务轨迹，处理原因后再确认。`);
@@ -609,7 +620,10 @@ export function wireImDelivery(ctx: Context, kanban: KanbanService, configProvid
     if (!configProvider.getEffective().imDelivery?.enabled) return;
     const state = await kanban.snapshot();
     for (const chain of state.chains.values()) {
-      if (chain.status === 'awaiting-merge-confirm') await deliver(chain.id, mergeReminder(chain.title, chain.id));
+      if (chain.status !== 'awaiting-merge-confirm') continue;
+      await deliver(chain.id, chain.executionContractVersion === 2
+        ? automaticCloseoutNotice(chain.title, chain.id)
+        : mergeReminder(chain.title, chain.id));
     }
   })().catch((error) => log('[im-delivery] startup merge reminder scan failed: ' + String(error)));
   return unsubscribe;

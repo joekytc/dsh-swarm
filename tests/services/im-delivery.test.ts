@@ -181,7 +181,7 @@ describe('sendWithRetry', () => {
 });
 
 describe('wireImDelivery', () => {
-  it('notifies merge requested state and does not send success before merge confirmation', async () => {
+  it('tells the user the V2 closeout is automatic instead of asking for a merge confirmation', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw-merge-'));
     try {
       const im = fakeIm();
@@ -192,12 +192,14 @@ describe('wireImDelivery', () => {
       const state = await svc.snapshot();
       expect(state.chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
       expect(im.calls).toHaveLength(1);
-      expect(im.calls[0]!.text).toContain('待人工确认合入');
+      expect(im.calls[0]!.text).toContain('自动收尾中');
+      expect(im.calls[0]!.text).not.toContain('系统不会自动合入');
+      expect(im.calls[0]!.text).not.toContain('待人工确认合入');
       expect(im.calls[0]!.text).not.toContain('【DSH 需求完成】');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('re-notifies an existing awaiting merge chain after service startup', async () => {
+  it('re-notifies an existing awaiting merge chain after service startup without inventing a human task', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imw-merge-startup-'));
     try {
       const im = fakeIm();
@@ -207,7 +209,8 @@ describe('wireImDelivery', () => {
       await flush();
       expect((await svc.snapshot()).chains.get(chain.id)?.status).toBe('awaiting-merge-confirm');
       expect(im.calls).toHaveLength(1);
-      expect(im.calls[0]!.text).toContain('待人工确认合入');
+      expect(im.calls[0]!.text).toContain('自动收尾中');
+      expect(im.calls[0]!.text).not.toContain('系统不会自动合入');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it('disabled（默认）→ 事件流过但不投递', async () => {
