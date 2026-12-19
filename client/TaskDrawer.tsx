@@ -2,9 +2,10 @@ import { useRef, useState } from 'react';
 import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/types.js';
 import {
   blockCategoryLabel, blockDispositionLabel, blockInfoOf, blockOwnerLabel, chainProgressLabel, contractEvidenceOf,
-  nextHandlerOf, taskAttentionOf, taskProgressLabel,
-  type BlockDisposition, type ContractRunStatus,
+  nextHandlerOf, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
+  type BlockDisposition, type ContractRunStatus, type DecisionView, type WaitingStepView,
 } from './workflow-model.js';
+import { DecisionSummary } from './DecisionSummary.js';
 import { foldTimeline, timelineEventsFor } from './timeline-model.js';
 import type { RuntimeTarget } from '../src/domain/runtime-execution.js';
 import type { RuntimeView } from '../src/dispatcher/runtime-view.js';
@@ -63,6 +64,10 @@ export function TaskDrawer(props: {
   dispositions?: readonly string[];
   continueAction?: { target: RuntimeTarget; interruptionId: string } | null;
   runtime?: RuntimeView | null;
+  chainProgress?: string | null;
+  decision?: DecisionView | null;
+  chainDecision?: DecisionView | null;
+  waiting?: WaitingStepView | null;
   onRetry?: () => void;
   onComment(body: string): void | Promise<unknown>;
   onAction(action: { type: string; taskId: string; reason?: string; summary?: string; metadata?: Record<string, unknown>; body?: string; disposition?: string; requestId?: string; expectedBlockEpochId?: string; target?: RuntimeTarget; expectedInterruptionId?: string; continuationNote?: string }): void | Promise<unknown>;
@@ -75,9 +80,16 @@ export function TaskDrawer(props: {
   const runtime = props.runtime ?? null;
   const attention = taskAttentionOf(task, events, runtime);
   const progressLabel = taskProgressLabel(task, events, runtime);
-  const chainProgress = chainProgressLabel(chain, events, [...props.upstream, task, ...props.downstream], value =>
-    value.id === task.id ? runtime : null);
+  const chainProgress = props.chainProgress
+    ?? chainProgressLabel(chain, events, [...props.upstream, task, ...props.downstream], value =>
+      value.id === task.id ? runtime : null);
+  const decision = props.chainDecision
+    ?? (props.decision === undefined ? taskDecisionOf(task, events, attention, runtime) : props.decision);
+  const waiting = props.waiting === undefined
+    ? taskWaitingOf(task, chain, events, runtime, [...props.upstream, task, ...props.downstream], chainProgress)
+    : props.waiting;
   const systemManaged = attention.kind === 'system';
+  const humanDecision = attention.kind === 'human-decision';
   const showContinue = task.status === 'interrupted' && Boolean(props.continueAction)
     && (attention.kind === 'paused' || attention.kind === 'unknown');
   const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0 && !systemManaged;
@@ -273,6 +285,12 @@ export function TaskDrawer(props: {
         <section aria-label="完成回执">
           <h4>{progressLabel}</h4>
           <p>整链状态：{chainProgress}</p>
+          {waiting ? (
+            <>
+              <p>当前等待：{waiting.waitingFor}</p>
+              <p>下一步：{waiting.nextStep}</p>
+            </>
+          ) : null}
           <p>{handoff.summary}</p>
           <p>下一处理方：{nextHandler
             ? `${nextHandler.assignee.toUpperCase()} / ${ROLE_NAME[nextHandler.assignee]}（${nextHandler.taskId}）`
@@ -288,11 +306,19 @@ export function TaskDrawer(props: {
       {attention.kind === 'paused' && (
         <div className="dsh-kb-system-note" role="status">已按你的操作暂停。</div>
       )}
-      {attention.kind === 'human-decision' && (
+      {humanDecision && (
         <div className="dsh-kb-system-note" role="status">
           需要你决定：{attention.reason || '当前任务需要业务决策。'}
         </div>
       )}
+      {decision ? <DecisionSummary decision={decision} showDiagnostic /> : null}
+      {waiting && task.status !== 'done' ? (
+        <section className="dsh-kb-system-note" aria-label="当前等待">
+          <div>当前等待：{waiting.waitingFor}</div>
+          <div>下一步：{waiting.nextStep}</div>
+          {waiting.risk ? <div>风险：{waiting.risk}</div> : null}
+        </section>
+      ) : null}
       <div role="tablist" aria-label="任务详情">
         {TABS.map(([id, label]) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{label}</button>
@@ -309,6 +335,8 @@ export function TaskDrawer(props: {
               ? `${nextHandler.assignee.toUpperCase()} / ${ROLE_NAME[nextHandler.assignee]}（${nextHandler.taskId}）`
               : '未知（无持久路由记录）'}</dd>
             <dt>状态</dt><dd>{progressLabel}</dd>
+            {waiting ? (<><dt>当前等待</dt><dd>{waiting.waitingFor}</dd><dt>下一步</dt><dd>{waiting.nextStep}</dd></>) : null}
+            {chainProgress ? <><dt>整链状态</dt><dd>整链状态：{chainProgress}</dd></> : null}
             <dt>Chain</dt><dd>{chain.title}</dd>
             <dt>优先级</dt><dd>{task.priority}</dd>
             <dt>心跳</dt><dd>{task.heartbeats.length}</dd>

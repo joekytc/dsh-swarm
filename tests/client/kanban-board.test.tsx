@@ -872,4 +872,48 @@ describe('KanbanBoard', () => {
     expect(postAction).toHaveBeenCalledTimes(1);
   });
 
+  it('shows full chain status, waiting and one aggregated decision when a sibling blocks the chain', () => {
+    history.replaceState({ kanbanTaskId: 't_p' }, '');
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.executionContractVersion = 2;
+    const d = fixture.tasks.get('t_d')!;
+    fixture.tasks.set(d.id, { ...d, status: 'blocked' });
+    fixture.events.push({
+      seq: 20, chainId: 'ch_running', taskId: d.id, kind: 'task/blocked',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 2000,
+    });
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
+    expect(screen.getAllByText('整链状态：待你决定').length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('note', { name: '待你决定' })).toHaveLength(1);
+    const note = screen.getByRole('note', { name: '待你决定' });
+    expect(note.textContent).toContain('事实：');
+    expect(note.textContent).toContain('现有选项：');
+    expect(note.textContent).toContain('建议：');
+    expect(note.textContent).toContain('不处理的后果：');
+    expect(note.textContent).not.toContain('截止时间');
+    expect(screen.getByText('整链：待你决定')).toBeTruthy();
+    expect(screen.getByText('查看链路中待你决定的事项')).toBeTruthy();
+  });
+
+  it('keeps a system-managed failed card free of archive, retry and internal user to-dos', () => {
+    history.replaceState({ kanbanTaskId: 't_d' }, '');
+    const fixture = workflowFixture();
+    const task = fixture.tasks.get('t_d')!;
+    fixture.tasks.set(task.id, { ...task, status: 'failed' });
+    fixture.events.push({
+      seq: 20, chainId: 'ch_running', taskId: task.id, kind: 'task/failed',
+      payload: { reason: 'stale-session: session invalidated', category: 'environment', owner: 'agent' },
+      author: 'system', at: 2000,
+    });
+    render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
+    expect(screen.getByText('系统处理中')).toBeTruthy();
+    expect(screen.getByText(/系统正在处理，无需操作/)).toBeTruthy();
+    expect(screen.getByLabelText('当前等待').textContent).toContain('当前等待：等待系统自动恢复');
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '归档' })).toBeNull();
+    expect(screen.queryByRole('note', { name: '待你决定' })).toBeNull();
+    expect(document.body.textContent ?? '').not.toMatch(/请继续|解除阻塞|修字段|重跑/);
+  });
+
 });

@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
-import { chainAttentionKind, chainProgressLabel, taskAttentionOf, taskProgressLabel } from '../../client/workflow-model.js';
+import {
+  chainAttentionKind, chainProgressLabel, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
+} from '../../client/workflow-model.js';
 import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
 
@@ -360,6 +362,7 @@ describe('workflow model', () => {
   it('keeps lock recovery system-managed unless a real decision is present', () => {
     const state = workflowFixture();
     const task = state.tasks.get('t_blocked')!;
+    const chain = state.chains.get(task.chainId)!;
     const events = [
       { seq: 1, chainId: task.chainId, taskId: task.id, kind: 'task/blocked' as const,
         payload: { reason: 'lock timeout while acquiring task lock', category: 'environment', owner: 'agent' },
@@ -445,5 +448,145 @@ describe('workflow model', () => {
     ])).toBe('human-decision');
     expect(chainProgressLabel(chain, state.events, [...state.tasks.values()].filter(task => task.chainId === chain.id))).toBe('进行中');
     expect(taskProgressLabel(state.tasks.get('t_d')!, state.events)).toBe('执行中');
+  });
+
+  it('keeps system-managed recovery out of user decisions and never asks the user to continue, unblock, fix fields or rerun', () => {
+    const state = workflowFixture();
+    const task = state.tasks.get('t_blocked')!;
+    const chain = state.chains.get(task.chainId)!;
+    const events = [
+      { seq: 1, chainId: task.chainId, taskId: task.id, kind: 'task/blocked' as const,
+        payload: { reason: 'lock timeout while acquiring task lock', category: 'environment', owner: 'agent' },
+        author: 'system' as const, at: 1 },
+    ];
+    const blocked = { ...task, status: 'blocked' as const };
+    const attention = taskAttentionOf(blocked, events);
+    expect(attention.kind).toBe('system');
+    expect(taskDecisionOf(blocked, events, attention, null)).toBeNull();
+    const waiting = taskWaitingOf(blocked, chain, events, null);
+    expect(waiting.waitingFor).toBe('等待系统自动恢复');
+    expect(waiting.nextStep).toContain('无需操作');
+    expect(waiting.nextStep).not.toMatch(/继续|解除阻塞|修字段|重跑/);
+    expect(waiting.risk).toBeNull();
+  });
+
+  it('gives a human decision its facts, existing options, suggestion and consequence without inventing a deadline', () => {
+    const state = workflowFixture();
+    const task = state.tasks.get('t_blocked')!;
+    const chain = state.chains.get(task.chainId)!;
+    const events = [
+      { seq: 1, chainId: task.chainId, taskId: task.id, kind: 'task/blocked' as const,
+        payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+        author: 'system' as const, at: 1 },
+    ];
+    const blocked = { ...task, status: 'blocked' as const };
+    const decision = taskDecisionOf(blocked, events, taskAttentionOf(blocked, events), null);
+    expect(decision).toMatchObject({ category: 'plan-revision', deadline: null });
+    expect(decision!.fact).toContain('plan-revision-required');
+    expect(decision!.options).toEqual(['在 Ask Me 中批准或拒绝当前修订候选']);
+    expect(decision!.suggestion).toBeTruthy();
+    expect(decision!.consequence).toContain('不会使用未批准的计划或方法');
+    expect(taskWaitingOf(blocked, chain, events, null).risk).toContain('plan-revision-required');
+  });
+
+  it('turns exhausted GREEN and review budgets into finite-window decisions with visible risk', () => {
+    const state = workflowFixture();
+    const task = state.tasks.get('t_d')!;
+    const chain = state.chains.get(task.chainId)!;
+    const base = buildRuntimeView(state, { ...task, status: 'interrupted' });
+    const greenStop = {
+      code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+      detail: 'contract true-green failure budget exhausted: 5/5 for obligation-a',
+      evidenceRefs: ['quality-obligation:obligation-a'],
+    } as const;
+    const greenRuntime = { ...base, stop: greenStop };
+    const interrupted = { ...task, status: 'interrupted' as const };
+    const greenAttention = taskAttentionOf(interrupted, [], greenRuntime);
+    expect(greenAttention.kind).toBe('human-decision');
+    const green = taskDecisionOf(interrupted, [], greenAttention, greenRuntime);
+    expect(green).toMatchObject({ category: 'budget', deadline: null });
+    expect(green!.options).toEqual(['决定是否追加有限的验证失败预算，或收窄范围']);
+    expect(green!.consequence).toContain('保持中断');
+    expect(taskWaitingOf(interrupted, chain, [], greenRuntime).risk).toContain('budget exhausted');
+
+    const reworkStop = {
+      code: 'rework-limit', category: 'real-quality-failure', confidence: 'verified',
+      detail: '', evidenceRefs: ['rework-root:t_dt', 'rework-role:dt'],
+    } as const;
+    const reworkRuntime = { ...base, stop: reworkStop };
+    const reworkAttention = taskAttentionOf(interrupted, [], reworkRuntime);
+    const rework = taskDecisionOf(interrupted, [], reworkAttention, reworkRuntime);
+    expect(rework).toMatchObject({ category: 'rework-limit', deadline: null });
+    expect(rework!.fact).toContain('DT 返工次数已达上限');
+  });
+
+  it('aggregates multiple human decisions in one chain and keeps an unrelated sibling blocker in chain progress', () => {
+    const state = workflowFixture();
+    const d = state.tasks.get('t_d')!;
+    const sibling = {
+      ...state.tasks.get('t_w2')!, id: 't_side', title: '侧支任务', status: 'blocked' as const,
+      parents: [], children: [],
+    };
+    state.tasks.set(sibling.id, sibling);
+    state.tasks.set(d.id, { ...d, title: '实现卡', status: 'blocked' });
+    state.events.push(
+      { seq: 50, chainId: 'ch_running', taskId: 't_side', kind: 'task/blocked',
+        payload: { reason: 'budget exhausted', category: 'real-quality-failure', owner: 'human-decision' }, author: 'system', at: 5000 },
+      { seq: 51, chainId: 'ch_running', taskId: d.id, kind: 'task/blocked',
+        payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' }, author: 'system', at: 5001 },
+    );
+    const view = deriveWorkflowBoard(state, { selectedTaskId: d.id, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    expect(view.progressLabel).toBe('待你决定');
+    expect(view.decision).toMatchObject({ category: 'plan-revision', deadline: null });
+    expect(view.decision!.fact).toContain('本链有 2 个待决定事项');
+    expect(view.decision!.fact).toContain('先处理「实现卡」');
+    expect(view.waiting.waitingFor).toBe('等待你的决定');
+    const side = view.tasks.find(item => item.task.id === 't_side')!;
+    expect(side.related).toBe(false);
+    expect(side.decision?.category).toBe('budget');
+    expect(side.waiting?.waitingFor).toBe('等待你的决定');
+  });
+
+  it('projects spec approval, human acceptance and audit confirmation as decisions with waiting and next step', () => {
+    const state = workflowFixture();
+    const chain = state.chains.get('ch_running')!;
+    state.chains.set('ch_running', { ...chain, status: 'planning' });
+    state.events.push({ seq: 60, chainId: 'ch_running', taskId: null, kind: 'spec-card/created',
+      payload: { title: '登录重构规格' }, author: 'p', at: 6000 });
+    const planning = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    expect(planning.progressLabel).toBe('待审批');
+    expect(planning.decision).toMatchObject({ category: 'spec-approval', deadline: null });
+    expect(planning.decision!.fact).toContain('登录重构规格');
+    expect(planning.waiting.waitingFor).toBe('等待规格审批');
+    expect(planning.waiting.nextStep).toContain('批准或退回修订');
+
+    state.chains.set('ch_running', { ...chain, status: 'awaiting-human-acceptance' });
+    state.acceptances = {
+      candidates: new Map([['ch_running', {
+        chainId: 'ch_running', round: 2, candidateDigest: 'd'.repeat(64), finalDTaskId: 't_d', dtReviewTaskId: 't_dt',
+        contractRefs: ['plan-v2'],
+        scenarios: [{ ref: 'S-1', expected: '登录成功', operation: '打开页面登录', mandatory: true }],
+      }]]),
+      drafts: new Map(),
+      acceptances: new Map(),
+      batches: new Map(),
+    };
+    const acceptance = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_running')!;
+    expect(acceptance.decision).toMatchObject({ category: 'human-acceptance', deadline: null });
+    expect(acceptance.decision!.fact).toContain('1 个必验场景');
+    expect(acceptance.decision!.options).toEqual(['逐项记录必验结果并接受', '提交问题批次进入返工', '保存讨论草稿（不推进）']);
+    expect(acceptance.waiting.waitingFor).toBe('等待人工验收');
+    expect(acceptance.waiting.risk).toContain('不会创建 W3');
+
+    state.auditWarnings.set('ch_done', {
+      evidence: [{ source: 'main-session-scan', detail: 'wrote outside', paths: ['/x'] }],
+      warnedAt: 1, warnedSeq: 1, confirmedAt: null, confirmedBy: null, confirmedSeq: null,
+      resolvedAt: null, resolvedSeq: null, resolvedBy: null,
+    });
+    const done = deriveWorkflowBoard(state, { selectedTaskId: null, now: 10_000 }).find(item => item.chain.id === 'ch_done')!;
+    expect(done.decision).toMatchObject({ category: 'audit-confirmation', deadline: null });
+    expect(done.decision!.fact).toContain('1 条待处理问题');
+    expect(done.waiting.waitingFor).toBe('等待你确认产物归属');
+    expect(done.waiting.risk).toContain('1 条待处理问题');
   });
 });

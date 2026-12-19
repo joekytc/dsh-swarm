@@ -2,8 +2,13 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { createBoardStore, type BoardStore } from './board-store.js';
 import { useKanbanBoard } from './useKanbanBoard.js';
 import { buildRuntimeView } from '../src/dispatcher/runtime-view.js';
+import type { Chain } from '../src/domain/types.js';
 import type { createBoardConnectionScope } from './KanbanTab.js';
-import { chainProgressLabel, taskAttentionOf } from './workflow-model.js';
+import {
+  chainAcceptanceOf, chainAttentionKind, chainAuditOf, chainDecisionOf, chainProgressLabel, chainWaitingOf,
+  taskAttentionOf, taskDecisionOf, taskWaitingOf,
+} from './workflow-model.js';
+import { DecisionSummary } from './DecisionSummary.js';
 
 interface CompletionReceiptProps {
   session: { sessionId: string };
@@ -34,12 +39,44 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
     ? chainProgressLabel(chain, board.events, chainTasks, value => value.id === task.id ? runtime : buildRuntimeView(board, value))
     : null;
   const chainLine = chainProgress ? <p>整链状态：{chainProgress}</p> : null;
+  const fallbackChain: Chain = {
+    id: task.chainId, title: '', status: 'executing', rootTaskId: null,
+    specCardId: null, ownerSessionId: '', workspaceDir: null, createdAt: 0,
+  };
+  const waiting = taskWaitingOf(task, chain ?? fallbackChain, board.events, runtime, chainTasks, chainProgress);
+  const waitingLine = <><p>当前等待：{waiting.waitingFor}</p><p>下一步：{waiting.nextStep}</p></>;
+  const acceptance = chain ? chainAcceptanceOf(chain.id, board) : null;
+  const audit = chain ? chainAuditOf(chain.id, board) : null;
+  const chainAttention = chain
+    ? chainAttentionKind(chain, chainTasks, board.events, value => value.id === task.id ? runtime : buildRuntimeView(board, value))
+    : 'unknown';
+  const chainDecision = chain && chainProgress
+    ? chainDecisionOf(chain, board.events, chainTasks, chainAttention, chainProgress, null, acceptance, audit)
+    : null;
+  const chainWaiting = chain
+    ? chainWaitingOf({
+        chain,
+        attention: chainAttention,
+        progressLabel: chainProgress ?? '',
+        blockedSummary: null,
+        acceptance,
+        audit,
+        decisionRisk: chainDecision?.diagnostic ?? null,
+      }, chainTasks)
+    : null;
+  const chainWaitingLine = chainWaiting
+    ? <><p>整链等待：{chainWaiting.waitingFor}</p><p>整链下一步：{chainWaiting.nextStep}</p></>
+    : null;
+  const decision = chainDecision ?? (attention.kind === 'human-decision'
+    ? taskDecisionOf(task, board.events, attention, runtime)
+    : null);
   if (task.status === 'interrupted' && attention.kind === 'system') {
     return (
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
         <strong>系统处理中</strong>
         <p>执行中断后系统正在处理，无需操作；技术诊断保留在审计记录中。</p>
         {chainLine}
+        {waitingLine}
       </section>
     );
   }
@@ -49,6 +86,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
         <strong>已暂停</strong>
         <p>任务已按你的操作暂停。</p>
         {chainLine}
+        {waitingLine}
       </section>
     );
   }
@@ -57,7 +95,9 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
         <strong>待你决定</strong>
         <p>{attention.reason || '当前任务需要你做出业务决定。'}</p>
+        {decision ? <DecisionSummary decision={decision} /> : null}
         {chainLine}
+        {waitingLine}
       </section>
     );
   }
@@ -67,10 +107,22 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
         <strong>系统处理中</strong>
         <p>系统正在处理当前阻塞，无需操作；技术诊断保留在审计记录中。</p>
         {chainLine}
+        {waitingLine}
       </section>
     );
   }
   if (task.status === 'failed') {
+    if (attention.kind === 'human-decision') {
+      return (
+        <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
+          <strong>待你决定</strong>
+          <p>{attention.reason || '任务执行失败，需要你做出业务决定。'}</p>
+          {decision ? <DecisionSummary decision={decision} /> : null}
+          {chainLine}
+          {waitingLine}
+        </section>
+      );
+    }
     return (
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
         <strong>{attention.kind === 'system' ? '系统处理中' : '执行失败'}</strong>
@@ -78,6 +130,7 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
           ? '系统正在处理本次失败，无需操作；技术诊断保留在审计记录中。'
           : attention.reason || '任务执行失败，真实风险已记录。'}</p>
         {chainLine}
+        {waitingLine}
       </section>
     );
   }
@@ -86,6 +139,8 @@ function RoleReceipt({ sessionId, suppliedStore }: { sessionId: string; supplied
       <section className="dsh-kb-completion-receipt" role="status" aria-label="任务状态">
         <strong>卡片已完成</strong>
         {chainLine}
+        {chainWaitingLine}
+        {waitingLine}
       </section>
     );
   }

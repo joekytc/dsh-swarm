@@ -70,6 +70,10 @@ export interface TaskCardView {
    * available actions as the `kanban_show` / `kanban_chain` output.
    */
   runtime: RuntimeView;
+  /** Current waiting object and next step for this card. */
+  waiting: WaitingStepView | null;
+  /** Human decision facts, options, suggestion and consequence; null for system-managed work. */
+  decision: DecisionView | null;
 }
 
 export type BlockDisposition = 'continue' | 'external-fixed' | 'redirect' | 'abandon';
@@ -708,8 +712,54 @@ export interface ChainWorkflowView {
   audit: { warned: boolean; confirmed: boolean; resolved: boolean; evidenceCount: number; evidence: AuditEvidence[] } | null;
   /** Task 8A：链级人工验收视图；null=该链没有人工验收项。 */
   acceptance: ChainAcceptanceView | null;
+  /** Current waiting object and next step for the chain. */
+  waiting: WaitingStepView;
+  /** One aggregated human decision for the chain; null for system-managed work. */
+  decision: DecisionView | null;
   sortRank: number;
   lastActivityAt: number;
+}
+
+export interface WaitingStepView {
+  waitingFor: string;
+  nextStep: string;
+  risk: string | null;
+}
+
+export type DecisionCategory =
+  | 'spec-approval'
+  | 'human-acceptance'
+  | 'audit-confirmation'
+  | 'budget'
+  | 'rework-limit'
+  | 'plan-revision'
+  | 'authorization'
+  | 'quality-failure'
+  | 'exhausted'
+  | 'paused'
+  | 'unknown';
+
+export interface DecisionView {
+  category: DecisionCategory;
+  title: string;
+  fact: string;
+  options: string[];
+  suggestion: string | null;
+  consequence: string;
+  /** Existing events do not persist a decision deadline. */
+  deadline: string | null;
+  diagnostic: string | null;
+}
+
+export interface ChainWaitingInput {
+  chain: Chain;
+  attention: AttentionKind;
+  progressLabel: string;
+  blockedSummary: string | null;
+  acceptance: ChainAcceptanceView | null;
+  audit: ChainWorkflowView['audit'];
+  mergeWarnings?: readonly string[];
+  decisionRisk?: string | null;
 }
 
 function closeoutViewOf(
@@ -855,6 +905,23 @@ function acceptanceViewOf(chainId: string, state: BoardState): ChainAcceptanceVi
   };
 }
 
+export function chainAcceptanceOf(chainId: string, state: BoardState): ChainAcceptanceView | null {
+  return acceptanceViewOf(chainId, state);
+}
+
+export function chainAuditOf(chainId: string, state: BoardState): ChainWorkflowView['audit'] {
+  const auditRec = state.auditWarnings.get(chainId);
+  return auditRec
+    ? {
+        warned: true,
+        confirmed: auditRec.confirmedAt !== null,
+        resolved: auditRec.resolvedAt !== null,
+        evidenceCount: auditRec.evidence.length,
+        evidence: auditRec.evidence,
+      }
+    : null;
+}
+
 const STATUS_LABEL: Record<Task['status'], string> = {
   triage: '分诊',
   todo: '待办',
@@ -936,6 +1003,10 @@ function blockedSummary(chainId: string, state: BoardState): string | null {
     .find((e) => e.chainId === chainId && e.taskId !== null && blockedIds.has(e.taskId)
       && (e.kind === 'task/blocked' || e.kind === 'task/failed'));
   return ev ? String(ev.payload['reason'] ?? '') : null;
+}
+
+export function blockedSummaryOf(chainId: string, state: BoardState): string | null {
+  return blockedSummary(chainId, state);
 }
 
 /** Blocked cards expose persisted diagnosis, never inferred role ownership. Older
@@ -1240,6 +1311,439 @@ function progressLabelOfAttention(kind: AttentionKind, fallback: string): string
   return fallback;
 }
 
+const SPEC_APPROVAL_OPTION = '在规格详情核对后批准或退回修订';
+const ACCEPTANCE_OPTIONS = ['逐项记录必验结果并接受', '提交问题批次进入返工', '保存讨论草稿（不推进）'];
+const AUDIT_OPTION = '确认产物归属，解除最终汇报阻塞';
+const BUDGET_OPTION = '决定是否追加有限的验证失败预算，或收窄范围';
+const REWORK_OPTION = '决定是否授予新的返工窗口，或停止返工';
+const REVISION_OPTION = '在 Ask Me 中批准或拒绝当前修订候选';
+const AUTHORIZATION_OPTION = '授予或拒绝所需权限';
+const QUALITY_OPTION = '决定接受现状、调整范围或停止交付';
+const EXHAUSTED_OPTION = '决定是否追加恢复窗口、调整范围或停止';
+const PAUSED_OPTION = '按需恢复执行或保持暂停';
+
+function decisionCategoryOf(
+  reason: string,
+  taskStatus: Task['status'] | null,
+  runtime: RuntimeView | null,
+  chainStatus: Chain['status'],
+  categoryHint?: string | null,
+): DecisionCategory {
+  if (chainStatus === 'awaiting-human-acceptance') return 'human-acceptance';
+  if (runtime?.stop?.code === 'green-limit') return 'budget';
+  if (runtime?.stop?.code === 'rework-limit') return 'rework-limit';
+  if (taskStatus === 'interrupted' && runtime?.stop?.code === 'user-cancelled') return 'paused';
+  if (/green-limit|budget|预算/i.test(reason)) return 'budget';
+  if (/rework-limit|返工.*(?:上限|耗尽|超限)/i.test(reason)) return 'rework-limit';
+  if (categoryHint === 'permission-denied') return 'authorization';
+  if (categoryHint === 'plan-revision-required') return 'plan-revision';
+  if (categoryHint === 'guard-exhausted') return 'exhausted';
+  if (/plan-revision-required|method-revision-required|plan-revision|method-revision|计划.*修订|方法.*修订/i.test(reason)) {
+    return 'plan-revision';
+  }
+  if (/permission[-_ ]?denied|unauthori[sz]ed|authorization|未授权|需要授权/i.test(reason)) return 'authorization';
+  if (categoryHint === 'real-quality-failure') return 'quality-failure';
+  if (/real-quality-failure|真实失败|质量/i.test(reason)) return 'quality-failure';
+  if (/stall-watchdog|create-failed|config-error|gave_up|exhausted|耗尽|上限|超限/i.test(reason)) return 'exhausted';
+  return 'unknown';
+}
+
+function decisionCategoryLabel(category: DecisionCategory): string {
+  switch (category) {
+    case 'spec-approval': return '待审批';
+    case 'human-acceptance': return '待人工验收';
+    case 'audit-confirmation': return '待确认产物归属';
+    case 'budget': return '预算已耗尽';
+    case 'rework-limit': return '返工已达上限';
+    case 'plan-revision': return '需修订已批准计划';
+    case 'authorization': return '需要授权';
+    case 'quality-failure': return '交付质量需裁决';
+    case 'exhausted': return '自动恢复已耗尽';
+    case 'paused': return '已暂停';
+    case 'unknown': return '需要你决定';
+  }
+}
+
+function decisionSuggestionOf(category: DecisionCategory): string | null {
+  switch (category) {
+    case 'spec-approval': return '核对规格内容与风险后，再决定批准或退回修订。';
+    case 'human-acceptance': return '逐项核对必验场景后，再决定接受或提交问题批次。';
+    case 'audit-confirmation': return '核对证据中的路径与来源后，再确认产物归属。';
+    case 'budget': return '先确认失败是否属于同一验证项，再决定是否追加有限的验证预算。';
+    case 'rework-limit': return '先核对未关闭的评审问题，再决定是否追加返工窗口。';
+    case 'plan-revision': return '先核对修订对范围、风险和预算的影响，再批准或拒绝。';
+    case 'authorization': return '只对明确的权限和用途授予访问，不扩大授权范围。';
+    case 'quality-failure': return '先核对失败证据与影响范围，再决定接受、调整范围或停止。';
+    case 'exhausted': return '先核对已尝试的恢复与当前缺口，再决定下一步。';
+    case 'paused': return '确认是否仍需继续该任务。';
+    case 'unknown': return null;
+  }
+}
+
+function decisionConsequenceOf(category: DecisionCategory): string {
+  switch (category) {
+    case 'spec-approval': return '不决定时，链路停留在规划阶段，不会创建执行卡。';
+    case 'human-acceptance': return '不决定时，链路停留在人工验收，W3 不会创建。';
+    case 'audit-confirmation': return '不确认时，最终汇报保持阻塞。';
+    case 'budget': return '不决定时，当前卡保持中断，不会继续执行验证。';
+    case 'rework-limit': return '不决定时，当前评审卡保持中断，不会生成下一轮返工。';
+    case 'plan-revision': return '不决定时，当前任务保持阻塞，不会使用未批准的计划或方法。';
+    case 'authorization': return '不授权时，当前任务保持阻塞，不会执行越界操作。';
+    case 'quality-failure': return '不决定时，当前任务保持阻塞，不会继续交付。';
+    case 'exhausted': return '不决定时，自动恢复不会继续，任务保持当前状态。';
+    case 'paused': return '不操作时，任务保持暂停，不会自动恢复。';
+    case 'unknown': return '不决定时，当前任务保持现有状态，不会自动推进。';
+  }
+}
+
+function decisionOptionsOf(category: DecisionCategory): string[] {
+  switch (category) {
+    case 'spec-approval': return [SPEC_APPROVAL_OPTION];
+    case 'human-acceptance': return [...ACCEPTANCE_OPTIONS];
+    case 'audit-confirmation': return [AUDIT_OPTION];
+    case 'budget': return [BUDGET_OPTION];
+    case 'rework-limit': return [REWORK_OPTION];
+    case 'plan-revision': return [REVISION_OPTION];
+    case 'authorization': return [AUTHORIZATION_OPTION];
+    case 'quality-failure': return [QUALITY_OPTION];
+    case 'exhausted': return [EXHAUSTED_OPTION];
+    case 'paused': return [PAUSED_OPTION];
+    case 'unknown': return [];
+  }
+}
+
+function decisionViewOf(input: {
+  category: DecisionCategory;
+  fact: string;
+  diagnostic?: string | null;
+  options?: readonly string[];
+}): DecisionView {
+  const options = input.options ? [...input.options] : decisionOptionsOf(input.category);
+  return {
+    category: input.category,
+    title: decisionCategoryLabel(input.category),
+    fact: input.fact,
+    options,
+    suggestion: decisionSuggestionOf(input.category),
+    consequence: decisionConsequenceOf(input.category),
+    deadline: null,
+    diagnostic: input.diagnostic?.trim() || null,
+  };
+}
+
+function latestEventOf(
+  events: readonly KanbanEvent[],
+  predicate: (event: KanbanEvent) => boolean,
+): KanbanEvent | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (predicate(event)) return event;
+  }
+  return null;
+}
+
+function taskFailurePayloadOf(task: Task, events: readonly KanbanEvent[]): {
+  reason: string;
+  category: string | null;
+} {
+  const kind = task.status === 'blocked' ? 'task/blocked'
+    : task.status === 'failed' ? 'task/failed'
+      : task.status === 'interrupted' ? 'runtime/interrupted' : null;
+  if (!kind) return { reason: '', category: null };
+  const event = latestEventOf(events, value => value.taskId === task.id && value.kind === kind);
+  if (!event) return { reason: '', category: null };
+  const payload = event.payload;
+  const fact = isRecord(payload['failureFact']) ? payload['failureFact'] : null;
+  return {
+    reason: typeof payload['reason'] === 'string' ? payload['reason']
+      : typeof payload['detail'] === 'string' ? payload['detail'] : '',
+    category: typeof payload['category'] === 'string'
+      ? payload['category']
+      : typeof fact?.['category'] === 'string' ? fact['category'] : null,
+  };
+}
+
+export function taskDecisionOf(
+  task: Task,
+  events: readonly KanbanEvent[],
+  attention: TaskAttention,
+  runtime: RuntimeView | null,
+): DecisionView | null {
+  if (attention.kind === 'human-decision') {
+    const failure = taskFailurePayloadOf(task, events);
+    const reason = (attention.reason || failure.reason).trim();
+    const category = decisionCategoryOf(reason, task.status, runtime, 'executing', failure.category);
+    const diagnostic = reason || null;
+    let fact = reason || '当前任务需要你做出业务决定。';
+    if (category === 'budget') {
+      const evidence = runtime?.stop?.evidenceRefs.filter(ref => ref.startsWith('quality-obligation:')) ?? [];
+      const obligations = evidence.map(ref => ref.slice('quality-obligation:'.length));
+      const label = obligations.length > 0 ? `：${obligations.join('、')}` : '';
+      fact = reason.includes('GREEN') || reason.includes('budget')
+        ? reason
+        : `同一验证项的真实失败已达到验证失败预算上限${label}，需要你决定是否授予新的有限窗口。`;
+    } else if (category === 'rework-limit') {
+      const roleRef = runtime?.stop?.evidenceRefs.find(ref => ref.startsWith('rework-role:'))?.slice('rework-role:'.length);
+      const role = roleRef ? roleRef.toUpperCase() : '评审';
+      fact = reason || `${role} 返工次数已达上限，需要你决定是否授予新的有限返工窗口。`;
+    }
+    return decisionViewOf({
+      category,
+      fact,
+      diagnostic,
+      options: decisionOptionsOf(category),
+    });
+  }
+  return null;
+}
+
+export function chainDecisionOf(
+  chain: Chain,
+  events: readonly KanbanEvent[],
+  tasks: readonly Task[],
+  attention: AttentionKind,
+  progressLabel: string,
+  blockedSummary: string | null,
+  acceptance: ChainAcceptanceView | null,
+  audit: ChainWorkflowView['audit'],
+): DecisionView | null {
+  const pendingAudit = audit !== null && !audit.confirmed && !audit.resolved;
+  if (attention !== 'human-decision' && progressLabel !== '待审批' && progressLabel !== '待人工验收' && !pendingAudit) return null;
+  if (chain.status === 'planning') {
+    const cardEvent = latestEventOf(events, event => event.chainId === chain.id
+      && (event.kind === 'spec-card/created' || event.kind === 'spec-card/approved'));
+    if (cardEvent?.kind === 'spec-card/created') {
+      const title = typeof cardEvent.payload['title'] === 'string' && cardEvent.payload['title'].trim()
+        ? cardEvent.payload['title'].trim() : chain.title;
+      return decisionViewOf({
+        category: 'spec-approval',
+        fact: `规格「${title}」已生成，等待审批；未批准前不会创建执行卡。`,
+        options: [SPEC_APPROVAL_OPTION],
+      });
+    }
+  }
+  if (chain.status === 'awaiting-human-acceptance') {
+    const mandatory = acceptance?.scenarios.filter(scenario => scenario.mandatory).length ?? 0;
+    const fact = mandatory > 0
+      ? `候选交付已通过独立评审，${mandatory} 个必验场景待你验收；通过前不会创建 W3。`
+      : '候选交付已通过独立评审，等待你确认验收；通过前不会创建 W3。';
+    return decisionViewOf({
+      category: 'human-acceptance',
+      fact,
+      options: ACCEPTANCE_OPTIONS,
+    });
+  }
+  if (audit && !audit.confirmed && !audit.resolved) {
+    return decisionViewOf({
+      category: 'audit-confirmation',
+      fact: `收尾审计发现 ${audit.evidenceCount} 条待处理问题；确认前最终汇报保持阻塞。`,
+      options: [AUDIT_OPTION],
+    });
+  }
+  if (chain.status === 'blocked') {
+    const latest = latestEventOf(events, event => event.chainId === chain.id && event.kind === 'chain/blocked');
+    const reason = typeof latest?.payload['reason'] === 'string' ? latest.payload['reason'].trim() : '';
+    const category = decisionCategoryOf(reason, null, null, chain.status);
+    const view = decisionViewOf({
+      category,
+      fact: reason || '链路已阻塞，需要你决定是否恢复。',
+      diagnostic: reason || blockedSummary,
+    });
+    return {
+      ...view,
+      options: ['人工恢复链路（需填写恢复理由）'],
+      suggestion: view.suggestion ?? '先核对阻塞原因与已完成进度，再决定是否人工恢复链路。',
+    };
+  }
+  const humanTasks = tasks.filter(task => task.status === 'blocked' || task.status === 'failed' || task.status === 'interrupted');
+  const first = humanTasks.find(task => taskAttentionOf(task, events).kind === 'human-decision');
+  if (!first) return null;
+  const taskAttention = taskAttentionOf(first, events);
+  const failure = taskFailurePayloadOf(first, events);
+  const reason = (taskAttention.reason || failure.reason).trim();
+  const category = decisionCategoryOf(reason, first.status, null, chain.status, failure.category);
+  const humanCount = humanTasks.filter(task => taskAttentionOf(task, events).kind === 'human-decision').length;
+  const fact = humanCount > 1
+    ? `本链有 ${humanCount} 个待决定事项；先处理「${first.title}」：${reason || '需要你做出业务决定。'}`
+    : reason || '当前任务需要你做出业务决定。';
+  return decisionViewOf({
+    category,
+    fact,
+    diagnostic: reason || null,
+  });
+}
+
+export function taskWaitingOf(
+  task: Task,
+  chain: Chain,
+  events: readonly KanbanEvent[],
+  runtime: RuntimeView | null,
+  chainTasks: readonly Task[] = [],
+  chainProgress?: string | null,
+): WaitingStepView {
+  const attention = taskAttentionOf(task, events, runtime);
+  const upstream = runtime?.waitingFor ?? null;
+  if (task.status === 'archived') {
+    return { waitingFor: '无', nextStep: '无需处理（历史记录只读）', risk: null };
+  }
+  if (task.status === 'done') {
+    if (chainProgress === '整链完成') {
+      return { waitingFor: '无（整链已完成）', nextStep: '无需操作', risk: null };
+    }
+    if (chainProgress) {
+      const nextStep = chainProgress === '待人工验收'
+        ? '等待你在链级验收面板逐项确认必验场景'
+        : chainProgress === '待审批'
+          ? '等待你在规格卡完成审批'
+          : chainProgress === '系统收尾中'
+            ? '等待系统完成收尾，无需操作'
+            : chainProgress === '系统处理中'
+              ? '等待系统处理，无需操作'
+              : chainProgress === '待你决定'
+                ? '查看链路中待你决定的事项'
+                : chainProgress === '已暂停'
+                  ? '按需恢复暂停的任务'
+                  : '等待后续阶段推进';
+      return { waitingFor: `整链：${chainProgress}`, nextStep, risk: null };
+    }
+    return { waitingFor: '无', nextStep: '等待后续阶段推进', risk: null };
+  }
+  if (attention.kind === 'system') {
+    return {
+      waitingFor: upstream ? `上游任务 ${upstream.taskId}` : '等待系统自动恢复',
+      nextStep: '无需操作；系统或 Agent 会在授权内自动恢复',
+      risk: null,
+    };
+  }
+  if (attention.kind === 'paused') {
+    return { waitingFor: '已按你的操作暂停', nextStep: '按需恢复执行或保持暂停', risk: null };
+  }
+  if (attention.kind === 'human-decision') {
+    const failure = taskFailurePayloadOf(task, events);
+    const category = decisionCategoryOf(
+      (attention.reason || failure.reason).trim(), task.status, runtime, chain.status, failure.category,
+    );
+    return {
+      waitingFor: '等待你的决定',
+      nextStep: '查看本卡事实、选项与后果后作出决定',
+      risk: category !== 'unknown' && category !== 'paused'
+        ? attention.reason || null : null,
+    };
+  }
+  if (upstream) {
+    return {
+      waitingFor: `上游任务 ${upstream.taskId}`,
+      nextStep: '等待上游恢复或解除后继续',
+      risk: upstream.stop?.detail ?? null,
+    };
+  }
+  if (chain.status === 'awaiting-human-acceptance') {
+    return {
+      waitingFor: '等待人工验收',
+      nextStep: '在链级验收面板逐项确认必验场景',
+      risk: '未通过人工验收前不会创建 W3',
+    };
+  }
+  if (chain.status === 'planning') {
+    const cardEvent = latestEventOf(events, event => event.chainId === chain.id
+      && (event.kind === 'spec-card/created' || event.kind === 'spec-card/approved'));
+    if (cardEvent?.kind === 'spec-card/created') {
+      return { waitingFor: '等待规格审批', nextStep: '核对规格内容后批准或退回修订', risk: null };
+    }
+  }
+  if (task.status === 'running') {
+    return { waitingFor: 'Agent 执行中', nextStep: '等待当前阶段完成', risk: null };
+  }
+  return {
+    waitingFor: '等待调度或上游交付',
+    nextStep: chainProgress && chainProgress !== '进行中' ? `整链：${chainProgress}` : '等待下一阶段推进',
+    risk: null,
+  };
+}
+
+export function chainWaitingOf(input: ChainWaitingInput, tasks: readonly Task[] = []): WaitingStepView {
+  const { chain, attention, progressLabel, blockedSummary, acceptance, audit, mergeWarnings = [], decisionRisk } = input;
+  if (audit && !audit.confirmed && !audit.resolved) {
+    return {
+      waitingFor: '等待你确认产物归属',
+      nextStep: '核对收尾审计证据后确认，解除最终汇报阻塞',
+      risk: `收尾审计发现 ${audit.evidenceCount} 条待处理问题`,
+    };
+  }
+  if (chain.status === 'completed') {
+    return { waitingFor: '无（整链完成）', nextStep: '无需操作', risk: null };
+  }
+  if (chain.status === 'aborted') {
+    return { waitingFor: '无（链路已中止）', nextStep: '无需操作', risk: null };
+  }
+  if (chain.status === 'awaiting-human-acceptance') {
+    const mandatory = acceptance?.scenarios.filter(scenario => scenario.mandatory).length ?? 0;
+    return {
+      waitingFor: '等待人工验收',
+      nextStep: '逐项确认必验场景后接受，或提交问题批次进入返工',
+      risk: mandatory > 0 ? `${mandatory} 个必验场景未通过前不会创建 W3` : '未通过人工验收前不会创建 W3',
+    };
+  }
+  if (chain.status === 'planning') {
+    if (progressLabel === '待审批') {
+      return { waitingFor: '等待规格审批', nextStep: '核对规格内容后批准或退回修订', risk: null };
+    }
+    return { waitingFor: '规划中', nextStep: '等待规格与计划生成', risk: null };
+  }
+  if (chain.status === 'awaiting-merge-confirm') {
+    return {
+      waitingFor: '系统收尾中',
+      nextStep: '无需操作；等待系统完成合入与收尾',
+      risk: mergeWarnings.length > 0 ? mergeWarnings[0]! : null,
+    };
+  }
+  if (attention === 'system') {
+    return {
+      waitingFor: '等待系统自动恢复',
+      nextStep: '无需操作；系统或 Agent 会在授权内自动恢复',
+      risk: null,
+    };
+  }
+  if (attention === 'human-decision') {
+    return {
+      waitingFor: '等待你的决定',
+      nextStep: '查看本链事实、选项与后果后作出决定',
+      risk: decisionRisk ?? blockedSummary ?? null,
+    };
+  }
+  if (attention === 'paused') {
+    return { waitingFor: '已暂停', nextStep: '按需恢复暂停的任务', risk: null };
+  }
+  if (chain.status === 'blocked') {
+    return {
+      waitingFor: '等待人工恢复链路',
+      nextStep: '核对阻塞原因后决定是否恢复链路',
+      risk: blockedSummary,
+    };
+  }
+  const active = tasks.find(task => task.status === 'running');
+  if (active) {
+    return {
+      waitingFor: `任务「${active.title}」执行中`,
+      nextStep: '等待当前阶段完成',
+      risk: null,
+    };
+  }
+  const pending = tasks.find(task => task.status === 'blocked' || task.status === 'failed' || task.status === 'interrupted');
+  if (pending) {
+    return {
+      waitingFor: '等待人工恢复链路',
+      nextStep: '核对阻塞原因后决定是否恢复链路',
+      risk: blockedSummary,
+    };
+  }
+  return {
+    waitingFor: '等待下一阶段',
+    nextStep: '等待编排器推进',
+    risk: null,
+  };
+}
+
 function relatedIds(state: BoardState, chainId: string, selectedTaskId: string): Set<string> {
   const set = new Set<string>();
   const chainTasks = [...state.tasks.values()].filter((t) => t.chainId === chainId);
@@ -1312,6 +1816,29 @@ export function deriveWorkflowBoard(
     const taskAttentions = new Map(ordered.map(task => [task.id, taskAttentionOf(task, state.events, runtimeOf(task))]));
     const chainAttention = chainAttentionKind(chain, chainTasks, state.events, runtimeOf, taskAttentions);
     const chainProgress = chainProgressLabel(chain, state.events, chainTasks, runtimeOf, taskAttentions);
+    const acceptance = acceptanceViewOf(chain.id, state);
+    const audit = auditRec
+      ? {
+          warned: true,
+          confirmed: auditRec.confirmedAt !== null,
+          resolved: auditRec.resolvedAt !== null,
+          evidenceCount: auditRec.evidence.length,
+          evidence: auditRec.evidence,
+        }
+      : null;
+    const chainDecision = chainDecisionOf(
+      chain, state.events, chainTasks, chainAttention, chainProgress, blockedSummary(chain.id, state), acceptance, audit,
+    );
+    const chainWaiting = chainWaitingOf({
+      chain,
+      attention: chainAttention,
+      progressLabel: chainProgress,
+      blockedSummary: blockedSummary(chain.id, state),
+      acceptance,
+      audit,
+      mergeWarnings: closeout.warnings,
+      decisionRisk: chainDecision?.diagnostic ?? null,
+    }, chainTasks);
     views.push({
       chain,
       sortRank: sortRankOf(chain, chainTasks),
@@ -1322,16 +1849,10 @@ export function deriveWorkflowBoard(
       mergeWarnings: closeout.warnings,
       closeoutNotices: closeout.notices,
       closeoutStatus: closeout.status,
-      audit: auditRec
-        ? {
-            warned: true,
-            confirmed: auditRec.confirmedAt !== null,
-            resolved: auditRec.resolvedAt !== null,
-            evidenceCount: auditRec.evidence.length,
-            evidence: auditRec.evidence,
-          }
-        : null,
-      acceptance: acceptanceViewOf(chain.id, state),
+      audit,
+      acceptance,
+      waiting: chainWaiting,
+      decision: chainDecision,
       tasks: ordered.map((task) => {
         const runtime = runtimeOf(task);
         const attention = taskAttentions.get(task.id)!;
@@ -1353,6 +1874,8 @@ export function deriveWorkflowBoard(
           related: opts.selectedTaskId === task.id || related.has(task.id),
           blockInfo: blockInfoOf(task, state.events),
           runtime,
+          waiting: taskWaitingOf(task, chain, state.events, runtime, chainTasks, chainProgress),
+          decision: taskDecisionOf(task, state.events, attention, runtime),
         };
       }),
     });

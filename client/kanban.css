@@ -1137,3 +1137,28 @@
   color: var(--dsh-kb-text-secondary);
   font-size: 12px;
 }
+
+.dsh-kb-decision {
+  padding: 8px 10px;
+  margin: 6px 0;
+  border-left: 3px solid var(--dsh-kb-blocked);
+  color: var(--dsh-kb-text-secondary);
+  font-size: 12px;
+}
+.dsh-kb-decision__title {
+  display: block;
+  color: var(--dsh-kb-blocked);
+  margin-bottom: 4px;
+}
+.dsh-kb-decision p {
+  margin: 3px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dsh-kb-decision__options ul {
+  margin: 2px 0 4px;
+  padding-left: 18px;
+}
+.dsh-kb-decision__diagnostic {
+  opacity: 0.8;
+}

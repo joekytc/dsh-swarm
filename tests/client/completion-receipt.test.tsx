@@ -6,6 +6,7 @@ import { createBoardStore, type BoardClientSnapshot, type BoardStore, type Event
 import { workflowFixture } from './workflow-fixtures.js';
 import { runtimeIndexToWire, runtimeTargetKey } from '../../src/domain/runtime-execution.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
+import type { ChainStatus } from '../../src/domain/types.js';
 
 afterEach(cleanup);
 
@@ -102,5 +103,55 @@ describe('conversation completion receipt', () => {
     expect(status.textContent).toContain('卡片已完成');
     expect(status.textContent).toContain('整链状态：进行中');
     expect(status.textContent).not.toContain('整链完成');
+  });
+
+  it('shows chain waiting and next step for a completed card when the chain is still pending', () => {
+    const { board, store } = fixture();
+    board.chains.get('ch_running')!.status = 'awaiting-human-acceptance' as ChainStatus;
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('卡片已完成');
+    expect(status.textContent).toContain('整链状态：待人工验收');
+    expect(status.textContent).toContain('整链等待：等待人工验收');
+    expect(status.textContent).toContain('整链下一步：逐项确认必验场景后接受，或提交问题批次进入返工');
+    expect(status.textContent).not.toContain('整链完成');
+  });
+
+  it('turns a human-decision failure into a decision with facts, options, suggestion and consequence', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'failed' });
+    board.events.push({
+      seq: 30, chainId: task.chainId, taskId: task.id, kind: 'task/failed',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 30,
+    });
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('待你决定');
+    expect(status.textContent).not.toContain('执行失败');
+    const decision = screen.getByRole('note', { name: '待你决定' });
+    expect(decision.textContent).toContain('事实：');
+    expect(decision.textContent).toContain('现有选项：');
+    expect(decision.textContent).toContain('建议：');
+    expect(decision.textContent).toContain('不处理的后果：');
+    expect(decision.textContent).not.toContain('截止时间');
+  });
+
+  it('shows system-managed waiting without asking the user to continue or rerun', () => {
+    const { board, store } = fixture('running');
+    const task = board.tasks.get('t_d')!;
+    board.tasks.set(task.id, { ...task, status: 'blocked' });
+    board.events.push({
+      seq: 30, chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+      payload: { reason: 'lock timeout while acquiring task lock', category: 'environment', owner: 'agent' },
+      author: 'system', at: 30,
+    });
+    render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
+    const status = screen.getByRole('status', { name: '任务状态' });
+    expect(status.textContent).toContain('系统处理中');
+    expect(status.textContent).toContain('当前等待：等待系统自动恢复');
+    expect(status.textContent).toContain('下一步：无需操作');
+    expect(status.textContent).not.toMatch(/继续|解除阻塞|修字段|重跑/);
   });
 });

@@ -211,6 +211,67 @@ describe('WorkflowRail', () => {
     expect(screen.queryByRole('button', { name: '确认合入' })).toBeNull();
   });
 
+  it('keeps a system-managed chain fault visible as system work without recovery or decision actions', () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_blocked')!.status = 'blocked';
+    fixture.events.push({
+      seq: 100, chainId: 'ch_blocked', taskId: null, kind: 'chain/blocked',
+      payload: { reason: 'lock timeout while acquiring task lock' }, author: 'system', at: 10_000,
+    });
+    render(<WorkflowRail {...railProps({
+      chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }),
+      onReopenChain: async () => {},
+    })} />);
+    const section = screen.getByText('对话导出失败修复').closest('section')!;
+    expect(section.textContent).toContain('系统处理中：lock timeout while acquiring task lock');
+    expect(within(section).queryByRole('button', { name: '人工恢复链路' })).toBeNull();
+    expect(within(section).queryByRole('note', { name: '待你决定' })).toBeNull();
+    expect(section.textContent).not.toMatch(/继续|解除阻塞|修字段|重跑/);
+  });
+
+  it('shows one aggregated decision with options, suggestion and consequence on a human-decision chain', () => {
+    const fixture = workflowFixture();
+    fixture.tasks.get('t_blocked')!.status = 'blocked';
+    fixture.events.push({
+      seq: 100, chainId: 'ch_blocked', taskId: 't_blocked', kind: 'task/blocked',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 10_000,
+    });
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    const section = screen.getByText('对话导出失败修复').closest('section')!;
+    expect(within(section).getAllByText('待你决定').length).toBeGreaterThan(0);
+    const decisions = within(section).getAllByRole('note', { name: '待你决定' });
+    expect(decisions).toHaveLength(1);
+    const text = decisions[0]!.textContent ?? '';
+    expect(text).toContain('需修订已批准计划');
+    expect(text).toContain('事实：');
+    expect(text).toContain('现有选项：');
+    expect(text).toContain('建议：');
+    expect(text).toContain('不处理的后果：');
+    expect(text).not.toContain('截止时间');
+    expect(within(section).getAllByLabelText('当前等待与下一步').some(element =>
+      (element.textContent ?? '').includes('当前等待：等待你的决定'))).toBe(true);
+  });
+
+  it('shows pending human acceptance as the current waiting object and next step', () => {
+    const fixture = workflowFixture();
+    fixture.chains.get('ch_running')!.status = 'awaiting-human-acceptance';
+    fixture.acceptances = {
+      candidates: new Map([['ch_running', {
+        chainId: 'ch_running', round: 1, candidateDigest: 'c'.repeat(64), finalDTaskId: 't_d', dtReviewTaskId: 't_dt',
+        contractRefs: ['plan-v2'],
+        scenarios: [{ ref: 'S-1', expected: '登录成功', operation: '打开页面', mandatory: true }],
+      }]]),
+      drafts: new Map(), acceptances: new Map(), batches: new Map(),
+    };
+    render(<WorkflowRail {...railProps({ chains: deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 }) })} />);
+    const section = screen.getByText('用户登录重构').closest('section')!;
+    expect(within(section).getAllByText('待人工验收').length).toBeGreaterThan(0);
+    expect(within(section).getAllByLabelText('当前等待与下一步').some(element =>
+      (element.textContent ?? '').includes('当前等待：等待人工验收'))).toBe(true);
+    expect(within(section).getByRole('note', { name: '待你决定' }).textContent).toContain('1 个必验场景');
+  });
+
   it('恢复请求在途：按钮显示「恢复中…」且禁用（防重复提交）', () => {
     const fixture = workflowFixture();
     fixture.chains.get('ch_blocked')!.status = 'blocked';

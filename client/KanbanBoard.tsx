@@ -134,6 +134,7 @@ export function KanbanBoard(props: {
   if (selectedView) {
     const task: Task = selectedView.task;
     const chain = board.chains.get(task.chainId)!;
+    const chainView = views.find((v) => v.chain.id === task.chainId);
     const specCard = chain.specCardId ? board.specCards.get(chain.specCardId) ?? null : null;
     const handoff = board.handoffs.get(task.id) ?? null;
     const parentHandoffs: Handoff[] = task.parents
@@ -142,7 +143,7 @@ export function KanbanBoard(props: {
     const parentTasks: Task[] = task.parents
       .map((id) => board.tasks.get(id))
       .filter((t): t is Task => t !== undefined);
-    const chainTasks = views.find((v) => v.chain.id === task.chainId)?.tasks ?? [];
+    const chainTasks = chainView?.tasks ?? [];
     const selectedIndex = chainTasks.findIndex((v) => v.task.id === task.id);
     const related = chainTasks.filter((v) => v.related).map((v) => v.task);
     const upstream = related.filter((t) => chainTasks.findIndex((v) => v.task.id === t.id) < selectedIndex);
@@ -157,6 +158,10 @@ export function KanbanBoard(props: {
         dispositions={systemManaged ? [] : (selectedView.runtime.actions.find(action => action.kind === 'disposition')?.dispositions ?? [])}
         continueAction={continueAction}
         runtime={selectedView.runtime}
+        chainProgress={chainView?.progressLabel ?? null}
+        decision={selectedView.decision}
+        chainDecision={chainView?.decision ?? null}
+        waiting={selectedView.waiting}
         task={task}
         chain={chain}
         events={board.events}

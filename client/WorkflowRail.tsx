@@ -3,6 +3,7 @@ import { CHAIN_FILTERS, CHAIN_FILTER_LABEL, type ChainFilter, type ChainWorkflow
 import { BoardCard } from './BoardCard.js';
 import { RenameModal } from './RenameModal.js';
 import { AcceptancePanel } from './AcceptancePanel.js';
+import { DecisionSummary } from './DecisionSummary.js';
 import { openSession, useSessionIds } from './session-bridge.js';
 
 function matches(view: ChainWorkflowView, query: string): boolean {
@@ -258,9 +259,16 @@ export function WorkflowRail(props: {
               )}
               {systemManaged && view.chain.status !== 'awaiting-merge-confirm' && (
                 <div className="dsh-kb-chain__note" title={summary}>
-                  {summary || '系统处理中'}
+                  {summary && summary !== '系统处理中' ? `系统处理中：${summary}` : '系统处理中'}
                 </div>
               )}
+              {!systemManaged && (
+                <div className="dsh-kb-chain__note" aria-label="当前等待与下一步" title={view.waiting.waitingFor}>
+                  当前等待：{view.waiting.waitingFor} · 下一步：{view.waiting.nextStep}
+                  {view.waiting.risk ? ` · 风险：${view.waiting.risk}` : ''}
+                </div>
+              )}
+              {view.decision ? <DecisionSummary decision={view.decision} /> : null}
               {view.closeoutStatus && (
                 <div
                   className={view.chain.status === 'completed' ? 'dsh-kb-chain__status dsh-kb-chain__status--done' : 'dsh-kb-chain__status'}

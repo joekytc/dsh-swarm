@@ -94,6 +94,18 @@ export function BoardCard(props: { view: TaskCardView; onOpen: (taskId: string) 
           <span>系统正在处理，无需操作</span>
         </span>
       )}
+      {view.waiting && (task.status === 'running' || task.status === 'todo' || task.status === 'ready' || task.status === 'interrupted' || task.status === 'blocked' || task.status === 'failed') && (
+        <span className="dsh-kb-task__blockinfo" aria-label="当前等待与下一步">
+          <span>当前等待：{view.waiting.waitingFor}</span>
+          <span>下一步：{view.waiting.nextStep}</span>
+        </span>
+      )}
+      {view.decision && (
+        <span className="dsh-kb-task__blockinfo" aria-label="待你决定摘要">
+          <span>{view.decision.title}：{view.decision.fact}</span>
+          {view.decision.suggestion ? <span>建议：{view.decision.suggestion}</span> : null}
+        </span>
+      )}
       {evidence && task.assignee === 'd' && task.mode === 'execute' && (
         <span className="dsh-kb-task__contract" aria-label="v2 协议证据">
           <span>D GREEN运行：{runStatus}</span>

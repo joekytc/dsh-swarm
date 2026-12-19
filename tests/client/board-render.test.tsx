@@ -89,4 +89,32 @@ describe('BoardCard', () => {
     render(<BoardCard view={view} onOpen={() => {}} />);
     expect(screen.queryByRole('button', { name: '会话' })).toBeNull();
   });
+
+  it('shows current waiting and next step on an active card without inventing a decision', () => {
+    const fixture = workflowFixture();
+    const view = deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_running')!.tasks.find((item) => item.task.id === 't_d')!;
+    render(<BoardCard view={view} onOpen={() => {}} />);
+    const waiting = screen.getByLabelText('当前等待与下一步');
+    expect(waiting.textContent).toContain('当前等待：');
+    expect(waiting.textContent).toContain('下一步：等待当前阶段完成');
+    expect(screen.queryByLabelText('待你决定摘要')).toBeNull();
+  });
+
+  it('shows one decision summary with facts and suggestion while keeping the persisted system diagnostic visible', () => {
+    const fixture = workflowFixture();
+    const task = fixture.tasks.get('t_blocked')!;
+    fixture.events.push({ seq: 20, chainId: task.chainId, taskId: task.id, kind: 'task/blocked',
+      payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+      author: 'system', at: 2000 });
+    const view = deriveWorkflowBoard(fixture, { selectedTaskId: null, now: 10_000 })
+      .find((item) => item.chain.id === 'ch_blocked')!.tasks[0]!;
+    render(<BoardCard view={view} onOpen={() => {}} />);
+    const decision = screen.getByLabelText('待你决定摘要');
+    expect(decision.textContent).toContain('需修订已批准计划');
+    expect(decision.textContent).toContain('plan-revision-required: needs approval');
+    expect(decision.textContent).toContain('建议：');
+    expect(screen.getByText('plan-revision-required: needs approval')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /继续|解除阻塞|重试|修字段|重跑/ })).toBeNull();
+  });
 });

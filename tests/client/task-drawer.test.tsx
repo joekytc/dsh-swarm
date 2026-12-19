@@ -336,6 +336,78 @@ describe('TaskDrawer', () => {
     expect(onAction).toHaveBeenCalledWith({ type: 'archive', taskId: 't_1' });
   });
 
+  it('shows full chain progress instead of misreporting it when an unrelated sibling is blocked', () => {
+    const fixtureEvents: KanbanEvent[] = [
+      ...events,
+      { seq: 20, chainId: 'ch_1', taskId: 't_side', kind: 'task/blocked',
+        payload: { reason: 'lock timeout while acquiring task lock', category: 'environment', owner: 'agent' },
+        author: 'system', at: 20 },
+    ];
+    const sideTask: Task = { ...task, id: 't_side', title: '侧支任务', status: 'blocked', parents: [], children: [] };
+    renderDetail({
+      task, events: fixtureEvents, chainProgress: '系统处理中', upstream: [], downstream: [],
+    });
+    expect(screen.getAllByText('整链状态：系统处理中').length).toBeGreaterThan(0);
+    const receipt = screen.getByRole('region', { name: '完成回执' });
+    expect(receipt.textContent).toContain('整链状态：系统处理中');
+    expect(receipt.textContent).toContain('当前等待：');
+    expect(receipt.textContent).toContain('下一步：');
+    void sideTask;
+  });
+
+  it('keeps system-managed diagnosis visible without a user decision or recovery buttons', () => {
+    renderDetail({
+      task: { ...task, status: 'blocked' },
+      events: [...events, { seq: 10, chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked',
+        payload: { reason: 'kb-unreachable: linkage failed', category: 'environment', owner: 'agent' },
+        author: 'system', at: 10 }],
+      dispositions: ['continue'],
+    });
+    expect(screen.queryByLabelText('待你决定')).toBeNull();
+    const waiting = screen.getByLabelText('当前等待');
+    expect(waiting.textContent).toContain('等待系统自动恢复');
+    expect(waiting.textContent).toContain('无需操作');
+    expect(screen.getByText(/kb-unreachable: linkage failed/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+  });
+
+  it('renders one aggregated decision with fact, option, suggestion and consequence for a human decision', () => {
+    renderDetail({
+      task: { ...task, status: 'blocked' },
+      events: [...events, { seq: 10, chainId: 'ch_1', taskId: 't_1', kind: 'task/blocked',
+        payload: { reason: 'plan-revision-required: needs approval', category: 'plan-revision-required', owner: 'human-decision' },
+        author: 'system', at: 10 }],
+      dispositions: ['continue'],
+    });
+    const decisions = screen.getAllByRole('note', { name: '待你决定' });
+    expect(decisions).toHaveLength(1);
+    const text = decisions[0]!.textContent ?? '';
+    expect(text).toContain('需修订已批准计划');
+    expect(text).toContain('事实：');
+    expect(text).toContain('现有选项：');
+    expect(text).toContain('在 Ask Me 中批准或拒绝当前修订候选');
+    expect(text).toContain('建议：');
+    expect(text).toContain('不处理的后果：');
+    expect(text).not.toContain('截止时间');
+  });
+
+  it('does not offer a Continue action for a human-decision interruption with an old continue action', () => {
+    renderDetail({
+      task: { ...task, status: 'interrupted' },
+      events: [...events, { seq: 10, chainId: 'ch_1', taskId: 't_1', kind: 'runtime/interrupted',
+        payload: { id: 'int-green', code: 'green-limit', category: 'real-quality-failure', confidence: 'verified',
+          detail: 'contract true-green failure budget exhausted: 5/5 for obligation-a',
+          evidenceRefs: ['quality-obligation:obligation-a'] },
+        author: 'system', at: 10 }],
+      continueAction: { target: { kind: 'task', chainId: 'ch_1', taskId: 't_1' }, interruptionId: 'int-green' },
+    });
+    expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.getByText(/需要你决定/)).toBeTruthy();
+    expect(screen.getByRole('note', { name: '待你决定' }).textContent).toContain('验证失败预算');
+  });
+
   it('running 任务不显示任何操作按钮（操作收敛为非 running 态专属）', () => {
     const onAction = vi.fn();
     renderDetail({ task: { ...task, status: 'running' }, onAction });
