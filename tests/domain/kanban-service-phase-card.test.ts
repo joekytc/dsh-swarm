@@ -218,6 +218,53 @@ describe('V2 phase card admission and atomic creation', () => {
     expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
   });
 
+  it('registers the linkage obligation for a W2 completion that had no live attempt', async () => {
+    const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
+    service.setContractArtifactStore(new MemoryExecutionArtifacts());
+    await liveOrchestrationAttempt(service, chainId, 'w2');
+    const request = { chainId, phase: 'w2' as const, phaseRevision: 1,
+      createRequestId: 'create-w2-no-attempt', callId: 'call-w2-no-attempt' };
+    const admission = await service.issuePhaseCardAdmission(request);
+    const w2 = await service.createPhaseTask({
+      admission, chainId, title: 'W2 without attempt', createRequestId: request.createRequestId, callId: request.callId,
+    }, 'v');
+    const target = { kind: 'task' as const, chainId, taskId: w2.id };
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const pagePath = 'projects/repo/chain/w2-no-attempt.md';
+    const sourceRefs = [contract.plan.ref] as const;
+    const contentDigest = canonicalDigest({ pagePath, sourceRefs });
+    const checkpoint = { requestId: 'pub-w2-no-attempt', taskId: w2.id, phase: 'w2' as const, sourceRefs, pagePath, contentDigest };
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'requested', result: null } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'written', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-checkpoint', chainId, publication: { ...checkpoint, step: 'verified', result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } } }, w2.id);
+    await service.appendContractEvent({ type: 'contract/publication-recorded', chainId, publication: {
+      taskId: w2.id, phase: 'w2', sourceRefs, pagePath, contentDigest,
+      result: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true },
+    } }, w2.id);
+    // The attempt ends before the delivery is submitted: the completion fact
+    // has no live attempt to attach to, but the card still owes its linkage.
+    await service.settleRuntimeAttempt(identity, 'success', []);
+    await service.completeTask(w2.id, {
+      summary: 'kb synchronized', completedAt: Date.now(),
+      metadata: {
+        page_path: pagePath, kb_url: 'http://x/#/page/' + pagePath,
+        publication: { sourceRefs, contentDigest, resultRef: { path: 'x', sha256: contentDigest, mediaType: 'application/json', complete: true } },
+      },
+    }, 'w', { boundTaskId: w2.id });
+    const state = service.snapshotSync();
+    expect(state.tasks.get(w2.id)?.status).toBe('done');
+    expect(state.runtime.finalization.get(`linkage:${w2.id}`)).toMatchObject({
+      kind: 'linkage', result: 'pending',
+    });
+    expect(service.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
+    const restarted = new KanbanService(new FileEventStore(contract.tempDir));
+    expect(restarted.pendingFinalizations().map(entry => entry.operationKey)).toContain(`linkage:${w2.id}`);
+  });
+
   it('returns the W completion receipt without waiting for a slow linkage hook', async () => {
     const { service, chainId, contract } = await adoptedChainFixture(true, true, false);
     service.setContractArtifactStore(new MemoryExecutionArtifacts());

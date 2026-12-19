@@ -871,12 +871,19 @@ export function applyRuntimeEvent(state: BoardState, event: KanbanEvent): BoardS
 
   if (event.kind === 'runtime/finalization-pending') {
     const completionRequestId = p['completionRequestId'] as string;
-    if (!runtime.completionIntents.has(completionRequestId)) throw new Error('runtime projection: finalization requires a completion intent');
+    const finalizationTarget = validateRuntimeTarget(p['target']);
+    const completedTask = finalizationTarget.kind === 'task' ? state.tasks.get(finalizationTarget.taskId) : undefined;
+    // The obligation is bound to a real completion: either the attempt-scoped
+    // completion intent, or the completion fact of the very card it follows.
+    if (!runtime.completionIntents.has(completionRequestId)
+      && !(completedTask && completedTask.status === 'done')) {
+      throw new Error('runtime projection: finalization requires a completion intent or a completed task');
+    }
     const operationKey = p['operationKey'] as string;
     duplicate(runtime.finalization, operationKey, 'finalization operation');
     const finalization = new Map(runtime.finalization).set(operationKey, {
       operationKey, completionRequestId, kind: p['kind'] as string,
-      target: validateRuntimeTarget(p['target']), evidenceRefs: [...p['evidenceRefs'] as string[]],
+      target: finalizationTarget, evidenceRefs: [...p['evidenceRefs'] as string[]],
       result: 'pending',
     } satisfies RuntimeFinalization);
     return projectionWith(state, { ...runtime, finalization });
