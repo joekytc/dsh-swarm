@@ -210,9 +210,11 @@ describe('tool execution identity authorization floor', () => {
         kind: 'ready-for-dt', runRefs: [], semanticUnknowns: [], docsVerificationIds: [verificationId],
         completionGuard: async (binding) => {
           expect(binding).toEqual({
+            signal: expect.any(AbortSignal),
             chainId: chain.id, taskId: own.id, worktreeDir: dir, branch: metadata.branch,
             commitHash: metadata.commit_hash, policyRef, planRef, runRefs: [],
           });
+          expect(binding.signal?.aborted).toBe(false);
           return true;
         },
       } };
