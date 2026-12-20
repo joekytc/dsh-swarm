@@ -91,7 +91,7 @@ export class KanbanProvider extends Service {
       // 执行器**惰性取**（同 gate hook 口径：构造期宿主服务可能未挂载）→ null 即 could-not-replay，不阻断
       exec: () => shellExecFrom(this.ctx),
     }));
-    this.service.setGateV2Hook(async (task, handoff, context) => this.evaluateGateV2(task, context, handoff));
+    this.service.setGateV2Hook(async (task, handoff, context) => this.evaluateGateV2(task, context, handoff, false));
     this.service.setContractArtifactStore(this.runtimeContractArtifacts ?? null);
     this.service.setGreenFailureLimit(configProvider.getEffective().gates?.maxTrueGreenFailures ?? 5);
     this.installReviewCompletionPreflight();
@@ -483,7 +483,12 @@ export class KanbanProvider extends Service {
     return { batch };
   }
 
-  private async evaluateGateV2(task: Task, context: GateV2HookContext, handoff?: Handoff): Promise<GateV2HookResult> {
+  private async evaluateGateV2(
+    task: Task,
+    context: GateV2HookContext,
+    handoff?: Handoff,
+    allowExecution = true,
+  ): Promise<GateV2HookResult> {
     const prepared = await this.prepareGreenBatch(task, context, handoff);
     if ('outcome' in prepared) return prepared;
     if ('docs' in prepared) return this.evaluateDocsOnlyGate(task, context, prepared.policy, prepared.plan, prepared.deliveries);
@@ -495,6 +500,16 @@ export class KanbanProvider extends Service {
       let run: RunRecord;
       if (entry.run) run = entry.run;
       else {
+        if (!allowExecution) {
+          return { run: null, outcome: {
+            ok: false,
+            kind: 'needs-evidence',
+            code: 'green-verification-required',
+            paths: prepared.batch.filter(value => !value.run).map(value => `plan.items.${value.item.id}`),
+            evidenceRefs: [],
+            nextAction: 'Use the separately approved controlled verification entry to create d-gate evidence; kanban_complete only accepts persisted evidence',
+          } };
+        }
         const execution = await this.contractExecutionForTool({
           taskId: task.id, sessionId: context.sessionId,
           agentCwd: delivery.worktreeDir, action: 'd-gate',

@@ -219,13 +219,23 @@ async function createGateFixtureTask(
   return service['createTask'](input, actor);
 }
 
+function allowInternalExecution(provider: KanbanProvider): KanbanProvider {
+  provider.service.setGateV2Hook(async (task, handoff, context) =>
+    provider['evaluateGateV2'](task, context, handoff, true));
+  return provider;
+}
+
+function providerWithInternalExecution(ctx: Context, config: KanbanConfig, configProvider: ConfigProvider): KanbanProvider {
+  return allowInternalExecution(new KanbanProvider(ctx, config, configProvider));
+}
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
 
-async function providerBranchFixture(explicitBase: boolean) {
+async function providerBranchFixture(explicitBase: boolean, enableInternalExecution = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'kbp-branch-binding-')));
   const repo = join(root, 'repo');
   const worktree = join(repo, '.worktree', 'feature');
@@ -244,6 +254,7 @@ async function providerBranchFixture(explicitBase: boolean) {
   const ctx = new Context();
   const config = contractV2ProviderConfig(join(root, 'storage'));
   const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+  if (enableInternalExecution) allowInternalExecution(provider);
   const fixture = contractFixture();
   const body = {
     ...fixture.policy.body,
@@ -344,7 +355,7 @@ async function multiGateFixture(docs: boolean) {
   const handoff = { ...prior, metadata: { ...prior.metadata, additional_deliveries: [additional] } };
   state.handoffs.delete(task.id);
   const context = { ...f.context, protocol: 2 as const, policyRef, planRef, selectedFiles: [] };
-  const gate = () => provider.service['gateV2Hook']!(task, handoff, context);
+  const gate = () => provider['evaluateGateV2'](task, context, handoff, true);
   const review = () => {
     task.status = 'done';
     state.handoffs.set(task.id, handoff);
@@ -357,6 +368,19 @@ async function multiGateFixture(docs: boolean) {
 }
 
 describe('per-repository delivery evidence', () => {
+  it('formal completion hook reports missing d-gate evidence without starting GREEN', async () => {
+    const f = await multiGateFixture(false);
+    try {
+      vi.spyOn(f.provider.service, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 0 });
+      const adapter = vi.spyOn(f.provider, 'contractExecutionForTool');
+      const result = await (f.provider as unknown as {
+        evaluateGateV2(task: Task, context: unknown, handoff: unknown, allowExecution: boolean): Promise<{ outcome: { code?: string } }>;
+      }).evaluateGateV2(f.task, f.context, f.state.handoffs.get(f.task.id), false);
+      expect(result.outcome.code).toBe('green-verification-required');
+      expect(adapter).not.toHaveBeenCalled();
+    } finally { await f.dispose(); }
+  });
+
   it('resolves the pre-handoff verification candidate from the adopted contract and task anchors', async () => {
     const f = await multiGateFixture(true);
     try {
@@ -567,7 +591,7 @@ describe('kanban plugin', () => {
     const dir = mkdtempSync(join(tmpdir(), 'kbp-'));
     try {
       const configProvider = new ConfigProvider(ctx, cfg, dir);
-      const provider = new KanbanProvider(ctx, cfg, configProvider);
+      const provider = providerWithInternalExecution(ctx, cfg, configProvider);
       expect(provider.service).toBeDefined();
       // 改 override 后 getter 读到新 effective 配置（热生效语义：值在调用时才取）
       const applyRes = configProvider.applyOverride({ wikiVault: { baseUrl: 'http://hot', pagePrefix: 'projects/' }, roles: { models: {} }, chainFallback: { provider: '', model: '', reasoningEffort: 'high' }, reviewEngine: { mode: 'delegate', managed: { provider: '', model: '' } }, imDelivery: { fallbackBotId: '' } });
@@ -583,7 +607,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     const ctx = new Context();
     const providerCfg = Config({ storageDir: join(root, 'storage') } as KanbanConfig);
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const artifacts = new MemoryExecutionArtifacts();
     const internals = provider as unknown as {
       service: { hasContractArtifactStore(): boolean };
@@ -634,7 +658,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -798,7 +822,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       resolve: (request: Record<string, unknown>) => ({ ...request, stdoutMaxBytes: 65536 }),
       execute: async () => { throw new Error('sixth execution must not start'); },
     } as never);
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -1119,7 +1143,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -1247,7 +1271,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     git('worktree', 'add', '-b', 'feature', worktree);
     const ctx = new Context();
     const config = contractV2ProviderConfig(join(root, 'storage'));
-    const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+    const provider = providerWithInternalExecution(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
     const fixture = contractFixture();
     const docsArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(docsArtifacts);
@@ -1362,7 +1386,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     git('worktree', 'add', '-b', 'feature', worktree);
     const ctx = new Context();
     const config = contractV2ProviderConfig(join(root, 'storage'));
-    const provider = new KanbanProvider(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
+    const provider = providerWithInternalExecution(ctx, config, new ConfigProvider(ctx, config, join(root, 'cfg')));
     const fixture = contractFixture();
     const artifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(artifacts);
@@ -1476,7 +1500,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -1642,7 +1666,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -1972,7 +1996,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -2107,7 +2131,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -2273,7 +2297,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -2429,7 +2453,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;
@@ -2572,7 +2596,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
     } as never);
     const providerCfg = contractV2ProviderConfig(join(root, 'storage'));
     const configProvider = new ConfigProvider(ctx, providerCfg, join(root, 'cfg'));
-    const provider = new KanbanProvider(ctx, providerCfg, configProvider);
+    const provider = providerWithInternalExecution(ctx, providerCfg, configProvider);
     const acceptanceArtifacts = new MemoryExecutionArtifacts();
     provider.setContractArtifactStore(acceptanceArtifacts);
     const svc = provider.service;

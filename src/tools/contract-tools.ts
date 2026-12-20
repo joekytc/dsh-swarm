@@ -657,5 +657,11 @@ function dtRecheckTool(deps: ContractToolDeps) {
 }
 
 export function buildContractTools(deps: ContractToolDeps) {
-  return [inspectOnlyReadTool(deps), captureRedTool(deps), dtRecheckTool(deps), requestRevisionTool(deps)];
+  return [
+    ...(deps.verifyDItems ? [kanbanVerifyTool(deps)] : []),
+    inspectOnlyReadTool(deps),
+    captureRedTool(deps),
+    dtRecheckTool(deps),
+    requestRevisionTool(deps),
+  ];
 }
