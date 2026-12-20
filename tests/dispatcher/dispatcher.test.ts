@@ -19,9 +19,9 @@ import { runtimeControlFor } from '../../src/services/runtime-control.js';
 
 function makeDispatcher(
   svc: KanbanService,
-  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> }; autoRecover?: (input: { taskId: string; chainId: string; interruptionId: string }) => Promise<void> },
+  opts: { runner?: { runTask(id: string, identity?: RuntimeIdentity): Promise<void> }; wakes?: string[]; waker?: EventWaker; maxRetries?: number; stateFile: string; agents?: unknown; stallProbe?: { orchestrationOf(id: string): { phase: string } | null; isWakeInFlight(id: string): boolean; wake(id: string): Promise<void> }; autoRecover?: (input: { taskId: string; chainId: string; interruptionId: string }) => Promise<void> },
 ) {
-  const waker = new EventWaker({} as never, {} as never);
+  const waker = opts.waker ?? new EventWaker({} as never, {} as never);
   if (opts.wakes) waker.setWakeImpl(async (chainId: string) => { opts.wakes!.push(chainId); });
   return new Dispatcher({
     kanban: svc,
@@ -441,6 +441,41 @@ describe('Dispatcher', () => {
       await Promise.all([p1, p2]);
     } finally {
       await fixture.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('wakes independent chains concurrently when one chain wake is slow', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-cross-chain-'));
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const first = await seedV2ChainForDispatch(store, { id: 'ch_parallel_a', workspaceDir: dir });
+      const second = await seedV2ChainForDispatch(store, { id: 'ch_parallel_b', workspaceDir: dir });
+      await approveV2ChainForDispatch(service, first.id);
+      await approveV2ChainForDispatch(service, second.id);
+
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+      const wakes: string[] = [];
+      const waker = new EventWaker({} as never, {} as never);
+      waker.setWakeImpl(async chainId => {
+        wakes.push(chainId);
+        if (chainId === first.id) await firstGate;
+      });
+      const dispatcher = makeDispatcher(service, {
+        waker,
+        stateFile: join(dir, 'dispatcher-state.json'),
+      });
+      const tick = dispatcher.tick();
+      for (let attempt = 0; attempt < 50 && !wakes.includes(second.id); attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(wakes).toContain(first.id);
+      expect(wakes).toContain(second.id);
+      releaseFirst();
+      await tick;
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

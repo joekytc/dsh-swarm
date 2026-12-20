@@ -56,6 +56,7 @@ export declare class Dispatcher {
     private readonly deliverVerification?;
     private readonly autoRecoveryAttempted;
     private lastSeq;
+    private wakeResults;
     private orphanReconciled;
     private inFlight;
     private purgeGeneration;
