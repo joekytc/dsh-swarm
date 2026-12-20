@@ -569,8 +569,6 @@ export declare class KanbanService {
     /** IM 投递失败留痕（仅 system 机械记账）：非状态转换注记事件，仅落盘供取证/GUI 观察。
      *  投递是旁路通知，失败绝不 block 链（评审决议）；留痕满足「禁止静默 skip」红线。 */
     noteImDeliveryFailed(chainId: string, detail: string, actor: Actor): Promise<KanbanEvent>;
-    /** 链缺能力快照留痕（仅 system 机械记账）：旧链/手工建链无 preflight，按 local 继续。 */
-    noteCapabilityMissing(chainId: string): Promise<KanbanEvent>;
     /**
      * Issue one phase-card admission for an adopted V2 chain.
      *

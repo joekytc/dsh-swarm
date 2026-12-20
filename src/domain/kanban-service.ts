@@ -3938,12 +3938,6 @@ export class KanbanService {
     return this.emit({ chainId, taskId: null, kind: 'chain/im-delivery-failed', payload: { detail }, author: actor, at: Date.now() });
   }
 
-  /** 链缺能力快照留痕（仅 system 机械记账）：旧链/手工建链无 preflight，按 local 继续。 */
-  async noteCapabilityMissing(chainId: string): Promise<KanbanEvent> {
-    await this.chainOf(chainId);
-    return this.emit({ chainId, taskId: null, kind: 'chain/capability-missing', payload: { reason: 'alarm-skip:capabilities-missing' }, author: 'system', at: Date.now() });
-  }
-
   /**
    * Issue one phase-card admission for an adopted V2 chain.
    *

@@ -77,7 +77,6 @@ export type EventKind =
   | 'chain/audit-warning' | 'chain/audit-confirmed'
   | 'chain/closeout-stage'
   | 'task/blocked-completion-input'
-  | 'chain/capability-missing' // 链缺能力快照的机械留痕（旧链/手工建链，按 local 继续）
   | 'chain/title-updated' // 链标题改名（GUI human only）
   | 'chain/im-delivery-failed' // IM 投递失败留痕（仅 system 机械记账；非状态转换，projection no-op）
   | ContractEvent['type']

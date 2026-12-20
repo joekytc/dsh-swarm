@@ -3581,32 +3581,7 @@ describe('能力快照缺失（旧链/手工建链）', () => {
       expect([...state.tasks.values()].filter((task) => task.chainId === chain.id)).toHaveLength(0);
       expect(agents.create).not.toHaveBeenCalled();
       expect(agents.resume).not.toHaveBeenCalled();
-      expect(state.events.some((event) => event.chainId === chain.id && event.kind === 'chain/capability-missing')).toBe(false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('链已带 capabilities → 不写 alarm', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'vorch-cap-'));
-    const svc = v2FixtureService(new FileEventStore(dir));
-    const capabilities = resolveCapabilities({
-      workspaceDir: '/ws/main', hasNodeToolchain: false,
-      openspec: { cli: { present: false }, layout: true },
-      installedSkills: [], registeredPresets: ['kanban-v'], mcpServers: [], requiredPresets: [], hardMcpDependencies: [],
-      ocr: { cliPresent: false },
-    }).snapshot;
-    const chain = await svc.createChain({ title: 'c', ownerSessionId: 's', workspaceDir: '/ws/main', capabilities }, 'human');
-    const card = await svc.createSpecCard(chain.id, { problem: 'p', solution: 's', user_stories: ['u'], impl_decisions: [], testing: 't', out_of_scope: 'o' }, 'human');
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      const agents = fakeV(svc, chain.id, 'none');
-      const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), new Map(), {} as unknown as WikiVaultClient);
-      await svc.approveSpecCard(card.id, 'human');
-      await orch.wakeV(chain.id);
-      expect(warn.mock.calls.some((c) => String(c[0]).includes('alarm-skip:capabilities-missing'))).toBe(false);
-      expect((await svc.snapshot()).events.some((e) => e.kind === 'chain/capability-missing')).toBe(false);
-    } finally {
-      warn.mockRestore();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

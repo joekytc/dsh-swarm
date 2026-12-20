@@ -555,7 +555,6 @@ export class VOrchestrator {
 
   private rewakeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
-  private capabilityAlarmed = new Set<string>();
   /** Same-chain requests during a round share the next round's result. */
   private waking = new Map<string, {
     pending?: { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void };
@@ -670,12 +669,6 @@ export class VOrchestrator {
       }
     }
     if (orch.phase === 'summary') return; // 链收尾由领域完成规则与人工确认后的 merge gate 产生
-    // 旧链/手工建链无建链快照：留痕并按 local 继续，角色与闸不再探测。
-    if (!chain.capabilities && !this.capabilityAlarmed.has(chainId)) {
-      this.capabilityAlarmed.add(chainId);
-      console.warn('[dsh-swarm] alarm-skip:capabilities-missing chain=' + chainId + ' — 按 local 处理');
-      await this.kanban.noteCapabilityMissing(chainId);
-    }
     // 2026-09-15 恢复能力：人工恢复（chain/reopened）后重置 V 内建 stall 计数——每个恢复事件只消费一次
     //（不可每轮无条件清零，否则 stall 计数失效、[create-failed] 永不触发）。给足重试额度，避免因历史
     // stallCount 残留立即再撞上限（LRN-20260902-002：事件永不再来=永久停滞）。

@@ -53,7 +53,6 @@ export declare class VOrchestrator {
     private static readonly STALL_REWAKE_DELAY_MS;
     private rewakeTimers;
     /** 已写能力缺失留痕的链（同进程只写一次，防每轮唤醒重复事件）。 */
-    private capabilityAlarmed;
     /** Same-chain requests during a round share the next round's result. */
     private waking;
     /** orchestration 变更回调（dispatcher 注入 saveOrchs）——stall re-wake 路径绕过
