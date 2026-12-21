@@ -7,7 +7,7 @@ import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
   RuntimePolicySnapshot, RuntimeStaleReclaimCondition, RuntimeEnvironmentContinuationCondition,
-  RuntimeChecklistRecheckCondition, RuntimeTarget,
+  RuntimeChecklistRecheckCondition, RuntimeReviewConclusionVoidCondition, RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
   runtimeBlockedDispositionActionDigest, runtimeTargetKey, validateRuntimeIdentity, validateRuntimeTarget,
@@ -17,6 +17,8 @@ import { quiesceMissingRuntimeAgent, quiesceRuntimeAgent } from './runtime-host-
 import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 import { readBlockedCompletionInput } from './blocked-completion-input.js';
+import { methodRevisionBlockingIssues } from '../domain/review-result-validation.js';
+import { METHOD_REVISION_BLOCK_REASON } from '../domain/runtime-review-conclusion-condition.js';
 
 const VERIFIED_RUNTIME_CONTROL = Symbol('verified-runtime-control');
 type VerifiedRuntimeControl = RuntimeControlReceipt & {
@@ -478,7 +480,8 @@ export class RuntimeControlService {
     }
     const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
     const blockReason = String(blockEvent.payload['reason'] ?? '');
-    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition | {
+    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition
+    | RuntimeChecklistRecheckCondition | RuntimeReviewConclusionVoidCondition | {
       kind: 'ocr-preflight-available';
       binding: ReturnType<typeof recheckOcrBlock> extends Promise<infer R> ? R extends { binding: infer B } ? B : never : never;
       version: string;
@@ -545,6 +548,34 @@ export class RuntimeControlService {
           reasonDigest: canonicalDigest(blockReason),
           handoffDigest: canonicalDigest(handoff),
         },
+        checkedAt: Date.now(),
+      };
+    } else if (METHOD_REVISION_BLOCK_REASON.test(blockReason)) {
+      // A method-revision blocker only holds the reviewer card while its
+      // recorded conclusion still satisfies the current acceptance rules. A
+      // conclusion the current gate rejects (for example one without a
+      // blocking critical or high issue) cannot hold the card forever: the
+      // reviewer has to deliver a fresh conclusion instead.
+      let persisted: Awaited<ReturnType<KanbanService['readContractReviewResult']>> = null;
+      try {
+        persisted = await this.kanban.readContractReviewResult(taskId);
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'condition-unverified',
+          detail: 'the recorded review conclusion could not be verified: ' + String(error instanceof Error ? error.message : error),
+        };
+      }
+      if (persisted && methodRevisionBlockingIssues(persisted).length > 0) {
+        return {
+          ok: false,
+          code: 'condition-unverified',
+          detail: 'the recorded method revision request is still a legal blocker; release it through the controlled D revision path',
+        };
+      }
+      condition = {
+        kind: 'runtime-review-conclusion-void',
+        binding: { blockSeq: blockEvent.seq, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
     } else {

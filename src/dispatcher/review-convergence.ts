@@ -4,6 +4,13 @@ import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, ReviewEvidence, Task } from '../domain/types.js';
 import { formatIssues, isVoidReview, type ChainOrchestration } from './phase-model.js';
 
+/** The one extra requirement a method-revision rework round carries. */
+const METHOD_REVISION_REWORK_NOTE = [
+  'DT 判定当前已批准方法无法验证本次交付。方法由 D 负责：在现有授权内改用项目已有的验证方法并留证；',
+  '确需改动已批准的目标、范围、依赖、权限、环境或验证类型时，用 kanban_request_tdd_revision 提交完整修订候选，',
+  '由拥有者会话在 Ask Me 批准后再执行。不得用手工自述代替系统执行记录，也不得把本次修订写成需求 blocked。',
+].join('');
+
 /** 评审卡 completed 处理（交付质量链）：读 handoff 的 review_evidence verdict 分流。
  *  pass → recordReview(passed) + 推进；fail → recordReview(failed) + createReworkTask + 新建复审卡；
  *  reviewAttempt ≥ maxReworksPerRole → review/gave-up + [review-final] 证据链（链保持）。
@@ -20,16 +27,25 @@ export async function handleReviewCompletion(
   const contractRecord = state.contracts?.reviews.get(reviewTask.id);
   const handoff = state.handoffs.get(reviewTask.id);
   let evidence: ReviewEvidence | undefined;
+  let methodRevision = false;
   if (contractRecord) {
     const expectedReason = role === 'pt' ? 'plan-failure' : 'implementation-failure';
     const expectedTarget = role === 'pt' ? 'plan' : 'delivery';
-    if (contractRecord.reasonKind !== expectedReason || contractRecord.target.kind !== expectedTarget) return 'gave-up';
+    // A method revision is a conclusive rejection of the current delivery:
+    // the reviewer card completes and the D side owns the method change.
+    methodRevision = role === 'dt' && contractRecord.reasonKind === 'method-revision';
+    if ((!methodRevision && contractRecord.reasonKind !== expectedReason)
+      || contractRecord.target.kind !== expectedTarget) return 'gave-up';
     const persisted = await deps.kanban.readContractReviewResult(reviewTask.id);
-    if (!persisted || persisted.verdict !== 'fail') return 'gave-up';
-    if (role === 'pt' && !isPlanReviewResult(persisted)) return 'gave-up';
-    if (role === 'dt') {
+    if (!persisted) return 'gave-up';
+    if (role === 'pt') {
+      if (!isPlanReviewResult(persisted) || persisted.verdict !== 'fail') return 'gave-up';
+    } else {
       if (!isDeliveryReviewResult(persisted)) return 'gave-up';
-      if (persisted.acceptance !== 'rejected') return 'gave-up';
+      const conclusive = persisted.acceptance === 'method-revision-required'
+        ? methodRevision
+        : persisted.acceptance === 'rejected' && persisted.verdict === 'fail';
+      if (!conclusive) return 'gave-up';
     }
     evidence = { verdict: 'fail', issues: [...persisted.issues] };
   } else {
@@ -123,6 +139,10 @@ export async function handleReviewCompletion(
     role === 'pt'
       ? 'P 已按上一轮 issues 返工。按 persona 五要素只读评审返工后的计划产物，输出 verdict+issues 入交接 metadata.review_evidence（评审闸要求不变：artifacts_path 或 reviewPage）。'
       : 'D 已按上一轮 issues 返工。按 persona 对返工产物实证校验+评审，输出 verdict+issues 入交接 metadata.review_evidence。',
+    ...(methodRevision ? [
+      '## 方法修订要求（DT 判定当前批准方法无法验证本次交付）',
+      '方法由 D 负责：在现有授权内改用项目已有的验证方法并留证；确需改动已批准的目标、范围、依赖、权限、环境或验证类型时，用 kanban_request_tdd_revision 提交完整修订候选，由拥有者会话在 Ask Me 批准后再执行。不得用手工自述代替系统执行记录。',
+    ] : []),
     '## 上一轮评审未通过 issues（必须先逐条对账，再提新问题）',
     formatIssues(evidence.issues) || '  -（无）',
     '对账规则：每条旧 issue 给出三态结论——已修复（resolved=true）/未修复（resolved=false，problem/detail 原样沿用）/部分修复（resolved=false，problem/detail 注明剩余部分）；保留原 suggestion/fix、refs、legacy；未修复旧 issue 必须原样保留，禁止跳过对账只提新问题。',
@@ -131,8 +151,9 @@ export async function handleReviewCompletion(
     const cycle = await deps.kanban.createReworkCycle({
       sourceTaskId: currentTarget.id,
       reviewTaskId: reviewTask.id,
-      reason: 'review failed',
+      reason: methodRevision ? 'method revision required' : 'review failed',
       issues: evidence.issues,
+      ...(methodRevision ? { note: METHOD_REVISION_REWORK_NOTE } : {}),
       followup: {
         title: role === 'pt' ? '计划复审' : '实现复审',
         assignee: role,

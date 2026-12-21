@@ -840,8 +840,9 @@ export class VOrchestrator {
               const reasonKind = recorded
                 ? (recorded.payload['review'] as { reasonKind?: unknown }).reasonKind
                 : undefined;
-              const expectedFailure = orch.phase === 'pt' ? 'plan-failure' : 'implementation-failure';
-              if (recorded && reasonKind === expectedFailure) {
+              const expectedFailures = orch.phase === 'pt'
+                ? ['plan-failure'] : ['implementation-failure', 'method-revision'];
+              if (recorded && typeof reasonKind === 'string' && expectedFailures.includes(reasonKind)) {
                 const outcome = await handleReviewCompletion(
                   { kanban: this.kanban, configProvider: this.configProvider },
                   chainId,

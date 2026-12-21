@@ -49,6 +49,17 @@ export type ContractAction =
   | { kind: 'coordinate'; phase: VPhase; nextPhase?: VPhase; reason: string; cursor: string };
 
 type ReviewReasonKind = ContractReviewRecord['reasonKind'];
+
+/**
+ * The review conclusions that count as a failed review for one role.
+ *
+ * A method revision is a conclusive rejection of the current delivery, so it
+ * consumes the same rework window as an implementation failure: the D side
+ * owns the method change and the reviewer re-reviews the reworked delivery.
+ */
+function failureReasonKinds(role: 'pt' | 'dt'): readonly ReviewReasonKind[] {
+  return role === 'pt' ? ['plan-failure'] : ['implementation-failure', 'method-revision'];
+}
 type ReviewTerminalKind = 'review/passed' | 'review/failed' | 'review/gave-up' | 'review/waived';
 
 interface TaskIdentity {
@@ -243,7 +254,7 @@ function boundContractReviewOf(
 
 /** Counts validated, same-chain contract review failures only; legacy review text has no reasonKind proof. */
 export function countReviewReworks(events: readonly KanbanEvent[], chainId: string, role: 'pt' | 'dt'): number {
-  const expectedReason = role === 'pt' ? 'plan-failure' : 'implementation-failure';
+  const expectedReasons = failureReasonKinds(role);
   const expectedTarget = role === 'pt' ? 'plan' : 'delivery';
   const reviewTaskIds = new Set<string>();
   for (const event of events) {
@@ -255,7 +266,7 @@ export function countReviewReworks(events: readonly KanbanEvent[], chainId: stri
   return [...reviewTaskIds].filter(reviewTaskId => {
     const bound = boundContractReviewOf(events, chainId, reviewTaskId);
     return bound?.terminalKind === 'review/failed'
-      && bound.record.reasonKind === expectedReason && bound.record.target.kind === expectedTarget;
+      && expectedReasons.includes(bound.record.reasonKind) && bound.record.target.kind === expectedTarget;
   }).length;
 }
 
@@ -398,8 +409,8 @@ function failedReviewAction(
   if (reasonKind === null) {
     return { kind: 'coordinate', phase, reason: 'review-reason-kind-unavailable', cursor };
   }
-  const expectedReason = role === 'pt' ? 'plan-failure' : 'implementation-failure';
-  if (reasonKind !== expectedReason) {
+  const expectedReasons = failureReasonKinds(role);
+  if (!expectedReasons.includes(reasonKind)) {
     return { kind: 'coordinate', phase, reason: `review-${reasonKind}`, cursor };
   }
   const linkedRework = [...state.board.tasks.values()].find(candidate => candidate.chainId === chainId

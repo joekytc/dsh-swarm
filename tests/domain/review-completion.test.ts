@@ -403,21 +403,23 @@ describe('T09 production DT review completion', () => {
       await expect(f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id }))
         .rejects.toThrow(/needs-evidence/i);
     } else if (acceptance === 'method-revision-required') {
-      await expect(f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id }))
-        .rejects.toThrow(/method-revision-required/i);
+      // A method revision is a conclusive rejection of the current delivery:
+      // the reviewer card completes and the orchestrator routes the method
+      // change to the controlled D rework path. It must not park the card.
+      await f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
     } else {
       await f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
     }
     const state = await f.service.snapshot();
     const record = state.contracts!.reviews.get(f.dt.id);
-    expect(countReviewReworks(state.events, f.chainId, 'dt')).toBe(acceptance === 'rejected' ? 1 : 0);
+    expect(countReviewReworks(state.events, f.chainId, 'dt')).toBe(acceptance === 'needs-evidence' ? 0 : 1);
     if (acceptance === 'needs-evidence') {
       expect(record).toBeUndefined();
     } else {
       expect(record?.reasonKind).toBe(reasonKind);
     }
     expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toHaveLength(
-      acceptance === 'needs-evidence' || acceptance === 'method-revision-required' ? 0 : 1,
+      acceptance === 'needs-evidence' ? 0 : 1,
     );
 
     if (acceptance === 'needs-evidence') {
@@ -429,12 +431,12 @@ describe('T09 production DT review completion', () => {
       expect(state.events.some(event => event.kind === 'review/failed')).toBe(false);
     }
     if (acceptance === 'method-revision-required') {
-      expect(state.tasks.get(f.dt.id)?.status).toBe('blocked');
+      expect(state.tasks.get(f.dt.id)?.status).toBe('done');
       expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'contract/review-recorded')).toHaveLength(1);
-      expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/blocked')).toHaveLength(1);
+      expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/blocked')).toHaveLength(0);
       expect(state.tasks.values()).not.toContainEqual(expect.objectContaining({ reworkReviewTaskId: f.dt.id }));
       expect(record?.reasonKind).not.toBe('implementation-failure');
-      expect(state.events.some(event => event.kind === 'review/failed')).toBe(false);
+      expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'review/failed')).toHaveLength(1);
       expect(state.events.some(event => event.taskId === f.dt.id && event.kind === 'review/evidence-check')).toBe(false);
     }
   });
@@ -517,6 +519,59 @@ describe('T09 production DT review completion', () => {
         reworkOfTaskId: null,
         reviewAttempt: 1,
       });
+    } finally {
+      await f.dispose();
+    }
+  });
+
+  it('creates one persisted D and DT rework cycle from a method-revision DT ReviewResult', async () => {
+    const f = await fixture();
+    try {
+      const payload = f.accepted({
+        verdict: null,
+        acceptance: 'method-revision-required',
+        issues: [{
+          severity: 'critical',
+          title: 'The approved verification method cannot decide this delivery',
+          resolved: false,
+          location: 'src/example.ts:4',
+          basis: 'target-a',
+          problem: 'The accepted verification method cannot decide this approved target.',
+          refs: ['target-a'],
+        }],
+      });
+      await f.service.completeTask(f.dt.id, payload, 'dt', { boundTaskId: f.dt.id });
+      const failedState = await f.service.snapshot();
+      expect(failedState.contracts!.reviews.get(f.dt.id)!.reasonKind).toBe('method-revision');
+      expect(failedState.tasks.get(f.dt.id)?.status).toBe('done');
+      expect(failedState.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/blocked')).toHaveLength(0);
+
+      const outcome = await handleReviewCompletion({
+        kanban: f.service,
+        configProvider: { getEffective: () => ({ dispatcher: { maxReworksPerRole: { pt: 3, dt: 3 } } }) } as never,
+      }, f.chainId, {
+        chainId: f.chainId,
+        phase: 'dt',
+        sessionId: `kbn-v-${f.chainId}`,
+        waitingOn: 'task/completed',
+      }, failedState.tasks.get(f.dt.id)!, failedState);
+
+      expect(outcome).toBe('rework');
+      const state = await f.service.snapshot();
+      const dRework = [...state.tasks.values()].find(task => task.reworkReviewTaskId === f.dt.id)!;
+      expect(dRework).toMatchObject({
+        chainId: f.chainId,
+        assignee: 'd',
+        mode: 'execute',
+        reworkOfTaskId: f.d.id,
+        reworkReviewTaskId: f.dt.id,
+        reviewAttempt: 1,
+      });
+      expect(dRework.body).toContain('kanban_request_tdd_revision');
+      const dtReview = [...state.tasks.values()].find(task =>
+        task.assignee === 'dt' && task.mode === 'review-impl' && task.parents.includes(dRework.id));
+      expect(dtReview).toBeDefined();
+      expect(countReviewReworks(state.events, f.chainId, 'dt')).toBe(1);
     } finally {
       await f.dispose();
     }

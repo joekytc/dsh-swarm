@@ -17,6 +17,7 @@
 - 未执行、未知、中断及运行故障如实记录，不补成通过、退出码或用例数。
 - 当合同列出 project-recommendation 方法时，可按当前仓库证据调整；user-requirement 与未标注的历史约束须遵守。
 - 目标、验证层次、测试范围与批准权限均满足且有可信实跑记录时，不因 runner/命令变化单独判 `method-revision-required`。
+- 判 `method-revision-required` 只在已批准方法确实无法判定本次交付时使用：issues 中至少一条未解决的 critical/high 问题，且写明依据与违反内容；证据不足、原始输出缺失、范围或命令差异按 `needs-evidence` 或 `rejected` 处理。
 - 首评与复审同标准，非阻塞建议不升级为阻断项。
 - 批准缺口只按真实批准与对应替代证据核验，不由 DT 代批。
 

@@ -4,6 +4,7 @@ import type {
   PlanReviewResult,
   ReviewResult,
 } from './execution-contract.js';
+import type { ReviewIssue } from './types.js';
 import {
   validateDeliveryReviewTarget,
   validatePlanReviewTarget,
@@ -34,6 +35,25 @@ const REVIEW_ISSUE_KEYS = [
 ];
 const REVIEW_EVIDENCE_KEYS = ['file', 'command', 'exit'];
 const REVIEW_SEVERITIES = new Set(['critical', 'high', 'medium', 'low']);
+
+/**
+ * The unresolved blocking issues that justify a method-revision request.
+ *
+ * A method revision changes the approved verification method, so only a
+ * blocking critical or high issue with a stated basis and problem can ask
+ * for it. A medium or low evidence gap is a supplement or a rework problem
+ * and must not open the human revision gate.
+ */
+export function methodRevisionBlockingIssues(review: unknown): readonly ReviewIssue[] {
+  if (!isRecord(review)) return [];
+  const issues = review['issues'];
+  if (!Array.isArray(issues)) return [];
+  return issues.filter(issue => isRecord(issue)
+    && issue['resolved'] === false
+    && (issue['severity'] === 'critical' || issue['severity'] === 'high')
+    && typeof issue['basis'] === 'string' && issue['basis'].trim().length > 0
+    && typeof issue['problem'] === 'string' && issue['problem'].trim().length > 0) as ReviewIssue[];
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -281,14 +301,7 @@ export function validateContractReviewResult(
     errors.push('a conclusive review result requires at least one evidence reference');
   }
   if (acceptance === 'method-revision-required') {
-    const blocking = Array.isArray(candidate['issues'])
-      ? candidate['issues'].filter(issue => isRecord(issue)
-        && issue['resolved'] === false
-        && (issue['severity'] === 'critical' || issue['severity'] === 'high')
-        && typeof issue['basis'] === 'string' && issue['basis'].trim().length > 0
-        && typeof issue['problem'] === 'string' && issue['problem'].trim().length > 0)
-      : [];
-    if (blocking.length === 0) {
+    if (methodRevisionBlockingIssues(candidate).length === 0) {
       errors.push('method-revision-required needs at least one unresolved critical or high issue with basis and problem');
     }
   }

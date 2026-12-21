@@ -216,7 +216,20 @@ export interface RuntimeChecklistRecheckCondition {
 }
 
 export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition
-  | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition;
+  | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition
+  | RuntimeReviewConclusionVoidCondition;
+
+/** Resolution proof for a review-conclusion blocker: the recorded review
+ *  conclusion no longer satisfies the current acceptance rules, so it cannot
+ *  hold the reviewer card. The reviewer delivers a fresh conclusion instead. */
+export interface RuntimeReviewConclusionVoidCondition {
+  kind: 'runtime-review-conclusion-void';
+  binding: {
+    blockSeq: number;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
 
 export interface RuntimeRevisionApprovalProof {
   candidateId: string;

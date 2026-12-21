@@ -516,9 +516,9 @@ export declare class KanbanService {
      * Build the terminal review event for a v2 review completion.
      *
      * `needs-evidence` never reaches this point (the service refuses the
-     * completion), and `method-revision-required` is handled by its own
-     * controlled disposition, so only conclusive verdicts produce a terminal
-     * event. The target is the review-chain root, matching the legacy
+     * completion), and a method revision is a conclusive rejection of the
+     * current delivery: the reviewer card completes and the orchestrator
+     * routes it to the controlled D rework path. The target is the review-chain root, matching the legacy
      * `recordReview` semantics: a re-review of a reworked delivery still names
      * the root task so the projection keeps a single review status per root.
      */
@@ -908,6 +908,8 @@ export declare class KanbanService {
         reviewTaskId: string;
         reason: string;
         issues: ReviewIssue[];
+        /** One extra requirement the rework owner has to satisfy in this round. */
+        note?: string;
         followup: {
             title: string;
             assignee: 'pt' | 'dt';
