@@ -90,8 +90,7 @@ function errText(err: unknown): string {
 
 /** 把宿主 `ShellExecutor` 包装成 {@link ShellRunExec}；`ctx.get('shell')` 缺失 → null（上层 fail-open）。
  *  执行形态：`resolve`（补默认/钳上限）→ `execute` → `result()`（前台投影）；
- *  `onExpiry:'kill'` 到点击杀，`sandboxPolicy` 用 `danger-full-access`——与 D 等价的环境，
- *  `workspace-write` 会因依赖缓存写在 workspace 外而误判 Go/Cargo/Maven/Flutter。 */
+ *  `onExpiry:'kill'` 到点击杀，验证进程固定使用 `workspace-write`。 */
 export function shellExecFrom(ctx: { get(name: string): unknown }): ShellRunExec | null {
   const shell = ctx.get('shell') as Partial<ShellExecutor> | undefined;
   if (!shell || typeof shell.resolve !== 'function' || typeof shell.execute !== 'function') return null;
@@ -105,7 +104,7 @@ export function shellExecFrom(ctx: { get(name: string): unknown }): ShellRunExec
       ...(req.stdoutMaxBytes !== undefined ? { stdoutMaxBytes: req.stdoutMaxBytes } : {}),
       signal: req.signal,
       ...(req.env !== undefined ? { env: { ...req.env } } : {}),
-      sandboxPolicy: { mode: 'danger-full-access', workspaceRoot: req.workdir },
+      sandboxPolicy: { mode: 'workspace-write', workspaceRoot: req.workdir },
     });
     const execution = await shell.execute!(spec);
     try {

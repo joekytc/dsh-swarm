@@ -3,7 +3,7 @@ import type { EventStore } from './event-store.js';
 import { type Actor } from './permissions.js';
 import type { AuditEvidence, BoardState, Chain, ChecklistLifecycleVerdict, Handoff, KanbanEvent, SpecCard, SpecCardAttachment, SpecCardSections, Task, TaskMode, Role, ReviewEvidence, ReviewIssue } from './types.js';
 import type { CapabilitySnapshot } from './capability.js';
-import { type FailureFact } from './failure-fact.js';
+import { type FailureFact, type FailureFactCategory } from './failure-fact.js';
 import { type TransportCoercion } from './transport-coercion.js';
 import { type TddPlanV1 } from './tdd-plan.js';
 import { type ApprovalReceipt, type ContractArtifactStore, type ContractEvent, type ContractReviewResult, type DocsVerificationRecord, type GateV2CompletionGuard, type GateV2Outcome, type GreenFailureEntry, type PlanBody, type PlanningPolicyReceipt, type PolicyBody, type Ref, type RunRecord, type Versioned } from './execution-contract.js';
@@ -21,6 +21,9 @@ export type { RecentRejection } from './role-contract.js';
 export type KanbanListener = (event: KanbanEvent) => void;
 /** 首句：trim 后按首个换行或「。？！ 」截断；超长兜底 40 字（需求标题规范化）。 */
 export declare function firstSentence(text: string): string;
+export declare function contractGateFailureCategory(outcome: Extract<GateV2Outcome, {
+    ok: false;
+}>): FailureFactCategory;
 /** 默认链标题：【需求】<一句话需求描述>。来源优先级 /plan: rest 首句 → checklist.problem 首句 → 未命名需求。 */
 export declare function buildChainTitle(requirementName: string | null, _openspecRest: string, problem: string): string;
 export interface GateV2HookContext {
@@ -636,7 +639,7 @@ export declare class KanbanService {
         policySnapshot: RuntimePolicySnapshot;
     }, actor: Actor): Promise<RuntimePolicySnapshot>;
     /** Reserve one attempt without making the task appear to be running. */
-    reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string): Promise<RuntimeIdentity>;
+    reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string, sessionIdOverride?: string): Promise<RuntimeIdentity>;
     /** Persist the system-created D worktree snapshot before the first model turn can use tools. */
     bindRuntimeDeliveryAnchor(identityInput: RuntimeIdentity, anchorInput: Omit<RuntimeDeliveryAnchor, 'identity' | 'chainId' | 'taskId'>, signal?: AbortSignal): Promise<void>;
     /** Return the current V2 W3 admission blocker from the service's latest projection. */

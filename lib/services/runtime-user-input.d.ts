@@ -41,6 +41,7 @@ export declare class RuntimeUserInputEvidence {
     observe(sessionId: string, event: unknown): void;
     resolveMessage(sessionId: string, callId: string, toolName: string): RuntimeUserMessageProof | null;
     resolve(sessionId: string, callId: string, toolName: string): RuntimeUserInputProof | null;
+    resolveNaturalMessage(sessionId: string, callId: string, toolName: string): RuntimeUserMessageProof | null;
     clear(sessionId: string): void;
     clearAll(): void;
 }

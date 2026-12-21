@@ -50,8 +50,7 @@ export interface ShellRunInput {
 export declare function runTddCommand(deps: ShellRunDeps, input: ShellRunInput): Promise<ShellRunOutcome>;
 /** 把宿主 `ShellExecutor` 包装成 {@link ShellRunExec}；`ctx.get('shell')` 缺失 → null（上层 fail-open）。
  *  执行形态：`resolve`（补默认/钳上限）→ `execute` → `result()`（前台投影）；
- *  `onExpiry:'kill'` 到点击杀，`sandboxPolicy` 用 `danger-full-access`——与 D 等价的环境，
- *  `workspace-write` 会因依赖缓存写在 workspace 外而误判 Go/Cargo/Maven/Flutter。 */
+ *  `onExpiry:'kill'` 到点击杀，验证进程固定使用 `workspace-write`。 */
 export declare function shellExecFrom(ctx: {
     get(name: string): unknown;
 }): ShellRunExec | null;

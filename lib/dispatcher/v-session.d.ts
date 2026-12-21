@@ -15,6 +15,9 @@ export interface AgentLike {
     /** 宿主形态容忍：dsh 0.1.2-rc.1 下 Session.events 已移除（DSH-0.1.2-A4-03）→
      *  经 seq/snapshotEvents 读取；events 声明仅为兼容旧宿主/测试。 */
     session?: {
+        header?: {
+            id?: string;
+        };
         seq?: number;
         snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): Array<Record<string, unknown>>;
         events?: Array<Record<string, unknown>>;
@@ -44,4 +47,6 @@ export declare function getVAgent(deps: {
     configProvider: ConfigProvider;
     defaultModel: AgentModelOptions | undefined;
     wiki: WikiVaultClient;
+    /** Persist the host-issued V session identity before the first followup. */
+    onSessionId?: (sessionId: string | null) => void;
 }, orch: ChainOrchestration): Promise<AgentLike>;

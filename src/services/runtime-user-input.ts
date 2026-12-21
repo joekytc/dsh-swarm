@@ -163,6 +163,11 @@ export class RuntimeUserInputEvidence {
     };
   }
 
+  resolveNaturalMessage(sessionId: string, callId: string, toolName: string): RuntimeUserMessageProof | null {
+    const proof = this.resolveMessage(sessionId, callId, toolName);
+    return proof && parseRoleRuntimeNaturalContinue(proof.text) ? proof : null;
+  }
+
   clear(sessionId: string): void {
     this.users.delete(sessionId);
     for (const key of this.calls.keys()) if (key.startsWith(sessionId + '\0')) this.calls.delete(key);

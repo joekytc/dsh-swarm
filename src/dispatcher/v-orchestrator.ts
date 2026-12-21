@@ -709,7 +709,11 @@ export class VOrchestrator {
           blockedTasks: blockedReview,
         })
         : (() => { throw new Error(`v2 blocked-review phase binding missing: ${orch.phase}`); })();
-      const agent = await getVAgent({ ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider, defaultModel: this.defaultModel, wiki: this.wiki }, orch);
+      const agent = await getVAgent({
+        ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider,
+        defaultModel: this.defaultModel, wiki: this.wiki,
+        onSessionId: sessionId => { orch.sessionId = sessionId; this.onOrchChange?.(); },
+      }, orch);
       await runVBlockedReview(agent,
         { role: 'user', id: randomUUID(), content: [{ type: 'text', text: context }], source: { kind: 'user' } }, blockEpochs);
       return; // 本轮 V 唯一动作是阻塞复核，不再推进阶段
@@ -1008,7 +1012,11 @@ export class VOrchestrator {
       let sessionProducedOutput = false;
       try {
         const resumedSession = Boolean(orch.sessionId);
-        agent = await getVAgent({ ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider, defaultModel: this.defaultModel, wiki: this.wiki }, orch);
+        agent = await getVAgent({
+          ctx: this.ctx, kanban: this.kanban, agents: this.agents, configProvider: this.configProvider,
+          defaultModel: this.defaultModel, wiki: this.wiki,
+          onSessionId: sessionId => { orch.sessionId = sessionId; this.onOrchChange?.(); },
+        }, orch);
         const canInspectSession = agent.session?.events !== undefined || typeof agent.session?.snapshotEvents === 'function';
         const priorEvents = sessionEventsOf(agent);
         const beforeEvents = priorEvents.length;
@@ -1027,6 +1035,7 @@ export class VOrchestrator {
           // so the next bounded wake creates a fresh V session from board state.
           console.error('[dsh-swarm][debug] V followup produced no assistant/tool output; abandoning stale session=' + String(orch.sessionId));
           orch.sessionId = null;
+          this.onOrchChange?.();
         }
       } catch (err) {
         // 防线④：异常收场 = 本轮零产出的一种形态（2026-09-04 mtmgp81q：异常逃出本函数

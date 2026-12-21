@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { FileEventStore } from '../../src/domain/event-store.js';
 import { DEFAULT_RUNTIME_POLICY } from '../../src/domain/runtime-budget.js';
-import { KanbanService, resolveDeclaredRunner } from '../../src/domain/kanban-service.js';
+import { KanbanService, contractGateFailureCategory, resolveDeclaredRunner } from '../../src/domain/kanban-service.js';
 import { markRoleComposition } from '../../src/dispatcher/session-identity.js';
 import type { Handoff, Task } from '../../src/domain/types.js';
 import type { Actor } from '../../src/domain/permissions.js';
@@ -33,6 +33,19 @@ import {
 import { decideV2Admission, v2AcceptanceRequestId, V2_ACCEPTANCE_TTL_MS, type V2AdmissionContext, type V2AcceptanceRequestBinding } from '../../src/domain/execution-contract-version.js';
 import type { PlanningJournalEvent } from '../../src/domain/planning-journal.js';
 import type { ApprovedPolicy } from '../../src/domain/kanban-service.js';
+
+describe('contract gate recovery classification', () => {
+  it('treats missing D verification capability as environment recovery', () => {
+    expect(contractGateFailureCategory({
+      ok: false,
+      kind: 'needs-evidence',
+      code: 'green-verification-required',
+      paths: ['plan.items.check'],
+      evidenceRefs: [],
+      nextAction: 'Use kanban_verify',
+    })).toBe('environment-unavailable');
+  });
+});
 
 // P1 实测闸（Task 4）：completeTask 内嵌 gateHook（装配层注入；**human 无豁免**，2026-09-02 决议）。
 // hook ok=false → 拒绝完成（卡留 running）+ task/gate-failed；ok=true → task/gate-passed 后正常完成；

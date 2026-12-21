@@ -543,7 +543,13 @@ function hasBoundArgv(item: PlanBody['items'][number], constraints: readonly str
 }
 
 export function planExecutionArgv(item: PlanBody['items'][number], policy: PolicyBody, expanded = item.argv): string[] {
-  return hasBoundArgv(item, policy.runnerConstraints) || greenSelectionMode(item) === 'command' ? [...expanded] : executionArgv(item.runner, expanded);
+  const selectedTestFiles = item.verificationType === 'test' && item.selection.kind === 'files'
+    && !expanded.some(arg => /\{testFiles?\}/.test(arg))
+    ? item.selection.values.filter(file => !expanded.includes(file))
+    : [];
+  const scoped = [...expanded, ...selectedTestFiles];
+  return hasBoundArgv(item, policy.runnerConstraints) || greenSelectionMode(item) === 'command'
+    ? scoped : executionArgv(item.runner, scoped);
 }
 
 /** The approved argv forms of one plan item: the declared tokens and the executed form. */

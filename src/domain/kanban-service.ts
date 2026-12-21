@@ -175,11 +175,12 @@ async function boundedCompletionRead(read: (signal: AbortSignal) => Promise<bool
   } finally { clearTimeout(timer); }
 }
 
-function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false }>): FailureFactCategory {
+export function contractGateFailureCategory(outcome: Extract<GateV2Outcome, { ok: false }>): FailureFactCategory {
   if (outcome.kind === 'needs-evidence') {
     switch (outcome.code) {
       case 'execution-capability-unavailable':
       case 'execution-timeout-unavailable':
+      case 'green-verification-required':
       case 'worktree-unavailable':
       case 'green-infrastructure':
       case 'project-method-source-unreadable':
@@ -4488,7 +4489,7 @@ export class KanbanService {
   }
 
   /** Reserve one attempt without making the task appear to be running. */
-  async reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string): Promise<RuntimeIdentity> {
+  async reserveRuntimeAttempt(targetInput: RuntimeTarget, roundId: string, sessionIdOverride?: string): Promise<RuntimeIdentity> {
     const target = validateRuntimeTarget(targetInput);
     if (typeof roundId !== 'string' || !roundId.trim()) throw new Error('runtime roundId required');
     const candidateAttemptId = randomUUID();
@@ -4529,7 +4530,10 @@ export class KanbanService {
         if (task.status !== 'ready') throw new Error('runtime task must be ready before reservation');
         sessionId = task.sessionId;
       } else {
-        sessionId = 'kbn-v-' + target.chainId;
+        if (sessionIdOverride !== undefined && (!sessionIdOverride.trim() || sessionIdOverride.length > 512)) {
+          throw new Error('runtime orchestration sessionId override is invalid');
+        }
+        sessionId = sessionIdOverride ?? 'kbn-v-' + target.chainId;
       }
       const policy = state.runtime.rounds.get(roundId)?.policySnapshot;
       if (!policy) throw new Error('runtime attempt references an unknown round');
@@ -4748,6 +4752,31 @@ export class KanbanService {
         at,
       }];
       const target = identity.target;
+      if (target.kind === 'orchestration' && outcome === 'failure'
+        && (failure?.['code'] === 'host-session-replaced' || failure?.['code'] === 'host-session-lost')) {
+        const policy = state.runtime.rounds.get(identity.roundId)?.policySnapshot;
+        const nextOrdinal = attempt.ordinal + 1;
+        if (!policy || !isRuntimeAttemptAllowed(policy, nextOrdinal)) {
+          events.push({
+            chainId: target.chainId, taskId: null, kind: 'runtime/interrupted',
+            payload: {
+              id: randomUUID(), identity, target, code: 'runtime-limit', category: 'environment-unavailable',
+              source: 'host', confidence: 'verified',
+              detail: 'The orchestration host session was replaced after the runtime attempt budget was exhausted.',
+              evidenceRefs: [...evidenceRefs],
+            }, author: 'system', at,
+          });
+        } else {
+          events.push({
+            chainId: target.chainId, taskId: null, kind: 'runtime/retry-scheduled',
+            payload: {
+              target, roundId: identity.roundId, previousAttemptId: identity.attemptId,
+              nextOrdinal, notBefore: at, causeRefs: [...evidenceRefs],
+            }, author: 'system', at,
+          });
+        }
+        return events;
+      }
       if (outcome !== 'failure' || failure?.['code'] !== 'transient-model-turn' || target.kind !== 'task') return events;
       const policy = state.runtime.rounds.get(identity.roundId)!.policySnapshot;
       const nextOrdinal = attempt.ordinal + 1;

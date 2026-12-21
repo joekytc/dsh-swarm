@@ -57,6 +57,7 @@ export declare class KanbanProvider extends Service {
      * every tool still refuses a caller that is not the bound role.
      */
     installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
+    private verifyDItems;
     private prepareGreenBatch;
     private evaluateGateV2;
     /**

@@ -3212,6 +3212,56 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
 
 
 
+  it('rebinds a reserved orchestration attempt after the old host session disappeared', async () => {
+    const contract = contractFixture();
+    const fixture = await freshContractV2Chain(contract.code.worktreeDir);
+    const { svc, chain } = fixture;
+    try {
+      await appendV2Policy(svc, chain.id, contract);
+      await adoptV2Runtime(svc, fixture.store, chain.id);
+      const target = { kind: 'orchestration' as const, chainId: chain.id, phase: 'p' as const };
+      const round = await svc.openRuntimeRound(target);
+      const oldIdentity = await svc.reserveRuntimeAttempt(target, round.id);
+      const freshSessionId = `kbn-v-${chain.id}-fresh`;
+      const handlers = new Map<string, unknown>();
+      const agent = {
+        followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+        session: { header: { id: freshSessionId }, seq: 23, events: [], append: vi.fn() },
+      };
+      const agents = {
+        get: vi.fn(() => undefined),
+        create: vi.fn(),
+        resume: vi.fn(async (options: { setup?: (context: unknown, agent?: unknown) => Promise<void> }) => {
+          await options.setup?.(fakeVSetupCtx((event, listener) => {
+            handlers.set(event, listener);
+            return () => handlers.delete(event);
+          }) as never, agent as never);
+          return { agent };
+        }),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: freshSessionId, waitingOn: null };
+      await getVAgent({
+        ctx: fakeWsCtx() as never,
+        kanban: svc,
+        agents: agents as never,
+        configProvider: stubConfigProvider(),
+        defaultModel: undefined,
+        wiki: {} as never,
+      }, orch);
+      const preStep = handlers.get('agent/pre-step') as ((payload: unknown, next: () => Promise<unknown>) => Promise<unknown>) | undefined;
+      expect(preStep).toBeTypeOf('function');
+      await preStep!({
+        agent: { session: { header: { id: freshSessionId }, seq: 23 } },
+        turn: 1, step: 1, signal: new AbortController().signal, messages: [],
+      }, async () => ({ kind: 'enter', messages: [] }));
+      const state = svc.snapshotSync();
+      const old = [...state.runtime.attempts.values()].find(value => value.identity.attemptId === oldIdentity.attemptId);
+      const current = state.runtime.currentByTarget.get(JSON.stringify(['orchestration', chain.id, 'p']));
+      const active = current?.attemptId ? [...state.runtime.attempts.values()].find(value => value.identity.attemptId === current.attemptId) : undefined;
+      expect(old?.status).toBe('settled');
+      expect(active).toMatchObject({ status: 'active', identity: { sessionId: freshSessionId } });
+    } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
+  });
 });
 
 describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
@@ -3309,6 +3359,73 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
 });
 
 describe('Task 4: V 会话 persona 注入加固（mount fail-fast + live 复用身份校验）', () => {
+  function hostContextWithPersistence() {
+    const workspace = fakeWsCtx();
+    return {
+      get(name: string) {
+        if (name === 'sessionPersistence') return { stat: vi.fn(async () => undefined) };
+        return workspace.get(name);
+      },
+    };
+  }
+
+  it('persists the host-issued V session identity before the first followup', async () => {
+    const { svc, dir, chain } = await freshChain();
+    try {
+      const sessionId = `kbn-v-${chain.id}`;
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { header: { id: sessionId }, events: [] } };
+      const agents = {
+        create: vi.fn(async (opts: { setup?: (ctx: unknown, agent?: unknown) => Promise<void> }) => {
+          await opts.setup?.(fakeVSetupCtx() as never, agent as never);
+          return { agent };
+        }),
+        resume: vi.fn(),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: null, waitingOn: null };
+      const persisted: Array<string | null> = [];
+      await getVAgent({
+        ctx: hostContextWithPersistence() as never,
+        kanban: svc,
+        agents: agents as never,
+        configProvider: stubConfigProvider(),
+        defaultModel: undefined,
+        wiki: {} as never,
+        onSessionId: id => persisted.push(id),
+      }, orch);
+      expect(orch.sessionId).toBe(sessionId);
+      expect(persisted).toEqual([sessionId]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('rotates one stale deterministic V session into a fresh incarnation', async () => {
+    const { svc, dir, chain } = await freshChain();
+    try {
+      const requested: string[] = [];
+      const agents = {
+        create: vi.fn(async (opts: { sessionId: string; setup?: (ctx: unknown, agent?: unknown) => Promise<void> }) => {
+          requested.push(opts.sessionId);
+          if (requested.length === 1) throw new Error('session header is missing');
+          const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { header: { id: opts.sessionId }, events: [] } };
+          await opts.setup?.(fakeVSetupCtx() as never, agent as never);
+          return { agent };
+        }),
+        resume: vi.fn(),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: null, waitingOn: null };
+      await getVAgent({
+        ctx: hostContextWithPersistence() as never,
+        kanban: svc,
+        agents: agents as never,
+        configProvider: stubConfigProvider(),
+        defaultModel: undefined,
+        wiki: {} as never,
+      }, orch);
+      expect(requested[0]).toBe(`kbn-v-${chain.id}`);
+      expect(requested[1]).toMatch(new RegExp(`^kbn-v-${chain.id}-`));
+      expect(orch.sessionId).toBe(requested[1]);
+    } finally { rmSync(dir, { recursive: true }); }
+  });
+
   it('缺少 agentPresets registry → V setup 失败，未把裸会话交给 V 轮', async () => {
     const { svc, dir, chain, card } = await freshChain();
     vi.useFakeTimers();

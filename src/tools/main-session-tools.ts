@@ -51,7 +51,7 @@ import { PRESET_IDS } from '../roles/preset-installer.js';
 import { isPlanningResearchChild, PLANNING_CHILD_ALLOWED_TOOLS } from '../roles/toolsets.js';
 import { runtimeControlFor } from '../services/runtime-control.js';
 import type { RuntimeQuiescenceHost } from '../services/runtime-host-quiescence.js';
-import { RuntimeUserInputEvidence } from '../services/runtime-user-input.js';
+import { parseRoleRuntimeNaturalContinue, RuntimeUserInputEvidence, type RuntimeUserInputProof } from '../services/runtime-user-input.js';
 
 /** v2 规划上下文（/plan: 捕获 → planning_checklist_save 回写 → /openspec: 建链）。模块级内存，随插件进程存活。 */
 export interface PlanningContext {
@@ -375,7 +375,7 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
   }
   registry.register(withMainRecovery(defineTool({
     name: 'kanban_continue',
-    description: 'Continue one interrupted V2 target only after the user sends the exact command `/kanban-continue <chainId> task <taskId> interruption <interruptionId>` or `/kanban-continue <chainId> phase <p|pt|w2|d|dt|w3> interruption <interruptionId>`. An optional second line may be `NOTE: <continuation note>`. Never call this in response to a question about why work stopped. The tool accepts no target or actor arguments; it verifies the current raw user RPC and matching host tool call.',
+    description: 'Continue one interrupted V2 target after the user explicitly asks to continue or resume. Exact `/kanban-continue <chainId> task <taskId> interruption <interruptionId>` remains supported; plain messages such as `继续完成工作` are accepted when exactly one interrupted task belongs to this main session. Never call this in response to a question about why work stopped. The tool accepts no target or actor arguments; it derives the target from persisted state and verifies the current raw user RPC and matching host tool call.',
     parameters: {},
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(_args: Record<string, never>, exec?: ToolExecContext) {
@@ -391,7 +391,31 @@ export function registerMainSessionTools(ctx: Context, configProvider: ConfigPro
       if (typeof sessionId !== 'string' || !sessionId) {
         throw new Error('permission denied: the current top-level session identity is unavailable');
       }
-      const proof = runtimeUserInput.resolve(sessionId, exec.callId, 'kanban_continue');
+      const exactProof = runtimeUserInput.resolve(sessionId, exec.callId, 'kanban_continue');
+      let proof: RuntimeUserInputProof | null = exactProof;
+      if (!proof) {
+        const natural = runtimeUserInput.resolveNaturalMessage(sessionId, exec.callId, 'kanban_continue');
+        const state = service.snapshotSync();
+        const candidates = [...state.tasks.values()].filter(task => {
+          const chain = state.chains.get(task.chainId);
+          const current = state.runtime.currentByTarget.get(JSON.stringify(['task', task.chainId, task.id]));
+          return task.status === 'interrupted' && chain?.executionContractVersion === 2
+            && chain.ownerSessionId === sessionId && current?.interruptionId;
+        });
+        if (natural && candidates.length === 1) {
+          const task = candidates[0]!;
+          const current = state.runtime.currentByTarget.get(JSON.stringify(['task', task.chainId, task.id]))!;
+          const parsed = parseRoleRuntimeNaturalContinue(natural.text);
+          proof = {
+            ...natural,
+            target: { kind: 'task', chainId: task.chainId, taskId: task.id },
+            expectedInterruptionId: current.interruptionId!,
+            ...(parsed?.continuationNote === undefined ? {} : { continuationNote: parsed.continuationNote }),
+          };
+        } else if (natural && candidates.length > 1) {
+          throw new Error('当前有多个中断任务，无法从“继续”判断目标；请打开看板选择具体卡片后点击“继续恢复”。');
+        }
+      }
       if (!proof) {
         throw new Error('permission denied: an exact current user RPC command and matching tool call are required');
       }

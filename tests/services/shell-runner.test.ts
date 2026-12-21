@@ -76,7 +76,7 @@ describe('shellExecFrom（宿主执行器包装）', () => {
     expect(shellExecFrom({ get: () => ({ resolve: () => ({}) }) })).toBeNull();
   });
 
-  it('resolve 收到 workdir/timeoutMs/onExpiry=kill/danger-full-access 策略，并合并 stdout+stderr', async () => {
+  it('resolve 收到 workdir/timeoutMs/onExpiry=kill/workspace-write 策略，并合并 stdout+stderr', async () => {
     let spec: Record<string, unknown> | null = null;
     const ctx = {
       get: () => ({
@@ -97,7 +97,7 @@ describe('shellExecFrom（宿主执行器包装）', () => {
     const r = await exec({ command: 'go test ./...', workdir: '/wt/feat', timeoutMs: 60_000, stdoutMaxBytes: 8192 });
     expect(spec).toMatchObject({
       command: 'go test ./...', workdir: '/wt/feat', timeoutMs: 60_000, onExpiry: 'kill', stdoutMaxBytes: 8192,
-      sandboxPolicy: { mode: 'danger-full-access', workspaceRoot: '/wt/feat' },
+      sandboxPolicy: { mode: 'workspace-write', workspaceRoot: '/wt/feat' },
     });
     expect(r.exitCode).toBe(1);
     expect(r.timedOut).toBe(false);

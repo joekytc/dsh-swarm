@@ -3,6 +3,14 @@ import { contractFixture } from '../helpers/contract-fixtures.js';
 import { evidenceApplicability, planExecutionArgv } from '../../src/domain/contract-policy.js';
 
 describe('approved argv applicability', () => {
+ it('scopes a test item to its approved files when argv omits a placeholder', () => {
+  const f = contractFixture();
+  const item = { ...f.item, argv: ['pnpm', 'test:run'], verificationType: 'test' as const,
+    selection: { kind: 'files' as const, values: ['tests/a.test.ts'] } };
+  const executed = planExecutionArgv(item, f.policy.body);
+  expect(executed).toEqual(['pnpm', 'test:run', 'tests/a.test.ts']);
+ });
+
  it('accepts the executed launcher form of the approved argv', () => {
   const f = contractFixture();
   const current = { chainId: f.chainId, policy: f.policy, plan: f.plan };

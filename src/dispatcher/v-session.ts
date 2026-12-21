@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-session';
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools';
+import { randomUUID } from 'node:crypto';
 import type { KanbanService } from '../domain/kanban-service.js';
 import type { BoardState } from '../domain/types.js';
 import { canonicalDigest } from '../domain/execution-contract.js';
@@ -29,13 +30,18 @@ export interface AgentLike {
   whenIdle(): Promise<void>;
   /** 宿主形态容忍：dsh 0.1.2-rc.1 下 Session.events 已移除（DSH-0.1.2-A4-03）→
    *  经 seq/snapshotEvents 读取；events 声明仅为兼容旧宿主/测试。 */
-  session?: { seq?: number; snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): Array<Record<string, unknown>>; events?: Array<Record<string, unknown>> } | undefined;
+  session?: {
+    header?: { id?: string };
+    seq?: number;
+    snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): Array<Record<string, unknown>>;
+    events?: Array<Record<string, unknown>>;
+  } | undefined;
 }
 
 /** AgentSetup 第二参：宿主显式传入的未发布 Agent 实例（结构同 agent-runner.ts 的 SetupAgent）。
  *  DSH 0.2.0 起 AgentSetup 为双参签名 (agentCtx, agent)，ctx.agent 便捷挂载已移除。 */
 interface SetupAgent {
-  session?: { append?(type: string, data: unknown): void } | undefined;
+  session?: { header?: { id?: string }; append?(type: string, data: unknown): void } | undefined;
 }
 
 /** V 会话注入加固：V 会话身份标记——setup 完整成功（kanban-v preset mount + 角色工具面）后
@@ -93,6 +99,8 @@ export async function getVAgent(
     configProvider: ConfigProvider;
     defaultModel: AgentModelOptions | undefined;
     wiki: WikiVaultClient;
+    /** Persist the host-issued V session identity before the first followup. */
+    onSessionId?: (sessionId: string | null) => void;
   },
   orch: ChainOrchestration,
 ): Promise<AgentLike> {
@@ -102,6 +110,48 @@ export async function getVAgent(
   // 避免在无 preset 装配时因默认审批策略在后台无应答者而挂起（卡死调度器首轮 tick）。
   // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
   let activeEffort: string | undefined = 'high';
+  let pendingSessionId: string | null = null;
+  const expectedSessionId = (): string => orch.sessionId ?? pendingSessionId ?? `kbn-v-${orch.chainId}`;
+  const recordSessionId = (sessionId: string): void => {
+    orch.sessionId = sessionId;
+    pendingSessionId = null;
+    deps.onSessionId?.(sessionId);
+  };
+  const clearSessionId = (): void => {
+    orch.sessionId = null;
+    pendingSessionId = null;
+    deps.onSessionId?.(null);
+  };
+  const hostSessionId = (agent: AgentLike | undefined): string | null => {
+    const id = agent?.session?.header?.id;
+    return typeof id === 'string' && id.trim() ? id : null;
+  };
+  const hostCanVerifySession = (): boolean => {
+    try {
+      const persistence = deps.ctx.get('sessionPersistence') as { stat?: unknown } | undefined;
+      return typeof persistence?.stat === 'function';
+    } catch {
+      return false;
+    }
+  };
+  const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+  const isStaleSessionError = (error: unknown): boolean => {
+    const text = errorText(error);
+    return /session|header/i.test(text)
+      && /(missing|not found|unavailable|cannot prepare|already (?:live|owned|exists)|no usable)/i.test(text);
+  };
+  const assertHostSession = (agent: AgentLike | undefined, expected: string): AgentLike => {
+    const actual = hostSessionId(agent);
+    // Test doubles and old in-process adapters may not expose the persistence
+    // service. Production Desktop does; when it does, a missing header is a
+    // host fault and must never be treated as a usable V session.
+    if (!actual && !hostCanVerifySession()) return agent!;
+    if (!actual) throw new Error(`orchestration host returned no usable session header for ${expected}`);
+    if (actual !== expected) {
+      throw new Error(`orchestration host returned session ${actual}, expected ${expected}`);
+    }
+    return agent!;
+  };
   const setup = async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
     // 思考等级强制（waterfall）：与 agent-runner 同缺陷——宿主 selection 无 create-options 覆盖层，
     // agentOptions.reasoningEffort 不被消费，V 编排会话思考等级会落回宿主默认。走 DSH agent/request
@@ -129,8 +179,8 @@ export async function getVAgent(
       const decision = await next();
       if (decision.kind !== 'enter') return decision;
       const sessionId = payload.agent.session.header.id;
-      const expectedSessionId = orch.sessionId ?? `kbn-v-${orch.chainId}`;
-      if (sessionId !== expectedSessionId) {
+      const expected = expectedSessionId();
+      if (sessionId !== expected) {
         throw new Error('orchestration pre-step session identity mismatch');
       }
       if (!Number.isSafeInteger(payload.turn) || payload.turn < 1
@@ -170,9 +220,24 @@ export async function getVAgent(
         if (!existing || (existing.status !== 'reserved' && existing.status !== 'active')) {
           throw new Error('orchestration pre-step points at a stale runtime attempt');
         }
-        identity = existing.identity;
+        if (existing.identity.sessionId === sessionId) {
+          identity = existing.identity;
+        } else {
+          const hostAgents = deps.agents as { get?: (id: string) => AgentLike | undefined };
+          if (typeof hostAgents.get !== 'function' || hostAgents.get(existing.identity.sessionId)) {
+            throw new Error('orchestration runtime attempt belongs to a different host session');
+          }
+          await deps.kanban.settleRuntimeAttempt(existing.identity, 'failure', [
+            `host-session:${existing.identity.sessionId}:absent`,
+          ], {
+            code: 'host-session-replaced',
+            category: 'environment-unavailable',
+            detail: `The previous orchestration host session ${existing.identity.sessionId} is no longer live; bind the new session ${sessionId} to a fresh attempt`,
+          });
+          identity = await deps.kanban.reserveRuntimeAttempt(target, current.roundId, sessionId);
+        }
       } else {
-        identity = await deps.kanban.reserveRuntimeAttempt(target, current.roundId);
+        identity = await deps.kanban.reserveRuntimeAttempt(target, current.roundId, sessionId);
       }
       if (identity.sessionId !== sessionId) {
         throw new Error('orchestration runtime attempt belongs to a different host session');
@@ -235,7 +300,7 @@ export async function getVAgent(
     const presets = (agentCtx as { get?(n: string): unknown }).get?.('agentPresets') as
       | { mount(ctx: Context, id?: string): Promise<unknown> }
       | undefined;
-    const vSessionId = orch.sessionId ?? 'kbn-v-' + orch.chainId;
+    const vSessionId = expectedSessionId();
     if (!presets || typeof presets.mount !== 'function') {
       throw new Error(V_SESSION_PRESET_ID + ' preset registry unavailable for ' + vSessionId);
     }
@@ -274,6 +339,16 @@ export async function getVAgent(
         + precheck.rejected.map((r) => `${r.candidate.provider}/${r.candidate.model}: ${r.reason}`).join('；'));
     }
   }
+  const createFresh = async (sessionId: string, opts: { agentOptions?: AgentModelOptions }): Promise<AgentLike> => {
+    const ws = await chainWorkspace(deps.kanban, orch.chainId);
+    if (!ws) throw new Error('workspace-unknown: chain ' + orch.chainId + ' 无 workspaceDir，需重新 ' + deps.configProvider.getEffective().prefixRoutes.plan);
+    pendingSessionId = sessionId;
+    const h = await deps.agents.create({ sessionId, meta: { cwd: ws }, ...opts, setup });
+    const agent = assertHostSession(h.agent, sessionId);
+    recordSessionId(sessionId);
+    await attachSessionToWorkspace(deps.ctx, sessionId, ws, 'chain ' + orch.chainId + ' V');
+    return agent;
+  };
   const spawnWith = async (opts: { agentOptions?: AgentModelOptions }): Promise<AgentLike> => {
     if (orch.sessionId) {
       // V 会话首轮创建后保持 live，resume 会抛 "cannot prepare session while it is live"。
@@ -287,11 +362,23 @@ export async function getVAgent(
         const marker = typeof live === 'object' && live !== null ? getSessionComposition(live) : undefined;
         if (marker === V_SESSION_PRESET_ID) return live;
         console.error('[dsh-swarm][debug] V live session identity unverifiable (session ' + orch.sessionId + ', marker=' + String(marker) + ') — refusing blind reuse, falling back to resume (re-setup re-mounts ' + V_SESSION_PRESET_ID + ')');
-        const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
-        return h.agent;
+        try {
+          const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
+          return assertHostSession(h.agent, orch.sessionId);
+        } catch (error) {
+          if (!isStaleSessionError(error)) throw error;
+          clearSessionId();
+          return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
+        }
       }
-      const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
-      return h.agent;
+      try {
+        const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
+        return assertHostSession(h.agent, orch.sessionId);
+      } catch (error) {
+        if (!isStaleSessionError(error)) throw error;
+        clearSessionId();
+        return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
+      }
     }
     // 归组：V 编排会话创建在主 agent 工作空间；缺失时询问用户注册工作区，仍不可得 → 抛错（dispatcher 捕获日志，V 待命）。
     let ws = await chainWorkspace(deps.kanban, orch.chainId);
@@ -299,10 +386,15 @@ export async function getVAgent(
       ws = await resolveOrCreateWorkspace(deps.ctx, null, 'chain ' + orch.chainId + ' V');
     }
     if (!ws) throw new Error('workspace-unknown: chain ' + orch.chainId + ` 无 workspaceDir，需重新 ${deps.configProvider.getEffective().prefixRoutes.plan}`);
-    const h = await deps.agents.create({ sessionId: `kbn-v-${orch.chainId}`, meta: { cwd: ws }, ...opts, setup });
-    orch.sessionId = `kbn-v-${orch.chainId}`;
-    await attachSessionToWorkspace(deps.ctx, `kbn-v-${orch.chainId}`, ws, 'chain ' + orch.chainId + ' V');
-    return h.agent;
+    const stableSessionId = `kbn-v-${orch.chainId}`;
+    try {
+      return await createFresh(stableSessionId, opts);
+    } catch (error) {
+      if (!isStaleSessionError(error)) throw error;
+      clearSessionId();
+      console.error('[dsh-swarm][debug] V stale host session ' + stableSessionId + ' — creating one fresh session incarnation');
+      return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
+    }
   };
   if (candidates.length === 0) return spawnWith({});
   return spawnWithCandidates({
