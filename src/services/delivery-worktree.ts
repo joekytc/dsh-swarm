@@ -157,16 +157,21 @@ async function prepareLocked(input: PrepareDeliveryWorktreeInput): Promise<Deliv
   const branch = (await git(executionDir, ['symbolic-ref', '--quiet', '--short', 'HEAD'], input.signal)).trim();
   if (!branch) throw new Error('approved delivery checkout is detached');
   if (input.targetBranch && branch !== input.targetBranch) throw new Error(`approved delivery checkout branch ${branch} does not match target branch ${input.targetBranch}`);
+  if (input.existingAnchor) {
+    // Resuming the same D task on its already-bound checkout: the working
+    // tree may hold that task's own in-progress edits from an interrupted
+    // attempt, and only the D session can commit them. The anchor identity,
+    // branch, Git binding and base ancestry are still verified; the clean
+    // baseline check applies only when first binding a new anchor.
+    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, commonGitDir, branch, executionDir });
+  }
   const head = (await git(executionDir, ['rev-parse', '--verify', 'HEAD'], input.signal)).trim();
-  if (!input.existingAnchor && head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
+  if (head.toLowerCase() !== input.baseSha.toLowerCase()) throw new Error('approved delivery checkout is not at the approved base commit');
   // Tracked changes alter the delivered code. Untracked files — the P
   // checklist copy, for example — are not part of the commit and carry their
   // own verification, so they must not block a delivery binding.
   const status = await git(executionDir, ['status', '--porcelain=v1', '-z', '--untracked-files=no'], input.signal);
   if (Buffer.byteLength(status, 'utf8') !== 0) throw new Error('approved delivery checkout is dirty; commit or stash changes before D starts');
-  if (input.existingAnchor) {
-    return verifyPersistedAnchor(input, input.existingAnchor, { repoDir, commonGitDir, branch, executionDir });
-  }
   const statusBytes = Buffer.from('', 'utf8');
   return {
     repoDir,

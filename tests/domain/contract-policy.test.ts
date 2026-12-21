@@ -150,12 +150,17 @@ describe('approved branch semantics and execution directory', () => {
     const recovered = await checkRegisteredWorktree(inside);
     expect(recovered).toMatchObject({ kind: 'registered', workdir: git.external, branch: 'feat/work' });
   });
-  it('rejects a wrong repository-root branch and succeeds after correction', async () => {
+  it('does not require the repository-root branch for a linked execution worktree', async () => {
     git.branches[git.root] = 'wrong-base';
     const input = { targetRepoDir: git.root, worktreeDir: git.inRepo, workspaceDir: '/fake-swarm', baseBranch: 'master', targetBranch: 'feat/work', executionMode: 'in-repo-worktree' as const, worktreeName: 'task' };
+    expect(await checkRegisteredWorktree(input)).toMatchObject({ kind: 'registered', workdir: git.inRepo, branch: 'feat/work' });
+  });
+  it('rejects a wrong repository-root branch when checkout runs in that root and recovers after correction', async () => {
+    git.branches[git.root] = 'wrong-base';
+    const input = { targetRepoDir: git.root, worktreeDir: git.root, workspaceDir: '/fake-swarm', baseBranch: 'master', targetBranch: 'master', executionMode: 'checkout' as const };
     expect(await checkRegisteredWorktree(input)).toMatchObject({ kind: 'bounce', reason: expect.stringContaining('repo-root-branch-mismatch') });
     git.branches[git.root] = 'master';
-    expect(await checkRegisteredWorktree(input)).toMatchObject({ kind: 'registered', branch: 'feat/work' });
+    expect(await checkRegisteredWorktree(input)).toMatchObject({ kind: 'registered', branch: 'master' });
   });
   it('rejects a wrong execution branch and succeeds after correction', async () => {
     git.branches[git.inRepo] = 'wrong-feature';
@@ -277,6 +282,23 @@ describe('real repository publication and delivery anchors', () => {
     const reworkAnchor = { ...rework, identity: reworkIdentity, chainId: input.chainId, taskId: reworkInput.taskId };
     await expect(prepareDeliveryWorktree(reworkInput)).rejects.toThrow('approved delivery checkout is not at the approved base commit');
     await expect(prepareDeliveryWorktree({ ...reworkInput, existingAnchor: reworkAnchor })).resolves.toEqual(rework);
+  }, 15000);
+
+  it('resumes an anchored D worktree with uncommitted tracked edits after an interrupted attempt', async () => {
+    const { workspace, repo, baseSha } = realRepo();
+    const workdir = join(workspace, 'feature');
+    realGit(repo, 'worktree', 'add', '-q', '-b', 'feat/work', workdir, baseSha);
+    const input = { chainId: 'resume-chain', taskId: 'resume-d', repoDir: repo, chainWorkspaceDir: workspace,
+      storageDir: join(workspace, 'storage'), baseSha, sourceTaskId: null, targetBranch: 'feat/work',
+      executionDirectory: workdir, executionMode: 'checkout' as const };
+    const initial = await prepareDeliveryWorktree(input);
+    const identity = { target: { kind: 'task' as const, chainId: input.chainId, taskId: input.taskId },
+      roundId: 'round', attemptId: 'attempt', sessionId: 'kbn-resume-d' };
+    const existingAnchor = { ...initial, identity, chainId: input.chainId, taskId: input.taskId };
+    // The interrupted D attempt left a tracked edit in its own worktree.
+    writeFileSync(join(workdir, 'change.txt'), 'in progress\n');
+    await expect(prepareDeliveryWorktree(input)).rejects.toThrow(/dirty/);
+    await expect(prepareDeliveryWorktree({ ...input, existingAnchor })).resolves.toEqual(initial);
   }, 15000);
 });
 

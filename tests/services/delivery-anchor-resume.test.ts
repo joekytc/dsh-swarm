@@ -59,11 +59,17 @@ describe('persisted delivery anchor resume', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('still rejects tracked edits on resume', async () => {
+  it('accepts tracked in-progress edits on resume while a dirty first bind still fails', async () => {
     const { root, repoDir, input, anchor } = await fixture();
     try {
       writeFileSync(join(repoDir, 'README.md'), 'uncommitted\n');
-      await expect(prepareDeliveryWorktree({ ...input, existingAnchor: anchor })).rejects.toThrow(/dirty/);
+      await expect(prepareDeliveryWorktree({ ...input, existingAnchor: anchor })).resolves.toEqual({
+        repoDir: anchor.repoDir, commonGitDir: anchor.commonGitDir, worktreeDir: anchor.worktreeDir,
+        branch: anchor.branch, baseSha: anchor.baseSha, sourceTaskId: anchor.sourceTaskId,
+        initialStatusSha256: anchor.initialStatusSha256, initialFiles: anchor.initialFiles,
+        executionMode: anchor.executionMode,
+      });
+      await expect(prepareDeliveryWorktree(input)).rejects.toThrow(/dirty/);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
