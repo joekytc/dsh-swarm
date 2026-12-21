@@ -829,9 +829,10 @@ describe('KanbanBoard', () => {
       source: 'host', confidence: 'verified', detail: 'lock timeout while resuming', evidenceRefs: [],
     });
     render(<KanbanBoard snapshot={snapshot({ board: fixture })} postAction={async () => ({})} />);
-    expect(screen.getByText('系统处理中')).toBeTruthy();
-    expect(screen.getByText(/系统正在处理，无需操作/)).toBeTruthy();
+    expect(screen.getByText('中断')).toBeTruthy();
+    expect(screen.getByText(/lock timeout while resuming/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: '继续' })).toBeNull();
+    expect(screen.getByRole('button', { name: '继续恢复' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '解除阻塞' })).toBeNull();
     expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
   });

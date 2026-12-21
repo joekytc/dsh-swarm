@@ -11,6 +11,17 @@ describe('approved argv applicability', () => {
   expect(executed).toEqual(['pnpm', 'test:run', 'tests/a.test.ts']);
  });
 
+ it('preserves an approved complete command without appending selected files', () => {
+  const f = contractFixture();
+  const argv = ['suite-launch', 'verify', '--scope', 'backend'];
+  const runner = 'Internal verification (project)';
+  const policyBody = { ...f.policy.body, runnerConstraints: [
+    'runner=' + runner + '; source=Buildfile#verify; command=' + JSON.stringify(argv),
+  ] };
+  const item = { ...f.item, runner, argv, verificationType: 'test' as const };
+  expect(planExecutionArgv(item, policyBody)).toEqual(argv);
+ });
+
  it('accepts the executed launcher form of the approved argv', () => {
   const f = contractFixture();
   const current = { chainId: f.chainId, policy: f.policy, plan: f.plan };
