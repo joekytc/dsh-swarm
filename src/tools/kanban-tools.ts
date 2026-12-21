@@ -3,7 +3,7 @@ import { CompletionRejected, recoveryFor, recoveryText } from '../domain/kanban-
 import { publicationInputErrors, recentRejections } from '../domain/role-contract.js';
 import { defineTool, ToolArgsError, type ToolDefinition, type ParameterPropertySpec, type ParameterSchemaSpec } from '@deepseek-ai/dsh-tools';
 import { type JsonValue } from '@deepseek-ai/dsh-util-values';
-import { completionPreflightRequiresAuthoritativeGate, KanbanService, type CompletionPreflightResult } from '../domain/kanban-service.js';
+import { completionPreflightRequiresAuthoritativeGate, KanbanService, readBoardSnapshot, type CompletionPreflightResult } from '../domain/kanban-service.js';
 import { describeRoleDelivery, type RoleContractRole, type RoleDeliveryContext } from '../domain/role-contract.js';
 import type { VerificationItem } from '../domain/execution-contract.js';
 import { can } from '../domain/permissions.js';
@@ -492,7 +492,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
         }
         const handoff = { summary: args.summary, metadata: (meta ?? {}) as Record<string, unknown>, completedAt: Date.now() };
         if (args.content !== undefined) {
-          const state = service.snapshotRef();
+          const state = readBoardSnapshot(service);
           const task = state.tasks.get(args.taskId);
           if (!task || task.assignee !== 'w' || task.mode !== 'kb' || !publish || (role !== 'w2' && role !== 'w3')
             || state.chains.get(task.chainId)?.executionContractVersion !== 2 || roleForTask(state, task) !== role) {
@@ -523,7 +523,7 @@ export function buildKanbanTools(service: KanbanService, getCaller: GetToolCalle
             if (preflight.errors.some(issue => issue.actual.startsWith('invalid-review-references:'))) {
               throw new PreflightRejected(preflight.errors.map(issue => issue.actual + ' — ' + issue.fix).join(' | ').slice(0, 6000), preflight);
             }
-            const state = service.snapshotRef();
+            const state = readBoardSnapshot(service);
             const task = state.tasks.get(args.taskId);
             const recovery = completionRecovery(state, task, 'completion preflight failed', undefined, preflight);
             return { ...preflight, recovery } as unknown as JsonValue;

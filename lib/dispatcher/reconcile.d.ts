@@ -1,4 +1,4 @@
-import type { KanbanService } from '../domain/kanban-service.js';
+import { type KanbanService } from '../domain/kanban-service.js';
 import type { Task } from '../domain/types.js';
 /** 启动 reconcile：剔除事件流中已不存在的链的编排 entry（历史残留/外部 purge）。
  *  原地删除并返回被移除的 chainId 列表（调用方负责持久化与日志）。 */

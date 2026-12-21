@@ -20,7 +20,7 @@ import { emptyContractIndex } from '../domain/contract-projection.js';
 import { parseProjectMethodSourceRef } from '../domain/project-method.js';
 import { deliveryAnchorForRepo, runtimeAttemptKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { readBoardSnapshot, type KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
 import { resolveApprovedRepoDirs } from '../dispatcher/target-repo.js';
 import {
@@ -210,7 +210,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async dispose() {},
     } as ContractProductionExecution;
   }
-  const state = deps.service.snapshotRef();
+  const state = readBoardSnapshot(deps.service);
   const binding = taskAndChain(state, input.taskId);
   if (!binding) {
     return {
@@ -268,7 +268,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     | { ok: true; worktreeDir: string; repo: RepoBinding; plan: PlanBody; branch: string; singleRepo: boolean }
     | { ok: false; result: ReturnType<typeof fail> }
   > => {
-    const current = deps.service.snapshotRef();
+    const current = readBoardSnapshot(deps.service);
     const currentTask = current.tasks.get(input.taskId);
     const currentChain = currentTask ? current.chains.get(currentTask.chainId) : undefined;
     if (!currentTask || !currentChain || currentChain.executionContractVersion !== 2
@@ -440,7 +440,7 @@ export async function createContractProductionExecution(deps: ContractProduction
   const execution: ManagedContractExecution = createContractExecution({
     getIndex: async () => deps.service.contractIndexSnapshot() ?? emptyContractIndex(),
     commit: async (event: ContractEvent, guard: ContractExecutionCommitGuard) => {
-      const current = deps.service.snapshotRef();
+      const current = readBoardSnapshot(deps.service);
       const active = current.contracts?.active.get(guard.chainId);
       if (!active
         || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
@@ -469,7 +469,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       return true;
     },
     trustedEntry: async (): Promise<ContractExecutionEntry | null> => {
-      const state = deps.service.snapshotRef();
+      const state = readBoardSnapshot(deps.service);
       const adopted = state.runtime.adoptedChains.has(task.chainId);
       const runtimeIdentity = adopted
         ? input.action === 'dt-recheck'
@@ -533,7 +533,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       return [...selected];
     },
     resolveSources: async (refs, item, issue) => {
-      const current = deps.service.snapshotRef();
+      const current = readBoardSnapshot(deps.service);
       const task = current.tasks.get(input.taskId);
       const contract = task ? current.contracts?.active.get(task.chainId) : undefined;
       const planRecord = contract && current.contracts?.plans.get(`${contract.planRef!.id}:${contract.planRef!.revision}`);
@@ -549,7 +549,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       return { count: budget.count, limit: budget.limit, reservedCount: budget.reservedCount };
     },
     resolveReconciliationWindowIds: async (request, identity) => {
-      const current = deps.service.snapshotRef();
+      const current = readBoardSnapshot(deps.service);
       const binding = request.origin === 'dt-recheck'
         ? current.runtime.dtRecheckRunBindings.get(request.requestId)
         : current.runtime.qualityRunBindings.get(request.requestId);
@@ -563,7 +563,7 @@ export async function createContractProductionExecution(deps: ContractProduction
   return {
     run: async (request, signal) => {
       const item = await (async () => {
-        const current = deps.service.snapshotRef();
+        const current = readBoardSnapshot(deps.service);
         const task = current.tasks.get(request.taskId);
         const active = task ? current.contracts?.active.get(task.chainId) : undefined;
         const plan = active ? current.contracts?.plans.get(`${active.planRef!.id}:${active.planRef!.revision}`) : undefined;
@@ -585,7 +585,7 @@ export async function createContractProductionExecution(deps: ContractProduction
 
   async function verifyRevisionSnapshot(run: RunRecord): Promise<boolean> {
     try {
-      const current = deps.service.snapshotRef();
+      const current = readBoardSnapshot(deps.service);
       const currentTask = current.tasks.get(input.taskId);
       const active = currentTask ? current.contracts?.active.get(currentTask.chainId) : undefined;
       const stored = current.contracts?.runs.get(run.id);
@@ -629,7 +629,7 @@ export async function createContractProductionExecution(deps: ContractProduction
   ): Promise<boolean> {
     try {
       signal?.throwIfAborted();
-      const current = deps.service.snapshotRef();
+      const current = readBoardSnapshot(deps.service);
       const currentTask = current.tasks.get(input.taskId);
       const active = currentTask ? current.contracts?.active.get(currentTask.chainId) : undefined;
       if (!currentTask || !active

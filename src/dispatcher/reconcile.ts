@@ -1,5 +1,5 @@
 import { logToFile } from './dispatcher-log.js';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { readBoardSnapshot, type KanbanService } from '../domain/kanban-service.js';
 import type { Task } from '../domain/types.js';
 import { randomUUID } from 'node:crypto';
 import { runtimeTargetKey } from '../domain/runtime-execution.js';
@@ -75,7 +75,7 @@ export async function reconcileOrphanRunningTasks(
       logToFile(logFile, '[orphan-reconcile] skip live session task=' + t.id + ' (host reload, session alive)');
       continue;
     }
-    const state = kanban.snapshotSync();
+    const state = readBoardSnapshot(kanban);
     const adoptedV2 = state.chains.get(t.chainId)?.executionContractVersion === 2 && state.runtime.adoptedChains.has(t.chainId);
     try {
       if (adoptedV2) {

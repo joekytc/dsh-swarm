@@ -935,3 +935,14 @@ export declare class KanbanService {
         status?: Task['status'];
     }): Promise<Task[]>;
 }
+export interface BoardSnapshotSource {
+    snapshotSync(): BoardState;
+    snapshotRef?(): BoardState;
+}
+/** Read the current projection without cloning when a read-only view is available. */
+export declare function readBoardSnapshot(service: BoardSnapshotSource): BoardState;
+/** Async variant for callers whose test doubles only expose snapshot(). */
+export declare function readBoardSnapshotAsync(service: {
+    snapshot(): Promise<BoardState>;
+    snapshotRef?(): BoardState;
+}): Promise<BoardState>;

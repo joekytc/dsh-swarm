@@ -6,7 +6,7 @@ import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { canonicalizeAuthorizationPath, resolveTargetRepoDir } from '../dispatcher/target-repo.js';
 import { checkRegisteredWorktree, checkWorktreeBinding } from './worktree-binding.js';
-import { KanbanService } from '../domain/kanban-service.js';
+import { KanbanService, readBoardSnapshot } from '../domain/kanban-service.js';
 import { deliveryAnchorForRepo } from '../domain/runtime-execution.js';
 import { FileEventStore } from '../domain/event-store.js';
 import { PlanningScanJournal } from './planning-scan-journal.js';
@@ -148,7 +148,7 @@ export class KanbanProvider extends Service {
 
   /** Wake the chain owner only after the exact D request and block are durable. */
   notifyRevisionApprovalOwner(input: { chainId: string; taskId: string; candidateId: string }): boolean {
-    const state = this.service.snapshotRef();
+    const state = readBoardSnapshot(this.service);
     const chain = state.chains.get(input.chainId);
     const task = state.tasks.get(input.taskId);
     const request = state.contracts?.revisionRequests.get(input.candidateId);
@@ -180,7 +180,7 @@ export class KanbanProvider extends Service {
   }
 
   private async verifyCompletionRuns(runRefs: readonly string[], signal?: AbortSignal): Promise<boolean> {
-    const contracts = this.service.snapshotRef().contracts;
+    const contracts = readBoardSnapshot(this.service).contracts;
     const runs = runRefs.map(ref => contracts?.runs.get(ref));
     if (runs.some(run => !run)) return false;
     const results = await Promise.all(runs.map(run =>
@@ -225,7 +225,7 @@ export class KanbanProvider extends Service {
 
   private installReviewCompletionPreflight(): void {
     this.service.setReviewCompletionPreflight(async task => {
-      const state = this.service.snapshotRef();
+      const state = readBoardSnapshot(this.service);
       if (task.assignee !== 'dt' || task.mode !== 'review-impl'
         || state.chains.get(task.chainId)?.executionContractVersion !== 2) {
         return null;
@@ -337,7 +337,7 @@ export class KanbanProvider extends Service {
         const artifacts = this.runtimeContractArtifacts ?? this.contractArtifacts;
         if (!artifacts?.readOutput) throw new Error('run output reader unavailable');
         if (caller.actor !== 'dt' || !caller.boundTaskId) throw new Error('permission denied');
-        const state = this.service.snapshotRef();
+        const state = readBoardSnapshot(this.service);
         const task = state.tasks.get(caller.boundTaskId);
         const run = state.contracts?.runs.get(runId);
         if (!task || task.assignee !== 'dt' || task.mode !== 'review-impl' || task.chainId !== run?.chainId
@@ -358,7 +358,7 @@ export class KanbanProvider extends Service {
     runtimeIdentity: import('../domain/runtime-execution.js').RuntimeIdentity;
     itemIds: readonly string[];
   }): Promise<import('@deepseek-ai/dsh-util-values').JsonValue> {
-    const state = this.service.snapshotRef();
+    const state = readBoardSnapshot(this.service);
     const active = state.contracts?.active.get(input.task.chainId);
     const resolved = state.contracts ? resolveContract(state.contracts, input.task.chainId) : null;
     if (!active?.policyRef || !active.planRef || !resolved?.ok || !resolved.value.plan) {
@@ -416,7 +416,7 @@ export class KanbanProvider extends Service {
           await execution.dispose();
         }
       }
-      const latest = this.service.snapshotRef().contracts;
+      const latest = readBoardSnapshot(this.service).contracts;
       const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run!.id);
       const satisfied = !!assessment && certifiesAssessmentCategory(entry.item.verificationType, assessment.category);
       items.push({
@@ -463,7 +463,7 @@ export class KanbanProvider extends Service {
   ): Promise<GateV2HookResult | { batch: PreparedGreen[] } | {
     docs: true; policy: Versioned<PolicyBody>; plan: Versioned<PlanBody>; deliveries: GateDelivery[];
   }> {
-    const state = this.service.snapshotRef();
+    const state = readBoardSnapshot(this.service);
     const contracts = state.contracts;
     const resolved = contracts ? resolveContract(contracts, task.chainId) : null;
     if (!resolved?.ok || !resolved.value.plan) {
@@ -646,7 +646,7 @@ export class KanbanProvider extends Service {
         if (!result.ok) return { run: null, outcome: result };
         run = result.value;
       }
-      const latest = this.service.snapshotRef().contracts;
+      const latest = readBoardSnapshot(this.service).contracts;
       const assessment = [...(latest?.assessments.values() ?? [])].find(value => value.runId === run.id);
       if (!assessment) {
         return { run, outcome: {
@@ -681,7 +681,7 @@ export class KanbanProvider extends Service {
         } };
       }
       if (item.verificationType !== 'test') semanticUnknowns.push(item.id);
-      const current = this.service.snapshotRef();
+      const current = readBoardSnapshot(this.service);
       const currentActive = current.contracts?.active.get(task.chainId);
       const currentPlan = current.contracts?.plans.get(
         `${currentActive?.planRef?.id}:${currentActive?.planRef?.revision}`,
@@ -819,7 +819,7 @@ export class KanbanProvider extends Service {
       lintEvidenceRefs: evidenceRefs,
       docsVerificationIds: verificationIds,
       completionGuard: async guard => {
-        const current = this.service.snapshotRef();
+        const current = readBoardSnapshot(this.service);
         const active = current.contracts?.active.get(guard.chainId);
         if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(guard.policyRef)
           || canonicalDigest(active.planRef) !== canonicalDigest(guard.planRef)) return false;
@@ -864,7 +864,7 @@ export class KanbanProvider extends Service {
     if (!commit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit)) return null;
     const base = await this.lintDiffBase(task, context, repoIndex);
     if (!base) return null;
-    if (this.service.snapshotRef().runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1) {
+    if (readBoardSnapshot(this.service).runtime.adoptedChains.get(task.chainId)?.deliveryAnchorVersion === 1) {
       // Both assume-unchanged and skip-worktree let Git hide real tracked edits.
       // Do not treat a diff over such an index as complete evidence.
       const index = await probeGit(worktree, ['ls-files', '--cached', '-v', '-z']);
@@ -895,7 +895,7 @@ export class KanbanProvider extends Service {
 
   /** The approved policy baseline of this chain, when it names one. */
   private approvedLintBaseline(task: Task, context: GateV2HookContext): string | null {
-    const contracts = this.service.snapshotRef().contracts;
+    const contracts = readBoardSnapshot(this.service).contracts;
     const active = contracts?.active.get(task.chainId);
     if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(context.policyRef)) return null;
     const policy = contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);
@@ -908,7 +908,7 @@ export class KanbanProvider extends Service {
   private async lintDiffBase(task: Task, context: GateV2HookContext, repoIndex = 0): Promise<string | null> {
     const worktree = context.worktreeDir;
     if (!worktree || worktree !== worktree.trim()) return null;
-    const state = this.service.snapshotRef();
+    const state = readBoardSnapshot(this.service);
     const active = state.contracts?.active.get(task.chainId);
     if (!active || canonicalDigest(active.policyRef) !== canonicalDigest(context.policyRef)) return null;
     const policy = state.contracts?.policies.get(`${active.policyRef.id}:${active.policyRef.revision}`);

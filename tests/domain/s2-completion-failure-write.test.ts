@@ -126,7 +126,7 @@ describe('completion-check write sites carry their own signed fact', () => {
   it('leaves exactly the 6 S0 rows marked keep/undecided on the historical path', () => {
     // The seventh site lived in the legacy execution-gate branch of completeTask;
     // that branch is gone with the v1 gate, so the keep/undecided inventory shrinks.
-    const bare = SOURCE.match(/this\.emit\(this\.blockedEvent\(t, reason\)\)/g) ?? [];
+    const bare = SOURCE.match(/this\.emit\(this\.blockedEvent\(t, (?:reason|error\.message)\)\)/g) ?? [];
     expect(bare).toHaveLength(6);
   });
 });

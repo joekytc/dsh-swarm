@@ -1,6 +1,6 @@
 import { EventWaker } from './event-waker.js';
 import { Watchdog } from './watchdog.js';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { type KanbanService } from '../domain/kanban-service.js';
 import { type RuntimeIdentity } from '../domain/runtime-execution.js';
 export interface DispatcherDeps {
     kanban: KanbanService;

@@ -5,7 +5,7 @@ import { ChainStallWatchdog } from './stall-watchdog.js';
 import { logToFile } from './dispatcher-log.js';
 import { reconcileOrphanRunningTasks } from './reconcile.js';
 import { verificationDeliveryDue } from './verification-delivery.js';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { readBoardSnapshotAsync, type KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';
 import { RuntimeRetryDeferred } from '../domain/runtime-projection.js';
@@ -193,7 +193,7 @@ export class Dispatcher {
     this.inFlight = true;
     const generation = this.purgeGeneration;
     try {
-      const state = await this.kanban.snapshot();
+      const state = await readBoardSnapshotAsync(this.kanban);
       if (generation !== this.purgeGeneration) return;
       await this.ensureCursors(state);
       if (generation !== this.purgeGeneration) {
@@ -354,7 +354,7 @@ export class Dispatcher {
   }
 
   private async runV2Task(taskId: string, generation: number): Promise<void> {
-    let state = await this.kanban.snapshot();
+    let state = await readBoardSnapshotAsync(this.kanban);
     if (generation !== this.purgeGeneration) return;
     const task = state.tasks.get(taskId);
     if (!task || (task.status !== 'todo' && task.status !== 'ready')) return;
@@ -363,7 +363,7 @@ export class Dispatcher {
     let current = state.runtime.currentByTarget.get(key);
     if (!current) {
       await this.kanban.openRuntimeRound(target);
-      state = await this.kanban.snapshot();
+      state = await readBoardSnapshotAsync(this.kanban);
       if (generation !== this.purgeGeneration) return;
       current = state.runtime.currentByTarget.get(key);
     }
@@ -403,7 +403,7 @@ export class Dispatcher {
     this.purgeGeneration++;
     this.purgesInFlight++;
     try {
-      const state = await this.kanban.snapshot();
+      const state = await readBoardSnapshotAsync(this.kanban);
       await this.ensureCursors(state);
       const maxSeq = state.events.length > 0 ? state.events[state.events.length - 1]!.seq : -1;
       for (const [chainId, cursor] of [...this.chainCursors.entries()]) {

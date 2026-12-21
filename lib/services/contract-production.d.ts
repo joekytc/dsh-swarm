@@ -1,5 +1,5 @@
 import type { ContractArtifactStore, ContractExecution, RunRecord } from '../domain/execution-contract.js';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { type KanbanService } from '../domain/kanban-service.js';
 import { type ManagedContractExecution } from './contract-execution.js';
 export interface ContractProductionInput {
     taskId: string;

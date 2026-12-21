@@ -8228,3 +8228,20 @@ export class KanbanService {
       (opts.status === undefined || t.status === opts.status));
   }
 }
+
+export interface BoardSnapshotSource {
+  snapshotSync(): BoardState;
+  snapshotRef?(): BoardState;
+}
+
+/** Read the current projection without cloning when a read-only view is available. */
+export function readBoardSnapshot(service: BoardSnapshotSource): BoardState {
+  return typeof service.snapshotRef === 'function' ? service.snapshotRef() : service.snapshotSync();
+}
+
+/** Async variant for callers whose test doubles only expose snapshot(). */
+export function readBoardSnapshotAsync(
+  service: { snapshot(): Promise<BoardState>; snapshotRef?(): BoardState },
+): Promise<BoardState> {
+  return typeof service.snapshotRef === 'function' ? Promise.resolve(service.snapshotRef()) : service.snapshot();
+}
