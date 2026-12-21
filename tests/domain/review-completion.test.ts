@@ -14,6 +14,10 @@ import { countReviewReworks, nextContractAction, type ChainOrchestration } from 
 import { handleReviewCompletion } from '../../src/dispatcher/review-convergence.js';
 import { MemoryReviewArtifacts } from '../helpers/contract-review-completion-fixture.js';
 import { reviewTask, taskCreatedEvent } from '../helpers/contract-review-flow-fixture.js';
+import { quiescenceHostStub } from '../helpers/v2-admission-fixture.js';
+import { runtimeControlFor } from '../../src/services/runtime-control.js';
+import { selectFinalDParent } from '../../src/domain/w3-parent-selection.js';
+import { currentReviewEvents } from '../../src/domain/runtime-review-conclusion-condition.js';
 
 const fixtures: ReviewCompletionFixture[] = [];
 
@@ -28,6 +32,87 @@ async function fixture(options?: Parameters<typeof reviewCompletionFixture>[0]) 
 }
 
 describe('T09 production DT review completion', () => {
+  it('replaces only a verified void provisional review and preserves final review replay', async () => {
+    const f = await fixture({ runtimePhaseReceipts: true, phaseReady: true, claimDt: false, reviewBlockRecovery: true });
+    const target = { kind: 'task' as const, chainId: f.chainId, taskId: f.dt.id };
+    const round = await f.service.openRuntimeRound(target);
+    const identity = await f.service.reserveRuntimeAttempt(target, round.id);
+    const finalHandoff = f.accepted();
+    await f.service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      reviewTarget: finalHandoff.metadata.review_evidence.target,
+    });
+    const provisional = f.accepted({ acceptance: 'method-revision-required', verdict: null,
+      issues: [{ severity: 'medium', title: 'Missing evidence', resolved: false, basis: 'target-a', problem: 'Inspect the output.' }] });
+    const artifact = await f.artifacts.putJson(provisional.metadata.review_evidence);
+    await f.service.appendContractEvent({ type: 'contract/review-recorded', chainId: f.chainId,
+      review: { reviewTaskId: f.dt.id, target: finalHandoff.metadata.review_evidence.target,
+        result: artifact, reasonKind: 'method-revision' } }, f.dt.id);
+    await f.service.blockTask(f.dt.id, 'contract-v2 method-revision-required: provisional conclusion', 'system');
+    await f.service.settleRuntimeAttempt(identity, 'failure', [], {
+      code: 'task-blocked', category: 'unknown', detail: 'Review was blocked.',
+    });
+    const blocked = f.service.snapshotSync().tasks.get(f.dt.id)!;
+    const agent = { id: identity.sessionId, status: 'running', cancel() { this.status = 'idle'; },
+      whenIdle: async () => undefined };
+    const host = { ...quiescenceHostStub(), agents: { get: () => agent, list: () => [agent], isOwnedBy: () => false } };
+    const released = await runtimeControlFor(f.service).applyBlockedDispositionFromBoard({
+      requestId: 'void-provisional-review', taskId: f.dt.id, expectedBlockEpochId: blocked.blockedEpochId!,
+      disposition: 'continue', reason: 'The provisional review is invalid under the current rules.',
+    }, 'test-peer', host);
+    expect(released).toMatchObject({ ok: true });
+    expect(f.service.snapshotSync().contracts!.reviews.has(f.dt.id)).toBe(false);
+    if (!released.ok) throw new Error('review continuation failed');
+    const resumed = await f.service.reserveRuntimeAttempt(target, released.roundId);
+    await f.service.activateRuntimeAttempt(resumed, 2, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+      reviewTarget: finalHandoff.metadata.review_evidence.target,
+    });
+    await expect(f.service.completeTask(f.dt.id, finalHandoff, 'dt', { boundTaskId: f.dt.id }))
+      .resolves.toMatchObject({ status: 'done' });
+    const state = f.service.snapshotSync();
+    expect(state.contracts!.reviews.get(f.dt.id)).toMatchObject({ reasonKind: 'accepted' });
+    expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'contract/review-recorded')).toHaveLength(2);
+    expect(state.events.filter(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toHaveLength(1);
+    expect(selectFinalDParent(state, f.chainId)).toMatchObject({ ok: true, finalD: { id: f.d.id } });
+    expect(countReviewReworks(state.events, f.chainId, 'dt')).toBe(0);
+    expect(nextContractAction({ board: state, cursor: { chainId: f.chainId, phase: 'dt', sessionId: null,
+      waitingOn: null } }, f.chainId)).toMatchObject({ kind: 'coordinate', reason: 'review-accepted', nextPhase: 'w3' });
+    const voided = state.events.find(event => event.taskId === f.dt.id && event.kind === 'task/unblocked')!;
+    const receipt = voided.payload['runtimeDisposition'] as Record<string, unknown>;
+    const condition = receipt['condition'] as { binding: Record<string, unknown> };
+    const forged = { ...state, events: state.events.map(event => event === voided ? { ...event, payload: {
+      ...event.payload, runtimeDisposition: { ...receipt, condition: { ...condition,
+        binding: { ...condition.binding, reasonDigest: '0'.repeat(64) } } },
+    } } : event) };
+    expect(selectFinalDParent(forged, f.chainId)).toMatchObject({ ok: false });
+    expect(nextContractAction({ board: forged, cursor: { chainId: f.chainId, phase: 'dt', sessionId: null,
+      waitingOn: null } }, f.chainId)).not.toMatchObject({ reason: 'review-accepted' });
+    const forgedReceipt = { ...state, events: state.events.map(event => event === voided ? { ...event, payload: {
+      ...event.payload, runtimeDisposition: { ...receipt, quiescenceDigest: '0'.repeat(64) },
+    } } : event) };
+    expect(selectFinalDParent(forgedReceipt, f.chainId)).toMatchObject({ ok: false });
+    const lateReplay = [...state.events, { ...voided, seq: state.events.at(-1)!.seq + 1 }];
+    const currentEvents = currentReviewEvents(lateReplay, f.chainId, f.dt.id);
+    expect(currentEvents.some(event => event.taskId === f.dt.id && event.kind === 'review/passed')).toBe(true);
+    expect(currentEvents.some(event => event.taskId === f.dt.id && event.kind === 'task/completed')).toBe(true);
+    expect(currentEvents.filter(event => event.taskId === f.dt.id && event.kind === 'contract/review-recorded'))
+      .toHaveLength(1);
+    for (const kind of ['review/gave-up', 'review/waived'] as const) {
+      const terminalBeforeVoid = state.events.flatMap(event => event === voided
+        ? [{ ...event, kind, payload: {} }, event] : [event]);
+      expect(selectFinalDParent({ ...state, events: terminalBeforeVoid }, f.chainId)).toMatchObject({ ok: false });
+    }
+    const originalReview = state.events.find(event => event.taskId === f.dt.id && event.kind === 'contract/review-recorded')!;
+    const reviewAfterBlock = state.events.flatMap(event => event === voided
+      ? [{ ...originalReview, seq: event.seq - 0.5 }, event] : [event]);
+    expect(selectFinalDParent({ ...state, events: reviewAfterBlock }, f.chainId)).toMatchObject({ ok: false });
+    const restarted = new KanbanService(new FileEventStore(f.eventDir));
+    await expect(restarted.completeTask(f.dt.id, finalHandoff, 'dt', { boundTaskId: f.dt.id }))
+      .resolves.toMatchObject({ status: 'done' });
+    await expect(restarted.completeTask(f.dt.id, { ...finalHandoff, summary: 'different' }, 'dt', { boundTaskId: f.dt.id }))
+      .rejects.toThrow(/different delivery request/);
+  });
   it('reviews one delivery commit when automated items use different input sets', async () => {
     const f = await fixture();
     const state = f.service.snapshotSync();

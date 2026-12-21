@@ -539,6 +539,58 @@ describe('KanbanService runtime lifecycle', () => {
     expect(store.readAllSync().some(event => event.taskId === task.id && event.kind === 'task/unblocked')).toBe(true);
   });
 
+  it('releases the exact legacy evidence-change blocker through the same void-review path', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id,
+      'contract-v2 active references or GREEN evidence changed before completed', 'system');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const released = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'legacy-review-conclusion-void', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'The recorded review conclusion was void under the current rules.',
+    }, 'authenticated-board-peer', host);
+    expect(released).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+    expect(store.readAllSync().some(event => event.taskId === task.id && event.kind === 'task/unblocked')).toBe(true);
+    const replay = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'legacy-review-conclusion-void', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'The recorded review conclusion was void under the current rules.',
+    }, 'authenticated-board-peer', host);
+    expect(replay).toMatchObject({ ok: true, disposition: 'continue', roundId: released.ok ? released.roundId : '' });
+  });
+
+  it('keeps near matches of the legacy evidence-change blocker fail-closed', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    const changed = 'contract-v2 active references or GREEN evidence changed before completed';
+    await service.blockTask(task.id, changed + ' (stale copy)', 'system');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const refused = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'near-match-review-blocker', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'A different blocker must not reuse the void-review proof.',
+    }, 'authenticated-board-peer', host);
+    expect(refused).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+  });
+
   it('keeps a method-revision blocker that still carries a legal revision request', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

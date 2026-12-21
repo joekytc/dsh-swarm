@@ -10,6 +10,7 @@ import { evaluatePtRisk } from '../domain/contract-policy.js';
 import { selectFinalDParent } from '../domain/w3-parent-selection.js';
 import { validatePlanReviewResult } from '../domain/review-result-validation.js';
 import { acceptanceAppliesTo, humanAcceptanceScenariosOf } from '../domain/human-acceptance.js';
+import { currentReviewEvents, isTerminalReviewKind } from '../domain/runtime-review-conclusion-condition.js';
 
 export type VPhase = 'p' | 'pt' | 'w2' | 'd' | 'dt' | 'w3' | 'summary';
 
@@ -79,9 +80,6 @@ const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 const REF_KEYS = ['id', 'revision', 'digest'];
 const ARTIFACT_REF_KEYS = ['path', 'sha256', 'mediaType', 'complete'];
 const CONTRACT_REVIEW_KEYS = ['reviewTaskId', 'target', 'result', 'reasonKind'];
-const TERMINAL_REVIEW_KINDS = new Set<ReviewTerminalKind>([
-  'review/passed', 'review/failed', 'review/gave-up', 'review/waived',
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -204,7 +202,7 @@ function terminalReviewOf(
   expectedTargetTaskId: string,
 ): ReviewTerminalKind | null {
   const terminalEvents = events.filter(event => event.chainId === chainId && event.taskId === reviewTaskId
-    && TERMINAL_REVIEW_KINDS.has(event.kind as ReviewTerminalKind));
+    && isTerminalReviewKind(event.kind));
   if (terminalEvents.length === 0) return null;
   let terminalKind: ReviewTerminalKind | undefined;
   for (const event of terminalEvents) {
@@ -223,7 +221,7 @@ function boundContractReviewOf(
   reviewTaskId: string,
   requireTerminal = true,
 ): BoundContractReview | null {
-  const candidates = events.filter(event => {
+  const candidates = currentReviewEvents(events, chainId, reviewTaskId).filter(event => {
     if (event.chainId !== chainId || event.kind !== 'contract/review-recorded') return false;
     const payloadReview = isRecord(event.payload) && isRecord(event.payload['review']) ? event.payload['review'] : null;
     return event.taskId === reviewTaskId || payloadReview?.['reviewTaskId'] === reviewTaskId;

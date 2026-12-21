@@ -9,6 +9,8 @@
  * classification all read it instead of repeating their own patterns.
  */
 
+import { isReviewConclusionVoidBlockReason } from './runtime-review-conclusion-condition.js';
+
 export type BlockRecoveryKind =
   | 'runtime-stale-reclaimed'
   | 'runtime-environment-continue-requested'
@@ -28,7 +30,7 @@ export function classifyBlockRecovery(reason: string, author: string): BlockReco
   if (reason.startsWith('stale-reclaim:')) return 'runtime-stale-reclaimed';
   if (/^(runner-interrupted|model-unavailable):/.test(reason)) return 'runtime-environment-continue-requested';
   if (/^checklist-/.test(reason)) return 'runtime-checklist-recheck-resolved';
-  if (/^contract-v2 method-revision-required:/.test(reason)) return 'runtime-review-conclusion-void';
+  if (isReviewConclusionVoidBlockReason(reason)) return 'runtime-review-conclusion-void';
   // A retry or gate budget is a finite window the human may renew; the
   // release opens the next window instead of bypassing the quality gate.
   if (BUDGET_REASON.test(reason) || GATE_BOUNCED_REASON.test(reason)) return 'runtime-budget-window-release';

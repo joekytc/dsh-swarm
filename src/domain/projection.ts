@@ -24,7 +24,7 @@ import { matchesPersistedOcrCondition } from './runtime-ocr-condition.js';
 import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition.js';
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
-import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
+import { isTerminalReviewKind, matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
 import {
   matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
 } from './runtime-author-release-condition.js';
@@ -770,7 +770,24 @@ export function applyTo(state: BoardState, ev: KanbanEvent): BoardState {
       if (ev.kind === 'task/unblocked') {
         const currentBlock = [...state.events].reverse().find(prior => prior.taskId === ev.taskId && prior.kind === 'task/blocked');
         if (currentBlock && isRecord(currentBlock.payload) && isRecord(currentBlock.payload['blockEpoch'])) {
-          validateBlockedDispositionReceipt(state, ev, t, currentBlock);
+          const receipt = validateBlockedDispositionReceipt(state, ev, t, currentBlock);
+          if (receipt.condition?.kind === 'runtime-review-conclusion-void' && state.contracts) {
+            const prior = state.contracts.reviews.get(t.id);
+            const terminal = state.events.some(event => event.chainId === t.chainId && event.taskId === t.id
+              && (event.kind === 'task/completed' || isTerminalReviewKind(event.kind)));
+            const priorEvent = state.events.findLast(event => event.chainId === t.chainId && event.taskId === t.id
+              && event.kind === 'contract/review-recorded');
+            if (prior && (prior.reasonKind !== 'method-revision' || terminal || !priorEvent
+              || state.events.indexOf(priorEvent) >= state.events.indexOf(currentBlock)
+              || canonicalDigest(priorEvent.payload['review']) !== canonicalDigest(prior))) {
+              throw new Error('projection: void review condition conflicts with a terminal review');
+            }
+            if (prior) {
+              const reviews = new Map(state.contracts.reviews);
+              reviews.delete(t.id);
+              next.contracts = { ...state.contracts, reviews };
+            }
+          }
           updated.blockedEpochId = null;
           // New V2 recovery opens a fresh runtime round, but does not reset the task's quality budget.
           updated.attempts = t.attempts;

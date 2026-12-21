@@ -120,6 +120,7 @@ export async function reviewCompletionFixture(options: {
   capabilities?: CapabilitySnapshot;
   /** Leave the DT card in `todo` so a runner can dispatch it as a first card. */
   claimDt?: boolean;
+  reviewBlockRecovery?: boolean;
   /** Add one mandatory docs-only target for human acceptance gate tests. */
   humanAcceptance?: boolean;
 } = {}): Promise<ReviewCompletionFixture> {
@@ -267,7 +268,9 @@ export async function reviewCompletionFixture(options: {
     if (options.runtimePhaseReceipts) {
       await store.append({
         chainId: base.chainId, taskId: null, kind: 'runtime/adopted', author: 'system', at: 2,
-        payload: { version: 1, policySnapshot: DEFAULT_RUNTIME_POLICY },
+        payload: { version: 1, policySnapshot: options.reviewBlockRecovery
+          ? { ...DEFAULT_RUNTIME_POLICY, blockedDispositionVersion: 1, blockedConditionVersion: 1 }
+          : DEFAULT_RUNTIME_POLICY },
       });
       runtimePhaseService = new KanbanService(
         new FileEventStore(dir), undefined, undefined,
@@ -533,30 +536,32 @@ export async function reviewCompletionFixture(options: {
   };
   await appendRun();
   if (options.completeD !== false) {
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/blocked',
-      payload: { reason: 'fixture history' },
-      author: 'system',
-      at: 8,
-    });
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/unblocked',
-      payload: { reason: 'fixture history' },
-      author: 'human',
-      at: 9,
-    });
-    await store.append({
-      chainId: base.chainId,
-      taskId: d.id,
-      kind: 'task/claimed',
-      payload: {},
-      author: 'system',
-      at: 10,
-    });
+    if (!options.reviewBlockRecovery) {
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/blocked',
+        payload: { reason: 'fixture history' },
+        author: 'system',
+        at: 8,
+      });
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/unblocked',
+        payload: { reason: 'fixture history' },
+        author: 'human',
+        at: 9,
+      });
+      await store.append({
+        chainId: base.chainId,
+        taskId: d.id,
+        kind: 'task/claimed',
+        payload: {},
+        author: 'system',
+        at: 10,
+      });
+    }
     await store.append({
       chainId: base.chainId,
       taskId: d.id,
