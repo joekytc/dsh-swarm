@@ -376,6 +376,7 @@ export class KanbanProvider extends Service {
     if (!anchor?.worktreeDir || !anchor.branch) {
       return { ok: false, kind: 'needs-evidence', code: 'delivery-anchor-unavailable', evidenceRefs: [], nextAction: 'Restore the current D delivery anchor before requesting verification' };
     }
+    await this.closeInterruptedGreenRuns(input.task, input.sessionId, anchor.worktreeDir);
     const context: GateV2HookContext = {
       protocol: 2,
       taskId: input.task.id,
@@ -453,6 +454,39 @@ export class KanbanProvider extends Service {
       } as unknown as import('@deepseek-ai/dsh-util-values').JsonValue;
     }
     return { ok: true, items, remainingItemIds: [], completeEligible: true, nextAction: 'All automated items are satisfied. Attach returned runId values as greenRunRef and call kanban_complete.' };
+  }
+
+  /**
+   * Close pending GREEN requests whose host execution was interrupted and
+   * whose result observation is no longer reachable. The closed run is
+   * recorded as unknown and never certifies anything; the caller still has to
+   * produce fresh evidence through a new controlled verification run.
+   */
+  private async closeInterruptedGreenRuns(task: Task, sessionId: string, agentCwd: string): Promise<void> {
+    const state = readBoardSnapshot(this.service);
+    const contracts = state.contracts;
+    if (!contracts) return;
+    const settled = new Set([...contracts.assessments.values()]
+      .filter(assessment => assessment.producer === 'system-adapter')
+      .map(assessment => contracts.runs.get(assessment.runId)?.requestId)
+      .filter((value): value is string => typeof value === 'string'));
+    const targets = [...contracts.pendingRuns.values()].filter(pending =>
+      pending.request.request.origin === 'd-gate'
+      && pending.request.request.taskId === task.id
+      && pending.request.request.chainId === task.chainId
+      && !settled.has(pending.request.request.requestId));
+    for (const pending of targets) {
+      const execution = await this.contractExecutionForTool({
+        taskId: task.id, sessionId, agentCwd, action: 'd-gate',
+      });
+      try {
+        await execution.closeInterruptedRun(pending.request.request);
+      } catch {
+        // Keep fail-closed: prepareGreenBatch still reports the unresolved request.
+      } finally {
+        await execution.dispose();
+      }
+    }
   }
 
   private async prepareGreenBatch(

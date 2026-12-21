@@ -1663,6 +1663,127 @@ describe('ContractExecution', () => {
     expect(fixture.index.runs.has('unbound-reconciled-run')).toBe(false);
   });
 
+  it('closes an interrupted pending run without host observation as unknown and never certifies it', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-closed', attemptId: 'attempt-closed', sessionId: 'session-d',
+        },
+      },
+    });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.closeInterruptedRun(fixture.request);
+    if (!result.ok) throw new Error(`unexpected close failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(fixture.trace).not.toContain('execute');
+    expect(fixture.trace.filter(entry => entry === 'contract/run-reconciled')).toHaveLength(1);
+    expect(result.value.process.infrastructureError).toMatch(/host result observation is unavailable/);
+    expect(assessmentFor(fixture, result.value.id)).toMatchObject({
+      category: 'unknown', failureObligationIds: [], caseCount: null,
+    });
+    expect(fixture.index.failureLedger.size).toBe(0);
+    expect(fixture.events.find(event => event.type === 'contract/run-reconciled')).toMatchObject({
+      reconciliation: { source: 'host-observation-lost' },
+    });
+
+    const again = await execution.closeInterruptedRun(fixture.request);
+    expect(again).toMatchObject({ ok: false, kind: 'correctable', code: 'reconciliation-target-unavailable' });
+    expect(fixture.trace.filter(entry => entry === 'contract/run-reconciled')).toHaveLength(1);
+  });
+
+  it('marks a running pending run interrupted before recording the lost-observation closure', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('running');
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-closed', attemptId: 'attempt-closed', sessionId: 'session-d',
+        },
+      },
+    });
+    const execution = await createExecution(fixture);
+
+    const result = await execution.closeInterruptedRun(fixture.request);
+    if (!result.ok) throw new Error(`unexpected close failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(fixture.trace).toContain('contract/run-checkpoint:interrupted');
+    expect(fixture.trace.indexOf('contract/run-checkpoint:interrupted'))
+      .toBeLessThan(fixture.trace.indexOf('contract/run-reconciled'));
+    expect(fixture.trace).not.toContain('execute');
+  });
+
+  it('refuses to close an interrupted run without runtime identity or a persisted window binding', async () => {
+    const missingIdentity = createContractExecutionFixture();
+    missingIdentity.seedPendingRun('interrupted');
+    const execution = await createExecution(missingIdentity);
+    expect(await execution.closeInterruptedRun(missingIdentity.request)).toMatchObject({
+      ok: false, kind: 'needs-evidence', code: 'reconciliation-runtime-identity-unavailable',
+    });
+    expect(missingIdentity.trace).not.toContain('contract/run-reconciled');
+
+    const missingWindow = createContractExecutionFixture();
+    missingWindow.seedPendingRun('interrupted');
+    missingWindow.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: missingWindow.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: missingWindow.request.chainId, taskId: missingWindow.request.taskId },
+          roundId: 'round-closed', attemptId: 'attempt-closed', sessionId: 'session-d',
+        },
+      },
+    });
+    missingWindow.setReconciliationWindowIds(null);
+    const blocked = await createExecution(missingWindow);
+    expect(await blocked.closeInterruptedRun(missingWindow.request)).toMatchObject({
+      ok: false, kind: 'needs-evidence', code: 'reconciliation-runtime-binding-unavailable',
+    });
+    expect(missingWindow.trace).not.toContain('contract/run-reconciled');
+  });
+
+  it('reconciles through the original persisted binding identity when the task continues on a new attempt', async () => {
+    const fixture = createContractExecutionFixture();
+    fixture.seedPendingRun('interrupted');
+    const original = {
+      target: { kind: 'task' as const, chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+      roundId: 'round-old', attemptId: 'attempt-old', sessionId: 'session-d',
+    };
+    fixture.setTrustedEntry({
+      action: 'd-gate',
+      caller: {
+        taskId: fixture.request.taskId, sessionId: 'session-d', role: 'd',
+        runtimeIdentity: {
+          target: { kind: 'task', chainId: fixture.request.chainId, taskId: fixture.request.taskId },
+          roundId: 'round-new', attemptId: 'attempt-new', sessionId: 'session-d',
+        },
+      },
+    });
+    fixture.dependencies.resolveReconciliationIdentity = async () => original;
+    const execution = await createExecution(fixture);
+
+    const result = await execution.reconcileInterruptedRun(fixture.request, {
+      requestId: fixture.request.requestId,
+      runId: 'reconciled-after-continue',
+      source: 'host-result',
+      observedAt: 140,
+      process: { exitCode: 0, signal: null, timedOut: false, aborted: false, infrastructureError: null },
+      stdout: { text: 'custom checks finished', truncated: false },
+      stderr: { text: '', truncated: false },
+    });
+    if (!result.ok) throw new Error(`unexpected reconciliation failure: ${result.kind}:${result.code}: ${result.nextAction}`);
+    expect(fixture.events.find(event => event.type === 'contract/run-reconciled')).toMatchObject({
+      reconciliation: { runtimeIdentity: original },
+    });
+    expect(fixture.guards.at(-1)?.runtimeIdentity).toEqual(original);
+  });
+
   it('dispose 取消自有 AbortSignal、终止并等待当前宿主结果后再返回', async () => {
     const fixture = createContractExecutionFixture();
     const release = fixture.holdResult();

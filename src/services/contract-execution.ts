@@ -69,6 +69,8 @@ export interface ContractExecutionDependencies {
   timeoutMs(item: VerificationItem): Promise<number>;
   resolveRuntimeGreenBudget?(request: RunRequest, identity: RuntimeIdentity, obligationId: string): Promise<{ count: number; limit: number; reservedCount: number } | null>;
   resolveReconciliationWindowIds?(request: RunRequest, identity: RuntimeIdentity): Promise<readonly string[] | null>;
+  /** Resolve the original persisted binding identity for an interrupted run owned by the same task. */
+  resolveReconciliationIdentity?(request: RunRequest, callerIdentity: RuntimeIdentity): Promise<RuntimeIdentity | null>;
   now(): number;
   createId(): string;
 }
@@ -90,6 +92,8 @@ export interface ManagedContractExecution extends ContractExecution {
     stdout: { text: string; truncated: boolean; spillPath?: string };
     stderr: { text: string; truncated: boolean; spillPath?: string };
   }): Promise<OperationResult<RunRecord>>;
+  /** Close a persisted interrupted pending run when its host observation is unavailable; never certifies a result. */
+  closeInterruptedRun(request: RunRequest): Promise<OperationResult<RunRecord>>;
 }
 
 function fail<T = never>(
@@ -429,6 +433,9 @@ function validHostResult(value: unknown): value is Awaited<ReturnType<ShellRunEx
   } catch { return false; }
 }
 
+/** Requests whose host execution is still live in this process; a live run must never be closed as lost. */
+const activeRunRequests = new Set<string>();
+
 class ContractExecutionService implements ManagedContractExecution {
   private closed = false;
   private readonly inFlight = new Map<string, {
@@ -478,8 +485,10 @@ class ContractExecutionService implements ManagedContractExecution {
       return this.runNew(authorizedRequest, signal, actualEntry);
     }).then(result => result).catch(error => fail('technical-fault', 'execution-core-error', [], `Execution core stopped fail-closed: ${errorText(error)}`));
     this.inFlight.set(frozenRequest.requestId, { digest: fingerprint, taskId: frozenRequest.taskId, entry, promise });
+    activeRunRequests.add(frozenRequest.requestId);
     void promise.finally(() => {
       if (this.inFlight.get(frozenRequest.requestId)?.promise === promise) this.inFlight.delete(frozenRequest.requestId);
+      activeRunRequests.delete(frozenRequest.requestId);
     }).catch(() => undefined);
     return promise;
   }
@@ -1004,11 +1013,12 @@ class ContractExecutionService implements ManagedContractExecution {
     catch (error) {
       return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host facts could not be assessed: ${errorText(error)}`);
     }
-    const identity = entry.caller.runtimeIdentity;
-    if (!identity) {
+    const callerIdentity = entry.caller.runtimeIdentity;
+    if (!callerIdentity) {
       return fail('needs-evidence', 'reconciliation-runtime-identity-unavailable', ['runtimeIdentity'],
         'An adopted V2 interrupted run can be reconciled only through its original persisted runtime identity');
     }
+    const identity = await this.deps.resolveReconciliationIdentity?.(request, callerIdentity) ?? callerIdentity;
     const windowIds = await this.deps.resolveReconciliationWindowIds?.(request, identity) ?? null;
     if (!windowIds || (request.origin !== 'dt-recheck' && windowIds.length === 0)) {
       return fail('needs-evidence', 'reconciliation-runtime-binding-unavailable', ['runtimeIdentity'],
@@ -1037,6 +1047,100 @@ class ContractExecutionService implements ManagedContractExecution {
     const assessed: ContractEvent = { type: 'contract/run-assessed', chainId: request.chainId, assessment };
     if (!await this.commit(assessed, guard)) {
       return fail('technical-fault', 'run-assessment-cas-failed', ['assessment'], 'The reconciled run is recorded but requires a controlled assessment retry');
+    }
+    return { ok: true, value: run };
+  }
+
+  async closeInterruptedRun(request: RunRequest): Promise<OperationResult<RunRecord>> {
+    if (this.closed) return fail('technical-fault', 'execution-service-closed', [], 'Recreate the service before settling an interrupted execution');
+    if (!validRequest(request)) return fail('correctable', 'invalid-run-request', ['request'], 'Provide the exact frozen interrupted request');
+    if (activeRunRequests.has(request.requestId)) {
+      return fail('correctable', 'reconciliation-target-active', ['requestId'], 'Wait for the active host execution to settle before closing its request');
+    }
+    const entry = await this.resolveTrustedEntry();
+    const failure = trustedEntryFailure(request, entry);
+    if (failure || !entry) return failure ?? fail('needs-evidence', 'execution-origin-untrusted', ['origin'], 'Settle only from the original trusted host execution identity');
+    const index = await this.deps.getIndex();
+    const pending = index.pendingRuns.get(request.requestId);
+    const item = index.plans.get(`${request.expectedPlanRef.id}:${request.expectedPlanRef.revision}`)?.body.items
+      .find(value => value.id === request.itemId && value.method === 'automated');
+    if (!pending || !item || canonicalDigest(pending.request.request) !== canonicalDigest(request)
+      || [...index.runs.values()].some(value => value.requestId === request.requestId)) {
+      return fail('correctable', 'reconciliation-target-unavailable', ['requestId'], 'Only an exact unresolved pending run may be closed');
+    }
+    const callerIdentity = entry.caller.runtimeIdentity;
+    if (!callerIdentity) {
+      return fail('needs-evidence', 'reconciliation-runtime-identity-unavailable', ['runtimeIdentity'],
+        'An adopted V2 interrupted run can be closed only through its original persisted runtime identity');
+    }
+    const identity = await this.deps.resolveReconciliationIdentity?.(request, callerIdentity) ?? callerIdentity;
+    const windowIds = await this.deps.resolveReconciliationWindowIds?.(request, identity) ?? null;
+    if (!windowIds || (request.origin !== 'dt-recheck' && windowIds.length === 0)) {
+      return fail('needs-evidence', 'reconciliation-runtime-binding-unavailable', ['runtimeIdentity'],
+        'Restore the persisted quality run binding before closing the interrupted execution');
+    }
+    const guard: ContractExecutionCommitGuard = {
+      chainId: request.chainId, taskId: request.taskId, requestId: request.requestId,
+      policyRef: request.expectedPolicyRef, planRef: request.expectedPlanRef,
+      runtimeIdentity: identity,
+    };
+    if (pending.state !== 'interrupted') {
+      if (!await this.commit({
+        type: 'contract/run-checkpoint', chainId: request.chainId,
+        pending: { ...pending, state: 'interrupted' },
+      }, guard)) {
+        return fail('technical-fault', 'run-checkpoint-cas-failed', ['requestId'], 'Preserve the pending run until its interrupted checkpoint can be recorded');
+      }
+    }
+    const runId = this.deps.createId();
+    let stdout: Awaited<ReturnType<ContractExecutionService['archiveOutput']>>;
+    let stderr: Awaited<ReturnType<ContractExecutionService['archiveOutput']>>;
+    try {
+      stdout = await this.archiveOutput(runId, 'stdout', { text: '', truncated: true });
+      stderr = await this.archiveOutput(runId, 'stderr', { text: '', truncated: true });
+    } catch (error) {
+      return fail('technical-fault', 'reconciliation-output-unavailable', ['stdout', 'stderr'], `Host-observation gap could not be durably archived: ${errorText(error)}`);
+    }
+    const now = this.deps.now();
+    const startedAt = Math.max(pending.requestedAt, now - 1);
+    const endedAt = Math.max(now, startedAt);
+    const observedAt = endedAt;
+    const run: RunRecord = {
+      id: runId, requestId: request.requestId, chainId: request.chainId, taskId: request.taskId,
+      sessionId: entry.caller.sessionId,
+      policyRef: request.expectedPolicyRef, planRef: request.expectedPlanRef, itemId: item.id,
+      obligationIds: item.obligationIds, origin: request.origin, argv: pending.request.argv,
+      cwd: pending.request.cwd, before: pending.before, after: pending.before,
+      startedAt, endedAt,
+      process: {
+        exitCode: null, signal: null, timedOut: false, aborted: false,
+        infrastructureError: 'host result observation is unavailable after the execution was interrupted',
+      },
+      stdout: stdout.ref, stderr: stderr.ref,
+    };
+    let assessment: RunAssessment;
+    try {
+      assessment = this.assess(run, 'interrupted', { text: '', truncated: true }, { text: '', truncated: true },
+        pending.request.runner ?? item.runner, item.verificationType, item.argv);
+    } catch (error) {
+      return fail('technical-fault', 'reconciliation-assessment-unavailable', ['assessment'], `Host-observation gap could not be assessed: ${errorText(error)}`);
+    }
+    if (!await this.commit({
+      type: 'contract/run-reconciled', chainId: request.chainId, run,
+      reconciliation: {
+        requestId: request.requestId, runtimeIdentity: identity, windowIds, runId,
+        source: 'host-observation-lost',
+        evidence: [
+          { id: `${runId}:stdout`, kind: 'stdout', artifact: stdout.ref },
+          { id: `${runId}:stderr`, kind: 'stderr', artifact: stderr.ref },
+        ],
+        observedAt,
+      },
+    } as never, guard)) {
+      return fail('correctable', 'reconciliation-conflict', ['reconciliation'], 'Do not rewrite an existing reconciliation with different facts');
+    }
+    if (!await this.commit({ type: 'contract/run-assessed', chainId: request.chainId, assessment }, guard)) {
+      return fail('technical-fault', 'run-assessment-cas-failed', ['assessment'], 'The closed run is recorded but requires a controlled assessment retry');
     }
     return { ok: true, value: run };
   }

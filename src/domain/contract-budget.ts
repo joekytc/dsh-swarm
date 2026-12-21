@@ -2,7 +2,7 @@ import type { ContractIndex, GreenFailureEntry, PendingRunRecord } from './execu
 
 export class UnresolvedGreen extends Error {
   readonly code = 'green-request-unresolved';
-  readonly nextAction = 'Wait for the original GREEN results or reconcile missing host facts and assessments. Do not restart or resubmit while unresolved.';
+  readonly nextAction = 'Call kanban_verify for the affected items to close an interrupted request as unknown and obtain fresh evidence; do not resubmit kanban_complete until every item is satisfied.';
   readonly paths: string[];
   readonly evidenceRefs: string[];
 

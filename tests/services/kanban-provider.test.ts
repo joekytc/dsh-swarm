@@ -455,6 +455,46 @@ describe('per-repository delivery evidence', () => {
     } finally { await f.dispose(); }
   });
 
+  it('closes an interrupted GREEN request as unknown before starting fresh verification', async () => {
+    const fixture = await multiGateFixture(false);
+    try {
+      const { task, context, index, provider, worktreeDir } = fixture;
+      const request = { taskId: task.id, chainId: task.chainId, itemId: 'secondary', origin: 'd-gate' as const,
+        expectedPolicyRef: context.policyRef, expectedPlanRef: context.planRef, requestId: 'interrupted-request', selectedFiles: ['other.test.ts'] };
+      const resolved = { request, argv: ['npm', 'test'], command: 'npm test', cwd: worktreeDir,
+        environmentRef: fixture.fixture.run.stdout, selectedFiles: request.selectedFiles, sourceArtifacts: [] };
+      index.pendingRuns.set(request.requestId, {
+        request: resolved, before: fixture.fixture.code, requestedAt: 1, effectiveTimeoutMs: 1000, state: 'interrupted',
+      });
+      vi.spyOn(provider.service, 'currentGreenFailureBudget').mockReturnValue({ count: 0, limit: 5, reservedCount: 0 });
+      const calls: string[] = [];
+      const closed = vi.fn(async (closedRequest: { requestId: string }) => {
+        calls.push('close:' + closedRequest.requestId);
+        index.pendingRuns.delete(closedRequest.requestId);
+        return { ok: true as const, value: fixture.fixture.run };
+      });
+      const run = vi.fn(async (next: { requestId: string }) => {
+        calls.push('run:' + next.requestId);
+        return { ok: true as const, value: {
+          ...fixture.fixture.run, id: 'fresh-run', requestId: next.requestId,
+          taskId: task.id, chainId: task.chainId, policyRef: context.policyRef, planRef: context.planRef,
+        } };
+      });
+      const dispose = vi.fn(async () => {});
+      vi.spyOn(provider, 'contractExecutionForTool').mockResolvedValue({ closeInterruptedRun: closed, run, dispose } as never);
+
+      const result = await (provider as unknown as {
+        verifyDItems(input: unknown): Promise<{ ok?: boolean; code?: string; items?: Array<{ itemId: string; status: string }> }>;
+      }).verifyDItems({ task, sessionId: task.sessionId, runtimeIdentity: {} as never, itemIds: ['secondary'] });
+
+      expect(closed).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'interrupted-request' }));
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toBe('close:interrupted-request');
+      expect(calls[1]).toMatch(/^run:green-/);
+      expect(result).toMatchObject({ ok: false, code: 'verification-incomplete' });
+    } finally { await fixture.dispose(); }
+  });
+
   it('discovers, keys and reuses GREEN only in the submitted item checkout, keeping DT on primary', async () => {
     const f = await multiGateFixture(false);
     try {

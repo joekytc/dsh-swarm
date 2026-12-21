@@ -216,7 +216,7 @@ export function applyContractEvent(index: ContractIndex, event: ContractEvent): 
    // The pure projection proves event shape and original pending/request binding;
    // the service-side reconciliation entry re-checks current runtime projection identity.
    requireValid(reconciliation.requestId === run.requestId && reconciliation.runId === run.id);
-   requireValid(reconciliation.source === 'host-result'
+   requireValid((reconciliation.source === 'host-result' || reconciliation.source === 'host-observation-lost')
     && Number.isSafeInteger(reconciliation.observedAt)
     && reconciliation.observedAt >= run.startedAt && reconciliation.observedAt <= run.endedAt + 5);
    requireValid(reconciliation.runtimeIdentity.target.kind === 'task');

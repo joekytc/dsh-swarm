@@ -453,6 +453,38 @@ it('records only a matching running intent and preserves completed evidence on r
  } finally { await f.dispose(); }
 });
 
+it('accepts a lost-observation reconciliation source and rejects an unknown source', async () => {
+ const f = contractFixture();
+ try {
+  let index = applyContractEvent(emptyContractIndex(), { type: 'contract/policy-approved', chainId: f.chainId, policy: f.policy, approval: f.index.approvals.get('approval-a')! });
+  index = applyContractEvent(index, { type: 'contract/plan-proposed', chainId: f.chainId, plan: f.plan, producerTaskId: 'p-task' });
+  index = applyContractEvent(index, { type: 'contract/plan-adopted', chainId: f.chainId, planRef: f.plan.ref, expectedPolicyRef: f.policy.ref, expectedPlanRef: null, basisRefs: ['pt-pass'], budgetSnapshot: { 'obligation-a': 3 }, obligationBindings: [{ itemId: f.item.id, obligationIds: f.item.obligationIds, basisRefs: ['approved-obligation'] }] });
+  const request = { request: { requestId: f.run.requestId, chainId: f.chainId, taskId: f.run.taskId, itemId: f.item.id, origin: 'd-gate' as const, expectedPolicyRef: f.policy.ref, expectedPlanRef: f.plan.ref, selectedFiles: [] }, argv: f.run.argv, cwd: f.run.cwd, command: 'npm test', sourceArtifacts: [], selectedFiles: [], environmentRef: f.run.stdout };
+  index = applyContractEvent(index, { type: 'contract/run-requested', chainId: f.chainId, request, before: f.code, requestedAt: 1, effectiveTimeoutMs: 1000 });
+  index = applyContractEvent(index, { type: 'contract/run-checkpoint', chainId: f.chainId, pending: { ...index.pendingRuns.get(f.run.requestId)!, state: 'running' } });
+  const interrupted = applyContractEvent(index, { type: 'contract/run-checkpoint', chainId: f.chainId, pending: { ...index.pendingRuns.get(f.run.requestId)!, state: 'interrupted' } });
+  const runtimeIdentity = { target: { kind: 'task' as const, chainId: f.chainId, taskId: f.run.taskId }, roundId: 'round-a', attemptId: 'attempt-a', sessionId: f.run.sessionId };
+  const event = {
+   type: 'contract/run-reconciled' as const, chainId: f.chainId,
+   run: { ...f.run, startedAt: 1, endedAt: 2 },
+   reconciliation: {
+    requestId: f.run.requestId, runtimeIdentity, windowIds: ['window-a'], runId: f.run.id,
+    source: 'host-observation-lost' as const,
+    evidence: [
+     { id: `${f.run.id}:stdout`, kind: 'stdout' as const, artifact: f.run.stdout },
+     { id: `${f.run.id}:stderr`, kind: 'stderr' as const, artifact: f.run.stderr },
+    ],
+    observedAt: 2,
+   },
+  };
+  const next = applyContractEvent(interrupted, event);
+  expect(next.runs.get(f.run.id)?.id).toBe(f.run.id);
+  expect(() => applyContractEvent(interrupted, {
+   ...event, reconciliation: { ...event.reconciliation, source: 'invented' as never },
+  })).toThrow();
+ } finally { await f.dispose(); }
+});
+
 it('projects immutable assessments without debiting failure budgets', async () => {
  const f = contractFixture();
  try {

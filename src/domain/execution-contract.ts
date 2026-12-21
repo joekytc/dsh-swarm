@@ -340,7 +340,7 @@ export interface RunReconciliation {
   runtimeIdentity: RuntimeIdentity;
   windowIds: readonly string[];
   runId: string;
-  source: 'host-result';
+  source: 'host-result' | 'host-observation-lost';
   evidence: readonly { id: string; kind: 'stdout' | 'stderr'; artifact: ArtifactRef }[];
   observedAt: number;
 }

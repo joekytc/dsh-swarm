@@ -25,6 +25,8 @@ export interface ContractProductionExecution extends ContractExecution {
     verifyCompletionSnapshot(run: RunRecord, signal?: AbortSignal): Promise<boolean>;
     /** Settle an interrupted host execution from trusted facts without rerunning it. */
     reconcileInterruptedRun: ManagedContractExecution['reconcileInterruptedRun'];
+    /** Close an interrupted pending run when host observation is lost; never certifies a result. */
+    closeInterruptedRun: ManagedContractExecution['closeInterruptedRun'];
     dispose(): Promise<void>;
 }
 export declare function createContractProductionExecution(deps: ContractProductionDeps, input: ContractProductionInput): Promise<ContractProductionExecution>;

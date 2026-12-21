@@ -18,7 +18,7 @@ import { canonicalDigest } from '../domain/execution-contract.js';
 import { approvedRepoBindings, canonicalExecutionSourceRefs, repositorySnapshotFiles, resolveContract } from '../domain/contract-policy.js';
 import { emptyContractIndex } from '../domain/contract-projection.js';
 import { parseProjectMethodSourceRef } from '../domain/project-method.js';
-import { deliveryAnchorForRepo, runtimeAttemptKey } from '../domain/runtime-execution.js';
+import { deliveryAnchorForRepo, runtimeAttemptKey, runtimeTargetKey } from '../domain/runtime-execution.js';
 import { resolveDtDeliveryTask } from '../domain/dt-recheck.js';
 import { readBoardSnapshot, type KanbanService } from '../domain/kanban-service.js';
 import type { BoardState, Task } from '../domain/types.js';
@@ -59,6 +59,8 @@ export interface ContractProductionExecution extends ContractExecution {
   verifyCompletionSnapshot(run: RunRecord, signal?: AbortSignal): Promise<boolean>;
   /** Settle an interrupted host execution from trusted facts without rerunning it. */
   reconcileInterruptedRun: ManagedContractExecution['reconcileInterruptedRun'];
+  /** Close an interrupted pending run when host observation is lost; never certifies a result. */
+  closeInterruptedRun: ManagedContractExecution['closeInterruptedRun'];
   dispose(): Promise<void>;
 }
 
@@ -207,6 +209,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async reconcileInterruptedRun() { return fail('needs-evidence', 'artifact-store-unavailable', ['artifacts'], 'Inject a reviewed contract artifact store before reconciling'); },
+      async closeInterruptedRun() { return fail('needs-evidence', 'artifact-store-unavailable', ['artifacts'], 'Inject a reviewed contract artifact store before closing an interrupted execution'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -220,6 +223,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async reconcileInterruptedRun() { return fail('needs-evidence', 'task-binding-unavailable', ['taskId'], 'Restore the authenticated task binding'); },
+      async closeInterruptedRun() { return fail('needs-evidence', 'task-binding-unavailable', ['taskId'], 'Restore the authenticated task binding'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -232,6 +236,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async reconcileInterruptedRun() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
+      async closeInterruptedRun() { return fail('needs-evidence', 'execution-caller-unbound', ['taskId'], 'Resolve the actual host session for this D task'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -243,6 +248,7 @@ export async function createContractProductionExecution(deps: ContractProduction
       async verifyCurrentDeliveryInputs() { return false; },
       async verifyCompletionSnapshot() { return false; },
       async reconcileInterruptedRun() { return fail('correctable', 'contract-v2-required', ['chainId'], 'Use this tool only on an execution-contract-v2 chain'); },
+      async closeInterruptedRun() { return fail('correctable', 'contract-v2-required', ['chainId'], 'Use this tool only on an execution-contract-v2 chain'); },
       async dispose() {},
     } as ContractProductionExecution;
   }
@@ -556,6 +562,17 @@ export async function createContractProductionExecution(deps: ContractProduction
       if (!binding || runtimeAttemptKey(binding.identity) !== runtimeAttemptKey(identity)) return null;
       return 'windowIds' in binding ? [...binding.windowIds] : [];
     },
+    resolveReconciliationIdentity: async (request, callerIdentity) => {
+      const current = readBoardSnapshot(deps.service);
+      const binding = request.origin === 'dt-recheck'
+        ? current.runtime.dtRecheckRunBindings.get(request.requestId)
+        : current.runtime.qualityRunBindings.get(request.requestId);
+      if (!binding || binding.identity.target.kind !== 'task'
+        || binding.identity.target.chainId !== request.chainId
+        || binding.identity.target.taskId !== request.taskId
+        || runtimeTargetKey(binding.identity.target) !== runtimeTargetKey(callerIdentity.target)) return null;
+      return binding.identity;
+    },
     now: () => Date.now(),
     createId: () => `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
   });
@@ -578,6 +595,7 @@ export async function createContractProductionExecution(deps: ContractProduction
     verifyCurrentDeliveryInputs: async (run: RunRecord) => verifyInputs(run, 'delivery'),
     verifyCompletionSnapshot: async (run: RunRecord, signal?: AbortSignal) => verifyInputs(run, 'completion-snapshot', signal),
     reconcileInterruptedRun: (request, observation) => execution.reconcileInterruptedRun(request, observation),
+    closeInterruptedRun: request => execution.closeInterruptedRun(request),
     async dispose() {
       await execution.dispose();
     },

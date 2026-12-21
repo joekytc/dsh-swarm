@@ -58,6 +58,13 @@ export declare class KanbanProvider extends Service {
      */
     installContractToolsForAgent(role: Role, agentCtx: Context, taskId: string, getCaller: GetToolCaller): void;
     private verifyDItems;
+    /**
+     * Close pending GREEN requests whose host execution was interrupted and
+     * whose result observation is no longer reachable. The closed run is
+     * recorded as unknown and never certifies anything; the caller still has to
+     * produce fresh evidence through a new controlled verification run.
+     */
+    private closeInterruptedGreenRuns;
     private prepareGreenBatch;
     private evaluateGateV2;
     /**

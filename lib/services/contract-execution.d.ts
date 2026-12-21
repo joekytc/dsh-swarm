@@ -70,6 +70,8 @@ export interface ContractExecutionDependencies {
         reservedCount: number;
     } | null>;
     resolveReconciliationWindowIds?(request: RunRequest, identity: RuntimeIdentity): Promise<readonly string[] | null>;
+    /** Resolve the original persisted binding identity for an interrupted run owned by the same task. */
+    resolveReconciliationIdentity?(request: RunRequest, callerIdentity: RuntimeIdentity): Promise<RuntimeIdentity | null>;
     now(): number;
     createId(): string;
 }
@@ -100,6 +102,8 @@ export interface ManagedContractExecution extends ContractExecution {
             spillPath?: string;
         };
     }): Promise<OperationResult<RunRecord>>;
+    /** Close a persisted interrupted pending run when its host observation is unavailable; never certifies a result. */
+    closeInterruptedRun(request: RunRequest): Promise<OperationResult<RunRecord>>;
 }
 export { executionArgv } from '../domain/contract-policy.js';
 /** Serialize argv to the host's documented bash command string without exposing shell metacharacters. */
