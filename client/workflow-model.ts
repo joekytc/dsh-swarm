@@ -1050,6 +1050,14 @@ export interface TaskAttention {
   waitingFor: 'system' | 'upstream' | 'human' | null;
 }
 
+export function compactInterruptionReason(reason: string): string {
+  const value = reason.replace(/\s+/g, ' ').trim();
+  if (/closeout-missing|returned idle without a task completion/i.test(value)) return '会话中断，未提交完成结果';
+  if (/green-verification-required|runtime-unavailable|verification.*required/i.test(value)) return '运行中断，尚未取得完整验证证据';
+  if (!value) return '运行会话已中断';
+  return value.length > 96 ? `${value.slice(0, 93)}…` : value;
+}
+
 const HUMAN_DECISION_REASON = /(?:stall-watchdog|create-failed|config-error|model-unavailable|plan-revision|method-revision|gave_up|gate bounced|green-limit|rework-limit|(?:retry|rework|failure|tool|attempt|guard|budget|infra-retry)[-_ ]?(?:exhausted|limit)|(?:重试|返工|失败|工具|预算|护栏)(?:已)?耗尽|(?:达到|超过)(?:重试|返工|预算|护栏)?上限|exhaust(?:ed|ion)|耗尽|approval|authorization|budget|预算|审批|豁免|waiv(?:e|ed|er)|requires?\s+(?:approval|authorization))/i;
 const AUTH_DECISION_REASON = /(permission[-_ ]?denied|unauthori[sz]ed|未授权)/i;
 const AUTH_RECOVERY_REASON = /(?:unauthori[sz]ed|permission[-_ ]?denied|未授权).{0,80}(?:retry|retri|recover|恢复|重试)/i;
@@ -1299,7 +1307,10 @@ export function taskProgressLabel(
   if (task.status === 'done') return '卡片已完成';
   if (task.status === 'archived') return '已归档';
   if (task.status === 'interrupted' || task.status === 'blocked' || task.status === 'failed') {
-    return progressLabelOfAttention(taskAttentionOf(task, events, runtime).kind, statusLabelOf(task.status));
+    const attention = taskAttentionOf(task, events, runtime);
+    if (task.status === 'interrupted' && attention.kind === 'system'
+      && runtime?.actions.some(action => action.kind === 'continue')) return '中断';
+    return progressLabelOfAttention(attention.kind, statusLabelOf(task.status));
   }
   return statusLabelOf(task.status);
 }
@@ -1317,6 +1328,7 @@ const AUDIT_OPTION = '确认产物归属，解除最终汇报阻塞';
 const BUDGET_OPTION = '决定是否追加有限的验证失败预算，或收窄范围';
 const REWORK_OPTION = '决定是否授予新的返工窗口，或停止返工';
 const REVISION_OPTION = '在 Ask Me 中批准或拒绝当前修订候选';
+const REVISION_FOLLOWUP_OPTION = '等待 D 通过受控修订路径提交候选后再决定';
 const AUTHORIZATION_OPTION = '授予或拒绝所需权限';
 const QUALITY_OPTION = '决定接受现状、调整范围或停止交付';
 const EXHAUSTED_OPTION = '决定是否追加恢复窗口、调整范围或停止';
@@ -1468,11 +1480,15 @@ export function taskDecisionOf(
   events: readonly KanbanEvent[],
   attention: TaskAttention,
   runtime: RuntimeView | null,
+  revisionCandidates?: readonly unknown[],
 ): DecisionView | null {
   if (attention.kind === 'human-decision') {
     const failure = taskFailurePayloadOf(task, events);
     const reason = (attention.reason || failure.reason).trim();
     const category = decisionCategoryOf(reason, task.status, runtime, 'executing', failure.category);
+    const candidates = revisionCandidates ?? events.filter(event =>
+      event.kind === 'contract/revision-requested' && event.taskId === task.id
+      && event.payload['candidate'] !== undefined);
     const diagnostic = reason || null;
     let fact = reason || '当前任务需要你做出业务决定。';
     if (category === 'budget') {
@@ -1487,12 +1503,21 @@ export function taskDecisionOf(
       const role = roleRef ? roleRef.toUpperCase() : '评审';
       fact = reason || `${role} 返工次数已达上限，需要你决定是否授予新的有限返工窗口。`;
     }
-    return decisionViewOf({
+    const view = decisionViewOf({
       category,
       fact,
       diagnostic,
       options: decisionOptionsOf(category),
     });
+    if (category === 'plan-revision' && candidates.length === 0) {
+      return {
+        ...view,
+        options: [REVISION_FOLLOWUP_OPTION],
+        suggestion: '当前没有可批准的修订候选；先由 D 通过受控修订路径提交候选。',
+        consequence: '不决定时，当前任务保持阻塞，不会使用未批准的计划或方法。',
+      };
+    }
+    return view;
   }
   return null;
 }

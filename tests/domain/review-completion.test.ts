@@ -373,6 +373,15 @@ describe('T09 production DT review completion', () => {
       acceptance,
       verdict,
       evidenceRefs: acceptance === 'needs-evidence' ? [] : ['run:run-review-1'],
+      issues: acceptance === 'method-revision-required' ? [{
+        severity: 'high',
+        title: 'Approved verification method cannot decide the delivered object',
+        resolved: false,
+        location: 'src/domain/example.ts:12',
+        basis: 'target-a',
+        problem: 'The accepted verification method cannot decide this approved target.',
+        refs: ['target-a'],
+      }] : [],
     });
     if (acceptance === 'needs-evidence') {
       delete (payload.metadata as Record<string, unknown>)['reviewMode'];

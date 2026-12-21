@@ -64,12 +64,33 @@ describe('T09 pure review result core', () => {
       ['accepted-with-approved-gaps', 'pass'],
       ['rejected', 'fail'],
       ['needs-evidence', null],
-      ['method-revision-required', null],
     ];
     for (const [acceptance, verdict] of allowed) {
       const gaps = acceptance === 'accepted' ? [] : review.gaps;
       expect(reviewEvidenceApi.validateContractReviewResult({ ...review, gaps, acceptance, verdict }, fixture.currentTarget).ok).toBe(true);
     }
+    const methodRevision = {
+      ...review,
+      acceptance: 'method-revision-required' as const,
+      verdict: null,
+      evidenceRefs: [...review.evidenceRefs],
+      gaps: [...review.gaps],
+      issues: [{
+        severity: 'high' as const,
+        title: 'Approved plan cannot evaluate the delivered object',
+        resolved: false,
+        location: 'src/domain/example.ts:12',
+        basis: fixture.approvedRequirementRefs[0]!,
+        problem: 'The accepted verification method cannot decide this approved target.',
+        refs: [fixture.approvedRequirementRefs[0]!],
+      }],
+    };
+    expect(reviewEvidenceApi.validateContractReviewResult(methodRevision, fixture.currentTarget).ok).toBe(true);
+    expect(reviewEvidenceApi.validateContractReviewResult({ ...methodRevision, issues: [] }, fixture.currentTarget).ok).toBe(false);
+    expect(reviewEvidenceApi.validateContractReviewResult({
+      ...methodRevision,
+      issues: [{ ...methodRevision.issues[0]!, severity: 'medium' as const }],
+    }, fixture.currentTarget).ok).toBe(false);
     for (const [acceptance, verdict] of [
       ['accepted', 'fail'], ['accepted', null],
       ['accepted-with-approved-gaps', 'fail'], ['accepted-with-approved-gaps', null],
@@ -156,7 +177,16 @@ describe('T09 pure review result core', () => {
     const fixture = contractReviewFixture();
     const review = fixture.withApprovedGap();
     for (const acceptance of ['needs-evidence', 'method-revision-required'] as const) {
-      const result = reviewEvidenceApi.validateContractReviewResult({ ...review, acceptance, verdict: null }, fixture.currentTarget);
+      const issues = acceptance === 'method-revision-required' ? [{
+        severity: 'high' as const,
+        title: 'Approved verification method cannot decide the delivered object',
+        resolved: false,
+        location: 'src/domain/example.ts:12',
+        basis: fixture.approvedRequirementRefs[0]!,
+        problem: 'The accepted verification method cannot decide this approved target.',
+        refs: [fixture.approvedRequirementRefs[0]!],
+      }] : [];
+      const result = reviewEvidenceApi.validateContractReviewResult({ ...review, acceptance, verdict: null, issues }, fixture.currentTarget);
       expect(result.ok).toBe(true);
       if (result.ok) expect(result.value.verdict).toBeNull();
     }

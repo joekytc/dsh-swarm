@@ -483,9 +483,16 @@ describe('workflow model', () => {
     const decision = taskDecisionOf(blocked, events, taskAttentionOf(blocked, events), null);
     expect(decision).toMatchObject({ category: 'plan-revision', deadline: null });
     expect(decision!.fact).toContain('plan-revision-required');
-    expect(decision!.options).toEqual(['在 Ask Me 中批准或拒绝当前修订候选']);
-    expect(decision!.suggestion).toBeTruthy();
+    expect(decision!.options).toEqual(['等待 D 通过受控修订路径提交候选后再决定']);
+    expect(decision!.suggestion).toContain('当前没有可批准的修订候选');
     expect(decision!.consequence).toContain('不会使用未批准的计划或方法');
+    const withCandidate = taskDecisionOf(blocked, events, taskAttentionOf(blocked, events), null, [{ id: 'candidate-1' }]);
+    expect(withCandidate!.options).toEqual(['在 Ask Me 中批准或拒绝当前修订候选']);
+    const projectedCandidate = taskDecisionOf(blocked, [...events, {
+      seq: 2, chainId: task.chainId, taskId: task.id, kind: 'contract/revision-requested' as const,
+      payload: { candidate: { id: 'candidate-2' } }, author: 'system', at: 2,
+    }], taskAttentionOf(blocked, events), null);
+    expect(projectedCandidate!.options).toEqual(['在 Ask Me 中批准或拒绝当前修订候选']);
     expect(taskWaitingOf(blocked, chain, events, null).risk).toContain('plan-revision-required');
   });
 

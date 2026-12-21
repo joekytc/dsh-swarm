@@ -53,7 +53,15 @@ describe('validateReviewEvidence', () => {
           verdict, acceptance,
           evidenceRefs: acceptance === 'needs-evidence' ? [] : ['evidence:review-result'],
           gaps: acceptance === 'accepted-with-approved-gaps' ? ['gap:approved'] : [],
-          issues: [],
+          issues: acceptance === 'method-revision-required' ? [{
+            severity: 'high',
+            title: 'Approved verification method cannot decide the delivered object',
+            resolved: false,
+            location: 'src/domain/example.ts:12',
+            basis: f.plan.body.items[0]!.obligationIds[0]!,
+            problem: 'The accepted verification method cannot decide this approved target.',
+            refs: [f.plan.body.items[0]!.obligationIds[0]!],
+          }] : [],
         },
         reviewMode: 'full',
       });

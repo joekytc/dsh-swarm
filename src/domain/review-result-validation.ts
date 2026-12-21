@@ -280,6 +280,18 @@ export function validateContractReviewResult(
     && candidate['evidenceRefs'].length === 0) {
     errors.push('a conclusive review result requires at least one evidence reference');
   }
+  if (acceptance === 'method-revision-required') {
+    const blocking = Array.isArray(candidate['issues'])
+      ? candidate['issues'].filter(issue => isRecord(issue)
+        && issue['resolved'] === false
+        && (issue['severity'] === 'critical' || issue['severity'] === 'high')
+        && typeof issue['basis'] === 'string' && issue['basis'].trim().length > 0
+        && typeof issue['problem'] === 'string' && issue['problem'].trim().length > 0)
+      : [];
+    if (blocking.length === 0) {
+      errors.push('method-revision-required needs at least one unresolved critical or high issue with basis and problem');
+    }
+  }
   if ((acceptance === 'accepted' || acceptance === 'accepted-with-approved-gaps')
     && Array.isArray(candidate['issues'])
     && candidate['issues'].some(issue => isRecord(issue)
