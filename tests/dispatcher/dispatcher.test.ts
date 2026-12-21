@@ -128,6 +128,7 @@ describe('Dispatcher', () => {
         sourceKind: 'board', target,
       });
       await dispatcher.tick();
+      await dispatcher.settled();
       expect(dispatched).toEqual([task.id]);
 
       const failed = await service.createTask({ chainId: chain.id, title: 'still interrupted', assignee: 'v', mode: 'kb' }, 'v');
@@ -234,10 +235,13 @@ describe('Dispatcher', () => {
       const clock = vi.spyOn(Date, 'now').mockReturnValue(notBefore - 1);
       await expect(restarted.reserveRuntimeAttempt(target, round.id)).rejects.toThrow(/not due/);
       await dispatcher.tick();
+      await dispatcher.settled();
       expect(dispatched).toEqual([other.id]);
       clock.mockReturnValue(notBefore);
       await dispatcher.tick();
+      await dispatcher.settled();
       await dispatcher.tick();
+      await dispatcher.settled();
       expect(dispatched).toEqual([other.id, first.id]);
       expect(restarted.snapshotSync().runtime.attempts.size).toBe(3);
     } finally {
@@ -320,6 +324,7 @@ describe('Dispatcher', () => {
       });
 
       await dispatcher.tick();
+      await dispatcher.settled();
 
       expect(dispatched).toMatchObject({ taskId: task.id, identity: {
         target: { kind: 'task', chainId: chain.id, taskId: task.id },
@@ -357,8 +362,10 @@ describe('Dispatcher', () => {
         stateFile: join(dir, 'dispatcher-state.json'),
       });
       await dispatcher.tick();
+      await dispatcher.settled();
       expect(dispatched).toBe(1);
       await dispatcher.tick();
+      await dispatcher.settled();
       const state = await svc.snapshot();
       expect(dispatched).toBe(1);
       expect(state.tasks.get(task.id)!.status).toBe('blocked');
@@ -476,6 +483,118 @@ describe('Dispatcher', () => {
       releaseFirst();
       await tick;
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps per-chain wake cursors independent when a fast chain overtakes a slow one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-cursor-independent-'));
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const slow = await seedV2ChainForDispatch(store, { id: 'ch_cursor_slow', workspaceDir: dir });
+      const fast = await seedV2ChainForDispatch(store, { id: 'ch_cursor_fast', workspaceDir: dir });
+      await approveV2ChainForDispatch(service, slow.id);
+      await approveV2ChainForDispatch(service, fast.id);
+      const slowTask = await createDownstreamFixtureTask(service, {
+        chainId: slow.id, title: 'slow card', assignee: 'p', mode: 'openspec',
+      }, 'v');
+      await service.claimTask(slowTask.id, 'system');
+      await service.blockTask(slowTask.id, 'slow chain paused', 'system');
+      // Fast chain's final event has a higher global seq than slow chain's task/blocked,
+      // so a shared cursor advanced by fast would discard slow's later wake event.
+      const fastTask = await createDownstreamFixtureTask(service, {
+        chainId: fast.id, title: 'fast card', assignee: 'p', mode: 'openspec',
+      }, 'v');
+      await service.claimTask(fastTask.id, 'system');
+      await service.blockTask(fastTask.id, 'fast chain paused', 'system');
+
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>(resolve => { releaseSlow = resolve; });
+      const wakes: string[] = [];
+      let slowWakes = 0;
+      const waker = new EventWaker({} as never, {} as never);
+      waker.setWakeImpl(async chainId => {
+        wakes.push(chainId);
+        if (chainId === slow.id && ++slowWakes === 1) await slowGate;
+      });
+      const dispatcher = makeDispatcher(service, {
+        waker,
+        stateFile: join(dir, 'dispatcher-state.json'),
+      });
+      const tick = dispatcher.tick();
+      for (let attempt = 0; attempt < 100 && wakes.filter(id => id === fast.id).length < 2; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(wakes.filter(id => id === fast.id)).toHaveLength(2);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      releaseSlow();
+      await tick;
+      expect(wakes.filter(id => id === slow.id)).toHaveLength(2);
+      expect(wakes.filter(id => id === fast.id)).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('starts ready cards from independent chains concurrently', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'disp-task-parallel-'));
+    const fixtureA = contractFixture();
+    const fixtureB = contractFixture();
+    try {
+      const store = new FileEventStore(join(dir, 'events'));
+      const service = new KanbanService(store, undefined, undefined, undefined, () => 'open');
+      const createWork = async (fixture: ReturnType<typeof contractFixture>, title: string, policyId: string, approvalId: string) => {
+        const policy = {
+          ...fixture.policy,
+          ref: { ...fixture.policy.ref, id: policyId },
+          sourceRefs: [approvalId],
+        };
+        const approval = {
+          ...fixture.index.approvals.get('approval-a')!,
+          id: approvalId,
+          requestId: approvalId + '-request',
+          candidateDigest: policy.ref.digest,
+          context: { kind: 'planning' as const, sessionId: 'owner', repoDir: fixture.tempDir },
+        };
+        const admission = approvedPolicyAdmission(policy, approval, 'open');
+        const chain = await service.createChain({
+          title, ownerSessionId: 'owner', workspaceDir: fixture.tempDir,
+          v2Admission: admission.v2Admission, approvedPolicy: admission.approvedPolicy,
+        }, 'human');
+        const card = await service.createSpecCard(chain.id, {
+          problem: 'p', solution: 's', user_stories: [], impl_decisions: [], testing: 't', out_of_scope: 'o',
+        }, 'human');
+        await service.approveSpecCard(card.id, 'human');
+        const task = await createDownstreamFixtureTask(service, {
+          chainId: chain.id, title: 'work', assignee: 'p', mode: 'openspec',
+        }, 'v');
+        return { chain, task };
+      };
+      const first = await createWork(fixtureA, 'parallel A', 'policy-a', 'approval-a');
+      const second = await createWork(fixtureB, 'parallel B', 'policy-b', 'approval-b');
+
+      const started: string[] = [];
+      const gates = new Map<string, { promise: Promise<void>; release: () => void }>();
+      for (const task of [first.task, second.task]) {
+        let release!: () => void;
+        const promise = new Promise<void>(resolve => { release = resolve; });
+        gates.set(task.id, { promise, release });
+      }
+      const dispatcher = makeDispatcher(service, {
+        runner: { runTask: async taskId => { started.push(taskId); await gates.get(taskId)!.promise; } },
+        stateFile: join(dir, 'dispatcher-state.json'),
+      });
+      await dispatcher.tick();
+      for (let attempt = 0; attempt < 100 && started.length < 2; attempt += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(new Set(started)).toEqual(new Set([first.task.id, second.task.id]));
+      for (const gate of gates.values()) gate.release();
+      await dispatcher.settled();
+    } finally {
+      await fixtureA.dispose();
+      await fixtureB.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
   });

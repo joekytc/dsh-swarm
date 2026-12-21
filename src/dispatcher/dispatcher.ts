@@ -6,7 +6,7 @@ import { logToFile } from './dispatcher-log.js';
 import { reconcileOrphanRunningTasks } from './reconcile.js';
 import { verificationDeliveryDue } from './verification-delivery.js';
 import type { KanbanService } from '../domain/kanban-service.js';
-import type { KanbanEvent, Task } from '../domain/types.js';
+import type { BoardState, KanbanEvent, Task } from '../domain/types.js';
 import { isReplacedTask } from '../domain/task-parents.js';
 import { RuntimeRetryDeferred } from '../domain/runtime-projection.js';
 import {
@@ -61,19 +61,37 @@ export interface DispatcherDeps {
   deliverVerification?: (input: { taskId: string; chainId: string }) => Promise<void>;
 }
 
-/** 从状态文件恢复 lastSeq；无文件时回退到事件日志尾行（不重放旧事件重复唤醒 V）。 */
-function loadLastSeq(stateFile: string): number | null {
+interface DispatcherCursorFile {
+  lastSeq: number;
+  chainSeq: Record<string, number>;
+}
+
+function isCursorSeq(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= -1;
+}
+
+/** Load the per-chain cursors; legacy files with only lastSeq seed existing chains. */
+function loadCursorState(stateFile: string): { lastSeq: number | null; chainSeq: Map<string, number> } {
+  const chainSeq = new Map<string, number>();
   try {
-    const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as { lastSeq?: number };
-    return typeof raw.lastSeq === 'number' ? raw.lastSeq : null;
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as { lastSeq?: unknown; chainSeq?: unknown };
+    if (raw.chainSeq && typeof raw.chainSeq === 'object' && !Array.isArray(raw.chainSeq)) {
+      for (const [chainId, value] of Object.entries(raw.chainSeq)) {
+        if (chainId && isCursorSeq(value)) chainSeq.set(chainId, value);
+      }
+    }
+    return { lastSeq: isCursorSeq(raw.lastSeq) ? raw.lastSeq : null, chainSeq };
   } catch {
-    return null;
+    return { lastSeq: null, chainSeq };
   }
 }
 
-function saveLastSeq(stateFile: string, lastSeq: number): void {
+function saveCursorState(stateFile: string, chainSeq: Map<string, number>): void {
+  const entries = Object.fromEntries([...chainSeq.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  const lastSeq = [...chainSeq.values()].reduce((max, value) => Math.max(max, value), -1);
+  const state: DispatcherCursorFile = { lastSeq, chainSeq: entries };
   try {
-    writeFileSync(stateFile, JSON.stringify({ lastSeq }));
+    writeFileSync(stateFile, JSON.stringify(state));
   } catch { /* 忽略写失败：事件日志仍是事实源 */ }
 }
 
@@ -103,8 +121,11 @@ export class Dispatcher {
   private readonly autoRecover?: DispatcherDeps['autoRecover'];
   private readonly deliverVerification?: DispatcherDeps['deliverVerification'];
   private readonly autoRecoveryAttempted = new Set<string>();
-  private lastSeq: number | null = null; // null=尚未加载（首轮 tick 从状态文件/事件日志尾行恢复）
+  private chainCursors = new Map<string, number>();
+  private cursorsLoaded = false;
   private wakeResults = new Map<string, Promise<void>>();
+  private taskRuns = new Map<string, Promise<void>>();
+  private backgroundRuns = new Map<string, Promise<void>[]>();
   private orphanReconciled = false; // 启动 reconcile 一次性闸：仅首轮 tick 执行孤儿收敛
   private inFlight = false;
   private purgeGeneration = 0;
@@ -125,23 +146,46 @@ export class Dispatcher {
     this.deliverVerification = deps.deliverVerification;
   }
 
-  private async ensureLastSeq(state: { events: KanbanEvent[] }): Promise<void> {
-    if (this.lastSeq !== null) return;
+  private cursorOf(chainId: string): number {
+    return this.chainCursors.get(chainId) ?? -1;
+  }
+
+  private maxCursor(): number {
+    return [...this.chainCursors.values()].reduce((max, value) => Math.max(max, value), -1);
+  }
+
+  private saveCursors(): void {
+    saveCursorState(this.stateFile, this.chainCursors);
+  }
+
+  private async ensureCursors(state: BoardState): Promise<void> {
+    if (this.cursorsLoaded) return;
     // 无状态文件（首次启动）时从 -1 起处理全部事件，避免跳过已存在的
     // chain/created / spec-card/approved 等可唤醒事件导致 V 永不建卡。
     // 重放安全：VOrchestrator.wakeV 的幂等（已有匹配卡则跳过）保证不重复建卡。
-    let loaded = loadLastSeq(this.stateFile) ?? -1;
+    const loaded = loadCursorState(this.stateFile);
+    const legacy = loaded.lastSeq ?? -1;
     // 游标自愈：整链硬删除 purge 会清空/收缩事件流（保留 seq 空洞），随后新事件从低位
     // 重新计数；外部修复亦可能改写 seq。游标超前会把 spec-card/approved 等可唤醒事件永久
     // 跳过 → V 永不建卡（2026-09-02 实测事故）。游标超前即视为状态文件失效，回退
     // 全量重放；重复唤醒由 wakeV 幂等与 done 卡不可变兜底。
     const maxSeq = state.events.length > 0 ? state.events[state.events.length - 1]!.seq : -1;
-    if (loaded > maxSeq) {
-      logToFile(this.logFile, '[tick] lastSeq=' + loaded + ' > maxSeq=' + maxSeq + ' (post-purge cursor skew) → rewind to -1 and replay');
-      loaded = -1;
+    const maxLoaded = Math.max(legacy, ...[...loaded.chainSeq.values()]);
+    if (maxLoaded > maxSeq) {
+      logToFile(this.logFile, '[tick] cursor=' + maxLoaded + ' > maxSeq=' + maxSeq + ' (post-purge cursor skew) → rewind to -1 and replay');
+    } else {
+      this.chainCursors = new Map(loaded.chainSeq);
+      // Legacy single-cursor state has no per-chain map. Seed existing chains with it;
+      // newly-created chains start at -1 and consume their freshly appended events.
+      if (this.chainCursors.size === 0 && loaded.lastSeq !== null && loaded.lastSeq >= 0) {
+        for (const chainId of state.chains.keys()) this.chainCursors.set(chainId, loaded.lastSeq);
+      }
+      for (const chainId of [...this.chainCursors.keys()]) {
+        if (!state.chains.has(chainId)) this.chainCursors.delete(chainId);
+      }
     }
-    this.lastSeq = loaded;
-    logToFile(this.logFile, '[tick] initial lastSeq=' + this.lastSeq);
+    this.cursorsLoaded = true;
+    logToFile(this.logFile, '[tick] initial cursor=' + this.maxCursor());
   }
 
   async tick(): Promise<void> {
@@ -151,7 +195,7 @@ export class Dispatcher {
     try {
       const state = await this.kanban.snapshot();
       if (generation !== this.purgeGeneration) return;
-      await this.ensureLastSeq(state);
+      await this.ensureCursors(state);
       if (generation !== this.purgeGeneration) {
         return;
       }
@@ -165,19 +209,24 @@ export class Dispatcher {
       }
       if (generation !== this.purgeGeneration) return;
       let advanced = false;
-      const chains = new Set<string>();
+      const pendingByChain = new Map<string, KanbanEvent[]>();
       for (const ev of state.events) {
-        if (ev.seq > this.lastSeq!) {
-          chains.add(ev.chainId ?? '');
-        }
+        const chainId = ev.chainId ?? '';
+        if (ev.seq <= this.cursorOf(chainId)) continue;
+        const pending = pendingByChain.get(chainId) ?? [];
+        pending.push(ev);
+        pendingByChain.set(chainId, pending);
       }
-      const chainResults = await Promise.all([...chains].map(async chainId => {
+      const chainResults = await Promise.all([...pendingByChain.entries()].map(async ([chainId, pending]) => {
         const key = chainId || '';
         const existing = this.wakeResults.get(key);
         if (existing) return existing;
         const task = (async () => {
-          for (const ev of state.events) {
-            if (ev.seq <= this.lastSeq! || (ev.chainId ?? '') !== chainId) continue;
+          // Each chain consumes its own snapshot with its own local cursor.
+          // Other chains advancing, failing, or purging cannot move this cursor.
+          let cursor = this.cursorOf(key);
+          for (const ev of pending) {
+            if (ev.seq <= cursor) continue;
             try {
               if (!ev.chainId || state.chains.get(ev.chainId)?.executionContractVersion === 2) {
                 await withTimeout(this.waker.onEvent(ev), 60_000, 'wakeV ev=' + ev.seq + ' chain=' + ev.chainId);
@@ -187,7 +236,8 @@ export class Dispatcher {
               if (ev.kind === 'acceptance/passed' || ev.kind === 'acceptance/failed') break;
             }
             if (generation !== this.purgeGeneration) return;
-            this.lastSeq = Math.max(this.lastSeq ?? -1, ev.seq);
+            cursor = ev.seq;
+            this.chainCursors.set(key, cursor);
             advanced = true;
           }
         })();
@@ -195,7 +245,7 @@ export class Dispatcher {
         try { await task; } finally { if (this.wakeResults.get(key) === task) this.wakeResults.delete(key); }
       }));
       void chainResults;
-      if (advanced) saveLastSeq(this.stateFile, this.lastSeq!);
+      if (advanced && generation === this.purgeGeneration) this.saveCursors();
       if (this.autoRecover) {
         for (const task of state.tasks.values()) {
           if (generation !== this.purgeGeneration) return;
@@ -232,7 +282,7 @@ export class Dispatcher {
         }
         if (t.status === 'ready' || t.status === 'todo') {
           const chain = state.chains.get(t.chainId);
-          if (chain?.executionContractVersion === 2) await this.runV2Task(t.id, generation);
+          if (chain?.executionContractVersion === 2) this.launchTaskRun(t.id, () => this.runV2Task(t.id, generation), t.chainId);
           // A non-V2 chain is archived/read-only: its cards stay visible and
           // replayable, but no new work starts on them. This is the single
           // dispatch gate that makes "V2-only" true without deleting history.
@@ -240,7 +290,12 @@ export class Dispatcher {
         } else if (t.status === 'failed' && t.attempts < this.maxRetries) {
           // failed 重派——AgentRunner 内 claim→running + resume 同一会话
           // Only V2 chains dispatch; a legacy `failed` card stays as history.
-          if (state.chains.get(t.chainId)?.executionContractVersion === 2) await this.runner.runTask(t.id);
+          if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
+            this.launchTaskRun(t.id, async () => {
+              if (generation !== this.purgeGeneration) return;
+              await this.runner.runTask(t.id);
+            }, t.chainId);
+          }
         } else if (t.status === 'failed') {
           // attempts≥maxRetries 熔断 blocked(gave_up)，人工介入
           if (state.chains.get(t.chainId)?.executionContractVersion === 2) {
@@ -261,6 +316,43 @@ export class Dispatcher {
   }
 
   /** V2 task execution is scheduled only from a persisted round and reserved identity. */
+  private launchTaskRun(taskId: string, run: () => Promise<void>, chainId: string): void {
+    if (this.taskRuns.has(taskId)) return;
+    const running = Promise.resolve().then(run)
+      .catch(error => logToFile(this.logFile, '[task-run] task=' + taskId + ' failed: ' + String(error)))
+      .finally(() => { if (this.taskRuns.get(taskId) === running) this.taskRuns.delete(taskId); });
+    this.taskRuns.set(taskId, running);
+    this.trackRun(chainId, running);
+  }
+
+  /** Track a background operation so callers can wait for its settlement. */
+  private trackRun(chainId: string, operation: Promise<unknown>): void {
+    let tracked: Promise<void>;
+    tracked = operation.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      const owned = this.backgroundRuns.get(chainId);
+      const index = owned?.indexOf(tracked) ?? -1;
+      if (owned && index >= 0) owned.splice(index, 1);
+      if (owned?.length === 0) this.backgroundRuns.delete(chainId);
+    });
+    const owned = this.backgroundRuns.get(chainId) ?? [];
+    owned.push(tracked);
+    this.backgroundRuns.set(chainId, owned);
+  }
+
+  /** Wait for background task runs launched by this dispatcher to settle. */
+  async settled(chainId?: string): Promise<void> {
+    while (true) {
+      const operations = chainId === undefined
+        ? [...this.backgroundRuns.values()].flat()
+        : [...(this.backgroundRuns.get(chainId) ?? [])];
+      if (operations.length === 0) return;
+      await Promise.all(operations);
+    }
+  }
+
   private async runV2Task(taskId: string, generation: number): Promise<void> {
     let state = await this.kanban.snapshot();
     if (generation !== this.purgeGeneration) return;
@@ -312,10 +404,14 @@ export class Dispatcher {
     this.purgesInFlight++;
     try {
       const state = await this.kanban.snapshot();
+      await this.ensureCursors(state);
       const maxSeq = state.events.length > 0 ? state.events[state.events.length - 1]!.seq : -1;
-      this.lastSeq = Math.min(this.lastSeq ?? loadLastSeq(this.stateFile) ?? -1, maxSeq);
-      saveLastSeq(this.stateFile, this.lastSeq);
-      logToFile(this.logFile, '[onPurge] cursor clamped to ' + this.lastSeq + ' (maxSeq=' + maxSeq + ')');
+      for (const [chainId, cursor] of [...this.chainCursors.entries()]) {
+        if (!state.chains.has(chainId)) this.chainCursors.delete(chainId);
+        else if (cursor > maxSeq) this.chainCursors.set(chainId, maxSeq);
+      }
+      this.saveCursors();
+      logToFile(this.logFile, '[onPurge] cursor clamped to ' + this.maxCursor() + ' (maxSeq=' + maxSeq + ')');
     } finally {
       this.purgesInFlight--;
     }

@@ -55,17 +55,28 @@ export declare class Dispatcher {
     private readonly autoRecover?;
     private readonly deliverVerification?;
     private readonly autoRecoveryAttempted;
-    private lastSeq;
+    private chainCursors;
+    private cursorsLoaded;
     private wakeResults;
+    private taskRuns;
+    private backgroundRuns;
     private orphanReconciled;
     private inFlight;
     private purgeGeneration;
     private purgesInFlight;
     private timer;
     constructor(deps: DispatcherDeps);
-    private ensureLastSeq;
+    private cursorOf;
+    private maxCursor;
+    private saveCursors;
+    private ensureCursors;
     tick(): Promise<void>;
     /** V2 task execution is scheduled only from a persisted round and reserved identity. */
+    private launchTaskRun;
+    /** Track a background operation so callers can wait for its settlement. */
+    private trackRun;
+    /** Wait for background task runs launched by this dispatcher to settle. */
+    settled(chainId?: string): Promise<void>;
     private runV2Task;
     start(intervalMs: number): void;
     /** Clamp the scanned cursor after a purge without skipping surviving events. */
