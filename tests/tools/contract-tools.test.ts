@@ -619,6 +619,27 @@ describe('contract tools', () => {
     }
   });
 
+  it('registers kanban_verify on D and keeps it off DT through the production provider adapter', async () => {
+    const f = await fixture();
+    try {
+      const root = new Context();
+      root.provide('systemPrompt', { tools: () => () => {} } as never);
+      new ToolRuntime(root);
+      const provider = Object.assign(Object.create(KanbanProvider.prototype), {
+        service: f.service,
+      }) as KanbanProvider;
+      provider.installContractToolsForAgent('d', root, f.task.id, () => ({ actor: 'd', boundTaskId: f.task.id }));
+      expect(root.tools.get('kanban_verify', makeAgent(f.task.id) as never)).toBeDefined();
+      const dtRoot = new Context();
+      dtRoot.provide('systemPrompt', { tools: () => () => {} } as never);
+      new ToolRuntime(dtRoot);
+      provider.installContractToolsForAgent('dt', dtRoot, f.task.id, () => ({ actor: 'dt', boundTaskId: f.task.id }));
+      expect(dtRoot.tools.get('kanban_verify', makeAgent(f.task.id) as never)).toBeUndefined();
+    } finally {
+      f.dispose();
+    }
+  });
+
   it('constructs a v2 production execution entry from the same persisted task and session', async () => {
     const ctx = new Context();
     const dir = mkdtempSync(join(tmpdir(), 'contract-tool-provider-'));
