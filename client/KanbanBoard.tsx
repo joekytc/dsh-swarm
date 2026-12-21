@@ -151,7 +151,7 @@ export function KanbanBoard(props: {
     // T32：详情打开后到达的该任务新事件 → 头部未读提示，不自动切换 tab/列表
     const unreadCount = board.events.filter((e) => e.taskId === task.id && e.seq > (detailOpenedSeq.current ?? props.snapshot.lastSeq)).length;
     const systemManaged = selectedView.attention === 'system';
-    const continueAction = systemManaged ? null : selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null;
+    const continueAction = selectedView.runtime.actions.find(action => action.kind === 'continue') ?? null;
     return (
       <TaskDrawer
         key={JSON.stringify([task.id, continueAction?.interruptionId])}

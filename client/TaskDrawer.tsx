@@ -3,7 +3,7 @@ import type { Chain, Handoff, KanbanEvent, SpecCard, Task } from '../src/domain/
 import {
   blockCategoryLabel, blockDispositionLabel, blockInfoOf, blockOwnerLabel, chainProgressLabel, contractEvidenceOf,
   nextHandlerOf, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
-  type BlockDisposition, type ContractRunStatus, type DecisionView, type WaitingStepView,
+  type BlockDisposition, type ContractRunStatus, type DecisionView, type WaitingStepView, compactInterruptionReason,
 } from './workflow-model.js';
 import { DecisionSummary } from './DecisionSummary.js';
 import { foldTimeline, timelineEventsFor } from './timeline-model.js';
@@ -91,9 +91,10 @@ export function TaskDrawer(props: {
   const systemManaged = attention.kind === 'system';
   const humanDecision = attention.kind === 'human-decision';
   const showContinue = task.status === 'interrupted' && Boolean(props.continueAction)
-    && (attention.kind === 'paused' || attention.kind === 'unknown');
+    && (attention.kind === 'paused' || attention.kind === 'unknown' || attention.kind === 'system');
   const showUnblock = task.status === 'blocked' && props.dispositions?.length !== 0 && !systemManaged;
   const showRetry = task.status === 'failed' && !systemManaged;
+  const manualRecovery = task.status === 'interrupted' && Boolean(props.continueAction);
   const [tab, setTab] = useState<string>('overview');
   const [pending, setPending] = useState<{
     kind: 'archive' | 'waive' | 'unblock'; value: string; disposition?: BlockDisposition;
@@ -244,7 +245,7 @@ export function TaskDrawer(props: {
         ) : null}
         {!props.readOnly && (
           <div className="dsh-kb-detail__actions">
-          {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在继续…' : '继续'}</button>}
+          {showContinue && props.continueAction && <button type="button" disabled={sending || !!comment.trim() || continueBusy || continuedInterruption === props.continueAction.interruptionId} onClick={() => void submitContinue()}>{continueBusy ? '正在恢复…' : systemManaged ? '继续恢复' : '继续'}</button>}
           {showUnblock && <button type="button" onClick={() => { setPending({ kind: 'unblock', value: '', disposition: props.dispositions?.length === 1 && props.dispositions[0] === 'continue' ? 'continue' : undefined }); setUnblockError(null); setUnblockOk(false); }}>解除阻塞</button>}
           {showRetry && <button type="button" onClick={() => props.onAction({ type: 'retry', taskId: task.id })}>重试</button>}
           {['done', 'failed'].includes(task.status) && !systemManaged && (
@@ -298,9 +299,11 @@ export function TaskDrawer(props: {
         </section>
       )}
       {systemManaged && (
-        <div className="dsh-kb-system-note" role="status">
-          系统正在处理，无需操作。技术诊断保留在审计记录中。
-          {attention.reason ? <span className="dsh-kb-system-note__detail">{attention.reason}</span> : null}
+        <div className={`dsh-kb-system-note${manualRecovery ? ' dsh-kb-system-note--interrupted' : ''}`} role="status">
+          {manualRecovery
+            ? <>中断：{compactInterruptionReason(attention.reason)}</>
+            : <>系统正在处理，无需操作。技术诊断保留在审计记录中。
+              {attention.reason ? <span className="dsh-kb-system-note__detail">{attention.reason}</span> : null}</>}
         </div>
       )}
       {attention.kind === 'paused' && (

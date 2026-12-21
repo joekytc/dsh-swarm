@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { CompletionReceipt } from '../../client/CompletionReceipt.js';
 import { createBoardStore, type BoardClientSnapshot, type BoardStore, type EventSourceLike } from '../../client/board-store.js';
 import { workflowFixture } from './workflow-fixtures.js';
@@ -82,7 +82,7 @@ describe('conversation completion receipt', () => {
     await store.start();
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     const status = screen.getByRole('status', { name: '任务状态' });
-    expect(status.textContent).toContain('系统处理中');
+    expect(status.textContent).toContain('中断');
     expect(status.textContent).not.toContain('继续');
     store.stop();
   });
@@ -96,25 +96,24 @@ describe('conversation completion receipt', () => {
     view.rerender(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
   });
-  it('distinguishes card completion from chain completion in the conversation', () => {
+  it('shows card completion as a single dismissible success line', () => {
     const { store } = fixture();
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     const status = screen.getByRole('status', { name: '任务状态' });
     expect(status.textContent).toContain('卡片已完成');
-    expect(status.textContent).toContain('整链状态：进行中');
-    expect(status.textContent).not.toContain('整链完成');
+    expect(status.textContent).toContain('✓');
+    expect(status.textContent).not.toContain('整链状态');
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
   });
 
-  it('shows chain waiting and next step for a completed card when the chain is still pending', () => {
+  it('keeps the completed card notice compact while the chain remains pending', () => {
     const { board, store } = fixture();
     board.chains.get('ch_running')!.status = 'awaiting-human-acceptance' as ChainStatus;
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     const status = screen.getByRole('status', { name: '任务状态' });
     expect(status.textContent).toContain('卡片已完成');
-    expect(status.textContent).toContain('整链状态：待人工验收');
-    expect(status.textContent).toContain('整链等待：等待人工验收');
-    expect(status.textContent).toContain('整链下一步：逐项确认必验场景后接受，或提交问题批次进入返工');
-    expect(status.textContent).not.toContain('整链完成');
+    expect(status.textContent).not.toContain('整链');
   });
 
   it('turns a human-decision failure into a decision with facts, options, suggestion and consequence', () => {
@@ -138,7 +137,7 @@ describe('conversation completion receipt', () => {
     expect(decision.textContent).not.toContain('截止时间');
   });
 
-  it('shows system-managed waiting without asking the user to continue or rerun', () => {
+  it('shows system-managed waiting as a single dismissible error line', () => {
     const { board, store } = fixture('running');
     const task = board.tasks.get('t_d')!;
     board.tasks.set(task.id, { ...task, status: 'blocked' });
@@ -150,8 +149,10 @@ describe('conversation completion receipt', () => {
     render(<CompletionReceipt session={{ sessionId: 'kbn-t_d' }} store={store} />);
     const status = screen.getByRole('status', { name: '任务状态' });
     expect(status.textContent).toContain('系统处理中');
-    expect(status.textContent).toContain('当前等待：等待系统自动恢复');
-    expect(status.textContent).toContain('下一步：无需操作');
+    expect(status.textContent).toContain('!');
+    expect(status.textContent).not.toContain('当前等待');
     expect(status.textContent).not.toMatch(/继续|解除阻塞|修字段|重跑/);
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(screen.queryByRole('status', { name: '任务状态' })).toBeNull();
   });
 });
