@@ -831,6 +831,23 @@ describe('T09 production DT review completion', () => {
       && event.kind === 'task/completed')).toHaveLength(1);
   });
 
+  it('preserves an unexpected completion artifact failure without claiming evidence changed or blocking the review', async () => {
+    const f = await fixture();
+    const originalPut = f.artifacts.putJson.bind(f.artifacts);
+    let writes = 0;
+    f.artifacts.putJson = async value => {
+      writes += 1;
+      if (writes === 2) throw new Error('completion-artifact-write-unavailable');
+      return originalPut(value);
+    };
+    await expect(f.service.completeTask(f.dt.id, f.accepted(), 'dt', { boundTaskId: f.dt.id }))
+      .rejects.toThrow('completion-artifact-write-unavailable');
+    const state = await f.service.snapshot();
+    expect(state.tasks.get(f.dt.id)?.status).toBe('running');
+    expect(state.events.filter(event => event.taskId === f.dt.id
+      && ['task/blocked', 'contract/review-recorded', 'task/completed'].includes(event.kind))).toHaveLength(0);
+  });
+
   it('does not copy raw giant run output into ReviewResult artifact or completion payload', async () => {
     const f = await fixture();
     const giant = 'RAW-OUTPUT-' + 'x'.repeat(120_000);

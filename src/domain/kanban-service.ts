@@ -6589,9 +6589,14 @@ export class KanbanService {
             'Refresh the delivery commit and worktree metadata, obtain a new GREEN run, then resubmit this same task.',
           );
         }
-        await this.emit(this.blockedEvent(t, reason));
-        throw error instanceof Error && error.message.includes('changed before completed')
-          ? error : new Error(reason);
+        if (error instanceof Error && [
+          reason,
+          'contract-v2 no-code evidence changed before completed',
+          'contract-v2 current review target changed before completed',
+        ].includes(error.message)) {
+          await this.emit(this.blockedEvent(t, error.message));
+        }
+        throw error;
       }
     } else if (t.assignee === 'p' && t.mode === 'openspec') {
       await this.emitBatch(state => {
