@@ -1327,8 +1327,7 @@ const ACCEPTANCE_OPTIONS = ['逐项记录必验结果并接受', '提交问题�
 const AUDIT_OPTION = '确认产物归属，解除最终汇报阻塞';
 const BUDGET_OPTION = '决定是否追加有限的验证失败预算，或收窄范围';
 const REWORK_OPTION = '决定是否授予新的返工窗口，或停止返工';
-const REVISION_OPTION = '在 Ask Me 中批准或拒绝当前修订候选';
-const REVISION_FOLLOWUP_OPTION = '等待 D 通过受控修订路径提交候选后再决定';
+const REVISION_FOLLOWUP_OPTION = '等待 D 通过受控修订路径提交方法修订结果';
 const AUTHORIZATION_OPTION = '授予或拒绝所需权限';
 const QUALITY_OPTION = '决定接受现状、调整范围或停止交付';
 const EXHAUSTED_OPTION = '决定是否追加恢复窗口、调整范围或停止';
@@ -1415,7 +1414,7 @@ function decisionOptionsOf(category: DecisionCategory): string[] {
     case 'audit-confirmation': return [AUDIT_OPTION];
     case 'budget': return [BUDGET_OPTION];
     case 'rework-limit': return [REWORK_OPTION];
-    case 'plan-revision': return [REVISION_OPTION];
+    case 'plan-revision': return [REVISION_FOLLOWUP_OPTION];
     case 'authorization': return [AUTHORIZATION_OPTION];
     case 'quality-failure': return [QUALITY_OPTION];
     case 'exhausted': return [EXHAUSTED_OPTION];
@@ -1480,15 +1479,12 @@ export function taskDecisionOf(
   events: readonly KanbanEvent[],
   attention: TaskAttention,
   runtime: RuntimeView | null,
-  revisionCandidates?: readonly unknown[],
+    _revisionCandidates?: readonly unknown[],
 ): DecisionView | null {
   if (attention.kind === 'human-decision') {
     const failure = taskFailurePayloadOf(task, events);
     const reason = (attention.reason || failure.reason).trim();
     const category = decisionCategoryOf(reason, task.status, runtime, 'executing', failure.category);
-    const candidates = revisionCandidates ?? events.filter(event =>
-      event.kind === 'contract/revision-requested' && event.taskId === task.id
-      && event.payload['candidate'] !== undefined);
     const diagnostic = reason || null;
     let fact = reason || '当前任务需要你做出业务决定。';
     if (category === 'budget') {
@@ -1509,14 +1505,6 @@ export function taskDecisionOf(
       diagnostic,
       options: decisionOptionsOf(category),
     });
-    if (category === 'plan-revision' && candidates.length === 0) {
-      return {
-        ...view,
-        options: [REVISION_FOLLOWUP_OPTION],
-        suggestion: '当前没有可批准的修订候选；先由 D 通过受控修订路径提交候选。',
-        consequence: '不决定时，当前任务保持阻塞，不会使用未批准的计划或方法。',
-      };
-    }
     return view;
   }
   return null;

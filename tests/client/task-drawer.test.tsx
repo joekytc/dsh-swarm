@@ -387,7 +387,7 @@ describe('TaskDrawer', () => {
     expect(text).toContain('需修订已批准计划');
     expect(text).toContain('事实：');
     expect(text).toContain('现有选项：');
-    expect(text).toContain('等待 D 通过受控修订路径提交候选后再决定');
+    expect(text).toContain('等待 D 通过受控修订路径提交方法修订结果');
     expect(text).toContain('建议：');
     expect(text).toContain('不处理的后果：');
     expect(text).not.toContain('截止时间');
