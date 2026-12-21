@@ -25,6 +25,9 @@ import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
+import {
+  matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
+} from './runtime-author-release-condition.js';
 import { resolveApprovedRepoBindings } from './contract-policy.js';
 
 function empty(): BoardState {
@@ -435,7 +438,11 @@ function validateBlockedDispositionReceipt(
             ? matchesPersistedChecklistCondition(state, task, blockEvent, condition)
             : condition.kind === 'runtime-review-conclusion-void'
               ? matchesPersistedReviewConclusionCondition(task, blockEvent, condition)
-              : false;
+              : condition.kind === 'runtime-author-disposition-release'
+                ? matchesPersistedAuthorDispositionCondition(task, blockEvent, condition)
+                : condition.kind === 'runtime-budget-window-release'
+                  ? matchesPersistedBudgetWindowCondition(task, blockEvent, condition)
+                  : false;
     if (!valid) throw new Error('projection: blocked disposition condition evidence is invalid or stale');
   }
   if (Object.hasOwn(raw, 'revisionApproval')) {

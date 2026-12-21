@@ -61,6 +61,10 @@ import { matchesPersistedStaleReclaimCondition } from './runtime-stale-condition
 import { matchesPersistedEnvironmentCondition } from './runtime-environment-condition.js';
 import { matchesPersistedChecklistCondition } from './runtime-checklist-condition.js';
 import { matchesPersistedReviewConclusionCondition } from './runtime-review-conclusion-condition.js';
+import { classifyBlockDiagnosis } from './block-recovery.js';
+import {
+  matchesPersistedAuthorDispositionCondition, matchesPersistedBudgetWindowCondition,
+} from './runtime-author-release-condition.js';
 import {
   copyRuntimePolicy,
   deliveryAnchorsForTask,
@@ -1284,26 +1288,7 @@ export class KanbanService {
   private blockDiagnosis(taskId: string, reason: string): Record<string, unknown> {
     const previousBlocks = this.state.events.filter(event => event.taskId === taskId && event.kind === 'task/blocked');
     const previousRejections = this.state.events.filter(event => event.taskId === taskId && event.kind === 'task/completion-rejected');
-    const classify = (): { category: string; owner: string } => {
-      if (/^tdd-plan-review-required:/.test(reason)) {
-        return { category: 'plan-revision-required', owner: 'human-decision' };
-      }
-      if (/^contract-v2 method-revision-required:/.test(reason)) {
-        return { category: 'plan-revision-required', owner: 'human-decision' };
-      }
-      if (/^(retry-exhausted|gave_up|infra-retry-exhausted):/.test(reason) || /gate bounced/.test(reason)) {
-        return { category: 'guard-exhausted', owner: 'human-decision' };
-      }
-      if (/^(model-unavailable|workspace-unknown|target-repo-|review-tool-unavailable|runner-interrupted):/.test(reason)
-        || /^kb-(unreachable|insufficient)/.test(reason)) {
-        return { category: 'environment', owner: 'human-env' };
-      }
-      if (/^(delivery required|D delivery invalid|delegation invalid|PT pass advice not transferred|checklist|checklist_contract|review evidence required|publication receipt invalid|contract-v2 (correctable|needs-evidence))/.test(reason)) {
-        return { category: 'correctable-exhausted', owner: 'agent' };
-      }
-      return { category: 'unknown', owner: 'unknown' };
-    };
-    const { category, owner } = classify();
+    const { category, owner } = classifyBlockDiagnosis(reason);
     return {
       category, owner,
       diagnosis: {
@@ -7001,7 +6986,11 @@ export class KanbanService {
               ? matchesPersistedChecklistCondition(state, task, blockEvent, authority.condition)
               : authority.condition.kind === 'runtime-review-conclusion-void'
                 ? matchesPersistedReviewConclusionCondition(task, blockEvent, authority.condition)
-                : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
+                : authority.condition.kind === 'runtime-author-disposition-release'
+                  ? matchesPersistedAuthorDispositionCondition(task, blockEvent, authority.condition)
+                  : authority.condition.kind === 'runtime-budget-window-release'
+                    ? matchesPersistedBudgetWindowCondition(task, blockEvent, authority.condition)
+                    : matchesPersistedStaleReclaimCondition(state, task, blockEvent, authority.condition)
         : false;
       if (!conditionValid || !this.runtimeBlockedDispositionVerifier?.(authority, state)) {
         failure = { ok: false, code: 'condition-unverified', detail: 'the blocked condition proof is missing or no longer current' };

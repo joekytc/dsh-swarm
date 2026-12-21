@@ -571,6 +571,73 @@ describe('KanbanService runtime lifecycle', () => {
     expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
   });
 
+  it('releases a card an agent blocked on its own judgment', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'the reviewer needs one more read of the plan', 'pt', { boundTaskId: task.id });
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const released = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'agent-judgment-release', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'The reviewer re-read the plan and can continue',
+    }, 'authenticated-board-peer', host);
+    expect(released).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+    expect(store.readAllSync().some(event => event.taskId === task.id && event.kind === 'task/unblocked')).toBe(true);
+  });
+
+  it('renews an exhausted retry budget window without touching the quality gate', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'gave_up: max retries', 'system');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const released = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'budget-window-renewal', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Grant one more attempt window',
+    }, 'authenticated-board-peer', host);
+    expect(released).toMatchObject({ ok: true, disposition: 'continue' });
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('ready');
+  });
+
+  it('names the missing recovery path for a system blocker without one', async () => {
+    const { service, store, task, target } = await v2TaskService();
+    const round = await service.openRuntimeRound(target);
+    const identity = await service.reserveRuntimeAttempt(target, round.id);
+    await service.activateRuntimeAttempt(identity, 1, 1, 0, new AbortController().signal, {
+      roleContextDigest: 'a'.repeat(64), taskFactsDigest: 'b'.repeat(64), contractRefs: [],
+    });
+    await service.blockTask(task.id, 'contract-v2 gate unavailable', 'system');
+    const block = [...service.snapshotSync().events].reverse().find(event => event.taskId === task.id && event.kind === 'task/blocked');
+    const epoch = (block?.payload['blockEpoch'] as { id: string } | undefined)?.id;
+    expect(epoch).toBeTruthy();
+    const { host, agent } = fakeQuiescenceHost(identity.sessionId);
+    bindRuntimeIdentity(agent, identity);
+    const before = store.readAllSync();
+    const refused = await runtimeControlFor(service).applyBlockedDispositionFromBoard({
+      requestId: 'unsupported-system-blocker', taskId: task.id, expectedBlockEpochId: epoch!,
+      disposition: 'continue', reason: 'Try to release it',
+    }, 'authenticated-board-peer', host);
+    expect(refused).toMatchObject({ ok: false, code: 'condition-unverified' });
+    expect(refused.ok === false && refused.detail).toContain('no automated recovery path');
+    expect(store.readAllSync()).toEqual(before);
+    expect(service.snapshotSync().tasks.get(task.id)?.status).toBe('blocked');
+  });
+
   it('releases a checklist blocker only after the same completion preflight passes', async () => {
     const { service, store, task, target } = await v2TaskService();
     const round = await service.openRuntimeRound(target);

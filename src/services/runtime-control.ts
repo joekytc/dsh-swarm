@@ -7,7 +7,8 @@ import type {
   ContinueRuntimeInput, ContinueRuntimeResult, RuntimeBlockedDispositionControl, RuntimeBlockedDispositionInput,
   RuntimeBlockedDispositionQuiescence, RuntimeBlockedDispositionResult, RuntimeControlReceipt, RuntimeIdentity,
   RuntimePolicySnapshot, RuntimeStaleReclaimCondition, RuntimeEnvironmentContinuationCondition,
-  RuntimeChecklistRecheckCondition, RuntimeReviewConclusionVoidCondition, RuntimeTarget,
+  RuntimeChecklistRecheckCondition, RuntimeReviewConclusionVoidCondition, RuntimeAuthorDispositionCondition,
+  RuntimeBudgetWindowCondition, RuntimeTarget,
 } from '../domain/runtime-execution.js';
 import {
   runtimeBlockedDispositionActionDigest, runtimeTargetKey, validateRuntimeIdentity, validateRuntimeTarget,
@@ -18,7 +19,7 @@ import { latestRecordedCodeDigest } from '../domain/current-review-evidence.js';
 import type { RuntimeUserInputProof } from './runtime-user-input.js';
 import { readBlockedCompletionInput } from './blocked-completion-input.js';
 import { methodRevisionBlockingIssues } from '../domain/review-result-validation.js';
-import { METHOD_REVISION_BLOCK_REASON } from '../domain/runtime-review-conclusion-condition.js';
+import { classifyBlockRecovery } from '../domain/block-recovery.js';
 
 const VERIFIED_RUNTIME_CONTROL = Symbol('verified-runtime-control');
 type VerifiedRuntimeControl = RuntimeControlReceipt & {
@@ -480,7 +481,8 @@ export class RuntimeControlService {
     }
     const previousIdentity = blockEpoch['identity'] === null ? null : validateRuntimeIdentity(blockEpoch['identity']);
     const blockReason = String(blockEvent.payload['reason'] ?? '');
-    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition
+    let condition: RuntimeStaleReclaimCondition | RuntimeEnvironmentContinuationCondition | RuntimeAuthorDispositionCondition
+    | RuntimeBudgetWindowCondition
     | RuntimeChecklistRecheckCondition | RuntimeReviewConclusionVoidCondition | {
       kind: 'ocr-preflight-available';
       binding: ReturnType<typeof recheckOcrBlock> extends Promise<infer R> ? R extends { binding: infer B } ? B : never : never;
@@ -488,7 +490,8 @@ export class RuntimeControlService {
       binPath: string;
       checkedAt: number;
     };
-    if (blockReason.startsWith('stale-reclaim:')) {
+    const recoveryKind = classifyBlockRecovery(blockReason, blockEvent.author);
+    if (recoveryKind === 'runtime-stale-reclaimed') {
       if (!previousIdentity) {
         return { ok: false, code: 'condition-unverified', detail: 'the stale-reclaim block has no runtime owner' };
       }
@@ -497,13 +500,13 @@ export class RuntimeControlService {
         binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
-    } else if (/^(runner-interrupted|model-unavailable):/.test(blockReason) && blockEvent.author === 'system') {
+    } else if (recoveryKind === 'runtime-environment-continue-requested') {
       condition = {
         kind: 'runtime-environment-continue-requested',
         binding: { blockSeq: blockEvent.seq, identity: previousIdentity, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
-    } else if (/^checklist-/.test(blockReason)) {
+    } else if (recoveryKind === 'runtime-checklist-recheck-resolved') {
       // A checklist rejection has no external probe. The only proof that the
       // condition was resolved is that the same completion preflight now
       // passes on the same handoff facts. Re-running the preflight is the
@@ -550,7 +553,7 @@ export class RuntimeControlService {
         },
         checkedAt: Date.now(),
       };
-    } else if (METHOD_REVISION_BLOCK_REASON.test(blockReason)) {
+    } else if (recoveryKind === 'runtime-review-conclusion-void') {
       // A method-revision blocker only holds the reviewer card while its
       // recorded conclusion still satisfies the current acceptance rules. A
       // conclusion the current gate rejects (for example one without a
@@ -578,10 +581,33 @@ export class RuntimeControlService {
         binding: { blockSeq: blockEvent.seq, reasonDigest: canonicalDigest(blockReason) },
         checkedAt: Date.now(),
       };
+    } else if (recoveryKind === 'runtime-budget-window-release') {
+      // An exhausted retry or gate budget is a finite window. The human
+      // disposition renews it and the release opens the next window; the
+      // quality budget and the completion gate stay untouched.
+      condition = {
+        kind: 'runtime-budget-window-release',
+        binding: { blockSeq: blockEvent.seq, reasonDigest: canonicalDigest(blockReason) },
+        checkedAt: Date.now(),
+      };
+    } else if (recoveryKind === 'runtime-author-disposition-release') {
+      // The card was blocked by an agent or by a human, not by a system fact.
+      // There is nothing to re-prove, so the human disposition is the proof and
+      // the completion gate still guards the delivery.
+      condition = {
+        kind: 'runtime-author-disposition-release',
+        binding: { blockSeq: blockEvent.seq, reasonDigest: canonicalDigest(blockReason) },
+        checkedAt: Date.now(),
+      };
     } else {
       const recheck = await recheckOcrBlock({ readAllSync: () => this.kanban.snapshotSync().events }, taskId);
       if (!recheck.ok || !recheck.probe.binPath || !isAbsolute(recheck.probe.binPath) || !recheck.probe.version.trim()) {
-        return { ok: false, code: 'condition-unverified', detail: 'the current blocker has no verified resolution proof' };
+        return {
+          ok: false,
+          code: 'condition-unverified',
+          detail: 'this system blocker has no automated recovery path: ' + blockReason.slice(0, 160)
+            + ' — resolve the named condition on the card, then retry the disposition',
+        };
       }
       condition = {
         kind: 'ocr-preflight-available' as const, binding: recheck.binding,

@@ -217,11 +217,35 @@ export interface RuntimeChecklistRecheckCondition {
 
 export type RuntimeBlockedDispositionCondition = RuntimeOcrCondition | RuntimeStaleReclaimCondition
   | RuntimeEnvironmentContinuationCondition | RuntimeChecklistRecheckCondition
-  | RuntimeReviewConclusionVoidCondition;
+  | RuntimeReviewConclusionVoidCondition | RuntimeAuthorDispositionCondition
+  | RuntimeBudgetWindowCondition;
 
 /** Resolution proof for a review-conclusion blocker: the recorded review
  *  conclusion no longer satisfies the current acceptance rules, so it cannot
  *  hold the reviewer card. The reviewer delivers a fresh conclusion instead. */
+/** Resolution proof for a card an agent or a human blocked on its own
+ *  judgment. No system fact has to be re-proved; the human disposition is the
+ *  proof and the completion gate still guards the delivery. */
+export interface RuntimeAuthorDispositionCondition {
+  kind: 'runtime-author-disposition-release';
+  binding: {
+    blockSeq: number;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
+/** Resolution proof for an exhausted retry or gate budget. The release opens
+ *  the next finite window; the quality budget stays untouched. */
+export interface RuntimeBudgetWindowCondition {
+  kind: 'runtime-budget-window-release';
+  binding: {
+    blockSeq: number;
+    reasonDigest: string;
+  };
+  checkedAt: number;
+}
+
 export interface RuntimeReviewConclusionVoidCondition {
   kind: 'runtime-review-conclusion-void';
   binding: {
