@@ -307,11 +307,12 @@ async function resolveW3Sources(
   const docsOnly = !!plan?.body.items.length && plan.body.items.every(item => item.method === 'docs-only');
   const selected = selectCurrentReviewEvidence(state, task.chainId, finalD.id, active.policyRef, active.planRef);
   if (!docsOnly && (!verifyRunInputs || !selected?.runs.length)) throw fail('run input verification is unavailable');
-  for (const run of selected?.runs ?? []) {
-    let valid = false;
-    try { valid = await verifyRunInputs!(run); } catch { /* Verification failures must block publication. */ }
-    if (!valid) throw fail('run input verification failed for ' + run.id);
-  }
+  const selectedRuns = selected?.runs ?? [];
+  const verified = await Promise.all(selectedRuns.map(async run => {
+    try { return await verifyRunInputs!(run); } catch { return false; }
+  }));
+  const invalidIndex = verified.findIndex(valid => !valid);
+  if (invalidIndex >= 0) throw fail('run input verification failed for ' + selectedRuns[invalidIndex]!.id);
   const dtParents = task.parents
     .map(parentId => state.tasks.get(parentId))
     .filter((parent): parent is Task => parent?.assignee === 'dt' && parent.mode === 'review-impl');

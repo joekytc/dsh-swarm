@@ -13,7 +13,7 @@ import { apply, name } from '../../src/index.js';
 import { ConfigProvider } from '../../src/services/config-provider.js';
 import { KanbanProvider } from '../../src/services/kanban-provider.js';
 import type { OpenSpecChecklistContractV1 } from '../../src/domain/openspec-checklist.js';
-import type { Handoff, KanbanEvent, Role, Task, TaskMode } from '../../src/domain/types.js';
+import type { BoardState, Handoff, KanbanEvent, Role, Task, TaskMode } from '../../src/domain/types.js';
 import { contractFixture } from '../helpers/contract-fixtures.js';
 import { canonicalDigest } from '../../src/domain/execution-contract.js';
 import { resolveContract, validatePlan } from '../../src/domain/contract-policy.js';
@@ -31,6 +31,12 @@ import { runtimeControlFor } from '../../src/services/runtime-control.js';
 import { deliveryAnchorsForTask, type RuntimeIdentity } from '../../src/domain/runtime-execution.js';
 import { availableReviewReferences } from '../../src/domain/review-completion.js';
 import { resolveReviewDeliveryContext } from '../../src/dispatcher/contract-view.js';
+
+function mockSnapshot(service: KanbanProvider['service'], state: BoardState) {
+  const sync = vi.spyOn(service, 'snapshotSync').mockReturnValue(state);
+  const ref = vi.spyOn(service, 'snapshotRef').mockReturnValue(state);
+  return { mockRestore() { sync.mockRestore(); ref.mockRestore(); } };
+}
 
 /** Bind a genuinely clean, baseline-linked worktree before a fixture's D can run. */
 async function bindFixtureWorktree(service: KanbanProvider['service'], identity: RuntimeIdentity, worktree: string): Promise<void> {
@@ -298,7 +304,7 @@ async function providerBranchFixture(explicitBase: boolean, enableInternalExecut
   } });
   contracts.docsVerifications.set('docs-proof', { chainId: task.chainId, taskId: task.id, sessionId: task.sessionId,
     itemId: item.id, category: 'satisfied', commitHash: baselineSha, policyRef: policy.ref, planRef: plan.ref } as never);
-  const snapshot = vi.spyOn(provider.service, 'snapshotSync').mockReturnValue(state);
+  const snapshot = mockSnapshot(provider.service, state);
   return { root, repo, worktree, provider, fixture, task, policy, plan, context, snapshot, baselineSha };
 }
 
@@ -1348,7 +1354,7 @@ describe('KanbanProvider executable contract-v2 D completion gate', () => {
       } });
       const reviewer = { ...task, id: 'docs-review', assignee: 'dt' as const,
         mode: 'review-impl' as const, parents: [task.id] };
-      const snapshot = vi.spyOn(provider.service, 'snapshotSync').mockReturnValue(state);
+      const snapshot = mockSnapshot(provider.service, state);
       expect(await provider.service.verifyReviewInputs(reviewer)).toBeNull();
       writeFileSync(join(worktree, 'untracked.txt'), 'uncommitted');
       expect(await provider.service.verifyReviewInputs(reviewer)).toBeNull();
