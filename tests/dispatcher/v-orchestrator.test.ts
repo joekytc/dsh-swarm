@@ -3048,15 +3048,19 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
 
 
 
-  it('V getVAgent setup registers agent/request waterfall forcing reasoningEffort=high (same defect as role agents)', async () => {
+  it('V getVAgent setup writes reasoningEffort=high through agent.model.select instead of agent/request', async () => {
     const { svc, dir, chain, card } = await freshChain();
     try {
-      // 仿宿主 installModelSelection：fake agentCtx.on('agent/request', ...) 捕获 waterfall 监听器
       const listeners = new Map<string, unknown>();
-      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] } };
+      const select = vi.fn();
+      const model = {
+        current: vi.fn(() => ({ provider: 'x', model: 'y' })),
+        select,
+      };
+      const agent = { followup: vi.fn(), whenIdle: vi.fn(async () => {}), session: { events: [] }, model };
       const agents = {
-        create: vi.fn(async (opts: { setup?: (c: unknown) => Promise<void> }) => {
-          await opts.setup?.(fakeVSetupCtx((event: string, listener: unknown) => { listeners.set(event, listener); return () => {}; }) as never);
+        create: vi.fn(async (opts: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
+          await opts.setup?.(fakeVSetupCtx((event: string, listener: unknown) => { listeners.set(event, listener); return () => {}; }) as never, agent as never);
           return { agent };
         }),
         resume: vi.fn(async () => ({ agent })),
@@ -3065,14 +3069,9 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
       const orch = new VOrchestrator(fakeWsCtx() as never, svc, agents as never, stubConfigProvider(), orchMap, {} as unknown as WikiVaultClient);
       await svc.approveSpecCard(card.id, 'human');
       await orch.wakeV(chain.id); // p 阶段触发 getVAgent → create 带 setup
-      // setup 被调用 → waterfall 已注册（fake agents 未调用 setup 时此断言失败）
-      expect([...listeners.keys()].sort()).toEqual(['agent/pre-step', 'agent/request', 'tools/pre-execute']);
-      const requestListener = listeners.get('agent/request') as (
-        payload: unknown, next: () => Promise<Record<string, unknown>>,
-      ) => Promise<Record<string, unknown>>;
-      const resolved = await requestListener({}, async () => ({ provider: 'x', model: 'y' }));
-      expect(resolved.reasoningEffort).toBe('high');
-      expect(resolved.provider).toBe('x'); // 其余字段保留
+      expect([...listeners.keys()].sort()).toEqual(['agent/pre-step', 'tools/pre-execute']);
+      expect(listeners.has('agent/request')).toBe(false);
+      expect(select).toHaveBeenCalledWith(expect.objectContaining({ reasoningEffort: 'high' }));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

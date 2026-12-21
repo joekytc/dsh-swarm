@@ -19,7 +19,7 @@ import { installRoleTools } from '../roles/toolsets.js';
 import { mountOrRecompose } from '../roles/preset-installer.js';
 import { buildModelCandidates, spawnWithCandidates, type AgentModelOptions } from './model-candidates.js';
 import { filterCandidatesByCatalog, type LlmRuntimeLike } from '../services/llm-catalog.js';
-import { registerModelChain } from './model-chain.js';
+import { applyAgentReasoningEffort, registerModelChain, selectAgentModel } from './model-chain.js';
 import { markSessionComposition, getSessionComposition } from './session-identity.js';
 import { attachSessionToWorkspace, resolveOrCreateWorkspace } from './workspace-attach.js';
 import type { ChainOrchestration } from './phase-model.js';
@@ -110,6 +110,7 @@ export async function getVAgent(
   // 避免在无 preset 装配时因默认审批策略在后台无应答者而挂起（卡死调度器首轮 tick）。
   // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
   let activeEffort: string | undefined = 'high';
+  let activeSelection: AgentModelOptions | undefined;
   let pendingSessionId: string | null = null;
   const expectedSessionId = (): string => orch.sessionId ?? pendingSessionId ?? `kbn-v-${orch.chainId}`;
   const recordSessionId = (sessionId: string): void => {
@@ -153,25 +154,19 @@ export async function getVAgent(
     return agent!;
   };
   const setup = async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
-    // 思考等级强制（waterfall）：与 agent-runner 同缺陷——宿主 selection 无 create-options 覆盖层，
-    // agentOptions.reasoningEffort 不被消费，V 编排会话思考等级会落回宿主默认。走 DSH agent/request
-    // waterfall 逐请求强制（宿主 installModelSelection 同机制），作用域仅本 V 会话；
-    // 取值随候选切换，模型不接受 effort 时整字段省略。
+    // 思考等级在 step preparation 前通过 agent.model.select 写入；宿主会拒绝
+    // agent/request 阶段对 provider/model/effort 的修改。
     const scoped = agentCtx as unknown as {
-      on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
       on(event: 'agent/pre-step', listener: (payload: {
         agent: Agent; turn: number; step: number; signal: AbortSignal; messages: readonly UserMessage[];
       }, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): unknown;
       on(event: 'tools/pre-execute', listener: (execution: ToolExecution,
         next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>): unknown;
     };
-    scoped.on('agent/request', async (_payload, next) => {
-      // 异常不吞：await next() 失败原样向上抛
-      const resolved = await next();
-      if (activeEffort !== undefined) return { ...resolved, reasoningEffort: activeEffort };
-      const { reasoningEffort: _stale, ...rest } = resolved;
-      return rest;
-    });
+    if (agent) {
+      if (activeSelection) selectAgentModel(agent as object, activeSelection);
+      else applyAgentReasoningEffort(agent as object, activeEffort);
+    }
     // The orchestrator may open a round, but only the installed Host's
     // admitted pre-step supplies the real session/turn/step/seq/signal facts
     // that can activate its attempt and authorize a V2 phase-card request.
@@ -401,6 +396,7 @@ export async function getVAgent(
     candidates,
     spawn: (c) => {
       activeEffort = c.reasoningEffort;
+      activeSelection = c;
       return spawnWith({ agentOptions: c });
     },
     unavailableLogPrefix: 'V ',

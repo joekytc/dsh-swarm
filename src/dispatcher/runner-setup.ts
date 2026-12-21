@@ -37,6 +37,7 @@ import { runtimeToolCounterClass } from '../domain/runtime-budget.js';
 import { toolArgsDigest } from '../tools/tool-call-guard.js';
 import { renderRoleContractStatic } from './contract-context.js';
 import type { RoleContractRole } from '../domain/role-contract.js';
+import { applyAgentReasoningEffort, selectAgentModel } from './model-chain.js';
 
 type ActivationReader = (messages: readonly unknown[]) => RuntimeActivationContext | null;
 const activationByAgent = new WeakMap<object, { attemptKey: string; read: ActivationReader }>();
@@ -144,34 +145,30 @@ export function createTaskSetup(
     task: Task; taskId: string; isDExecute: boolean; dRepo: string | null | undefined; sessionCwd: string;
     runtimeIdentity?: RuntimeIdentity;
     getRuntimeActivationContext?: (messages: readonly unknown[]) => RuntimeActivationContext | null;
-    /** 当前候选模型的思考等级（undefined = 模型不接受 effort，请求里不得出现该字段）。 */
-    getReasoningEffort?: () => string | undefined;
+    /** 本次创建/恢复所选定的模型候选（setup 阶段即须与宿主 selection 同步）。 */
+    getModelSelection?: () => { provider: string; model: string; reasoningEffort?: string } | undefined;
   },
 ): (agentCtx: Context, agent?: SetupAgent) => Promise<void> {
   const { task, taskId, isDExecute, dRepo, sessionCwd } = scope;
   return async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
-    // 思考等级强制（waterfall）：宿主 selection 无 create-options 覆盖层（dsh-host-apiproxy 的
-    // selectionFor 不消费 agentOptions），AgentOptions 也仅有 provider/model/maxTokens——agentOptions
-    // 里的 reasoningEffort 不被宿主消费，新建角色会话思考等级会落回宿主默认。改走 DSH agent/request
-    // waterfall 逐请求强制（宿主 installModelSelection 同机制），作用域仅本角色会话；
-    // effort 取当前候选（已按 LLM 目录裁剪）；未注入取值器时回落到 per-role config，默认 'high'。
-    const configuredEffort = deps.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
+    // 思考等级通过 agent.model.select 在 step preparation 前写入：宿主在准备
+    // step 时固定 provider/model/effort，agent/request 阶段改这些字段会被宿主拒绝。
     const scoped = agentCtx as unknown as {
-      on(event: 'agent/request', listener: (payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>): unknown;
       on(event: 'agent/pre-step', listener: (payload: {
         agent: Agent; turn: number; step: number; signal: AbortSignal; messages: readonly unknown[];
       }, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>): unknown;
       on(event: 'tools/execute', listener: (exec: ToolDispatchExecution, next: () => Promise<ToolExecutionResult>) => Promise<ToolExecutionResult>): unknown;
       on(event: 'session/event', listener: (session: { id: string }, event: unknown) => Promise<void>): unknown;
     };
-    scoped.on('agent/request', async (_payload, next) => {
-      // 异常不吞：await next() 失败原样向上抛
-      const resolved = await next();
-      const effort = scope.getReasoningEffort ? scope.getReasoningEffort() : configuredEffort;
-      if (effort !== undefined) return { ...resolved, reasoningEffort: effort };
-      const { reasoningEffort: _stale, ...rest } = resolved;
-      return rest;
-    });
+    if (agent) {
+      const selection = scope.getModelSelection?.();
+      if (selection?.provider && selection.model) {
+        selectAgentModel(agent as object, selection);
+      } else {
+        const configuredEffort = deps.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
+        applyAgentReasoningEffort(agent as object, configuredEffort);
+      }
+    }
     // 角色 agent 等同委派子 agent：固定 approval=never（避免后台会话悬挂等审批）。
     // P/W/D = full access（跨目录读：P 读仓库/外部实证、W 读计划、D 执行）；
     // 但 P 挂 plan 写护栏、W 挂只读护栏（写边界由工具级强制，防"改动源码"，不靠 prompt 软约束）；

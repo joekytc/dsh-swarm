@@ -27,15 +27,24 @@ const configWithW = {
   },
 } as unknown as KanbanConfig;
 
-const configNoChain = { roles: { models: {} } } as unknown as KanbanConfig;
-
 function manualAgent(preset: string | null) {
-  return {
+  const state = { selection: undefined as { provider: string; model: string; reasoningEffort?: string } | undefined };
+  const select = vi.fn((next: { provider: string; model: string; reasoningEffort?: string }) => {
+    state.selection = { ...next };
+  });
+  const agent = {
+    get selection() { return state.selection; },
+    set selection(next: { provider: string; model: string; reasoningEffort?: string } | undefined) { state.selection = next; },
+    model: {
+      current: vi.fn(() => state.selection),
+      select,
+    },
     session: {
       seq: 1,
       snapshotEvents: () => (preset === null ? [] : [{ type: 'agent-preset/selected', seq: 1, data: { agentPreset: preset } }]),
     },
   };
+  return agent;
 }
 
 function runHooks(cfg: () => KanbanConfig) {
@@ -66,8 +75,8 @@ describe('isSwitchableModelFailure', () => {
   });
 });
 
-describe('agent/request 逐请求强制当前候选', () => {
-  it('已注册状态：provider/model 覆盖为当前候选；候选无 effort 时不注入该参数', async () => {
+describe('agent.model.select 前置选择当前候选', () => {
+  it('注册候选链时通过 agent.model.select 写入当前候选；候选无 effort 时不注入该参数', () => {
     const agent = manualAgent(null);
     registerModelChain(agent as unknown as object, {
       candidates: [
@@ -76,56 +85,50 @@ describe('agent/request 逐请求强制当前候选', () => {
       ],
       index: 1,
     });
+    expect(agent.selection).toEqual({ provider: 'jz', model: 'b' });
+  });
+  it('不再注册 agent/request 覆盖，避免与宿主 step preparation 固定选择冲突', () => {
     const { scope } = runHooks(() => configWithW);
-    const out = await scope.listeners.get('agent/request')!(
-      { agent },
-      async () => ({ provider: 'x', model: 'y', reasoningEffort: 'off' }),
-    ) as Record<string, unknown>;
-    expect(out['provider']).toBe('jz');
-    expect(out['model']).toBe('b');
-    expect(out).not.toHaveProperty('reasoningEffort');
+    expect(scope.listeners.has('agent/request')).toBe(false);
   });
-  it('手动 kanban-w 会话：按 W 链主模型强制', async () => {
-    const agent = manualAgent('kanban-w');
-    const { scope } = runHooks(() => configWithW);
-    const out = await scope.listeners.get('agent/request')!(
-      { agent },
-      async () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
-    ) as Record<string, unknown>;
-    expect(out['provider']).toBe('deepseek-account');
-    expect(out['model']).toBe('deepseek-flash');
-    expect(out['reasoningEffort']).toBe('high');
-  });
-  it('非 kanban preset / 未配角色链：原样放行不覆盖', async () => {
-    const plain = manualAgent('ptc');
-    const noChain = manualAgent('kanban-w');
-    const { scope } = runHooks(() => configNoChain);
-    for (const agent of [plain, noChain]) {
-      const out = await scope.listeners.get('agent/request')!(
-        { agent },
-        async () => ({ provider: 'x', model: 'y' }),
-      ) as Record<string, unknown>;
-      expect(out['provider']).toBe('x');
-      expect(out['model']).toBe('y');
-    }
-  });
-  it('已注册状态优先于 preset 探测', async () => {
-    const agent = manualAgent('kanban-w');
-    registerModelChain(agent as unknown as object, {
-      candidates: [{ provider: 'jz', model: 'registered-primary', reasoningEffort: 'high' }],
+  it('已有相同选择时不重复写入', () => {
+    const agent = manualAgent(null);
+    agent.selection = { provider: 'jz', model: 'a', reasoningEffort: 'high' };
+    expect(registerModelChain(agent as unknown as object, {
+      candidates: [{ provider: 'jz', model: 'a', reasoningEffort: 'high' }],
       index: 0,
-    });
-    const { scope } = runHooks(() => configWithW);
-    const out = await scope.listeners.get('agent/request')!(
-      { agent },
-      async () => ({ provider: 'x', model: 'y' }),
-    ) as Record<string, unknown>;
-    expect(out['model']).toBe('registered-primary');
+    })).toBeUndefined();
+    expect(agent.model.select).not.toHaveBeenCalled();
+  });
+  it('恢复已落盘的降级选择：沿用对应候选索引，不重置回主模型', () => {
+    const agent = manualAgent(null);
+    agent.selection = { provider: 'jz', model: 'gpt-5.6-luna', reasoningEffort: 'high' };
+    const state: ModelChainState = {
+      candidates: [
+        { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+        { provider: 'jz', model: 'gpt-5.6-luna', reasoningEffort: 'high' },
+      ],
+      index: 0,
+    };
+    registerModelChain(agent as unknown as object, state);
+    expect(state.index).toBe(1);
+    expect(agent.model.select).not.toHaveBeenCalled();
+  });
+  it('配置切换主模型：旧会话遗留选择不在候选内时改写为配置主模型', () => {
+    const agent = manualAgent(null);
+    agent.selection = { provider: 'magpie/workbuddy', model: 'hy4flash-free', reasoningEffort: 'high' };
+    const state: ModelChainState = {
+      candidates: [{ provider: 'magpie-responses/codex', model: 'gpt-6-luna', reasoningEffort: 'high' }],
+      index: 0,
+    };
+    registerModelChain(agent as unknown as object, state);
+    expect(state.index).toBe(0);
+    expect(agent.selection).toEqual({ provider: 'magpie-responses/codex', model: 'gpt-6-luna', reasoningEffort: 'high' });
   });
 });
 
 describe('agent/request-error 主→降级静默切换', () => {
-  it('配额类失败：推进到下一候选并 retry，卡片留 [model-fallback] 审计', async () => {
+  it('配额类失败：写入下一候选选择并结束当前 step，卡片留 [model-fallback] 审计', async () => {
     const agent = manualAgent(null);
     const comment = vi.fn(async () => {});
     const state: ModelChainState = {
@@ -144,9 +147,10 @@ describe('agent/request-error 主→降级静默切换', () => {
       { agent, failure: { code: 'ACCOUNT_QUOTA', message: 'Insufficient Balance', status: 402 } },
       next,
     );
-    expect(action).toEqual({ kind: 'retry' });
-    expect(next).not.toHaveBeenCalled();
+    expect(action).toBeUndefined();
+    expect(next).toHaveBeenCalled();
     expect(state.index).toBe(1);
+    expect(agent.selection).toEqual({ provider: 'jz', model: 'gpt-5.6-luna', reasoningEffort: 'high' });
     expect(comment).toHaveBeenCalledWith(expect.stringContaining('jz/gpt-5.6-luna'));
   });
   it('链尾失败：交还默认处理（不无限 retry）', async () => {
@@ -193,12 +197,8 @@ describe('agent/request-error 主→降级静默切换', () => {
       { agent, failure: { code: 'ACCOUNT_QUOTA', message: 'Insufficient Balance', status: 402 } },
       next,
     );
-    expect(action).toEqual({ kind: 'retry' });
-    const out = await scope.listeners.get('agent/request')!(
-      { agent },
-      async () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
-    ) as Record<string, unknown>;
-    expect(out['model']).toBe('gpt-5.6-luna');
-    expect(out['provider']).toBe('jz');
+    expect(action).toBeUndefined();
+    expect(next).toHaveBeenCalled();
+    expect(agent.selection).toEqual({ provider: 'jz', model: 'gpt-5.6-luna', reasoningEffort: 'high' });
   });
 });

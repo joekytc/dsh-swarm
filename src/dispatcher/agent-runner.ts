@@ -467,6 +467,7 @@ export class AgentRunner {
       const runtimeUserInputs = new Map<string, unknown>();
       // 当前候选的思考等级（候选经 LLM 目录裁剪；undefined = 模型不接受 effort，请求里不得出现该字段）。
       let activeEffort: string | undefined = this.configProvider.getEffective().roles?.models?.[task.assignee]?.reasoningEffort ?? 'high';
+      let activeSelection: AgentModelOptions | undefined;
       // setup 家族（effort waterfall → approval/sandbox 种子 → preset mountOrRecompose → installRoleTools
       // → installCleanFsTools → markRoleComposition → PT/DT 护栏 → P/W 护栏 → git 凭据注入）已整体外迁
       // runner-setup.ts（createTaskSetup 工厂）；V 与 runner 的 setup 差异是刻意行为，不互相吸收。
@@ -490,7 +491,7 @@ export class AgentRunner {
         };
       };
       const setup = createTaskSetup({ ctx: this.ctx, kanban: this.kanban, wiki: this.wiki, configProvider: this.configProvider }, {
-        task, taskId, isDExecute, dRepo, sessionCwd, getReasoningEffort: () => activeEffort,
+        task, taskId, isDExecute, dRepo, sessionCwd, getModelSelection: () => activeSelection,
         runtimeIdentity, getRuntimeActivationContext,
       });
       // 跨实例创建准入占位（见 session-admission.ts）。声明在 try 之外：
@@ -649,6 +650,7 @@ export class AgentRunner {
                 spawn: async (candidate) => {
                   assertCurrentRuntimeDispatch();
                   activeEffort = candidate.reasoningEffort;
+                  activeSelection = candidate;
                   const spawned = hasRunHistory
                     ? await resumeOrReuse(agents, task.resumeSessionId ?? `kbn-${taskId}`, { agentOptions: candidate, setup, role: task.assignee, taskId: task.id })
                     : (await this.createWithAdmission(admission, taskId, () => (

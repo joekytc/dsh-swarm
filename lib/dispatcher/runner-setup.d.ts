@@ -37,7 +37,11 @@ export declare function createTaskSetup(deps: {
     sessionCwd: string;
     runtimeIdentity?: RuntimeIdentity;
     getRuntimeActivationContext?: (messages: readonly unknown[]) => RuntimeActivationContext | null;
-    /** 当前候选模型的思考等级（undefined = 模型不接受 effort，请求里不得出现该字段）。 */
-    getReasoningEffort?: () => string | undefined;
+    /** 本次创建/恢复所选定的模型候选（setup 阶段即须与宿主 selection 同步）。 */
+    getModelSelection?: () => {
+        provider: string;
+        model: string;
+        reasoningEffort?: string;
+    } | undefined;
 }): (agentCtx: Context, agent?: SetupAgent) => Promise<void>;
 export {};

@@ -1473,72 +1473,108 @@ describe('AgentRunner', () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('registers agent/request waterfall forcing reasoningEffort=high (host ignores agentOptions)', async () => {
+  it('writes reasoningEffort=high through agent.model.select before step preparation', async () => {
     const { svc, dir, t } = await setupTask(true);
     try {
-      // 仿宿主 installModelSelection：fake agentCtx.on('agent/request', ...) 捕获 waterfall 监听器
-      const listeners: Array<(payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>> = [];
+      const select = vi.fn();
+      const model = {
+        current: vi.fn(() => ({ provider: 'x', model: 'y' })),
+        select,
+      };
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
-        agent: { session: { append: () => {} } },
+        agent: { session: { append: () => {} }, model },
         tools: fakeToolRegistry(),
-        on: (_event: string, listener: unknown) => { listeners.push(listener as never); return () => {}; },
+        on: () => () => {},
       };
       const agents = {
         create: async (o: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
-          // 0.2.0 双参 AgentSetup：宿主显式传 agent 实例
-          if (o.setup) await o.setup(fakeAgentCtx as never, fakeAgentCtx.agent as never);
-          // 假 agent 语义对齐真实工具：followup 内真实调 svc.completeTask（终态判据下事件名不再豁免）
           const pending: Promise<void>[] = [];
           const followup = vi.fn(() => {
             pending.push(svc.completeTask(t.id, { summary: 'ok', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id }).then(() => {}));
           });
           const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
+          const agent = { followup, whenIdle, session: mockSession([]), model };
+          if (o.setup) await o.setup(fakeAgentCtx as never, agent as never);
+          return { agent };
         },
       };
-      // 无 per-role config → effort 默认 'high'
       const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
-      // setup 被调用 → waterfall 已注册；fake agents 未调用 setup 时此断言失败（验证注册确实发生）
-      expect(listeners).toHaveLength(1);
-      const resolved = await listeners[0]({}, async () => ({ provider: 'x', model: 'y' }));
-      expect(resolved.reasoningEffort).toBe('high');
-      expect(resolved.provider).toBe('x'); // 其余字段保留
-      expect(resolved.model).toBe('y');
+      expect(select).toHaveBeenCalledWith(expect.objectContaining({ reasoningEffort: 'high' }));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it('agent/request waterfall honors per-role config reasoningEffort override', async () => {
+  it('agent.model.select honors per-role config reasoningEffort override', async () => {
     const { svc, dir, t } = await setupTask(true);
     try {
-      const listeners: Array<(payload: unknown, next: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>> = [];
+      const select = vi.fn();
+      const model = {
+        current: vi.fn(() => ({ provider: 'ark', model: 'deepseek-v4-flash' })),
+        select,
+      };
       const fakeAgentCtx = {
         get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
-        agent: { session: { append: () => {} } },
+        agent: { session: { append: () => {} }, model },
         tools: fakeToolRegistry(),
-        on: (_event: string, listener: unknown) => { listeners.push(listener as never); return () => {}; },
+        on: () => () => {},
       };
       const agents = {
         create: async (o: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
-          // 0.2.0 双参 AgentSetup：宿主显式传 agent 实例
-          if (o.setup) await o.setup(fakeAgentCtx as never, fakeAgentCtx.agent as never);
-          // 假 agent 语义对齐真实工具：followup 内真实调 svc.completeTask（终态判据下事件名不再豁免）
           const pending: Promise<void>[] = [];
           const followup = vi.fn(() => {
             pending.push(svc.completeTask(t.id, { summary: 'ok', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id }).then(() => {}));
           });
           const whenIdle = vi.fn(async () => { await Promise.all(pending); });
-          return { agent: { followup, whenIdle, session: mockSession([]) } };
+          const agent = { followup, whenIdle, session: mockSession([]), model };
+          if (o.setup) await o.setup(fakeAgentCtx as never, agent as never);
+          return { agent };
         },
       };
-      // per-role config 覆盖：roles.models.w.reasoningEffort='low' → waterfall 强制 'low'
       const cfg = { roles: { models: { w: { provider: 'ark', model: 'deepseek-v4-flash', reasoningEffort: 'low' } } }, dispatcher: {} };
       const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
       await runner.runTask(t.id);
-      expect(listeners).toHaveLength(1);
-      const resolved = await listeners[0]({}, async () => ({ provider: 'x', model: 'y' }));
-      expect(resolved.reasoningEffort).toBe('low');
+      expect(select).toHaveBeenCalledWith(expect.objectContaining({ reasoningEffort: 'low' }));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('synchronizes a stale persisted selection with the configured candidate before the first step', async () => {
+    const { svc, dir, t } = await setupTask(true);
+    try {
+      const selection = { provider: 'magpie/workbuddy', model: 'hy4flash-free', reasoningEffort: 'high' };
+      const select = vi.fn((next: { provider: string; model: string; reasoningEffort?: string }) => {
+        selection.provider = next.provider;
+        selection.model = next.model;
+        if (next.reasoningEffort !== undefined) selection.reasoningEffort = next.reasoningEffort;
+      });
+      const model = { current: vi.fn(() => ({ ...selection })), select };
+      let observedAtFollowup: { provider: string; model: string; reasoningEffort?: string } | undefined;
+      const registeredEvents: string[] = [];
+      const fakeAgentCtx = {
+        get: (n: string) => (n === 'agentPresets' ? { mount: async () => {} } : undefined),
+        agent: { session: { append: () => {} }, model },
+        tools: fakeToolRegistry(),
+        on: (event: string) => { registeredEvents.push(event); return () => {}; },
+      };
+      const agents = {
+        create: async (o: { setup?: (c: unknown, a?: unknown) => Promise<void> }) => {
+          const pending: Promise<void>[] = [];
+          const followup = vi.fn(() => {
+            observedAtFollowup = { ...selection };
+            pending.push(svc.completeTask(t.id, { summary: 'ok', metadata: { ref: '/ws' }, completedAt: Date.now() }, 'w', { boundTaskId: t.id }).then(() => {}));
+          });
+          const whenIdle = vi.fn(async () => { await Promise.all(pending); });
+          const agent = { followup, whenIdle, session: mockSession([]), model };
+          if (o.setup) await o.setup(fakeAgentCtx as never, agent as never);
+          return { agent };
+        },
+      };
+      const cfg = { roles: { models: { w: { provider: 'magpie-responses/codex', model: 'gpt-6-luna', reasoningEffort: 'high' } } }, dispatcher: {} };
+      const runner = new AgentRunner(fakeCtx(agents) as never, svc, stubConfigProvider(cfg), {} as unknown as WikiVaultClient);
+      await runner.runTask(t.id);
+      expect(observedAtFollowup).toEqual({ provider: 'magpie-responses/codex', model: 'gpt-6-luna', reasoningEffort: 'high' });
+      expect(select).toHaveBeenCalledWith({ provider: 'magpie-responses/codex', model: 'gpt-6-luna', reasoningEffort: 'high' });
+      expect(registeredEvents).not.toContain('agent/request');
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
