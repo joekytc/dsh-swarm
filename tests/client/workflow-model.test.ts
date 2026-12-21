@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { chainFilterStateOf, deriveWorkflowBoard, phaseOf } from '../../client/workflow-model.js';
 import {
-  chainAttentionKind, chainProgressLabel, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
+  chainAttentionKind, chainProgressLabel, recoveryAttentionOfReason, taskAttentionOf, taskDecisionOf, taskProgressLabel, taskWaitingOf,
 } from '../../client/workflow-model.js';
 import { buildRuntimeView } from '../../src/dispatcher/runtime-view.js';
 import { workflowFixture } from './workflow-fixtures.js';
@@ -468,6 +468,32 @@ describe('workflow model', () => {
     expect(waiting.nextStep).toContain('无需操作');
     expect(waiting.nextStep).not.toMatch(/继续|解除阻塞|修字段|重跑/);
     expect(waiting.risk).toBeNull();
+  });
+
+  it.each([
+    { label: '临时 IO', reason: 'transient io error while writing the publication checkpoint' },
+    { label: '快照失效', reason: 'snapshot failure: input manifest could not be read' },
+    { label: '互链失败', reason: 'kb-linkage pending: wiki page write failed' },
+    { label: '插件异常', reason: 'plugin exception while formatting review context' },
+    { label: '字段错误', reason: 'field error in completion metadata' },
+  ])('keeps $label as system-managed recovery without user todo wording', ({ reason }) => {
+    const state = workflowFixture();
+    const task = state.tasks.get('t_blocked')!;
+    const chain = state.chains.get(task.chainId)!;
+    const events = [
+      { seq: 1, chainId: task.chainId, taskId: task.id, kind: 'task/blocked' as const,
+        payload: { reason }, author: 'system' as const, at: 1 },
+    ];
+    const blocked = { ...task, status: 'blocked' as const };
+    const attention = taskAttentionOf(blocked, events);
+    expect(attention.kind).toBe('system');
+    expect(taskDecisionOf(blocked, events, attention, null)).toBeNull();
+    const waiting = taskWaitingOf(blocked, chain, events, null);
+    expect(waiting.waitingFor).toBe('等待系统自动恢复');
+    expect(waiting.nextStep).toContain('无需操作');
+    expect(waiting.nextStep).not.toMatch(/继续|解除阻塞|修字段|重跑/);
+    expect(taskProgressLabel(blocked, events)).toBe('系统处理中');
+    expect(recoveryAttentionOfReason(reason)).toBe('system');
   });
 
   it('gives a human decision its facts, existing options, suggestion and consequence without inventing a deadline', () => {

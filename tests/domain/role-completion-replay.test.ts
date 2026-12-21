@@ -273,6 +273,27 @@ describe('role completion replay', () => {
     expect(finalState.handoffs.get(f.p.id)).toEqual(stored);
   });
 
+  it('refuses a terminal task to a wrong actor or binding before revealing its receipt and writes nothing', async () => {
+    const f = await pFixture({ needed: false });
+    await f.service.completeTask(f.p.id, f.handoff, 'p', { boundTaskId: f.p.id });
+    const before = f.service.snapshotSync();
+    const changed = structuredClone(f.handoff);
+    changed.summary = 'different summary after completion';
+
+    for (const attempt of [
+      () => f.service.completeTask(f.p.id, changed, 'w', { boundTaskId: f.p.id }),
+      () => f.service.completeTask(f.p.id, changed, 'p', { boundTaskId: 'other-task' }),
+      () => f.service.completeTask(f.p.id, changed, 'd', { boundTaskId: 'other-task' }),
+    ]) {
+      await expect(attempt()).rejects.toThrow(/^permission denied$/);
+    }
+    await expect(f.service.completeTask(f.p.id, changed, 'p', { boundTaskId: f.p.id }))
+      .rejects.toThrow(/already completed with a different delivery request/);
+    const after = f.service.snapshotSync();
+    expect(after.events).toHaveLength(before.events.length);
+    expect(after.handoffs.get(f.p.id)).toEqual(before.handoffs.get(f.p.id));
+  });
+
   it('PT replays only the same plan-review target and refuses a changed target or verdict', async () => {
     const f = await ptFixture();
     await f.service.completeTask(f.pt.id, f.handoff, 'pt', { boundTaskId: f.pt.id });
