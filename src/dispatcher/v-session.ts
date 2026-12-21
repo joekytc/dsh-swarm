@@ -136,10 +136,19 @@ export async function getVAgent(
     }
   };
   const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+  const isLiveSessionConflict = (error: unknown): boolean => {
+    const text = errorText(error);
+    return /cannot prepare session\b.*\bwhile it is live\b|session\b.*\bwhile it is live\b|already (?:live|owned|exists)/i.test(text);
+  };
   const isStaleSessionError = (error: unknown): boolean => {
+    if (isLiveSessionConflict(error)) return false;
     const text = errorText(error);
     return /session|header/i.test(text)
-      && /(missing|not found|unavailable|cannot prepare|already (?:live|owned|exists)|no usable)/i.test(text);
+      && /(missing|not found|unavailable|cannot prepare|no usable)/i.test(text);
+  };
+  const liveHostAgent = (sessionId: string): AgentLike | undefined => {
+    const registry = deps.agents as { get?: (id: string) => AgentLike | undefined };
+    return typeof registry.get === 'function' ? registry.get(sessionId) : undefined;
   };
   const assertHostSession = (agent: AgentLike | undefined, expected: string): AgentLike => {
     const actual = hostSessionId(agent);
@@ -153,7 +162,34 @@ export async function getVAgent(
     }
     return agent!;
   };
-  const setup = async (agentCtx: Context, agent?: SetupAgent): Promise<void> => {
+  const reconcileActiveAttemptSession = async (): Promise<void> => {
+    if (!orch.sessionId) return;
+    const state = await deps.kanban.snapshot();
+    const runtime = state.runtime;
+    if (!runtime?.currentByTarget || !runtime.attempts) return;
+    const target: RuntimeTargetOrchestration = {
+      kind: 'orchestration', chainId: orch.chainId, phase: orch.phase as RuntimePhase,
+    };
+    const key = runtimeTargetKey(target);
+    const current = runtime.currentByTarget.get(key);
+    if (!current?.attemptId || current.interruptionId) return;
+    const existing = [...runtime.attempts.values()].find(attempt =>
+      attempt.identity.attemptId === current.attemptId
+      && attempt.identity.roundId === current.roundId
+      && runtimeTargetKey(attempt.identity.target) === key);
+    if (!existing || (existing.status !== 'reserved' && existing.status !== 'active')) return;
+    const boundSessionId = existing.identity.sessionId;
+    if (!boundSessionId || boundSessionId === orch.sessionId) return;
+    if (!liveHostAgent(boundSessionId)) return;
+    console.error('[dsh-swarm][debug] V orchestration session drift (persisted=' + orch.sessionId
+      + ', active-attempt=' + boundSessionId + ') — reusing the live session bound to the current attempt');
+    recordSessionId(boundSessionId);
+  };
+  const setup = async (
+    agentCtx: Context,
+    agent?: SetupAgent,
+    setupOptions?: { preserveModelSelection?: boolean },
+  ): Promise<void> => {
     // 思考等级在 step preparation 前通过 agent.model.select 写入；宿主会拒绝
     // agent/request 阶段对 provider/model/effort 的修改。
     const scoped = agentCtx as unknown as {
@@ -163,7 +199,7 @@ export async function getVAgent(
       on(event: 'tools/pre-execute', listener: (execution: ToolExecution,
         next: () => Promise<PreToolDecision>) => Promise<PreToolDecision>): unknown;
     };
-    if (agent) {
+    if (agent && !setupOptions?.preserveModelSelection) {
       if (activeSelection) selectAgentModel(agent as object, activeSelection);
       else applyAgentReasoningEffort(agent as object, activeEffort);
     }
@@ -315,6 +351,25 @@ export async function getVAgent(
     // 键 = AgentSetup 第二参的 Agent 实例（与发布后 agents.get(id) 返回同一实例）。
     if (agent) markSessionComposition(agent as object, V_SESSION_PRESET_ID);
   };
+  const repairLiveSession = async (live: AgentLike, sessionId: string): Promise<AgentLike> => {
+    const marker = getSessionComposition(live);
+    if (marker !== undefined && marker !== V_SESSION_PRESET_ID) {
+      throw new Error(`V live session ${sessionId} is composed as ${String(marker)}; refusing to reuse or replace it`);
+    }
+    const liveCtx = (live as { ctx?: Context }).ctx;
+    if (!liveCtx) {
+      throw new Error(`V live session ${sessionId} has no identity marker and no Agent context; refusing to replace a live session`);
+    }
+    console.error('[dsh-swarm][debug] V live session identity unverified (session ' + sessionId
+      + ', marker=' + String(marker) + ') — repairing composition on the live context');
+    await setup(liveCtx, live as SetupAgent, { preserveModelSelection: true });
+    if (getSessionComposition(live) !== V_SESSION_PRESET_ID) {
+      throw new Error(`V live session ${sessionId} composition repair did not establish ${V_SESSION_PRESET_ID}`);
+    }
+    const verified = assertHostSession(live, sessionId);
+    recordSessionId(sessionId);
+    return verified;
+  };
   // 模型候选链：V 会话 create/resume 按 primary→fallbacks 静默切换；
   // V 无任务卡可 block——全候选不可用抛最后错误（wakeV 调用方按既有错误路径处理）。
   // 派发前按 LLM 目录裁剪：不存在的组合剔除；模型未声明思考等级 → 剥掉 effort（V 会话会强制写入）。
@@ -350,17 +405,26 @@ export async function getVAgent(
       // 优先复用 agents registry 中仍 live 的会话（followup 续用），仅当会话已下线时才 resume。
       // live 复用前校验身份标记（参照 agent-runner resumeOrReuse 同款）——标记匹配
       // 才复用；缺失/不匹配（GUI 重开同名会话/宿主自建 incarnation/历史会话）拒绝盲复用，改走
-      // resume 重跑 setup 重新 mount（身份自愈）；resume 撞 live 冲突则抛错走防线——绝不静默
-      // 把错误身份的会话交给调用方。
-      const live = (deps.agents as { get?(id: string): AgentLike | undefined }).get?.(orch.sessionId);
+      // live 上下文修复（身份自愈）；无法修复则抛错，绝不把错误身份的会话交给调用方，
+      // 也绝不把 live 冲突误判成 stale 后另建新 incarnation。
+      const live = liveHostAgent(orch.sessionId);
       if (live) {
-        const marker = typeof live === 'object' && live !== null ? getSessionComposition(live) : undefined;
-        if (marker === V_SESSION_PRESET_ID) return live;
+        const marker = getSessionComposition(live);
+        if (marker === V_SESSION_PRESET_ID) return assertHostSession(live, orch.sessionId);
+        if (marker !== undefined) {
+          throw new Error(`V live session ${orch.sessionId} is composed as ${String(marker)}; refusing to reuse or replace it`);
+        }
+        if ((live as { ctx?: Context }).ctx) return repairLiveSession(live, orch.sessionId);
         console.error('[dsh-swarm][debug] V live session identity unverifiable (session ' + orch.sessionId + ', marker=' + String(marker) + ') — refusing blind reuse, falling back to resume (re-setup re-mounts ' + V_SESSION_PRESET_ID + ')');
         try {
           const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
           return assertHostSession(h.agent, orch.sessionId);
         } catch (error) {
+          if (isLiveSessionConflict(error)) {
+            const raced = liveHostAgent(orch.sessionId);
+            if (raced && (raced as { ctx?: Context }).ctx) return repairLiveSession(raced, orch.sessionId);
+            throw error;
+          }
           if (!isStaleSessionError(error)) throw error;
           clearSessionId();
           return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
@@ -370,6 +434,11 @@ export async function getVAgent(
         const h = await deps.agents.resume({ resumeSessionId: orch.sessionId, ...opts, setup });
         return assertHostSession(h.agent, orch.sessionId);
       } catch (error) {
+        if (isLiveSessionConflict(error)) {
+          const live = liveHostAgent(orch.sessionId);
+          if (live) return repairLiveSession(live, orch.sessionId);
+          throw error;
+        }
         if (!isStaleSessionError(error)) throw error;
         clearSessionId();
         return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
@@ -385,12 +454,18 @@ export async function getVAgent(
     try {
       return await createFresh(stableSessionId, opts);
     } catch (error) {
+      if (isLiveSessionConflict(error)) {
+        const live = liveHostAgent(stableSessionId);
+        if (live) return repairLiveSession(live, stableSessionId);
+        throw error;
+      }
       if (!isStaleSessionError(error)) throw error;
       clearSessionId();
       console.error('[dsh-swarm][debug] V stale host session ' + stableSessionId + ' — creating one fresh session incarnation');
       return createFresh(`kbn-v-${orch.chainId}-${randomUUID()}`, opts);
     }
   };
+  await reconcileActiveAttemptSession();
   if (candidates.length === 0) return spawnWith({});
   return spawnWithCandidates({
     candidates,

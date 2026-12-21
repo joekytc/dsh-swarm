@@ -3,6 +3,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { ToolRuntime } from '@deepseek-ai/dsh-tools';
 import { getVAgent, type AgentLike } from '../../src/dispatcher/v-session.js';
+import { markSessionComposition } from '../../src/dispatcher/session-identity.js';
 import { buildV2VContext, VOrchestrator } from '../../src/dispatcher/v-orchestrator.js';
 import { AgentRunner } from '../../src/dispatcher/agent-runner.js';
 import { startupRewakeExecutingChains } from '../../src/dispatcher/reconcile.js';
@@ -3354,6 +3355,98 @@ describe('V stall 兜底强化（防线④，2026-09-04 mtmgp81q）', () => {
       await contract.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Task 7a: V session recovery after model switch and host incarnation replacement', () => {
+  it('repairs an unmarked live V session in its own context instead of creating a new incarnation', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const setupRegistrations: string[] = [];
+      const liveCtx = {
+        ...fakeVSetupCtx((event: string) => { setupRegistrations.push(event); return () => {}; }),
+        tools: { register: vi.fn(() => () => {}) },
+      };
+      const select = vi.fn();
+      const liveAgent = {
+        followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+        session: { header: { id: 'kbn-v-' + chain.id }, seq: 1, events: [] },
+        model: { current: vi.fn(() => ({ provider: 'old', model: 'm1', reasoningEffort: 'high' })), select },
+        ctx: liveCtx,
+      };
+      const agents = {
+        get: vi.fn((id: string) => (id === 'kbn-v-' + chain.id ? liveAgent : undefined)),
+        create: vi.fn(async () => { throw new Error('create must not replace a live V session'); }),
+        resume: vi.fn(async () => { throw new Error('cannot prepare session while it is live'); }),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: 'kbn-v-' + chain.id, waitingOn: null };
+      const result = await getVAgent({
+        ctx: fakeWsCtx() as never, kanban: svc, agents: agents as never,
+        configProvider: stubConfigProvider({ roles: { models: { v: { provider: 'magic', model: 'm2', reasoningEffort: 'high' } } } }),
+        defaultModel: undefined, wiki: {} as never,
+      }, orch);
+      expect(result).toBe(liveAgent);
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+      expect(setupRegistrations).toContain('agent/pre-step');
+      expect(select).toHaveBeenCalledWith({ provider: 'magic', model: 'm2', reasoningEffort: 'high' });
+      expect(orch.sessionId).toBe('kbn-v-' + chain.id);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('does not treat a live-session resume conflict as stale or create a different incarnation', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const liveAgent = {
+        followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+        session: { header: { id: 'kbn-v-' + chain.id }, seq: 1, events: [] },
+      };
+      const agents = {
+        create: vi.fn(async () => { throw new Error('cannot prepare session while it is live'); }),
+        resume: vi.fn(async () => ({ agent: liveAgent })),
+      };
+      const orch: ChainOrchestration = { chainId: chain.id, phase: 'p', sessionId: null, waitingOn: null };
+      await expect(getVAgent({
+        ctx: fakeWsCtx() as never, kanban: svc, agents: agents as never,
+        configProvider: stubConfigProvider(), defaultModel: undefined, wiki: {} as never,
+      }, orch)).rejects.toThrow('cannot prepare session while it is live');
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('follows the live host session bound to the active orchestration attempt', async () => {
+    const { svc, dir, chain, card } = await freshChain();
+    try {
+      await svc.approveSpecCard(card.id, 'human');
+      const target = { kind: 'orchestration' as const, chainId: chain.id, phase: 'p' as const };
+      const round = await svc.openRuntimeRound(target);
+      const attempt = await svc.reserveRuntimeAttempt(target, round.id, 'kbn-v-' + chain.id + '-live');
+      const liveAgent = {
+        followup: vi.fn(), whenIdle: vi.fn(async () => {}),
+        session: { header: { id: 'kbn-v-' + chain.id + '-live' }, seq: 1, events: [] },
+      };
+      markSessionComposition(liveAgent, 'kanban-v');
+      const agents = {
+        get: vi.fn((id: string) => id === 'kbn-v-' + chain.id + '-live' ? liveAgent : undefined),
+        create: vi.fn(async () => { throw new Error('create must not replace the live orchestration session'); }),
+        resume: vi.fn(async () => { throw new Error('resume must not replace the live orchestration session'); }),
+      };
+      const orch: ChainOrchestration = {
+        chainId: chain.id, phase: 'p', sessionId: 'kbn-v-' + chain.id + '-stale', waitingOn: null,
+      };
+      const result = await getVAgent({
+        ctx: fakeWsCtx() as never, kanban: svc, agents: agents as never,
+        configProvider: stubConfigProvider(), defaultModel: undefined, wiki: {} as never,
+      }, orch);
+      expect(result).toBe(liveAgent);
+      expect(attempt.sessionId).toBe('kbn-v-' + chain.id + '-live');
+      expect(orch.sessionId).toBe('kbn-v-' + chain.id + '-live');
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(agents.resume).not.toHaveBeenCalled();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
 

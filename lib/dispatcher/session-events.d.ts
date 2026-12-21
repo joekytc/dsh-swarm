@@ -45,6 +45,12 @@ export type CreateFailureCause = {
     kind: 'no-session';
     detail: string;
 } | {
+    kind: 'host-session-mismatch';
+    detail: string;
+} | {
+    kind: 'runtime-error';
+    detail: string;
+} | {
     kind: 'tool-rejected';
     detail: string;
 } | {
@@ -61,6 +67,10 @@ export type CreateFailureCause = {
 export declare function classifyCreateFailure(input: {
     hasSession: boolean;
     outcome: ToolCallOutcome;
+    turnError?: {
+        code?: string | null;
+        message?: string | null;
+    } | null;
 }): CreateFailureCause;
 /** Classify how the named tools behaved in one session.
  *  Only the named tools count: a session may call other tools successfully

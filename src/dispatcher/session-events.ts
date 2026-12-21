@@ -50,6 +50,8 @@ export type ToolCallOutcome =
 export type CreateFailureCause =
   | { kind: 'parent-not-delivered'; detail: string }
   | { kind: 'no-session'; detail: string }
+  | { kind: 'host-session-mismatch'; detail: string }
+  | { kind: 'runtime-error'; detail: string }
   | { kind: 'tool-rejected'; detail: string }
   | { kind: 'no-tool-call'; detail: string }
   | { kind: 'receipt-unknown'; detail: string };
@@ -65,9 +67,20 @@ const PHASE_ADMISSION_DETAIL = /phase card admission|admission is ambiguous/;
 export function classifyCreateFailure(input: {
   hasSession: boolean;
   outcome: ToolCallOutcome;
+  turnError?: { code?: string | null; message?: string | null } | null;
 }): CreateFailureCause {
+  const turnMessage = input.turnError ? String(input.turnError.message ?? '').trim() : '';
   if (!input.hasSession) {
-    return { kind: 'no-session', detail: '建卡会话未建立（宿主未返回可用会话），属宿主侧故障' };
+    return {
+      kind: 'no-session',
+      detail: '建卡会话未建立（宿主未返回可用会话），属宿主侧故障' + (turnMessage ? '：' + turnMessage : ''),
+    };
+  }
+  if (/orchestration runtime attempt belongs to a different host session|orchestration pre-step session identity mismatch|orchestration host returned (?:no usable session header|session )/i.test(turnMessage)) {
+    return {
+      kind: 'host-session-mismatch',
+      detail: `V 编排会话与当前 runtime attempt 绑定的宿主会话不一致：${turnMessage}`,
+    };
   }
   if (input.outcome.kind === 'tool-rejected') {
     const detail = input.outcome.failures.map(failure => `${failure.name}: ${failure.detail}`).join('; ');
@@ -77,6 +90,9 @@ export function classifyCreateFailure(input: {
     return { kind: 'tool-rejected', detail: `建卡工具被拒绝：${detail}` };
   }
   if (input.outcome.kind === 'no-tool-call') {
+    if (turnMessage) {
+      return { kind: 'runtime-error', detail: `V 本轮执行异常：${turnMessage}` };
+    }
     return { kind: 'no-tool-call', detail: '模型本轮未调用建卡工具（仅输出文本）' };
   }
   return { kind: 'receipt-unknown', detail: '建卡已调用但回执无法从会话事件中判定（可能已提交，须先查账再重试）' };

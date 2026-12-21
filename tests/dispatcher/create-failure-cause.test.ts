@@ -39,4 +39,38 @@ describe('stage card failure attribution', () => {
     expect(cause.kind).toBe('no-session');
     expect(cause.detail).toContain('宿主');
   });
+
+  it('keeps the live-session conflict detail when no usable V session was returned', () => {
+    const cause = classifyCreateFailure({
+      hasSession: false,
+      outcome: { kind: 'unknown' },
+      turnError: { message: "cannot prepare session 'kbn-v-c' while it is live" },
+    });
+    expect(cause.kind).toBe('no-session');
+    expect(cause.detail).toContain('cannot prepare session');
+  });
+
+  it('does not blame the model for a runtime host-session mismatch', () => {
+    const cause = classifyCreateFailure({
+      hasSession: true,
+      outcome: { kind: 'no-tool-call' },
+      turnError: {
+        message: 'orchestration runtime attempt belongs to a different host session',
+      },
+    });
+    expect(cause.kind).toBe('host-session-mismatch');
+    expect(cause.detail).toContain('宿主会话不一致');
+    expect(cause.detail).not.toContain('模型本轮未调用');
+  });
+
+  it('reports a real turn error even when no tool call was observed', () => {
+    const cause = classifyCreateFailure({
+      hasSession: true,
+      outcome: { kind: 'no-tool-call' },
+      turnError: { message: 'orchestration pre-step host position is invalid' },
+    });
+    expect(cause.kind).toBe('runtime-error');
+    expect(cause.detail).toContain('V 本轮执行异常');
+    expect(cause.detail).not.toContain('仅输出文本');
+  });
 });
