@@ -2773,6 +2773,7 @@ describe('VOrchestrator (R20 v2 phase sequence)', () => {
             kind: 'task/commented', author: 'v', at: 2, payload: { body: '[blocked-review] waiting for recovery' } });
         }
         vi.spyOn(fixture.service, 'snapshot').mockResolvedValue(state);
+        vi.spyOn(fixture.service, 'snapshotRef').mockReturnValue(state);
         const cursors = new Map<string, ChainOrchestration>([[fixture.chainId, {
           chainId: fixture.chainId, phase: 'dt', sessionId: null, waitingOn: 'task/completed', stallCount: 3,
         }]]);

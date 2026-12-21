@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { randomUUID } from 'node:crypto';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { readBoardSnapshotAsync, type KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
 import { resolveContract } from '../domain/contract-policy.js';
@@ -638,7 +638,7 @@ export class VOrchestrator {
 
   private async wakeVInner(chainId: string): Promise<void> {
     const orch = this.currentPhase(chainId);
-    let state = await this.kanban.snapshot();
+    let state = await readBoardSnapshotAsync(this.kanban);
     const chain = state.chains.get(chainId);
     if (!chain && orch.phase === 'summary') return;
     if (!chain) throw new Error('unknown chain: ' + chainId);
@@ -727,7 +727,7 @@ export class VOrchestrator {
     // 阶段推进循环（举一反三）：跳过已完成（终态卡）阶段，
     // 停在需要建卡的阶段建卡并推进；避免「推进 phase 后不建下一卡」造成的流水线停滞。
     for (;;) {
-      state = await this.kanban.snapshot();
+      state = await readBoardSnapshotAsync(this.kanban);
       // 阶段门控（每轮按当前 phase 重查）：V 仅 approved 后行动（chain/executing 已确认）。
       const currentChain = state.chains.get(chainId);
       const approvedHere = currentChain?.status === 'executing' && specCard?.status === 'approved';
@@ -738,7 +738,7 @@ export class VOrchestrator {
       // 仅当链上尚无 PT 卡（首次进入）时判定；已有 PT 卡（在途/终态，含复审卡）不再判定，
       // 由下方评审卡 completed 分流处理（pass→推进 / fail→返工），避免复审被误跳过。
       if (orch.phase === 'pt') {
-        const fresh = await this.kanban.snapshot();
+        const fresh = await readBoardSnapshotAsync(this.kanban);
         const hasPtCard = [...fresh.tasks.values()].some(
           (t) => t.chainId === chainId && t.assignee === 'pt' && t.mode === 'review-plan' && !isVoidReview(t, fresh.events),
         );
@@ -988,7 +988,7 @@ export class VOrchestrator {
       // until the host activates an attempt with its actual execution facts.
       if (chain.executionContractVersion === 2 && state.runtime.adoptedChains.has(chain.id)) {
         await this.openOrchestrationRound(chainId, orch.phase as RuntimePhase);
-        state = await this.kanban.snapshot();
+        state = await readBoardSnapshotAsync(this.kanban);
         if (state.runtime.currentByTarget.get(runtimeTargetKey({ kind: 'orchestration', chainId, phase: orch.phase as RuntimePhase }))?.interruptionId) return;
       }
 
@@ -1049,7 +1049,7 @@ export class VOrchestrator {
 
       // A tool result can be lost after the atomic card/receipt commit.
       // Re-read the authority even when the V turn ended with an error.
-      const committedState = await this.kanban.snapshot();
+      const committedState = await readBoardSnapshotAsync(this.kanban);
       const committedReceipt = committedState && [...committedState.runtime.phaseCards.values()]
         .some(value => {
           const task = committedState.tasks.get(value.taskId);
@@ -1174,12 +1174,12 @@ export class VOrchestrator {
   private async openOrchestrationRound(chainId: string, phase: RuntimePhase): Promise<void> {
     const target: RuntimeTargetOrchestration = { kind: 'orchestration', chainId, phase };
     const key = runtimeTargetKey(target);
-    let state = await this.kanban.snapshot();
+    let state = await readBoardSnapshotAsync(this.kanban);
     // The previous phase's orchestration attempt is settled when the chain
     // moves on. Otherwise it stays active for the rest of the chain and the
     // stage-card admission could be issued for the wrong phase.
     await this.settlePreviousOrchestrationPhase(chainId, phase, state);
-    state = await this.kanban.snapshot();
+    state = await readBoardSnapshotAsync(this.kanban);
     const current = state.runtime.currentByTarget.get(key);
     if (current?.interruptionId) return;
     if (!current) {

@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { KanbanService } from '../domain/kanban-service.js';
+import { type KanbanService } from '../domain/kanban-service.js';
 import type { ConfigProvider } from '../services/config-provider.js';
 import type { BoardState, ReviewEvidence, SpecCard, Task } from '../domain/types.js';
 import type { WikiVaultClient } from '../wiki/wiki-vault-client.js';
