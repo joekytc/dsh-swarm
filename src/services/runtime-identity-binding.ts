@@ -6,6 +6,7 @@ interface AgentRuntimeIdentityState {
   generation: number;
   quiesced: boolean;
   callIdentities: Map<string, RuntimeIdentity>;
+  onAttemptChange?: (identity: RuntimeIdentity | null) => void;
 }
 
 const REGISTRY_KEY = '__dshSwarmRuntimeIdentityRegistry';
@@ -66,6 +67,7 @@ export function bindRuntimeIdentity(
   }
   const generation = current.generation + 1;
   map.set(agent, { ...current, identity, generation, quiesced: false });
+  current.onAttemptChange?.(identity);
   return generation;
 }
 
@@ -83,6 +85,27 @@ export function runtimeIdentityForAgent(agent: object, fallback?: RuntimeIdentit
   return fallback ? validateRuntimeIdentity(fallback) : null;
 }
 
+/** Observe identity changes on this Agent incarnation without widening tool-call authority. */
+export function onRuntimeIdentityChange(
+  agent: object,
+  listener: (identity: RuntimeIdentity | null) => void,
+): () => void {
+  requireAgent(agent);
+  const state = registry().get(agent);
+  if (!state) throw new Error('runtime identity binding is required before observing changes');
+  const previous = state.onAttemptChange;
+  let current: ((identity: RuntimeIdentity | null) => void) | undefined;
+  current = identity => {
+    if (state.onAttemptChange === current) listener(identity);
+  };
+  state.onAttemptChange = current;
+  return () => {
+    const state = registry().get(agent);
+    if (state?.onAttemptChange !== current) return;
+    state.onAttemptChange = previous;
+  };
+}
+
 /** Called only after cancel + whenIdle + child/terminal checks succeed for this same Agent. */
 export function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeIdentity): boolean {
   requireAgent(agent);
@@ -91,6 +114,7 @@ export function markRuntimeAgentQuiescent(agent: object, identityInput: RuntimeI
   if (!current?.identity || !sameIdentity(current.identity, identity)) return false;
   if (current.quiesced) return true;
   registry().set(agent, { ...current, quiesced: true });
+  current.onAttemptChange?.(null);
   return true;
 }
 
@@ -119,6 +143,7 @@ export function clearRuntimeIdentityForAgent(
   const current = registry().get(agent);
   if (!current?.identity || current.quiesced || current.generation !== generation || !sameIdentity(current.identity, identity)) return false;
   registry().set(agent, { ...current, identity: null, quiesced: false });
+  current.onAttemptChange?.(null);
   return true;
 }
 

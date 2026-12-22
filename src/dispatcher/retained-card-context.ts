@@ -1,7 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { runtimeAttemptKey, type RuntimeIdentity } from '../domain/runtime-execution.js';
-import { runtimeIdentityForAgent } from '../services/runtime-identity-binding.js';
+import {
+  onRuntimeIdentityChange,
+  runtimeIdentityForAgent,
+} from '../services/runtime-identity-binding.js';
 
 const CONTEXT_NAME = 'dsh-swarm:retained-card-context';
 interface PromptService {
@@ -26,6 +29,10 @@ interface Entry {
   text: string;
   disposeContext?: () => void;
   disposeGuard?: () => void;
+  disposeChange?: () => void;
+  retired?: boolean;
+  retiredContext?: boolean;
+  retiredGuard?: boolean;
 }
 
 const entries = new WeakMap<object, Entry>();
@@ -43,7 +50,7 @@ function textBlocks(message: { content?: unknown }): string[] {
 
 function requestHasCurrentFacts(request: RequestSurface, agent: object, entry: Entry): boolean {
   const identity = runtimeIdentityForAgent(agent);
-  if (!identity || runtimeAttemptKey(identity) !== entry.attemptKey || request.sessionId !== identity.sessionId
+  if (entry.retired || !identity || runtimeAttemptKey(identity) !== entry.attemptKey || request.sessionId !== identity.sessionId
     || !Array.isArray(request.messages)) return false;
   const messages = request.messages.filter(message => message && typeof message === 'object') as Array<{
     source?: { kind?: unknown; form?: unknown; sections?: unknown };
@@ -97,13 +104,19 @@ export async function registerRetainedCardContext(
     return false;
   }
   const previous = entries.get(agent);
-  const entry: Entry = { ...input, disposeContext: previous?.disposeContext, disposeGuard: previous?.disposeGuard };
+  const entry: Entry = {
+    ...input,
+    disposeContext: previous?.disposeContext,
+    disposeGuard: previous?.disposeGuard,
+    disposeChange: previous?.disposeChange,
+  };
   entries.set(agent, entry);
   const fallback = (detail: string): false => {
     if (entries.get(agent) === entry) {
       entries.delete(agent);
       entry.disposeContext?.();
       entry.disposeGuard?.();
+      entry.disposeChange?.();
     }
     warn(detail, input.role);
     return false;
@@ -118,6 +131,28 @@ export async function registerRetainedCardContext(
   if (typeof ownerSessionId !== 'string' || ownerSessionId !== runtimeIdentityForAgent(agent)?.sessionId) {
     return fallback('retained card context cannot identify the owning Agent session');
   }
+  if (!entry.disposeChange) {
+    try {
+      entry.disposeChange = onRuntimeIdentityChange(agent, identity => {
+        const current = entries.get(agent);
+        if (!current || current.retired) return;
+        if (identity && current.attemptKey === runtimeAttemptKey(identity)) return;
+        current.retired = true;
+        current.text = '';
+        if (entries.get(agent) === current) entries.delete(agent);
+        if (!current.retiredContext) {
+          current.retiredContext = true;
+          current.disposeContext?.();
+        }
+        if (!current.retiredGuard) {
+          current.retiredGuard = true;
+          current.disposeGuard?.();
+        }
+      });
+    } catch (error) {
+      return fallback('retained card context identity observer registration failed: ' + String(error));
+    }
+  }
   if (!entry.disposeContext) {
     try {
       entry.disposeContext = service.context({
@@ -127,13 +162,16 @@ export async function registerRetainedCardContext(
         interpolate: false,
         text: ({ scope }) => {
           if (scope !== agent) return '';
-          const current = entries.get(agent);
-          if (!current || attemptKeyFor(agent) !== current.attemptKey) {
-            throw new Error('retained card context attempt identity is stale');
-          }
-          return current.text;
+          const active = entries.get(agent);
+          const identity = attemptKeyFor(agent);
+          if (!active || active.retired || !identity || active.attemptKey !== identity) return '';
+          return active.text;
         },
       });
+      if (entry.retiredContext) {
+        entry.disposeContext();
+        entry.disposeContext = undefined;
+      }
     } catch (error) {
       return fallback('retained card context registration failed: ' + String(error));
     }
@@ -143,7 +181,7 @@ export async function registerRetainedCardContext(
       on(event: 'llm/stream', listener: (options: GenerateOptions, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>): () => void;
     };
     try {
-      entry.disposeGuard = scoped.on('llm/stream', (options, next) => {
+      const disposeStreamGuard = scoped.on('llm/stream', (options, next) => {
         // Cordis event scope may inherit this listener into sibling agent scopes;
         // Agent.id identifies the owner even while its mutable attempt is fenced.
         if (options.sessionId !== ownerSessionId || options.purpose === 'compaction') return next();
@@ -153,6 +191,11 @@ export async function registerRetainedCardContext(
         }
         return next();
       });
+      entry.disposeGuard = disposeStreamGuard;
+      if (entry.retiredGuard) {
+        entry.disposeGuard();
+        entry.disposeGuard = undefined;
+      }
     } catch (error) {
       return fallback('retained card context request guard registration failed: ' + String(error));
     }

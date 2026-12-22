@@ -183,7 +183,8 @@ it('fails closed for stale attempt evidence and degrades visibly without the ser
     await expect(registerRetainedCardContext(agent, {
       role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(old), text: 'stale anchor',
     })).resolves.toBe(false);
-    await expect(agent.ctx.get('systemPrompt')!.assemble({ scope: agent })).rejects.toThrow(/attempt identity is stale/);
+    expect((await agent.ctx.get('systemPrompt')!.assemble({ scope: agent })).contexts)
+      .not.toContainEqual(expect.objectContaining({ name: 'dsh-swarm:retained-card-context' }));
 
     const missing = await setupAgent(false);
     const oldHost = await setupAgent(true, false);
@@ -205,6 +206,31 @@ it('fails closed for stale attempt evidence and degrades visibly without the ser
     }
   } finally {
     warn.mockRestore();
+    await close();
+  }
+});
+
+it('retires the retained required context when the Agent rebinds to a new attempt', async () => {
+  const { agent, close } = await setupAgent();
+  try {
+    const old = identity('attempt-host-incarnation-old');
+    bindRuntimeIdentity(agent, old);
+    await expect(registerRetainedCardContext(agent, {
+      role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(old), text: 'old retained card facts',
+    })).resolves.toBe(true);
+    const prompt = agent.ctx.get('systemPrompt')!;
+
+    const current = identity('attempt-host-incarnation-new');
+    bindRuntimeIdentity(agent, current, { priorAttemptTerminal: true });
+    expect((await prompt.assemble({ scope: agent })).contexts)
+      .not.toContainEqual(expect.objectContaining({ name: 'dsh-swarm:retained-card-context' }));
+    await expect(registerRetainedCardContext(agent, {
+      role: 'd', taskId: 'task', attemptKey: runtimeAttemptKey(current), text: 'new retained card facts',
+    })).resolves.toBe(true);
+    expect((await prompt.assemble({ scope: agent })).contexts).toContainEqual({
+      name: 'dsh-swarm:retained-card-context', text: 'new retained card facts',
+    });
+  } finally {
     await close();
   }
 });
